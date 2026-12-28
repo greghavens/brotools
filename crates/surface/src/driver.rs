@@ -25,6 +25,8 @@ pub trait Port: Send {
     fn check(&mut self) -> Result<(), String>;
 }
 pub trait Ports {
+    /// Learns every pair that will be opened, before the first one is.
+    fn expect(&mut self, _pairs: &[Pair]) {}
     fn names(&mut self) -> Result<Names, String>;
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String>;
 }
@@ -54,7 +56,7 @@ pub struct Driver<P> {
 }
 impl<P: Ports> Driver<P> {
     /// Takes one pair of ports for each unit, in order from the left.
-    pub fn new(ports: P, profile: &crate::Profile, pairs: Vec<Pair>) -> Result<Self, String> {
+    pub fn new(mut ports: P, profile: &crate::Profile, pairs: Vec<Pair>) -> Result<Self, String> {
         let surface = Surface::new(profile)?;
         if pairs.len() != surface.units() {
             let (want, got) = (surface.units(), pairs.len());
@@ -62,6 +64,7 @@ impl<P: Ports> Driver<P> {
                 "{want} units need {want} pairs of ports, not {got}"
             ));
         }
+        ports.expect(&pairs);
         let line = |pair| Line {
             pair,
             port: None,
