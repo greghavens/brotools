@@ -1,6 +1,6 @@
 //! What the protocols share: one unit's controls, its face, and the record
 //! of what it already shows.
-use crate::{Button, Counter, Profile, Protocol, StripKey, model::Pot};
+use crate::{Button, Counter, Profile, Protocol, StripKey, model::Pot, motor::NEAR};
 use std::{collections::HashMap, time::Duration};
 
 /// Strips of a unit whose protocol fixes the number.
@@ -16,6 +16,8 @@ pub(crate) enum Input {
     /// The unit is there but silent. Drive it anyway.
     Assumed,
     Down,
+    /// A release may have been lost, so everything is let go.
+    Release,
     Touch(usize, bool),
     Fader(usize, f32),
     Pot(usize, i32),
@@ -51,6 +53,11 @@ pub(crate) trait Codec: Send {
     /// Whether a fader or a knob is ever told where to stand.
     fn drives(&self, _slot: Slot) -> bool {
         true
+    }
+    /// What a position becomes on its way to a fader or a knob, and how much
+    /// a repetition of it can differ. Motors do not stop exactly.
+    fn repeats(&self, _slot: Slot, at: f32) -> (f32, f32) {
+        (at, NEAR)
     }
     fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>);
 }
