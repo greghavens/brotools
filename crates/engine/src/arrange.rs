@@ -1,0 +1,240 @@
+//! Moving clips in time and copying stretches of it.
+//! A moved clip covers what it lands on. What lies below stays in the session.
+use super::*;
+use groups::{MAX_COPIES, Numbers, Object};
+use midi::{Grid, Score};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+/// What selected clips are moved up against. Frames are timeline positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Snap {
+    /// End of the clip ahead of the selection, on each track.
+    Previous,
+    /// Start of the clip behind the selection, on each track.
+    Next,
+    Start(u64),
+    /// The first clip's sync point, or its start without one.
+    Sync(u64),
+    End(u64),
+}
+
+fn between(from: u64, to: u64) -> Result<i64> {
+    let by = i128::from(to) - i128::from(from);
+    i64::try_from(by).map_err(|_| "move exceeds the timeline".into())
+}
+
+impl Session {
+    /// Where the session ends.
+    pub(super) fn end(&self) -> Result<u64> {
+        let clips = self.tracks.iter().flat_map(|t| &t.clips);
+        let last = clips.map(|c| c.span().end).max().unwrap_or(0);
+        let least = self.minimum_frames.unwrap_or(0);
+        Ok(last.max(least).max(Score::compile(self)?.end))
+    }
+    /// Move clips by their own distance each. Expects complete groups.
+    fn displace(&mut self, moves: &BTreeMap<(usize, usize), i64>) -> Result<()> {
+        self.staged(|doc| {
+            let mut tracks = BTreeSet::new();
+            for (&(t, c), &by) in moves.iter().filter(|m| *m.1 != 0) {
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.movable()?;
+                let start = clip.start.checked_add_signed(by);
+                clip.start = start.ok_or("clips cannot start before the session")?;
+                let end = clip.start.checked_add(clip.frames);
+                end.ok_or("clips exceed the timeline")?;
+                tracks.insert(t);
+            }
+            for lane in doc.lanes(&tracks)? {
+                let row = moves.range((lane[0], 0)..(lane[0] + 1, 0));
+                let mut blocks = BTreeMap::<i64, BTreeSet<usize>>::new();
+                for (&(_, c), &by) in row.filter(|m| *m.1 != 0) {
+                    blocks.entry(by).or_default().insert(c);
+                }
+                let clips = &doc.tracks[lane[0]].clips;
+                let first = |b: &BTreeSet<usize>| b.iter().map(|&c| clips[c].start).min();
+                let mut blocks = blocks.into_values().collect::<Vec<_>>();
+                blocks.sort_by_key(first);
+                for block in blocks {
+                    doc.cover(&lane, &block, &BTreeSet::new())?;
+                }
+            }
+            Ok(())
+        })
+    }
+    /// Move whole clips by this many frames, earlier or later.
+    pub fn nudge_clips(&mut self, clips: &Clips, by: i64) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        self.displace(&whole.into_iter().map(|c| (c, by)).collect())
+    }
+    /// Move everything in a range, cutting clips at its ends. Returns where
+    /// the range is now.
+    pub fn shift_range(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        range: Range<u64>,
+        by: i64,
+    ) -> Result<Range<u64>> {
+        let to = |at: u64| at.checked_add_signed(by).ok_or("shift leaves the session");
+        let moved = to(range.start)?..to(range.end)?;
+        self.staged(|doc| {
+            doc.separate_range(tracks, range.clone())?;
+            let mut inside = BTreeMap::new();
+            for t in doc.lanes(tracks)?.into_iter().flatten() {
+                for (c, clip) in doc.tracks[t].clips.iter().enumerate() {
+                    if range.start <= clip.start && clip.end() <= range.end {
+                        inside.insert((t, c), by);
+                    }
+                }
+            }
+            if inside.is_empty() {
+                return Err("select clips to shift".into());
+            }
+            doc.displace(&inside)
+        })?;
+        Ok(moved)
+    }
+    /// Move a selection as a block, up against a neighbour or a position.
+    pub fn snap_clips(&mut self, clips: &Clips, to: Snap) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        let span = self.clip_range(&whole)?;
+        let all = match to {
+            Snap::Start(at) => Some(between(span.start, at)?),
+            Snap::End(at) => Some(between(span.end, at)?),
+            Snap::Sync(at) => {
+                let mut sync = None;
+                for &c in &whole {
+                    let clip = self.clip(c)?;
+                    if clip.start == span.start {
+                        sync = sync.or(clip.sync_point());
+                    }
+                }
+                Some(between(sync.unwrap_or(span.start), at)?)
+            }
+            Snap::Previous | Snap::Next => None,
+        };
+        let mut moves = BTreeMap::new();
+        let mut held = BTreeMap::new();
+        for lane in self.lanes(&whole.iter().map(|c| c.0).collect())? {
+            let own = whole.iter().filter(|c| c.0 == lane[0]);
+            let own = own.map(|c| c.1).collect::<BTreeSet<_>>();
+            let row = &self.tracks[lane[0]];
+            let by = if let Some(by) = all {
+                by
+            } else {
+                let own = own.iter().map(|&c| (lane[0], c)).collect();
+                let span = self.clip_range(&own)?;
+                let rest = row.clips.iter().enumerate();
+                let rest = rest.filter(|(c, _)| !own.contains(&(lane[0], *c)));
+                let rest = rest.map(|(_, c)| c.span());
+                if to == Snap::Previous {
+                    let near = rest.filter(|s| s.start < span.start);
+                    let near = near.max_by_key(|s| (s.start, s.end));
+                    let near = near.ok_or_else(|| format!("no earlier clip on {}", row.name))?;
+                    between(span.start, near.end)?
+                } else {
+                    let near = rest.map(|s| s.start).filter(|s| *s > span.start).min();
+                    let near = near.ok_or_else(|| format!("no later clip on {}", row.name))?;
+                    between(span.end, near)?
+                }
+            };
+            for t in lane {
+                for &c in &own {
+                    if let Some(key) = self.tracks[t].clips[c].outer()
+                        && *held.entry(key).or_insert(by) != by
+                    {
+                        return Err("the tracks of the clip group would move apart".into());
+                    }
+                    moves.insert((t, c), by);
+                }
+            }
+        }
+        self.displace(&moves)
+    }
+    /// Move each clip to the nearest line of the grid, by its sync point if it
+    /// has one.
+    pub fn quantize_clips(&mut self, clips: &Clips, grid: Grid) -> Result<()> {
+        if grid == Grid::Slip {
+            return Err("choose a grid value first".into());
+        }
+        let score = Score::compile(self)?;
+        let mut moves = BTreeMap::new();
+        for (object, members) in self.objects(clips)? {
+            let mut at = self.clip_range(&members)?.start;
+            if matches!(object, Object::Clip(..)) {
+                for &c in &members {
+                    at = self.clip(c)?.sync_point().unwrap_or(at);
+                }
+            }
+            let by = between(at, score.snap(at, self.sample_rate, grid))?;
+            moves.extend(members.into_iter().map(|c| (c, by)));
+        }
+        self.displace(&moves)
+    }
+
+    /// Lay copies of a range behind it, in place of what plays there. With
+    /// `shuffle` later clips make room. Returns the range of the copies.
+    pub fn repeat_range(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        range: Range<u64>,
+        times: u32,
+        shuffle: bool,
+    ) -> Result<Range<u64>> {
+        if range.is_empty() || times == 0 {
+            return Err("select a range and repeat it at least once".into());
+        }
+        let length = range.end - range.start;
+        let end = length.checked_mul(times.into());
+        let end = end.and_then(|n| range.end.checked_add(n));
+        let after = range.end..end.ok_or("repeats exceed the timeline")?;
+        self.staged(|doc| {
+            let mut copies = Vec::new();
+            for t in doc.lanes(tracks)?.into_iter().flatten() {
+                copies.push((t, doc.copy_range(t, range.clone())?));
+            }
+            let count = copies.iter().map(|c| c.1.len() as u64).sum::<u64>();
+            if count == 0 {
+                return Err("select clips to repeat".into());
+            }
+            if count.saturating_mul(times.into()) > MAX_COPIES {
+                return Err("too many repeats".into());
+            }
+            if shuffle {
+                doc.make_room(tracks, after.start, after.end - after.start)?;
+            } else {
+                doc.clear_range(tracks, after.clone(), false)?;
+            }
+            let mut numbers = Numbers::new(doc);
+            for n in 0..u64::from(times) {
+                let mut pass = copies.clone();
+                numbers.renew(pass.iter_mut().flat_map(|c| &mut c.1))?;
+                for (t, clips) in pass {
+                    doc.tracks[t].clips.extend(clips.into_iter().map(|mut c| {
+                        c.start += after.start + n * length;
+                        c
+                    }));
+                }
+            }
+            Ok(after)
+        })
+    }
+    /// Silence a range. With `shuffle` it is new time, and everything from its
+    /// start on moves later. Returns whether anything changed.
+    pub fn insert_silence(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        range: Range<u64>,
+        shuffle: bool,
+    ) -> Result<bool> {
+        if !shuffle {
+            return self.clear_range(tracks, range, false);
+        }
+        if range.is_empty() {
+            return Err("select a range first".into());
+        }
+        self.staged(|doc| doc.make_room(tracks, range.start, range.end - range.start))
+    }
+}

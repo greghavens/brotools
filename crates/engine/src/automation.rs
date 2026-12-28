@@ -13,8 +13,11 @@ pub struct GainPoint {
     pub step: bool,
 }
 
-pub(super) fn valid(points: &[GainPoint]) -> bool {
-    points.iter().all(|p| (0.0..=4.0).contains(&p.gain))
+/// Loudest point of tracks and sends.
+pub(super) const MAX_GAIN: f32 = 4.;
+
+pub(super) fn valid(points: &[GainPoint], most: f32) -> bool {
+    points.iter().all(|p| (0.0..=most).contains(&p.gain))
         && points.windows(2).all(|w| w[0].frame < w[1].frame)
 }
 

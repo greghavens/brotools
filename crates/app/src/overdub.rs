@@ -35,14 +35,15 @@ struct Run {
     until: u64,
     last: u64,
     settled: bool,
-    /// Frame of the gap it began after, zero for the first. Estimates may
-    /// have been spared since.
+    /// Frames of the first and last gap since the run before, zero for the
+    /// first run. Estimates between and after them may have been spared.
+    after: u64,
     began: u64,
     /// Frame of the gap that ended it.
     gap: u64,
 }
 impl Run {
-    fn new(frame: u64, began: u64) -> Self {
+    fn new(frame: u64, [after, began]: [u64; 2]) -> Self {
         Self {
             first: vec![],
             latest: vec![],
@@ -51,6 +52,7 @@ impl Run {
             until: frame,
             last: frame,
             settled: false,
+            after,
             began,
             gap: u64::MAX,
         }
@@ -90,10 +92,9 @@ impl Run {
     /// The first gap at or after `start`. One soon after it may have moved the
     /// take to this run.
     fn gap(&self, start: i64) -> u64 {
-        match self.began > 0 && self.began as i64 > start {
-            true => self.began,
-            false => self.gap,
-        }
+        let before = [self.after, self.began];
+        let inside = before.into_iter().find(|g| *g > 0 && *g as i64 > start);
+        inside.unwrap_or(self.gap)
     }
     /// Nanoseconds each frame gains on the nominal rate, and the estimate for
     /// frame zero that follows. Needs a few seconds of audio.
@@ -130,8 +131,8 @@ fn choose(runs: &[Run], slack: u64, ends: impl Fn(i64) -> (i64, i64)) -> Option<
 /// Estimates on their way from one stream's callback to whoever reads the
 /// clock. The callback never waits and never decides what they mean.
 struct Anchors {
-    /// Frame, nanoseconds, and the stamp of the gap before it.
-    slots: Box<[[AtomicU64; 3]]>,
+    /// Frame, nanoseconds, the stamp of the gap before it, and `latest`.
+    slots: Box<[[AtomicU64; 4]]>,
     noted: AtomicUsize,
     read: AtomicUsize,
     /// The stamp of the latest gap, which is its frame and then its number.
@@ -170,8 +171,10 @@ impl Anchors {
         }
         // A gap reported from here on is a new one.
         let stamp = self.missed.fetch_or(1, AcqRel) >> 1;
+        // Loaded after the stamp, this includes every report the stamp does.
+        let latest = self.latest.load(Acquire);
         let slot = &self.slots[noted % self.slots.len()];
-        for (part, value) in slot.iter().zip([frame, nanos as u64, stamp]) {
+        for (part, value) in slot.iter().zip([frame, nanos as u64, stamp, latest]) {
             part.store(value, Relaxed);
         }
         Some(noted + 1)
@@ -204,20 +207,20 @@ impl Anchors {
         let mut known = self.known.load(Relaxed);
         for n in self.read.load(Relaxed)..noted {
             let slot = &self.slots[n % self.slots.len()];
-            let [frame, nanos, stamp] = [0, 1, 2].map(|i| slot[i].load(Relaxed));
-            let mut began = 0;
+            let [frame, nanos, stamp, latest] = [0, 1, 2, 3].map(|i| slot[i].load(Relaxed));
+            let mut gaps = [0; 2];
             if stamp != known
                 && let Some(run) = runs.last_mut()
             {
-                began = (stamp >> COUNT).max(run.last);
-                run.gap = run.gap.min(began);
+                gaps = [stamp >> COUNT, latest].map(|g| g.max(run.last));
+                run.gap = run.gap.min(gaps[0]);
                 run.settled = true;
             }
             if stamp != known || runs.is_empty() {
                 if runs.len() == MOST {
                     runs.pop();
                 }
-                runs.push(Run::new(frame, began));
+                runs.push(Run::new(frame, gaps));
             }
             known = stamp;
             if let Some(run) = runs.last_mut() {
@@ -355,9 +358,12 @@ impl Clock {
     pub fn missed_input(&self, frame: u64) {
         self.input.miss(frame);
     }
-    /// The output ran dry after what it was given so far.
+    /// The output ran dry after what it was given so far. Once it has failed,
+    /// that no longer proves anything was heard.
     pub fn missed_output(&self) {
-        self.output.miss(self.played.load(Relaxed));
+        if !self.lost() {
+            self.output.miss(self.played.load(Relaxed));
+        }
     }
     /// A gap lies in the first `heard` timeline frames, or among the captured
     /// frames `read`, which start where the take needs them to.
@@ -982,6 +988,55 @@ mod tests {
         assert!(!clock.cut(384_016) && clock.cut(384_017));
         // The first still ends what can be corrected.
         assert!(clock.view(|v| v.output[0].gap == 384_000));
+    }
+    #[test]
+    fn a_report_after_the_loss_proves_nothing_heard() {
+        let clock = Clock::new(48000, 0, false);
+        let at = |frames: u64| clock.base + Duration::from_secs_f64(frames as f64 / 48000.);
+        let ahead = Duration::from_secs_f64(16. / 48000.);
+        for n in 0..24_000 {
+            clock.playing(16, at(n * 16), ahead);
+        }
+        clock.missed_output();
+        clock.playing(16, at(388_800), ahead);
+        clock.lose(at(388_808));
+        assert_eq!(clock.span(), 384_000);
+        clock.missed_output();
+        clock.playing(16, at(388_832), ahead);
+        assert_eq!(clock.span(), 384_000);
+        assert!(clock.cut(384_016));
+    }
+    #[test]
+    fn a_gap_joined_after_a_short_pass_leaves_it_in_place() {
+        let mut clock = Clock::new(48000, 0, false);
+        clock.output = Anchors::new(8);
+        clock.plan(2400);
+        let at = |ms| clock.base + Duration::from_millis(ms);
+        let ahead = Duration::from_millis(10);
+        for n in 0..30 {
+            clock.captured(n * 480, at(n * 10), Duration::ZERO);
+        }
+        (0..4).for_each(|n| clock.playing(480, at(n * 10), ahead));
+        clock.missed_output();
+        clock.playing(480, at(90), ahead);
+        clock.missed_output();
+        clock.follow();
+        clock.playing(480, at(190), ahead);
+        clock.lose(at(195));
+        assert_eq!((clock.span(), clock.lead()), (2400, Some(480)));
+        // The first gap still lies inside the pass.
+        assert!(clock.broken(2400, 0..0) && !clock.broken(1920, 0..0));
+    }
+    #[test]
+    fn both_ends_of_a_joined_gap_count() {
+        // Frames 100 to 200 follow a first gap and end at a second one.
+        let mut run = Run::new(200, [100, 200]);
+        assert_eq!(
+            [50, 100, 150, 200].map(|start| run.gap(start)),
+            [100, 200, 200, u64::MAX]
+        );
+        run.gap = 900;
+        assert_eq!(run.gap(200), 900);
     }
     #[test]
     fn a_gap_waits_through_any_number_of_reports() {

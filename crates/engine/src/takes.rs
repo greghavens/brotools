@@ -61,6 +61,9 @@ impl Session {
 
     /// Branch current clips without making another recording or copying samples.
     pub fn duplicate_take(&mut self, index: usize) -> Result<()> {
+        self.staged(|doc| doc.branch_take(index))
+    }
+    fn branch_take(&mut self, index: usize) -> Result<()> {
         validate(&self.tracks)?;
         let source = self.tracks.get(index).ok_or("unknown source track")?;
         if source.routing.auxiliary || source.midi.is_some() {
@@ -91,18 +94,24 @@ impl Session {
             side: 0,
         });
         self.tracks[index].take = Some(origin);
-        let mut copies = Vec::new();
+        let mut copies = Vec::<Track>::new();
         for track in &self.tracks {
             if let Some(take) = track.take
                 && (take.group, take.lane) == (group, origin.lane)
             {
                 let mut copy = track.clone();
-                copy.name = format!("{} · Take {lane}", track.name);
+                // Key inputs find their source by name, so no two may match.
+                let name = format!("{} · Take {lane}", track.name);
+                let taken = |n: &str| self.tracks.iter().chain(&copies).any(|t| t.name == n);
+                let more = (2..).map(|n| format!("{name} ({n})"));
+                let mut names = std::iter::once(name.clone()).chain(more);
+                copy.name = names.find(|n| !taken(n)).ok_or("track name limit")?;
                 copy.mute = true;
                 copy.take = Some(Take { lane, ..take });
                 copies.push(copy);
             }
         }
+        self.renew_groups(copies.iter_mut().flat_map(|t| &mut t.clips))?;
         self.tracks.extend(copies);
         Ok(())
     }
@@ -135,6 +144,9 @@ impl Session {
             let mut replacement = Vec::new();
             let mut tail = Vec::new();
             for clip in &main.clips {
+                if clip.overlaps(&range) {
+                    clip.editable()?;
+                }
                 if let Some(before) = portion(clip, 0..range.start)? {
                     replacement.push(before);
                 }
@@ -144,7 +156,10 @@ impl Session {
             }
             let kept = replacement.len();
             for clip in &track.clips {
-                if let Some(piece) = portion(clip, range.clone())? {
+                if let Some(mut piece) = portion(clip, range.clone())? {
+                    // Groups of the alternate take stay with it.
+                    piece.props.groups.clear();
+                    piece.props.ungrouped.clear();
                     replacement.push(piece);
                 }
             }

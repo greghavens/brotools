@@ -369,27 +369,65 @@ fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Resu
     Ok(peaks)
 }
 
+/// Cut one clip in two. Its groups are still to be parted.
+fn halve(clips: &mut Vec<Clip>, index: usize, at: u64) -> Result<()> {
+    let left = clips.get_mut(index).ok_or("invalid clip")?;
+    left.editable()?;
+    let delta = at
+        .checked_sub(left.start)
+        .filter(|&n| n > 0 && n < left.frames)
+        .ok_or("place the cursor inside the clip")?;
+    let mut right = left.clone();
+    right.start = at;
+    right.offset = right.offset.checked_add(delta).ok_or("offset overflow")?;
+    right.frames -= delta;
+    left.frames = delta;
+    clips.insert(index + 1, right);
+    Ok(())
+}
+
 impl Session {
+    /// Cut these clips at one position, clip groups and loops as a whole.
+    pub fn separate_clips(&mut self, clips: &Clips, at: u64) -> Result<()> {
+        let (whole, keys) = self.cut_along(clips, at)?;
+        self.staged(|doc| {
+            let mut numbers = groups::Numbers::new(doc);
+            let mut found = false;
+            // From the back, as each cut adds a clip behind it.
+            for &(t, c) in whole.iter().rev() {
+                if doc.tracks[t].clips[c].holds(at) {
+                    halve(&mut doc.tracks[t].clips, c, at)?;
+                    found = true;
+                }
+            }
+            if !found {
+                return Err("place the cursor inside the clip".into());
+            }
+            for track in &mut doc.tracks {
+                groups::part_groups(&mut track.clips, at, true, &mut numbers, Some(&keys))?;
+            }
+            Ok(())
+        })
+    }
+    /// Cut one clip on one track. For a stereo pair repeat this on the other
+    /// side of a copy, or use `separate_clips`.
     pub fn split(&mut self, track: usize, index: usize, at: u64) -> Result<()> {
-        let clips = &mut self.tracks.get_mut(track).ok_or("invalid track")?.clips;
-        let left = clips.get_mut(index).ok_or("invalid clip")?;
-        let delta = at
-            .checked_sub(left.start)
-            .filter(|&n| n > 0 && n < left.frames)
-            .ok_or("place the cursor inside the clip")?;
-        let mut right = left.clone();
-        right.start = at;
-        right.offset = right.offset.checked_add(delta).ok_or("offset overflow")?;
-        right.frames -= delta;
-        left.frames = delta;
-        clips.insert(index + 1, right);
+        let mut numbers = groups::Numbers::new(self);
+        let other = self.linked([track]).into_iter().find(|t| *t != track);
+        let mut clips = self.tracks.get(track).ok_or("invalid track")?.clips.clone();
+        halve(&mut clips, index, at)?;
+        let keys = clips[index].group_keys().collect();
+        groups::part_groups(&mut clips, at, true, &mut numbers, Some(&keys))?;
+        if let Some(other) = other {
+            groups::match_groups(&mut clips, &self.tracks[other].clips);
+        }
+        self.tracks[track].clips = clips;
         Ok(())
     }
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
         let root = parent(to).canonicalize()?;
         let mut session = self.clone();
-        let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
-        for (media, _) in clips.flat_map(|c| c.files_mut()) {
+        for (media, _) in assets::references(&mut session) {
             let full = parent(from).join(&*media).canonicalize()?;
             *media = portable_path(&full, &root);
         }
@@ -409,8 +447,7 @@ impl Session {
         let dest = std::path::absolute(parent(to))?;
         let mut copy = self.clone();
         if root != dest {
-            let clips = copy.tracks.iter_mut().flat_map(|t| &mut t.clips);
-            for (media, _) in clips.flat_map(|c| c.files_mut()) {
+            for (media, _) in assets::references(&mut copy) {
                 if media.is_relative() {
                     *media = root.join(&*media);
                 }
@@ -487,9 +524,7 @@ impl History {
     fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
-            .flat_map(|session| &session.tracks)
-            .flat_map(|track| &track.clips)
-            .flat_map(|clip| clip.files().map(|f| f.0))
+            .flat_map(|session| assets::sources(session).map(|f| f.0))
     }
 
     /// A missing take may still be required by the document or an undo step.
@@ -597,8 +632,10 @@ impl Session {
 impl Track {
     /// Remove one whole interval and ripple subsequent audio references left.
     /// Refuse overlaps because removing shared time would cut a second region.
+    /// Locked clips and what follows them stay where they are.
     pub fn shuffle_delete(&mut self, index: usize) -> Result<()> {
         let clip = self.clips.get(index).ok_or("choose an audio clip")?;
+        clip.editable()?;
         let start = clip.start;
         let length = clip.frames;
         let end = start
@@ -616,12 +653,14 @@ impl Track {
                 return Err("shuffle delete requires a clip without overlaps".into());
             }
         }
-        self.clips.remove(index);
-        for other in &mut self.clips {
-            if other.start >= end {
-                other.start -= length;
-            }
-        }
+        let mut clips = self.clips.clone();
+        clips.remove(index);
+        let stop = ranges::stop(&clips, end);
+        groups::close_groups(&mut clips, &(start..end), |c| {
+            c.start >= end && c.start < stop
+        })?;
+        ranges::shove(&mut clips, end, stop, |start| Some(start - length))?;
+        self.clips = clips;
         Ok(())
     }
 }

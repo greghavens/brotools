@@ -1,0 +1,16 @@
+#!/bin/sh
+# Start the app. The computer's own libraries always win, because its sound and
+# graphics drivers are built for them. A bundled folder only fills a gap, and is
+# used whole when any of its libraries is missing.
+here=$(dirname "$(readlink -f "$0")")
+known=$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null)
+for folder in "$here"/usr/fallback/*; do
+  for lib in "$folder"/*; do
+    case $known in
+      *"${lib##*/} (libc6,x86-64"*) ;;
+      *) LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$folder; break ;;
+    esac
+  done
+done
+[ -z "$LD_LIBRARY_PATH" ] || export LD_LIBRARY_PATH
+exec "$here/usr/bin/brotools" "$@"

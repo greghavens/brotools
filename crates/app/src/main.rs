@@ -43,6 +43,10 @@ fn main() -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
+        [command] if command == "--version" || command == "-V" => {
+            println!("Bro Tools {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         [command] if command == "devices" => devices(),
         [command, files @ ..] if command == "inspect-wav" && !files.is_empty() => {
             let paths = files.iter().map(PathBuf::from).collect::<Vec<_>>();

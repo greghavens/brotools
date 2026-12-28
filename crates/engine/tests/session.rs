@@ -2035,6 +2035,64 @@ fn sides_that_differ_stay_apart() -> Result<()> {
     Ok(())
 }
 #[test]
+fn joining_keeps_sends_and_identities() -> Result<()> {
+    let (_dir, path, mut plain) = linked()?;
+    let mut echo = plain.tracks.remove(0);
+    echo.name = "Echo".into();
+    for t in &mut plain.tracks {
+        t.routing.output = None;
+        t.routing.sends = vec![brotools_engine::Send {
+            bus: "Echo".into(),
+            gain: 1.,
+            ..Default::default()
+        }];
+    }
+    plain.tracks.push(echo);
+    let render = |doc: &Session| -> Result<Vec<[f32; 2]>> {
+        let mut out = vec![[0.; 2]; 3500];
+        let mut p = doc.prepare(&path)?;
+        p.play();
+        out.chunks_mut(333).for_each(|b| p.render(b));
+        Ok(out)
+    };
+    let mut doc = plain.clone();
+    doc.join_sides();
+    assert_eq!(doc.tracks.len(), 2);
+    let (a, b) = (render(&plain)?, render(&doc)?);
+    for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
+        assert!((a - b).abs() < 1e-6, "{a} {b}");
+    }
+    // Ahead of the balance each side would reach both sides of the bus.
+    let early: [fn(&mut brotools_engine::Send); 2] = [
+        |s| s.pre_fader = true,
+        |s| {
+            s.pan = Some(brotools_engine::Pan {
+                left: 0.,
+                right: None,
+                center: -3.,
+            })
+        },
+    ];
+    for change in early {
+        let mut doc = plain.clone();
+        doc.tracks[..2]
+            .iter_mut()
+            .for_each(|t| change(&mut t.routing.sends[0]));
+        let same = doc.clone();
+        doc.join_sides();
+        assert_eq!(doc, same);
+    }
+    // Two identities for one file.
+    let mut doc = plain.clone();
+    doc.tracks[1].clips[0].media = doc.tracks[0].clips[0].media.clone();
+    doc.tracks[0].clips[0].sha256 = None;
+    doc.tracks[1].clips[0].sha256 = Some("0".repeat(64));
+    let same = doc.clone();
+    doc.join_sides();
+    assert_eq!(doc, same);
+    Ok(())
+}
+#[test]
 fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
     use brotools_engine::Track;
     let base = Session {

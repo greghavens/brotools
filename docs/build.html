@@ -73,6 +73,14 @@ cargo run --release --locked</code></pre>
 <p>The native executable is <code>target/release/brotools</code> or <code>target\release\brotools.exe</code> on Windows.</p>
 <h2 id="mac-app">Mac app</h2>
 <p>Run <code>packaging/macos/bundle.sh</code> on a Mac to produce <code>Bro Tools.app</code>.</p>
+<h2 id="packages">Packages</h2>
+<p>Each script writes one file to <code>target/dist</code>.</p>
+<ul>
+  <li><p><strong>Linux:</strong> <code>packaging/linux/build.sh</code> builds the AppImage. It needs Podman or Docker.</p></li>
+  <li><p><strong>macOS:</strong> <code>packaging/macos/dmg.sh</code> builds the DMG. Add both Mac targets with <code>rustup</code> first, and install <code>jq</code>.</p></li>
+  <li><p><strong>Windows:</strong> <code>packaging/windows/build.sh</code> builds the installer. Run it in Git Bash with <code>jq</code> installed and <code>ISCC</code> set to the path of Inno Setup 6's <code>ISCC.exe</code>.</p></li>
+</ul>
+<p>To release, set the new version in <code>crates/app/Cargo.toml</code> and <code>Cargo.lock</code>, then push a tag such as <code>v1.2.3</code> for version 1.2.3. GitHub builds and tests all three and publishes them only when every one passes. Run the <strong>Release packages</strong> workflow by hand to build them without publishing.</p>
 <nav class="next" aria-label="More documentation"><a rel="prev" href="command-line.html"><span>Previous</span>Command line</a></nav>
     </main>
     <nav class="toc" aria-label="On this page">
@@ -80,6 +88,7 @@ cargo run --release --locked</code></pre>
       <a href="#get-the-source">Get the source</a>
       <a href="#build-and-run">Build and run</a>
       <a href="#mac-app">Mac app</a>
+      <a href="#packages">Packages</a>
     </nav>
   </div>
   <footer class="foot">

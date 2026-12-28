@@ -3,7 +3,7 @@ use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Track,
     automation::{Curve, Lane, Lanes, Trim},
     pan::place,
-    plugins::{self, Controls, MAX_TAIL, Pad, Plan, Rack},
+    plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -168,18 +168,19 @@ impl Graph {
             .map(|t| Plan::new(&t.inserts, &t.name, rate, &mut key_count))
             .collect::<Result<Vec<_>>>()?;
         let processed = plans.iter().any(|p| p.active);
-        let build = || {
+        let build = |arrive: &[usize]| {
             let mut keys = 0;
             let built = tracks
                 .iter()
-                .map(|t| Rack::build(&t.inserts, rate, &mut keys));
+                .zip(arrive)
+                .map(|(t, &late)| Rack::build(&t.inserts, rate, &mut keys, late));
             let (racks, live): (Vec<_>, Vec<_>) = built.unzip();
             (racks, Controls::new(live))
         };
         let direct = !processed && tracks.iter().all(|t| t.routing.direct() && t.pan.is_none());
         if !capture && direct {
             // Nothing here is processed, so this only lists absent controls.
-            return Ok((None, build().1));
+            return Ok((None, build(&vec![0; tracks.len()]).1));
         }
         let mut names = BTreeMap::new();
         for (i, t) in tracks
@@ -298,6 +299,10 @@ impl Graph {
             if node.master.is_some() {
                 frames += (latency - late[i]) as f64;
             }
+            if plans[i].fed {
+                // Notes wait as long as the audio beside them.
+                frames += (tracks[i].inserts.len() * late[i]) as f64;
+            }
             let lanes = node.edges.iter().flat_map(|e| [&e.level, &e.path]);
             let lanes = lanes.chain([&node.path]).filter(|l| !l.is_empty());
             frames += (lanes.count() * 2 * late[i]) as f64;
@@ -308,7 +313,7 @@ impl Graph {
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
         plugins::check_storage(lines + frames * size_of::<Frame>() as f64)?;
-        let (racks, controls) = build();
+        let (racks, controls) = build(&arrive);
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
             if !node.auxiliary {
                 node.entry = Pad::new(arrive[i]);
@@ -343,6 +348,15 @@ impl Graph {
             }),
             controls,
         ))
+    }
+    /// Notes of each strip and the beats of the session.
+    pub fn attach(&mut self, notes: &[Cues], beats: &Cues) {
+        for (rack, notes) in self.racks.iter_mut().zip(notes) {
+            rack.attach(notes, beats);
+        }
+    }
+    pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
+        self.racks[strip].load(files);
     }
     /// Seconds of sound after the last source, limited for endless settings.
     pub fn tail(&mut self) -> f64 {
@@ -441,7 +455,7 @@ impl Graph {
             }
         }
         for &i in order.iter() {
-            racks[i].run(&mut buffers[i][..out.len()], keys);
+            racks[i].run(&mut buffers[i][..out.len()], keys, timeline.start);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
             if *metered {
