@@ -3,12 +3,12 @@
 use super::container::{Block, Container};
 use brotools_engine::Result;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Part {
     Bytes(Vec<u8>),
     Node(Node),
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Node {
     pub kind: u16,
     version: u16,
