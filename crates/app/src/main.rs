@@ -437,6 +437,11 @@ fn stream<T: SizedSample + FromSample<f32>>(
             renderer.render(out, info.timestamp(), Instant::now())
         },
         move |error| {
+            if let Some(clock) = &clock
+                && error.kind() == cpal::ErrorKind::Xrun
+            {
+                clock.missed_output();
+            }
             if !errors
                 .notices
                 .recoverable(error.kind(), errors.position.load(Relaxed))
