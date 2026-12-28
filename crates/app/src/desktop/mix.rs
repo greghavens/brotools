@@ -70,7 +70,7 @@ fn understood(text: &str) -> Option<f32> {
 pub(super) struct Meter {
     /// Ahead of the fader, then behind it.
     pub level: [[f32; 2]; 2],
-    clipped: bool,
+    pub clipped: bool,
     /// The loudest moment behind the fader since the lights were put out.
     peak: f32,
 }
@@ -187,7 +187,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
             self.commit_pending_mix();
         }
     }

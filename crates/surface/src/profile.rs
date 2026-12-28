@@ -1,6 +1,10 @@
 //! Devices as data. A profile names a protocol and the ways a device departs
 //! from it, in a TOML file anybody can edit.
-use crate::Button;
+use crate::{
+    Button, Control, Map,
+    codec::{MOST_STRIPS, STRIPS},
+    generic, osc,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
@@ -14,6 +18,12 @@ const MOST_UNITS: u8 = 16;
 pub enum Protocol {
     MackieControl,
     Hui,
+    /// Digidesign Command|8 over its own USB port.
+    Command8,
+    /// Any controller, message by message, from `controls`.
+    Midi,
+    /// Tablets and network mixers, address by address, from `osc`.
+    Osc,
 }
 
 /// Set by evidence only.
@@ -40,22 +50,37 @@ pub struct Profile {
     #[serde(default)]
     pub note: String,
     pub protocol: Protocol,
-    /// Groups of eight strips, each with its own pair of MIDI ports.
+    /// Groups of strips, each with its own pair of ports.
     pub units: u8,
+    /// Strips of a unit. Only for `midi` and `osc`; the others have eight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strips: Option<u8>,
     /// Which unit from the left has the master fader, transport and counter.
     /// The others are extenders. Every HUI unit has its own.
     #[serde(default)]
     pub main: u8,
     /// Whether the faders feel a hand. Without this a fader counts as held
-    /// while it moves.
+    /// while it moves, and one with a motor only when it moves away from where
+    /// it was sent.
     #[serde(default = "yes")]
     pub touch: bool,
+    /// Whether the faders move by themselves. Without this a fader changes
+    /// nothing until it meets the value on the screen.
+    #[serde(default = "yes")]
+    pub motor: bool,
     /// Draw meters in the text display, on units that have no other.
     #[serde(default)]
     pub lcd_meters: bool,
     /// What a button does instead of what the protocol calls it.
     #[serde(default)]
     pub remap: BTreeMap<Button, Button>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc: Option<Map>,
+    /// Accept MIDI Machine Control. Only for `midi`.
+    #[serde(default)]
+    pub mmc: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<Control>,
 }
 fn yes() -> bool {
     true
@@ -75,7 +100,58 @@ impl Profile {
         if self.main >= self.units {
             return Err("the main unit is not one of the units".into());
         }
-        Ok(())
+        if self
+            .strips
+            .is_some_and(|n| !(1..=MOST_STRIPS as u8).contains(&n))
+        {
+            return Err(format!("strips must be from 1 to {MOST_STRIPS}"));
+        }
+        let (midi, network) = (
+            self.protocol == Protocol::Midi,
+            self.protocol == Protocol::Osc,
+        );
+        if self.strips.is_some() && !midi && !network {
+            return Err("this protocol has eight strips a unit".into());
+        }
+        if (self.mmc || !self.controls.is_empty()) && !midi {
+            return Err("controls and mmc need the midi protocol".into());
+        }
+        if self.osc.is_some() != network {
+            return Err("the osc protocol and an osc table need each other".into());
+        }
+        if let Some(map) = &self.osc {
+            osc::check(map, self.width())?;
+        }
+        generic::check(&self.controls, self.width())
+    }
+    pub(crate) fn width(&self) -> usize {
+        self.strips.map_or(STRIPS, usize::from)
+    }
+    /// An empty profile for controls the user teaches with [`crate::Learn`].
+    pub fn learned(name: &str, strips: u8) -> Self {
+        Self {
+            schema: SCHEMA,
+            name: name.into(),
+            status: Status::Unverified,
+            note: String::new(),
+            protocol: Protocol::Midi,
+            units: 1,
+            strips: Some(strips),
+            main: 0,
+            touch: false,
+            motor: false,
+            lcd_meters: false,
+            remap: BTreeMap::new(),
+            osc: None,
+            mmc: false,
+            controls: vec![],
+        }
+    }
+    /// Adds a control in place of whatever did this or used its message.
+    pub fn teach(&mut self, control: Control) {
+        self.controls
+            .retain(|c| c.does != control.does && !c.overlaps(&control));
+        self.controls.push(control);
     }
     /// Reads a profile. Errors name the line.
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -100,7 +176,7 @@ impl Profile {
     }
 }
 
-/// Profiles for devices with documented Mackie Control or HUI support. Save a
+/// Profiles for devices whose protocol is documented. Save a
 /// copy to edit one.
 pub fn built_in() -> Vec<Profile> {
     // The test below reads every one of them.
@@ -131,6 +207,11 @@ const FILES: &[&str] = &[
     include_str!("../profiles/avid-s3.toml"),
     include_str!("../profiles/avid-dock.toml"),
     include_str!("../profiles/v-control-pro.toml"),
+    include_str!("../profiles/digidesign-command-8.toml"),
+    include_str!("../profiles/digidesign-command-8-midi.toml"),
+    include_str!("../profiles/digidesign-003-midi.toml"),
+    include_str!("../profiles/osc-tablet.toml"),
+    include_str!("../profiles/behringer-x32-osc.toml"),
 ];
 
 #[cfg(test)]

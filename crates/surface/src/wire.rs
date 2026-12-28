@@ -11,6 +11,9 @@ pub(crate) enum Message<'a> {
     Sysex(&'a [u8]),
     /// The sender has just been switched on.
     Reset,
+    /// The rest of a message was lost, after its status and perhaps its first
+    /// data byte. It may have been a release.
+    Cut(u8, Option<u8>),
 }
 
 /// Follows running status, tolerates realtime bytes anywhere, and drops
@@ -18,10 +21,18 @@ pub(crate) enum Message<'a> {
 #[derive(Default)]
 pub(crate) struct Parser {
     status: u8,
+    /// The status has just been sent and has no data yet.
+    bare: bool,
     first: Option<u8>,
     sysex: Option<Vec<u8>>,
 }
 impl Parser {
+    fn cut(&mut self, each: &mut impl FnMut(Message)) {
+        let first = self.first.take();
+        if std::mem::take(&mut self.bare) || first.is_some() {
+            each(Message::Cut(self.status, first));
+        }
+    }
     pub fn feed(&mut self, byte: u8, each: &mut impl FnMut(Message)) {
         match byte {
             0xff => {
@@ -34,15 +45,17 @@ impl Parser {
                 if let Some(body) = self.sysex.take().filter(|b| b.len() <= LONGEST) {
                     each(Message::Sysex(&body));
                 }
-                self.first = None;
+                self.cut(each);
             }
             0x80.. => {
+                self.cut(each);
                 self.sysex = (byte == 0xf0).then(Vec::new);
                 // System messages cancel running status.
                 self.status = if byte < 0xf0 { byte } else { 0 };
-                self.first = None;
+                self.bare = byte < 0xf0;
             }
             _ => {
+                self.bare = false;
                 if let Some(body) = &mut self.sysex {
                     // One byte too many marks the message as unusable.
                     if body.len() <= LONGEST {
@@ -105,10 +118,15 @@ mod tests {
         // Data without status, a truncated note, a stray end, a cut sysex.
         assert_eq!(
             parse(&[5, 6, 0x90, 1, 0xb0, 7, 8, 0xf7, 0xf0, 1, 2, 0x80, 3, 4]),
-            ["Short(b0, 7, 8)", "Short(80, 3, 4)"]
+            ["Cut(90, Some(1))", "Short(b0, 7, 8)", "Short(80, 3, 4)"]
         );
         // System common ends running status, so its data is not a note.
         assert_eq!(parse(&[0x90, 1, 2, 0xf2, 3, 4, 5, 6]), ["Short(90, 1, 2)"]);
+        // Clock between a status and its data is no interruption.
+        assert_eq!(
+            parse(&[0x80, 0xf8, 0x90, 0xf8, 1, 2, 0x90, 0xf0]),
+            ["Cut(80, None)", "Short(90, 1, 2)", "Cut(90, None)"]
+        );
         assert_eq!(parse(&[0xf0, 1, 0xf8, 2, 0xf7]), ["Sysex([1, 2])"]);
         assert_eq!(parse(&[0x90, 1, 0xff, 2]), ["Reset"]);
     }
