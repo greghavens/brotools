@@ -214,10 +214,9 @@ fn describe_mixer(v: &Value) -> Option<String> {
         format!("{track}: the send to {bus} made a feedback loop and was left out")
     } else if let Some(key) = v["feedback_key"].as_str() {
         format!("{track}: the key input {key} made a feedback loop and was left out")
-    } else if let Some(bus) = v["feedback_output"].as_str() {
-        format!("{track}: muted, because its output {bus} made a feedback loop")
     } else {
-        return None;
+        let bus = v["feedback_output"].as_str()?;
+        format!("{track}: muted, because its output {bus} made a feedback loop")
     })
 }
 
