@@ -22,9 +22,9 @@ pub(super) struct Racks {
     /// Where the next change puts things, when that is known.
     pub plan: Option<Plan>,
     /// The operations counted when a held control and when timed listening
-    /// began. Each stays one step to undo.
+    /// in one window began. Each stays one step to undo.
     gesture: Option<u64>,
-    audition: Option<u64>,
+    audition: Option<(u64, u64)>,
     pub shelf: Shelf,
 }
 pub(super) enum Plan {
@@ -40,13 +40,18 @@ fn goes_on(began: Option<u64>, now: u64) -> bool {
 fn alike(a: &Insert, b: &Insert) -> bool {
     (&a.plugin, &a.compatibility, &a.params) == (&b.plugin, &b.compatibility, &b.params)
 }
+/// Whether undo leaves open which of several equal inserts this one is.
+fn unclear(insert: &Insert, old: &[Insert], new: &[Insert]) -> bool {
+    let twins = |all: &[Insert]| all.iter().filter(|i| *i == insert).count() > 1;
+    twins(old) || twins(new)
+}
 /// Where the inserts of a chain went, as far as it can be told.
 fn moved(old: &[Insert], new: &[Insert]) -> Vec<Option<usize>> {
     let mut free = vec![true; new.len()];
     let mut map = vec![None; old.len()];
     let rules: [&dyn Fn(usize, usize) -> bool; 3] = [
-        &|i, n| i == n && alike(&old[i], &new[n]),
-        &|i, n| alike(&old[i], &new[n]),
+        &|i, n| i == n && old[i] == new[n],
+        &|i, n| old[i] == new[n],
         &|i, n| i == n && !old[i].plugin.is_empty() && old[i].plugin == new[n].plugin,
     ];
     for rule in rules {
@@ -153,10 +158,10 @@ impl Racks {
     /// Windows and settings follow their inserts.
     pub fn follow(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
         (self.gesture, self.audition) = (None, None);
-        let (known, places) = match self.plan.take() {
-            Some(Plan::Chain(track, map)) => (Some((track, map)), places.to_vec()),
-            Some(Plan::Tracks(places)) => (None, places),
-            None => (None, places.to_vec()),
+        let (known, places, back) = match self.plan.take() {
+            Some(Plan::Chain(track, map)) => (Some((track, map)), places.to_vec(), false),
+            Some(Plan::Tracks(places)) => (None, places, true),
+            None => (None, places.to_vec(), false),
         };
         let chain = |doc: &'_ Session, t: usize| {
             let track = doc.tracks.get(t);
@@ -178,6 +183,10 @@ impl Racks {
                 return false;
             };
             rack.track = *track;
+            let old = was.get(rack.slot);
+            if back && old.is_some_and(|i| unclear(i, was, now)) {
+                (rack.question, rack.browser) = (None, None);
+            }
             match map.get(rack.slot) {
                 Some(Some(slot)) => rack.slot = *slot,
                 // Another plug-in took its place.
@@ -195,7 +204,9 @@ impl Racks {
             let (track, map, was, now) = all.get(t)?.as_ref()?;
             let slot = map.get(i).copied().flatten()?;
             // Undo can bring back settings from before a file was loaded.
-            let same = planned == Some(t) || alike(was.get(i)?, now.get(slot)?);
+            let old = was.get(i)?;
+            let same = alike(old, now.get(slot)?) && !(back && unclear(old, was, now));
+            let same = planned == Some(t) || same;
             same.then_some((*track, slot))
         });
         let target = |id: &u64| self.open.iter().any(|r| r.id == *id);
@@ -361,12 +372,9 @@ impl Studio {
     fn settle(&mut self, rack: &Rack, params: Params, timed: bool) -> Result<()> {
         self.commit_pending_mix();
         let now = self.history.revision();
-        let goes_on = timed && goes_on(self.rack.audition, now);
-        let began = if goes_on {
-            self.rack.audition
-        } else {
-            Some(now)
-        };
+        let began = self.rack.audition.filter(|a| timed && a.0 == rack.id);
+        let goes_on = goes_on(began.map(|a| a.1), now);
+        let began = began.filter(|_| goes_on).unwrap_or((rack.id, now));
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let insert = &doc.tracks[rack.track].inserts[rack.slot];
         let reshapes = spec(&insert.plugin).is_some_and(|s| presets::reshapes(s, insert, &params));
@@ -383,12 +391,15 @@ impl Studio {
             self.put_insert(rack.track, rack.slot, next, !goes_on);
             self.commit_pending_mix();
         }
-        self.rack.audition = began.filter(|_| timed);
+        self.rack.audition = timed.then_some(began);
         Ok(())
     }
     /// Every open plug-in window. Returns a key pressed in one of them.
     pub(super) fn plugin_windows(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
-        let busy = std::mem::take(&mut self.rack.held);
+        let busy = std::mem::take(&mut self.rack.held)
+            || self.surfaces.holding()
+            || self.mix_before.is_some()
+            || ctx.input(|i| i.pointer.primary_down());
         if let Some(doc) = &self.doc {
             self.rack.part(doc);
         }
@@ -427,6 +438,12 @@ impl Studio {
         };
         let insert = track.inserts.get(rack.slot).cloned();
         let session = self.session_folder();
+        if let Some(Question::Delete { preset, .. }) = &rack.question
+            && preset.foreign(session.as_deref())
+        {
+            // The session went elsewhere, and the file did not.
+            rack.question = None;
+        }
         let mut shelf = std::mem::take(&mut self.rack.shelf);
         let origin = insert
             .as_ref()
@@ -496,6 +513,10 @@ impl Studio {
         let (browsing, other) = look.browse(ctx, calm, busy || held);
         let key = key.or(other);
         self.rack.shelf = shelf;
+        let timed = rack.browser.as_ref().is_some_and(|b| b.step);
+        if !timed && self.rack.audition.is_some_and(|a| a.0 == rack.id) {
+            self.rack.audition = None;
+        }
         if every {
             // Alt-click on the close box closes them all.
             self.rack.open.clear();
@@ -614,7 +635,7 @@ impl Studio {
                 };
                 return Ok(true);
             }
-            Wish::Save if origin.preset.path.is_some() && !origin.preset.locked => {
+            Wish::Save if origin.file().is_some() => {
                 match shelf.save(s, &origin.preset, &now) {
                     Ok(saved) => origin = Shelf::start(s.id, saved),
                     // Another name keeps both.
@@ -662,8 +683,9 @@ impl Studio {
             }
             Wish::Delete => {
                 let Some(Question::Delete { preset, .. }) = &rack.question else {
+                    let preset = origin.file().ok_or("load these settings first")?;
                     rack.question = Some(Question::Delete {
-                        preset: origin.preset,
+                        preset: preset.clone(),
                         error: String::new(),
                     });
                     return Ok(true);
@@ -676,7 +698,10 @@ impl Studio {
                 }
                 rack.question = None;
             }
-            Wish::Lock(locked) => origin.preset = shelf.lock(s, &origin.preset, locked)?,
+            Wish::Lock(locked) => {
+                let preset = origin.file().ok_or("load these settings first")?;
+                origin.preset = shelf.lock(s, preset, locked)?;
+            }
             Wish::SetDefault => {
                 shelf.set_own(s.id, &now)?;
                 shelf.look_again();
@@ -920,7 +945,7 @@ impl Look<'_> {
         );
         icons::mark(ui, at(3., 240., 12., 12.), "dropdown-small", C::WHITE);
         window::choices(&press, |ui| {
-            let filed = preset.path.is_some();
+            let filed = origin.file().is_some();
             let mut item = |ui: &mut egui::Ui, on: bool, name: &str, keys: &str, asked: Wish| {
                 let button = egui::Button::new(name).shortcut_text(keys);
                 if ui.add_enabled(on, button).clicked() {
@@ -1136,7 +1161,9 @@ impl Look<'_> {
                 let hit = |key| i.modifiers.command && i.key_pressed(key);
                 i32::from(hit(egui::Key::ArrowDown)) - i32::from(hit(egui::Key::ArrowUp))
             });
-            if free && turn != 0 {
+            // Windows inside the main one all see the same keys.
+            let alone = free && !ui.ctx().embed_viewports();
+            if alone && turn != 0 {
                 // All folders together come first.
                 let at = browser.folder.as_ref();
                 let at = at.and_then(|f| folders.iter().position(|o| o == f));
@@ -1169,7 +1196,7 @@ impl Look<'_> {
                         let hit = |key| i.modifiers.is_none() && i.key_pressed(key);
                         (hit(egui::Key::ArrowUp), hit(egui::Key::ArrowDown))
                     });
-                    let moved = free && (up || down) && !ui.ctx().wants_keyboard_input();
+                    let moved = alone && (up || down) && !ui.ctx().wants_keyboard_input();
                     if moved && !list.is_empty() {
                         let last = list.len() - 1;
                         chosen = Some(match now {
@@ -1618,6 +1645,31 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn undo_tells_equal_processors_apart() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "comp", "gate"])?;
+        let app = &mut desk.studio;
+        app.change_chain(0, Change::Key(0, Some("Drums".into())))?;
+        app.rack.beside(0, 1);
+        app.rack.open[1].browser = Some(Browser {
+            folder: None,
+            step: true,
+            seconds: 5.,
+            since: 0.,
+        });
+        app.change_chain(0, Change::Swap(0, 1))?;
+        app.run(Action::Undo(false))?;
+        // The key tells which one is which.
+        let places = |app: &Studio| app.rack.open.iter().map(|r| r.slot).collect::<Vec<_>>();
+        assert_eq!(places(app), [0, 1]);
+        assert!(app.rack.open[1].browser.is_some());
+        app.change_chain(0, Change::Key(0, None))?;
+        app.change_chain(0, Change::Swap(0, 1))?;
+        app.run(Action::Undo(false))?;
+        // Nothing does here, so nothing goes on by itself.
+        assert!(app.rack.open.iter().all(|r| r.browser.is_none()));
+        Ok(())
+    }
+    #[test]
     fn a_question_names_the_file_it_deletes() -> Result<()> {
         let mut desk = Desk::new(&["comp"])?;
         let ratio = |r: f32| Params::from([("ratio".into(), r)]);
@@ -1651,10 +1703,19 @@ mod tests {
         }
         assert_eq!(desk.insert().params["ratio"], 4.);
         assert_eq!(desk.studio.history.done(), 1);
+        // It waits for a fader that is held in the mixer.
+        let before = desk.insert().clone();
+        for _ in 0..12 {
+            desk.studio.rack.held = true;
+            desk.studio.mix_before = desk.studio.doc.clone();
+            desk.frame(vec![]);
+        }
+        assert_eq!(*desk.insert(), before);
+        desk.studio.commit_pending_mix();
         // Another change in between ends the step.
         desk.studio.change_chain(0, Change::Swap(0, 1))?;
         desk.studio.change_chain(0, Change::Swap(0, 1))?;
-        for _ in 0..12 {
+        for _ in 0..5 {
             desk.frame(vec![]);
         }
         assert_eq!(desk.insert().params["ratio"], 6.);
