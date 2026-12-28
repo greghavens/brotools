@@ -350,6 +350,22 @@ fn a_finished_scan_without_inputs_is_not_repeated() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_menu_sets_what_the_key_turns() -> Result<()> {
+    let w = Window::new(mix::View::Edit)?;
+    let doc = w.studio.doc.as_ref().unwrap();
+    let mut arm = Arm::default();
+    assert_eq!(arm.any(), [false; 2]);
+    arm.press(doc, 0, None, Press::Record(Reach::One), true)?;
+    arm.press(doc, 1, None, Press::Record(Reach::One), true)?;
+    arm.press(doc, 1, None, Press::Input(Reach::One), true)?;
+    for (only, any) in [(true, true), (true, true), (false, false)] {
+        arm.set_input(only);
+        assert_eq!(arm.any(), [true, any]);
+        assert!([0, 1].iter().all(|&i| arm.lamp(i, None).input == only));
+    }
+    Ok(())
+}
+#[test]
 fn only_an_unknown_device_is_looked_for() -> Result<()> {
     let track = Window::new(mix::View::Edit)?
         .studio
