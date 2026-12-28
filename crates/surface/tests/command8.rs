@@ -168,6 +168,24 @@ fn everything_shown_uses_the_published_bytes() {
 }
 
 #[test]
+fn a_reset_lets_go_and_wakes_it_again() {
+    let state = tracks(1);
+    let mut s = ready(&state);
+    s.show(&state, ms(0));
+    s.output(0);
+    s.receive(0, &[0x90, 5, 0x40, 0xff], ms(1));
+    let touch = |held| Event::Touch { on: ONE, held };
+    let link = |up| Event::Link { unit: 0, up };
+    assert_eq!(s.events(), [touch(true), touch(false), link(false)]);
+    s.show(&state, ms(2));
+    assert_eq!(s.output(0), WAKE);
+    s.receive(0, &[0x90, 5, 0x40], ms(3));
+    assert_eq!(s.events(), [], "nothing counts before it answers");
+    s.receive(0, &WAKE, ms(4));
+    assert_eq!(s.events(), [link(true)]);
+}
+
+#[test]
 fn damaged_input_does_nothing() {
     let mut s = ready(&tracks(8));
     s.show(&tracks(8), ms(0));
