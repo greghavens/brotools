@@ -11,6 +11,8 @@ pub struct ModDelay {
     tone: [Cut; 2],
     open: [bool; 2],
     set: [[f64; 7]; 2],
+    /// Seconds the low pass rings on, to sixty decibels down.
+    settle: [f64; 2],
     phase: [f64; 2],
 }
 const LONGEST: f64 = 5.;
@@ -24,6 +26,7 @@ impl ModDelay {
             tone: Default::default(),
             open: [true; 2],
             set: [[0.; 7]; 2],
+            settle: [0.; 2],
             phase: [0.; 2],
         }
     }
@@ -37,6 +40,11 @@ impl Process for ModDelay {
             let delay = v(0) / 1000. * self.rate;
             self.open[ch] = b[2] >= 22_000.;
             self.tone[ch].design(false, v(2), 1, self.rate);
+            self.settle[ch] = if self.open[ch] {
+                0.
+            } else {
+                6.91 / (TAU * v(2))
+            };
             self.set[ch] = [
                 delay,
                 v(1) / 100.,
@@ -84,13 +92,16 @@ impl Process for ModDelay {
             if mix == 0. {
                 return 0.;
             }
+            if delay == 0. && feedback == 0. {
+                return self.settle[ch];
+            }
             // Repeats until sixty decibels down. Full feedback never ends.
             let repeats = match feedback.abs() {
                 0. => 1.,
                 f if f >= 1. => return f64::INFINITY,
                 f => 1. + (-3. / f.log10()).ceil(),
             };
-            delay * repeats / self.rate
+            (delay / self.rate + self.settle[ch]) * repeats
         };
         side(0).max(side(1))
     }
