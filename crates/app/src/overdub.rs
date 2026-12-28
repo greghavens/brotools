@@ -119,9 +119,11 @@ impl Clock {
             lost: AtomicU64::new(u64::MAX),
         }
     }
-    /// Frames to reserve for what is captured before playback is heard.
-    pub fn spare(&self) -> u64 {
-        5 * u64::from(self.rate) + self.delay
+    /// Frames to reserve beside a take of `total` for what is captured before
+    /// playback is heard, and for drift.
+    pub fn spare(&self, total: u64) -> u64 {
+        let drift = if self.independent { total / 500 } else { 0 };
+        5 * u64::from(self.rate) + self.delay + drift
     }
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64
@@ -175,9 +177,14 @@ impl Clock {
     /// Captured frames by the time `span` timeline frames were heard.
     pub fn captured_by(&self, span: u64) -> Option<u64> {
         let end = span.saturating_add_signed(self.lead()?);
-        let slip = self.warp().filter(Warp::plausible);
-        let slip = slip.map_or(0., |w| (w.step - 1.) * span as f64);
-        Some(end.saturating_add_signed(slip.round() as i64))
+        if !self.independent {
+            return Some(end);
+        }
+        // A corrected copy must reach the last frame, by an estimate that
+        // can still shift a little.
+        let warp = self.warp().filter(Warp::plausible);
+        let last = warp.map_or(0., |w| w.origin + span as f64 * w.step);
+        Some(end.max(last.ceil() as u64) + u64::from(self.rate / 200))
     }
     /// The output device failed. What it had not yet played was never heard.
     pub fn lose(&self, now: Instant) {
@@ -186,6 +193,11 @@ impl Clock {
     }
     pub fn lost(&self) -> bool {
         self.lost.load(Acquire) != u64::MAX
+    }
+    /// The failure cut short a take that would have ended after `total`.
+    pub fn cut(&self, total: u64) -> bool {
+        let moved = self.moved.load(Acquire).saturating_sub(self.delay);
+        self.lost() && self.span() < total.min(moved)
     }
     /// Frames heard before a pause, stop, seek or failure ended the take.
     pub fn span(&self) -> u64 {
@@ -376,7 +388,8 @@ mod tests {
         assert!((warp.step - fast / slow).abs() < 0.05e-6, "{warp:?}");
         let heard = 0.25 * fast + 100. * fast / slow;
         assert!((warp.origin - heard).abs() < 3., "{warp:?} {heard}");
-        let end = clock.captured_by(28_000_000).unwrap() as f64;
+        // Five milliseconds are spare.
+        let end = clock.captured_by(28_000_000).unwrap() as f64 - 240.;
         let wanted = heard + 28e6 * fast / slow;
         assert!((end - wanted).abs() < 5., "{end} {wanted}");
     }
