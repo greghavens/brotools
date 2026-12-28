@@ -216,6 +216,18 @@ impl Studio {
         }
     }
 
+    /// Names were typed that no clip has yet.
+    pub(super) fn renaming(&self) -> bool {
+        let Some(Dialog::Rename { left, named }) = &self.editing.dialog else {
+            return false;
+        };
+        let clip = |at: &(usize, usize)| self.doc.as_ref()?.tracks.get(at.0)?.clips.get(at.1);
+        let new = |(at, name): &((usize, usize), String)| {
+            clip(at).is_some_and(|clip| clip_view::name(clip) != *name)
+        };
+        left.iter().chain(named).any(new)
+    }
+
     pub(super) fn edit_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.editing.dialog.take() else {
             return;
