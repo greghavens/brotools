@@ -304,7 +304,7 @@ impl Clock {
             .note(frame, self.zero(frame, now, -nanos(latency)));
     }
     /// The next `count` frames will be heard `latency` after `now`.
-    fn playing(&self, count: usize, now: Instant, latency: Duration) {
+    pub fn playing(&self, count: usize, now: Instant, latency: Duration) {
         let frame = self.played.load(Relaxed);
         // Nothing a failed device still asks for belongs to the take.
         if frame & FAILED != 0 {
@@ -409,6 +409,12 @@ impl Clock {
             self.played.fetch_or(FAILED, AcqRel);
             self.lost.store(self.since(now) as u64, Release);
         }
+    }
+    /// Call before `playing` when the transport leaves its straight run.
+    pub fn moved(&self) {
+        let _ = self
+            .moved
+            .compare_exchange(u64::MAX, self.played(), Release, Relaxed);
     }
     pub fn lost(&self) -> bool {
         self.lost.load(Acquire) != u64::MAX
@@ -517,26 +523,6 @@ fn nanos(latency: Duration) -> i64 {
     latency.min(LATENCY).as_nanos() as i64
 }
 
-/// The output callback's end of an overdub.
-pub struct Tap {
-    pub clock: Arc<Clock>,
-    pub monitor: MonitorOut,
-}
-impl Tap {
-    pub fn begin(&mut self, count: usize, now: Instant, latency: Duration) {
-        self.clock.playing(count, now, latency);
-        self.monitor.begin(count);
-    }
-    /// Call before `begin` when the transport leaves its straight run.
-    pub fn moved(&self) {
-        let at = self.clock.played();
-        let _ = self
-            .clock
-            .moved
-            .compare_exchange(u64::MAX, at, Release, Relaxed);
-    }
-}
-
 /// Monitored inputs, mixed to stereo by the input callback.
 pub fn monitor(rate: u32) -> (MonitorIn, MonitorOut) {
     let (sender, queue) = RingBuffer::new(rate as usize);
@@ -552,54 +538,6 @@ pub fn monitor(rate: u32) -> (MonitorIn, MonitorOut) {
         flowing: false,
     };
     (sender, receiver)
-}
-/// Lets a running output callback take in a new monitor without waiting.
-pub fn socket() -> (Plug, Socket) {
-    let (sender, fresh) = RingBuffer::new(2);
-    let (spent, old) = RingBuffer::new(4);
-    let plug = Plug { sender, old };
-    let out = None;
-    (plug, Socket { fresh, spent, out })
-}
-pub struct Plug {
-    sender: Producer<MonitorOut>,
-    old: Consumer<MonitorOut>,
-}
-impl Plug {
-    /// What is sent here is heard from the next block on, in place of what was
-    /// plugged in before.
-    pub fn insert(&mut self, rate: u32) -> Result<MonitorIn> {
-        // The callback leaves its old ones here, as it must not free memory.
-        while self.old.pop().is_ok() {}
-        let (sender, out) = monitor(rate);
-        self.sender
-            .push(out)
-            .map_err(|_| "the output has stopped answering")?;
-        Ok(sender)
-    }
-}
-pub struct Socket {
-    fresh: Consumer<MonitorOut>,
-    spent: Producer<MonitorOut>,
-    out: Option<MonitorOut>,
-}
-impl Socket {
-    pub fn begin(&mut self, count: usize) {
-        if self.spent.slots() > 0
-            && let Ok(new) = self.fresh.pop()
-            && let Some(old) = self.out.replace(new)
-        {
-            let _ = self.spent.push(old);
-        }
-        if let Some(out) = &mut self.out {
-            out.begin(count);
-        }
-    }
-    pub fn mix(&mut self, out: &mut [Frame]) {
-        if let Some(live) = &mut self.out {
-            live.mix(out);
-        }
-    }
 }
 pub struct MonitorIn {
     queue: Producer<Frame>,
@@ -696,19 +634,14 @@ mod tests {
     #[test]
     fn plugin_delay_and_a_seek_bound_the_take() {
         let clock = Arc::new(Clock::new(48000, 100, false));
-        let (_, monitor) = monitor(48000);
-        let mut tap = Tap {
-            clock: clock.clone(),
-            monitor,
-        };
         clock.captured(0, clock.base, Duration::ZERO);
         assert_eq!(clock.lead(), None);
-        tap.begin(480, clock.base, Duration::from_millis(10));
+        clock.playing(480, clock.base, Duration::from_millis(10));
         assert_eq!(clock.lead(), Some(580));
         assert_eq!(clock.span(), u64::MAX);
-        tap.moved();
-        tap.begin(480, clock.base, Duration::from_millis(10));
-        tap.moved();
+        clock.moved();
+        clock.playing(480, clock.base, Duration::from_millis(10));
+        clock.moved();
         assert_eq!(clock.span(), 380);
     }
     #[test]
