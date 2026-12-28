@@ -16,46 +16,21 @@ pub(super) struct Floats {
     seen: Option<u64>,
 }
 
-/// Show a window of its own, or one inside the main window where the system
-/// has no others. Returns whether it stays open and a key meant for the session.
 fn float(
     ctx: &egui::Context,
     name: &str,
     size: egui::Vec2,
     least: egui::Vec2,
-    mut add: impl FnMut(&mut egui::Ui),
+    add: impl FnMut(&mut egui::Ui),
 ) -> (bool, Option<Action>) {
-    let builder = egui::ViewportBuilder::default()
-        .with_title(name)
-        .with_app_id("brotools")
-        .with_inner_size(size)
-        .with_min_inner_size(least)
-        .with_always_on_top();
-    let id = egui::ViewportId::from_hash_of(name);
-    ctx.show_viewport_immediate(id, builder, |ctx, class| {
-        if class == egui::ViewportClass::Embedded {
-            let mut open = true;
-            egui::Window::new(name)
-                .open(&mut open)
-                .default_size(size)
-                .min_size(least)
-                .show(ctx, |ui| add(ui));
-            return (open, None);
-        }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(LIST))
-            .show(ctx, |ui| add(ui));
-        ctx.input(|i| {
-            let key = if i.key_pressed(egui::Key::Space) {
-                Some(Action::Play)
-            } else if i.modifiers.command && i.key_pressed(egui::Key::Z) {
-                Some(Action::Undo(i.modifiers.shift))
-            } else {
-                None
-            };
-            (!i.viewport().close_requested(), key)
-        })
-    })
+    let id = egui::Id::new(name);
+    let shell = window::Shell {
+        id,
+        title: name,
+        size,
+        least,
+    };
+    window::show(ctx, &shell, add)
 }
 
 impl Studio {
@@ -63,7 +38,7 @@ impl Studio {
     /// whether Space was pressed in one of these windows then.
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         let mut act = None;
-        let mut keys = [None, None, None];
+        let mut keys = [None, None, None, None];
         if self.floats.transport {
             let size = vec2(317., 84.);
             (self.floats.transport, keys[0]) = float(ctx, "Transport", size, size, |ui| {
@@ -90,6 +65,7 @@ impl Studio {
                 },
             );
         }
+        keys[3] = self.plugin_windows(ctx, free);
         if !self.floats.undo {
             self.floats.seen = None;
             self.floats.steps.clear();
