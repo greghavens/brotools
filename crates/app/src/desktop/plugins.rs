@@ -40,8 +40,12 @@ enum Change {
 
 impl Studio {
     pub(super) fn open_rack(&mut self, track: usize) {
+        self.open_rack_at(track, 0);
+    }
+    pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
         self.rack = Some(Rack {
             track,
+            slot,
             ..Rack::default()
         });
     }
