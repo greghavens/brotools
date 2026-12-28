@@ -2,9 +2,9 @@
 //! rebuild the session until the take has its place in it.
 use super::*;
 use brotools_engine::{Clip, Track};
-use multitrack::{Armed, Inputs, Multitrack, TrackTake};
+use multitrack::{Armed, Gains, Inputs, Multitrack, TrackTake};
 use record::Passes;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 pub(super) const BUSY: &str = "stop recording first";
 /// The picture of a running take holds this many columns a second.
@@ -62,7 +62,7 @@ impl Live {
             }
             let gains = heard(track, lane.stereo, solo.hides(lane.track, track));
             take.monitor(n, gains);
-            meters.feed(lane.track, peaks, gains);
+            meters.feed(lane.track, [peaks, take.heard(n)]);
             let last = lane.loud.last().copied().unwrap_or_default();
             // A late frame leaves no hole in the picture.
             while (lane.loud.len() as u64) < column {
@@ -114,20 +114,34 @@ impl Live {
     }
 }
 
-/// Gains of the left and right input behind the fader, as far as monitoring
-/// without the strip's plug-ins can follow it.
-fn heard(track: &Track, stereo: bool, hidden: bool) -> [f32; 2] {
+/// The way from the inputs to the outputs behind the fader, as far as
+/// monitoring without the strip's plug-ins can follow it.
+fn heard(track: &Track, stereo: bool, hidden: bool) -> Gains {
     if track.mute || hidden || !track.gain.is_finite() {
-        return [0.; 2];
+        return Gains::default();
     }
-    let [left, right] = track.pan.map_or([[1., 0.], [0., 1.]], |p| p.spread());
-    let sides = match (stereo, track.pan) {
-        (true, _) => [left[0], right[1]],
-        (false, Some(_)) => left,
-        (false, None) => [1.; 2],
+    let through = match stereo {
+        true => [[1., 0.], [0., 1.]],
+        false => [[1.; 2], [0.; 2]],
     };
+    let mut sides = track.pan.map_or(through, |p| p.spread());
+    if !stereo {
+        sides[1] = [0.; 2];
+    }
     let b = track.balance.clamp(-1., 1.);
-    [sides[0] * (1. - b).min(1.), sides[1] * (1. + b).min(1.)].map(|g| g * track.gain)
+    let level = [(1. - b).min(1.), (1. + b).min(1.)].map(|g| g * track.gain);
+    sides.map(|side| [side[0] * level[0], side[1] * level[1]])
+}
+/// What plays during a take. The input stands in for the whole strip of each
+/// armed track, so nothing of that strip may sound or show a level.
+fn backing(doc: &Session, armed: &BTreeSet<usize>, range: Range<u64>) -> Result<Session> {
+    let mut rest = doc.clone();
+    rest.allow_locked(|d| d.clear_range(armed, range, false))?;
+    for &i in armed {
+        rest.tracks[i].inserts.clear();
+        rest.tracks[i].routing.sends.clear();
+    }
+    Ok(rest)
 }
 /// A name every system accepts for a file.
 fn plain(name: &str) -> String {
@@ -147,8 +161,21 @@ fn clips(take: &TrackTake, project: &Path) -> Result<Vec<Clip>> {
     let doc = take.session(project)?;
     Ok(doc.tracks.into_iter().flat_map(|t| t.clips).collect())
 }
+type New = [(usize, Vec<Clip>)];
+/// Which of these have every side of their track with them.
+fn whole(doc: &Session, new: &New) -> Vec<bool> {
+    let spans = |clips: &[Clip]| {
+        clips
+            .iter()
+            .map(|c| (c.start, c.frames))
+            .collect::<Vec<_>>()
+    };
+    let has = |i: usize, own: &[Clip]| new.iter().any(|(t, c)| *t == i && spans(c) == spans(own));
+    let whole = |(t, own): &(usize, Vec<Clip>)| doc.linked([*t]).into_iter().all(|i| has(i, own));
+    new.iter().map(whole).collect()
+}
 /// Put the new clips in, in place of what they cover.
-fn lay(doc: &mut Session, new: &[(usize, Vec<Clip>)]) {
+fn lay(doc: &mut Session, new: &New) -> Result<()> {
     let span = |c: &Clip| c.start..c.start.saturating_add(c.frames);
     // Clear first, as both sides of a stereo pair are cleared together.
     for (track, clips) in new {
@@ -166,12 +193,9 @@ fn lay(doc: &mut Session, new: &[(usize, Vec<Clip>)]) {
                 let other = span(c);
                 other.start < own.end && own.start < other.end
             });
-            tops.push(
-                under
-                    .map(|c| c.props.layer.saturating_add(1))
-                    .max()
-                    .unwrap_or(0),
-            );
+            let top = under.map(|c| c.props.layer).max();
+            let above = top.map_or(Some(0), |t| t.checked_add(1));
+            tops.push(above.ok_or("no layer is left above a locked clip")?);
         }
     }
     let new = new
@@ -182,6 +206,17 @@ fn lay(doc: &mut Session, new: &[(usize, Vec<Clip>)]) {
         clip.props.layer = top;
         doc.tracks[track].clips.push(clip);
     }
+    Ok(())
+}
+/// The keys that record at once, and stop a running take.
+pub(super) fn record_key(i: &mut egui::InputState) -> bool {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    [
+        (Modifiers::NONE, Key::F12),
+        (Modifiers::COMMAND, Key::Space),
+    ]
+    .into_iter()
+    .any(|(held, key)| i.consume_shortcut(&KeyboardShortcut::new(held, key)))
 }
 
 type Opened = (Multitrack, Option<Playback>, Arc<Control>);
@@ -228,6 +263,9 @@ impl Studio {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
+        if self.drafting() {
+            return Err("close the open editor before recording".into());
+        }
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
         let range = self.span.as_ref().map(tools::Span::range);
@@ -241,8 +279,7 @@ impl Studio {
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
         let end = passes.map_or(u64::MAX, |p| start + p.frames);
-        let mut rest = doc.clone();
-        rest.allow_locked(|d| d.clear_range(&tracks, start..end, false))?;
+        let rest = backing(&doc, &tracks, start..end)?;
         self.end_playback("Stopped");
         self.retiring = None;
         let player = self.player(&rest)?;
@@ -273,8 +310,7 @@ impl Studio {
     }
     /// The armed tracks with a new file for each, beside the session.
     fn armed(&self, doc: &Session) -> Result<Vec<Armed>> {
-        let tracks = (0..doc.tracks.len()).filter(|&i| self.arm.has(i));
-        let tracks = tracks.collect::<Vec<_>>();
+        let tracks = doc.linked((0..doc.tracks.len()).filter(|&i| self.arm.has(i)));
         if tracks.is_empty() {
             return Err("record-enable a track first".into());
         }
@@ -310,8 +346,37 @@ impl Studio {
         }
         Ok(out)
     }
+    /// Whether an editor holds a copy of something in the session.
+    fn drafting(&self) -> bool {
+        self.routes.is_some()
+            || self.locations.is_some()
+            || self.tempo.is_some()
+            || self.gain_editor.is_some()
+            || self.roll.is_some()
+            || self.synth.is_some()
+            || self.inspector.is_some()
+    }
+    /// The keys that end a take work ahead of any dialog.
+    pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
+        let Some(live) = &mut self.tape.live else {
+            return;
+        };
+        let typing = ctx.wants_keyboard_input();
+        let space =
+            |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        if ctx.input_mut(|i| record_key(i) || (!typing && space(i))) {
+            live.stop();
+        }
+    }
     /// Follows the running take and places it once its files are written.
     pub(super) fn poll_live(&mut self, ctx: &egui::Context) {
+        if self.tape.live.is_some() && self.drafting() {
+            // Its copy would lack the take, and undo it when applied.
+            (self.routes, self.locations, self.tempo) = (None, None, None);
+            (self.gain_editor, self.roll) = (None, None);
+            (self.synth, self.inspector) = (None, None);
+            self.status = format!("Error · {BUSY}");
+        }
         let (Some(live), Some(doc)) = (&mut self.tape.live, &self.doc) else {
             return;
         };
@@ -360,35 +425,52 @@ impl Studio {
     /// Says what became of the take. No audio is given up here.
     fn place_live(&mut self, (takes, errors): Written) -> String {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
-        let mut new = Vec::new();
         let mut kept = Vec::new();
+        let mut new = Vec::new();
+        let mut lost = Vec::new();
         for (take, clips) in takes {
             match clips {
                 Ok(clips) => {
                     new.push((take.track, clips));
                     kept.push(take);
                 }
-                Err(e) => trouble.push(format!("{e}. Audio kept at {}", take.path.display())),
-            }
-        }
-        if !new.is_empty()
-            && let Some(before) = self.doc.clone()
-        {
-            self.commit_pending_mix();
-            let mut next = before.clone();
-            lay(&mut next, &new);
-            match self.refresh(next, self.path.clone(), self.pool.clone()) {
-                Ok(()) => self.history.record(before),
                 Err(e) => {
-                    trouble.push(e.to_string());
-                    trouble.extend(kept.iter().map(|take| match take.recover() {
-                        Ok(path) => format!("Open {}", path.display()),
-                        Err(e) => format!("{e}. Audio kept at {}", take.path.display()),
-                    }));
-                    kept.clear();
+                    trouble.push(e);
+                    lost.push(take);
                 }
             }
         }
+        if let Some(before) = self.doc.clone() {
+            let whole = whole(&before, &new);
+            if whole.contains(&false) {
+                trouble.push("a stereo pair came back without its other side".into());
+            }
+            let mut stays = whole.iter();
+            new.retain(|_| stays.next() == Some(&true));
+            let mut stays = whole.iter();
+            lost.extend(kept.extract_if(.., |_| stays.next() == Some(&false)));
+            if !new.is_empty() {
+                self.commit_pending_mix();
+                let mut next = before.clone();
+                let placed = lay(&mut next, &new)
+                    .and_then(|()| self.refresh(next, self.path.clone(), self.pool.clone()));
+                match placed {
+                    Ok(()) => self.history.record(before),
+                    Err(e) => {
+                        trouble.push(e.to_string());
+                        lost.append(&mut kept);
+                    }
+                }
+            }
+        }
+        trouble.extend(lost.iter().map(|take| match take.recover() {
+            Ok(path) => format!("Open {}", path.display()),
+            Err(e) => format!(
+                "{e}. Audio kept at {}, recorded from {}",
+                take.path.display(),
+                clock(take.start, take.rate)
+            ),
+        }));
         let mut notes = Vec::new();
         for take in &kept {
             if take.partial {
