@@ -697,6 +697,7 @@ impl Studio {
                     Session::stems(&path, &files)?
                 };
                 let mut next = self.doc.clone().unwrap_or_else(|| Session {
+                    grouping: Default::default(),
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -2222,6 +2223,7 @@ impl Studio {
 }
 fn blank() -> Session {
     Session {
+        grouping: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -2666,6 +2668,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("next.brotools");
         Session {
+            grouping: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],
