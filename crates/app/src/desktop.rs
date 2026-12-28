@@ -365,6 +365,8 @@ enum Action {
     Bounce,
     Play,
     Stop,
+    /// Record at once, or stop the running take.
+    Record,
     Undo(bool),
     Split,
     DuplicateTake(usize),
@@ -605,15 +607,15 @@ impl Studio {
     fn run(&mut self, a: Action) -> Result<()> {
         if let Some(live) = &mut self.tape.live {
             return match a {
-                Action::Play | Action::Stop => {
+                Action::Play | Action::Stop | Action::Record => {
                     live.stop();
                     Ok(())
                 }
                 _ => Err(live::BUSY.into()),
             };
         }
-        if self.tape.ready && matches!(a, Action::Play) && (self.playback.is_none() || self.paused)
-        {
+        let idle = self.playback.is_none() || self.paused;
+        if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
             return self.record();
         }
         self.commit_pending_mix();
@@ -1209,18 +1211,8 @@ impl Studio {
                     return self.magnify(self.cursor, factor);
                 }
             }
-            if pressed(Modifiers::NONE, Key::F12) || pressed(all, Key::Space) {
-                let result = match &mut self.tape.live {
-                    Some(live) => {
-                        live.stop();
-                        Ok(())
-                    }
-                    None => self.record(),
-                };
-                if let Err(e) = result {
-                    self.status = format!("Error · {e}");
-                }
-                return;
+            if ctx.input_mut(live::record_key) {
+                return self.action(Action::Record);
             }
             for (held, key, action) in [
                 (all | Modifiers::ALT, Key::B, Action::Bounce),
@@ -2400,6 +2392,7 @@ impl eframe::App for Studio {
                 mix::View::Mix => mix::View::Edit,
             };
         }
+        self.stop_keys(ctx);
         self.poll_playback(ctx);
         self.poll_devices(ctx);
         if !self.confirm_close
@@ -2570,8 +2563,9 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.poll_recovery(ctx);
-        self.floats(ctx, free);
-        if self.surfaces(ctx, free) {
+        let mut stop = self.floats(ctx, free) && self.tape.live.is_some();
+        stop |= self.surfaces(ctx, free);
+        if stop {
             if let Some(live) = &mut self.tape.live {
                 live.stop();
             } else if let Err(e) = self.finish_take() {
