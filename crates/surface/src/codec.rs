@@ -16,8 +16,11 @@ pub(crate) enum Input {
     /// The unit is there but silent. Drive it anyway.
     Assumed,
     Down,
-    /// A release may have been lost, so everything is let go.
-    Release,
+    /// The release of a touch may have been lost. The motor stays off until
+    /// the fader is moved, touched or let go.
+    Doubt(usize),
+    /// The same for everything that is down.
+    DoubtAll,
     Touch(usize, bool),
     Fader(usize, f32),
     Pot(usize, i32),
