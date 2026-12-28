@@ -16,6 +16,7 @@ pub enum Action {
     Fader(u8),
     Master,
     Touch(u8),
+    TouchMaster,
     /// A pan knob with ends.
     Pan(u8),
     /// A knob without ends.
@@ -78,7 +79,7 @@ impl Control {
             | Action::Solo(n)
             | Action::Mute(n)
             | Action::Arm(n) => Some(n),
-            Action::Master | Action::Jog | Action::Button(_) => None,
+            Action::Master | Action::TouchMaster | Action::Jog | Action::Button(_) => None,
         }
     }
     /// Whether both would answer to the same message.
@@ -110,7 +111,12 @@ pub(crate) fn check(controls: &[Control], strips: usize) -> Result<(), String> {
         let turns = matches!(c.does, Action::Turn(_) | Action::Jog);
         let fits = match c.mode {
             Mode::Absolute => !turns,
-            Mode::Latch => is_button(c.does) && !matches!(c.does, Action::Touch(_)),
+            // A note has a release, which would count as a press.
+            Mode::Latch => {
+                is_button(c.does)
+                    && !matches!(c.does, Action::Touch(_) | Action::TouchMaster)
+                    && c.kind == Kind::Cc
+            }
             _ => turns && c.kind == Kind::Cc,
         };
         let wrong = if !(1..=16).contains(&c.channel) || c.number > 127 {
@@ -192,7 +198,13 @@ impl Generic {
                 }
                 return;
             }
-            Message::Reset => return,
+            Message::Reset => {
+                self.high.fill(None);
+                if std::mem::take(&mut self.up) {
+                    io.inputs.push(Input::Down);
+                }
+                return;
+            }
         };
         self.up(io);
         for (c, high) in self.controls.iter().zip(&mut self.high) {
@@ -223,6 +235,7 @@ impl Generic {
                 Action::Fader(_) => Some(Input::Fader(strip, at)),
                 Action::Master => Some(Input::Fader(MASTER, at)),
                 Action::Touch(_) => Some(Input::Touch(strip, down)),
+                Action::TouchMaster => Some(Input::Touch(MASTER, down)),
                 Action::Pan(_) => Some(Input::Knob(strip, at)),
                 Action::Turn(_) => Some(Input::Pot(strip, ticks(c.mode, raw.into()))),
                 Action::Jog => Some(Input::Jog(ticks(c.mode, raw.into()))),
@@ -261,6 +274,24 @@ impl Codec for Generic {
     fn ready(&self) -> bool {
         self.open
     }
+    fn feels(&self, fader: usize) -> bool {
+        let touch = |c: &Control| match c.does {
+            Action::Touch(n) => usize::from(n) == fader + 1,
+            Action::TouchMaster => fader == MASTER,
+            _ => false,
+        };
+        self.controls.iter().any(touch)
+    }
+    fn drives(&self, slot: Slot) -> bool {
+        let driven = |c: &Control| match (c.does, slot) {
+            (Action::Fader(n), Slot::Fader(i)) | (Action::Pan(n), Slot::Ring(i)) => {
+                usize::from(n) == i + 1
+            }
+            (Action::Master, Slot::Fader(i)) => i == MASTER,
+            _ => false,
+        };
+        self.controls.iter().any(|c| c.feedback && driven(c))
+    }
     fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
         for (i, c) in self.controls.iter().enumerate().filter(|(_, c)| c.feedback) {
             let strip = &face.strips[usize::from(c.strip().unwrap_or(1)) - 1];
@@ -273,13 +304,15 @@ impl Codec for Generic {
             let (slot, at) = match c.does {
                 Action::Fader(n) => (Slot::Fader(usize::from(n) - 1), strip.fader),
                 Action::Master => (Slot::Fader(MASTER), face.master),
-                Action::Pan(_) => (Slot::Control(i), pan(strip)),
+                Action::Pan(n) => (Slot::Ring(usize::from(n) - 1), pan(strip)),
                 Action::Select(_) => (Slot::Control(i), lit(strip.select)),
                 Action::Solo(_) => (Slot::Control(i), lit(strip.solo)),
                 Action::Mute(_) => (Slot::Control(i), lit(strip.mute)),
                 Action::Arm(_) => (Slot::Control(i), lit(strip.arm)),
                 Action::Button(button) => (Slot::Control(i), lit((face.lit)(button))),
-                Action::Touch(_) | Action::Turn(_) | Action::Jog => continue,
+                Action::Touch(_) | Action::TouchMaster | Action::Turn(_) | Action::Jog => {
+                    continue;
+                }
             };
             let Some(at) = at else { continue };
             let channel = c.channel - 1;
