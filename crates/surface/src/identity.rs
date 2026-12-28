@@ -12,6 +12,8 @@ pub(crate) struct Identity {
     expected: Vec<String>,
     /// Name and identifier. An identifier can be out of date.
     bound: BTreeMap<String, String>,
+    /// Identical units that nobody set up. They never replace a lost one.
+    spare: Vec<String>,
 }
 
 /// The system's name and the number from 1.
@@ -27,6 +29,7 @@ impl Identity {
         Self {
             expected: expected.map(str::to_owned).collect(),
             bound: BTreeMap::new(),
+            spare: vec![],
         }
     }
     fn owner(&self, id: &str) -> Option<&str> {
@@ -49,6 +52,20 @@ impl Identity {
         }
         names
     }
+    /// Looks at the ports while units are open. Once every unit of a name has
+    /// its port, the others of that name are spare.
+    pub fn observe(&mut self, listed: &Listed) {
+        self.spare.retain(|s| listed.iter().any(|(_, id)| id == s));
+        for (base, id) in listed {
+            let here = |id: &String| listed.iter().any(|(_, l)| l == id);
+            let twin = |n: &&String| split(n, listed).0 == base;
+            let mut twins = self.expected.iter().filter(twin);
+            let settled = twins.all(|n| self.bound.get(n).is_some_and(here));
+            if settled && self.owner(id).is_none() && !self.spare.contains(id) {
+                self.spare.push(id.clone());
+            }
+        }
+    }
     /// The position of a port in the list. Refuses to guess between identical
     /// units, because the wrong one would move the wrong tracks.
     pub fn find(&mut self, name: &str, listed: &Listed) -> Result<usize, String> {
@@ -62,7 +79,7 @@ impl Identity {
             .iter()
             .filter(same)
             .map(|(_, id)| id)
-            .filter(|id| self.owner(id).is_none())
+            .filter(|id| self.owner(id).is_none() && !self.spare.contains(id))
             .collect();
         if free.is_empty() {
             return Err(format!("{name} is not connected"));
@@ -90,6 +107,7 @@ impl Identity {
             let id = free[number - 1].clone();
             let at = known(&id).unwrap_or_default();
             self.bound.insert(name.to_owned(), id);
+            self.observe(listed);
             return Ok(at);
         }
         let at = if missing.len() == free.len() {
@@ -145,6 +163,22 @@ mod tests {
         let both = listed(&[("Desk", "30:0"), ("Desk", "31:0")]);
         assert_eq!(i.find("Desk #2", &both), Ok(1));
         assert_eq!(i.find("Desk", &both), Ok(0));
+        // A spare that was there all along is not the lost unit.
+        let mut i = Identity::new(["Desk #2"].into_iter());
+        assert_eq!(i.find("Desk #2", &both), Ok(1));
+        assert!(
+            i.find("Desk #2", &one)
+                .unwrap_err()
+                .contains("not connected")
+        );
+        let back = listed(&[("Desk", "30:0"), ("Desk", "32:0")]);
+        assert_eq!(i.find("Desk #2", &back), Ok(1));
+        // Nor is one that was plugged in later, while all was well.
+        let (mut i, mut all) = two();
+        all.push(("Desk".into(), "40:0".into()));
+        i.observe(&all);
+        all.remove(0);
+        assert!(i.find("Desk", &all).unwrap_err().contains("not connected"));
         // The same at the start.
         let mut i = Identity::new(["Desk", "Desk #2"].into_iter());
         assert!(i.find("Desk", &one).is_err());
