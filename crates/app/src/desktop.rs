@@ -515,8 +515,9 @@ impl Studio {
             }
         }
         if !current && self.tape.live.is_none() {
-            // The strip changed its kind of pan. Prepare again on the next play.
-            self.end_playback("Stopped to change the pan");
+            // The strip was built for another kind of pan, or as a silent take.
+            // Prepare again on the next play.
+            self.end_playback("Stopped to prepare the track again");
         }
     }
     fn travel(&mut self, done: usize) -> Result<()> {
