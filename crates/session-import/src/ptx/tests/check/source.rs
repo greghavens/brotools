@@ -1,0 +1,163 @@
+//! The session file, straight from its bytes.
+pub const ORIGIN: i64 = 1_000_000_000_000;
+pub const QUARTER: f64 = 960_000.;
+pub const MUSICAL: u64 = 1 << 62;
+pub type Span = (usize, usize);
+
+pub struct Source {
+    pub d: Vec<u8>,
+    pub top: Vec<(u16, Span)>,
+    pub rate: u32,
+    /// Tick, seconds until there and seconds of a quarter from there on.
+    pub tempo: Vec<(i64, f64, f64)>,
+}
+pub struct Clip {
+    pub offset: i64,
+    pub length: i64,
+    pub media: usize,
+}
+
+pub fn blocks(d: &[u8], (mut at, end): Span) -> Vec<(u16, Span)> {
+    let mut out = Vec::new();
+    while at < end {
+        if d[at] == 0x5a && at + 9 <= end {
+            let size = u32::from_le_bytes(d[at + 3..at + 7].try_into().unwrap()) as usize;
+            if d[at + 2] == 0 && size >= 2 && at + 7 + size <= end {
+                let kind = u16::from_le_bytes([d[at + 7], d[at + 8]]);
+                out.push((kind, (at + 9, at + 7 + size)));
+                at += 7 + size;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    out
+}
+impl Source {
+    pub fn new(raw: &[u8]) -> Self {
+        // The key of each page is a multiple of a step that depends on the seed.
+        let step = (0..=255u8)
+            .find(|s| s.wrapping_mul(11).wrapping_add(raw[19]) == 0)
+            .unwrap();
+        let mut d = raw.to_vec();
+        for (page, bytes) in d.chunks_mut(4096).enumerate() {
+            bytes
+                .iter_mut()
+                .for_each(|b| *b ^= step.wrapping_mul(page as u8));
+        }
+        let top = blocks(&d, (20, d.len()));
+        let mut out = Self {
+            d,
+            top,
+            rate: 0,
+            tempo: vec![],
+        };
+        out.rate = out.u32(out.top(0x1028).unwrap().0 + 2);
+        if let Some((a, z)) = out.top(0x2028) {
+            for at in (a..z).filter(|&n| out.d[n..z].starts_with(b"TMS\x01\0")) {
+                let tick = out.u64(at + 19) as i64 - ORIGIN;
+                let quarter = 60. / f64::from_bits(out.u64(at + 29));
+                let seconds = out
+                    .tempo
+                    .last()
+                    .map_or(0., |&(from, s, q)| s + (tick - from) as f64 / QUARTER * q);
+                // Whatever comes first also rules everything ahead of it.
+                let first = out.tempo.is_empty();
+                out.tempo
+                    .push((if first { 0 } else { tick }, seconds, quarter));
+            }
+        }
+        out
+    }
+    pub fn top(&self, kind: u16) -> Option<Span> {
+        self.top.iter().find(|b| b.0 == kind).map(|b| b.1)
+    }
+    pub fn kids(&self, span: Span, kind: u16) -> Vec<Span> {
+        let all = blocks(&self.d, span).into_iter();
+        all.filter(|b| b.0 == kind).map(|b| b.1).collect()
+    }
+    pub fn rows(&self, outer: u16, inner: u16) -> Vec<Span> {
+        self.top(outer)
+            .map_or(vec![], |span| self.kids(span, inner))
+    }
+    fn word<const N: usize>(&self, at: usize) -> [u8; N] {
+        self.d[at..at + N].try_into().unwrap()
+    }
+    pub fn u16(&self, at: usize) -> u16 {
+        u16::from_le_bytes(self.word(at))
+    }
+    pub fn u32(&self, at: usize) -> u32 {
+        u32::from_le_bytes(self.word(at))
+    }
+    pub fn i32(&self, at: usize) -> i32 {
+        self.u32(at) as i32
+    }
+    pub fn u64(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.word(at))
+    }
+    /// A text and the position behind it.
+    pub fn text(&self, at: usize) -> (String, usize) {
+        let end = at + 4 + self.u32(at) as usize;
+        (String::from_utf8_lossy(&self.d[at + 4..end]).into(), end)
+    }
+    pub fn little(&self, at: usize, size: usize) -> i64 {
+        let bytes = self.d[at..at + size].iter().rev();
+        bytes.fold(0, |n, &b| n << 8 | i64::from(b))
+    }
+    pub fn clip(&self, span: Span) -> Clip {
+        let core = self.kids(span, 0x2628)[0];
+        let (_, at) = self.text(core.0);
+        let (a, b) = (self.d[at + 1] >> 4, self.d[at + 2] >> 4);
+        let (a, b) = (usize::from(a), usize::from(b));
+        Clip {
+            offset: self.little(at + 5, a),
+            length: self.little(at + 5 + a, b),
+            media: self.u32(core.1) as usize,
+        }
+    }
+    /// Samples from the start of the session, before any rounding.
+    pub fn frame(&self, raw: u64) -> f64 {
+        if raw & MUSICAL == 0 {
+            return raw as f64;
+        }
+        let tick = (raw & !MUSICAL) as i64 - ORIGIN;
+        let past = self.tempo.iter().rposition(|t| t.0 <= tick).unwrap_or(0);
+        let (from, seconds, quarter) = self.tempo[past];
+        (seconds + (tick - from) as f64 / QUARTER * quarter) * f64::from(self.rate)
+    }
+    pub fn recordings(&self) -> Vec<String> {
+        let (a, _) = self.kids(self.top(0x1004).unwrap(), 0x103a)[0];
+        let mut at = a + 4;
+        let mut out = Vec::new();
+        for _ in 0..self.u32(a) {
+            let kind = self.d[at];
+            let (name, end) = self.text(at + 5);
+            at = end + 4;
+            if kind == 2 {
+                out.push(name);
+            }
+        }
+        out
+    }
+    /// Tick, length, key and velocity of every note, chunk by chunk.
+    pub fn notes(&self) -> Vec<Vec<(i64, i64, u8, u8)>> {
+        let Some((a, _)) = self.top(0x2000) else {
+            return vec![];
+        };
+        let mut at = a + 4;
+        let mut out = Vec::new();
+        for _ in 0..self.u32(a) {
+            let size = self.u32(at + 8) as usize;
+            let first = at + 12 + 15;
+            let row = |n: usize| {
+                let r = first + 35 * n;
+                let tick = (self.u64(r) & !MUSICAL) as i64 - ORIGIN;
+                let length = (self.u64(r + 9) & !MUSICAL) as i64;
+                (tick, length, self.d[r + 8], self.d[r + 17])
+            };
+            out.push((0..self.u32(first - 4) as usize).map(row).collect());
+            at += 12 + size;
+        }
+        out
+    }
+}
