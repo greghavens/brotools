@@ -1393,7 +1393,7 @@ impl Studio {
     /// Edit modes, grid value and tools, the way they sit above the tracks.
     fn edit_bar(&mut self, ui: &mut egui::Ui) {
         use brotools_engine::midi::Grid;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (mode, name, help, _) in tools::Mode::ALL {
                 let pick = ui.selectable_label(self.mode == mode, name);
                 if pick.on_hover_text(help).clicked() {
@@ -1460,24 +1460,28 @@ impl Studio {
                 }
             });
             let hz = self.doc.as_ref().map_or(48_000, |d| d.sample_rate);
-            if let Some(range) = self.span.as_ref().map(tools::Span::range)
-                && !range.is_empty()
+            // Always here, so a new selection never moves the tracks below it.
+            let range = self
+                .span
+                .as_ref()
+                .map_or(self.cursor..self.cursor, tools::Span::range);
+            ui.separator();
+            let parts = [
+                ("Start", range.start),
+                ("End", range.end),
+                ("Length", range.end - range.start),
+            ];
+            for (name, at) in parts {
+                ui.label(RichText::new(name).color(DIM));
+                ui.monospace(clock(at, hz));
+            }
+            let playing = self.playback.is_some() && !self.paused;
+            let button = egui::Button::new("Loop selection");
+            if ui
+                .add_enabled(!playing && !range.is_empty(), button)
+                .clicked()
             {
-                ui.separator();
-                let parts = [
-                    ("Start", range.start),
-                    ("End", range.end),
-                    ("Length", range.end - range.start),
-                ];
-                for (name, at) in parts {
-                    ui.label(RichText::new(name).color(DIM));
-                    ui.monospace(clock(at, hz));
-                }
-                let playing = self.playback.is_some() && !self.paused;
-                let button = egui::Button::new("Loop selection");
-                if ui.add_enabled(!playing, button).clicked() {
-                    self.cycle.recall(Some(range));
-                }
+                self.cycle.recall(Some(range));
             }
         });
     }
