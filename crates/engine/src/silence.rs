@@ -44,13 +44,26 @@ impl Naming {
 /// Silent stretches of one clip on the timeline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Silence {
-    /// Both sides of a stereo pair, or the one track.
-    pub tracks: Vec<usize>,
-    pub clip: usize,
-    pub spans: Vec<Range<u64>>,
+    tracks: Vec<usize>,
+    clip: usize,
+    spans: Vec<Range<u64>>,
     /// The stretch that was searched, and the clips as they were then.
     area: Range<u64>,
     seen: Vec<Clip>,
+}
+
+impl Silence {
+    /// Both sides of a stereo pair, or the one track.
+    pub fn tracks(&self) -> &[usize] {
+        &self.tracks
+    }
+    /// Place of the clip on each of them.
+    pub fn clip(&self) -> usize {
+        self.clip
+    }
+    pub fn spans(&self) -> &[Range<u64>] {
+        &self.spans
+    }
 }
 
 impl Session {
@@ -112,12 +125,12 @@ impl Session {
                     let first = (start + from as u64).saturating_add(head);
                     let last = (start + n as u64).saturating_sub(tail);
                     if first < last {
+                        count += 1;
+                        if count > MAX_COPIES {
+                            return Err("too many silences. Raise the minimum duration.".into());
+                        }
                         spans.push(first..last);
                     }
-                }
-                count += spans.len() as u64;
-                if count > MAX_COPIES {
-                    return Err("too many silences. Raise the minimum duration.".into());
                 }
                 let seen = lane.iter().map(|&t| self.tracks[t].clips[c].clone());
                 out.push(Silence {
@@ -153,7 +166,8 @@ impl Session {
         } in found
         {
             let same = |(&t, seen)| self.clip((t, *clip)).is_ok_and(|c| c == seen);
-            if !tracks.iter().zip(seen).all(same) {
+            let paired = self.linked([tracks[0]]).iter().eq(tracks);
+            if !paired || !tracks.iter().zip(seen).all(same) {
                 return Err("the clips have changed. Search for silence again.".into());
             }
             let whole = &seen[0];
