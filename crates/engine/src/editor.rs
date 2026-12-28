@@ -315,6 +315,12 @@ impl MediaPool {
         }
         Ok(tile)
     }
+    /// Whether a clip plays two channels of its own, once it is loaded.
+    pub(super) fn wide(&self, project: &Path, hz: u32, clip: &Clip) -> Result<bool> {
+        let key = (parent(project).join(&clip.media).canonicalize()?, hz);
+        let wide = self.files.get(&key).ok_or("unprepared media")?.wide;
+        Ok(wide || clip.right.is_some())
+    }
     /// Length of the recording behind a clip, once it is loaded.
     pub fn length(&self, project: &Path, hz: u32, clip: &Clip) -> Option<u64> {
         let length = |media| {
