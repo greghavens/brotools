@@ -567,6 +567,10 @@ impl Studio {
             self.meters.clear();
             self.heights.clear();
         }
+        let kept = |d: &Session| edits::same_tracks(d, &doc);
+        if self.path != path || !self.doc.as_ref().is_some_and(kept) {
+            self.editing.forget();
+        }
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
         match &self.doc {
@@ -658,6 +662,7 @@ impl Studio {
                     let doc = Session::load(&p)?;
                     self.refresh(doc, p.clone(), MediaPool::default())?;
                 }
+                self.editing = Default::default();
                 self.unsaved = unsaved;
                 self.rack = None;
                 // Tempo rounding alone does not warrant an interruption.
@@ -940,7 +945,7 @@ impl Studio {
                 let at = area.range.start;
                 let (audio, i) = if grouped {
                     let first = *area.tracks.first().ok_or("choose a clip")?;
-                    let audio = clipboard::Audio::range(doc, area.tracks, area.range)?;
+                    let audio = clipboard::Audio::members(doc, &area)?;
                     (audio, first)
                 } else {
                     (clipboard::Audio::copy(doc, i, j)?, i)
@@ -964,19 +969,21 @@ impl Studio {
                     Action::Duplicate => None,
                     _ => self.clipboard.as_ref(),
                 };
+                // A selected range is where the audio goes.
+                // Instruments and auxiliaries above it hold no audio.
+                let upper = |span: &tools::Span| {
+                    let audio = before.linked(span.tracks());
+                    audio.first().map_or(*span.tracks().start(), |i| *i)
+                };
+                let goal = match &self.span {
+                    Some(span) => Some((upper(span), span.range().start)),
+                    None => {
+                        let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
+                        chosen.map(|i| (i, self.cursor))
+                    }
+                };
                 if let Some(audio) = held.filter(|a| a.is_range()) {
-                    // Instruments and auxiliaries above it hold no audio.
-                    let upper = |span: &tools::Span| {
-                        let audio = before.linked(span.tracks());
-                        audio.first().map_or(*span.tracks().start(), |i| *i)
-                    };
-                    let (track, at) = match &self.span {
-                        Some(span) => (upper(span), span.range().start),
-                        None => {
-                            let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
-                            (chosen.ok_or("click the target lane first")?, self.cursor)
-                        }
-                    };
+                    let (track, at) = goal.ok_or("click the target lane first")?;
                     let span = edits::permit(self.allowed(), &mut next, |doc| {
                         audio.replace(doc, track, at)
                     })?;
@@ -998,15 +1005,11 @@ impl Studio {
                         .ok_or("timeline overflow")?;
                     audio.paste(&mut next, i, at)?
                 } else {
-                    let i = self
-                        .selection
-                        .map(|(i, _)| i)
-                        .or(self.paste_target)
-                        .ok_or("click the target lane first")?;
+                    let (i, at) = goal.ok_or("click the target lane first")?;
                     self.clipboard
                         .as_ref()
                         .ok_or("copy an audio clip first")?
-                        .paste(&mut next, i, self.cursor)?
+                        .paste(&mut next, i, at)?
                 };
                 let clip = &next.tracks[chosen.0].clips[chosen.1];
                 let end = clip
@@ -1027,6 +1030,11 @@ impl Studio {
                 let allow = self.allowed();
                 let members = clip_members(&next, source, j)?;
                 let original = next.tracks[source].clips[j].clone();
+                let muted = match &edit {
+                    Action::Edit(clip) => edits::mute_group(&mut next, (source, j), clip, allow)?,
+                    _ => false,
+                };
+                let members = if muted { vec![] } else { members };
                 for i in members {
                     match &edit {
                         Action::Edit(clip) => {
