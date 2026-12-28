@@ -620,6 +620,7 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
         name,
         gain: 1.,
         balance,
+        pan: None,
         mute: false,
         clips,
     }
