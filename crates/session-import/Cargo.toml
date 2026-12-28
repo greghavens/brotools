@@ -17,3 +17,7 @@ serde_json="1"
 
 tempfile="3"
 hound="3.5"
+
+# Volume and file index identity. The standard library exposes this on Unix only.
+[target.'cfg(windows)'.dependencies]
+same-file="1.0.6"
