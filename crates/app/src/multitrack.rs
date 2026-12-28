@@ -4,9 +4,8 @@
 use super::*;
 use brotools_engine::Reserved;
 use cpal::Sample;
-pub use listen::Gains;
-use listen::{Levels, Listen, Monitor};
-use overdub::{Clock, MonitorIn, Tap};
+use listen::Ear;
+use overdub::Clock;
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
@@ -59,11 +58,10 @@ pub struct Armed {
     pub inputs: Inputs,
     /// A new WAV file. A free name beside it is used if it appears meanwhile.
     pub path: PathBuf,
-    /// Zero leaves the input unheard.
-    pub monitor: Gains,
 }
 
-struct Shared {
+/// What one take shares between its callback, its writer and the desktop.
+pub struct Shared {
     passes: Option<Passes>,
     clock: Option<Arc<Clock>>,
     /// Captured frames after which the take is complete.
@@ -126,7 +124,10 @@ impl Shared {
         self.clock.as_ref().and_then(|c| c.lead()).unwrap_or(0)
     }
     /// The device reported trouble, which no longer matters after the end.
-    fn fault(&self, kind: cpal::ErrorKind) {
+    pub fn fault(&self, kind: cpal::ErrorKind) {
+        if self.stop.load(SeqCst) {
+            return;
+        }
         let frames = self.frames.load(Relaxed);
         // Even then, a gap would bend the measured drift.
         if let Some(clock) = &self.clock
@@ -166,24 +167,17 @@ impl Shared {
 }
 
 /// Everything the input callback owns.
-pub(crate) struct Capture {
+pub struct Capture {
     queue: Producer<f32>,
-    shared: Arc<Shared>,
+    pub shared: Arc<Shared>,
     /// Device channels in queue order, and the meter each one feeds.
     lanes: Vec<(usize, usize)>,
     peaks: Vec<f32>,
     channels: usize,
     seen: u64,
-    monitor: Option<Monitor>,
 }
 impl Capture {
-    fn new(
-        armed: &[Armed],
-        channels: usize,
-        shared: Arc<Shared>,
-        queue: Producer<f32>,
-        monitor: Option<Monitor>,
-    ) -> Self {
+    fn new(armed: &[Armed], channels: usize, shared: Arc<Shared>, queue: Producer<f32>) -> Self {
         let lanes = armed
             .iter()
             .enumerate()
@@ -199,7 +193,6 @@ impl Capture {
             lanes,
             channels,
             seen: 0,
-            monitor,
         }
     }
     pub(crate) fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
@@ -210,25 +203,20 @@ impl Capture {
             self.shared.failed.store(true, Release);
             return;
         }
-        if let Some(clock) = &self.shared.clock {
-            clock.captured(self.seen, now, latency);
-        }
-        self.seen += (data.len() / self.channels) as u64;
-        if let Some(monitor) = &mut self.monitor {
-            monitor.hear(data);
-        }
-        self.keep(data);
-    }
-    fn keep<T: SizedSample>(&mut self, data: &[T])
-    where
-        f32: FromSample<T>,
-    {
         // Either this sees the stop, or the writer sees and awaits the block.
         self.shared.busy.store(true, SeqCst);
-        if !self.shared.stop.load(SeqCst) {
+        if !self.over() {
+            if let Some(clock) = &self.shared.clock {
+                clock.captured(self.seen, now, latency);
+            }
+            self.seen += (data.len() / self.channels) as u64;
             self.commit(data);
         }
         self.shared.busy.store(false, SeqCst);
+    }
+    /// The take was asked to stop, so nothing more is added.
+    pub fn over(&self) -> bool {
+        self.shared.stop.load(SeqCst)
     }
     fn commit<T: SizedSample>(&mut self, data: &[T])
     where
@@ -631,14 +619,12 @@ pub struct Finished {
     pub errors: Vec<(usize, String)>,
 }
 
-/// What ties a take to the playback it runs with.
-type Duplex<'a> = (Arc<Clock>, &'a [Listen], MonitorIn);
-
 /// A running recording. Dropping it stops and still publishes the files.
 pub struct Multitrack {
     pub input_label: String,
     pub start: u64,
     pub rate: u32,
+    /// A stream of its own, which only a take without playback has.
     stream: Option<cpal::Stream>,
     writer: Option<thread::JoinHandle<(u64, Written)>>,
     shared: Arc<Shared>,
@@ -646,9 +632,9 @@ pub struct Multitrack {
     /// Where each file is written until it gets its name.
     spools: Vec<PathBuf>,
     playback: Option<Arc<Control>>,
-    levels: Option<Arc<Levels>>,
+    /// Set once the shared input that this take is recorded from has failed.
+    source: Option<Arc<AtomicBool>>,
     capacity: usize,
-    channels: usize,
 }
 impl Multitrack {
     /// Record with playback stopped. Nothing is monitored.
@@ -675,49 +661,42 @@ impl Multitrack {
         block: Option<u32>,
         passes: Option<Passes>,
     ) -> Result<Self> {
-        let take = Self::open(device, armed, rate, start, block, passes, None)?;
+        let take = Self::open(device, armed, rate, start, block, passes)?;
         take.begin()?;
         Ok(take)
     }
-    /// Record while `player` plays from `start`. Keep the playback open until
-    /// the take is finished. A pause, stop or seek through it ends the take.
-    /// With passes, first loop the player over the same range. The tracks in
-    /// `also` are heard if the device has their inputs, and not recorded.
+    /// Record from the open input while `player` plays from `start`. Keep the
+    /// playback until the take is finished. A pause, stop or seek through it
+    /// ends the take. With passes, first loop the player over the same range.
     pub fn overdub(
         armed: &[Armed],
-        also: &[Listen],
+        ear: &mut Ear,
+        out: &mut Out,
         mut player: Player,
         start: u64,
-        setup: &audio_io::Setup,
         passes: Option<Passes>,
     ) -> Result<(Self, Playback)> {
-        let (input, output) = audio_io::pair(setup)?;
-        let (rate, block) = (player.sample_rate(), setup.block);
-        let ids = (input.id()?.to_string(), output.id()?.to_string());
-        let independent = !audio_io::one_clock(&ids.0, &ids.1);
+        let rate = player.sample_rate();
+        let independent = !audio_io::one_clock(&ear.id, &out.id);
         player.seek(start);
         let clock = Arc::new(Clock::new(rate, player.latency() as u64, independent));
-        let (sender, monitor) = overdub::monitor(rate);
-        let duplex = Some((clock.clone(), also, sender));
-        let mut take = Self::open(&input, armed, rate, start, block, passes, duplex)?;
-        let playback = open_output(
-            player,
-            &output,
-            block,
-            setup.output_pick,
-            Some(Tap { clock, monitor }),
-        )?;
-        take.playback = Some(playback.ctrl.clone());
-        take.begin()?;
+        let tied = Some(clock.clone());
+        let (mut take, capture) =
+            Self::prepare(armed, ear.channels, rate, start, passes, tied.clone())?;
+        take.source = Some(ear.attach(capture)?);
         // Capture must already be running when the first note is heard.
         let since = Instant::now();
-        while take.frames() == 0 && !take.failed() && since.elapsed() < Duration::from_millis(500) {
+        let waits = |take: &Self| ear.runs() && take.frames() == 0 && !take.failed();
+        while waits(&take) && since.elapsed() < Duration::from_millis(500) {
             thread::sleep(Duration::from_millis(1));
         }
-        if let Err(e) = playback.start() {
-            return Err(take.abandon(&e.to_string()));
+        match out.play(player, tied) {
+            Ok(playback) => {
+                take.playback = Some(playback.ctrl.clone());
+                Ok((take, playback))
+            }
+            Err(e) => Err(take.abandon(&e.to_string())),
         }
-        Ok((take, playback))
     }
     /// Playback never started. Say where everything captured is kept.
     fn abandon(self, cause: &str) -> Box<dyn std::error::Error> {
@@ -736,17 +715,14 @@ impl Multitrack {
         start: u64,
         block: Option<u32>,
         passes: Option<Passes>,
-        duplex: Option<Duplex>,
     ) -> Result<Self> {
         let highest = armed.iter().flat_map(|a| a.inputs.list()).max();
-        let also = duplex.as_ref().map_or(&[][..], |d| d.1);
-        let wishes = also.iter().map(|l| l.inputs.highest());
-        let config = suit(device, rate, block, highest.or(Some(0)), wishes)?;
+        let config = suit(device, rate, block, highest.or(Some(0)), [])?;
         let name = device.description().map(|d| d.name().to_owned());
         let format = config.sample_format();
         let input_label = format!("{} · {format:?}", name.unwrap_or("Input".into()));
         let channels = usize::from(config.channels());
-        let (mut take, capture) = Self::prepare(armed, channels, rate, start, passes, duplex)?;
+        let (mut take, capture) = Self::prepare(armed, channels, rate, start, passes, None)?;
         let config = audio_io::stream_config(config, block);
         let stream = match format {
             SampleFormat::F32 => input::<f32>(device, config, capture)?,
@@ -767,7 +743,7 @@ impl Multitrack {
         rate: u32,
         start: u64,
         passes: Option<Passes>,
-        duplex: Option<Duplex>,
+        clock: Option<Arc<Clock>>,
     ) -> Result<(Self, Capture)> {
         if armed.is_empty() || armed.len() > 256 {
             return Err("arm between 1 and 256 tracks".into());
@@ -785,7 +761,7 @@ impl Multitrack {
         if let Some(p) = passes {
             let width = widths.clone().max().unwrap_or(1);
             // An overdub also holds what was captured before playback.
-            let spare = duplex.as_ref().map_or(0, |d| d.0.spare(p.total()));
+            let spare = clock.as_ref().map_or(0, |c| c.spare(p.total()));
             if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
                 return Err("choose passes fitting a single WAV recording".into());
             }
@@ -809,26 +785,11 @@ impl Multitrack {
         let width = files.iter().map(|f| usize::from(f.channels)).sum();
         let capacity = capacity(rate, width);
         let (sender, mut queue) = RingBuffer::new(capacity);
-        let (clock, link) = duplex.map(|d| (d.0, (d.1, d.2))).unzip();
         if let (Some(clock), Some(p)) = (&clock, passes) {
             clock.plan(p.total());
         }
         let shared = Arc::new(Shared::new(armed, rate, passes, clock));
-        // The armed ones first, all with their gains from the first block on.
-        let monitor = link.map(|(also, out)| {
-            let inputs = armed.iter().map(|a| a.inputs);
-            let inputs = inputs.chain(also.iter().map(|l| l.inputs));
-            let monitor = Monitor::new(&inputs.collect::<Vec<_>>(), channels, out);
-            for (n, a) in armed.iter().enumerate() {
-                monitor.levels().set(n, a.monitor);
-            }
-            for (n, l) in (armed.len()..).zip(also) {
-                monitor.levels().set(n, l.gains);
-            }
-            monitor
-        });
-        let levels = monitor.as_ref().map(Monitor::levels);
-        let capture = Capture::new(armed, channels, shared.clone(), sender, monitor);
+        let capture = Capture::new(armed, channels, shared.clone(), sender);
         let spools = files.iter().map(|f| f.temp.path().to_owned()).collect();
         let status = shared.clone();
         let writer = thread::Builder::new()
@@ -844,9 +805,8 @@ impl Multitrack {
             tracks: armed.iter().map(|a| a.track).collect(),
             spools,
             playback: None,
-            levels,
+            source: None,
             capacity,
-            channels,
         };
         Ok((take, capture))
     }
@@ -862,15 +822,6 @@ impl Multitrack {
             let peak = self.shared.peaks.get(2 * n + side);
             peak.map_or(0., |p| f32::from_bits(p.swap(0, Relaxed)))
         })
-    }
-    /// Whether the open device has these inputs.
-    pub fn reaches(&self, inputs: Inputs) -> bool {
-        usize::from(inputs.highest()) < self.channels
-    }
-    /// The inputs heard during an overdub: every armed track, then the others
-    /// it was given.
-    pub fn levels(&self) -> Option<&Levels> {
-        self.levels.as_deref()
     }
     /// Files that takes must not be named after, although they may be missing.
     /// Tell it before the take ends. Only the first call counts.
@@ -900,6 +851,11 @@ impl Multitrack {
     }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
+        // The device can fail just before it is told whom to tell.
+        let gone = self.source.as_ref().is_some_and(|s| s.load(Relaxed));
+        if gone && !self.shared.failed.load(Acquire) {
+            self.shared.fault(cpal::ErrorKind::DeviceNotAvailable);
+        }
         self.shared.failed.load(Acquire)
     }
     pub fn notices(&self) -> String {
@@ -923,6 +879,7 @@ impl Multitrack {
         self.shared.high_water.load(Relaxed) * 100 / self.capacity as u64
     }
     fn close(&mut self) -> Option<(u64, Written)> {
+        self.failed();
         drop(self.stream.take());
         self.shared.stop.store(true, SeqCst);
         let writer = self.writer.take()?;
