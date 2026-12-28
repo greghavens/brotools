@@ -7,6 +7,7 @@ mod devices;
 mod dialogs;
 mod floats;
 mod icons;
+mod live;
 mod locations;
 mod media;
 mod menus;
@@ -177,6 +178,7 @@ struct Studio {
     pool: MediaPool,
     peaks: Vec<Vec<Vec<WaveTile>>>,
     recording: Option<record::Recording>,
+    tape: live::Tape,
     playback: Option<Playback>,
     /// The open stream waits with its echoes intact.
     paused: bool,
@@ -489,7 +491,7 @@ impl Studio {
                 current &= play.mixer.set(i, &level);
             }
         }
-        if !current {
+        if !current && self.tape.live.is_none() {
             // The strip changed its kind of pan. Prepare again on the next play.
             self.end_playback("Stopped to change the pan");
         }
@@ -534,6 +536,9 @@ impl Studio {
         Ok(())
     }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         self.commit_pending_mix();
         // The plug-in window stays only while it still shows the same track.
         let name = |d: &Session, i: usize| Some((d.tracks.len(), d.tracks.get(i)?.name.clone()));
@@ -572,6 +577,7 @@ impl Studio {
             _ => {
                 self.solo.reset();
                 self.arm.reset();
+                self.tape.ready = false;
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
@@ -597,6 +603,19 @@ impl Studio {
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
+        if let Some(live) = &mut self.tape.live {
+            return match a {
+                Action::Play | Action::Stop => {
+                    live.stop();
+                    Ok(())
+                }
+                _ => Err(live::BUSY.into()),
+            };
+        }
+        if self.tape.ready && matches!(a, Action::Play) && (self.playback.is_none() || self.paused)
+        {
+            return self.record();
+        }
         self.commit_pending_mix();
         match a {
             Action::DuplicateTake(i) | Action::ChooseTake(i) | Action::CompTake(i) => {
@@ -831,18 +850,9 @@ impl Studio {
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
-                let mut p = doc.metered(&self.path, &mut self.pool)?;
-                self.meters.clear();
+                let mut p = self.player(&doc.clone())?;
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
-                let m = p.mixer();
-                for (i, t) in doc.tracks.iter().enumerate() {
-                    if self.solo.hides(i, t) {
-                        let mut muted = t.clone();
-                        muted.mute = true;
-                        m.set(i, &muted);
-                    }
-                }
                 self.retiring = None;
                 self.playback = Some(output(
                     p,
@@ -856,6 +866,7 @@ impl Studio {
                 self.playback_warning.clear();
             }
             Action::Stop => {
+                self.tape.ready = false;
                 self.end_playback("Stopped");
                 self.cursor = 0;
                 self.transport_status = "Stopped".into();
@@ -1071,7 +1082,25 @@ impl Studio {
             self.io.output_pick,
         )
     }
+    /// The session as the solo buttons leave it.
+    fn player(&mut self, doc: &Session) -> Result<Player> {
+        let player = doc.metered(&self.path, &mut self.pool)?;
+        self.meters.clear();
+        let m = player.mixer();
+        for (i, t) in doc.tracks.iter().enumerate() {
+            if self.solo.hides(i, t) {
+                let mut muted = t.clone();
+                muted.mute = true;
+                m.set(i, &muted);
+            }
+        }
+        Ok(player)
+    }
     fn end_playback(&mut self, reason: &str) {
+        if let Some(live) = &mut self.tape.live {
+            // The stream has to stay until the take is finished.
+            return live.stop();
+        }
         self.paused = false;
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
@@ -1103,6 +1132,7 @@ impl Studio {
         } else {
             self.peak = 0.;
         }
+        self.poll_live(ctx);
     }
     /// A selected range comes first, then the selected clip.
     fn deletion(&self) -> Action {
@@ -1178,6 +1208,19 @@ impl Studio {
                 if pressed(all, key) {
                     return self.magnify(self.cursor, factor);
                 }
+            }
+            if pressed(Modifiers::NONE, Key::F12) || pressed(all, Key::Space) {
+                let result = match &mut self.tape.live {
+                    Some(live) => {
+                        live.stop();
+                        Ok(())
+                    }
+                    None => self.record(),
+                };
+                if let Err(e) = result {
+                    self.status = format!("Error · {e}");
+                }
+                return;
             }
             for (held, key, action) in [
                 (all | Modifiers::ALT, Key::B, Action::Bounce),
@@ -1275,7 +1318,7 @@ impl Studio {
 
 impl Studio {
     fn begin_take(&mut self, passes: Option<record::Passes>) -> Result<()> {
-        if self.recording.is_some() {
+        if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
         let Some(mut path) = FileDialog::new()
@@ -2086,6 +2129,9 @@ impl Studio {
                             }
                         }
                     }
+                    if let Some(live) = &self.tape.live {
+                        live.draw(&p, i, lane, &x);
+                    }
                     if let Some(span) = &self.span
                         && span.tracks().contains(&i)
                         && !span.range().is_empty()
@@ -2314,7 +2360,14 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(25));
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested())
+        // The window stays until the take is safe, and then asks as usual.
+        let mut closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && let Some(live) = &mut self.tape.live {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            live.stop();
+            closing = false;
+        }
+        if closing
             && self.collection.is_none()
             && (self.dirty()
                 || self.clip_draft_changed()
@@ -2329,10 +2382,7 @@ impl eframe::App for Studio {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = true;
         }
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.confirm_close
-            && self.collection.is_none()
-        {
+        if closing && !self.confirm_close && self.collection.is_none() {
             self.recovery.clean();
             if self.recovery.needs_cleanup() && !self.allow_close {
                 self.close_cleanup_failed = true;
@@ -2521,10 +2571,12 @@ impl eframe::App for Studio {
             });
         self.poll_recovery(ctx);
         self.floats(ctx, free);
-        if self.surfaces(ctx, free)
-            && let Err(e) = self.finish_take()
-        {
-            self.status = format!("Error · {e}");
+        if self.surfaces(ctx, free) {
+            if let Some(live) = &mut self.tape.live {
+                live.stop();
+            } else if let Err(e) = self.finish_take() {
+                self.status = format!("Error · {e}");
+            }
         }
     }
 }
