@@ -81,6 +81,8 @@ impl<F: Read + Write> Raw<F> {
 }
 impl<F: Read + Write + Send> Port for Raw<F> {
     fn read(&mut self, into: &mut Vec<u8>) -> Result<(), String> {
+        // What waits was sent before anything that is read now.
+        self.flush()?;
         let mut part = [0; 1024];
         let mut left = BATCH;
         while left > 0 {
@@ -95,7 +97,7 @@ impl<F: Read + Write + Send> Port for Raw<F> {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        self.flush()
+        Ok(())
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.waiting.extend(bytes);
