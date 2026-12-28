@@ -154,21 +154,13 @@ impl Session {
         if masters.is_empty() {
             return Ok(());
         }
-        for master in masters.iter().map(|&m| &self.tracks[m]) {
-            track.gain *= master.gain;
-            track.gain_points = made.of(&track.gain_points, &master.gain_points)?;
-        }
-        // Points end where a fader does. The fader takes what is above.
-        let peak = track.gain_points.iter().map(|p| p.gain).fold(0., f32::max);
-        if peak > automation::MAX_GAIN {
-            let share = peak / automation::MAX_GAIN;
-            track.gain *= share;
-            let points = track.gain_points.iter().map(|p| GainPoint {
-                gain: (p.gain / share).min(automation::MAX_GAIN),
-                ..*p
-            });
-            track.gain_points = points.collect();
-        }
+        let masters = masters.iter().map(|&m| &self.tracks[m]);
+        track.gain *= masters.clone().map(|m| m.gain).product::<f32>();
+        let lanes = std::iter::once(&track.gain_points).chain(masters.map(|m| &m.gain_points));
+        let lanes = lanes.filter(|l| !l.is_empty()).cloned().collect();
+        let (share, points) = made.of(lanes)?;
+        track.gain *= share;
+        track.gain_points = points;
         Ok(())
     }
     /// Neither the track nor a folder around it was made inactive.
@@ -177,15 +169,17 @@ impl Session {
     }
     /// Silent by its own mute, or by that of a basic folder or VCA master.
     pub fn is_muted(&self, i: usize) -> bool {
+        !self.muters(i).is_empty()
+    }
+    /// The tracks with a mute of their own that reaches this one.
+    pub(super) fn muters(&self, i: usize) -> BTreeSet<usize> {
         let mut seen = BTreeSet::from([i]);
         let mut open = vec![i];
         while let Some(i) = open.pop() {
-            if self.tracks[i].mute {
-                return true;
-            }
             open.extend(self.mutes(i).into_iter().filter(|&n| seen.insert(n)));
         }
-        false
+        seen.retain(|&n| self.tracks[n].mute);
+        seen
     }
     /// The masters and basic folders whose mute reaches this track. Routing
     /// folders mute what plays through them, not what is in them.
@@ -195,6 +189,11 @@ impl Session {
         self.vcas(i).chain(basic).collect()
     }
 
+    /// After edits that put tracks under masters, whose automation adds up.
+    pub(super) fn check_mix(&self) -> Result<()> {
+        self.check_tracks()?;
+        self.heard().map(|_| ())
+    }
     /// Everything a saved document has to keep about folders, groups and VCAs.
     pub(super) fn check_tracks(&self) -> Result<()> {
         self.grouping.validate()?;
@@ -280,10 +279,12 @@ impl Session {
     }
 
     pub fn set_active(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {
-        for i in self.strips(tracks)? {
-            self.tracks[i].props.inactive = !on;
-        }
-        Ok(())
+        self.staged(|doc| {
+            for i in doc.strips(tracks)? {
+                doc.tracks[i].props.inactive = !on;
+            }
+            doc.check_mix()
+        })
     }
     /// A folder takes its members along without marking them.
     pub fn set_hidden(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {
@@ -465,6 +466,7 @@ impl Session {
             let mut names = doc.names();
             let count = doc.tracks.len();
             let mut anchors = Vec::new();
+            let mut silent = Vec::new();
             for unit in &units {
                 let first = *unit.first().ok_or("select a track first")?;
                 let near = if what.after_last { last } else { first };
@@ -477,9 +479,21 @@ impl Session {
                             track.props.within = home;
                         }
                     }
+                    // What masters muted is written into copies that leave them.
+                    let first = doc.tracks.len();
+                    let new = |m| unit.iter().position(|&i| i == m).map_or(m, |n| first + n);
+                    for (n, &i) in unit.iter().enumerate().filter(|_| !what.groups) {
+                        let by = doc.vcas(i).flat_map(|m| doc.muters(m));
+                        silent.push((first + n, by.map(new).collect::<BTreeSet<_>>()));
+                    }
                     anchors.extend(made.iter().map(|_| near));
                     // The next copy numbers its groups past these.
                     doc.tracks.extend(made);
+                }
+            }
+            for (n, by) in silent {
+                if !by.is_subset(&doc.muters(n)) {
+                    doc.tracks[n].mute = true;
                 }
             }
             if doc.tracks[count..].iter().any(|t| t.midi.is_some()) {
@@ -490,7 +504,7 @@ impl Session {
                 midi::Score::compile(doc)?;
             }
             let new = doc.weave(count, &anchors);
-            doc.check_tracks()?;
+            doc.check_mix()?;
             Ok(new)
         })
     }
@@ -513,10 +527,12 @@ impl Session {
             t.origin = None;
             t.name = copy_name(&t.name, names);
             renamed.insert(self.tracks[i].name.clone(), t.name.clone());
-            let silenced = !what.groups && self.vcas(i).any(|m| self.is_muted(m));
             if !what.groups {
-                t.mute |= silenced;
-                self.apply(&mut t, &self.masters(i), lanes)?;
+                if what.automation {
+                    self.apply(&mut t, &self.masters(i), lanes)?;
+                } else {
+                    t.gain = self.fader(i);
+                }
                 t.props.groups.clear();
             }
             if !what.automation {
@@ -548,7 +564,7 @@ impl Session {
                 let whole = what.alternates && whole.all(|(i, _)| unit.contains(&i));
                 if !whole && old.lane != 0 {
                     // An alternate take was silent only next to the others.
-                    t.mute = silenced;
+                    t.mute = false;
                 }
                 let group = *takes.entry(old.group).or_insert_with(|| {
                     take = take.saturating_add(1);
