@@ -14,6 +14,12 @@ pub(super) struct Sound {
     /// Why the last choice was not taken.
     pub refused: Option<String>,
 }
+#[cfg(test)]
+impl Sound {
+    pub fn look_again(&mut self) {
+        self.checked = None;
+    }
+}
 #[derive(Clone)]
 struct Checked {
     media: PathBuf,
@@ -81,16 +87,16 @@ pub(super) fn row(
     if window::plate(ui, clear, face, "Clear").clicked() {
         ask = Some(Ask::Clear);
     }
-    let (ink, words) = match (sound, &known.refused) {
-        (_, Some(why)) => (RED, why.clone()),
-        (None, _) => (LABEL, "Choose the sound of a space to hear it.".to_owned()),
-        (Some(sound), _) => match trouble(&mut known.checked, sound, project, rate) {
-            Some(why) => (
-                RED,
-                format!("{}. Choose another or clear it.", faces::capital(why)),
-            ),
-            None => (LABEL, String::new()),
-        },
+    let wrong = sound.and_then(|s| trouble(&mut known.checked, s, project, rate));
+    // What is wrong with the file in use comes first.
+    let (ink, words) = match (wrong, &known.refused, sound) {
+        (Some(why), ..) => {
+            let why = faces::capital(why);
+            (RED, format!("{why}. Choose another or clear it."))
+        }
+        (_, Some(why), _) => (RED, why.clone()),
+        (.., None) => (LABEL, "Choose the sound of a space to hear it.".to_owned()),
+        _ => (LABEL, String::new()),
     };
     let line = Rect::from_min_max(
         pos2(all.left() + 63., all.top() + 24.),
@@ -104,11 +110,26 @@ pub(super) fn row(
 }
 
 impl Studio {
-    /// A sound file for this project that can be used here.
-    pub(super) fn sound(&self, file: &Path) -> Result<Impulse> {
+    /// A sound file for this project that can be used here. The one in use
+    /// keeps its identity as long as it holds the same sound.
+    pub(super) fn sound(&self, now: Option<&Impulse>, file: &Path) -> Result<Impulse> {
         let rate = self.doc.as_ref().ok_or("open a session")?.sample_rate;
         let sound = Impulse::new(&self.path, file)?;
         sound.check(&self.path, rate)?;
+        if let Some(now) = now {
+            let old = self.path.parent().unwrap_or(Path::new("")).join(&now.media);
+            let there = old.canonicalize().is_ok_and(|old| {
+                let file = file.canonicalize();
+                file.is_ok_and(|file| file == old)
+            });
+            let same = match &now.sha256 {
+                Some(sum) if there => *sum == brotools_engine::file_sha256(file)?,
+                _ => there,
+            };
+            if same {
+                return Ok(now.clone());
+            }
+        }
         Ok(sound)
     }
 }
