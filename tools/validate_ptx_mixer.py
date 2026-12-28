@@ -75,7 +75,7 @@ class Strips:
         return {
             "to": [r for r in map(self.ref, s.kids(span, 0x260E)) if r],
             "post": bool(d[values]), "follow": bool(d[values+78]), "pan": pan,
-            "volume": lanes[0] if moving[0] or moving[1] and lanes else [(0, volume)],
+            "volume": lanes[0] if moving[0] else [(0, volume)],
             "mute": lanes[1] if moving[1] else [(0, mute)],
         }
 
@@ -108,7 +108,7 @@ class Strips:
             state = s.kids(core, 0x1038)
             inserts.append((row, bool(bypass) or not d[key[1]], d[slice(*state[0])] if state else b""))
         first, *sends = map(self.feed, feeds)
-        return {"kind": kind, "name": name, "on": bool(active), "in": source, "main": first,
+        return {"kind": kind, "name": name, "on": bool(active), "mono": d[title[1]] == 0, "in": source, "main": first,
                 "sends": [f for f in sends if f["to"]], "inserts": inserts}
 
 
@@ -162,32 +162,36 @@ class Desk:
         muted = interpolate(feed["mute"], at, bool, None)
         return 0. if muted else interpolate(feed["volume"], at, ratio, True)
 
-    def deliver(self, paths, pair, at, depth, past=False):
+    def deliver(self, strip, paths, pan, level, pair, at, depth, past=False):
+        """Everything the speakers get from one strip through these paths."""
         out = [0., 0.]
         reached = set()
         for path in paths:
+            mine = self.m.paths[path][0]
+            if len(mine) == 1:
+                # A mono path has no panner.
+                x = pair[0] if strip["mono"] else pair[0] + pair[1]
+                sent = (x*level, x*level)
+            else:
+                sent = tuple(x*level for x in spread(pair, pan))
             fader = next((m for m in self.masters if any(self.meet(p, path) for p in m["main"]["to"])), None)
             hears = [fader] if fader and not past else [x for x in self.aux if self.meet(x["in"], path)]
-            for strip in hears:
-                mine = self.m.paths[path][0]
-                bus = self.m.paths[strip["in"] or strip["main"]["to"][0]][0]
-                into = pair
-                if len(mine) == 1 and len(bus) > 1 and mine[0] in bus[:2]:
-                    both = pair[0] + pair[1]
-                    into = (both, 0.) if bus[0] == mine[0] else (0., both)
-                if (id(strip), into) in reached:
+            for other in hears:
+                bus = self.m.paths[other["in"] or other["main"]["to"][0]][0]
+                into = sent
+                if len(mine) == 1 and mine[0] in bus[:2] and len(bus) > 1:
+                    into = (sent[0], 0.) if bus[0] == mine[0] else (0., sent[0])
+                elif len(bus) == 1 and len(mine) > 1:
+                    into = (sent[mine.index(bus[0]) % 2],) * 2
+                if (id(other), into) in reached:
                     continue
-                reached.add((id(strip), into))
-                if strip is fader:
-                    level = self.gain(strip["main"], at)
-                    got = self.deliver([path], (into[0]*level, into[1]*level), at, depth+1, True)
-                else:
-                    got = self.run(strip, into, at, depth+1)
+                reached.add((id(other), into))
+                got = self.run(other, into, at, depth+1)
                 out = [out[0]+got[0], out[1]+got[1]]
-            real = set(self.m.paths[path][0]) & self.m.speakers
+            real = set(mine) & self.m.speakers
             if real and (past or not fader) and "speakers" not in reached:
                 reached.add("speakers")
-                out = [out[0]+pair[0], out[1]+pair[1]]
+                out = [out[0]+sent[0], out[1]+sent[1]]
         return out
 
     def run(self, strip, pair, at, depth=0):
@@ -196,16 +200,15 @@ class Desk:
             return [0., 0.]
         main = strip["main"]
         level = self.gain(main, at)
-        placed = spread(pair, main["pan"])
-        out = self.deliver(main["to"], (placed[0]*level, placed[1]*level), at, depth)
+        out = self.deliver(strip, main["to"], main["pan"], level, pair, at, depth, strip["kind"] == MASTER)
         # A mute that never moves also silences the sends ahead of the fader.
         gate = 0. if len(main["mute"]) == 1 and main["mute"][0][1] else 1.
         for send in strip["sends"]:
-            own = spread(pair, main["pan"] if send["follow"] else send["pan"])
+            own = main["pan"] if send["follow"] else send["pan"]
             amount = ratio(send["volume"][0][1]) * (level if send["post"] else gate)
             if send["mute"][0][1]:
                 amount = 0.
-            got = self.deliver(send["to"], (own[0]*amount, own[1]*amount), at, depth)
+            got = self.deliver(strip, send["to"], own, amount, pair, at, depth)
             out = [out[0]+got[0], out[1]+got[1]]
         return out
 
@@ -274,7 +277,7 @@ def check(s, doc, report, count):
     for a, _ in s.rows(0x1018, 0x1017):
         name, at = s.text(a+1)
         plugins.append((name, s.d[at:at+4][::-1].decode(), s.d[at+4:at+8][::-1].decode()))
-    racks, wanted = [], []
+    order = list(doc["tracks"])
     for strip in m.strips:
         if strip["kind"] == AUDIO:
             lanes = [plain.pop(0) for _ in range(widths.pop(0))]
@@ -282,7 +285,20 @@ def check(s, doc, report, count):
             lanes = [score.pop(0)]
         else:
             lanes = []
-        wanted.append([(plugins[row], off, state.hex()) for row, off, state in strip["inserts"]])
+        # Converted strips follow the source order, so racks compare in place.
+        home = lanes[0] if len(lanes) == 1 else order[0]
+        assert order.pop(0) is home, f"strip order at {strip['name']}"
+        for lane in lanes if len(lanes) > 1 else []:
+            assert order.pop(0) is lane and not lane.get("inserts"), "lane order"
+            assert lane["routing"]["output"] == home["name"], "lane output"
+        if strip["kind"] == MASTER and not home.get("inserts") and strip["inserts"]:
+            after = order.pop(0)
+            assert home["routing"]["output"] == after["name"], "master inserts"
+            home = after
+        rack = [((p["compatibility"]["name"], p["compatibility"]["manufacturer"], p["compatibility"]["product"]),
+                 p.get("bypass", False), p.get("original_state", "")) for p in home.get("inserts", [])]
+        assert rack == [(plugins[row], off, state.hex()) for row, off, state in strip["inserts"]], f"inserts of {strip['name']}"
+        count["inserts"] += len(rack)
         moments = {0, 48_000, 3_000_001}
         for feed in [strip["main"], *(x["main"] for x in desk.aux + desk.masters)]:
             for line in (feed["volume"], feed["mute"]):
@@ -306,10 +322,7 @@ def check(s, doc, report, count):
                     for a, b in zip(want, got):
                         assert abs(a-b) <= 0.004*max(a, b) + 2e-4, f"level {a} {b} at {at}"
                         count["levels"] += 1
-    for t in doc["tracks"]:
-        racks.append([((p["compatibility"]["name"], p["compatibility"]["manufacturer"], p["compatibility"]["product"]),
-                       p.get("bypass", False), p.get("original_state", "")) for p in t.get("inserts", [])])
-    assert sorted(filter(None, racks)) == sorted(filter(None, wanted)), "inserts"
-    count["inserts"], count["strips"] = sum(map(len, wanted)), len(m.strips)
+    assert not any(t.get("inserts") for t in order), "stray inserts"
+    count["strips"] = len(m.strips)
     # Whatever is left are playlists the session keeps aside.
     assert all(t["mute"] for t in plain + score if t.get("name") != "Tempo"), "audible alternate playlist"
