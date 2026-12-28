@@ -107,7 +107,7 @@ impl<'a> Bars<'a> {
         let rest = distance % beat * u128::from(TICKS) / (u128::from(self.ppq) * FINE);
         (narrow(distance / beat), narrow(rest))
     }
-    fn place(&self, frame: u64) -> (u64, u64, u64) {
+    pub fn place(&self, frame: u64) -> (u64, u64, u64) {
         let tick = self.tick(frame);
         let bar = self.bar(tick);
         let (beat, rest) = self.beats(self.meter(bar), fine(tick) - self.edge(bar));

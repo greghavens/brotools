@@ -10,7 +10,7 @@ pub(super) enum Press {
     Safe,
     Every,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Solo {
     on: BTreeSet<usize>,
     /// Tracks set apart from the way their kind starts out.
@@ -66,8 +66,30 @@ impl Solo {
         self.on.clear();
         self.safe.clear();
     }
-    /// Follow the tracks of one session to their new places by name.
+    /// Follow the tracks of one session to their new places.
     pub fn follow(&mut self, before: &Session, after: &Session) {
+        let places = Self::places(before, after);
+        let place = |i: usize| places.get(i).copied().flatten();
+        self.on = self.on.iter().filter_map(|&i| place(i)).collect();
+        let safe = std::mem::take(&mut self.safe).into_iter();
+        self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+    }
+    /// Where each track of one session went in the next. One block of tracks
+    /// added or taken off anywhere is found by its unchanged neighbours.
+    /// Otherwise names have to tell.
+    pub fn places(before: &Session, after: &Session) -> Vec<Option<usize>> {
+        // Adding an instrument changes the MIDI format, never the events.
+        let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
+        let alike = |(a, b): (&Track, &Track)| {
+            (&a.name, &a.clips, notes(a)) == (&b.name, &b.clips, notes(b))
+        };
+        let (old, count) = (before.tracks.len(), after.tracks.len());
+        let fewest = old.min(count);
+        let pairs = before.tracks.iter().zip(&after.tracks);
+        let head = pairs.take_while(|&p| alike(p)).count();
+        let pairs = before.tracks.iter().rev().zip(after.tracks.iter().rev());
+        let tail = pairs.take(fewest - head).take_while(|&p| alike(p)).count();
+        let block = head + tail == fewest;
         let place = |i: usize| {
             let name = &before.tracks.get(i)?.name;
             let one = |d: &Session| {
@@ -75,14 +97,18 @@ impl Solo {
                 all.next().filter(|_| all.next().is_none())
             };
             let same = after.tracks.get(i).is_some_and(|t| t.name == *name);
-            if same && before.tracks.len() == after.tracks.len() {
+            if same && before.tracks.len() == count {
                 return Some(i);
+            }
+            if block && i < head {
+                return Some(i);
+            }
+            if block {
+                return (i >= old - tail).then(|| i + count - old);
             }
             one(before).and_then(|_| one(after))
         };
-        self.on = self.on.iter().filter_map(|&i| place(i)).collect();
-        let safe = std::mem::take(&mut self.safe).into_iter();
-        self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+        (0..before.tracks.len()).map(place).collect()
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
         ui.radio_value(&mut self.alone, false, "Latch");
@@ -146,6 +172,68 @@ mod tests {
         assert_eq!(heard(&solo, &doc).len(), 4);
         solo.press(&doc, 2, Press::Every);
         assert!(!solo.any());
+    }
+    #[test]
+    fn tracks_of_one_name_keep_their_solos_when_others_come_and_go() {
+        let mut before = doc();
+        before.tracks[1].name = "Kick".into();
+        let mut after = before.clone();
+        after.tracks.push(Track::auxiliary("New".into()));
+        let mut solo = Solo::default();
+        solo.press(&before, 0, Press::Toggle);
+        solo.press(&before, 1, Press::Safe);
+        solo.follow(&before, &after);
+        assert_eq!(heard(&solo, &after), [0, 1, 3, 4]);
+        solo.press(&after, 4, Press::Toggle);
+        solo.follow(&after, &before);
+        assert_eq!(heard(&solo, &before), [0, 1, 3]);
+        assert!(!solo.has(4));
+    }
+    #[test]
+    fn tracks_put_between_two_of_one_name_keep_their_solos() {
+        let mut before = doc();
+        before.tracks[1].name = "Kick".into();
+        let mut after = before.clone();
+        for name in ["New", "Newer"] {
+            after.tracks.insert(1, Track::auxiliary(name.into()));
+        }
+        let mut solo = Solo::default();
+        solo.press(&before, 0, Press::Toggle);
+        solo.press(&before, 1, Press::Safe);
+        for _ in 0..2 {
+            solo.follow(&before, &after);
+            assert!(solo.has(0) && solo.safe(3, &after.tracks[3]));
+            assert!(!solo.has(1) && !solo.has(3));
+            solo.follow(&after, &before);
+            assert!(solo.has(0) && solo.safe(1, &before.tracks[1]));
+        }
+    }
+    #[test]
+    fn adding_an_instrument_to_single_track_midi_keeps_solos() -> Result<()> {
+        let mut before = doc();
+        before.tracks[0].midi.as_mut().unwrap().format = 0;
+        for (i, name) in ["Notes", "Vox", "Vox"].into_iter().enumerate() {
+            before.tracks[i].name = name.into();
+            if i > 0 {
+                before.tracks[i].midi = None;
+            }
+        }
+        let mut studio = Studio {
+            doc: Some(before.clone()),
+            path: std::env::temp_dir().join("solo.brotools"),
+            ..Default::default()
+        };
+        studio.solo.press(&before, 1, Press::Toggle);
+        studio.solo.press(&before, 2, Press::Safe);
+        studio.add_midi(None)?;
+        let after = studio.doc.clone().unwrap();
+        assert_eq!(after.tracks[0].midi.as_ref().unwrap().format, 1);
+        assert_eq!(heard(&studio.solo, &after), [1, 2, 3]);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(heard(&studio.solo, &before), [1, 2, 3]);
+        studio.run(Action::Undo(true))?;
+        assert_eq!(heard(&studio.solo, &after), [1, 2, 3]);
+        Ok(())
     }
     #[test]
     fn solos_follow_their_tracks() {

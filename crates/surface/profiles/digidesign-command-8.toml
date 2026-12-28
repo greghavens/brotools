@@ -1,0 +1,6 @@
+schema = 1
+name = "Digidesign Command 8"
+status = "unverified"
+note = "Speaks the unit's own protocol over USB. Linux needs a kernel quirk before the unit's MIDI input appears."
+protocol = "command8"
+units = 1

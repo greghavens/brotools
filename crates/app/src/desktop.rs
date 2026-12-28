@@ -3,6 +3,8 @@ mod automation;
 mod clipboard;
 mod cycle;
 mod devices;
+mod dialogs;
+mod floats;
 mod icons;
 mod locations;
 mod media;
@@ -16,6 +18,7 @@ mod routes;
 mod rulers;
 mod skin;
 mod solo;
+mod surfaces;
 mod tempo;
 mod toolbar;
 mod tools;
@@ -58,6 +61,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             skin::dress(&mut style);
             cc.egui_ctx.set_style(style);
             let mut studio = Studio::default();
+            studio.surfaces.load(&cc.egui_ctx);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -185,6 +189,9 @@ struct Studio {
     end: u64,
     selection: Option<(usize, usize)>,
     solo: solo::Solo,
+    floats: floats::Floats,
+    dialog: Option<dialogs::Dialog>,
+    surfaces: surfaces::Surfaces,
     zoom: f32,
     scroll: f32,
     peak: f32,
@@ -359,7 +366,10 @@ enum Action {
     DuplicateTake(usize),
     ChooseTake(usize),
     CompTake(usize),
-    Crossfade { batch: bool, linear: bool },
+    Crossfade {
+        batch: bool,
+        linear: bool,
+    },
     Delete,
     ToggleClipMute,
     Copy(bool),
@@ -367,6 +377,8 @@ enum Action {
     Duplicate,
     Move(usize, usize, u64),
     Seek(u64),
+    /// Undo or redo until this many operations are done.
+    Recall(usize),
     ClearRange,
     SeparateRange,
 }
@@ -480,6 +492,43 @@ impl Studio {
             self.end_playback("Stopped to change the pan");
         }
     }
+    fn travel(&mut self, done: usize) -> Result<()> {
+        let Some(mut doc) = self.doc.clone() else {
+            return Ok(());
+        };
+        let from = self.history.done();
+        // Solos follow every edit on the way, as single steps would have them.
+        let mut solo = self.solo.clone();
+        let ids = self.surfaces.ids.clone();
+        let mut places: Vec<_> = (0..doc.tracks.len()).map(Some).collect();
+        while self.history.done() != done {
+            let (at, before) = (self.history.done(), doc.clone());
+            let next = if done > at { at + 1 } else { at - 1 };
+            if !self.history.go(&mut doc, next) {
+                break;
+            }
+            solo.follow(&before, &doc);
+            let step = solo::Solo::places(&before, &doc);
+            for place in &mut places {
+                *place = place.and_then(|i| step.get(i).copied().flatten());
+            }
+        }
+        if self.history.done() == from {
+            return Ok(());
+        }
+        if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
+            self.history.go(&mut doc, from);
+            return Err(err);
+        }
+        self.solo = solo;
+        self.surfaces.ids = ids;
+        self.surfaces.wide.clear();
+        let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
+        self.surfaces.follow(&places, count);
+        let back = self.history.done() < from;
+        self.status = if back { "Undone" } else { "Redone" }.into();
+        Ok(())
+    }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         self.commit_pending_mix();
         // The plug-in window stays only while it still shows the same track.
@@ -510,8 +559,15 @@ impl Studio {
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
         match &self.doc {
-            Some(old) if self.path == path => self.solo.follow(old, &doc),
-            _ => self.solo.reset(),
+            Some(old) if self.path == path => {
+                self.solo.follow(old, &doc);
+                let places = solo::Solo::places(old, &doc);
+                self.surfaces.follow(&places, doc.tracks.len());
+            }
+            _ => {
+                self.solo.reset();
+                self.surfaces.follow(&[], doc.tracks.len());
+            }
         }
         self.end_playback("Stopped");
         self.score = score;
@@ -809,28 +865,17 @@ impl Studio {
                 }
             }
             Action::Undo(redo) => {
-                let Some(mut doc) = self.doc.clone() else {
-                    return Ok(());
-                };
-                let changed = if redo {
-                    self.history.redo(&mut doc)
+                let done = self.history.done();
+                let to = if redo {
+                    Some(done + 1)
                 } else {
-                    self.history.undo(&mut doc)
+                    done.checked_sub(1)
                 };
-                if changed {
-                    if let Err(err) =
-                        self.refresh(doc.clone(), self.path.clone(), self.pool.clone())
-                    {
-                        if redo {
-                            self.history.undo(&mut doc);
-                        } else {
-                            self.history.redo(&mut doc);
-                        }
-                        return Err(err);
-                    }
-                    self.status = if redo { "Redone" } else { "Undone" }.into();
+                if let Some(to) = to {
+                    self.travel(to)?;
                 }
             }
+            Action::Recall(done) => self.travel(done)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
@@ -1098,6 +1143,18 @@ impl Studio {
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
             }
+            if pressed(all | Modifiers::SHIFT, Key::N) {
+                return self.new_tracks();
+            }
+            if pressed(all | Modifiers::ALT, Key::F) {
+                return self.scroll_to_track();
+            }
+            if pressed(all, Key::N) {
+                return self.new_session();
+            }
+            if pressed(all, Key::A) {
+                return self.select_all();
+            }
             if pressed(all, Key::O) {
                 return self.open();
             }
@@ -1209,6 +1266,9 @@ impl Studio {
 
 impl Studio {
     fn begin_take(&mut self, passes: Option<record::Passes>) -> Result<()> {
+        if self.recording.is_some() {
+            return Err("a recording is already running".into());
+        }
         let Some(mut path) = FileDialog::new()
             .set_title("Record from selected input to a new WAV file")
             .add_filter("WAV", &["wav"])
@@ -2068,7 +2128,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
             self.commit_pending_mix();
         }
         if let Some(a) = action {
@@ -2235,6 +2295,8 @@ impl eframe::App for Studio {
                     stop |= ui.button("Stop and keep take   [Space]").clicked();
                 });
             });
+            stop |= self.floats(ctx, false);
+            stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
@@ -2285,6 +2347,8 @@ impl eframe::App for Studio {
         {
             self.action(Action::Play);
         }
+        // No dialog holds the session.
+        let mut free = false;
         if self.confirm_close {
             egui::Modal::new("discard".into()).show(ctx, |ui| {
                 if self.close_cleanup_failed {
@@ -2325,6 +2389,10 @@ impl eframe::App for Studio {
             self.left_out_window(ctx);
         } else if self.preflight.is_some() {
             self.preflight_window(ctx);
+        } else if self.surfaces.is_open() {
+            self.peripherals(ctx);
+        } else if self.dialog.is_some() {
+            self.dialog_window(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
         } else if self.routes.is_some() {
@@ -2399,6 +2467,7 @@ impl eframe::App for Studio {
             } else if !files.is_empty() {
                 self.action(Action::Import(files, false));
             }
+            free = true;
             self.shortcuts(ctx);
             self.plugins_window(ctx);
         }
@@ -2439,6 +2508,12 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.poll_recovery(ctx);
+        self.floats(ctx, free);
+        if self.surfaces(ctx, free)
+            && let Err(e) = self.finish_take()
+        {
+            self.status = format!("Error · {e}");
+        }
     }
 }
 

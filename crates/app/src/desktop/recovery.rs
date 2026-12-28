@@ -9,7 +9,7 @@ use std::{
 const DELAY: Duration = Duration::from_secs(3);
 const SUFFIX: &str = ".autosave.brotools";
 
-fn root() -> Result<PathBuf> {
+pub(super) fn root() -> Result<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]

@@ -183,7 +183,7 @@ impl Studio {
             self.cycle.recall(range.filter(|_| !on));
         }
     }
-    fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
+    pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
         let press = ui.interact(place, ui.id().with("counter units"), egui::Sense::click());
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Counter units")
@@ -345,7 +345,7 @@ impl Studio {
                 });
             });
     }
-    fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+    pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         well(ui, at(o, 7., 10., 45., 300.));
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
