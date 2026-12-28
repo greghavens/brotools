@@ -19,7 +19,7 @@ ln -s brotools.png "$app/.DirIcon"
 
 licenses=$share/doc/brotools
 install -Dm644 LICENSE "$licenses/LICENSE"
-scripts/notices.sh "$licenses/Third-party licenses.txt"
+scripts/notices.sh "$licenses"
 # Graphics drivers and glibc always come from the computer. AppRun uses these
 # only where the computer has none of its own. The two xkbcommon libraries share
 # private data, so they stay in one folder and are never mixed with other versions.
