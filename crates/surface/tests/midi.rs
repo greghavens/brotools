@@ -178,6 +178,51 @@ fn two_controls_for_one_button_hold_it_together() {
 }
 
 #[test]
+fn a_cut_message_lets_go_of_everything() {
+    let controls = "{does={button=\"play\"},kind=\"note\",channel=1,number=1},{does={button=\"play\"},kind=\"note\",channel=1,number=2},{does={touch=1},kind=\"note\",channel=1,number=3},{does={fader=1},kind=\"cc\",channel=1,number=1,feedback=true}";
+    let mut s = ready("", controls, &state(&[0., 0.]));
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    let on = Target::Track(100);
+    let touch = |held| Event::Touch { on, held };
+    s.receive(0, &[0x90, 1, 9, 2, 9, 3, 9], ms(1));
+    s.events();
+    // The release of note 1 loses its end.
+    s.receive(0, &[0x80, 1, 0x80, 2, 0], ms(2));
+    assert_eq!(s.events(), [touch(false), play(false)]);
+    s.receive(0, &[0x90, 2, 9, 2, 0], ms(3));
+    assert_eq!(s.events(), [play(true), play(false)]);
+}
+
+#[test]
+fn buttons_with_one_function_hold_it_together() {
+    let text = "schema=1\nname=\"T\"\nprotocol=\"mackie_control\"\nunits=2\n[remap]\nf1=\"play\"";
+    let mut s = Surface::new(&Profile::parse(text).unwrap()).unwrap();
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    for unit in [0, 1] {
+        s.connect(unit, ms(0));
+        // Play, then F1 down and up.
+        s.receive(unit, &[0x90, 0x5e, 9, 0x36, 9, 0x36, 0], ms(1));
+    }
+    let link = |unit, up| Event::Link { unit, up };
+    assert_eq!(s.events(), [link(0, true), play(true), link(1, true)]);
+    s.disconnect(0);
+    assert_eq!(s.events(), [link(0, false)]);
+    s.disconnect(1);
+    assert_eq!(s.events(), [play(false), link(1, false)]);
+}
+
+#[test]
+fn fine_pan_moves_are_not_echoes() {
+    let controls = "{does={pan=1},kind=\"pitch\",channel=1,feedback=true}";
+    let mut s = ready("", controls, &state(&[0., 0.]));
+    assert_eq!(s.output(0), [0xe0, 0, 0x40]);
+    s.receive(0, &[0xe0, 0, 0x40, 1, 0x40], ms(1000));
+    assert_eq!(s.events().len(), 2, "the link and one move");
+}
+
+#[test]
 fn a_rounded_pan_echo_changes_nothing() {
     let controls = "{does={pan=1},kind=\"cc\",channel=1,number=1,feedback=true}";
     let state = state(&[0., 0.]);
@@ -185,8 +230,8 @@ fn a_rounded_pan_echo_changes_nothing() {
     assert_eq!(s.output(0), [0xb0, 1, 64]);
     s.receive(0, &[0xb0, 1, 64], ms(1));
     assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
-    s.receive(0, &[0xb0, 1, 66], ms(2));
-    assert_eq!(s.events().len(), 1);
+    s.receive(0, &[0xb0, 1, 65, 1, 63], ms(2));
+    assert_eq!(s.events().len(), 2);
 }
 
 #[test]
@@ -272,6 +317,15 @@ fn learning_finds_the_control_that_was_moved() {
     learn.feed(&[0x90, 1, 1]);
     assert_eq!(learn.finish(fader, Mode::Absolute), None);
     assert_eq!(learn.finish(Action::Mute(1), Mode::Latch), None);
+    learn.feed(&[0xb0, 1, 1]);
+    for (does, mode) in [
+        (Action::Touch(1), Mode::Latch),
+        (fader, Mode::Latch),
+        (Action::Jog, Mode::Absolute),
+        (Action::Button(Button::Play), Mode::Offset),
+    ] {
+        assert_eq!(learn.finish(does, mode), None, "{does:?}");
+    }
     let mut learn = Learn::default();
     learn.feed(&[0xe4, 0, 1, 0xe4, 0, 2]);
     let pitch = learn.finish(fader, Mode::Absolute).unwrap();
