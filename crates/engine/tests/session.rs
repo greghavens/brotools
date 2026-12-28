@@ -2183,3 +2183,83 @@ fn clearing_the_middle_of_a_clip_is_not_called_an_addition() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn many_take_lanes_cost_no_plugins_until_one_is_chosen() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks.truncate(1);
+    let dry = doc.clone();
+    doc.tracks[0].inserts = vec![brotools_engine::plugins::Insert::new("space")];
+    let clips = doc.tracks[0].clips.clone();
+    let passes = vec![vec![(0, clips)]; 100];
+    doc.add_takes(&passes)?;
+    assert_eq!(doc.tracks.len(), 101);
+    let lanes = doc.tracks[1..].iter().map(|t| t.take.unwrap().lane);
+    assert!(lanes.eq(1..=100));
+    assert!(doc.tracks.iter().all(|t| t.inserts.len() == 1));
+    let player = doc.prepare(&path)?;
+    let live = player.controls();
+    assert!(live[0][0].is_some() && live[1].len() == 1 && live[1][0].is_none());
+    // Hearing one takes a new preparation. A lane without inserts needs none.
+    let mut heard = doc.tracks[1].clone();
+    assert!(player.mixer().set(1, &heard));
+    heard.mute = false;
+    assert!(!player.mixer().set(1, &heard));
+    let mut plain = dry;
+    plain.add_takes(&passes[..1])?;
+    let player = plain.prepare(&path)?;
+    plain.tracks[1].mute = false;
+    assert!(player.mixer().set(1, &plain.tracks[1]));
+    // The chosen lane sounds exactly like the main one.
+    let play = |doc: &Session| -> Result<Vec<[f32; 2]>> {
+        let mut out = vec![[0.; 2]; 4];
+        let mut player = doc.prepare(&path)?;
+        player.play();
+        player.render(&mut out);
+        Ok(out)
+    };
+    let main = play(&doc)?;
+    doc.select_take(40)?;
+    assert_eq!(play(&doc)?, main);
+    assert!(doc.prepare(&path)?.controls()[40][0].is_some());
+    Ok(())
+}
+#[test]
+fn passes_are_added_in_one_step_or_not_at_all() -> Result<()> {
+    let (_dir, _, mut doc) = fixture()?;
+    let before = doc.clone();
+    let clips = |i: usize| (i, before.tracks[i].clips.clone());
+    let passes = vec![vec![clips(0), clips(1)]; 3];
+    doc.add_takes(&passes)?;
+    assert_eq!(doc.tracks.len(), 8);
+    let takes = doc.tracks.iter().map(|t| t.take.unwrap());
+    let takes = takes.map(|t| (t.group, t.lane)).collect::<Vec<_>>();
+    let wanted = [
+        (1, 0),
+        (2, 0),
+        (1, 1),
+        (2, 1),
+        (1, 2),
+        (2, 2),
+        (1, 3),
+        (2, 3),
+    ];
+    assert_eq!(takes, wanted);
+    let mut other = before.clone();
+    assert!(
+        other
+            .add_takes(&[passes[0].clone(), vec![(9, vec![])]])
+            .is_ok()
+    );
+    assert_eq!(other.tracks.len(), 4);
+    for (track, side) in doc.tracks.iter_mut().zip([1, 2]) {
+        track.take.as_mut().unwrap().side = side;
+        track.take.as_mut().unwrap().group = 1;
+    }
+    doc.tracks.truncate(2);
+    let pair = doc.clone();
+    // The second pass lacks the right side.
+    assert!(doc.add_takes(&[passes[0].clone(), vec![clips(0)]]).is_err());
+    assert_eq!(doc, pair);
+    Ok(())
+}
