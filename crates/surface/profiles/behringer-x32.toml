@@ -1,0 +1,6 @@
+schema = 1
+name = "Behringer X32"
+status = "unverified"
+note = "Set the console's DAW remote to Mackie Control. It also offers HUI."
+protocol = "mackie_control"
+units = 1
