@@ -166,10 +166,18 @@ impl Anchors {
     }
     /// One reader at a time, which `Clock::view` sees to.
     fn drain(&self, runs: &mut Vec<Run>, window: u64) {
+        // In this order a gap is seen here, in its slot, or both.
+        let pending = self.missed.load(Acquire);
         let noted = self.noted.load(Acquire);
+        self.take(runs, window, pending, noted);
+    }
+    fn take(&self, runs: &mut Vec<Run>, window: u64, mut pending: u64, noted: usize) {
         for n in self.read.load(Relaxed)..noted {
             let slot = &self.slots[n % self.slots.len()];
             let [frame, nanos, gap] = [0, 1, 2].map(|i| slot[i].load(Relaxed));
+            if gap == pending {
+                pending = u64::MAX;
+            }
             if gap != u64::MAX
                 && let Some(run) = runs.last_mut()
             {
@@ -188,7 +196,7 @@ impl Anchors {
         }
         self.read.store(noted, Release);
         if let Some(run) = runs.last_mut() {
-            run.gap = self.missed.load(Acquire);
+            run.gap = run.gap.min(pending);
         }
     }
 }
@@ -421,8 +429,9 @@ impl<'a> View<'a> {
             let ran = self.output.last().map_or(0., |last| {
                 let (at, zero) = last.middle();
                 let ran = at + (lost as f64 - zero - at * period) / (period + slope);
-                // What came before the last gap was all heard.
-                ran.max(last.from as f64)
+                // What came before the last gap was all heard. Nothing says
+                // when what follows one without an estimate would be.
+                ran.max(last.from as f64).min(last.gap as f64)
             });
             heard = heard
                 .min(clock.played.load(Acquire))
@@ -866,6 +875,41 @@ mod tests {
         assert_ne!(clock.lead(), Some(480));
         clock.lose(at(33_840));
         assert_eq!((clock.span(), clock.lead()), (1920, Some(480)));
+    }
+    #[test]
+    fn a_gap_on_its_way_to_the_queue_stays_in_view() {
+        let anchors = Anchors::new(48000);
+        let mut runs = vec![];
+        anchors.note(0, 0);
+        anchors.miss(480);
+        // The callback resumes between the two looks of a reader.
+        let (pending, noted) = (anchors.missed.load(Acquire), anchors.noted.load(Acquire));
+        anchors.note(480, 0);
+        anchors.take(&mut runs, 96_000, pending, noted);
+        let gaps = |runs: &[Run]| runs.iter().map(|r| r.gap).collect::<Vec<_>>();
+        assert_eq!(gaps(&runs), [480]);
+        anchors.drain(&mut runs, 96_000);
+        assert_eq!(gaps(&runs), [480, u64::MAX]);
+        // Seen both waiting and in its slot, it still counts once.
+        anchors.miss(960);
+        let pending = anchors.missed.load(Acquire);
+        anchors.note(960, 0);
+        anchors.take(&mut runs, 96_000, pending, anchors.noted.load(Acquire));
+        assert_eq!(gaps(&runs), [480, 960, u64::MAX]);
+    }
+    #[test]
+    fn a_loss_after_a_full_queue_ends_at_the_gap() {
+        let clock = Clock::new(48000, 0, false);
+        let at = |frames: u64| clock.base + Duration::from_secs_f64(frames as f64 / 48000.);
+        let ahead = Duration::from_secs_f64(16. / 48000.);
+        for n in 0..24_000 {
+            clock.playing(16, at(n * 16), ahead);
+        }
+        clock.missed_output();
+        clock.playing(16, at(388_800), ahead);
+        clock.lose(at(388_808));
+        assert_eq!(clock.span(), 384_000);
+        assert!(clock.cut(384_016));
     }
     #[test]
     fn a_full_queue_spares_estimates_but_never_a_gap() {
