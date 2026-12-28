@@ -83,6 +83,38 @@ pub(super) fn references(
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
     })
 }
+impl super::plugins::Impulse {
+    /// Refer to a sound file from this project, as clips refer to theirs.
+    pub fn new(project: &Path, file: &Path) -> Result<Self> {
+        let full = file.canonicalize()?;
+        let root = parent(project).canonicalize()?;
+        Ok(Self {
+            media: super::portable_path(&full, &root),
+            sha256: None,
+        })
+    }
+    /// Why the file cannot be used at this rate, as its header tells.
+    pub fn check(&self, project: &Path, rate: u32) -> Result<()> {
+        let file = parent(project).join(&self.media);
+        if !file.try_exists()? {
+            return Err("this file is missing".into());
+        }
+        let form = super::wav::open(&file)
+            .map_err(|e| format!("this file cannot be read ({e})"))?
+            .spec();
+        if form.sample_rate != rate {
+            return Err(format!(
+                "this file has {} Hz and the session {rate} Hz",
+                form.sample_rate
+            )
+            .into());
+        }
+        if form.channels > 2 {
+            return Err("this file has more than two channels".into());
+        }
+        Ok(())
+    }
+}
 #[derive(Serialize)]
 struct Mapping {
     original: PathBuf,
