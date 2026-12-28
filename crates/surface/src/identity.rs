@@ -12,8 +12,9 @@ pub(crate) struct Identity {
     expected: Vec<String>,
     /// Name and identifier. An identifier can be out of date.
     bound: BTreeMap<String, String>,
-    /// Identical units that nobody set up. They never replace a lost one.
-    spare: Vec<String>,
+    /// Name and identifier of identical units that nobody set up. They never
+    /// replace a lost one, also when they were gone for a while.
+    spare: Vec<(String, String)>,
 }
 
 /// The system's name and the number from 1.
@@ -55,14 +56,14 @@ impl Identity {
     /// Looks at the ports while units are open. Once every unit of a name has
     /// its port, the others of that name are spare.
     pub fn observe(&mut self, listed: &Listed) {
-        self.spare.retain(|s| listed.iter().any(|(_, id)| id == s));
         for (base, id) in listed {
             let here = |id: &String| listed.iter().any(|(_, l)| l == id);
             let twin = |n: &&String| split(n, listed).0 == base;
             let mut twins = self.expected.iter().filter(twin);
             let settled = twins.all(|n| self.bound.get(n).is_some_and(here));
-            if settled && self.owner(id).is_none() && !self.spare.contains(id) {
-                self.spare.push(id.clone());
+            let new = (base.clone(), id.clone());
+            if settled && self.owner(id).is_none() && !self.spare.contains(&new) {
+                self.spare.push(new);
             }
         }
     }
@@ -75,11 +76,12 @@ impl Identity {
         }
         let (base, number) = split(name, listed);
         let same = |(b, _): &&(String, String)| b == base;
-        let free: Vec<&String> = listed
+        let present: Vec<&String> = listed.iter().filter(same).map(|(_, id)| id).collect();
+        let spare = |id: &String| self.spare.iter().any(|(_, s)| s == id);
+        let free: Vec<&String> = present
             .iter()
-            .filter(same)
-            .map(|(_, id)| id)
-            .filter(|id| self.owner(id).is_none() && !self.spare.contains(id))
+            .copied()
+            .filter(|id| self.owner(id).is_none() && !spare(id))
             .collect();
         if free.is_empty() {
             return Err(format!("{name} is not connected"));
@@ -93,34 +95,31 @@ impl Identity {
             .collect();
         twins.sort();
         twins.dedup();
-        let fresh = twins.iter().all(|(_, n)| !self.bound.contains_key(*n));
+        let highest = twins.last().map_or(number, |(n, _)| *n);
         // Those that still have no port, or have lost it.
         let missing = |n: &String| self.bound.get(n).and_then(known).is_none();
         let missing: Vec<_> = twins.iter().filter(|(_, n)| missing(n)).collect();
-        let highest = twins.last().map_or(number, |(n, _)| *n);
-        if fresh && free.len() >= highest {
-            // Nobody has one yet, so the numbers count the list.
+        let strayed = self.spare.iter().filter(|(b, _)| b == base);
+        let strayed = strayed.filter(|(_, id)| known(id).is_none()).count();
+        let id = if free.len() == present.len() && free.len() >= highest {
+            // Nobody has one, so the numbers count the list as they did when
+            // the names were chosen.
             for (number, twin) in &twins {
                 let id = free[number - 1].clone();
                 self.bound.insert((*twin).clone(), id);
             }
-            let id = free[number - 1].clone();
-            let at = known(&id).unwrap_or_default();
-            self.bound.insert(name.to_owned(), id);
-            self.observe(listed);
-            return Ok(at);
-        }
-        let at = if missing.len() == free.len() {
+            free[number - 1].clone()
+        } else if self.bound.contains_key(name) && strayed == 0 && missing.len() == free.len() {
             let rank = missing.iter().position(|(_, n)| *n == name);
-            rank.ok_or_else(|| format!("{name} was not expected"))?
+            free[rank.ok_or_else(|| format!("{name} was not expected"))?].clone()
         } else {
             return Err(format!(
                 "{name} cannot be told from the other {base} units. Connect all of them, or choose their ports again"
             ));
         };
-        let id = free[at].clone();
         let at = known(&id).unwrap_or_default();
         self.bound.insert(name.to_owned(), id);
+        self.observe(listed);
         Ok(at)
     }
 }
@@ -173,6 +172,14 @@ mod tests {
         );
         let back = listed(&[("Desk", "30:0"), ("Desk", "32:0")]);
         assert_eq!(i.find("Desk #2", &back), Ok(1));
+        // Both gone, and one of them back.
+        assert!(i.find("Desk #2", &one).is_err());
+        assert!(i.find("Desk #2", &listed(&[("Desk", "50:0")])).is_err());
+        let both = listed(&[("Desk", "50:0"), ("Desk", "51:0")]);
+        assert_eq!(i.find("Desk #2", &both), Ok(1));
+        // Only the first is there, but the second was set up.
+        let mut i = Identity::new(["Desk #2"].into_iter());
+        assert!(i.find("Desk #2", &one).is_err());
         // Nor is one that was plugged in later, while all was well.
         let (mut i, mut all) = two();
         all.push(("Desk".into(), "40:0".into()));
