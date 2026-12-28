@@ -209,7 +209,7 @@ impl Session {
             return Err("PTF sessions cannot be read yet. Save a .ptx copy or export AAF.".into());
         }
         if is("ptx") {
-            return Err("This is not a Brotools project. Open it from the app.".into());
+            return Err("This is not a Bro Tools project. Open it from the app.".into());
         }
         let session: Self = serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
         if session.version != 1 {
