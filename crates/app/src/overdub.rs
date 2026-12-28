@@ -1,6 +1,7 @@
 //! What a take needs from the output stream: where playback began on a shared
 //! clock, and a path for monitored inputs. No side ever waits for the other.
 use super::*;
+use retime::Warp;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{
     AtomicUsize,
@@ -13,44 +14,79 @@ const ANCHORS: usize = 64;
 const LATENCY: Duration = Duration::from_secs(2);
 
 /// When frame zero of a stream crossed the converter, estimated once per
-/// callback. The median ignores late wake-ups and startup outliers.
+/// callback. Medians ignore late wake-ups and startup outliers.
 struct Anchors {
-    slots: [AtomicU64; ANCHORS],
+    early: [AtomicU64; ANCHORS],
     count: AtomicUsize,
+    /// Frame of the last early estimate.
+    until: AtomicU64,
     settled: AtomicBool,
+    /// The latest estimates, which show how far the converter drifts.
+    recent: [AtomicU64; ANCHORS],
+    noted: AtomicU64,
+    last: AtomicU64,
 }
 impl Default for Anchors {
     fn default() -> Self {
         Self {
-            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            early: std::array::from_fn(|_| AtomicU64::new(0)),
             count: AtomicUsize::new(0),
+            until: AtomicU64::new(0),
             settled: AtomicBool::new(false),
+            recent: std::array::from_fn(|_| AtomicU64::new(0)),
+            noted: AtomicU64::new(0),
+            last: AtomicU64::new(0),
         }
     }
 }
+fn median(slots: &[AtomicU64]) -> Option<i64> {
+    let mut seen = slots
+        .iter()
+        .map(|s| s.load(Relaxed) as i64)
+        .collect::<Vec<_>>();
+    seen.sort_unstable();
+    seen.get(slots.len() / 2).copied()
+}
 impl Anchors {
     /// Each stream has one callback, so one writer.
-    fn note(&self, nanos: i64) {
+    fn note(&self, frame: u64, nanos: i64, window: u64) {
+        let noted = self.noted.load(Relaxed);
+        self.recent[noted as usize % ANCHORS].store(nanos as u64, Relaxed);
+        self.last.store(frame, Relaxed);
+        self.noted.store(noted + 1, Release);
+        if self.settled.load(Relaxed) {
+            return;
+        }
         let n = self.count.load(Relaxed);
-        if let Some(slot) = self.slots.get(n) {
-            slot.store(nanos as u64, Relaxed);
+        if frame <= window {
+            self.early[n].store(nanos as u64, Relaxed);
+            self.until.store(frame, Relaxed);
             self.count.store(n + 1, Release);
         }
-        if n + 1 >= ANCHORS {
-            self.settle();
+        if frame > window || n + 1 == ANCHORS {
+            self.settled.store(true, Release);
         }
     }
-    fn settle(&self) {
-        self.settled.store(true, Release);
+    fn first(&self) -> Option<i64> {
+        median(&self.early[..self.count.load(Acquire)])
     }
-    fn median(&self) -> Option<i64> {
-        let count = self.count.load(Acquire);
-        let mut seen = self.slots[..count]
-            .iter()
-            .map(|s| s.load(Relaxed) as i64)
-            .collect::<Vec<_>>();
-        seen.sort_unstable();
-        seen.get(count / 2).copied()
+    /// Nanoseconds each frame gains on the nominal rate, and the estimate for
+    /// frame zero that follows. Needs a few seconds of audio.
+    fn line(&self, rate: u32) -> Option<(f64, f64)> {
+        let noted = self.noted.load(Acquire);
+        if noted < 2 * ANCHORS as u64 {
+            return None;
+        }
+        let from = self.until.load(Relaxed) as f64 / 2.;
+        // Blocks are even, so the recent ones cover a known share.
+        let share = (ANCHORS - 1) as f64 / 2. / (noted - 1) as f64;
+        let to = self.last.load(Relaxed) as f64 * (1. - share);
+        if to - from < 2. * f64::from(rate) {
+            return None;
+        }
+        let first = self.first()? as f64;
+        let slope = (median(&self.recent)? as f64 - first) / (to - from);
+        Some((first - slope * from, slope))
     }
 }
 
@@ -61,35 +97,40 @@ pub struct Clock {
     rate: u32,
     /// Frames by which plug-ins delay what is heard.
     delay: u64,
+    /// Input and output may run on converters that drift apart.
+    pub independent: bool,
     input: Anchors,
     output: Anchors,
     played: AtomicU64,
     moved: AtomicU64,
+    lost: AtomicU64,
 }
 impl Clock {
-    pub fn new(rate: u32, delay: u64) -> Self {
+    pub fn new(rate: u32, delay: u64, independent: bool) -> Self {
         Self {
             base: Instant::now(),
             rate,
             delay,
+            independent,
             input: Anchors::default(),
             output: Anchors::default(),
             played: AtomicU64::new(0),
             moved: AtomicU64::new(u64::MAX),
+            lost: AtomicU64::new(u64::MAX),
         }
     }
+    /// Frames to reserve for what is captured before playback is heard.
+    pub fn spare(&self) -> u64 {
+        5 * u64::from(self.rate) + self.delay
+    }
+    fn since(&self, now: Instant) -> i64 {
+        now.saturating_duration_since(self.base).as_nanos() as i64
+    }
     fn note(&self, side: &Anchors, frame: u64, now: Instant, ahead: i64) {
-        if side.settled.load(Relaxed) {
-            return;
-        }
-        // Later estimates would mix in drift against the computer's clock.
-        if frame > 2 * u64::from(self.rate) {
-            side.settle();
-            return;
-        }
-        let now = now.saturating_duration_since(self.base).as_nanos() as i64;
-        let elapsed = (frame * 1_000_000_000 / u64::from(self.rate)) as i64;
-        side.note(now + ahead - elapsed);
+        let elapsed = u128::from(frame) * 1_000_000_000 / u128::from(self.rate);
+        let zero = self.since(now) + ahead - elapsed as i64;
+        // Later first estimates would mix in drift.
+        side.note(frame, zero, 2 * u64::from(self.rate));
     }
     /// `frame` was captured `latency` before `now`.
     pub fn captured(&self, frame: u64, now: Instant, latency: Duration) {
@@ -104,18 +145,64 @@ impl Clock {
     pub fn settled(&self) -> bool {
         self.input.settled.load(Acquire) && self.output.settled.load(Acquire)
     }
+    fn frames(&self, nanos: i64) -> i64 {
+        let frames = i128::from(nanos) * i128::from(self.rate);
+        (frames + 500_000_000).div_euclid(1_000_000_000) as i64
+    }
     /// Captured frames that precede the first heard timeline frame.
     pub fn lead(&self) -> Option<i64> {
-        let gap = self.output.median()? - self.input.median()?;
-        let frames = i128::from(gap) * i128::from(self.rate);
-        let rounded = (frames + 500_000_000).div_euclid(1_000_000_000);
-        Some(rounded as i64 + self.delay as i64)
+        let gap = self.output.first()? - self.input.first()?;
+        Some(self.frames(gap) + self.delay as i64)
     }
-    /// Frames heard before a pause, stop or seek, which ends the take.
+    /// How capture ran against playback, once both have run long enough.
+    pub fn warp(&self) -> Option<Warp> {
+        if !self.independent {
+            return None;
+        }
+        let ((heard, slow), (taken, fast)) =
+            (self.output.line(self.rate)?, self.input.line(self.rate)?);
+        let rate = f64::from(self.rate) / 1e9;
+        let origin = (heard - taken) * rate / (1. + fast * rate);
+        let step = (1. + slow * rate) / (1. + fast * rate);
+        let lead = origin.round() as i64;
+        // Playback frame zero, then the plug-in delay counted in its frames.
+        Some(Warp {
+            origin: origin + self.delay as f64 * step,
+            lead: lead + self.delay as i64,
+            step,
+        })
+    }
+    /// Captured frames by the time `span` timeline frames were heard.
+    pub fn captured_by(&self, span: u64) -> Option<u64> {
+        let end = span.saturating_add_signed(self.lead()?);
+        let slip = self.warp().filter(Warp::plausible);
+        let slip = slip.map_or(0., |w| (w.step - 1.) * span as f64);
+        Some(end.saturating_add_signed(slip.round() as i64))
+    }
+    /// The output device failed. What it had not yet played was never heard.
+    pub fn lose(&self, now: Instant) {
+        let at = self.since(now) as u64;
+        let _ = self.lost.compare_exchange(u64::MAX, at, Release, Relaxed);
+    }
+    pub fn lost(&self) -> bool {
+        self.lost.load(Acquire) != u64::MAX
+    }
+    /// Frames heard before a pause, stop, seek or failure ended the take.
     pub fn span(&self) -> u64 {
-        match self.moved.load(Acquire) {
-            u64::MAX => u64::MAX,
-            played => played.saturating_sub(self.delay),
+        let mut heard = self.moved.load(Acquire);
+        let lost = self.lost.load(Acquire);
+        if lost != u64::MAX {
+            let ran = self
+                .output
+                .first()
+                .map_or(0, |o| self.frames(lost as i64 - o));
+            heard = heard
+                .min(self.played.load(Relaxed))
+                .min(u64::try_from(ran).unwrap_or(0));
+        }
+        match heard {
+            u64::MAX => heard,
+            _ => heard.saturating_sub(self.delay),
         }
     }
 }
@@ -217,7 +304,7 @@ mod tests {
 
     /// Callbacks in virtual time, with late wake-ups and a drifting converter.
     fn measure(rate: u32, block: u64, input_late: f64, output_late: f64, shift: f64) -> i64 {
-        let clock = Clock::new(rate, 0);
+        let clock = Clock::new(rate, 0, false);
         let real = f64::from(rate) * (1. + 50e-6);
         let jitter = |n: u64| [0., 40e-6, 15e-6, if n < 3 { 9e-3 } else { 90e-6 }][n as usize % 4];
         for n in 0..400u64 {
@@ -246,7 +333,7 @@ mod tests {
     }
     #[test]
     fn plugin_delay_and_a_seek_bound_the_take() {
-        let clock = Arc::new(Clock::new(48000, 100));
+        let clock = Arc::new(Clock::new(48000, 100, false));
         let (_, monitor) = monitor(48000);
         let mut tap = Tap {
             clock: clock.clone(),
@@ -261,6 +348,52 @@ mod tests {
         tap.begin(480, clock.base, Duration::from_millis(10));
         tap.moved();
         assert_eq!(clock.span(), 380);
+    }
+    #[test]
+    fn separate_converters_are_related_over_ten_minutes() {
+        // Input 80 ppm fast, output 40 ppm slow, uneven block sizes.
+        let clock = Clock::new(48000, 100, true);
+        let (fast, slow) = (48000. * (1. + 80e-6), 48000. * (1. - 40e-6));
+        let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+        let late = |n: u64| (n * 7919 % 101) as f64 * 1e-6;
+        for n in 0..(600 * 48000 / 256) {
+            let time = (n * 256) as f64 / fast;
+            clock.captured(
+                n * 256,
+                at(time + 0.01 + late(n)),
+                Duration::from_millis(10),
+            );
+        }
+        for n in 0..(600 * 48000 / 480) {
+            let time = 0.25 + (n * 480) as f64 / slow;
+            clock.playing(
+                480,
+                at(time - 0.02 + late(n + 7)),
+                Duration::from_millis(20),
+            );
+        }
+        let warp = clock.warp().unwrap();
+        assert!((warp.step - fast / slow).abs() < 0.05e-6, "{warp:?}");
+        let heard = 0.25 * fast + 100. * fast / slow;
+        assert!((warp.origin - heard).abs() < 3., "{warp:?} {heard}");
+        let end = clock.captured_by(28_000_000).unwrap() as f64;
+        let wanted = heard + 28e6 * fast / slow;
+        assert!((end - wanted).abs() < 5., "{end} {wanted}");
+    }
+    #[test]
+    fn a_lost_output_ends_the_take_at_the_last_heard_frame() {
+        let clock = Clock::new(48000, 0, true);
+        clock.captured(0, clock.base, Duration::ZERO);
+        let ms = |n| clock.base + Duration::from_millis(n);
+        clock.playing(4800, ms(0), Duration::from_millis(100));
+        clock.playing(4800, ms(100), Duration::from_millis(100));
+        assert!(!clock.lost());
+        clock.lose(ms(150));
+        clock.lose(ms(900));
+        assert_eq!((clock.lost(), clock.span()), (true, 2400));
+        let silent = Clock::new(48000, 0, true);
+        silent.lose(silent.base);
+        assert_eq!(silent.span(), 0);
     }
     #[test]
     fn monitoring_adds_no_delay_in_step_and_recovers_from_a_dropout() {
