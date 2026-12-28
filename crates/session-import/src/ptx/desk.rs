@@ -97,7 +97,7 @@ impl Names {
     }
 }
 
-fn level(tenths: i32) -> f32 {
+pub(super) fn level(tenths: i32) -> f32 {
     between(tenths, tenths, 0.)
 }
 /// The level part of the way along a ramp that is straight in decibels.
