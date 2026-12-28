@@ -203,8 +203,12 @@ impl Studio {
                 later(ui, &["Renumber Bars…", "All MIDI Notes Off"]);
             });
             ui.menu_button("AudioSuite", |ui| {
-                later(ui, &["EQ", "Dynamics", "Pitch Shift", "Reverb", "Delay"]);
-                later(ui, &["Modulation", "Harmonic", "Noise Reduction", "Other"]);
+                if self.doc.is_none() {
+                    ui.disable();
+                }
+                if let Some(plugin) = audiosuite::choose(ui) {
+                    self.open_audiosuite(plugin);
+                }
             });
             ui.menu_button("Options", |ui| {
                 let playing = self.playback.is_some() && !self.paused;
