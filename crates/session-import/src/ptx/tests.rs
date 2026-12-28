@@ -8,6 +8,8 @@ use super::{
 use brotools_engine::Session;
 use std::{fs, path::Path};
 
+mod mixer;
+
 const ORIGIN: u64 = 1_000_000_000_000;
 const MUSICAL: u64 = 1 << 62;
 
