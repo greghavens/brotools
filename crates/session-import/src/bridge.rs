@@ -279,6 +279,7 @@ fn audio_track(name: String, mute: bool, balance: f32) -> Track {
         clips: vec![],
         gain: 1.,
         balance,
+        pan: None,
         mute,
         midi: None,
         routing: Default::default(),
