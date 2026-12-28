@@ -1,5 +1,5 @@
 use brotools_engine::{Result, Session};
-use brotools_session_import::migrate;
+use brotools_session_import::convert;
 use std::fs;
 
 fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
@@ -65,7 +65,7 @@ fn portable_aiff_variants_keep_source_cues_and_samples() -> Result<()> {
         let input = temp.path().join(format!("Line {i}.AIFF"));
         fs::write(&input, &data)?;
         let folder = temp.path().join(format!("Ingest{i}"));
-        let session = migrate(&input, temp.path(), &folder)?;
+        let session = convert(&input, temp.path(), &folder)?;
         assert_eq!(fs::read(folder.join("Source.aiff"))?, data);
         assert_eq!(fs::read(&input)?, data);
         fs::remove_file(input)?;
@@ -105,7 +105,7 @@ fn unsupported_or_broken_aiff_leaves_no_destination() -> Result<()> {
     }
     for data in changed {
         fs::write(&path, &data)?;
-        assert!(migrate(&path, temp.path(), &dest).is_err());
+        assert!(convert(&path, temp.path(), &dest).is_err());
         assert!(!dest.exists());
         assert_eq!(data, fs::read(&path)?);
     }
@@ -122,7 +122,7 @@ fn signed_odd_mono_padding_and_integer_extended_rate() -> Result<()> {
     let path = dir.path().join("Slate.aif");
     fs::write(&path, &bytes)?;
     let output = dir.path().join("out");
-    let result = migrate(&path, dir.path(), &output)?;
+    let result = convert(&path, dir.path(), &output)?;
     let doc = Session::load(&result)?;
     assert_eq!(doc.sample_rate, 44100);
     let mut plan = doc.prepare(&result)?;
