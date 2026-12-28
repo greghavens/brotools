@@ -153,6 +153,9 @@ impl Studio {
         self.span = Some(span);
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         if self.dirty() {
             return Err("save changes to the open session first".into());
         }
