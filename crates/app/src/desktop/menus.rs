@@ -23,7 +23,13 @@ impl Studio {
         };
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                later(ui, &["New…"]);
+                if ui
+                    .add_enabled(true, egui::Button::new("New…").shortcut_text("Ctrl+N"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.new_session();
+                }
                 if ui
                     .add(egui::Button::new("Open Session…").shortcut_text("Ctrl+O"))
                     .clicked()
@@ -35,7 +41,17 @@ impl Studio {
                 item(ui, open, "Save", "Ctrl+S", Action::Save(false));
                 item(ui, open, "Save As…", "Ctrl+Shift+S", Action::Save(true));
                 item(ui, open, "Save Copy In…", "", Action::RecoveryCopy);
-                later(ui, &["Save As Template…", "Revert to Saved…"]);
+                later(ui, &["Save As Template…"]);
+                if ui
+                    .add_enabled(
+                        self.revertible(),
+                        egui::Button::new("Revert to Saved…").shortcut_text(""),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.dialog = Some(dialogs::Dialog::Revert);
+                }
                 ui.separator();
                 item(ui, open, "Bounce Mix…", "Ctrl+Alt+B", Action::Bounce);
                 ui.menu_button("Import", |ui| {
@@ -77,7 +93,17 @@ impl Studio {
                 item(ui, any, "Clear", "Ctrl+B", clear);
                 later(ui, &["Cut Special", "Copy Special", "Paste Special"]);
                 ui.separator();
-                later(ui, &["Select All", "Selection"]);
+                if ui
+                    .add_enabled(
+                        open,
+                        egui::Button::new("Select All").shortcut_text("Ctrl+A"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.select_all();
+                }
+                later(ui, &["Selection"]);
                 item(ui, any, "Duplicate", "Ctrl+D", Action::Duplicate);
                 later(ui, &["Repeat…", "Shift…", "Insert Silence", "Snap To"]);
                 later(ui, &["Trim Clip"]);
@@ -126,6 +152,16 @@ impl Studio {
                 later(ui, &["Clip", "Waveforms", "Transport"]);
             });
             ui.menu_button("Track", |ui| {
+                if ui
+                    .add_enabled(
+                        open,
+                        egui::Button::new("New…").shortcut_text("Ctrl+Shift+N"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.new_tracks();
+                }
                 if ui.button("New Instrument Track").clicked() {
                     ui.close();
                     if let Err(e) = self.add_midi(None) {
@@ -134,7 +170,17 @@ impl Studio {
                 }
                 later(ui, &["Group…", "Duplicate…", "Split Into Mono"]);
                 later(ui, &["Make Inactive", "Delete…", "Freeze", "Commit…"]);
-                later(ui, &["Bounce…", "Scroll To Track…"]);
+                later(ui, &["Bounce…"]);
+                if ui
+                    .add_enabled(
+                        open,
+                        egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.scroll_to_track();
+                }
             });
             ui.menu_button("Clip", |ui| {
                 item(ui, clip, "Mute/Unmute", "Ctrl+M", Action::ToggleClipMute);
@@ -199,7 +245,12 @@ impl Studio {
                         self.view = view;
                     }
                 }
-                later(ui, &["MIDI Editor", "Score Editor", "Transport"]);
+                later(ui, &["MIDI Editor", "Score Editor"]);
+                let transport = egui::Button::new("Transport");
+                if ui.add(transport.selected(self.floats.transport)).clicked() {
+                    ui.close();
+                    self.floats.transport ^= true;
+                }
                 if ui
                     .add_enabled(open, egui::Button::new("Memory Locations"))
                     .clicked()

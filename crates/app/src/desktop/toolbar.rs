@@ -345,7 +345,7 @@ impl Studio {
                 });
             });
     }
-    fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+    pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         well(ui, at(o, 7., 10., 45., 300.));
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);

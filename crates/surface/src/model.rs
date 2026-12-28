@@ -10,7 +10,7 @@ pub enum Target {
     Master,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum StripKey {
     Mute,
     Solo,
@@ -40,8 +40,13 @@ pub enum Event {
     Fader { on: Target, position: f32 },
     /// Clicks of the V-Pot above a track, clockwise positive.
     Pan { track: u64, ticks: i32 },
+    /// A pan knob with ends was turned. -1 is left and 1 is right.
+    PanTo { track: u64, at: f32 },
     /// A strip button went down.
     Strip { track: u64, key: StripKey },
+    /// A mixer changed a mute or solo of its own. Take over the state instead
+    /// of switching to the other one.
+    Set { track: u64, key: StripKey, on: bool },
     /// Transport and every other button. Every press ends in a release.
     Button { button: Button, down: bool },
     /// The first strip now shows this position in the track list.
@@ -132,6 +137,26 @@ pub enum Counter {
     Samples(u64),
 }
 impl Counter {
+    /// For displays that take any text.
+    pub(crate) fn text(self) -> String {
+        match self {
+            Self::Blank => String::new(),
+            Self::Timecode {
+                hours,
+                minutes,
+                seconds,
+                frames,
+            } => format!("{hours:02}:{minutes:02}:{seconds:02}:{frames:02}"),
+            Self::Bars { bar, beat, tick } => format!("{bar}|{beat}|{tick:03}"),
+            Self::Time {
+                minutes,
+                seconds,
+                millis,
+            } => format!("{minutes}:{seconds:02}.{millis:03}"),
+            Self::Feet { feet, frames } => format!("{feet}+{frames:02}"),
+            Self::Samples(at) => at.to_string(),
+        }
+    }
     /// Characters from left to right, each with its decimal point. `wide` is
     /// the ten digits of a Mackie Control, otherwise the eight of a HUI.
     pub(crate) fn digits(self, wide: bool) -> Vec<(u8, bool)> {

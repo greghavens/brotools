@@ -3,6 +3,7 @@ mod automation;
 mod clipboard;
 mod cycle;
 mod devices;
+mod dialogs;
 mod floats;
 mod icons;
 mod locations;
@@ -187,6 +188,7 @@ struct Studio {
     selection: Option<(usize, usize)>,
     solo: solo::Solo,
     floats: floats::Floats,
+    dialog: Option<dialogs::Dialog>,
     zoom: f32,
     scroll: f32,
     peak: f32,
@@ -492,13 +494,24 @@ impl Studio {
             return Ok(());
         };
         let from = self.history.done();
-        if !self.history.go(&mut doc, done) {
+        // Solos follow every edit on the way, as single steps would have them.
+        let mut solo = self.solo.clone();
+        while self.history.done() != done {
+            let (at, before) = (self.history.done(), doc.clone());
+            let next = if done > at { at + 1 } else { at - 1 };
+            if !self.history.go(&mut doc, next) {
+                break;
+            }
+            solo.follow(&before, &doc);
+        }
+        if self.history.done() == from {
             return Ok(());
         }
         if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
             self.history.go(&mut doc, from);
             return Err(err);
         }
+        self.solo = solo;
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
@@ -1109,6 +1122,18 @@ impl Studio {
             };
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
+            }
+            if pressed(all | Modifiers::SHIFT, Key::N) {
+                return self.new_tracks();
+            }
+            if pressed(all | Modifiers::ALT, Key::F) {
+                return self.scroll_to_track();
+            }
+            if pressed(all, Key::N) {
+                return self.new_session();
+            }
+            if pressed(all, Key::A) {
+                return self.select_all();
             }
             if pressed(all, Key::O) {
                 return self.open();
@@ -2247,7 +2272,7 @@ impl eframe::App for Studio {
                     stop |= ui.button("Stop and keep take   [Space]").clicked();
                 });
             });
-            self.floats(ctx, false);
+            stop |= self.floats(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
@@ -2340,6 +2365,8 @@ impl eframe::App for Studio {
             self.left_out_window(ctx);
         } else if self.preflight.is_some() {
             self.preflight_window(ctx);
+        } else if self.dialog.is_some() {
+            self.dialog_window(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
         } else if self.routes.is_some() {

@@ -59,9 +59,11 @@ fn clips(changed: &[(&Track, &Track)]) -> &'static str {
         (before, after) = (before + frames(&a.clips), after + frames(&b.clips));
     }
     if new > old {
-        return match before == after {
-            true => "Separate Clips",
-            false => "Add Clips",
+        // Clearing the middle of a clip leaves more clips and less audio.
+        return match after.cmp(&before) {
+            std::cmp::Ordering::Equal => "Separate Clips",
+            std::cmp::Ordering::Less => "Clear Clips",
+            std::cmp::Ordering::Greater => "Add Clips",
         };
     }
     if new < old {

@@ -94,6 +94,48 @@ fn silence_means_offline_and_a_reply_restores_everything() {
 }
 
 #[test]
+fn nothing_can_be_held_before_the_first_reply() {
+    let state = tracks(1);
+    let mut s = ready(&state);
+    for at in [1000, 2000, 3000] {
+        s.show(&state, ms(at));
+    }
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: false }]);
+    s.receive(0, &press(0, 0), ms(3001));
+    s.receive(0, &press(0x0e, 4), ms(3001));
+    assert_eq!(s.events(), []);
+    s.receive(0, &REPLY, ms(3100));
+    s.receive(0, &[0xb0, 0, 0x7f, 0x20, 0x7f], ms(3101));
+    // The link is back without a stale hand on the fader.
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
+}
+
+#[test]
+fn a_cut_port_ends_only_its_zone() {
+    let state = tracks(8);
+    let mut s = ready(&state);
+    s.receive(0, &press(0, 0), ms(1));
+    s.receive(0, &press(0x0e, 4), ms(1));
+    let touch = |held| Event::Touch { on: ONE, held };
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    assert_eq!(s.events(), [touch(true), play(true)]);
+    s.receive(0, &[0xb0, 0x2f, 0xb0], ms(2));
+    assert_eq!(s.events(), [play(false)]);
+    // The zone is still known.
+    s.receive(0, &[0x2f, 0x43], ms(3));
+    let button = Button::Stop;
+    assert_eq!(s.events(), [Event::Button { button, down: true }]);
+    // A lost zone could have been any.
+    s.receive(0, &[0xb0, 0x0f, 0xb0, 0x2f, 0x44], ms(4));
+    let stop = Event::Button {
+        button,
+        down: false,
+    };
+    assert_eq!(s.events(), [touch(false), stop]);
+}
+
+#[test]
 fn a_reset_or_a_long_pause_of_ours_redraws() {
     let state = tracks(1);
     let mut s = ready(&state);

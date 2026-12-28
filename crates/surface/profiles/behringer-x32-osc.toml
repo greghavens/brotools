@@ -1,0 +1,20 @@
+schema = 1
+name = "Behringer X32 or Midas M32 over the network"
+status = "unverified"
+note = "Uses the console's port 10023. Set write to true only to let Bro Tools move the console's own faders and mutes, which changes its sound."
+protocol = "osc"
+units = 1
+strips = 32
+touch = false
+
+[osc]
+write = false
+states = true
+mute_inverted = true
+fader = "/ch/{nn}/mix/fader"
+pan = "/ch/{nn}/mix/pan"
+solo = "/-stat/solosw/{nn}"
+mute = "/ch/{nn}/mix/on"
+name = "/ch/{nn}/config/name"
+master = "/main/st/mix/fader"
+keepalive = ["/xremote", "/info"]

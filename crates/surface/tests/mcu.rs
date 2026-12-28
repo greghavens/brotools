@@ -248,15 +248,15 @@ fn a_deleted_track_lets_go_of_its_fader() {
 fn faders_without_touch_are_held_while_they_move() {
     let mut state = tracks(2);
     let mut s = ready("units=1\ntouch=false", &state);
-    s.receive(0, &[0xe0, 0, 0x40], ms(100));
-    s.receive(0, &[0xe0, 0, 0x60], ms(400));
+    s.receive(0, &[0xe0, 0, 0x40], ms(600));
+    s.receive(0, &[0xe0, 0, 0x60], ms(900));
     let events = s.events();
     let held = |held| Event::Touch { on: ONE, held };
     assert_eq!((events.len(), events[0]), (3, held(true)));
     state.tracks[0].fader = 0.1;
-    s.show(&state, ms(899));
+    s.show(&state, ms(1399));
     assert!(s.events().is_empty() && s.output(0).is_empty());
-    s.show(&state, ms(900));
+    s.show(&state, ms(1400));
     assert_eq!(s.events(), [held(false)]);
     assert_eq!(s.output(0)[0], 0xe0);
     // With touch, movement nobody caused is the motor's own.
@@ -404,6 +404,88 @@ fn losing_a_unit_lets_go_and_its_return_restores_everything() {
     s.receive(0, b"\xf0\0\0\x66\x14\x03ABCDEFG\xf7", ms(8));
     s.show(&state, ms(9));
     assert!(has(&s.output(0), &[0xe0, 0x7f, 0x7f]));
+}
+
+#[test]
+fn a_reset_lets_go_and_redraws() {
+    let state = tracks(1);
+    let mut s = ready("units=1", &state);
+    let button = Button::Rewind;
+    let press = |down| Event::Button { button, down };
+    let touch = |held| Event::Touch { on: ONE, held };
+    s.receive(0, &[0x90, 0x68, 0x7f, 0x5b, 0x7f, 0x5b, 0x7f], ms(1));
+    assert_eq!(s.events(), [touch(true), press(true)], "one press");
+    s.receive(0, &[0xff], ms(2));
+    let gone = Event::Link { unit: 0, up: false };
+    assert_eq!(s.events(), [touch(false), press(false), gone]);
+    assert_eq!(s.output(0), [0xf0, 0, 0, 0x66, 0x14, 0, 0xf7]);
+    let answer = [0xf0, 0, 0, 0x66, 0x14, 3, 1, 2, 3, 4, 5, 6, 7, 0xf7];
+    s.receive(0, &answer, ms(3));
+    s.show(&state, ms(3));
+    let out = s.output(0);
+    assert!(has(&out, &[0xe0, 0, 0]) && has(&out, b"\x12\x00Tr 0   \xf7"));
+}
+
+#[test]
+fn a_cut_message_never_drives_a_fader_that_may_be_held() {
+    let mut state = tracks(2);
+    let mut s = ready("units=1", &state);
+    let touch = |held| Event::Touch { on: ONE, held };
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    s.receive(0, &[0x90, 0x68, 0x7f], ms(1));
+    // A cut fader message ends nothing, a cut button only itself.
+    s.receive(
+        0,
+        &[0xe0, 0x10, 0x90, 0x5e, 0x7f, 0x90, 0x5e, 0x90, 0x5b],
+        ms(2),
+    );
+    assert_eq!(s.events(), [touch(true), play(true), play(false)]);
+    // This may have been the release. The session's move waits all the same.
+    s.receive(0, &[0x90, 0x68, 0xb0], ms(3));
+    assert_eq!(s.events(), [touch(false)]);
+    state.tracks[0].fader = 1.;
+    s.show(&state, ms(4));
+    assert_eq!(s.output(0), []);
+    // It was not: the hand moves on, and then lets go.
+    s.receive(0, &[0xe0, 0, 0], ms(5));
+    let position = 0.;
+    assert_eq!(
+        s.events(),
+        [touch(true), Event::Fader { on: ONE, position }]
+    );
+    s.receive(0, &[0x90, 0x68, 0], ms(6));
+    assert_eq!(s.events(), [touch(false)]);
+    s.show(&state, ms(6));
+    assert_eq!(s.output(0), [0xe0, 0x7f, 0x7f]);
+    // Doubt also ends with a release that arrives.
+    s.receive(0, &[0x90, 0x68, 0x7f, 0x90, 0x90, 0x68, 0], ms(7));
+    assert_eq!(s.events(), [touch(true), touch(false)]);
+    s.show(&state, ms(8));
+    assert_eq!(s.output(0), [0xe0, 0x7f, 0x7f]);
+}
+
+#[test]
+fn doubt_does_not_carry_a_hand_to_another_track() {
+    let state = tracks(16);
+    // The bank moves before the cut, or after it.
+    for early in [true, false] {
+        let mut s = ready("units=1", &state);
+        s.receive(0, &[0x90, 0x68, 0x7f], ms(1));
+        if early {
+            s.view(8);
+        }
+        s.receive(0, &[0x90, 0x68, 0xb0], ms(2));
+        s.view(8);
+        s.events();
+        s.receive(0, &[0xe0, 0, 0x20], ms(3));
+        assert_eq!(s.events(), []);
+        s.show(&state, ms(3));
+        assert!(!has(&s.output(0), &[0xe0, 0, 0]));
+        s.receive(0, &[0x90, 0x68, 0x7f], ms(4));
+        let on = Target::Track(108);
+        assert_eq!(s.events(), [Event::Touch { on, held: true }]);
+    }
 }
 
 #[test]
