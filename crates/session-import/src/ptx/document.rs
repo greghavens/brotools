@@ -1,0 +1,479 @@
+//! Field decoding for the records Brotools understands. No conversion here.
+use super::container::{Block, Container, Cursor};
+use brotools_engine::Result;
+use serde::Serialize;
+
+/// Musical positions set this bit and count from TICK_ORIGIN.
+const MUSICAL: u64 = 1 << 62;
+const TICK_ORIGIN: u64 = 1_000_000_000_000;
+pub(super) const TICKS_PER_QUARTER: u64 = 960_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Position {
+    Samples(u64),
+    Ticks(i64),
+}
+impl Position {
+    fn decode(raw: u64) -> Result<Self> {
+        if raw & MUSICAL != 0 {
+            Ok(Self::Ticks(musical(raw & !MUSICAL)?))
+        } else if raw >> 60 == 0 {
+            Ok(Self::Samples(raw))
+        } else {
+            Err("unrecognized session timebase".into())
+        }
+    }
+}
+fn musical(raw: u64) -> Result<i64> {
+    i64::try_from(raw)
+        .ok()
+        .and_then(|n| n.checked_sub(TICK_ORIGIN as i64))
+        .ok_or_else(|| "musical position overflow".into())
+}
+
+pub(super) struct Media {
+    pub name: String,
+    pub rate: u32,
+    pub channels: u8,
+    pub frames: u64,
+}
+pub(super) struct AudioClip {
+    pub name: String,
+    pub offset: u64,
+    pub frames: u64,
+    pub media: usize,
+    pub channel: u32,
+}
+pub(super) struct MidiClip {
+    pub name: String,
+    pub offset: i64,
+    pub ticks: u64,
+    pub chunk: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FadeKind {
+    Cross,
+    Out,
+    In,
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fade {
+    pub kind: FadeKind,
+    /// Raw curve identifier. Meaning is not established by the test corpus.
+    pub curve: u8,
+    pub length: u64,
+    /// Samples between the start of the ramp and its placement anchor.
+    pub before: u64,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Placement {
+    pub index: usize,
+    pub fade: bool,
+    pub muted: bool,
+    pub at: Position,
+}
+pub(super) struct Playlist {
+    pub name: String,
+    pub events: Vec<Placement>,
+}
+pub(super) struct TrackRow {
+    pub name: String,
+    pub channels: Vec<usize>,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Note {
+    pub at: i64,
+    pub ticks: u64,
+    pub key: u8,
+    pub velocity: u8,
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tempo {
+    pub at: i64,
+    pub bpm: f64,
+}
+pub(super) struct Marker {
+    pub number: u32,
+    pub name: String,
+    pub at: Position,
+}
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PluginRef {
+    pub name: String,
+    pub manufacturer: String,
+    pub product: String,
+    pub variant: String,
+    pub bundle: String,
+}
+
+pub(super) struct Document {
+    pub rate: u32,
+    pub media: Vec<Media>,
+    pub clips: Vec<AudioClip>,
+    pub midi_clips: Vec<MidiClip>,
+    pub fades: Vec<Fade>,
+    pub playlists: Vec<Playlist>,
+    pub midi_playlists: Vec<Playlist>,
+    pub tracks: Vec<TrackRow>,
+    pub notes: Vec<Vec<Note>>,
+    pub tempos: Vec<Tempo>,
+    pub markers: Vec<Marker>,
+    pub plugins: Vec<PluginRef>,
+}
+
+impl Document {
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let c = Container::parse(raw)?;
+        let format = c.top(0x1028)?.ok_or("session lacks a format record")?;
+        let mut format = c.read(format);
+        format.skip(2)?;
+        let rate = format.u32()?;
+        if !(8_000..=768_000).contains(&rate) {
+            return Err(format!("implausible session rate {rate}").into());
+        }
+        let doc = Self {
+            rate,
+            media: media(&c)?,
+            clips: rows(&c, 0x262a, 0x2629, audio_clip)?,
+            midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
+            fades: rows(&c, 0x2630, 0x262f, fade)?,
+            playlists: rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?,
+            midi_playlists: rows(&c, 0x1058, 0x1057, |c, b| playlist(c, b, 0x1056))?,
+            tracks: rows(&c, 0x1015, 0x1014, track)?,
+            notes: notes(&c)?,
+            tempos: tempos(&c)?,
+            markers: markers(&c)?,
+            plugins: rows(&c, 0x1018, 0x1017, plugin)?,
+        };
+        doc.check()?;
+        Ok(doc)
+    }
+    /// Every cross-reference must resolve before any edit is trusted.
+    fn check(&self) -> Result<()> {
+        for clip in &self.clips {
+            let media = self
+                .media
+                .get(clip.media)
+                .ok_or_else(|| format!("clip {} references unknown audio", clip.name))?;
+            if clip.channel >= u32::from(media.channels)
+                || clip
+                    .offset
+                    .checked_add(clip.frames)
+                    .is_none_or(|n| n > media.frames)
+            {
+                return Err(format!("clip {} exceeds its source audio", clip.name).into());
+            }
+        }
+        for clip in &self.midi_clips {
+            if clip.chunk >= self.notes.len() {
+                return Err(format!("MIDI clip {} references unknown notes", clip.name).into());
+            }
+        }
+        for (lists, clips) in [
+            (&self.playlists, self.clips.len()),
+            (&self.midi_playlists, self.midi_clips.len()),
+        ] {
+            for list in lists {
+                for e in &list.events {
+                    let limit = if e.fade { self.fades.len() } else { clips };
+                    if e.index >= limit {
+                        return Err(
+                            format!("playlist {} references an unknown clip", list.name).into()
+                        );
+                    }
+                }
+            }
+        }
+        for t in &self.tracks {
+            if t.channels.iter().any(|&n| n >= self.playlists.len()) {
+                return Err(format!("track {} references an unknown playlist", t.name).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn rows<T>(
+    c: &Container,
+    list: u16,
+    item: u16,
+    read: impl Fn(&Container, &Block) -> Result<T>,
+) -> Result<Vec<T>> {
+    let Some(list) = c.top(list)? else {
+        return Ok(vec![]);
+    };
+    c.list(list, item)?
+        .into_iter()
+        .map(|b| read(c, b))
+        .collect()
+}
+
+fn media(c: &Container) -> Result<Vec<Media>> {
+    let Some(list) = c.top(0x1004)? else {
+        return Ok(vec![]);
+    };
+    let mut tables = list.of(0x103a);
+    let table = tables.next().ok_or("session lacks audio names")?;
+    // Sessions often carry a second, empty table. Names in it have no known role.
+    for extra in tables {
+        if c.read(extra).u32()? != 0 {
+            return Err("session repeats its audio names".into());
+        }
+    }
+    let mut r = c.read(table);
+    let count = r.u32()?;
+    let mut names = Vec::new();
+    for _ in 0..count {
+        let kind = r.u8()?;
+        r.skip(4)?;
+        let name = r.text()?;
+        r.skip(4)?;
+        // Other kinds describe volumes and folders.
+        if kind == 2 {
+            names.push(name);
+        }
+    }
+    let records = c.list(list, 0x1003)?;
+    if records.len() != names.len() {
+        return Err("audio names and audio records disagree".into());
+    }
+    records
+        .into_iter()
+        .zip(names)
+        .map(|(record, name)| {
+            let mut r = c.read(record.only(0x1001)?);
+            let rate = r.u32()?;
+            let channels = r.u8()?;
+            r.skip(1)?;
+            Ok(Media {
+                name,
+                rate,
+                channels,
+                frames: r.u64()?,
+            })
+        })
+        .collect()
+}
+
+/// Name, then source offset and length with widths packed into nibbles.
+fn span(r: &mut Cursor) -> Result<(String, u64, u64)> {
+    let name = r.text()?;
+    let widths: [u8; 5] = r.take(5)?.try_into()?;
+    let offset = r.uint(usize::from(widths[1] >> 4))?;
+    let length = r.uint(usize::from(widths[2] >> 4))?;
+    Ok((name, offset, length))
+}
+fn after<'a>(c: &'a Container, parent: &Block, child: &Block) -> Cursor<'a> {
+    c.cursor(child.body.end..parent.body.end)
+}
+fn audio_clip(c: &Container, b: &Block) -> Result<AudioClip> {
+    let core = b.only(0x2628)?;
+    let (name, offset, frames) = span(&mut c.read(core))?;
+    let mut tail = after(c, b, core);
+    Ok(AudioClip {
+        name,
+        offset,
+        frames,
+        media: tail.u32()? as usize,
+        channel: tail.u32()?,
+    })
+}
+fn midi_clip(c: &Container, b: &Block) -> Result<MidiClip> {
+    let core = b.only(0x2628)?;
+    let (name, offset, ticks) = span(&mut c.read(core))?;
+    Ok(MidiClip {
+        name,
+        offset: musical(offset)?,
+        ticks,
+        chunk: after(c, b, core).u32()? as usize,
+    })
+}
+fn fade(c: &Container, b: &Block) -> Result<Fade> {
+    let mut r = c.read(b);
+    r.skip(4)?;
+    let widths: [u8; 4] = r.take(4)?.try_into()?;
+    if widths[2] != 0 || widths[3] != 0 {
+        return Err("unsupported fade record".into());
+    }
+    let before = r.uint(usize::from(widths[1] & 15))?;
+    let length = r.uint(usize::from(widths[1] >> 4))?;
+    let kind = match r.u8()? {
+        1 => FadeKind::Cross,
+        2 => FadeKind::Out,
+        3 => FadeKind::In,
+        other => return Err(format!("unknown fade type {other}").into()),
+    };
+    let consistent = match kind {
+        FadeKind::In => before == 0,
+        FadeKind::Out => before == length,
+        FadeKind::Cross => before <= length,
+    };
+    if !consistent {
+        return Err("inconsistent fade geometry".into());
+    }
+    Ok(Fade {
+        kind,
+        length,
+        before,
+        curve: r.u8()?,
+    })
+}
+fn playlist(c: &Container, b: &Block, item: u16) -> Result<Playlist> {
+    let mut r = c.read(b);
+    let name = r.text()?;
+    let count = r.u32()? as usize;
+    let rows = b.of(item).collect::<Vec<_>>();
+    if rows.len() != count {
+        return Err(format!("playlist {name} has an unexpected event count").into());
+    }
+    let events = rows
+        .into_iter()
+        .map(|row| {
+            let core = row.only(0x104f)?;
+            let mut r = c.read(core);
+            r.skip(2)?;
+            let index = r.u32()? as usize;
+            r.skip(1)?;
+            let at = Position::decode(r.u64()?)?;
+            // MIDI rows end with the core record and carry no fade or mute state.
+            let (fade, muted) = if item == 0x1050 {
+                let mut flags = after(c, row, core);
+                match (flags.u8()?, flags.u8()?) {
+                    (kind @ 0..=1, active @ 0..=1) => (kind == 1, active == 0),
+                    _ => return Err(format!("playlist {name} has an unknown event type").into()),
+                }
+            } else {
+                (false, false)
+            };
+            Ok(Placement {
+                index,
+                at,
+                fade,
+                muted,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Playlist { name, events })
+}
+fn track(c: &Container, b: &Block) -> Result<TrackRow> {
+    let mut r = c.read(b);
+    let name = r.text()?;
+    r.skip(1)?;
+    let count = r.u32()?;
+    if count > 64 {
+        return Err(format!("implausible channel count on {name}").into());
+    }
+    let channels = (0..count)
+        .map(|_| Ok(usize::from(r.u16()?)))
+        .collect::<Result<_>>()?;
+    Ok(TrackRow { name, channels })
+}
+
+const NOTE_BYTES: usize = 35;
+fn notes(c: &Container) -> Result<Vec<Vec<Note>>> {
+    let Some(block) = c.top(0x2000)? else {
+        return Ok(vec![]);
+    };
+    let mut r = c.read(block);
+    let count = r.u32()?;
+    let mut chunks = Vec::new();
+    for _ in 0..count {
+        if r.take(6)? != b"MdChun" {
+            return Err("unrecognized MIDI chunk".into());
+        }
+        r.skip(2)?;
+        let size = r.u32()? as usize;
+        let mut chunk = Cursor::new(r.take(size)?);
+        if chunk.take(5)? != b"MdNLB" {
+            return Err("unrecognized MIDI note list".into());
+        }
+        chunk.skip(6)?;
+        let count = chunk.u32()? as usize;
+        if count > chunk.rest().len() / NOTE_BYTES {
+            return Err("truncated MIDI note list".into());
+        }
+        let mut list = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut n = Cursor::new(chunk.take(NOTE_BYTES)?);
+            let Position::Ticks(at) = Position::decode(n.u64()?)? else {
+                return Err("sample-based MIDI notes are unsupported".into());
+            };
+            let key = n.u8()?;
+            let ticks = n.u64()? & !MUSICAL;
+            let velocity = n.u8()?;
+            if key > 127 || velocity > 127 || ticks >> 48 != 0 {
+                return Err("invalid MIDI note".into());
+            }
+            list.push(Note {
+                at,
+                ticks,
+                key,
+                velocity,
+            });
+        }
+        // Clips look up their window by attack position.
+        list.sort_by_key(|n| n.at);
+        chunks.push(list);
+    }
+    Ok(chunks)
+}
+fn tempos(c: &Container) -> Result<Vec<Tempo>> {
+    let Some(block) = c.top(0x2028)? else {
+        return Ok(vec![]);
+    };
+    let data = c.read(block).rest();
+    let mut out = Vec::<Tempo>::new();
+    let mut at = 0;
+    while let Some(found) = data[at..].windows(5).position(|w| w == b"TMS\x01\0") {
+        let mut r = Cursor::new(&data[at + found..]);
+        r.skip(19)?;
+        let tick = musical(r.uint(8)?)?;
+        r.skip(2)?;
+        let bpm = f64::from_bits(r.u64()?);
+        if !(5. ..=1000.).contains(&bpm) || out.last().is_some_and(|t| t.at >= tick) {
+            return Err("unsupported tempo event".into());
+        }
+        out.push(Tempo { at: tick, bpm });
+        at += found + 5;
+    }
+    Ok(out)
+}
+fn markers(c: &Container) -> Result<Vec<Marker>> {
+    let Some(block) = c.top(0x2030)? else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::new();
+    for b in c.list(block, 0x2077)? {
+        let mut r = c.read(b);
+        let number = u32::from(r.u16()?);
+        let flags: [u8; 4] = r.take(4)?.try_into()?;
+        let name = r.text()?;
+        // Other memory locations recall window layouts without a position.
+        if flags[1] == 9 {
+            out.push(Marker {
+                number,
+                name,
+                at: Position::decode(r.u64()?)?,
+            });
+        }
+    }
+    Ok(out)
+}
+fn plugin(c: &Container, b: &Block) -> Result<PluginRef> {
+    let mut r = c.read(b);
+    r.skip(1)?;
+    let name = r.text()?;
+    let mut code =
+        || -> Result<String> { Ok(r.take(4)?.iter().rev().map(|&b| char::from(b)).collect()) };
+    let (manufacturer, product, variant) = (code()?, code()?, code()?);
+    r.skip(7)?;
+    Ok(PluginRef {
+        name,
+        manufacturer,
+        product,
+        variant,
+        bundle: r.text()?,
+    })
+}
