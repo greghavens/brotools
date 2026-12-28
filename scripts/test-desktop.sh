@@ -3,7 +3,7 @@
 set -euo pipefail
 work=$(mktemp -d)
 export XDG_STATE_HOME="$work/state"
-trap 'rm -rf -- "$work"' EXIT
+trap 'echo "Kept test files in $work"' EXIT
 python3 - "$work" <<'PY'
 from pathlib import Path
 import sys
