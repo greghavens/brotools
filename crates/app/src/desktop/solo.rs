@@ -10,7 +10,7 @@ pub(super) enum Press {
     Safe,
     Every,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Solo {
     on: BTreeSet<usize>,
     /// Tracks set apart from the way their kind starts out.
