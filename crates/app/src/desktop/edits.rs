@@ -89,8 +89,9 @@ struct Kept {
     span: tools::Span,
     /// An edit made this range, the user did not draw it.
     made: bool,
-    /// The clip, when one was picked instead of a range.
-    clip: Option<((usize, usize), Clip)>,
+    /// The clip, when one was picked instead of a range, and how many on its
+    /// track were equal to it.
+    clip: Option<((usize, usize), Clip, usize)>,
 }
 impl Kept {
     fn same(&self, other: &Self) -> bool {
@@ -101,7 +102,7 @@ impl Kept {
 impl Editing {
     /// Earlier selections mean nothing once the tracks are others.
     pub fn forget(&mut self) {
-        (self.seen, self.last) = (None, None);
+        (self.seen, self.last, self.made) = (None, None, None);
     }
 }
 /// An edit that waits for leave, with the place it was meant for.
@@ -849,16 +850,21 @@ impl Studio {
     }
     /// Remember the selection that a new one takes the place of.
     pub(super) fn follow_selection(&mut self) {
-        if self.drag.is_some() {
+        if let Some(drag) = &self.drag {
+            if matches!(drag, tools::Drag::Select) {
+                self.editing.made = None;
+            }
             return;
         }
         let clip = || {
             let (t, c) = self.selection?;
-            let clip = self.doc.as_ref()?.tracks.get(t)?.clips.get(c)?;
+            let clips = &self.doc.as_ref()?.tracks.get(t)?.clips;
+            let clip = clips.get(c)?;
+            let alike = clips.iter().filter(|o| *o == clip).count();
             Some(Kept {
                 span: self.area().ok()?.span()?,
                 made: false,
-                clip: Some(((t, c), clip.clone())),
+                clip: Some(((t, c), clip.clone(), alike)),
             })
         };
         let now = match &self.span {
@@ -886,17 +892,20 @@ impl Studio {
             let last = self.editing.last.clone();
             let last = last.filter(|k| *k.span.tracks().end() < tracks);
             let Kept { span, made, clip } = last.ok_or("there is no earlier selection")?;
-            let Some(((t, _), clip)) = clip else {
+            let Some(((t, was), clip, alike)) = clip else {
                 self.editing.made = made.then(|| span.clone());
                 return self.mark(span);
             };
             // The range around a clip that is gone would select others.
             let doc = self.doc.as_ref().ok_or("open a session")?;
             let rows = doc.tracks[t].clips.iter().enumerate();
-            let mut same = rows.filter(|(_, c)| **c == clip);
-            let (Some((c, _)), None) = (same.next(), same.next()) else {
-                return Err("the clip that was selected has changed".into());
-            };
+            let same = rows.filter(|(_, c)| **c == clip).map(|(c, _)| c);
+            let same = same.collect::<Vec<_>>();
+            // With one of several equal clips gone, it may be the one picked.
+            let c = same.iter().min_by_key(|c| c.abs_diff(was));
+            let c = *c
+                .filter(|_| same.len() == alike)
+                .ok_or("the clip that was selected has changed")?;
             self.mark(span)?;
             self.pick_clip(t, c);
             return Ok(());
