@@ -3,6 +3,8 @@
 //! The callback owns no file handles or blocking primitives.
 use super::*;
 use cpal::Sample;
+pub use listen::Gains;
+use listen::{Levels, Listen, Monitor};
 use overdub::{Clock, MonitorIn, Tap};
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -39,10 +41,6 @@ impl From<audio_io::Pick> for Inputs {
     }
 }
 
-/// How loud the left and then the right input is heard on each output. A mono
-/// input is the left one.
-pub type Gains = [[f32; 2]; 2];
-
 /// One armed track.
 #[derive(Clone, Debug)]
 pub struct Armed {
@@ -69,10 +67,6 @@ struct Shared {
     high_water: AtomicU64,
     /// Two per track.
     peaks: Vec<AtomicU32>,
-    /// What each track adds to the monitored outputs, two per track.
-    heard: Vec<AtomicU32>,
-    /// Four per track.
-    gains: Vec<AtomicU32>,
     notices: Notices,
     failed: AtomicBool,
     stop: AtomicBool,
@@ -97,12 +91,6 @@ impl Shared {
             frames: AtomicU64::new(0),
             high_water: AtomicU64::new(0),
             peaks: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
-            heard: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
-            gains: armed
-                .iter()
-                .flat_map(|a| a.monitor.into_iter().flatten())
-                .map(|g| AtomicU32::new(g.to_bits()))
-                .collect(),
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -158,22 +146,12 @@ impl Shared {
     }
 }
 
-struct Monitor {
-    out: MonitorIn,
-    /// Gains reached by the last block, ramped to the new ones over the next.
-    last: Vec<Gains>,
-    next: Vec<Gains>,
-    /// Loudest of each track in this block.
-    loud: Vec<[f32; 2]>,
-}
 /// Everything the input callback owns.
 pub(crate) struct Capture {
     queue: Producer<f32>,
     shared: Arc<Shared>,
     /// Device channels in queue order, and the meter each one feeds.
     lanes: Vec<(usize, usize)>,
-    /// Left and right device channel per track.
-    pairs: Vec<[usize; 2]>,
     peaks: Vec<f32>,
     channels: usize,
     seen: u64,
@@ -185,7 +163,7 @@ impl Capture {
         channels: usize,
         shared: Arc<Shared>,
         queue: Producer<f32>,
-        monitor: Option<MonitorIn>,
+        monitor: Option<Monitor>,
     ) -> Self {
         let lanes = armed
             .iter()
@@ -195,24 +173,14 @@ impl Capture {
                 list.map(move |(side, c)| (usize::from(c), 2 * i + side))
             })
             .collect::<Vec<_>>();
-        let pairs = armed.iter().map(|a| match a.inputs {
-            Inputs::Mono(n) => [usize::from(n); 2],
-            Inputs::Stereo(l, r) => [usize::from(l), usize::from(r)],
-        });
         Self {
             queue,
             shared,
             peaks: vec![0.; lanes.len()],
             lanes,
-            pairs: pairs.collect(),
             channels,
             seen: 0,
-            monitor: monitor.map(|out| Monitor {
-                out,
-                last: vec![Gains::default(); armed.len()],
-                next: vec![Gains::default(); armed.len()],
-                loud: vec![[0.; 2]; armed.len()],
-            }),
+            monitor,
         }
     }
     pub(crate) fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
@@ -227,55 +195,10 @@ impl Capture {
             clock.captured(self.seen, now, latency);
         }
         self.seen += (data.len() / self.channels) as u64;
-        self.hear(data);
+        if let Some(monitor) = &mut self.monitor {
+            monitor.hear(data);
+        }
         self.keep(data);
-    }
-    fn hear<T: SizedSample>(&mut self, data: &[T])
-    where
-        f32: FromSample<T>,
-    {
-        let Some(Monitor {
-            out,
-            last,
-            next,
-            loud,
-        }) = &mut self.monitor
-        else {
-            return;
-        };
-        for (i, gain) in next.iter_mut().enumerate() {
-            let read = |n: usize| f32::from_bits(self.shared.gains[4 * i + n].load(Relaxed));
-            *gain = [[read(0), read(1)], [read(2), read(3)]];
-        }
-        let count = data.len() / self.channels;
-        loud.fill([0.; 2]);
-        let (pairs, from, to) = (&self.pairs, &*last, &*next);
-        let mixed = data
-            .chunks_exact(self.channels)
-            .enumerate()
-            .map(|(n, frame)| {
-                let ramp = (n + 1) as f32 / count as f32;
-                let mut sum = [0.; 2];
-                let tracks = pairs.iter().zip(from).zip(to).zip(&mut *loud);
-                for (((pair, from), to), loud) in tracks {
-                    if *from == Gains::default() && *to == Gains::default() {
-                        continue;
-                    }
-                    let input = pair.map(|c| f32::from_sample(frame[c]));
-                    for side in 0..2 {
-                        let gain = |i: usize| from[i][side] + (to[i][side] - from[i][side]) * ramp;
-                        let x = input[0] * gain(0) + input[1] * gain(1);
-                        loud[side] = loud[side].max(x.abs());
-                        sum[side] += x;
-                    }
-                }
-                sum
-            });
-        out.push(count, mixed);
-        for (slot, loud) in self.shared.heard.iter().zip(loud.iter().flatten()) {
-            slot.fetch_max(loud.to_bits(), Relaxed);
-        }
-        last.copy_from_slice(next);
     }
     fn keep<T: SizedSample>(&mut self, data: &[T])
     where
@@ -355,6 +278,25 @@ impl Capture {
     }
 }
 
+/// The best way to open an input that has this channel.
+pub fn suit(
+    device: &cpal::Device,
+    rate: u32,
+    block: Option<u32>,
+    highest: u16,
+) -> Result<cpal::SupportedStreamConfig> {
+    let reach = audio_io::Pick {
+        first: highest,
+        stereo: false,
+    };
+    let native = device.default_input_config()?.channels();
+    let configs = device.supported_input_configs()?;
+    let chosen = audio_io::choose_input(configs, rate, block, Some(reach), native);
+    let (config, _) = chosen.ok_or_else(|| {
+        format!("device cannot record input {reach} at {rate} Hz and requested buffer size")
+    })?;
+    Ok(config)
+}
 fn capacity(rate: u32, width: usize) -> usize {
     // Ten seconds, up to 64 MB. Whole frames only.
     let most = (16_000_000 / width).max(16384);
@@ -652,6 +594,9 @@ pub struct Finished {
     pub errors: Vec<(usize, String)>,
 }
 
+/// What ties a take to the playback it runs with.
+type Duplex<'a> = (Arc<Clock>, &'a [Listen], MonitorIn);
+
 /// A running recording. Dropping it stops and still publishes the files.
 pub struct Multitrack {
     pub input_label: String,
@@ -664,6 +609,7 @@ pub struct Multitrack {
     /// Where each file is written until it gets its name.
     spools: Vec<PathBuf>,
     playback: Option<Arc<Control>>,
+    levels: Option<Arc<Levels>>,
     capacity: usize,
 }
 impl Multitrack {
@@ -697,9 +643,11 @@ impl Multitrack {
     }
     /// Record while `player` plays from `start`. Keep the playback open until
     /// the take is finished. A pause, stop or seek through it ends the take.
-    /// With passes, first loop the player over the same range.
+    /// With passes, first loop the player over the same range. The tracks in
+    /// `also` are heard if the device has their inputs, and not recorded.
     pub fn overdub(
         armed: &[Armed],
+        also: &[Listen],
         mut player: Player,
         start: u64,
         setup: &audio_io::Setup,
@@ -712,7 +660,7 @@ impl Multitrack {
         player.seek(start);
         let clock = Arc::new(Clock::new(rate, player.latency() as u64, independent));
         let (sender, monitor) = overdub::monitor(rate);
-        let duplex = Some((clock.clone(), sender));
+        let duplex = Some((clock.clone(), also, sender));
         let mut take = Self::open(&input, armed, rate, start, block, passes, duplex)?;
         let playback = open_output(
             player,
@@ -728,7 +676,7 @@ impl Multitrack {
         while take.frames() == 0 && !take.failed() && since.elapsed() < Duration::from_millis(500) {
             thread::sleep(Duration::from_millis(1));
         }
-        if let Err(e) = playback._stream.play() {
+        if let Err(e) = playback.start() {
             return Err(take.abandon(&e.to_string()));
         }
         Ok((take, playback))
@@ -750,19 +698,10 @@ impl Multitrack {
         start: u64,
         block: Option<u32>,
         passes: Option<Passes>,
-        duplex: Option<(Arc<Clock>, MonitorIn)>,
+        duplex: Option<Duplex>,
     ) -> Result<Self> {
         let highest = armed.iter().flat_map(|a| a.inputs.list()).max();
-        let reach = audio_io::Pick {
-            first: highest.unwrap_or(0),
-            stereo: false,
-        };
-        let native = device.default_input_config()?.channels();
-        let configs = device.supported_input_configs()?;
-        let chosen = audio_io::choose_input(configs, rate, block, Some(reach), native);
-        let (config, _) = chosen.ok_or_else(|| {
-            format!("device cannot record input {reach} at {rate} Hz and requested buffer size")
-        })?;
+        let config = suit(device, rate, block, highest.unwrap_or(0))?;
         let name = device.description().map(|d| d.name().to_owned());
         let format = config.sample_format();
         let input_label = format!("{} · {format:?}", name.unwrap_or("Input".into()));
@@ -788,7 +727,7 @@ impl Multitrack {
         rate: u32,
         start: u64,
         passes: Option<Passes>,
-        duplex: Option<(Arc<Clock>, MonitorIn)>,
+        duplex: Option<Duplex>,
     ) -> Result<(Self, Capture)> {
         if armed.is_empty() || armed.len() > 256 {
             return Err("arm between 1 and 256 tracks".into());
@@ -830,11 +769,22 @@ impl Multitrack {
         let width = files.iter().map(|f| usize::from(f.channels)).sum();
         let capacity = capacity(rate, width);
         let (sender, mut queue) = RingBuffer::new(capacity);
-        let (clock, monitor) = duplex.unzip();
+        let (clock, link) = duplex.map(|d| (d.0, (d.1, d.2))).unzip();
         if let (Some(clock), Some(p)) = (&clock, passes) {
             clock.plan(p.total());
         }
         let shared = Arc::new(Shared::new(armed, rate, passes, clock));
+        // Track by track like the armed ones, and silent until told.
+        let monitor = link.map(|(also, out)| {
+            let inputs = armed.iter().map(|a| a.inputs);
+            let inputs = inputs.chain(also.iter().map(|l| l.inputs));
+            let monitor = Monitor::new(&inputs.collect::<Vec<_>>(), channels, out);
+            for (n, a) in armed.iter().enumerate() {
+                monitor.levels().set(n, a.monitor);
+            }
+            monitor
+        });
+        let levels = monitor.as_ref().map(Monitor::levels);
         let capture = Capture::new(armed, channels, shared.clone(), sender, monitor);
         let spools = files.iter().map(|f| f.temp.path().to_owned()).collect();
         let status = shared.clone();
@@ -851,6 +801,7 @@ impl Multitrack {
             tracks: armed.iter().map(|a| a.track).collect(),
             spools,
             playback: None,
+            levels,
             capacity,
         };
         Ok((take, capture))
@@ -863,24 +814,15 @@ impl Multitrack {
     }
     /// Highest left and right level of the nth armed track since the last call.
     pub fn peaks(&self, n: usize) -> [f32; 2] {
-        Self::levels(&self.shared.peaks, n)
-    }
-    /// The same for what the track adds to the outputs during an overdub.
-    pub fn heard(&self, n: usize) -> [f32; 2] {
-        Self::levels(&self.shared.heard, n)
-    }
-    fn levels(of: &[AtomicU32], n: usize) -> [f32; 2] {
         [0, 1].map(|side| {
-            let peak = of.get(2 * n + side);
+            let peak = self.shared.peaks.get(2 * n + side);
             peak.map_or(0., |p| f32::from_bits(p.swap(0, Relaxed)))
         })
     }
-    /// Change what is heard of the nth armed track during an overdub.
-    pub fn monitor(&self, n: usize, gains: Gains) {
-        let slots = self.shared.gains.iter().skip(4 * n);
-        for (slot, gain) in slots.zip(gains.into_iter().flatten()) {
-            slot.store(gain.to_bits(), Relaxed);
-        }
+    /// The inputs heard during an overdub: every armed track, then the others
+    /// it was given.
+    pub fn levels(&self) -> Option<&Levels> {
+        self.levels.as_deref()
     }
     pub fn frames(&self) -> u64 {
         self.shared.frames.load(Acquire)
