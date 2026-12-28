@@ -633,8 +633,8 @@ impl Studio {
                     }
                 }
             });
-        if pick.is_some() {
-            self.paste_target = pick;
+        if let Some(i) = pick {
+            self.pick(i);
             self.reveal = pick;
         }
     }
@@ -647,16 +647,30 @@ impl Studio {
         for (i, t) in doc.tracks.iter().enumerate() {
             for (j, c) in t.clips.iter().enumerate() {
                 let name = c.media.file_stem().unwrap_or_default().to_string_lossy();
-                names.entry(name).or_insert((i, j, c.start));
+                names.entry((name, &c.media)).or_insert((i, j, c.start));
             }
         }
+        let names = names.into_iter().collect::<Vec<_>>();
+        // Recordings of the same name also show their folder.
+        let label = |n: usize| {
+            let (name, media) = &names[n].0;
+            let twin = |m: Option<usize>| {
+                let other = m.and_then(|m| names.get(m));
+                other.is_some_and(|o| o.0.0 == *name)
+            };
+            let folder = media.parent().filter(|f| !f.as_os_str().is_empty());
+            match folder.filter(|_| twin(n.checked_sub(1)) || twin(Some(n + 1))) {
+                Some(folder) => format!("{name} ({})", folder.display()),
+                None => name.to_string(),
+            }
+        };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, 16., names.len(), |ui, seen| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for (n, (name, &(i, j, start))) in
-                    names.iter().enumerate().skip(seen.start).take(seen.len())
-                {
+                for n in seen {
+                    let (i, j, start) = names[n].1;
+                    let name = &label(n);
                     let on = self.selection == Some((i, j));
                     let (r, press) = row(ui, n, on);
                     let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
@@ -672,8 +686,7 @@ impl Studio {
                 }
             });
         if let Some((i, j, start)) = go {
-            self.selection = Some((i, j));
-            self.paste_target = Some(i);
+            self.pick_clip(i, j);
             self.reveal = Some(i);
             self.action(Action::Seek(start));
         }
