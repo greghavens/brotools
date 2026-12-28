@@ -1,0 +1,176 @@
+//! Which of several identical ports is which, also after one is unplugged.
+use std::collections::BTreeMap;
+
+/// Ports as the system lists them: name and identifier.
+type Listed = [(String, String)];
+
+/// Remembers the port behind each name. Identical units are named "Desk",
+/// "Desk #2" and so on, in the order they were first listed.
+#[derive(Default)]
+pub(crate) struct Identity {
+    /// Names that will be opened.
+    expected: Vec<String>,
+    /// Name and identifier. An identifier can be out of date.
+    bound: BTreeMap<String, String>,
+}
+
+/// The system's name and the number from 1.
+fn split<'a>(name: &'a str, listed: &Listed) -> (&'a str, usize) {
+    let whole = listed.iter().any(|(base, _)| base == name);
+    let parts = name.rsplit_once(" #").filter(|_| !whole);
+    let number = parts.and_then(|(base, n)| Some((base, n.parse().ok()?)));
+    number.filter(|(_, n)| *n > 1).unwrap_or((name, 1))
+}
+
+impl Identity {
+    pub fn new<'a>(expected: impl Iterator<Item = &'a str>) -> Self {
+        Self {
+            expected: expected.map(str::to_owned).collect(),
+            bound: BTreeMap::new(),
+        }
+    }
+    fn owner(&self, id: &str) -> Option<&str> {
+        let owner = self.bound.iter().find(|(_, bound)| *bound == id);
+        owner.map(|(name, _)| &**name)
+    }
+    /// Names for a list to choose from. Ports in use keep theirs.
+    pub fn names(&self, listed: &Listed) -> Vec<String> {
+        let kept: Vec<_> = listed.iter().map(|(_, id)| self.owner(id)).collect();
+        let mut names: Vec<String> = vec![];
+        for ((base, _), kept_name) in listed.iter().zip(&kept) {
+            let free = |n: &String| !names.contains(n) && !kept.contains(&Some(&**n));
+            let numbered = (2..).map(|n| format!("{base} #{n}"));
+            let mut all = std::iter::once(base.clone()).chain(numbered);
+            let name = match kept_name {
+                Some(name) => (*name).to_owned(),
+                None => all.find(free).unwrap_or_default(),
+            };
+            names.push(name);
+        }
+        names
+    }
+    /// The position of a port in the list. Refuses to guess between identical
+    /// units, because the wrong one would move the wrong tracks.
+    pub fn find(&mut self, name: &str, listed: &Listed) -> Result<usize, String> {
+        let known = |id: &String| listed.iter().position(|(_, l)| l == id);
+        if let Some(at) = self.bound.get(name).and_then(known) {
+            return Ok(at);
+        }
+        let (base, number) = split(name, listed);
+        let same = |(b, _): &&(String, String)| b == base;
+        let free: Vec<&String> = listed
+            .iter()
+            .filter(same)
+            .map(|(_, id)| id)
+            .filter(|id| self.owner(id).is_none())
+            .collect();
+        if free.is_empty() {
+            return Err(format!("{name} is not connected"));
+        }
+        let mut twins: Vec<(usize, &String)> = self
+            .expected
+            .iter()
+            .map(|n| (split(n, listed), n))
+            .filter(|((b, _), _)| *b == base)
+            .map(|((_, number), n)| (number, n))
+            .collect();
+        twins.sort();
+        twins.dedup();
+        let fresh = twins.iter().all(|(_, n)| !self.bound.contains_key(*n));
+        // Those that still have no port, or have lost it.
+        let missing = |n: &String| self.bound.get(n).and_then(known).is_none();
+        let missing: Vec<_> = twins.iter().filter(|(_, n)| missing(n)).collect();
+        let highest = twins.last().map_or(number, |(n, _)| *n);
+        if fresh && free.len() >= highest {
+            // Nobody has one yet, so the numbers count the list.
+            for (number, twin) in &twins {
+                let id = free[number - 1].clone();
+                self.bound.insert((*twin).clone(), id);
+            }
+            let id = free[number - 1].clone();
+            let at = known(&id).unwrap_or_default();
+            self.bound.insert(name.to_owned(), id);
+            return Ok(at);
+        }
+        let at = if missing.len() == free.len() {
+            let rank = missing.iter().position(|(_, n)| *n == name);
+            rank.ok_or_else(|| format!("{name} was not expected"))?
+        } else {
+            return Err(format!(
+                "{name} cannot be told from the other {base} units. Connect all of them, or choose their ports again"
+            ));
+        };
+        let id = free[at].clone();
+        let at = known(&id).unwrap_or_default();
+        self.bound.insert(name.to_owned(), id);
+        Ok(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn listed(ports: &[(&str, &str)]) -> Vec<(String, String)> {
+        let own = |(name, id): &(&str, &str)| (name.to_string(), id.to_string());
+        ports.iter().map(own).collect()
+    }
+    fn two() -> (Identity, Vec<(String, String)>) {
+        let mut i = Identity::new(["Desk", "Desk #2"].into_iter());
+        let all = listed(&[("Desk", "20:0"), ("Other", "9:0"), ("Desk", "24:0")]);
+        assert_eq!(i.names(&all), ["Desk", "Other", "Desk #2"]);
+        // The first line opens before the second is even asked for.
+        assert_eq!(i.find("Desk", &all), Ok(0));
+        assert_eq!(i.find("Desk #2", &all), Ok(2));
+        (i, all)
+    }
+    #[test]
+    fn a_survivor_is_not_taken_for_its_twin() {
+        let (mut i, _) = two();
+        let left = listed(&[("Desk", "24:0")]);
+        assert!(i.find("Desk", &left).is_err());
+        assert_eq!(i.find("Desk #2", &left), Ok(0));
+        assert_eq!(i.names(&left), ["Desk #2"]);
+        // It returns with a new number, listed after its twin.
+        let back = listed(&[("Desk", "24:0"), ("Desk", "28:0")]);
+        assert_eq!(i.find("Desk", &back), Ok(1));
+        assert_eq!(i.names(&back), ["Desk #2", "Desk"]);
+    }
+    #[test]
+    fn it_does_not_guess() {
+        // Both gone and one back: it could be either.
+        let (mut i, _) = two();
+        let one = listed(&[("Desk", "30:0")]);
+        assert!(i.find("Desk", &one).unwrap_err().contains("cannot be told"));
+        assert!(i.find("Desk #2", &one).is_err());
+        let both = listed(&[("Desk", "30:0"), ("Desk", "31:0")]);
+        assert_eq!(i.find("Desk #2", &both), Ok(1));
+        assert_eq!(i.find("Desk", &both), Ok(0));
+        // The same at the start.
+        let mut i = Identity::new(["Desk", "Desk #2"].into_iter());
+        assert!(i.find("Desk", &one).is_err());
+        // One lost, and a spare that nobody set up beside the new one.
+        let (mut i, _) = two();
+        let spare = listed(&[("Desk", "24:0"), ("Desk", "30:0"), ("Desk", "31:0")]);
+        assert!(i.find("Desk", &spare).is_err());
+    }
+    #[test]
+    fn single_units_and_names_with_numbers_just_work() {
+        let mut i = Identity::new(["Unit #2", "X"].into_iter());
+        let all = listed(&[("X", "1"), ("Unit #2", "2")]);
+        assert_eq!(i.find("Unit #2", &all), Ok(1));
+        assert_eq!(i.find("X", &all), Ok(0));
+        assert_eq!(i.find("X", &listed(&[("X", "7")])), Ok(0));
+        // A spare does not matter before anything is lost.
+        let mut i = Identity::new(["Desk", "Desk #2"].into_iter());
+        let three = listed(&[("Desk", "1"), ("Desk", "2"), ("Desk", "3")]);
+        assert_eq!(
+            (i.find("Desk", &three), i.find("Desk #2", &three)),
+            (Ok(0), Ok(1))
+        );
+        // Only the second of two is set up.
+        let mut i = Identity::new(["Desk #2"].into_iter());
+        let all = listed(&[("Desk", "1"), ("Desk", "2")]);
+        assert_eq!(i.find("Desk #2", &all), Ok(1));
+        assert!(i.find("Gone", &all).is_err());
+    }
+}
