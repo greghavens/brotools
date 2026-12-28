@@ -1,7 +1,7 @@
 //! Moving clips in time and copying stretches of it.
 //! A moved clip covers what it lands on. What lies below stays in the session.
 use super::*;
-use groups::{MAX_COPIES, Object};
+use groups::{MAX_COPIES, Numbers, Object};
 use midi::{Grid, Score};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -207,9 +207,10 @@ impl Session {
             } else {
                 doc.clear_range(tracks, after.clone(), false)?;
             }
+            let mut numbers = Numbers::new(doc);
             for n in 0..u64::from(times) {
                 let mut pass = copies.clone();
-                doc.renew_groups(pass.iter_mut().flat_map(|c| &mut c.1))?;
+                numbers.renew(pass.iter_mut().flat_map(|c| &mut c.1))?;
                 for (t, clips) in pass {
                     doc.tracks[t].clips.extend(clips.into_iter().map(|mut c| {
                         c.start += after.start + n * length;
