@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Collect the license texts of everything compiled into the app.
-# Usage: scripts/notices.sh OUTPUT
+# Usage: scripts/notices.sh OUTPUT [FEATURES]
 set -euo pipefail
 out=$1
+features=${2:-}
 apache=$(mktemp)
 host=$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')
-used=$(cargo tree --locked -p brotools -e normal --target "$host" --prefix none -f '{p}' |
+used=$(cargo tree --locked -p brotools -e normal --target "$host" --features "$features" --prefix none -f '{p}' |
   tr -d '\r' | awk '{print $1, substr($2, 2)}' | sort -u)
 printf 'Bro Tools includes the following open-source software and fonts.\n' > "$out"
-cargo metadata --locked --format-version 1 --filter-platform "$host" |
+cargo metadata --locked --format-version 1 --filter-platform "$host" --features "$features" |
   jq -r '.packages[] | select(.source) | [.name, .version, .license // "see below", .manifest_path] | @tsv' |
   tr -d '\r' | sort | while IFS=$'\t' read -r name version license manifest; do
   grep -qxF "$name $version" <<< "$used" || continue
