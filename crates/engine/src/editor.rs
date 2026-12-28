@@ -224,6 +224,11 @@ impl MediaPool {
         }
         Ok(tile)
     }
+    /// Length of the recording behind a clip, once it is loaded.
+    pub fn length(&self, project: &Path, hz: u32, clip: &Clip) -> Option<u64> {
+        let full = parent(project).join(&clip.media).canonicalize().ok()?;
+        Some(self.files.get(&(full, hz))?.audio.len() as u64)
+    }
     /// Return signed peaks across both channels, using only the visible source interval.
     pub fn peaks(&self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Frame>> {
         let key = (parent(path).join(&clip.media).canonicalize()?, hz);
