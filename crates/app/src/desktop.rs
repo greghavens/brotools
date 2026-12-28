@@ -17,6 +17,7 @@ mod media;
 mod menus;
 mod mix;
 mod notes;
+mod palette;
 mod plugins;
 mod preflight;
 mod presets;
@@ -201,6 +202,7 @@ struct Studio {
     selection: Option<(usize, usize)>,
     solo: solo::Solo,
     floats: floats::Floats,
+    palette: palette::Palette,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
     zoom: f32,
@@ -1966,6 +1968,7 @@ impl Studio {
                     }
                     for &j in &order {
                         let clip = &track.clips[j];
+                        let color = tracks::clip_color(doc, i, j);
                         let selected = chosen_clips.contains(&(i, j));
                         let whole = place(clip);
                         let (x1, x2) = (whole.left(), whole.right());
