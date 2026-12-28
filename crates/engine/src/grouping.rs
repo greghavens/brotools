@@ -62,6 +62,7 @@ impl Control {
     fn of(self, track: &mut Track) -> Option<&mut f32> {
         match self {
             Self::Volume => Some(&mut track.gain),
+            Self::Left | Self::Right if track.is_control() => None,
             Self::Left => match &mut track.pan {
                 Some(pan) => Some(&mut pan.left),
                 None => Some(&mut track.balance),
@@ -465,7 +466,13 @@ impl Session {
             return Err("invalid value".into());
         }
         let lead = self.tracks.get(track).and_then(|t| t.inserts.get(slot));
-        let plugin = lead.ok_or("no plug-in in this slot")?.plugin.clone();
+        let mut lead = lead.ok_or("no plug-in in this slot")?.clone();
+        let plugin = lead.plugin.clone();
+        if plugin.is_empty() {
+            return Err("this plug-in is not available".into());
+        }
+        lead.params.insert(id.into(), value);
+        lead.validate(&self.tracks[track].name)?;
         self.each_insert(track, slot, Attribute::Plugin, |i| {
             if i.plugin == plugin {
                 i.params.insert(id.into(), value);
@@ -557,7 +564,7 @@ impl Session {
             track.gain = 1.;
             track.mute = false;
             track.gain_points = Default::default();
-            doc.bake(&before, &lost)
+            doc.bake(&before, &lost, Some(vca))
         })
     }
     /// Run an edit that can take tracks away from their masters. With
@@ -574,11 +581,17 @@ impl Session {
         }
         let lost = (0..self.tracks.len()).map(|i| &before.masters(i) - &self.masters(i));
         let lost = lost.collect::<Vec<_>>();
-        self.bake(&before, &lost)
+        self.bake(&before, &lost, None)
     }
     /// Write what each track lost into it, unless a master that lost the same
-    /// already passes it on.
-    fn bake(&mut self, before: &Self, lost: &[BTreeSet<usize>]) -> Result<()> {
+    /// already passes it on. What was silent stays so, but for a master that
+    /// was `reset`.
+    fn bake(
+        &mut self,
+        before: &Self,
+        lost: &[BTreeSet<usize>],
+        reset: Option<usize>,
+    ) -> Result<()> {
         let above = (0..lost.len()).map(|i| self.masters(i));
         let above = above.collect::<Vec<_>>();
         let all = lost;
@@ -597,9 +610,21 @@ impl Session {
                 .into());
             }
         }
+        let mut made = automation::Products::default();
         for (track, own) in self.tracks.iter_mut().zip(&own) {
             track.mute |= own.iter().any(|&m| before.tracks[m].mute);
-            before.apply(track, own);
+            before.apply(track, own, &mut made)?;
+        }
+        // A master can also pass on the mute of a folder it is in.
+        let open = |doc: &Self, i| before.is_muted(i) && !doc.is_muted(i);
+        for top in [true, false] {
+            let all = (0..self.tracks.len()).filter(|&i| reset != Some(i) && open(self, i));
+            let all = all.collect::<BTreeSet<_>>();
+            for &i in &all {
+                if !top || !self.mutes(i).iter().any(|n| all.contains(n)) {
+                    self.tracks[i].mute = true;
+                }
+            }
         }
         Ok(())
     }
