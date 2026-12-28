@@ -1,0 +1,431 @@
+//! Measuring, aligning and counting. Original designs.
+use super::{
+    Act, Frame, Process,
+    filter::{Cut, Line, gain, narrow, pole, settle},
+    harmonic::Noise,
+};
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+/// Longest delay in samples.
+pub const LONGEST: usize = 8_192;
+/// Whole samples of delay, level and polarity. The delay is what the user
+/// asked for, so it is not reported as latency.
+pub struct Adjuster {
+    lines: [Line; 2],
+    late: usize,
+    level: f64,
+    rate: f64,
+}
+impl Adjuster {
+    pub fn new(rate: f64) -> Self {
+        Self {
+            lines: [Line::new(LONGEST), Line::new(LONGEST)],
+            late: 0,
+            level: 1.,
+            rate,
+        }
+    }
+}
+impl Process for Adjuster {
+    // delay, gain, invert
+    fn set(&mut self, p: &[f32]) {
+        self.late = p[0].round() as usize;
+        self.level = gain(p[1].into()) * if p[2] > 0.5 { -1. } else { 1. };
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        for f in audio {
+            for (line, x) in self.lines.iter_mut().zip(f) {
+                line.push((*x).into());
+                *x = narrow(line.tap(self.late) * self.level);
+            }
+        }
+        0.
+    }
+    fn reset(&mut self) {
+        self.lines.iter_mut().for_each(Line::reset);
+    }
+    fn tail(&self) -> f64 {
+        self.late as f64 / self.rate
+    }
+}
+
+/// Rounds the corner a step leaves between two samples.
+fn corner(phase: f64, step: f64) -> f64 {
+    if phase < step {
+        let t = phase / step;
+        2. * t - t * t - 1.
+    } else if phase > 1. - step {
+        let t = (phase - 1.) / step;
+        t * t + 2. * t + 1.
+    } else {
+        0.
+    }
+}
+/// Rising line from minus one to one without the step's folded overtones.
+pub(super) fn saw(phase: f64, step: f64) -> f64 {
+    2. * phase - 1. - corner(phase, step)
+}
+/// Pulse whose upper part takes this share of the cycle.
+pub(super) fn pulse(phase: f64, step: f64, share: f64) -> f64 {
+    let up = if phase < share { 1. } else { -1. };
+    up + corner(phase, step) - corner((phase + 1. - share).fract(), step)
+}
+/// Test tones and noise in place of the input.
+pub struct Signal {
+    rate: f64,
+    step: f64,
+    phase: f64,
+    wave: u8,
+    level: f64,
+    noise: Noise,
+    pink: [f64; 6],
+}
+impl Signal {
+    const SEED: Noise = Noise::new(0x5bd1_e995);
+    pub fn new(rate: f64) -> Self {
+        Self {
+            rate,
+            step: 0.,
+            phase: 0.,
+            wave: 0,
+            level: 0.,
+            noise: Self::SEED,
+            pink: [0.; 6],
+        }
+    }
+}
+impl Process for Signal {
+    // frequency, level, wave, reference
+    fn set(&mut self, p: &[f32]) {
+        self.step = (f64::from(p[0]) / self.rate).min(0.499);
+        self.wave = p[2] as u8;
+        // Level of a full-scale wave beside a square one.
+        let own = match self.wave {
+            0 => 0.5f64.sqrt(),
+            1 => 1.,
+            2..=4 => (1f64 / 3.).sqrt(),
+            _ => 0.25,
+        };
+        let level = gain(p[1].into());
+        // No setting goes past full scale.
+        self.level = if p[1] <= -95. {
+            0.
+        } else if p[3] > 0.5 {
+            (level / own).min(1.)
+        } else {
+            level
+        };
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        // Poles of a slope of three decibels an octave, spread over the range.
+        const LAGS: [f64; 6] = [0.0159, 0.0032, 0.000_64, 0.000_13, 0.000_025, 0.000_005];
+        let lags = LAGS.map(|t| pole(t, self.rate));
+        for f in audio {
+            let at = self.phase;
+            let y = match self.wave {
+                0 => (TAU * at).sin(),
+                1 => pulse(at, self.step, 0.5),
+                2 => saw(at, self.step),
+                3 => 1. - 4. * ((at + 0.25).fract() - 0.5).abs(),
+                4 => self.noise.next(),
+                _ => {
+                    let white = self.noise.next();
+                    let mut sum = 0.;
+                    for (z, k) in self.pink.iter_mut().zip(lags) {
+                        *z = settle(white + (*z - white) * k);
+                        sum += *z * (1. - k).sqrt().recip() * 0.25;
+                    }
+                    sum.clamp(-1., 1.)
+                }
+            };
+            self.phase = (at + self.step).fract();
+            *f = [narrow(y.clamp(-1., 1.) * self.level); 2];
+        }
+        0.
+    }
+    fn reset(&mut self) {
+        (self.phase, self.noise, self.pink) = (0., Self::SEED, [0.; 6]);
+    }
+}
+
+/// Rounds to a word length after adding noise, with the error moved upwards.
+pub struct Dither {
+    steps: f64,
+    shape: u8,
+    noise: [Noise; 2],
+    past: [[f64; 3]; 2],
+}
+impl Dither {
+    const SEEDS: [Noise; 2] = [Noise::new(0x2545_f491), Noise::new(0x9e37_79b9)];
+    pub fn new() -> Self {
+        Self {
+            steps: 1.,
+            shape: 0,
+            noise: Self::SEEDS,
+            past: [[0.; 3]; 2],
+        }
+    }
+}
+/// Error filters from flat to steep.
+const SHAPES: [[f64; 3]; 4] = [
+    [0., 0., 0.],
+    [1., 0., 0.],
+    [2., -1., 0.],
+    [1.623, -0.982, 0.109],
+];
+impl Process for Dither {
+    // bits, shaping
+    fn set(&mut self, p: &[f32]) {
+        let bits = [16, 18, 20, 24][(p[0] as usize).min(3)];
+        self.steps = f64::from(1u32 << (bits - 1));
+        self.shape = p[1] as u8;
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        let taps = SHAPES[usize::from(self.shape.min(3))];
+        for f in audio {
+            for (ch, x) in f.iter_mut().enumerate() {
+                let past = &mut self.past[ch];
+                let owed = taps.iter().zip(&*past).map(|(a, b)| a * b).sum::<f64>();
+                let want = f64::from(*x) * self.steps - owed;
+                let noise = (self.noise[ch].next() + self.noise[ch].next()) / 2.;
+                let got = (want + noise).round().clamp(-self.steps, self.steps - 1.);
+                // A clipped sample passes no error on.
+                *past = [(got - want).clamp(-2., 2.), past[0], past[1]];
+                *x = narrow(got / self.steps);
+            }
+        }
+        0.
+    }
+    fn reset(&mut self) {
+        (self.noise, self.past) = (Self::SEEDS, [[0.; 3]; 2]);
+    }
+}
+
+/// Both sides on one channel.
+pub struct Fold {
+    sides: [f64; 2],
+}
+impl Fold {
+    pub fn new() -> Self {
+        Self { sides: [0.; 2] }
+    }
+}
+impl Process for Fold {
+    // per side: level, mute, invert; output
+    fn set(&mut self, p: &[f32]) {
+        self.sides = [0, 3].map(|i| {
+            let sign = if p[i + 2] > 0.5 { -1. } else { 1. };
+            let open = if p[i + 1] > 0.5 { 0. } else { sign };
+            gain(f64::from(p[i]) + f64::from(p[6])) * open
+        });
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        for f in audio {
+            let sum = f64::from(f[0]) * self.sides[0] + f64::from(f[1]) * self.sides[1];
+            *f = [narrow(sum); 2];
+        }
+        0.
+    }
+    fn reset(&mut self) {}
+}
+
+const LONGEST_GRAIN: f64 = 0.042;
+const LONGEST_ECHO: f64 = 1.;
+/// Frames the middle of a grain lies behind the input.
+pub fn grain_frames(rate: f64, ms: f32) -> usize {
+    (f64::from(ms) / 2000. * rate).round() as usize
+}
+/// Two read points that take turns moving through the latest sound.
+pub struct Pitch {
+    rate: f64,
+    grain: f64,
+    middle: usize,
+    lines: [Line; 2],
+    echoes: [Line; 2],
+    dry: [Line; 2],
+    tone: Cut,
+    open: bool,
+    phase: f64,
+    step: f64,
+    level: f64,
+    late: f64,
+    feedback: f64,
+    mix: f64,
+}
+impl Pitch {
+    pub fn new(rate: f64, ms: f32) -> Self {
+        let grain = f64::from(ms.min(1000. * LONGEST_GRAIN as f32)) / 1000. * rate;
+        let middle = grain_frames(rate, ms);
+        let line = |n: f64| [Line::new(n as usize + 3), Line::new(n as usize + 3)];
+        Self {
+            rate,
+            grain,
+            middle,
+            lines: line(grain),
+            echoes: line(LONGEST_ECHO * rate),
+            dry: line(middle as f64),
+            tone: Cut::default(),
+            open: true,
+            phase: 0.,
+            step: 0.,
+            level: 1.,
+            late: 0.,
+            feedback: 0.,
+            mix: 1.,
+        }
+    }
+}
+impl Process for Pitch {
+    // input, semitones, cents, grain ms, delay ms, feedback %, low pass, mix %
+    fn set(&mut self, p: &[f32]) {
+        let v = |i: usize| f64::from(p[i]);
+        self.level = gain(v(0));
+        let ratio = ((v(1) + v(2) / 100.) / 12.).exp2();
+        self.step = (1. - ratio) / self.grain;
+        self.late = v(4) / 1000. * self.rate;
+        self.feedback = v(5) / 100.;
+        self.open = p[6] >= 20_000.;
+        self.tone.design(false, v(6), 1, self.rate);
+        self.mix = v(7) / 100.;
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        for f in audio {
+            self.phase = (self.phase + self.step).rem_euclid(1.);
+            for (ch, x) in f.iter_mut().enumerate() {
+                let input = f64::from(*x) * self.level;
+                self.dry[ch].push(f64::from(*x));
+                let past = self.echoes[ch].tap_between((self.late - 1.).max(0.));
+                self.lines[ch].push(input + past * self.feedback);
+                let mut y = if self.step == 0. {
+                    self.lines[ch].tap(self.middle)
+                } else {
+                    let read = |phase: f64| {
+                        let weight = (phase * 2. * FRAC_PI_2).sin().powi(2);
+                        self.lines[ch].tap_between(phase * self.grain) * weight
+                    };
+                    read(self.phase) + read((self.phase + 0.5).fract())
+                };
+                if !self.open {
+                    y = self.tone.run(ch, y);
+                }
+                self.echoes[ch].push(y);
+                let wet = self.echoes[ch].tap_between(self.late);
+                let dry = self.dry[ch].tap(self.middle);
+                *x = narrow(dry * (1. - self.mix) + wet * self.mix);
+            }
+        }
+        0.
+    }
+    fn reset(&mut self) {
+        let lines = self.lines.iter_mut().chain(&mut self.echoes);
+        lines.chain(&mut self.dry).for_each(Line::reset);
+        self.tone.reset();
+        self.phase = 0.;
+    }
+    fn latency(&self) -> usize {
+        self.middle
+    }
+    fn tail(&self) -> f64 {
+        if self.mix == 0. {
+            return 0.;
+        }
+        let tone = if self.open { 0. } else { self.tone.ring() };
+        super::pedals::fade((self.late + self.grain + tone) / self.rate, self.feedback)
+    }
+}
+
+/// Pitches, share of noise and length of each sound.
+const SOUNDS: [[f64; 4]; 5] = [
+    [1_000., 1_000., 0., 0.045],  // Beep
+    [1_250., 1_880., 0.05, 0.03], // Block
+    [2_400., 3_700., 0.4, 0.012], // Stick
+    [3_300., 5_100., 0.7, 0.004], // Click
+    [560., 845., 0.02, 0.06],     // Bell
+];
+/// Longest click, to sixty decibels down.
+const RING: f64 = 0.5;
+/// Counts the beats of the session.
+pub struct Click {
+    rate: f64,
+    levels: [f64; 2],
+    sounds: [usize; 2],
+    pitch: [f64; 2],
+    phase: [f64; 2],
+    step: [f64; 2],
+    rough: f64,
+    now: f64,
+    fall: f64,
+    level: f64,
+    noise: Noise,
+}
+impl Click {
+    const SEED: Noise = Noise::new(0x6c07_8965);
+    pub fn new(rate: f64) -> Self {
+        Self {
+            rate,
+            levels: [1.; 2],
+            sounds: [0; 2],
+            pitch: [1.; 2],
+            phase: [0.; 2],
+            step: [0.; 2],
+            rough: 0.,
+            now: 0.,
+            fall: 0.,
+            level: 1.,
+            noise: Self::SEED,
+        }
+    }
+}
+impl Process for Click {
+    // accent dB, beat dB, accent sound, beat sound, accent pitch, output
+    fn set(&mut self, p: &[f32]) {
+        let level = |x: f32| if x <= -60. { 0. } else { gain(x.into()) };
+        self.levels = [level(p[0]), level(p[1])];
+        self.sounds = [p[2], p[3]].map(|x| (x as usize).min(SOUNDS.len() - 1));
+        self.pitch = [(f64::from(p[4]) / 12.).exp2(), 1.];
+        self.level = gain(p[5].into());
+    }
+    fn cue(&mut self, act: Act) {
+        let Act::Beat { first } = act else {
+            return;
+        };
+        let i = usize::from(!first);
+        let [low, high, rough, seconds] = SOUNDS[self.sounds[i]];
+        self.step = [low, high].map(|hz| hz * self.pitch[i] / self.rate);
+        // A quarter turn in, so the click starts at once.
+        self.phase = [0.25; 2];
+        self.rough = rough;
+        self.fall = pole(seconds / 2., self.rate);
+        self.now = self.levels[i] * 0.5;
+        self.noise = Self::SEED;
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        for f in audio {
+            if self.now == 0. {
+                return 0.;
+            }
+            let [a, b] = self.phase.map(|p| (TAU * p).sin());
+            let tone = (a + b * 0.5) / 1.5;
+            let y = tone * (1. - self.rough) + self.noise.next() * self.rough;
+            let y = y * self.now * self.level;
+            for (phase, step) in self.phase.iter_mut().zip(self.step) {
+                *phase = (*phase + step).fract();
+            }
+            self.now *= self.fall;
+            if self.now < 1e-6 {
+                self.now = 0.;
+            }
+            *f = f.map(|x| narrow(f64::from(x) + y));
+        }
+        0.
+    }
+    fn hush(&mut self) {
+        self.now = 0.;
+    }
+    fn reset(&mut self) {
+        self.now = 0.;
+    }
+    fn tail(&self) -> f64 {
+        RING
+    }
+}
