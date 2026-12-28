@@ -326,10 +326,12 @@ mod tests {
         studio.refresh(doc.clone(), path, pool)?;
         studio.solo.press(&doc, 0, solo::Press::Toggle);
         studio.solo.press(&doc, 1, solo::Press::Safe);
+        let ids = studio.surfaces.ids.clone();
         let kept = |studio: &Studio| {
             let doc = studio.doc.as_ref().unwrap();
             let hidden = |i: usize| studio.solo.hides(i, &doc.tracks[i]);
-            studio.solo.has(0) && !hidden(0) && !hidden(1)
+            let numbers = studio.surfaces.ids.get(..ids.len()) == Some(&ids[..]);
+            numbers && studio.solo.has(0) && !hidden(0) && !hidden(1)
         };
         studio.selection = Some((0, 0));
         studio.run(Action::ToggleClipMute)?;

@@ -504,6 +504,8 @@ impl Studio {
         let from = self.history.done();
         // Solos follow every edit on the way, as single steps would have them.
         let mut solo = self.solo.clone();
+        let ids = self.surfaces.ids.clone();
+        let mut places: Vec<_> = (0..doc.tracks.len()).map(Some).collect();
         while self.history.done() != done {
             let (at, before) = (self.history.done(), doc.clone());
             let next = if done > at { at + 1 } else { at - 1 };
@@ -511,6 +513,10 @@ impl Studio {
                 break;
             }
             solo.follow(&before, &doc);
+            let step = solo::Solo::places(&before, &doc);
+            for place in &mut places {
+                *place = place.and_then(|i| step.get(i).copied().flatten());
+            }
         }
         if self.history.done() == from {
             return Ok(());
@@ -520,6 +526,10 @@ impl Studio {
             return Err(err);
         }
         self.solo = solo;
+        self.surfaces.ids = ids;
+        self.surfaces.wide.clear();
+        let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
+        self.surfaces.follow(&places, count);
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
@@ -1254,6 +1264,9 @@ impl Studio {
 
 impl Studio {
     fn begin_take(&mut self, passes: Option<record::Passes>) -> Result<()> {
+        if self.recording.is_some() {
+            return Err("a recording is already running".into());
+        }
         let Some(mut path) = FileDialog::new()
             .set_title("Record from selected input to a new WAV file")
             .add_filter("WAV", &["wav"])
@@ -2493,7 +2506,11 @@ impl eframe::App for Studio {
             });
         self.poll_recovery(ctx);
         self.floats(ctx, free);
-        self.surfaces(ctx, free);
+        if self.surfaces(ctx, free)
+            && let Err(e) = self.finish_take()
+        {
+            self.status = format!("Error · {e}");
+        }
     }
 }
 
