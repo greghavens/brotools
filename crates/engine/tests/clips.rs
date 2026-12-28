@@ -1597,3 +1597,18 @@ fn endless_loops_are_refused() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn long_loops_come_apart_quickly() -> Result<()> {
+    for how in [Unloop::Remove, Unloop::Flatten] {
+        let mut b = bench(48_000, &[(0, 0, 1)])?;
+        b.doc.tracks.remove(0);
+        b.doc.tracks.remove(0);
+        b.doc.tracks[0].clips = vec![clip("M.wav", 0, 0, 1)];
+        b.doc.loop_clips(&at(&[0]), LoopTo::Count(100_000), None)?;
+        let start = std::time::Instant::now();
+        b.doc.unloop_clips(&at(&[0]), how)?;
+        // Checking every pass against every other takes minutes.
+        assert!(start.elapsed().as_secs() < 20);
+    }
+    Ok(())
+}
