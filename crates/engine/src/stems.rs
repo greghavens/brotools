@@ -89,16 +89,22 @@ impl Session {
                 if from >= to {
                     continue;
                 }
-                let gain = player.mixer.read(index)[0];
+                let [gain, _, left, right] = player.mixer.read(index);
+                let placed = self.tracks[index].pan.is_some();
                 let mut curve = automation::Curve::new(&player.curves[index], from - late);
                 let span = (from - first) as usize..(to - first) as usize;
                 for frame in &graph.buffers[index][span] {
                     let scale = curve.sample();
+                    let spot = if placed {
+                        pan::place(*frame, [left, right])
+                    } else {
+                        *frame
+                    };
                     for ch in 0..2 {
                         let x = if direct && !processed {
                             frame[ch]
                         } else {
-                            frame[ch] * gain[ch] * scale
+                            spot[ch] * gain[ch] * scale
                         };
                         if !x.is_finite() {
                             return Err(format!("stem overflow on track {}", index + 1).into());
