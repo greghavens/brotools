@@ -1,6 +1,6 @@
 use super::{
     Frame, Process,
-    filter::{Cut, Line, gain, settle},
+    filter::{Cut, Line, gain, narrow, settle},
 };
 use std::f64::consts::TAU;
 
@@ -43,7 +43,7 @@ impl Process for ModDelay {
             self.settle[ch] = if self.open[ch] {
                 0.
             } else {
-                6.91 / (TAU * v(2))
+                self.tone[ch].ring() / self.rate
             };
             self.set[ch] = [
                 delay,
@@ -76,7 +76,7 @@ impl Process for ModDelay {
                     self.tone[ch].run(0, wet)
                 };
                 self.lines[ch].push(dry + toned * feedback);
-                *x = ((dry * (1. - mix) + toned * mix) * level) as f32;
+                *x = narrow((dry * (1. - mix) + toned * mix) * level);
             }
         }
         0.
@@ -207,6 +207,9 @@ impl Process for Reverb {
             };
         self.toned = p[8] < 20_000.;
         self.tone.design(false, v(8), 1, self.rate);
+        if self.toned {
+            self.seconds += self.tone.ring() / self.rate;
+        }
         self.gated = (algorithm == 6).then(|| frames(seconds.min(1.) * 1000.));
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
@@ -256,7 +259,7 @@ impl Process for Reverb {
                 } else {
                     wet[ch]
                 };
-                f[ch] = (f64::from(f[ch]) * (1. - self.mix) + tail * self.mix) as f32;
+                f[ch] = narrow(f64::from(f[ch]) * (1. - self.mix) + tail * self.mix);
             }
         }
         0.
@@ -343,7 +346,7 @@ impl Process for Crush {
                     let top = 1. - self.clip * 0.9;
                     y = y.clamp(-top, top) / top;
                 }
-                *x = y as f32;
+                *x = narrow(y);
             }
         }
         0.
