@@ -82,7 +82,13 @@ pub fn audio(
         let (_, at) = s.text(a);
         for side in 0..s.u32(at + 1) as usize {
             let lane = lists[usize::from(s.u16(at + 5 + 2 * side))];
-            let native = list(tracks.next().expect("a track is missing"), "clips");
+            let track = tracks.next().expect("a track is missing");
+            if s.u32(at + 1) == 2 {
+                // Each channel of a stereo track plays on its own side.
+                assert_eq!(track["balance"], [-1., 1.][side], "side of a channel");
+                assert!(track["pan"].is_null(), "side of a channel");
+            }
+            let native = list(track, "clips");
             let mut events = Vec::<(f64, &Clip, bool)>::new();
             let mut ramps = Vec::new();
             for row in s.kids(lane, 0x1050) {
@@ -198,20 +204,27 @@ pub fn audio(
     }
     for (index, file) in media {
         let copy = fs::read(project.join(file)).unwrap();
-        let found = &known[&names[index]];
-        let same = |p: &PathBuf| fs::read(p).unwrap() == copy;
-        assert!(found.iter().all(same), "a recording differs");
+        let name = &names[index];
+        let all = &known[&name.to_lowercase()];
+        let exact = |p: &&PathBuf| p.file_name().is_some_and(|n| n == name.as_str());
+        let found = match (all.iter().find(exact), &all[..]) {
+            (Some(p), _) => p,
+            (None, [p]) => p,
+            _ => panic!("several recordings could be {name}"),
+        };
+        assert!(fs::read(found).unwrap() == copy, "a recording differs");
         *counts.entry("recordings").or_default() += 1;
     }
 }
+/// Recordings of the folder and of the one the session keeps beside it.
 fn gather(folder: &Path, out: &mut HashMap<String, Vec<PathBuf>>) {
-    for entry in fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            gather(&path, out);
-        } else {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            out.entry(name).or_default().push(path);
+    for place in [folder.to_owned(), folder.join("Audio Files")] {
+        for entry in fs::read_dir(place).into_iter().flatten() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                out.entry(name).or_default().push(entry.path());
+            }
         }
     }
 }
@@ -279,7 +292,10 @@ pub fn notes(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
     let on = |e: &Value| whole(&e["status"]) & 0xf0 == 0x90;
     if lists.is_empty() {
         // A session without instruments may still need a track for its tempo.
-        if let Some(t) = tracks.next() {
+        let plain = s.tempo.iter().all(|t| (t.2 - 0.5).abs() < 1e-9);
+        let track = tracks.next();
+        assert!(track.is_some() || plain, "the tempo map is missing");
+        if let Some(t) = track {
             assert_eq!(t["name"], "Tempo");
             conductor(s, t, true);
             assert!(!list(&t["midi"], "events").iter().any(on));
