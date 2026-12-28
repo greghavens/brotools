@@ -37,16 +37,27 @@ publishing() {
   echo "<!-- release workflow: publishing $commit: $(tr '\n' ';' <<< "$1") -->"
 }
 
-# Make a complete draft public. Asking twice does no harm, so a lost reply is retried.
+# Make a complete draft public. Everything is looked at again before each request,
+# because a reply can get lost and people can edit a draft.
 publish() {
-  test "$(gh api "repos/$GH_REPO/releases/$1" --jq .body)" = "$(publishing "$(assets "$1")")" ||
-    { echo "The files of draft $1 have changed. Delete that draft by hand." >&2; exit 1; }
-  check_tag
-  for attempt in 1 2 3; do
-    if gh api -X PATCH "repos/$GH_REPO/releases/$1" -f body="$notes" -F draft=false --jq .html_url; then return; fi
-    [ "$attempt" = 3 ] || sleep "${RETRY_DELAY:-10}"
+  local files_now state checked
+  checked=$(assets "$1")
+  # The fourth look only learns how the third request ended.
+  for attempt in 1 2 3 4; do
+    if state=$(gh api "repos/$GH_REPO/releases/$1" --jq '"\(.draft) \(.tag_name) \(.body)"') &&
+      files_now=$(assets "$1"); then
+      if [ "$files_now" = "$checked" ] && [[ $state == "false $tag "* ]]; then
+        echo "The release is public"
+        return
+      fi
+      [ "$state" = "true $tag $(publishing "$files_now")" ] ||
+        { echo "Draft $1 has changed. Delete it by hand." >&2; exit 1; }
+      [ "$attempt" != 4 ] || break
+      check_tag
+      if gh api -X PATCH "repos/$GH_REPO/releases/$1" -f body="$notes" -F draft=false --jq .html_url; then return; fi
+    fi
+    sleep "${RETRY_DELAY:-10}"
   done
-  if [ "$(gh api "repos/$GH_REPO/releases/$1" --jq .draft)" = false ]; then return; fi
   echo "Could not publish. The complete draft stays private. Run this job again to publish it." >&2
   exit 1
 }
