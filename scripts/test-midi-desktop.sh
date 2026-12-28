@@ -10,38 +10,43 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
  target/release/brotools studio "$1" &
  pid=$!
  trap "kill $pid 2>/dev/null || true" EXIT
- timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus
- sleep 1
- xdotool mousemove 52 433 sleep .25 click 1
- sleep 1
- xdotool mousemove 282 520 sleep .25 click 1
- sleep .3
- xdotool mousemove 90 670 sleep .25 click 1
- sleep .4
+ timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus windowmove 0 0 windowsize 1300 800
+ sleep 2
+ # Track View of the second track, then its editor.
+ xdotool mousemove 200 335 sleep .25 click 1 sleep .3
+ sleep 2
+ xdotool mousemove 185 358 sleep .25 click 1 sleep .3
+ sleep 2
+ xdotool mousemove 282 548 sleep .25 click 1 sleep .3
+ sleep 2
+ xdotool mousemove 116 675 sleep .25 click 1 sleep .3
+ sleep 2
  python3 tools/request_close_x11.py "$(xdotool getwindowfocus)"
- sleep .5
- xdotool mousemove 520 404 sleep .25 click 1
- sleep .4
+ sleep 2
+ xdotool mousemove 574 420 sleep .25 click 1 sleep .3
+ sleep 2
  xdotool key --delay 55 Escape
- sleep .4
+ sleep 2
  xdotool key --delay 55 ctrl+z
- sleep .3
+ sleep 2
  xdotool key --delay 55 ctrl+shift+z
- sleep .3
- xdotool mousemove 127 433 sleep .25 click 1
- sleep 1
- xdotool mousemove 270 435 sleep .25 click 1
- sleep .3
- xdotool mousemove 735 355 sleep .25 click 1
- sleep .3
- xdotool mousemove 187 533 sleep .25 click 1
- sleep .4
+ sleep 2
+ xdotool mousemove 200 335 sleep .25 click 1 sleep .3
+ sleep 2
+ xdotool mousemove 208 380 sleep .25 click 1 sleep .3
+ sleep 2
+ xdotool mousemove 300 469 sleep .25 click 1 sleep .3
+ sleep 2
+ xdotool mousemove 800 395 sleep .25 click 1 sleep .3
+ sleep 2
+ xdotool mousemove 209 543 sleep .25 click 1 sleep .3
+ sleep 2
  xdotool key --delay 55 ctrl+z
- sleep .3
+ sleep 2
  xdotool key --delay 55 ctrl+shift+z
- sleep .3
+ sleep 2
  xdotool key --delay 55 ctrl+s
- sleep .6
+ sleep 2
 ' test "$work/notes.brotools"
 target/release/brotools export-midi "$work/notes.brotools" "$work/revised.mid"
 python3 - "$work/revised.mid" "$work/notes.brotools" <<'PY'
