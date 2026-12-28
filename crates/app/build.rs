@@ -1,0 +1,45 @@
+//! Give the Windows programs their icon. Other systems package it separately.
+use std::{env, fs, path::PathBuf};
+
+const ICON: &str = "../../assets/brand/brotools.ico";
+
+fn main() {
+    println!("cargo:rerun-if-changed={ICON}");
+    let target = |key: &str| env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") != "windows" || target("CARGO_CFG_TARGET_ENV") != "msvc" {
+        return;
+    }
+    let icon = fs::read(ICON).expect("read the application icon");
+    let out = PathBuf::from(target("OUT_DIR")).join("brotools.res");
+    fs::write(&out, resources(&icon)).expect("write the icon resource");
+    println!("cargo:rustc-link-arg-bins={}", out.display());
+}
+
+/// Pack an .ico as compiled resources: each picture, then the group naming them.
+fn resources(ico: &[u8]) -> Vec<u8> {
+    let long = |at: usize| u32::from_le_bytes(ico[at..at + 4].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+    let mut out = Vec::new();
+    entry(&mut out, 0, 0, &[]);
+    let mut group = ico[..6].to_vec();
+    for id in 1..=count {
+        let at = 6 + 16 * usize::from(id - 1);
+        let (size, offset) = (long(at + 8), long(at + 12));
+        entry(&mut out, 3, id, &ico[offset..offset + size]);
+        group.extend(&ico[at..at + 12]);
+        group.extend(id.to_le_bytes());
+    }
+    entry(&mut out, 14, 1, &group);
+    out
+}
+
+fn entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(32u32.to_le_bytes());
+    for number in [0xffff, kind, 0xffff, id] {
+        out.extend(number.to_le_bytes());
+    }
+    out.extend([0; 16]);
+    out.extend(data);
+    out.resize(out.len().next_multiple_of(4), 0);
+}
