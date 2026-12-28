@@ -36,7 +36,7 @@ impl Motor {
     /// Call it for positions that were really sent.
     pub fn order(&mut self, (goal, same): (f32, f32), at: Duration) {
         self.moved = false;
-        let recent = |o: &Order| at.saturating_sub(o.at) < ECHO;
+        let recent = |o: &Order| at.saturating_sub(o.at) < TRAVEL;
         self.orders.retain(recent);
         if self.orders.len() == MOST_ORDERS {
             self.orders.remove(0);
@@ -165,6 +165,15 @@ mod tests {
         for (position, at) in [(0.5, 150), (0.6, 180), (0.55, 220), (0.2, 300), (0., 400)] {
             assert!(m.echo(position, true, ms(at)), "{position}");
         }
+    }
+    #[test]
+    fn an_order_without_reports_is_not_forgotten_on_the_way() {
+        let mut m = Motor::default();
+        m.hand(0., true, ms(0));
+        m.order((1., NEAR), ms(1000));
+        m.order((0., NEAR), ms(1350));
+        assert!(m.echo(0.7, true, ms(1360)));
+        assert!(m.echo(0.3, true, ms(1600)));
     }
     #[test]
     fn a_pull_back_to_the_last_goal_is_a_hand() {
