@@ -44,6 +44,14 @@ pub(crate) trait Codec: Send {
     fn tick(&mut self, now: Duration, io: &mut Io);
     /// Whether the unit can be drawn on.
     fn ready(&self) -> bool;
+    /// Whether a fader reports the hand on it, if the profile says they do.
+    fn feels(&self, _fader: usize) -> bool {
+        true
+    }
+    /// Whether a fader or a knob is ever told where to stand.
+    fn drives(&self, _slot: Slot) -> bool {
+        true
+    }
     fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>);
 }
 
@@ -59,6 +67,8 @@ pub(crate) fn codec(profile: &Profile, main: bool) -> Box<dyn Codec> {
 
 #[derive(Default)]
 pub(crate) struct StripFace {
+    /// A track is here. Everything else is empty without one.
+    pub used: bool,
     /// Absent while a hand holds it.
     pub fader: Option<f32>,
     pub name: String,
@@ -106,12 +116,18 @@ pub(crate) enum Slot {
 
 /// The last bytes sent for each part of a unit.
 #[derive(Default)]
-pub(crate) struct Sent(HashMap<Slot, (Vec<u8>, Duration)>);
+pub(crate) struct Sent {
+    shown: HashMap<Slot, (Vec<u8>, Duration)>,
+    moved: Vec<Slot>,
+}
 impl Sent {
     pub fn put(&mut self, slot: Slot, bytes: &[u8], now: Duration, out: &mut Vec<u8>) {
-        if self.0.get(&slot).is_none_or(|(old, _)| old != bytes) {
+        if self.shown.get(&slot).is_none_or(|(old, _)| old != bytes) {
             out.extend(bytes);
-            self.0.insert(slot, (bytes.to_vec(), now));
+            self.shown.insert(slot, (bytes.to_vec(), now));
+            if matches!(slot, Slot::Fader(_) | Slot::Ring(_)) {
+                self.moved.push(slot);
+            }
         }
     }
     /// Meters fall by themselves, so a steady level has to be repeated.
@@ -125,16 +141,20 @@ impl Sent {
     ) {
         const AGAIN: Duration = Duration::from_millis(250);
         let stale = |at: Duration| !silent && now.saturating_sub(at) >= AGAIN;
-        if self.0.get(&slot).is_some_and(|(_, at)| stale(*at)) {
-            self.0.remove(&slot);
+        if self.shown.get(&slot).is_some_and(|(_, at)| stale(*at)) {
+            self.shown.remove(&slot);
         }
         self.put(slot, bytes, now, out);
     }
+    /// Faders and rings sent since the last call.
+    pub fn moved(&mut self) -> Vec<Slot> {
+        std::mem::take(&mut self.moved)
+    }
     pub fn forget(&mut self, slot: Slot) {
-        self.0.remove(&slot);
+        self.shown.remove(&slot);
     }
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.shown.clear();
     }
 }
 
