@@ -101,8 +101,18 @@ pub struct Track {
     /// Moves the pan over time, in place of its positions.
     #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
     pub pan_points: Arc<[PanPoint]>,
+    /// Where the track records from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Input>,
     pub mute: bool,
     pub clips: Vec<Clip>,
+}
+/// Channels of an audio interface, counted from zero.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    pub first: u16,
+    pub stereo: bool,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +199,7 @@ impl Session {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                input: None,
                 origin: None,
                 pan_points: Default::default(),
                 inserts: vec![],

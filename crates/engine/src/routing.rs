@@ -56,6 +56,7 @@ impl Track {
             mute: false,
             midi: None,
             gain_points: Default::default(),
+            input: None,
             inserts: vec![],
             clips: vec![],
             routing: Routing {
