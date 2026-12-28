@@ -628,7 +628,7 @@ impl Studio {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 for (i, t) in doc.tracks.iter().enumerate() {
-                    let on = self.paste_target == Some(i);
+                    let on = self.chosen() == Some(i);
                     let (r, press) = row(ui, i, on);
                     let dot = Rect::from_min_size(r.min, vec2(14., r.height()));
                     let shown = if t.mute { "hide-dot" } else { "show-dot" };
