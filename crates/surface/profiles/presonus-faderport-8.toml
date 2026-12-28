@@ -1,0 +1,6 @@
+schema = 1
+name = "PreSonus FaderPort 8"
+status = "unverified"
+note = "Set the unit to Mackie Control mode. It also has a HUI mode. Its native mode is not used."
+protocol = "mackie_control"
+units = 1
