@@ -637,3 +637,73 @@ fn a_simulated_desk_is_driven_from_end_to_end() {
         assert!(has(&bodies, &[0xf0, 0x13, 1, 0x40, n, 0]), "{n}");
     }
 }
+
+#[test]
+fn a_frame_that_has_not_left_cannot_be_answered() {
+    let state = tracks(24);
+    let mut s = surface("Digidesign Control 24");
+    s.connect(0, ms(0));
+    s.receive(0, &hex(ANNOUNCE), ms(0));
+    s.show(&state, ms(0));
+    s.output(0);
+    s.receive(0, &frame(0xa0, 0, 0, 0, 0, &[]), ms(1));
+    s.show(&state, ms(1));
+    s.receive(0, &frame(0xa0, 0, 48, 0, 0, &[]), ms(2));
+    s.show(&state, ms(200));
+    assert_eq!(frames(&s.output(0)).len(), 1);
+}
+
+#[test]
+fn another_desk_on_the_port_takes_back_the_wake_frame() {
+    let mut s = surface("Digidesign Control 24");
+    s.connect(0, ms(0));
+    s.receive(0, &hex(ANNOUNCE), ms(0));
+    s.receive(0, &announce(0xe0, b"C24", [0; 6]), ms(0));
+    s.show(&tracks(1), ms(0));
+    assert_eq!(s.output(0), []);
+}
+
+#[test]
+fn halves_and_repeats_from_long_ago_do_nothing() {
+    let state = tracks(1);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    let play = |down| Event::Button {
+        button: Button::Play,
+        down,
+    };
+    s.receive(0, &frame(0, 9, 0, 0, 1, &[0x90, 0x10, 0x5c]), ms(2));
+    s.receive(0, &frame(0, 10, 0, 0, 1, &[0x90, 0x10, 0x1c]), ms(2));
+    assert_eq!(s.events(), [play(true), play(false)]);
+    for n in 11..100 {
+        s.receive(0, &frame(0, n, 0, 0, 1, &[0xb0, 0x40, 0x40]), ms(3));
+    }
+    s.receive(0, &frame(0, 9, 0, 1, 1, &[0x90, 0x10, 0x5c]), ms(4));
+    assert_eq!(s.events(), []);
+    // Two halves from two frames are no position.
+    let touch = Event::Touch {
+        on: ONE,
+        held: true,
+    };
+    let bodies = [&[0x90, 9, 0x40][..], &[0xb0, 0, 0x7f], &[0xb0, 0x20, 0]];
+    for (n, body) in (100..).zip(bodies) {
+        s.receive(0, &frame(0, n, 0, 0, 1, body), ms(5));
+    }
+    assert_eq!(s.events(), [touch]);
+}
+
+#[test]
+fn damage_after_a_release_does_not_bring_the_hand_back() {
+    let state = tracks(1);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    let touch = |held| Event::Touch { on: ONE, held };
+    let bodies = [
+        &[0x90, 9, 0x40][..],
+        &[0x90, 9, 0],
+        &[0xff],
+        &[0xb0, 0, 0x7f, 0x20, 0],
+    ];
+    for (n, body) in (1..).zip(bodies) {
+        s.receive(0, &frame(0, n, 0, 0, 1, body), ms(5));
+    }
+    assert_eq!(s.events(), [touch(true), touch(false)]);
+}
