@@ -37,3 +37,13 @@ Hound 3.5.1 skipped unknown chunks by payload length without consuming odd paddi
 ## Audio take storage
 
 Represent take lanes as editable native tracks with optional group, lane and channel identifiers. Share recordings by media reference and copy clip edits. Migrate alternates on explicit selection to preserve the default import path for projects with unavailable takes. Use complete labelled split stereo pairs and stage both channel edits before committing. The current lane representation increases track count and retains muted lane lengths in the timeline. The playback graph still compiles on the control side.
+
+## Native session document reading
+
+Read PTX directly for interoperability with the user's own sessions. Field meanings come from examining session documents and testing hypotheses across them: list counts, reference bounds, BWF timestamps and tempo arithmetic. General knowledge that the format uses a page mask and tagged blocks informed the starting point. No decompiled output and no third-party parser source was consulted or copied. The mask uses no key or access control. Refuse unknown generations. Validate with a separate Python reader and generated fixtures. Keep real sessions private.
+
+## Artwork
+
+Icons, app icon and headers are original vector or procedural work produced for this project by GPT-6.3-Astra through a local Codex run. See assets/PROVENANCE.md. Text labels stay beside icons for accessibility.
+
+Foreign sessions open through Open, never through a separate migration step or command. This is the user's explicit product decision.
