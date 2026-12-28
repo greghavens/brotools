@@ -36,6 +36,25 @@ fn sides(place: f64) -> [f64; 2] {
     let (right, left) = ((place + 1.) * FRAC_PI_2 / 2.).sin_cos();
     [left * 2f64.sqrt(), right * 2f64.sqrt()]
 }
+/// Bend and wheel of every channel.
+#[derive(Default)]
+struct Hands {
+    bend: [f64; 16],
+    wheel: [f64; 16],
+}
+impl Hands {
+    fn take(&mut self, act: Act) {
+        match act {
+            Act::Bend(channel, x) => self.bend[usize::from(channel & 15)] = x.into(),
+            Act::Wheel(channel, x) => self.wheel[usize::from(channel & 15)] = x.into(),
+            _ => {}
+        }
+    }
+    fn of(&self, channel: u8) -> [f64; 2] {
+        let i = usize::from(channel & 15);
+        [self.bend[i], self.wheel[i]]
+    }
+}
 /// Which voices sound which notes.
 struct Desk {
     /// Note, still held, and when it began. None is free.
@@ -182,6 +201,7 @@ struct Voice {
     rates: [f64; 3],
     rising: bool,
     held: bool,
+    channel: u8,
     filter: Section,
     clock: u32,
 }
@@ -275,8 +295,7 @@ pub struct Layers {
     parts: [Part; PARTS],
     level: f64,
     range: f64,
-    bend: f64,
-    wheel: f64,
+    hands: Hands,
     longest: f64,
 }
 impl Layers {
@@ -288,8 +307,7 @@ impl Layers {
             parts: Default::default(),
             level: 1.,
             range: 2.,
-            bend: 0.,
-            wheel: 0.,
+            hands: Hands::default(),
             longest: 0.,
         }
     }
@@ -323,7 +341,12 @@ impl Process for Layers {
     }
     fn cue(&mut self, act: Act) {
         match act {
-            Act::On { id, key, velocity } => {
+            Act::On {
+                id,
+                channel,
+                key,
+                velocity,
+            } => {
                 let hit = f64::from(velocity) / 127.;
                 for part in self.parts.iter().filter(|p| p.on) {
                     if (part.keys[0]..=part.keys[1]).contains(&key) {
@@ -331,6 +354,7 @@ impl Process for Layers {
                         let i = self.desk.take(id);
                         self.voices[i].start(at, part.level * hit.powf(1.5), part.place);
                         self.voices[i].shape(part.tone, self.rate);
+                        self.voices[i].channel = channel;
                     }
                 }
             }
@@ -338,19 +362,17 @@ impl Process for Layers {
                 let voices = &mut self.voices;
                 self.desk.release(Some(id), |i| voices[i].held = false);
             }
-            Act::Bend(x) => self.bend = x.into(),
-            Act::Wheel(x) => self.wheel = x.into(),
-            Act::Beat { .. } => {}
+            _ => self.hands.take(act),
         }
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
-        let bend = self.bend * self.range;
         for (voice, slot) in self.voices.iter_mut().zip(&mut self.desk.slots) {
             if slot.is_none() {
                 continue;
             }
+            let [bend, wheel] = self.hands.of(voice.channel);
             for f in audio.iter_mut() {
-                let y = voice.run(self.rate, bend, self.wheel, 0.);
+                let y = voice.run(self.rate, bend * self.range, wheel, 0.);
                 *f = [0, 1].map(|ch| narrow(f64::from(f[ch]) + y[ch] * self.level));
                 if !voice.sounding() {
                     *slot = None;
@@ -364,12 +386,12 @@ impl Process for Layers {
     fn hush(&mut self) {
         let voices = &mut self.voices;
         self.desk.release(None, |i| voices[i].held = false);
-        (self.bend, self.wheel) = (0., 0.);
+        self.hands = Hands::default();
     }
     fn reset(&mut self) {
         self.voices.fill(Voice::default());
         self.desk.reset();
-        (self.bend, self.wheel) = (0., 0.);
+        self.hands = Hands::default();
     }
     fn tail(&self) -> f64 {
         self.longest
@@ -382,14 +404,13 @@ pub struct Solo {
     rate: f64,
     voice: Voice,
     tone: Tone,
-    /// Held notes in the order they came, with their keys and levels.
-    held: [(u32, u8, u8); STACKED],
+    /// Held notes in the order they came, with their channels, keys and levels.
+    held: [(u32, u8, u8, u8); STACKED],
     count: usize,
     level: f64,
     glide: f64,
     range: f64,
-    bend: f64,
-    wheel: f64,
+    hands: Hands,
 }
 impl Solo {
     pub fn new(rate: f64) -> Self {
@@ -397,17 +418,16 @@ impl Solo {
             rate,
             voice: Voice::default(),
             tone: Tone::default(),
-            held: [(0, 0, 0); STACKED],
+            held: [(0, 0, 0, 0); STACKED],
             count: 0,
             level: 1.,
             glide: 0.,
             range: 2.,
-            bend: 0.,
-            wheel: 0.,
+            hands: Hands::default(),
         }
     }
     fn follow(&mut self, fresh: bool) {
-        let Some(&(_, key, velocity)) = self.held[..self.count].last() else {
+        let Some(&(_, channel, key, velocity)) = self.held[..self.count].last() else {
             self.voice.held = false;
             return;
         };
@@ -418,6 +438,7 @@ impl Solo {
             self.voice.start(key.into(), hit, 0.);
             self.voice.shape(self.tone, self.rate);
         }
+        self.voice.channel = channel;
         self.voice.goal = key.into();
         self.voice.key = if slides { from } else { key.into() };
     }
@@ -444,12 +465,17 @@ impl Process for Solo {
     }
     fn cue(&mut self, act: Act) {
         match act {
-            Act::On { id, key, velocity } => {
+            Act::On {
+                id,
+                channel,
+                key,
+                velocity,
+            } => {
                 if self.count == STACKED {
                     self.held.rotate_left(1);
                     self.count -= 1;
                 }
-                self.held[self.count] = (id, key, velocity);
+                self.held[self.count] = (id, channel, key, velocity);
                 self.count += 1;
                 self.follow(true);
             }
@@ -461,9 +487,7 @@ impl Process for Solo {
                     self.follow(false);
                 }
             }
-            Act::Bend(x) => self.bend = x.into(),
-            Act::Wheel(x) => self.wheel = x.into(),
-            Act::Beat { .. } => {}
+            _ => self.hands.take(act),
         }
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
@@ -471,20 +495,21 @@ impl Process for Solo {
             if !self.voice.sounding() {
                 break;
             }
-            let bend = self.bend * self.range;
-            let y = self.voice.run(self.rate, bend, self.wheel, self.glide);
+            let [bend, wheel] = self.hands.of(self.voice.channel);
+            let bend = bend * self.range;
+            let y = self.voice.run(self.rate, bend, wheel, self.glide);
             *f = [0, 1].map(|ch| narrow(f64::from(f[ch]) + y[ch] * 2. * self.level));
         }
         0.
     }
     fn hush(&mut self) {
         (self.count, self.voice.held) = (0, false);
-        (self.bend, self.wheel) = (0., 0.);
+        self.hands = Hands::default();
     }
     fn reset(&mut self) {
         self.voice = Voice::default();
         self.count = 0;
-        (self.bend, self.wheel) = (0., 0.);
+        self.hands = Hands::default();
     }
     fn tail(&self) -> f64 {
         self.tone.release * 4.
@@ -530,6 +555,7 @@ pub struct Grand {
     bright: f64,
     dynamics: f64,
     length: f64,
+    release: f64,
     damp: f64,
     noise: Noise,
     room: Reverb,
@@ -546,6 +572,7 @@ impl Grand {
             bright: 0.,
             dynamics: 1.,
             length: 1.,
+            release: 0.,
             damp: 1.,
             noise: Self::SEED,
             room: Reverb::new(rate),
@@ -598,6 +625,7 @@ impl Process for Grand {
         self.bright = v(1) / 100.;
         self.dynamics = v(2) / 100.;
         self.length = v(3) / 100.;
+        self.release = v(4) / 1000.;
         self.damp = pole(v(4) / 6900., self.rate);
         self.wet = p[5] > 0.;
         let seconds = [0.7, 1.4, 2.6][(p[6] as usize).min(2)];
@@ -606,7 +634,9 @@ impl Process for Grand {
     }
     fn cue(&mut self, act: Act) {
         match act {
-            Act::On { id, key, velocity } => {
+            Act::On {
+                id, key, velocity, ..
+            } => {
                 let i = self.desk.take(id);
                 self.strings[i] = self.strike(key, velocity);
             }
@@ -663,8 +693,10 @@ impl Process for Grand {
         self.noise = Self::SEED;
     }
     fn tail(&self) -> f64 {
-        // Undamped strings ring on for about a second and a half.
-        2. * self.length + if self.wet { self.room.tail() } else { 0. }
+        // The longest strings without dampers, or the dampers of the others,
+        // take this long for sixty decibels.
+        let own = (2.5 * self.length).max(self.release) * 1.5;
+        own + if self.wet { self.room.tail() } else { 0. }
     }
 }
 
@@ -812,8 +844,9 @@ impl Process for Kit {
         }
         0.
     }
-    fn hush(&mut self) {
-        // Hits ring out as they would after a stick has left.
+    fn sustains(&self) -> bool {
+        // A hit is over once it has sounded.
+        false
     }
     fn reset(&mut self) {
         for pad in &mut self.pads {
