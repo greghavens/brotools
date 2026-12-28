@@ -10,3 +10,5 @@ All artwork was created from scratch for Bro Tools. Nothing was copied, traced o
 - Dynamics uses a compression curve, EQ uses overlapping peaks and dips, reverb uses expanding rings and delay uses decaying pulse groups. Modulation varies phase, harmonic layers Lissajous curves and pitch uses rising sweeps. Utility uses a radial scale, instruments uses inclined bars, spatial uses rotating ellipses and restoration transitions from noise to a smooth signal.
 
 The manifest lists all artwork and this document. Document dimensions are null. ICO dimensions describe the largest frame. The manifest excludes itself because writing its own digest would change the file.
+
+The toolbar symbols in `toolbar/` are original artwork drawn for Bro Tools.
