@@ -230,6 +230,15 @@ impl Control {
         let target = self.seek_target.load(SeqCst);
         (generation == self.seek_generation.load(SeqCst)).then_some((generation, target))
     }
+    /// Everything asked for since the last callback. Play or pause applies
+    /// ahead of the seek, so no audio runs between the two.
+    fn take(&self) -> (u64, Option<(u64, u64)>) {
+        let seek = self.requested_seek();
+        let command = self.command.swap(0, SeqCst);
+        // A command seen now can follow a seek that arrived after the first look.
+        let seek = seek.or_else(|| (command != 0).then(|| self.requested_seek()).flatten());
+        (command, seek)
+    }
     fn cursor(&self) -> u64 {
         self.requested_seek()
             .map_or_else(|| self.position.load(Relaxed), |(_, frame)| frame)
@@ -298,22 +307,23 @@ fn stream<T: SizedSample + FromSample<f32>>(
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
             rt.heartbeat.fetch_add(1, Relaxed);
             let mut applied = None;
-            let cmd = if !retiring && rt.retire.load(Relaxed) {
+            let commands = if !retiring && rt.retire.load(Relaxed) {
                 retiring = true;
-                STOP
+                [STOP, 0]
             } else if retiring || rt.done.load(Relaxed) {
-                0
-            } else if let Some((generation, target)) = rt.requested_seek() {
-                applied = Some(generation);
-                target + 1
+                [0; 2]
             } else {
-                rt.command.swap(0, Relaxed)
+                let (command, seek) = rt.take();
+                applied = seek.map(|s| s.0);
+                [command, seek.map_or(0, |s| s.1 + 1)]
             };
-            if cmd != 0 {
+            if commands != [0; 2] {
                 transition.restart(p.sample_rate());
                 drain_until = None;
             }
-            transport_command(&mut p, &mut playing, cmd);
+            for command in commands {
+                transport_command(&mut p, &mut playing, command);
+            }
             let time = info.timestamp();
             if drain_until.is_some_and(|end| time.callback >= end) {
                 rt.done.store(true, Relaxed)
@@ -438,6 +448,31 @@ mod tests {
         c.done.store(true, Relaxed);
         c.seek(1);
         assert_eq!(c.cursor(), 1);
+    }
+    #[test]
+    fn pause_and_seek_apply_before_the_next_sample() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let doc = Session {
+            sample_rate: 48000,
+            version: 1,
+            tracks: vec![],
+            locations: vec![],
+            minimum_frames: Some(512),
+        };
+        let mut p = doc.prepare(&dir.path().join("test.brotools"))?;
+        let mut playing = true;
+        p.play();
+        let control = Control::default();
+        control.command.store(PAUSE, SeqCst);
+        control.seek(100);
+        let (command, seek) = control.take();
+        assert_eq!((command, seek.map(|s| s.1)), (PAUSE, Some(100)));
+        transport_command(&mut p, &mut playing, command);
+        transport_command(&mut p, &mut playing, 101);
+        p.render(&mut [[0.; 2]; 64]);
+        assert_eq!(p.position(), 100);
+        assert_eq!(control.take().0, 0);
+        Ok(())
     }
     #[test]
     fn seek_after_last_sample_resumes_until_explicit_pause() -> Result<()> {
