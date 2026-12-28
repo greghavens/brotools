@@ -863,6 +863,9 @@ fn an_impulse_file_follows_its_session() -> Result<()> {
     assert!(history.verify_take_path(&song, &bare, &room).is_ok());
     history.record(doc.clone());
     assert!(history.verify_take_path(&song, &bare, &room).is_err());
+    fs::remove_file(&room)?;
+    let reserved = history.reserved(&song, &bare);
+    assert!(reserved.contains(&dir.canonicalize()?.join("room.wav")));
     Ok(())
 }
 
