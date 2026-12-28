@@ -750,12 +750,12 @@ fn a_twin_does_not_take_the_place_of_a_lost_clip() -> Result<()> {
     window.studio.refresh(doc.clone(), path, pool)?;
     let mut next = doc.clone();
     next.tracks[0].clips.remove(0);
-    assert_eq!(follow(&doc, &next, (0, 0)), None);
-    assert_eq!(follow(&doc, &next, (0, twin)), Some((0, twin - 1)));
+    assert_eq!(follow(&doc, &next, (0, 0), false), None);
+    assert_eq!(follow(&doc, &next, (0, twin), false), Some((0, twin - 1)));
     // Nor when the twin was cut as well.
     let last = &mut next.tracks[0].clips[twin - 1];
     (last.start, last.offset, last.frames) = (2_000, 2_000, 10_000);
-    assert_eq!(follow(&doc, &next, (0, 0)), None);
+    assert_eq!(follow(&doc, &next, (0, 0), false), None);
     Ok(())
 }
 #[test]
@@ -1047,5 +1047,82 @@ fn a_restored_clip_puts_the_cursor_where_it_is_now() -> Result<()> {
     window.studio.action(Action::Select(Select::Restore));
     assert_eq!(window.studio.selection, Some((0, 0)));
     assert_eq!(window.studio.cursor, 6_000);
+    Ok(())
+}
+fn load(window: &mut Window, clips: Vec<Clip>) -> Result<()> {
+    let mut doc = window.doc().clone();
+    doc.tracks[0].clips = clips;
+    let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+    window.studio.refresh(doc, path, pool)
+}
+fn restored(window: &mut Window) -> Option<(usize, usize)> {
+    window.studio.span = None;
+    window.studio.selection = None;
+    window.frame(vec![]);
+    window.studio.action(Action::Select(Select::Restore));
+    window.studio.selection
+}
+#[test]
+fn a_piece_of_another_clip_is_not_taken_for_a_cleared_one() -> Result<()> {
+    let mut window = Window::new()?;
+    let part = |clip: &Clip, start, offset, frames| Clip {
+        start,
+        offset,
+        frames,
+        ..clip.clone()
+    };
+    let clip = window.clip(0, 0).clone();
+    let clips = vec![part(&clip, 0, 0, 300), part(&clip, 100, 200, 100)];
+    load(&mut window, clips)?;
+    window.studio.selection = Some((0, 1));
+    window.frame(vec![]);
+    window.studio.mode = tools::Mode::Shuffle;
+    let mut span = tools::Span::new(0, 100);
+    span.extend(0, 200);
+    (window.studio.selection, window.studio.span) = (None, Some(span));
+    window.studio.run(Action::ClearRange)?;
+    assert_eq!(window.sorted(0), [(0, 0, 100), (100, 200, 100)]);
+    assert_eq!(restored(&mut window), None);
+    Ok(())
+}
+#[test]
+fn undo_gives_up_remembered_clips() -> Result<()> {
+    // Undoing a paste brings its clip back to the front of the list.
+    let mut window = Window::new()?;
+    window.pick(0.5, 0);
+    window.command(Command::Trim(Cut::EndToInsertion));
+    let one = window.clip(0, 0).clone();
+    let twin = Clip {
+        start: 30_000,
+        frames: one.frames.min(10_000),
+        ..one.clone()
+    };
+    let early = Clip {
+        start: 0,
+        ..twin.clone()
+    };
+    load(&mut window, vec![early, twin.clone(), twin])?;
+    window.span(0..10_000, (0, 0));
+    window.studio.action(Action::Copy(false));
+    window.studio.action(Action::Paste);
+    assert_eq!(window.clip(0, 2).start, 0);
+    window.studio.span = None;
+    window.studio.selection = Some((0, 1));
+    window.frame(vec![]);
+    window.undo();
+    assert_eq!(restored(&mut window), None);
+    // A jump over several edits can end where it began.
+    let mut window = Window::new()?;
+    window.studio.mode = tools::Mode::Shuffle;
+    window.pick(0.5, 0);
+    window.studio.action(Action::Duplicate);
+    window.studio.span = None;
+    window.studio.selection = Some((0, 0));
+    window.studio.action(Action::Delete);
+    window.studio.selection = Some((0, 0));
+    window.frame(vec![]);
+    window.studio.action(Action::Recall(0));
+    assert_eq!(window.clips(0), WHOLE);
+    assert_eq!(restored(&mut window), None);
     Ok(())
 }
