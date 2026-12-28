@@ -1,7 +1,8 @@
 //! One surface made of several units, whatever they speak.
 use crate::{
     Button, Event, Profile, State, StripKey, Target, Wheel,
-    codec::{self, Codec, Face, Input, Io, MASTER, STRIPS, Sent, Slot, StripFace},
+    codec::{self, Codec, Face, Input, Io, MASTER, Sent, Slot, StripFace},
+    model::Pot,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,7 +12,41 @@ use std::{
 /// A fader that cannot feel the hand counts as held until it has rested for
 /// this long.
 const REST: Duration = Duration::from_millis(500);
-const FADERS: usize = STRIPS + 1;
+const FADERS: usize = MASTER + 1;
+/// A motor reports its own travel for this long after an order.
+const TRAVEL: Duration = Duration::from_millis(300);
+/// An echo of the position just sent can take this long.
+const ECHO: Duration = Duration::from_secs(1);
+/// A little over half a step of a seven-bit control.
+const NEAR: f32 = 0.6 / 127.;
+
+/// Soft takeover. A control without a motor waits until it meets the value.
+#[derive(Clone, Copy, Default)]
+struct Pickup {
+    /// Where the control stands.
+    last: Option<f32>,
+    caught: Option<(Target, Duration)>,
+}
+impl Pickup {
+    fn accept(&mut self, on: Target, at: f32, goal: f32, now: Duration) -> bool {
+        let met = self.caught.is_some_and(|(t, _)| t == on)
+            || (at - goal).abs() <= 2. * NEAR
+            || self.last.is_some_and(|l| (l - goal) * (at - goal) <= 0.);
+        self.last = Some(at);
+        self.caught = met.then_some((on, now));
+        met
+    }
+    /// Lets go once the value has gone elsewhere without the control.
+    fn review(&mut self, on: Option<Target>, goal: f32, now: Duration) {
+        let away = self.last.is_none_or(|l| (l - goal).abs() > 2. * NEAR);
+        self.caught = self
+            .caught
+            .filter(|(t, at)| Some(*t) == on && !(away && now.saturating_sub(*at) >= REST));
+    }
+}
+
+/// The last order to a fader: from, to and when.
+type Order = (f32, f32, Duration);
 
 #[derive(Clone, Copy, Default)]
 struct Hand {
@@ -29,19 +64,36 @@ struct Unit {
     out: Vec<u8>,
     up: bool,
     hands: [Hand; FADERS],
+    faders: [Pickup; FADERS],
+    knobs: [Pickup; FADERS],
+    orders: [Option<Order>; FADERS],
+    turned: [Option<Duration>; FADERS],
     /// Buttons that are down, by their own names.
     down: BTreeSet<Button>,
+}
+
+/// What a control without a motor has to meet.
+struct Goal {
+    id: u64,
+    fader: f32,
+    pan: Option<f32>,
 }
 
 /// Turns bytes into events and state into bytes. It opens no ports and reads
 /// no clock, so [`crate::Driver`] or a test can feed it.
 pub struct Surface {
     units: Vec<Unit>,
+    /// Strips of each unit.
+    width: usize,
     main: usize,
     touch: bool,
+    motor: bool,
+    /// Faders report where their motors take them.
+    travels: bool,
     remap: BTreeMap<Button, Button>,
     /// Every track in mixer order, from the last call to [`Surface::show`].
-    tracks: Vec<u64>,
+    tracks: Vec<Goal>,
+    master: f32,
     first: usize,
     wheel: Wheel,
     events: Vec<Event>,
@@ -52,19 +104,27 @@ impl Surface {
         profile.check()?;
         let main = usize::from(profile.main);
         let unit = |i| Unit {
-            codec: codec::codec(profile.protocol, i == main, profile.lcd_meters),
+            codec: codec::codec(profile, i == main),
             sent: Sent::default(),
             out: vec![],
             up: false,
-            hands: Default::default(),
+            hands: [Hand::default(); FADERS],
+            faders: [Pickup::default(); FADERS],
+            knobs: [Pickup::default(); FADERS],
+            orders: [None; FADERS],
+            turned: [None; FADERS],
             down: BTreeSet::new(),
         };
         Ok(Self {
             units: (0..usize::from(profile.units)).map(unit).collect(),
+            width: profile.width(),
             main,
             touch: profile.touch,
+            motor: profile.motor && profile.osc.as_ref().is_none_or(|m| m.write),
+            travels: profile.protocol != crate::Protocol::Osc,
             remap: profile.remap.clone(),
             tracks: vec![],
+            master: 0.,
             first: 0,
             wheel: Wheel::Jog,
             events: vec![],
@@ -75,7 +135,7 @@ impl Surface {
     }
     /// Channel strips over all units.
     pub fn strips(&self) -> usize {
-        self.units.len() * STRIPS
+        self.units.len() * self.width
     }
     /// Position in the track list of the first strip.
     pub fn first(&self) -> usize {
@@ -108,7 +168,7 @@ impl Surface {
         std::mem::take(&mut self.events)
     }
     /// Bytes for a unit since the last call. Complete messages, each with its
-    /// own status byte.
+    /// own status byte, or OSC packets behind their length.
     pub fn output(&mut self, unit: usize) -> Vec<u8> {
         std::mem::take(&mut self.units[unit].out)
     }
@@ -126,7 +186,15 @@ impl Surface {
     /// when nothing has: it also keeps the units awake.
     pub fn show(&mut self, state: &State, now: Duration) {
         self.tracks.clear();
-        self.tracks.extend(state.tracks.iter().map(|t| t.id));
+        self.tracks.extend(state.tracks.iter().map(|t| Goal {
+            id: t.id,
+            fader: t.fader,
+            pan: match t.pot {
+                Pot::Pan(at) => Some((at + 1.) / 2.),
+                _ => None,
+            },
+        }));
+        self.master = state.master;
         self.view(self.first);
         for unit in 0..self.units.len() {
             for fader in 0..FADERS {
@@ -134,6 +202,10 @@ impl Surface {
                 if hand.until.is_some_and(|t| now >= t) {
                     self.release(unit, fader);
                 }
+                let on = self.target(unit, fader);
+                let (at, pan) = self.goal(unit, fader);
+                self.units[unit].faders[fader].review(on, at, now);
+                self.units[unit].knobs[fader].review(on, pan.unwrap_or(0.), now);
             }
             self.with(unit, |codec, io| codec.tick(now, io));
             if self.units[unit].codec.ready() {
@@ -156,17 +228,20 @@ impl Surface {
     fn draw(&mut self, unit: usize, state: &State, now: Duration) {
         let mut sent = std::mem::take(&mut self.units[unit].sent);
         let mut out = std::mem::take(&mut self.units[unit].out);
-        let lit = |button: Button| match self.mapped(button) {
+        let (remap, wheel) = (&self.remap, self.wheel);
+        let lit = |button: Button| match remap.get(&button).copied().unwrap_or(button) {
             Button::Nothing => false,
-            Button::Scrub => self.wheel == Wheel::Scrub,
-            Button::Shuttle => self.wheel == Wheel::Shuttle,
+            Button::Scrub => wheel == Wheel::Scrub,
+            Button::Shuttle => wheel == Wheel::Shuttle,
             button => state.lights.contains(&button),
         };
         let hands = &self.units[unit].hands;
+        let turned = &self.units[unit].turned;
+        let width = self.width;
         let main = unit == self.main;
-        let strips = std::array::from_fn(|i| {
+        let strip = |i: usize| {
             let free = !hands[i].held;
-            let track = state.tracks.get(self.first + unit * STRIPS + i);
+            let track = state.tracks.get(self.first + unit * width + i);
             let Some(track) = track else {
                 return StripFace {
                     fader: free.then_some(0.),
@@ -179,6 +254,7 @@ impl Surface {
                 name: track.name.clone(),
                 value: track.value.clone(),
                 pot: track.pot,
+                turning: turned[i].is_some_and(|t| now.saturating_sub(t) < REST),
                 mute: track.mute,
                 solo: track.solo,
                 arm: track.arm,
@@ -186,9 +262,9 @@ impl Surface {
                 peak: track.peak,
                 clip: track.clip,
             }
-        });
+        };
         let face = Face {
-            strips,
+            strips: (0..width).map(strip).collect(),
             master: (main && !hands[MASTER].held).then_some(state.master),
             main,
             lit: &lit,
@@ -197,7 +273,19 @@ impl Surface {
             assignment: &state.assignment,
             message: &state.message,
         };
+        let mut goals = [None; FADERS];
+        for (goal, strip) in goals.iter_mut().zip(&face.strips) {
+            *goal = strip.fader;
+        }
+        goals[MASTER] = face.master;
         self.units[unit].codec.draw(&face, now, &mut sent, &mut out);
+        for (order, goal) in self.units[unit].orders.iter_mut().zip(goals) {
+            let Some(to) = goal else { continue };
+            match order {
+                Some((_, old, _)) if *old == to => {}
+                _ => *order = Some((order.map_or(to, |o| o.1), to, now)),
+            }
+        }
         self.units[unit].sent = sent;
         self.units[unit].out = out;
     }
@@ -206,7 +294,9 @@ impl Surface {
         self.remap.get(&button).copied().unwrap_or(button)
     }
     fn track(&self, unit: usize, strip: usize) -> Option<u64> {
-        self.tracks.get(self.first + unit * STRIPS + strip).copied()
+        self.tracks
+            .get(self.first + unit * self.width + strip)
+            .map(|t| t.id)
     }
     fn target(&self, unit: usize, fader: usize) -> Option<Target> {
         if fader == MASTER {
@@ -214,6 +304,24 @@ impl Surface {
         } else {
             self.track(unit, fader).map(Target::Track)
         }
+    }
+    /// Where a fader and the knob above it should stand.
+    fn goal(&self, unit: usize, fader: usize) -> (f32, Option<f32>) {
+        if fader == MASTER {
+            return (self.master, None);
+        }
+        let track = self.tracks.get(self.first + unit * self.width + fader);
+        track.map_or((0., None), |t| (t.fader, t.pan))
+    }
+    /// Whether a fader that cannot feel a hand only repeats what it was told.
+    fn echo(&self, unit: usize, fader: usize, at: f32, now: Duration) -> bool {
+        let Some((from, to, when)) = self.units[unit].orders[fader] else {
+            return false;
+        };
+        let since = now.saturating_sub(when);
+        let way = from.min(to) - NEAR..=from.max(to) + NEAR;
+        (since < ECHO && (at - to).abs() <= NEAR)
+            || (self.travels && since < TRAVEL && way.contains(&at))
     }
     /// Ends every hold whose track is no longer under the hand.
     fn regrip(&mut self) {
@@ -247,6 +355,7 @@ impl Surface {
         if hand.held {
             // The motor was left out of it, so tell it where to settle.
             self.units[unit].sent.forget(Slot::Fader(fader));
+            self.units[unit].orders[fader] = None;
             let end = hand.on.map(|on| Event::Touch { on, held: false });
             self.events.extend(end);
         }
@@ -263,6 +372,10 @@ impl Surface {
             }
             Input::Down => {
                 self.units[unit].sent.clear();
+                self.units[unit].orders = [None; FADERS];
+                self.units[unit].faders = [Pickup::default(); FADERS];
+                self.units[unit].knobs = [Pickup::default(); FADERS];
+                self.units[unit].turned = [None; FADERS];
                 for fader in 0..FADERS {
                     self.release(unit, fader);
                 }
@@ -277,6 +390,17 @@ impl Surface {
             Input::Touch(fader, false) => self.release(unit, fader),
             Input::Fader(fader, position) => {
                 let hand = self.units[unit].hands[fader];
+                if !self.motor {
+                    let Some(on) = self.target(unit, fader) else {
+                        return;
+                    };
+                    let (goal, _) = self.goal(unit, fader);
+                    if !self.units[unit].faders[fader].accept(on, position, goal, now) {
+                        return;
+                    }
+                } else if !self.touch && !hand.held && self.echo(unit, fader, position, now) {
+                    return;
+                }
                 if !self.touch && (!hand.held || hand.until.is_some()) {
                     self.take(unit, fader, Some(now + REST));
                 }
@@ -291,7 +415,27 @@ impl Surface {
                 self.events
                     .extend(track.map(|track| Event::Pan { track, ticks }));
             }
+            Input::Knob(strip, at) => {
+                let Some(track) = self.track(unit, strip) else {
+                    return;
+                };
+                let (_, goal) = self.goal(unit, strip);
+                if let (false, Some(goal)) = (self.motor, goal) {
+                    let on = Target::Track(track);
+                    if !self.units[unit].knobs[strip].accept(on, at, goal, now) {
+                        return;
+                    }
+                }
+                self.units[unit].turned[strip] = Some(now);
+                let at = at * 2. - 1.;
+                self.events.push(Event::PanTo { track, at });
+            }
             Input::Strip(strip, key) => self.strip(unit, strip, key),
+            Input::Set(strip, key, on) => {
+                let track = self.track(unit, strip);
+                self.events
+                    .extend(track.map(|track| Event::Set { track, key, on }));
+            }
             Input::Button(button, down) => {
                 let held = &mut self.units[unit].down;
                 let known = if down {
