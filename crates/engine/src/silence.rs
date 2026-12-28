@@ -107,11 +107,12 @@ impl Session {
                     }
                     let left = files.remove(0);
                     let right = files.pop().unwrap_or_else(|| left.clone());
-                    sides.push((left, right, from as usize));
+                    sides.push((left, right, from as usize, clip.props.channel));
                 }
                 let sound = |n: usize| {
-                    sides.iter().any(|(left, right, from)| {
-                        let level = left[from + n][0].abs().max(right[from + n][1].abs());
+                    sides.iter().any(|(left, right, from, channel)| {
+                        let [l, r] = channel.map_or([0, 1], |ch| [usize::from(ch); 2]);
+                        let level = left[from + n][l].abs().max(right[from + n][r].abs());
                         level >= quiet.below
                     })
                 };
@@ -247,8 +248,20 @@ impl Session {
             Ok(true)
         })
     }
+    /// The file has two channels.
+    pub(super) fn is_wide(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        media: &Path,
+        sha256: Option<&str>,
+    ) -> Result<bool> {
+        self.recording(project, pool, media, sha256)?;
+        let full = parent(project).join(media).canonicalize()?;
+        pool.is_wide(full, self.sample_rate)
+    }
     /// The decoded file behind a clip.
-    fn recording(
+    pub(super) fn recording(
         &self,
         project: &Path,
         pool: &mut MediaPool,
