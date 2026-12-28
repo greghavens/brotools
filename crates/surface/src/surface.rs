@@ -3,7 +3,7 @@ use crate::{
     Button, Event, Profile, State, StripKey, Target, Wheel,
     codec::{self, Codec, Face, Input, Io, MASTER, Sent, Slot, StripFace},
     model::Pot,
-    motor::{Motor, Pickup},
+    motor::{Motor, NEAR, Pickup},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,6 +59,8 @@ pub struct Surface {
     motor: bool,
     /// Faders report where their motors take them.
     travels: bool,
+    /// How exactly a control repeats what it was told.
+    same: f32,
     remap: BTreeMap<Button, Button>,
     /// Every track in mixer order, from the last call to [`Surface::show`].
     tracks: Vec<Goal>,
@@ -92,6 +94,10 @@ impl Surface {
             touch: profile.touch,
             motor: profile.motor,
             travels: profile.protocol != crate::Protocol::Osc,
+            same: match profile.protocol {
+                crate::Protocol::Osc => 0.001,
+                _ => NEAR,
+            },
             remap: profile.remap.clone(),
             tracks: vec![],
             master: 0.,
@@ -371,7 +377,12 @@ impl Surface {
                     }
                 } else if hand.held || feels {
                     self.units[unit].faders[fader].held(position, now);
-                } else if self.units[unit].faders[fader].echo(position, self.travels, now) {
+                } else if self.units[unit].faders[fader].echo(
+                    position,
+                    self.same,
+                    self.travels,
+                    now,
+                ) {
                     return;
                 }
                 if !feels && (!hand.held || hand.until.is_some()) {
@@ -395,7 +406,7 @@ impl Surface {
                 let (_, goal) = self.goal(unit, strip);
                 let driven = self.motor && self.units[unit].codec.drives(Slot::Ring(strip));
                 if driven {
-                    if self.units[unit].knobs[strip].echo(at, false, now) {
+                    if self.units[unit].knobs[strip].echo(at, self.same, false, now) {
                         return;
                     }
                 } else if let Some(goal) = goal {
