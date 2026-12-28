@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
+    time::SystemTime,
 };
 
 pub(super) type Params = BTreeMap<String, f32>;
@@ -33,6 +34,8 @@ pub(super) struct Preset {
     pub folder: String,
     /// The session whose folder it lies in, if any.
     home: Option<PathBuf>,
+    /// Length and time of the file when it was read.
+    stamp: Option<(u64, SystemTime)>,
     pub params: Params,
     pub locked: bool,
 }
@@ -43,6 +46,7 @@ impl Preset {
             name: name.into(),
             folder: String::new(),
             home: None,
+            stamp: None,
             params,
             locked: false,
         }
@@ -57,16 +61,24 @@ impl Preset {
     }
     /// Keep the sound without a file to its name.
     pub fn detach(&mut self) {
-        (self.path, self.home) = (None, None);
+        (self.path, self.home, self.stamp) = (None, None, None);
         (self.folder, self.locked) = (String::new(), false);
     }
     /// The file, as long as it still holds what was read from it.
     fn intact(&self, s: &'static Spec) -> Result<&Path> {
         let path = self.path.as_ref().ok_or("these settings have no file")?;
-        if read(path, s)?.params != self.params {
+        if !path.try_exists()? {
+            return Err("this settings file is gone".into());
+        }
+        let now = read(path, s)?;
+        if (now.stamp, now.locked, &now.params) != (self.stamp, self.locked, &self.params) {
             return Err("this settings file has changed since it was loaded".into());
         }
         Ok(path)
+    }
+    /// Whether it lies in the folder of another session.
+    pub fn foreign(&self, session: Option<&Path>) -> bool {
+        self.home.is_some() && self.home.as_deref() != session
     }
     fn found_in(mut self, folder: &str, home: Option<&Path>) -> Self {
         self.folder = folder.into();
@@ -80,9 +92,16 @@ impl Preset {
 pub(super) struct Origin {
     plugin: String,
     pub preset: Preset,
+    /// The user chose or saved this file here. Settings that only look like
+    /// those of a file never replace or delete it.
+    pub loaded: bool,
     held: Option<Params>,
 }
 impl Origin {
+    /// The file that belongs to these settings.
+    pub fn file(&self) -> Option<&Preset> {
+        Some(&self.preset).filter(|p| self.loaded && p.path.is_some())
+    }
     pub fn edited(&self, now: &Params) -> bool {
         *now != self.preset.params
     }
@@ -140,9 +159,9 @@ fn values(read: &Value) -> Option<Params> {
 }
 pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(LARGEST + 1)
-        .read_to_end(&mut bytes)?;
+    let file = fs::File::open(path)?;
+    let about = file.metadata()?;
+    file.take(LARGEST + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > LARGEST {
         return Err("this is not a settings file".into());
     }
@@ -165,6 +184,7 @@ pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
             .into(),
         folder: String::new(),
         home: None,
+        stamp: Some((about.len(), about.modified()?)),
         params: tidy(s, &params)?,
         locked: all["locked"] == true,
     })
@@ -369,8 +389,7 @@ impl Shelf {
             && origin.plugin == insert.plugin
         {
             // Files in the folder of another session belong to that one.
-            let home = origin.preset.home.as_deref();
-            if home.is_some() && home != session {
+            if origin.preset.foreign(session) {
                 origin.preset.detach();
             }
             return origin.clone();
@@ -384,7 +403,10 @@ impl Shelf {
             }
             None => own(),
         };
-        let origin = Self::start(&insert.plugin, preset);
+        let origin = Origin {
+            loaded: false,
+            ..Self::start(&insert.plugin, preset)
+        };
         self.origins.insert(at, origin.clone());
         origin
     }
@@ -407,13 +429,14 @@ impl Shelf {
         Origin {
             plugin: plugin.into(),
             preset,
+            loaded: true,
             held: None,
         }
     }
     /// Tell every insert that came from this file what became of it.
-    fn tell(&mut self, path: &Path, news: impl Fn(&mut Preset)) {
+    fn tell(&mut self, old: &Preset, news: impl Fn(&mut Preset)) {
         let all = self.origins.values_mut().map(|o| &mut o.preset);
-        all.filter(|p| p.path.as_deref() == Some(path))
+        all.filter(|p| p.same(old) && p.stamp == old.stamp)
             .for_each(news);
         self.found.clear();
     }
@@ -458,28 +481,28 @@ impl Shelf {
     }
     /// Replace the file these settings came from, unless it holds others now.
     pub fn save(&mut self, s: &'static Spec, old: &Preset, params: &Params) -> Result<Preset> {
-        let path = old.path.as_ref().ok_or("these settings have no file")?;
-        let there = path.try_exists()?;
-        if there && read(old.intact(s)?, s)?.locked {
+        let path = old.intact(s)?;
+        if old.locked {
             return Err("this settings file is locked".into());
         }
-        write(path, s, params, false, there)?;
+        write(path, s, params, false, true)?;
         self.found.clear();
         Ok(read(path, s)?.found_in(&old.folder, old.home.as_deref()))
     }
     pub fn lock(&mut self, s: &'static Spec, old: &Preset, locked: bool) -> Result<Preset> {
         let path = old.intact(s)?;
         write(path, s, &old.params, locked, true)?;
-        self.tell(path, |p| p.locked = locked);
-        Ok(read(path, s)?.found_in(&old.folder, old.home.as_deref()))
+        let now = read(path, s)?.found_in(&old.folder, old.home.as_deref());
+        self.tell(old, |p| (p.locked, p.stamp) = (now.locked, now.stamp));
+        Ok(now)
     }
     pub fn delete(&mut self, s: &'static Spec, old: &Preset) -> Result<()> {
         let path = old.intact(s)?;
-        if read(path, s)?.locked {
+        if old.locked {
             return Err("this settings file is locked".into());
         }
         fs::remove_file(path)?;
-        self.tell(path, Preset::detach);
+        self.tell(old, Preset::detach);
         Ok(())
     }
     /// Bring a file from elsewhere into the folder for new ones.
@@ -490,6 +513,8 @@ impl Shelf {
         session: Option<&Path>,
     ) -> Result<Preset> {
         let preset = read(from, s)?;
+        // Other programs may have changed what is there.
+        self.found.clear();
         let known = self.list(s, session).iter();
         let mut known = known.filter(|p| p.path.is_some() && p.name == preset.name);
         if let Some(same) = known.find(|p| p.params == preset.params).cloned() {
@@ -544,6 +569,7 @@ mod tests {
         assert!(locked.locked && locked.params == params);
         // The old copy does not know about the lock.
         assert!(shelf.save(s, &loud, &Params::new()).is_err());
+        assert!(shelf.save(s, &locked, &Params::new()).is_err());
         assert!(shelf.delete(s, &loud).is_err());
         let open = shelf.lock(s, &locked, false)?;
         let quiet = Params::from([("ratio".into(), 2.)]);
@@ -568,6 +594,14 @@ mod tests {
         assert!(shelf.lock(s, &first, true).is_err());
         assert!(shelf.delete(s, &first).is_err());
         assert_eq!(read(second.path.as_ref().unwrap(), s)?.params, ratio(3.5));
+        // The same settings in a new file are another file.
+        let path = second.path.clone().unwrap();
+        fs::remove_file(&path)?;
+        assert!(shelf.save(s, &second, &ratio(5.)).is_err() && !path.exists());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let third = shelf.save_as(s, "A", &ratio(3.5), None)?;
+        assert!(shelf.delete(s, &second).is_err() && path.exists());
+        let second = third;
         // An imported lock stays, with a new copy and with one that is there.
         let locked = shelf.lock(s, &second, true)?;
         let from = locked.path.clone().unwrap();
@@ -587,6 +621,9 @@ mod tests {
         assert_eq!(here, kept);
         let there = shelf.origin((0, 0), &insert, Some(&two)).preset;
         assert!(there.path.is_none() && there.params == kept.params);
+        // Looking like a file is not coming from it.
+        let found = shelf.origin((0, 1), &insert, Some(&one));
+        assert!(found.preset.path.is_some() && found.file().is_none());
         Ok(())
     }
     #[test]
