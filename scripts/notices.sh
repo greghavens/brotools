@@ -18,20 +18,23 @@ used=$(cargo tree --locked -p brotools --features "${FEATURES:-}" -e normal "${t
   tr -d '\r' | awk 'NF {print $1, substr($2, 2)}' | sort -u)
 crates=$(cargo metadata --locked --format-version 1 --all-features "${platforms[@]}" |
   jq -r '.packages[] | select(.source) | [.name, .version, .license // "none declared", .manifest_path,
-    (if .authors == [] then "the \(.name) authors" else .authors | join(", ") end)] | join("\u001f")' |
+    (.authors | join(", "))] | join("\u001f")' |
   tr -d '\r' | sort)
 printf 'Bro Tools includes the following open-source software and fonts.\n' > "$out"
 needed=
 while IFS=$'\x1f' read -r name version license manifest authors; do
   grep -qxF "$name $version" <<< "$used" || continue
   dir=$(dirname "${manifest//\\//}")
-  printf '\n%s\n%s %s\nLicense: %s\nAuthors: %s\n' "$rule" "$name" "$version" "$license" "$authors" >> "$out"
+  printf '\n%s\n%s %s\nLicense: %s\nAuthors: %s\n' "$rule" "$name" "$version" "$license" "${authors:-not stated}" >> "$out"
   # The fonts file Hack's license under the font's own name.
   files=$(find "$dir" -type f \( -iname '*license*' -o -iname '*licence*' -o -iname 'copying*' -o -iname 'copyright*' \
     -o -iname 'notice*' -o -iname 'ofl*' -o -iname 'ufl*' -o -name 'Hack-Regular.txt' \) ! -name '*.rs' | sort)
+  holder=
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     test -s "$file"
+    lines=$(grep -aiE '(copyright|©).*([0-9]{4}|\(c\)|©)' "$file" | grep -vE '[[{<](yyyy|year)' || true)
+    [ -z "$lines" ] || holder=yes
     printf '\n--- %s\n' "${file#"$dir"/}" >> "$out"
     tr -d '\r' < "$file" >> "$out"
   done <<< "$files"
@@ -48,10 +51,13 @@ while IFS=$'\x1f' read -r name version license manifest authors; do
       exit 1
     fi
   done <<< "$parts"
+  needs_holder=
   while IFS= read -r part; do
     ids=$(tr -d '()' <<< "$part")
     ids=${ids// OR /$'\n'}
     chosen=
+    # Apache-2.0 first: it asks only for notices the crate really has.
+    if grep -qxF Apache-2.0 <<< "$ids"; then chosen=Apache-2.0; else needs_holder=yes; fi
     while IFS= read -r id; do
       if [ -z "$chosen" ] && [ -s "$texts/$id.txt" ]; then chosen=$id; fi
     done <<< "$ids"
@@ -59,7 +65,12 @@ while IFS=$'\x1f' read -r name version license manifest authors; do
     printf 'Used under %s, printed in full at the end.\n' "$chosen" >> "$out"
     needed+="$chosen"$'\n'
   done <<< "$parts"
-  [ -n "$files" ] || printf 'Copyright (c) %s\n' "$authors" >> "$out"
+  # Every other license needs a copyright holder. Take the crate's own notice, then its stated
+  # authors, then the reviewed list for crates that state neither.
+  [ -n "$holder" ] || holder=${authors:+Copyright (c) $authors}
+  [ -n "$holder" ] || holder=$(sed -n "s/^$name $version: //p" "$texts/holders.txt")
+  [ -n "$holder" ] || [ -z "$needs_holder" ] || { echo "No copyright holder for $name $version" >&2; exit 1; }
+  [ -z "$holder" ] || [ "$holder" = yes ] || printf '%s\n' "$holder" >> "$out"
 done <<< "$crates"
 while IFS= read -r id; do
   { printf '\n%s\nFull text of %s\n\n' "$rule" "$id"; cat "$texts/$id.txt"; } >> "$out"
