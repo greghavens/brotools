@@ -121,6 +121,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
+            inserts: vec![],
             name,
             gain: 1.,
             balance: 0.,
@@ -155,7 +156,7 @@ pub fn read_midi(path: &Path, rate: u32) -> Result<Session> {
     Ok(session)
 }
 
-pub(super) fn migrate(path: &Path, root: &Path) -> Result<Session> {
+pub(super) fn convert(path: &Path, root: &Path) -> Result<Session> {
     let bytes = read(path)?;
     let doc = parse(&bytes, 48000)?;
     let score = Score::compile(&doc)?;
