@@ -14,7 +14,7 @@ mod ptx;
 mod smf;
 pub use ptx::{
     PluginRef, inspect as inspect_ptx,
-    original::{Moved, Original, Rewritten},
+    original::{Copies, Moved, Original, Rewritten},
 };
 pub use smf::{export_midi, read_midi};
 pub fn is_midi(path: &std::path::Path) -> bool {
