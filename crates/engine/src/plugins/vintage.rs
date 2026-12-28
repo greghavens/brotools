@@ -303,4 +303,7 @@ impl Process for Modern {
     fn reset(&mut self) {
         self.comp.reset();
     }
+    fn tail(&self) -> f64 {
+        self.comp.tail()
+    }
 }
