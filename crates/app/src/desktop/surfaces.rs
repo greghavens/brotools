@@ -215,7 +215,7 @@ impl Panel {
 
 /// How far apart the sides of a strip were when its knob began to turn. Good
 /// only shortly after a move, and while the strip is where that move left it.
-struct Wide {
+pub(super) struct Wide {
     apart: f32,
     left_at: Option<brotools_engine::Pan>,
     when: Instant,
@@ -230,7 +230,7 @@ pub(super) struct Surfaces {
     held: Vec<(usize, Target)>,
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
-    wide: std::collections::BTreeMap<u64, Wide>,
+    pub(super) wide: std::collections::BTreeMap<u64, Wide>,
     /// The winding button that is down, and when it last moved the cursor.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
@@ -459,6 +459,7 @@ impl Studio {
     }
     /// The same edit as on the screen, for the track with this number.
     fn turn(&mut self, id: u64, change: impl FnOnce(&mut Track)) {
+        self.surfaces.wide.remove(&id);
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
@@ -999,6 +1000,43 @@ mod tests {
             .as_mut()
             .unwrap()
             .left = 0.;
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-0.5, 0.5));
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        // Nor does coming back to the same place another way.
+        studio.heed(0, to(1.), true);
+        for ticks in [-50, 50] {
+            studio.heed(0, Event::Pan { track, ticks }, true);
+        }
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (0., 0.));
+        studio.commit_pending_mix();
+        studio.doc.as_mut().unwrap().tracks[1]
+            .pan
+            .as_mut()
+            .unwrap()
+            .right = Some(1.);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        studio.commit_pending_mix();
+        studio.heed(0, to(0.5), true);
+        for _ in 0..2 {
+            studio.action(Action::Undo(false));
+        }
+        assert_eq!(sides(&studio), (0., 1.));
         studio.heed(0, to(0.), true);
         assert_eq!(sides(&studio), (-0.5, 0.5));
         studio.heed(
