@@ -1,11 +1,13 @@
-//! What both protocols share: one unit's controls, its face, and the record
+//! What the protocols share: one unit's controls, its face, and the record
 //! of what it already shows.
-use crate::{Button, Counter, Protocol, StripKey, model::Pot};
+use crate::{Button, Counter, Profile, Protocol, StripKey, model::Pot};
 use std::{collections::HashMap, time::Duration};
 
+/// Strips of a unit whose protocol fixes the number.
 pub(crate) const STRIPS: usize = 8;
-/// Fader number of the master on a Mackie Control main unit.
-pub(crate) const MASTER: usize = STRIPS;
+pub(crate) const MOST_STRIPS: usize = 64;
+/// Fader number of the master.
+pub(crate) const MASTER: usize = MOST_STRIPS;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Input {
@@ -17,7 +19,10 @@ pub(crate) enum Input {
     Touch(usize, bool),
     Fader(usize, f32),
     Pot(usize, i32),
+    /// Position of a knob with ends, from 0 to 1.
+    Knob(usize, f32),
     Strip(usize, StripKey),
+    Set(usize, StripKey, bool),
     Button(Button, bool),
     Jog(i32),
     Parameter(u8, i32),
@@ -39,13 +44,16 @@ pub(crate) trait Codec: Send {
     fn tick(&mut self, now: Duration, io: &mut Io);
     /// Whether the unit can be drawn on.
     fn ready(&self) -> bool;
-    fn draw(&self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>);
+    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>);
 }
 
-pub(crate) fn codec(protocol: Protocol, main: bool, lcd_meters: bool) -> Box<dyn Codec> {
-    match protocol {
-        Protocol::MackieControl => Box::new(crate::mcu::Mcu::new(main, lcd_meters)),
+pub(crate) fn codec(profile: &Profile, main: bool) -> Box<dyn Codec> {
+    match profile.protocol {
+        Protocol::MackieControl => Box::new(crate::mcu::Mcu::new(main, profile.lcd_meters)),
         Protocol::Hui => Box::new(crate::hui::Hui::default()),
+        Protocol::Command8 => Box::new(crate::command8::Command8::default()),
+        Protocol::Midi => Box::new(crate::generic::Generic::new(profile)),
+        Protocol::Osc => Box::new(crate::osc::Osc::new(profile)),
     }
 }
 
@@ -56,6 +64,8 @@ pub(crate) struct StripFace {
     pub name: String,
     pub value: String,
     pub pot: Pot,
+    /// The knob is being turned, so its position is not sent back.
+    pub turning: bool,
     pub mute: bool,
     pub solo: bool,
     pub arm: bool,
@@ -64,7 +74,7 @@ pub(crate) struct StripFace {
     pub clip: bool,
 }
 pub(crate) struct Face<'a> {
-    pub strips: [StripFace; STRIPS],
+    pub strips: Vec<StripFace>,
     /// Absent on extenders and while a hand holds it.
     pub master: Option<f32>,
     /// Whether this unit has the parts that exist once per surface.
@@ -90,6 +100,8 @@ pub(crate) enum Slot {
     Counter,
     Assignment,
     Message(usize),
+    Key(usize, StripKey),
+    Control(usize),
 }
 
 /// The last bytes sent for each part of a unit.
