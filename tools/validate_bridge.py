@@ -19,6 +19,7 @@ from capture_session import capture, publish, pages
 APP = Path(__file__).resolve().parents[1] / "target/release" / (
     "brotools.exe" if os.name == "nt" else "brotools"
 )
+CONVERT = APP.parent / "examples" / ("convert" + APP.suffix)
 
 
 def message(proto):
@@ -116,8 +117,8 @@ class Bridge(unittest.TestCase):
         self.data = capture(Fixture(self.ptx), self.ptx, pt)
         self.dest = self.root / "project"
 
-    def migrate(self, source, success, takes=False, verified=False):
-        proc = subprocess.run([APP, "migrate-takes" if takes else "migrate", *(["--require-hashes"] if verified else []), source, self.root, self.dest],
+    def convert(self, source, success, takes=False, verified=False):
+        proc = subprocess.run([CONVERT, *(["--takes"] if takes else []), *(["--require-hashes"] if verified else []), source, self.root, self.dest],
                               capture_output=True, timeout=30)
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
         self.assertEqual(self.dest.exists(), success)
@@ -132,7 +133,7 @@ class Bridge(unittest.TestCase):
         original = self.snapshot.read_bytes()
         with self.assertRaises(FileExistsError):
             publish({}, self.snapshot)
-        self.migrate(self.ptx, True)
+        self.convert(self.ptx, True)
         self.assertEqual(self.ptx.read_bytes(), b"synthetic file identity only")
         self.assertEqual(self.snapshot.read_bytes(), original)
         self.assertEqual((self.dest / "Source.ptbridge").read_bytes(), original)
@@ -166,7 +167,7 @@ class Bridge(unittest.TestCase):
             alt[key]["location"] = str(int(alt[key]["location"]) + 2)
         self.data["elements"]["a"] = [alt]
         publish(self.data, self.snapshot)
-        self.migrate(self.ptx, True, takes=True)
+        self.convert(self.ptx, True, takes=True)
         self.media.unlink()
         session = self.dest / "Session.brotools"
         doc = json.loads(session.read_bytes())
@@ -193,8 +194,8 @@ class Bridge(unittest.TestCase):
         event["channel_clips"][0]["clip_id"] = "offline"
         self.data["elements"]["a"] = [event]
         publish(self.data, self.snapshot)
-        self.migrate(self.snapshot, False, takes=True)
-        self.migrate(self.snapshot, True)
+        self.convert(self.snapshot, False, takes=True)
+        self.convert(self.snapshot, True)
 
     def split_session(self):
         self.data["tracks"][0]["format"] = "TFormat_Stereo"
@@ -212,7 +213,7 @@ class Bridge(unittest.TestCase):
     def test_split_audio_round_trip(self):
         self.split_session()
         publish(self.data, self.snapshot)
-        self.migrate(self.snapshot, True)
+        self.convert(self.snapshot, True)
         session = self.dest / "Session.brotools"
         left, right = json.loads(session.read_bytes())["tracks"]
         self.assertEqual([left["balance"], right["balance"]], [-1, 1])
@@ -225,7 +226,7 @@ class Bridge(unittest.TestCase):
         self.split_session()
         self.data["elements"]["a"], self.data["elements"]["p"] = self.data["elements"]["p"], []
         publish(self.data, self.snapshot)
-        self.migrate(self.snapshot, True, takes=True)
+        self.convert(self.snapshot, True, takes=True)
         tracks = json.loads((self.dest / "Session.brotools").read_bytes())["tracks"]
         self.assertEqual([(t["take"]["lane"], t["take"]["side"]) for t in tracks],
                          [(0,1), (0,2), (1,1), (1,2)])
@@ -250,7 +251,7 @@ class Bridge(unittest.TestCase):
                     bad["playlists"]["t"][1]["playlist_id"] = "p"
                 path = self.root / f"{problem}.ptbridge"
                 publish(bad, path)
-                self.migrate(path, False, takes=True)
+                self.convert(path, False, takes=True)
 
     def test_supplementary_identity_rejects_same_length_substitution(self):
         bound = capture(Fixture(self.ptx), self.ptx, pt, self.root)
@@ -259,22 +260,22 @@ class Bridge(unittest.TestCase):
         publish(bound,self.snapshot)
         original = self.media.read_bytes()
         self.media.write_bytes(original[:-1] + bytes([original[-1]^1]))
-        self.migrate(self.ptx, False)
+        self.convert(self.ptx, False)
         self.media.write_bytes(original)
         for i,payload in enumerate([None,{},{"f":"malformed"},{"f":expected,"unknown":expected}]):
             bad = dict(bound,source_media_sha256=payload)
             path = self.root / f"missing-{i}.ptbridge"
             publish(bad,path)
-            self.migrate(path, False)
-        self.migrate(self.ptx, True, verified=True)
+            self.convert(path, False)
+        self.convert(self.ptx, True, verified=True)
         report=json.loads((self.dest / "Import.json").read_bytes())
         self.assertEqual(list(report["checked_capture_media"].values()),[expected])
 
     def test_strict_import_rejects_missing_map(self):
         publish(self.data, self.snapshot)
-        self.migrate(self.snapshot,False,verified=True)
-        self.migrate(self.ptx,False,takes=True,verified=True)
-        self.migrate(self.snapshot,True)
+        self.convert(self.snapshot,False,verified=True)
+        self.convert(self.ptx,False,takes=True,verified=True)
+        self.convert(self.snapshot,True)
         report=json.loads((self.dest/"Import.json").read_bytes())
         self.assertEqual(report["checked_capture_media"],{})
         self.assertIn("no media hashes", str(report["warnings"]))
@@ -284,7 +285,7 @@ class Bridge(unittest.TestCase):
         for tail in [[self.snapshot, self.root, "--require-hashes"],
                      [self.snapshot, "--require-hashes", self.dest],
                      ["--require-hashes", "--require-hashes", self.snapshot, self.dest]]:
-            result = subprocess.run([APP, "migrate", *tail], cwd=self.root, timeout=20,
+            result = subprocess.run([CONVERT, *tail], cwd=self.root, timeout=20,
                                     capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((self.root / "--require-hashes").exists())
@@ -300,11 +301,11 @@ class Bridge(unittest.TestCase):
         other = self.root / "Spare.wav"
         other.write_bytes(self.media.read_bytes())
         publish(data,self.snapshot)
-        self.migrate(self.ptx,False,takes=True,verified=True)
+        self.convert(self.ptx,False,takes=True,verified=True)
         data["source_media_sha256"]["alternate"]=hashlib.sha256(other.read_bytes()).hexdigest()
         valid=self.root / "bound.ptbridge"
         publish(data, valid)
-        self.migrate(valid,True,takes=True,verified=True)
+        self.convert(valid,True,takes=True,verified=True)
         report=json.loads((self.dest/"Import.json").read_bytes())
         self.assertTrue(report["required_original_hashes"])
         self.assertEqual(len(report["checked_capture_media"]),2)
@@ -318,10 +319,10 @@ class Bridge(unittest.TestCase):
         self.assertFalse(self.snapshot.exists())
 
     def test_reject_mismatch_and_unsafe_boundaries(self):
-        self.migrate(self.ptx, False)
+        self.convert(self.ptx, False)
         publish(self.data, self.snapshot)
         self.ptx.write_bytes(b"unrelated reference")
-        self.migrate(self.ptx, False)
+        self.convert(self.ptx, False)
         for problem in ("rate", "unit", "fade", "offset", "file", "duplicate", "split"):
             with self.subTest(problem=problem):
                 bad = deepcopy(self.data)
@@ -342,14 +343,14 @@ class Bridge(unittest.TestCase):
                     event["channel_clips"] *= 2
                 path = self.root / (problem + ".ptbridge")
                 publish(bad, path)
-                self.migrate(path, False)
+                self.convert(path, False)
 
     def test_sample_marker_transfer(self):
         self.data["session_text"] = ("M A R K E R S  L I S T I N G\n"
                                      "#\tLOCATION\tNAME\tCOMMENTS\n"
                                      "7\t4\tVerse\tCue\n")
         publish(self.data, self.snapshot)
-        self.migrate(self.ptx, True)
+        self.convert(self.ptx, True)
         doc = json.loads((self.dest / "Session.brotools").read_bytes())
         self.assertEqual(doc["locations"], [
             {"number": 7, "start": 4, "name": "Verse", "comments": "Cue"}])
@@ -363,11 +364,11 @@ class Bridge(unittest.TestCase):
             event[key]["location"] = str(int(event[key]["location"]) + 3)
         self.data["elements"]["p"].append(event)
         publish(self.data, self.snapshot)
-        self.migrate(self.ptx, False)
+        self.convert(self.ptx, False)
         self.data["files"][-1]["path"] = self.data["files"][0]["path"]
         other = self.root / "matching.ptbridge"
         publish(self.data, other)
-        self.migrate(other, True)
+        self.convert(other, True)
 
     def test_live_edits_and_unreported_total(self):
         class Unsaved(Fixture):
@@ -405,7 +406,7 @@ class Bridge(unittest.TestCase):
         self.ptx.unlink()
         self.data["elements"]["p"][0]["clip_instance_attributes"] = {"is_muted": True}
         publish(self.data, self.snapshot)
-        self.migrate(self.snapshot, True)
+        self.convert(self.snapshot, True)
         loaded = json.loads((self.dest / "Session.brotools").read_bytes())
         clip = loaded["tracks"][0]["clips"][0]
         self.assertTrue(clip["muted"])
