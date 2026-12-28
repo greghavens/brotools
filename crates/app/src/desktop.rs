@@ -473,6 +473,7 @@ impl Studio {
     fn pick(&mut self, track: usize) {
         self.span = None;
         self.selection = self.selection.filter(|s| s.0 == track);
+        self.editors.edit.let_go();
         self.paste_target = Some(track);
     }
     /// Choose one clip in place of any selected time.
@@ -819,7 +820,11 @@ impl Studio {
                         return Ok(());
                     }
                     if self.prepared == self.setup() {
-                        play.ctrl.command.store(PLAY, SeqCst);
+                        // Auditions end where the transport begins.
+                        let ctrl = play.ctrl.clone();
+                        self.quiet_audiosuite();
+                        self.editors.ringing.clear();
+                        ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
                         self.transport_status = "Playing".into();
                         return Ok(());
@@ -941,6 +946,7 @@ impl Studio {
                 self.editors.held = None;
                 self.status = if cut { "Cut clip" } else { "Copied clip" }.into();
             }
+            Action::Paste if self.pastes_notes() => self.paste_notes()?,
             Action::Paste | Action::Duplicate => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let mut next = before.clone();
@@ -1810,7 +1816,7 @@ impl Studio {
                             frame: &frame,
                         };
                         let editors = &mut self.editors;
-                        let (hand, on) = (&mut editors.edit, &mut editors.lane);
+                        let (hand, on) = (&mut editors.edit, &mut self.paste_target);
                         noted = strip.show(ui, &touch, hand, &mut notes_did, on);
                     }
                     let place = |clip: &brotools_engine::Clip| {
@@ -1840,6 +1846,7 @@ impl Studio {
                         let hit = find(from);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
                         self.paste_target = Some(i);
+                        self.editors.edit.let_go();
                         self.selection = hit.map(|h| (i, h.0));
                         self.span = None;
                         self.drag = match (zone, hit) {
@@ -1868,6 +1875,7 @@ impl Studio {
                         let hit = find(at);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
                         self.paste_target = Some(i);
+                        self.editors.edit.let_go();
                         self.span = None;
                         if zone == tools::Zone::Zoom {
                             zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
