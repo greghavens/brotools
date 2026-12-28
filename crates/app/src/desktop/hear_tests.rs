@@ -2,19 +2,28 @@
 use super::*;
 use brotools_engine::{Input, Track};
 use cpal::{OutputStreamTimestamp, StreamInstant};
-use listen::Monitor;
+use listen::Intake;
 use multitrack::tests::backing;
+use stage::Stage;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 const RATE: u32 = 48000;
 const BLOCK: usize = 256;
+/// The callbacks of the streams now open, and how many were opened.
+#[derive(Default)]
+struct Hardware {
+    output: RefCell<Option<Stage>>,
+    input: RefCell<Option<Intake>>,
+    opened: Cell<[usize; 2]>,
+    fail: Cell<bool>,
+}
 struct Room {
     studio: Studio,
     ctx: egui::Context,
-    /// The output stream now open, and how many were opened.
-    output: Option<Renderer>,
-    input: Option<Monitor>,
-    opened: [usize; 2],
-    fail: bool,
+    hardware: Rc<Hardware>,
     now: Duration,
     _dir: tempfile::TempDir,
 }
@@ -36,75 +45,58 @@ impl Room {
         doc.save_new(&path)?;
         let mut studio = Studio::default();
         studio.run(Action::Open(path))?;
+        let hardware = Rc::<Hardware>::default();
+        let (outs, ins) = (hardware.clone(), hardware.clone());
+        let output = move |route: &Route| {
+            let (out, stage) = Out::prepare(format!("{:?}", route.device), 2, 0);
+            outs.output.replace(Some(stage));
+            let [n, other] = outs.opened.get();
+            outs.opened.set([n + 1, other]);
+            Ok(out)
+        };
+        let input = move |_: &Want, list: &[Listen], way| {
+            let [other, n] = ins.opened.get();
+            ins.opened.set([other, n + 1]);
+            if ins.fail.get() {
+                return Err("no such input".into());
+            }
+            let (ear, intake) = Ear::prepare("one".into(), list, 4, way);
+            ins.input.replace(Some(intake));
+            Ok(ear)
+        };
+        studio.ears.ports = Some(Ports {
+            output: Box::new(output),
+            input: Box::new(input),
+        });
         Ok(Self {
             studio,
             ctx: egui::Context::default(),
-            output: None,
-            input: None,
-            opened: [0; 2],
-            fail: false,
+            hardware,
             now: Duration::from_secs(1),
             _dir: dir,
         })
     }
-    fn stream(player: Player) -> (Playback, Renderer) {
-        let (plug, socket) = overdub::socket();
-        let (mixer, inserts) = (player.mixer(), player.controls());
-        let renderer = Renderer::new(player, 2, 0, None, socket);
-        let playback = Playback {
-            stream: None,
-            plug,
-            ctrl: renderer.ctrl.clone(),
-            mixer,
-            inserts,
-        };
-        (playback, renderer)
-    }
-    /// What the Play button does, on a simulated output.
     fn play(&mut self) -> Result<()> {
-        let doc = self.studio.doc.clone().unwrap();
-        let player = self.studio.player(&doc)?;
-        self.studio.ears.close();
-        let (playback, renderer) = Self::stream(player);
-        (self.studio.playback, self.output) = (Some(playback), Some(renderer));
-        self.studio.paused = false;
-        self.studio.prepared = self.studio.setup();
-        Ok(())
+        self.studio.run(Action::Play)
     }
-    fn poll(&mut self) {
-        let (output, input) = (&mut self.output, &mut self.input);
-        let [outputs, inputs] = &mut self.opened;
-        let fail = self.fail;
-        self.studio.poll_playback(&self.ctx);
-        self.studio.listen_with(
-            &self.ctx,
-            |player, _| {
-                let (playback, renderer) = Self::stream(player);
-                *output = Some(renderer);
-                *outputs += 1;
-                Ok(playback)
-            },
-            |want, out| {
-                *inputs += 1;
-                if fail {
-                    return Err("no such input".into());
-                }
-                let (ear, monitor) = Ear::prepare(&want.list, 4, out);
-                *input = Some(monitor);
-                Ok(ear)
-            },
-        );
+    fn opened(&self) -> [usize; 2] {
+        self.hardware.opened.get()
+    }
+    fn open(&self) -> [bool; 2] {
+        let ears = &self.studio.ears;
+        [ears.out.is_some(), ears.ear.is_some()]
     }
     /// A frame of the window, then both callbacks. Input n is n + 1 tenths.
     fn step(&mut self, blocks: usize) -> Vec<f32> {
         let mut out = vec![0f32; 2 * BLOCK];
         for _ in 0..blocks {
-            self.poll();
-            if let Some(input) = &mut self.input {
-                input.hear(&[0.1f32, 0.2, 0.3, 0.4].repeat(BLOCK));
+            self.studio.poll_playback(&self.ctx);
+            if let Some(input) = &mut *self.hardware.input.borrow_mut() {
+                let data = [0.1f32, 0.2, 0.3, 0.4].repeat(BLOCK);
+                input.push(&data, Instant::now(), Duration::ZERO);
             }
             out.fill(0.);
-            if let Some(output) = &mut self.output {
+            if let Some(output) = &mut *self.hardware.output.borrow_mut() {
                 let callback = StreamInstant::ZERO + self.now;
                 let playback = callback + Duration::from_millis(5);
                 let time = OutputStreamTimestamp { callback, playback };
@@ -130,7 +122,7 @@ fn every(out: &[f32], wanted: [f32; 2]) -> bool {
 fn an_armed_track_hears_its_input_while_stopped() -> Result<()> {
     let mut room = Room::new()?;
     room.step(3);
-    assert_eq!(room.opened, [0; 2]);
+    assert_eq!(room.opened(), [0; 2]);
     room.press(2, arm::Press::Record);
     let out = room.step(10);
     assert!(every(&out, [0.3, 0.4]), "{:?}", &out[..4]);
@@ -141,7 +133,7 @@ fn an_armed_track_hears_its_input_while_stopped() -> Result<()> {
     next.gain = 0.5;
     room.studio.answer(2, tracks::Ask::Mix(Box::new(next)));
     assert!(every(&room.step(10), [0.25, 0.3]));
-    assert_eq!(room.opened, [1; 2]);
+    assert_eq!(room.opened(), [1; 2]);
     // The last one off closes both streams.
     room.press(1, arm::Press::Record);
     room.press(2, arm::Press::Record);
@@ -149,7 +141,7 @@ fn an_armed_track_hears_its_input_while_stopped() -> Result<()> {
     assert!(every(&room.step(1), [0.; 2]));
     thread::sleep(REST);
     room.step(2);
-    assert!(room.studio.ears.ear.is_none() && room.studio.ears.idle.is_none());
+    assert_eq!(room.open(), [false; 2]);
     Ok(())
 }
 #[test]
@@ -159,31 +151,111 @@ fn an_armed_track_plays_its_recording_unless_in_input_only() -> Result<()> {
     room.step(5);
     room.play()?;
     let both = room.step(4);
-    // Auto Input opens no input for ordinary playback.
-    assert!(room.studio.ears.ear.is_none() && room.studio.ears.idle.is_none());
-    assert_eq!(room.opened, [1; 2]);
+    // Neither stream was opened anew, and both stay for the next stop.
+    assert_eq!((room.opened(), room.open()), ([1; 2], [true; 2]));
     assert!(both.iter().any(|x| *x != 0.));
-    // The button works while playing, both ways, in the same output stream.
+    // The button works while playing, both ways.
     room.studio.doc.as_mut().unwrap().tracks[0].mute = true;
     room.studio.mix();
     room.step(10);
     assert_ne!(room.level(1)[0][0], 0.1);
     room.press(1, arm::Press::Input);
     assert!(every(&room.step(12), [0.1; 2]));
-    assert_eq!(room.opened, [1, 2]);
     thread::sleep(REST);
     room.step(80);
     assert_eq!(room.level(1), [[0.1; 2]; 2]);
     room.press(1, arm::Press::Input);
     let out = room.step(12);
     assert!(!every(&out, [0.1; 2]) && out.iter().any(|x| *x != 0.));
-    // It opens once more after it was closed.
+    assert_eq!(room.opened(), [1; 2]);
+    Ok(())
+}
+#[test]
+fn an_input_in_input_only_goes_on_through_play_and_stop() -> Result<()> {
+    let mut room = Room::new()?;
+    // Nothing else sounds, so every block has to be the input alone.
+    for track in &mut room.studio.doc.as_mut().unwrap().tracks[..1] {
+        track.mute = true;
+    }
+    room.press(1, arm::Press::Input);
+    room.step(10);
+    for _ in 0..3 {
+        room.play()?;
+        for _ in 0..5 {
+            assert!(every(&room.step(1), [0.1; 2]));
+        }
+        room.studio.run(Action::Stop)?;
+        for _ in 0..5 {
+            assert!(every(&room.step(1), [0.1; 2]));
+        }
+    }
+    assert_eq!(room.opened(), [1; 2]);
+    // The input closes a while after the button goes out, playback or not.
+    room.play()?;
+    room.press(1, arm::Press::Input);
+    room.step(5);
     thread::sleep(REST);
     room.step(2);
-    assert!(room.studio.ears.ear.is_none());
+    assert_eq!(room.open(), [true, false]);
+    room.studio.run(Action::Stop)?;
+    room.step(10);
+    room.studio.retiring = None;
+    room.step(1);
+    assert_eq!(room.open(), [false; 2]);
+    Ok(())
+}
+#[test]
+fn a_performer_is_heard_from_before_a_take_until_after_it() -> Result<()> {
+    let mut room = Room::new()?;
+    for track in &mut room.studio.doc.as_mut().unwrap().tracks[..2] {
+        track.mute = true;
+    }
+    room.press(2, arm::Press::Record);
+    room.step(10);
+    for count in 1..3 {
+        room.studio.record()?;
+        for _ in 0..30 {
+            assert!(every(&room.step(1), [0.3, 0.4]));
+        }
+        assert_eq!(room.level(2), [[0.3, 0.4]; 2]);
+        room.studio.run(Action::Stop)?;
+        let since = Instant::now();
+        while room.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            assert!(every(&room.step(1), [0.3, 0.4]));
+            thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..30 {
+            assert!(every(&room.step(1), [0.3, 0.4]));
+        }
+        let folder = room._dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), count);
+    }
+    assert_eq!(room.opened(), [1; 2]);
+    Ok(())
+}
+#[test]
+fn every_missing_input_is_named_during_a_take_too() -> Result<()> {
+    let mut room = Room::new()?;
+    let missing = |first| {
+        Some(Input {
+            first,
+            stereo: false,
+        })
+    };
+    let doc = room.studio.doc.as_mut().unwrap();
+    (doc.tracks[0].input, doc.tracks[1].input) = (missing(8), missing(9));
+    doc.tracks[0].name = "Bass".into();
+    room.press(2, arm::Press::Record);
+    room.press(0, arm::Press::Input);
     room.press(1, arm::Press::Input);
-    assert!(every(&room.step(12), [0.1; 2]));
-    assert_eq!(room.opened, [1, 3]);
+    room.studio.record()?;
+    room.step(2);
+    assert_eq!(
+        room.studio.status,
+        "Error · Bass is not heard: the default input has no input 9 \
+         · Kick is not heard: the default input has no input 10"
+    );
     Ok(())
 }
 #[test]
@@ -198,31 +270,30 @@ fn a_pause_lets_armed_tracks_hear_again() -> Result<()> {
     room.studio.run(Action::Play)?;
     assert!(!room.studio.paused);
     assert!(!every(&room.step(12), [0.1; 2]));
-    assert_eq!(room.opened, [0, 1]);
+    assert_eq!(room.opened(), [1; 2]);
     Ok(())
 }
 #[test]
 fn a_device_that_fails_is_told_once_and_tried_after_a_change() -> Result<()> {
     let mut room = Room::new()?;
-    room.fail = true;
+    room.hardware.fail.set(true);
     room.press(1, arm::Press::Record);
     room.step(5);
-    assert_eq!(room.opened, [1; 2]);
+    assert_eq!(room.opened(), [1; 2]);
     let status = &room.studio.status;
     assert_eq!(
         status,
         "Error · inputs are not heard: the default input: no such input"
     );
-    assert!(room.studio.ears.idle.is_none());
-    room.fail = false;
+    assert_eq!(room.open(), [false; 2]);
+    room.hardware.fail.set(false);
     room.press(2, arm::Press::Record);
     room.step(5);
-    assert_eq!(room.opened, [2; 2]);
+    assert_eq!(room.opened(), [2; 2]);
     // Unplugged.
-    let ear = room.studio.ears.ear.as_ref().unwrap();
-    ear.failed.store(true, Relaxed);
+    room.studio.ears.ear.as_ref().unwrap().1.unplug();
     room.step(5);
-    assert_eq!(room.opened, [2; 2]);
+    assert_eq!(room.opened(), [2; 2]);
     assert_eq!(
         room.studio.status,
         "Error · inputs are not heard: the default input stopped"
@@ -230,11 +301,11 @@ fn a_device_that_fails_is_told_once_and_tried_after_a_change() -> Result<()> {
     // Plugged in again, and the devices refreshed.
     room.studio.io.scans += 1;
     assert!(every(&room.step(10), [0.4, 0.5]));
-    assert_eq!(room.opened, [3; 2]);
+    assert_eq!(room.opened(), [3; 2]);
     Ok(())
 }
 #[test]
-fn another_input_or_device_opens_anew() -> Result<()> {
+fn another_input_or_device_opens_only_what_changed() -> Result<()> {
     let mut room = Room::new()?;
     room.press(1, arm::Press::Record);
     room.step(5);
@@ -246,7 +317,11 @@ fn another_input_or_device_opens_anew() -> Result<()> {
     assert!(every(&room.step(12), [0.4; 2]));
     room.studio.io.input = Some("other".into());
     room.step(5);
-    assert_eq!(room.opened, [3; 2]);
+    // The output is none of its concern, until that changes too.
+    assert_eq!(room.opened(), [1, 3]);
+    room.studio.io.output = Some("other".into());
+    assert!(every(&room.step(12), [0.4; 2]));
+    assert_eq!(room.opened(), [2, 4]);
     Ok(())
 }
 #[test]
@@ -261,7 +336,7 @@ fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     room.studio.status.clear();
     room.press(2, arm::Press::Input);
     assert!(every(&room.step(10), [0.1; 2]));
-    assert_eq!(room.opened, [1; 2]);
+    assert_eq!(room.opened(), [1; 2]);
     let status = std::mem::take(&mut room.studio.status);
     assert_eq!(
         status,
