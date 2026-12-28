@@ -1336,3 +1336,65 @@ fn buses_and_keys_find_different_tracks_of_one_name() -> Result<()> {
     b.doc.compile(&b.path, &mut b.pool)?;
     Ok(())
 }
+#[test]
+fn a_damaged_identity_stops_a_deletion() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let hash = brotools_engine::file_sha256(&b.path.with_file_name("K.wav"))?;
+    b.doc.tracks[1].inserts = vec![sound("K.wav", Some(hash))];
+    b.doc.tracks[2].clips[0].sha256 = Some("no".into());
+    let before = b.doc.clone();
+    assert!(b.doc.delete_tracks(&set([1, 2]), false).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
+fn keys_that_share_a_frame_do_not_depend_on_the_order() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let mut keys = Vec::new();
+    for (name, tick, sharps) in [("One", 1, 0u8), ("Two", 2, 7)] {
+        let mut t = chords(name, 1, &[(0x59, &[sharps, 0])]);
+        let score = t.midi.as_mut().ok_or("no MIDI")?;
+        score.ppq = 32_767;
+        let events = std::sync::Arc::make_mut(&mut score.events);
+        events[0].tick = tick;
+        // The chord starts a little later, so that both keys count.
+        events[1].tick = 100;
+        events.iter_mut().skip(2).for_each(|e| e.tick = 32_767);
+        t.inserts = vec![insert("pitchcontrol")];
+        // One step up in the scale.
+        for (id, value) in [("mode", 3.), ("steps", 1.)] {
+            t.inserts[0].params.insert(id.into(), value);
+        }
+        keys.push(t);
+    }
+    b.doc.tracks.extend(keys);
+    let whole = b.render()?;
+    b.doc.move_tracks(&set([6]), 5, None)?;
+    assert_eq!(names(&b.doc)[5..], ["Two", "One"]);
+    close(&b.render()?, &whole, 1e-6);
+    Ok(())
+}
+#[test]
+fn clicks_that_cannot_be_counted_do_not_become_active() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.minimum_frames = Some(2 * 60 * 60 * 48_000);
+    let meter: (u8, &[u8]) = (0x58, &[4, 11, 24, 8]);
+    let mut click = chords("Click", 1, &[meter]);
+    click.midi.as_mut().ok_or("no MIDI")?.ppq = 960;
+    click.inserts = vec![insert("click")];
+    b.doc.tracks.push(click);
+    let folder = b.doc.add_folder("Off", 0, false)?;
+    b.doc.set_active(&set([folder]), false)?;
+    b.doc
+        .tracks
+        .iter_mut()
+        .filter(|t| t.name == "Click")
+        .for_each(|t| t.props.within = Some(1));
+    let before = b.doc.clone();
+    b.doc.compile(&b.path, &mut b.pool)?;
+    let click = named(&b.doc, "Click");
+    assert!(b.doc.move_tracks(&set([click]), 0, None).is_err());
+    assert!(b.doc.delete_tracks(&set([folder]), false).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
