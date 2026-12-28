@@ -1,18 +1,23 @@
 //! Prints what the clips of a range play into one new file per track.
 use super::*;
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+};
 
 impl Session {
     /// Replace everything in this range by one clip per track, blank space
     /// included. Clip gain, fades and clip mutes are printed, the mixer and its
     /// automation are not. The new files sit beside the session, and existing
-    /// ones are never written to. Returns the new files.
+    /// ones are never written to. Names in `reserved` belong to files that undo
+    /// may still need, present or not. Returns the new files.
     pub fn consolidate_clips(
         &mut self,
         project: &Path,
         pool: &mut MediaPool,
         tracks: &BTreeSet<usize>,
         range: Range<u64>,
+        reserved: &HashSet<PathBuf>,
     ) -> Result<Vec<PathBuf>> {
         if range.is_empty() {
             return Err("select a range first".into());
@@ -53,7 +58,7 @@ impl Session {
                     stereo |= frames.iter().any(|x| x[0].to_bits() != x[1].to_bits());
                     Ok(())
                 })?;
-                let file = lone.print(project, pool, &root, &track.name, range.clone(), stereo)?;
+                let file = lone.print(project, pool, &root, range.clone(), stereo, reserved)?;
                 let sha256 = file_sha256(&file);
                 files.push(file.clone());
                 next.tracks[t].clips.push(Clip {
@@ -81,15 +86,15 @@ impl Session {
         }
         Ok(files)
     }
-    /// Writes under the first name that is free.
+    /// Writes under the first name that is free, after the only track here.
     fn print(
         &self,
         project: &Path,
         pool: &mut MediaPool,
         root: &Path,
-        name: &str,
         range: Range<u64>,
         stereo: bool,
+        reserved: &HashSet<PathBuf>,
     ) -> Result<PathBuf> {
         let channels = if stereo { 2 } else { 1 };
         if range.end - range.start > (u64::from(u32::MAX) - 128) / (4 * u64::from(channels)) {
@@ -124,13 +129,21 @@ impl Session {
                 '_'
             }
         };
-        let name = name.chars().take(80).map(safe).collect::<String>();
+        let name = self.tracks[0]
+            .name
+            .chars()
+            .take(80)
+            .map(safe)
+            .collect::<String>();
         let name = match name.trim() {
             "" => "Audio",
             name => name,
         };
         for n in 1..=MAX_FILES {
             let path = root.join(format!("{name}-{n:02}.wav"));
+            if reserved.contains(&path) {
+                continue;
+            }
             match temp.persist_noclobber(&path) {
                 Ok(_) => return Ok(path),
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
