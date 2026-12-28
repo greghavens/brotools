@@ -53,6 +53,18 @@ impl Node {
             _ => Err(format!("session block {:#x} is too short", self.kind).into()),
         }
     }
+    /// All of the contents as bytes. Numbers can look like the start of a child.
+    pub fn flat(&mut self) -> Result<&mut Vec<u8>> {
+        let mut all = Vec::new();
+        for part in &self.parts {
+            match part {
+                Part::Bytes(bytes) => all.extend(bytes),
+                Part::Node(node) => node.write(&mut all)?,
+            }
+        }
+        self.parts = vec![Part::Bytes(all)];
+        self.head(0)
+    }
     /// Adds rows to a list, or puts them in place of the ones there. The list
     /// says how many it has at `count`, with the rows right behind.
     pub fn refill(&mut self, count: usize, kind: u16, rows: Vec<Self>, anew: bool) -> Result<()> {
