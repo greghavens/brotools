@@ -84,6 +84,14 @@ impl Process for Single {
         self.cut.reset();
         self.band.reset();
     }
+    fn tail(&self) -> f64 {
+        let frames = if self.cuts {
+            self.cut.ring()
+        } else {
+            self.band.ring()
+        };
+        frames / self.rate
+    }
 }
 
 /// Two cut or notch bands and five gain bands.
@@ -178,5 +186,15 @@ impl Process for Seven {
         self.cuts.iter_mut().for_each(Cut::reset);
         self.notches.iter_mut().for_each(Section::reset);
         self.bands.iter_mut().for_each(Section::reset);
+    }
+    fn tail(&self) -> f64 {
+        let outer = (0..2).map(|i| match self.outer[i] {
+            1 => self.cuts[i].ring(),
+            2 => self.notches[i].ring(),
+            _ => 0.,
+        });
+        let bands = self.bands.iter().zip(self.on);
+        let bands = bands.filter(|b| b.1).map(|b| b.0.ring());
+        outer.chain(bands).sum::<f64>() / self.rate
     }
 }
