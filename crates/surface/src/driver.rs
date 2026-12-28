@@ -25,9 +25,9 @@ pub trait Port: Send {
     fn check(&mut self) -> Result<(), String>;
 }
 pub trait Ports {
-    /// Whether these ports lead to devices that speak this protocol. Those
-    /// with a network frame of their own need a port that says so.
-    fn carries(&self, protocol: crate::Protocol) -> bool {
+    /// Whether a pair can carry the messages of this protocol unchanged. Those
+    /// with a network frame of their own need ports that say so.
+    fn carries(&self, protocol: crate::Protocol, _pair: &Pair) -> bool {
         use crate::Protocol::{Control24, ProControl};
         !matches!(protocol, ProControl | Control24)
     }
@@ -63,6 +63,8 @@ pub struct Driver<P> {
     surface: Surface,
     lines: Vec<Line>,
     reopen: bool,
+    /// Not polled yet. An earlier driver may just have closed the ports.
+    fresh: bool,
     /// Time a unit needs between two connections.
     pause: Duration,
 }
@@ -70,8 +72,8 @@ impl<P: Ports> Driver<P> {
     /// Takes one pair of ports for each unit, in order from the left.
     pub fn new(mut ports: P, profile: &crate::Profile, pairs: Vec<Pair>) -> Result<Self, String> {
         let surface = Surface::new(profile)?;
-        if !ports.carries(profile.protocol) {
-            return Err("these ports cannot reach this device".into());
+        if !pairs.iter().all(|p| ports.carries(profile.protocol, p)) {
+            return Err("these ports cannot reach this device. See the profile's note".into());
         }
         if pairs.len() != surface.units() {
             let (want, got) = (surface.units(), pairs.len());
@@ -87,7 +89,7 @@ impl<P: Ports> Driver<P> {
         let line = |pair| Line {
             pair,
             port: None,
-            next: pause,
+            next: Duration::ZERO,
             answered: Duration::ZERO,
             error: None,
         };
@@ -96,6 +98,7 @@ impl<P: Ports> Driver<P> {
             surface,
             lines: pairs.into_iter().map(line).collect(),
             pause,
+            fresh: true,
             // Only these answer all the time, so only there is silence a sign.
             reopen: matches!(
                 profile.protocol,
@@ -117,6 +120,11 @@ impl<P: Ports> Driver<P> {
 
     /// Opens missing ports and collects what the units have done.
     pub fn poll(&mut self, now: Duration) -> Vec<Event> {
+        if std::mem::take(&mut self.fresh) {
+            for line in &mut self.lines {
+                line.next = now + self.pause;
+            }
+        }
         for unit in 0..self.lines.len() {
             let line = &mut self.lines[unit];
             if line.port.is_none() && now >= line.next {
