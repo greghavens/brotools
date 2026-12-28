@@ -41,7 +41,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Brotools",
+        "Bro Tools",
         options,
         Box::new(move |cc| {
             let mut style = (*cc.egui_ctx.style()).clone();
@@ -146,7 +146,7 @@ struct Studio {
     gain_editor: Option<automation::GainEditor>,
     doc: Option<Session>,
     saved: Option<Session>,
-    /// Opened from another format and never saved as a Brotools project.
+    /// Opened from another format and never saved as a Bro Tools project.
     unsaved: bool,
     left_out: Vec<String>,
     left_out_open: bool,
@@ -555,7 +555,7 @@ impl Studio {
                     self.status = format!("Saved · Previous version in {}", backup.display());
                 } else {
                     let mut dialog =
-                        FileDialog::new().add_filter("Brotools session", &["brotools", "json"]);
+                        FileDialog::new().add_filter("Bro Tools session", &["brotools", "json"]);
                     if self.unsaved
                         && let (Some(folder), Some(name)) =
                             (self.path.parent(), self.path.file_name())
@@ -594,7 +594,7 @@ impl Studio {
                 let Some(doc) = &self.doc else { return Ok(()) };
                 if let Some(mut path) = FileDialog::new()
                     .set_title("Save edits without verifying or copying audio")
-                    .add_filter("Brotools session", &["brotools"])
+                    .add_filter("Bro Tools session", &["brotools"])
                     .set_file_name("Recovery.brotools")
                     .save_file()
                 {
@@ -853,7 +853,7 @@ impl Studio {
             if let Some(cmd) = transfer {
                 let copies = matches!(cmd, Action::Copy(_));
                 match self.run(cmd) {
-                    Ok(()) if copies => ctx.copy_text("Brotools timeline clip".to_owned()),
+                    Ok(()) if copies => ctx.copy_text("Bro Tools timeline clip".to_owned()),
                     Ok(()) => {}
                     Err(e) => self.status = format!("Error · {e}"),
                 }
@@ -1034,7 +1034,7 @@ impl Studio {
         }
         let hz = self.doc.as_ref().map_or(48000, |d| d.sample_rate);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("BROTOOLS").size(19.).strong().color(ACCENT));
+            ui.label(RichText::new("BRO TOOLS").size(19.).strong().color(ACCENT));
             ui.separator();
             if ui.add(icons::button(ui, "open", "Open", None)).clicked() {
                 self.open();
@@ -1307,7 +1307,7 @@ impl Studio {
                 ui.label(RichText::new("Start a session").size(32.).strong());
                 ui.label(
                     RichText::new(
-                        "Drop WAV or MIDI files here, or open a Brotools or Pro Tools session.",
+                        "Drop WAV or MIDI files here, or open a Bro Tools or Pro Tools session.",
                     )
                     .size(16.)
                     .color(DIM),
