@@ -10,6 +10,7 @@ use std::{fs, path::Path};
 
 mod check;
 mod mixer;
+mod save;
 
 const ORIGIN: u64 = 1_000_000_000_000;
 const MUSICAL: u64 = 1 << 62;
@@ -292,6 +293,7 @@ fn listed_sessions_match_a_separate_reading() {
         println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
         assert!(rewritten(&raw) == raw, "{song} changed");
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
+        save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
     }
 }
 
@@ -303,8 +305,9 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let mut now = opened.session;
     now.bind_media(&project).unwrap();
     let mut moved = 0;
-    for &(_, track) in &opened.homes {
-        let t = &mut now.tracks[track];
+    for home in &opened.homes {
+        let mut tracks = now.tracks.iter_mut();
+        let t = tracks.find(|t| t.origin == Some(home.origin)).unwrap();
         if t.gain_points.is_empty() {
             t.gain = if t.gain > 0.5 { t.gain * 0.5 } else { 1. };
             t.mute = !t.mute;
