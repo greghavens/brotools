@@ -686,8 +686,7 @@ fn groups_loop_trim_and_split_as_one() -> Result<()> {
     let clips = b.doc.tracks[0].clips.iter().filter(|c| c.start >= 200);
     assert!(clips.clone().count() == 2 && clips.clone().all(|c| c.span() == (200..270)));
     b.doc = before;
-    b.doc.split(0, 0, 120)?;
-    b.doc.split(1, 0, 120)?;
+    b.doc.separate_clips(&one, 120)?;
     assert_eq!(b.doc.whole_clips(&one)?.len(), 2);
     Ok(())
 }
@@ -775,7 +774,7 @@ fn silence_is_cut_alike_on_both_sides() -> Result<()> {
             .find_silence(&b.path, &mut b.pool, &pair, &range, &quiet)
     };
     let found = find(&mut b, 0..3_000)?;
-    assert_eq!(found[0].spans, [1_000..1_190, 1_410..2_000]);
+    assert_eq!(found[0].spans(), [1_000..1_190, 1_410..2_000]);
     let names = Naming {
         name: "SFX".into(),
         first: 23,
@@ -798,7 +797,7 @@ fn silence_is_cut_alike_on_both_sides() -> Result<()> {
     // Only the selection is searched, and it holds no edge of a clip.
     b.doc = first.clone();
     let found = find(&mut b, 1_100..1_500)?;
-    assert_eq!(found[0].spans, [1_100..1_190, 1_410..1_500]);
+    assert_eq!(found[0].spans(), [1_100..1_190, 1_410..1_500]);
     b.doc.strip_silence(&found, Strip::Extract, None)?;
     let expected = [
         (1_000, 0, 100),
@@ -818,6 +817,167 @@ fn takes_keep_their_groups_apart() -> Result<()> {
     assert_eq!(b.doc.whole_clips(&at(&[0]))?.len(), 2);
     b.doc.comp_take(3, 120..150)?;
     assert_eq!(b.doc.whole_clips(&Clips::from([(3, 0)]))?.len(), 2);
+    Ok(())
+}
+/// Two clips that hand over between 160 and 200, the later one on top.
+fn crossed() -> Result<Bench> {
+    let mut b = bench(48_000, &[(100, 0, 100), (160, 500, 100)])?;
+    for t in [0, 1] {
+        let clips = &mut b.doc.tracks[t].clips;
+        let fades = |c: &Clip, fade_in, fade_out| Fades {
+            first: c.offset,
+            end: c.offset + c.frames,
+            fade_in,
+            fade_out,
+            in_shape: FadeShape::Linear,
+            out_shape: FadeShape::Linear,
+        };
+        clips[0].fades = Some(fades(&clips[0], 0, 40));
+        clips[1].fades = Some(fades(&clips[1], 40, 0));
+        clips[1].props.layer = 1;
+    }
+    Ok(b)
+}
+#[test]
+fn cuts_inside_a_crossfade_are_silent() -> Result<()> {
+    let mut b = crossed()?;
+    let whole = b.render(&[0, 1])?;
+    let pair = b.pair();
+    b.doc.separate_range(&pair, 180..190)?;
+    assert_eq!(spans(&b.doc).len(), 6);
+    assert_eq!(b.render(&[0, 1])?, whole);
+    Ok(())
+}
+#[test]
+fn unlooping_keeps_crossfades_within_the_pass() -> Result<()> {
+    let mut b = crossed()?;
+    let pair = b.pair();
+    b.doc.group_clips(&pair, 100..260, None)?;
+    let first = b.doc.clone();
+    b.doc.loop_clips(&at(&[0]), LoopTo::Count(2), None)?;
+    b.doc.unloop_clips(&at(&[0]), Unloop::Remove)?;
+    assert_eq!(b.doc, first);
+    Ok(())
+}
+#[test]
+fn one_side_brings_the_other_along() -> Result<()> {
+    let left = BTreeSet::from([0]);
+    let mut b = bench(48_000, &[(0, 0, 100), (100, 500, 100)])?;
+    let first = b.doc.clone();
+    b.doc.repeat_range(&left, 0..100, 1, false)?;
+    assert_eq!(sorted(&b.doc), [(0, 0, 100), (100, 0, 100)]);
+    b.doc.clear_range(&left, 20..40, true)?;
+    b.doc.insert_silence(&left, 50..70, true)?;
+    b.doc.separate_range(&left, 10..15)?;
+    spans(&b.doc);
+    b.doc = first;
+    b.doc.separate_clips(&at(&[0, 1]), 40)?;
+    assert_eq!(spans(&b.doc).len(), 3);
+    // A lock on either side stops both.
+    b.doc.tracks[1].clips[1].props.lock.edit = true;
+    let before = b.doc.clone();
+    assert!(b.doc.separate_clips(&at(&[1]), 60).is_err());
+    assert!(b.doc.separate_clips(&at(&[0]), 60).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
+fn locks_cover_names_and_the_silence_in_a_loop() -> Result<()> {
+    let mut b = bench(48_000, &[(100, 0, 40), (160, 500, 40)])?;
+    let pair = b.pair();
+    b.doc.group_clips(&pair, 100..200, None)?;
+    b.doc.loop_clips(&at(&[0]), LoopTo::Count(2), None)?;
+    b.doc.toggle_edit_lock(&at(&[0]))?;
+    let before = b.doc.clone();
+    let refused = b.doc.separate_range(&pair, 145..150).unwrap_err();
+    assert!(refused.is::<Locked>());
+    let refused = b.doc.rename_clips(&at(&[0]), "New").unwrap_err();
+    assert!(refused.is::<Locked>());
+    assert_eq!(b.doc, before);
+    b.doc.allow_locked(|d| d.rename_clips(&at(&[0]), "New"))?;
+    Ok(())
+}
+#[test]
+fn halves_of_a_group_stay_apart() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 200)])?;
+    let pair = b.pair();
+    b.doc.group_clips(&pair, 0..200, None)?;
+    let first = b.doc.clone();
+    b.doc.separate_range(&pair, 100..200)?;
+    let cut = b.doc.clone();
+    b.doc.nudge_clips(&at(&[1]), -100)?;
+    assert_eq!(b.doc.whole_clips(&at(&[0]))?.len(), 2);
+    b.doc = cut;
+    b.doc.heal_separation(&pair, 0..200)?;
+    assert_eq!(b.doc.tracks[0].clips[0].span(), 0..200);
+    assert_eq!(spans(&b.doc), spans(&first));
+    Ok(())
+}
+#[test]
+fn silence_found_in_a_locked_clip_can_be_allowed() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 1_000)])?;
+    let quiet = Quiet {
+        below: mark(499),
+        least: 10,
+        before: 0,
+        after: 0,
+    };
+    let pair = b.pair();
+    b.doc.toggle_edit_lock(&at(&[0]))?;
+    let found = b
+        .doc
+        .find_silence(&b.path, &mut b.pool, &pair, &(0..1_000), &quiet)?;
+    let refused = b.doc.strip_silence(&found, Strip::Strip, None).unwrap_err();
+    assert!(refused.is::<Locked>());
+    let mut other = b.doc.clone();
+    other.tracks.truncate(1);
+    assert!(other.strip_silence(&found, Strip::Strip, None).is_err());
+    b.doc
+        .allow_locked(|d| d.strip_silence(&found, Strip::Strip, None))?;
+    assert_eq!(spans(&b.doc).len(), 1);
+    assert!(b.doc.tracks[0].clips[0].props.lock.edit);
+    Ok(())
+}
+#[test]
+fn limits_refuse_whole_commands() -> Result<()> {
+    // No group number is left for the copy.
+    let mut b = bench(48_000, &[])?;
+    let mono = BTreeSet::from([2]);
+    b.doc.group_clips(&mono, 0..100, None)?;
+    b.doc.tracks[2].clips[0].props.groups[0].id = u32::MAX;
+    let before = b.doc.clone();
+    assert!(b.doc.duplicate_take(2).is_err());
+    assert_eq!(b.doc, before);
+
+    // The last pass ends ahead of a clip that would not fit on the timeline.
+    let from = u64::MAX - 150;
+    let mut b = bench(48_000, &[(from, 0, 20), (from + 80, 500, 20)])?;
+    let pair = b.pair();
+    b.doc.group_clips(&pair, from..from + 100, None)?;
+    b.doc.loop_clips(&at(&[0]), LoopTo::Length(120), None)?;
+    let expected = [(from, 0, 20), (from + 80, 500, 20), (from + 100, 0, 20)];
+    assert_eq!(sorted(&b.doc), expected);
+
+    // Every other frame is silent.
+    let mut b = bench(48_000, &[])?;
+    let frames = 300_000;
+    let buzz = (0..frames).map(|n| (n % 2) as f32);
+    write(&b.dir.path().join("M.wav"), 48_000, buzz)?;
+    b.doc.tracks[2].clips[0].frames = frames;
+    let quiet = Quiet {
+        below: 0.5,
+        least: 1,
+        before: 0,
+        after: 0,
+    };
+    let found = b
+        .doc
+        .find_silence(&b.path, &mut b.pool, &mono, &(0..frames), &quiet);
+    assert!(found.is_err());
+
+    b.doc.tracks[2].clips = vec![clip("M.wav", 0, 0, 10)];
+    b.doc.repeat_range(&mono, 0..10, 50_000, false)?;
+    assert_eq!(b.doc.tracks[2].clips.len(), 50_001);
     Ok(())
 }
 #[test]
@@ -859,16 +1019,23 @@ fn reference(doc: &Session, side: usize) -> Vec<f32> {
     let end = |c: &Clip| c.start + c.frames;
     let mix = |at: u64| {
         let here = clips.iter().filter(|c| c.start <= at && at < end(c));
-        let joined = |a: &Clip, b: &Clip| {
-            let (a, b) = if a.start < b.start { (a, b) } else { (b, a) };
-            let shared = end(a).saturating_sub(b.start);
-            a.start != b.start
-                && end(b) > end(a)
-                && a.fades
-                    .is_some_and(|f| f.fade_out == shared && f.end == a.offset + a.frames)
-                && b.fades
-                    .is_some_and(|f| f.fade_in == shared && f.first == b.offset)
+        // Both play the same ramp here, one down and the other up.
+        let ramp = |c: &Clip, out: bool| {
+            let (f, zero) = (c.fades?, c.start as i64 - c.offset as i64);
+            let (from, len) = match out {
+                true => (f.end - f.fade_out, f.fade_out),
+                false => (f.first, f.fade_in),
+            };
+            let from = zero + from as i64;
+            let whole = (from, from + len as i64);
+            (whole.0 <= at as i64 && (at as i64) < whole.1).then_some(whole)
         };
+        let meet = |a: &Clip, b: &Clip| {
+            let (first, last) = (a.start.max(b.start) as i64, end(a).min(end(b)) as i64);
+            let same = ramp(a, true).filter(|r| Some(*r) == ramp(b, false));
+            same.is_some_and(|r| r.0 <= first && last <= r.1)
+        };
+        let joined = |a: &Clip, b: &Clip| meet(a, b) || meet(b, a);
         let sum = here.clone().map(|c| {
             let over = |o: &&Clip| o.props.layer > c.props.layer && !joined(o, c);
             if c.muted || here.clone().any(|o| over(&o)) {
@@ -910,7 +1077,7 @@ fn any_sequence_of_edits_keeps_the_session_whole() -> Result<()> {
             let some = at(&picks.collect::<Vec<_>>());
             let by = dice.roll(400) as i64 - 200;
             let on = dice.roll(2) == 0;
-            let kind = dice.roll(24);
+            let kind = dice.roll(25);
             let before = b.doc.clone();
             let d = &mut b.doc;
             let done_now = match kind {
@@ -938,6 +1105,7 @@ fn any_sequence_of_edits_keeps_the_session_whole() -> Result<()> {
                 19 => d.unloop_clips(&some, if on { Unloop::Remove } else { Unloop::Flatten }),
                 20 => d.bring_to_front(&some).map(drop),
                 21 => d.send_to_back(&some).map(drop),
+                24 => d.separate_clips(&some, from),
                 22 => d.toggle_time_lock(&some).map(drop),
                 _ => d.toggle_edit_lock(&some).map(drop),
             };
