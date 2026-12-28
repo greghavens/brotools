@@ -1004,6 +1004,10 @@ impl Studio {
         }
         let (first, last) = now.tracks().into_inner();
         let far = "the selection would leave the session";
+        // Hidden tracks are passed over.
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let above = |t: usize| (0..t).rev().find(|&i| board::seen(doc, i));
+        let below = |t: usize| (t + 1..tracks).find(|&i| board::seen(doc, i));
         let (range, first, last) = match how {
             Select::Restore => return Ok(()),
             Select::Double => {
@@ -1021,23 +1025,25 @@ impl Studio {
                 (range.end..end, first, last)
             }
             Select::Up => {
-                let up = first.checked_sub(1).ok_or("there is no track above")?;
-                (range, up, last - 1)
+                let up = above(first).ok_or("there is no track above")?;
+                (range, up, above(last).unwrap_or(up))
             }
             Select::ExtendUp => {
-                let up = first.checked_sub(1).ok_or("there is no track above")?;
+                let up = above(first).ok_or("there is no track above")?;
                 (range, up, last)
             }
-            Select::Down | Select::ExtendDown if last + 1 >= tracks => {
-                return Err("there is no track below".into());
+            Select::Down | Select::ExtendDown => {
+                let down = below(last).ok_or("there is no track below")?;
+                match how {
+                    Select::Down => (range, below(first).unwrap_or(down), down),
+                    _ => (range, first, down),
+                }
             }
-            Select::Down => (range, first + 1, last + 1),
-            Select::ExtendDown => (range, first, last + 1),
             Select::RemoveTop | Select::RemoveBottom if first == last => {
                 return Err("only one track is selected".into());
             }
-            Select::RemoveTop => (range, first + 1, last),
-            Select::RemoveBottom => (range, first, last - 1),
+            Select::RemoveTop => (range, below(first).unwrap_or(last).min(last), last),
+            Select::RemoveBottom => (range, first, above(last).unwrap_or(first).max(first)),
         };
         let mut span = tools::Span::new(first, range.start);
         span.extend(last, range.end);
