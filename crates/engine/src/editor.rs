@@ -547,16 +547,21 @@ fn settle(
 ) -> Result<PathBuf> {
     // From here on it is the only copy, so nothing may clean it up.
     let displaced = displaced.keep()?;
-    if std::fs::read(&displaced)? == known {
-        return Ok(displaced);
+    let refused = match std::fs::read(&displaced) {
+        Ok(was) if was == known => return Ok(displaced),
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => format!("the previous version cannot be read ({e})"),
+    };
+    let place = displaced.display();
+    if let Err(e) = trade(&displaced, path) {
+        return Err(format!("{refused} and is now in {place} ({e})").into());
     }
-    trade(&displaced, path)?;
-    if std::fs::read(&displaced)? != next {
-        let place = displaced.display();
-        return Err(format!("{MEANWHILE}, one version is in {place}").into());
+    // Only our own version may go.
+    if !std::fs::read(&displaced).is_ok_and(|now| now == next) {
+        return Err(format!("{refused}, another version is in {place}").into());
     }
-    std::fs::remove_file(displaced)?;
-    Err(format!("{MEANWHILE}, use Save As").into())
+    std::fs::remove_file(&displaced)?;
+    Err(format!("{refused}, use Save As").into())
 }
 /// Moves the file out of the way, then puts the new one there. Nothing is ever
 /// overwritten, but for a moment there is no file.
@@ -604,6 +609,24 @@ mod replacing {
             .collect::<Vec<_>>();
         all.sort();
         all
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn something_unreadable_goes_back_to_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.ptx");
+        // Reading a folder fails for everyone.
+        std::fs::create_dir(&path).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        temp.write_all(b"next").unwrap();
+        let temp = temp.into_temp_path();
+        if trade(&temp, &path).is_err() {
+            return;
+        }
+        let error = settle(temp, &path, b"known", b"next").unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     /// Both ways, with another program saving after the last look at the file.
     #[test]
