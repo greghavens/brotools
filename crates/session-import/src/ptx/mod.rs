@@ -5,6 +5,7 @@ mod desk;
 mod document;
 mod lanes;
 mod mixer;
+mod names;
 pub(crate) mod original;
 mod save;
 mod settings;
@@ -987,7 +988,9 @@ pub(super) fn save(
     let (doc, mut before) = read(raw)?;
     before.session.bind_media(project)?;
     // The document keeps the sides of a stereo track apart.
-    let now = &now.part_sides(&before.session);
+    let mut now = now.part_sides(&before.session);
+    save::follow(&mut now, &before.session);
+    let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
     let write = |now: &Session| -> Result<(Vec<u8>, Session)> {
