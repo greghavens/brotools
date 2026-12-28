@@ -6,14 +6,19 @@ mod devices;
 mod dialogs;
 mod floats;
 mod icons;
+mod lanes;
 mod locations;
 mod media;
 mod menus;
+mod midi_edit;
+mod midi_editor;
+mod midi_track;
 mod mix;
 mod notes;
 mod plugins;
 mod preflight;
 mod recovery;
+mod roll;
 mod routes;
 mod rulers;
 mod skin;
@@ -161,7 +166,7 @@ struct Studio {
     span: Option<tools::Span>,
     clipboard: Option<clipboard::Audio>,
     paste_target: Option<usize>,
-    roll: Option<notes::Roll>,
+    editors: midi_editor::Editors,
     tempo: Option<tempo::Editor>,
     synth: Option<notes::SynthEditor>,
     gain_editor: Option<automation::GainEditor>,
@@ -562,9 +567,11 @@ impl Studio {
                 self.solo.follow(old, &doc);
                 let places = solo::Solo::places(old, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
+                self.editors.follow(&places);
             }
             _ => {
                 self.solo.reset();
+                self.editors.reset();
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
@@ -1121,6 +1128,9 @@ impl Studio {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input() {
+            if self.edit_window_notes(ctx) {
+                return;
+            }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
                 self.drop_marker();
                 return;
@@ -1672,6 +1682,7 @@ impl Studio {
         }
         let mut zoom_to = None;
         let mut spot = None;
+        let mut notes_did = Vec::new();
         let (pointer, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
         let mut under = None;
         let mut asked = None;
@@ -1775,51 +1786,23 @@ impl Studio {
                         egui::Sense::click_and_drag(),
                     );
                     let track = &doc.tracks[i];
-                    if let Some(m) = &track.midi {
-                        let notes = &self.score.notes[i];
-                        let low = notes.iter().map(|n| n.key).min().unwrap_or(48);
-                        let high = notes.iter().map(|n| n.key).max().unwrap_or(72);
-                        let dy = ((row.height() - 12.) / f32::from(high - low + 1)).min(10.);
-                        let quiet = track.mute || self.solo.hides(i, track);
-                        let ink = if quiet { C::from_gray(119) } else { color };
-                        for n in notes {
-                            let box_ = Rect::from_min_max(
-                                pos2(
-                                    x(n.start),
-                                    row.center().y
-                                        + (f32::from(high)
-                                            - f32::from(n.key)
-                                            - f32::from(high - low) * 0.5)
-                                            * dy,
-                                ),
-                                pos2(
-                                    x(n.stop).max(x(n.start) + 2.),
-                                    row.center().y
-                                        + (f32::from(high)
-                                            - f32::from(n.key)
-                                            - f32::from(high - low) * 0.5)
-                                            * dy
-                                        + dy.max(2.)
-                                        - 0.5,
-                                ),
-                            );
-                            if box_.intersects(lane) {
-                                p.rect_filled(
-                                    box_,
-                                    1.,
-                                    ink.gamma_multiply(0.4 + f32::from(n.velocity) / 210.),
-                                );
-                            }
-                        }
-                        if notes.is_empty() {
-                            p.text(
-                                lane.left_center() + vec2(10., 0.),
-                                Align2::LEFT_CENTER,
-                                format!("MIDI · {} events · {} PPQ", m.events.len(), m.ppq),
-                                FontId::monospace(12.),
-                                DIM,
-                            );
-                        }
+                    let quiet = track.mute || self.solo.hides(i, track);
+                    let mut noted = false;
+                    if track.midi.is_some() {
+                        let strip = midi_track::Strip {
+                            doc,
+                            score: &self.score,
+                            bars: &bars,
+                            track: i,
+                            lane,
+                            color: if quiet { C::from_gray(119) } else { color },
+                            tool: self.tool,
+                            mode: self.mode,
+                            grid: self.grid,
+                            x: &x,
+                            frame: &frame,
+                        };
+                        noted = strip.show(ui, &touch, &mut self.editors.edit, &mut notes_did);
                     }
                     let place = |clip: &brotools_engine::Clip| {
                         let x1 = x(clip.start);
@@ -1833,7 +1816,7 @@ impl Studio {
                             .map(|(j, c)| (j, place(c)))
                             .find(|(_, r)| r.contains(at))
                     };
-                    if let Some(at) = touch.hover_pos()
+                    if let Some(at) = touch.hover_pos().filter(|_| !noted)
                         && self.drag.is_none()
                     {
                         let hit = find(at);
@@ -1842,6 +1825,7 @@ impl Studio {
                     }
                     let pressed = ui.input(|i| i.pointer.press_origin());
                     if touch.drag_started()
+                        && !noted
                         && let Some(from) = pressed
                     {
                         let hit = find(from);
@@ -1869,6 +1853,7 @@ impl Studio {
                             }),
                         };
                     } else if touch.clicked()
+                        && !noted
                         && let Some(at) = touch.interact_pointer_pos()
                     {
                         let hit = find(at);
@@ -2103,6 +2088,7 @@ impl Studio {
             }
         }
         self.scrollbar(ui, left, width, visible);
+        self.track_notes_did(notes_did);
         if open_tempo {
             self.open_tempo();
         }
@@ -2295,6 +2281,7 @@ impl eframe::App for Studio {
                 });
             });
             stop |= self.floats(ctx, false);
+            stop |= self.midi_editors(ctx, false);
             stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
@@ -2306,7 +2293,6 @@ impl eframe::App for Studio {
             && self.collection.is_none()
             && (self.dirty()
                 || self.clip_draft_changed()
-                || self.roll.as_ref().is_some_and(notes::Roll::changed)
                 || self.gain_draft_changed()
                 || self.routes_changed()
                 || self.patch_dirty()
@@ -2340,7 +2326,7 @@ impl eframe::App for Studio {
         }
         self.poll_playback(ctx);
         if !self.confirm_close
-            && (self.roll.is_some() || self.inspector.is_some() || self.gain_editor.is_some())
+            && (self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Space))
         {
@@ -2404,8 +2390,6 @@ impl eframe::App for Studio {
             self.synth_editor(ctx);
         } else if self.tempo.is_some() {
             self.edit_tempo(ctx);
-        } else if self.roll.is_some() {
-            self.piano_roll(ctx);
         } else if let Some(edit) = &mut self.inspector {
             let mut apply = false;
             let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -2508,6 +2492,7 @@ impl eframe::App for Studio {
             });
         self.poll_recovery(ctx);
         self.floats(ctx, free);
+        self.midi_editors(ctx, free);
         if self.surfaces(ctx, free)
             && let Err(e) = self.finish_take()
         {
