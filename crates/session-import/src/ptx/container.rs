@@ -91,6 +91,18 @@ impl Container {
     pub fn read(&self, block: &Block) -> Cursor<'_> {
         self.cursor(block.body.clone())
     }
+    /// What follows a child inside its parent.
+    pub fn after(&self, parent: &Block, child: &Block) -> Cursor<'_> {
+        self.cursor(child.body.end..parent.body.end)
+    }
+    /// What lies between two neighbours, without the header of the second.
+    pub fn between(&self, first: &Block, second: &Block) -> Result<Cursor<'_>> {
+        let end = second.body.start.checked_sub(PREFIX + 2);
+        match end {
+            Some(end) if end >= first.body.end => Ok(self.cursor(first.body.end..end)),
+            _ => Err("session blocks are out of order".into()),
+        }
+    }
     /// Children of a counted list. The stored count must agree.
     pub fn list<'a>(&self, parent: &'a Block, kind: u16) -> Result<Vec<&'a Block>> {
         let count = self.read(parent).u32()? as usize;
@@ -194,6 +206,9 @@ impl<'a> Cursor<'a> {
     }
     pub fn u32(&mut self) -> Result<u32> {
         Ok(self.uint(4)? as u32)
+    }
+    pub fn i32(&mut self) -> Result<i32> {
+        Ok(self.u32()?.cast_signed())
     }
     pub fn u64(&mut self) -> Result<u64> {
         self.uint(8)
