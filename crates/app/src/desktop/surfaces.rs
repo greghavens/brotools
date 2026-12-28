@@ -864,6 +864,7 @@ mod tests {
     fn studio() -> Studio {
         let names = ["Kick", "Vox", "Verb"];
         let doc = Session {
+            grouping: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
