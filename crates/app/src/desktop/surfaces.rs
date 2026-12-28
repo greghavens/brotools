@@ -624,7 +624,7 @@ impl Studio {
             }
             rulers::Units::Samples => Counter::Samples(self.cursor),
         };
-        let picked = self.selection.map(|s| s.0).or(self.paste_target);
+        let picked = self.chosen();
         let tracks = doc.tracks.iter().zip(&self.surfaces.ids).enumerate();
         state.tracks = tracks
             .map(|(i, (t, &id))| {
