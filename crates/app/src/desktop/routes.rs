@@ -2,6 +2,13 @@
 use super::*;
 use brotools_engine::{Pan, Send as BusSend, Track};
 
+/// Both sides where they came from.
+const WIDE: Pan = Pan {
+    left: -1.,
+    right: Some(1.),
+    center: -3.,
+};
+
 pub(super) struct Editor {
     draft: Session,
     name: String,
@@ -137,6 +144,15 @@ impl Editor {
                                 );
                             }
                         });
+                    let mut own = t.pan.is_some();
+                    if ui
+                        .checkbox(&mut own, "Pan each side")
+                        .on_hover_text("Places left and right on their own. Resets the pan.")
+                        .changed()
+                    {
+                        t.balance = 0.;
+                        t.pan = own.then_some(WIDE);
+                    }
                     if let Some(name) = possible().next()
                         && ui.button("+ Send").clicked()
                     {
@@ -153,11 +169,7 @@ impl Editor {
                 });
                 let mut drop_send = None;
                 // A send starts where its track sits.
-                let place = t.pan.unwrap_or(Pan {
-                    left: -1.,
-                    right: Some(1.),
-                    center: -3.,
-                });
+                let place = t.pan.unwrap_or(WIDE);
                 for (index, send) in t.routing.sends.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_space(38.);
