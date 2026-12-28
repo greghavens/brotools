@@ -1479,6 +1479,7 @@ mod tests {
                 locations: vec![],
                 minimum_frames: Some(100),
                 tracks: tracks.into(),
+                grouping: Default::default(),
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;
