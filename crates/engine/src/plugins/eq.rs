@@ -1,6 +1,6 @@
 use super::{
     Frame, Process,
-    filter::{Cut, Section, Shape, gain},
+    filter::{Cut, Section, Shape, gain, narrow},
 };
 
 pub struct Trim(f32);
@@ -22,7 +22,7 @@ impl Process for Trim {
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         for x in audio.iter_mut().flatten() {
-            *x *= self.0;
+            *x = narrow(f64::from(*x) * f64::from(self.0));
         }
         0.
     }
@@ -71,11 +71,11 @@ impl Process for Single {
         for f in audio {
             for (ch, x) in f.iter_mut().enumerate() {
                 let y = f64::from(*x) * self.pre;
-                *x = if self.cuts {
+                *x = narrow(if self.cuts {
                     self.cut.run(ch, y)
                 } else {
                     self.band.run(ch, y)
-                } as f32;
+                });
             }
         }
         0.
@@ -169,7 +169,7 @@ impl Process for Seven {
                         y = band.run(ch, y);
                     }
                 }
-                *x = (y * self.levels[1]) as f32;
+                *x = narrow(y * self.levels[1]);
             }
         }
         0.
