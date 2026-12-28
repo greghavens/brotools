@@ -55,6 +55,18 @@ impl Session {
             Ok(kept)
         })
     }
+    /// What plays in this range on one track, counted from its start.
+    pub fn copy_range(&self, track: usize, range: Range<u64>) -> Result<Vec<Clip>> {
+        let track = self.tracks.get(track).ok_or("unknown track")?;
+        let mut out = Vec::new();
+        for clip in &track.clips {
+            if let Some(mut part) = takes::portion(clip, range.clone())? {
+                part.start -= range.start;
+                out.push(part);
+            }
+        }
+        Ok(out)
+    }
     fn replace(
         &mut self,
         tracks: &BTreeSet<usize>,
