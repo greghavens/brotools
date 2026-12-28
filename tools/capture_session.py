@@ -240,7 +240,7 @@ def main():
         parser.error("Select a saved PTX and a new .ptbridge filename")
     import ptsl
     from ptsl import PTSL_pb2 as protocol
-    with ptsl.open_engine(company_name="Brotools", application_name="Brotools Session Capture") as engine:
+    with ptsl.open_engine(company_name="Bro Tools", application_name="Bro Tools Session Capture") as engine:
         result = capture(engine, source, protocol, args.audio_folder)
     publish(result, target)
     print(f"{target} · {len(result['tracks'])} tracks · {len(result['clips'])} clips")
