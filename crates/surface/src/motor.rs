@@ -46,26 +46,36 @@ impl Motor {
             nearest: last.map(|l| (l.0 - goal).abs()),
         });
     }
-    /// Whether a report only repeats an order or shows the way there.
-    /// `travels` is set for motors, which report where they are.
-    pub fn echo(&mut self, position: f32, travels: bool, now: Duration) -> bool {
-        let same = if travels { NEAR } else { 0.001 };
-        let mut echo = false;
-        let mut replaced: Option<Duration> = None;
-        for (age, order) in self.orders.iter_mut().rev().enumerate() {
-            let since = |at: Duration| now.saturating_sub(at);
-            let away = (position - order.goal).abs();
-            // The newest order is where the control stands, however old it is.
-            echo |= away <= same && (age == 0 || since(order.at) < ECHO);
-            let active = match replaced {
-                None => since(order.at) < TRAVEL,
-                Some(at) => since(at) < TURN,
-            };
-            echo |= travels && active && order.nearest.is_none_or(|n| away <= n + PULL);
-            order.nearest = Some(order.nearest.map_or(away, |n| n.min(away)));
-            replaced = Some(order.at);
-        }
+    /// Whether a report only repeats an order or shows the way there. `same`
+    /// is how exactly the control repeats, and `travels` is set for motors,
+    /// which report where they are.
+    pub fn echo(&mut self, position: f32, same: f32, travels: bool, now: Duration) -> bool {
         self.last = Some((position, now));
+        let since = |at: Duration| now.saturating_sub(at);
+        let away = |o: &Order| (position - o.goal).abs();
+        let on_way = |o: &Order| o.nearest.is_none_or(|n| away(o) <= n + PULL);
+        let Some((order, older)) = self.orders.split_last_mut() else {
+            return false;
+        };
+        if !travels {
+            // Echoes of a moving value arrive late. The newest order is where
+            // the control stands, however old it is.
+            let late = |o: &Order| since(o.at) < ECHO && away(o) <= same;
+            return away(order) <= same || older.iter().any(late);
+        }
+        // A motor needs a moment to turn round, and starts back from there.
+        let mut turning = false;
+        let mut replaced = order.at;
+        for old in older.iter_mut().rev() {
+            if since(replaced) < TURN && on_way(old) {
+                turning = true;
+            }
+            old.nearest = Some(old.nearest.map_or(away(old), |n| n.min(away(old))));
+            replaced = old.at;
+        }
+        let echo = turning || away(order) <= same || (since(order.at) < TRAVEL && on_way(order));
+        let nearest = order.nearest.filter(|_| !turning);
+        order.nearest = Some(nearest.map_or(away(order), |n| n.min(away(order))));
         echo
     }
     /// A hand has it, so earlier orders say nothing any more.
@@ -111,28 +121,48 @@ mod tests {
             m.order(goal, ms(at));
         }
         for (position, at) in [(0.2, 25), (0.5, 100), (0.9, 200), (1., 300), (1., 5000)] {
-            assert!(m.echo(position, true, ms(at)), "{position}");
+            assert!(m.echo(position, NEAR, true, ms(at)), "{position}");
         }
         // Sent back while still on the way up.
         m.order(0., ms(6000));
         m.order(1., ms(6100));
-        assert!(m.echo(0.6, true, ms(6120)));
-        assert!(m.echo(0.5, true, ms(6150)));
-        assert!(m.echo(0.8, true, ms(6300)));
+        assert!(m.echo(0.6, NEAR, true, ms(6120)));
+        assert!(m.echo(0.5, NEAR, true, ms(6150)));
+        assert!(m.echo(0.8, NEAR, true, ms(6300)));
     }
     #[test]
     fn a_reversal_is_a_hand_even_when_it_is_slow() {
         let mut m = Motor::default();
         m.held(0., ms(0));
         m.order(1., ms(0));
-        assert!(m.echo(0.4, true, ms(100)));
-        assert!(!m.echo(0.3, true, ms(150)));
+        assert!(m.echo(0.4, NEAR, true, ms(100)));
+        assert!(!m.echo(0.3, NEAR, true, ms(150)));
         let mut m = Motor::default();
         m.held(0., ms(0));
         m.order(1., ms(0));
-        assert!(m.echo(0.4, true, ms(100)));
-        let slow = (1..10).map(|n| m.echo(0.4 - n as f32 * 0.005, true, ms(100 + n)));
+        assert!(m.echo(0.4, NEAR, true, ms(100)));
+        let slow = (1..10).map(|n| m.echo(0.4 - n as f32 * 0.005, NEAR, true, ms(100 + n)));
         assert!(slow.collect::<Vec<_>>().contains(&false));
+    }
+    #[test]
+    fn a_motor_can_turn_round_past_where_it_was_told_to() {
+        let mut m = Motor::default();
+        m.held(0., ms(0));
+        m.order(1., ms(0));
+        assert!(m.echo(0.4, NEAR, true, ms(100)));
+        m.order(0., ms(110));
+        for (position, at) in [(0.5, 150), (0.6, 180), (0.55, 220), (0.2, 300), (0., 400)] {
+            assert!(m.echo(position, NEAR, true, ms(at)), "{position}");
+        }
+    }
+    #[test]
+    fn a_pull_back_to_the_last_goal_is_a_hand() {
+        let mut m = Motor::default();
+        m.order(0.3, ms(0));
+        assert!(m.echo(0.3, NEAR, true, ms(300)));
+        m.order(1., ms(600));
+        assert!(m.echo(0.4, NEAR, true, ms(750)));
+        assert!(!m.echo(0.3, NEAR, true, ms(800)));
     }
     #[test]
     fn late_echoes_of_a_moving_value_are_recognised() {
@@ -140,9 +170,9 @@ mod tests {
         for n in 0..10u8 {
             m.order(f32::from(n) / 10., ms(u64::from(n) * 30));
         }
-        assert!(m.echo(0.3, false, ms(400)));
-        assert!(!m.echo(0.35, false, ms(400)));
-        assert!(!m.echo(0.3, false, ms(2000)));
+        assert!(m.echo(0.3, 0.001, false, ms(400)));
+        assert!(!m.echo(0.35, 0.001, false, ms(400)));
+        assert!(!m.echo(0.3, 0.001, false, ms(2000)));
         for n in 0..10_000 {
             m.order(0.5, ms(400 + n / 100));
         }
