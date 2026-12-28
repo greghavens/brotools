@@ -1172,15 +1172,19 @@ impl Studio {
             if self.edit_shortcuts(ctx) {
                 return;
             }
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
+            let plain = |key| {
+                let held = ctx.input(|i| window::struck(i, key));
+                held.is_some_and(|m| m.is_none())
+            };
+            if plain(egui::Key::M) {
                 self.drop_marker();
                 return;
             }
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
+            if plain(egui::Key::L) {
                 self.open_locations();
                 return;
             }
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::R)) {
+            if plain(egui::Key::R) {
                 self.open_routes();
                 return;
             }
@@ -1237,12 +1241,12 @@ impl Studio {
                 }
             }
             for (mode, _, _, key) in tools::Mode::ALL {
-                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
+                if plain(key) {
                     self.mode = mode;
                 }
             }
             for (tool, _, _, key) in tools::Tool::ALL {
-                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
+                if plain(key) {
                     self.tool = tool;
                 }
             }
@@ -1270,38 +1274,40 @@ impl Studio {
             }
             let action = ctx.input(|i| {
                 use egui::Key;
+                let with = |key| window::struck(i, key).filter(|m| m.command);
+                let without = |key| window::struck(i, key).filter(|m| !m.command);
                 if i.key_pressed(Key::Space) {
                     Some(Action::Play)
                 } else if i.key_pressed(Key::Home) {
                     Some(Action::Stop)
-                } else if i.modifiers.command && i.key_pressed(Key::C) {
+                } else if with(Key::C).is_some() {
                     Some(Action::Copy(false))
-                } else if i.modifiers.command && i.key_pressed(Key::X) {
+                } else if with(Key::X).is_some() {
                     Some(Action::Copy(true))
-                } else if i.modifiers.command && i.key_pressed(Key::V) {
+                } else if with(Key::V).is_some() {
                     Some(Action::Paste)
-                } else if i.modifiers.command && i.key_pressed(Key::D) {
+                } else if with(Key::D).is_some() {
                     Some(Action::Duplicate)
-                } else if i.modifiers.command && i.key_pressed(Key::Z) {
-                    Some(Action::Undo(i.modifiers.shift))
-                } else if i.modifiers.command && i.key_pressed(Key::S) {
-                    Some(Action::Save(i.modifiers.shift))
-                } else if !i.modifiers.command && i.key_pressed(Key::X) {
+                } else if let Some(held) = with(Key::Z) {
+                    Some(Action::Undo(held.shift))
+                } else if let Some(held) = with(Key::S) {
+                    Some(Action::Save(held.shift))
+                } else if let Some(held) = without(Key::X) {
                     Some(Action::Crossfade {
-                        batch: i.modifiers.alt,
-                        linear: i.modifiers.shift,
+                        batch: held.alt,
+                        linear: held.shift,
                     })
-                } else if i.key_pressed(Key::T) && !i.modifiers.command {
+                } else if let Some(held) = without(Key::T) {
                     self.selection.map(|(track, _)| {
-                        if i.modifiers.alt {
+                        if held.alt {
                             Action::CompTake(track)
-                        } else if i.modifiers.shift {
+                        } else if held.shift {
                             Action::DuplicateTake(track)
                         } else {
                             Action::ChooseTake(track)
                         }
                     })
-                } else if i.modifiers.is_none() && i.key_pressed(Key::U) {
+                } else if without(Key::U).is_some_and(|m| m.is_none()) {
                     Some(Action::ToggleClipMute)
                 } else if i.key_pressed(Key::B) {
                     Some(self.separation())
