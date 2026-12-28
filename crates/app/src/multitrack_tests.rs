@@ -868,7 +868,18 @@ fn a_stop_waits_for_the_block_in_flight() -> Result<()> {
     assert!(done.takes.is_empty());
     assert!(done.errors[0].1.contains(&*spool.to_string_lossy()));
     check(&spool, Inputs::Mono(0), 0..100);
+    // If it does return, its last block joins the file where it was reported.
+    capture.commit(&block(2, 100..200));
     shared.busy.store(false, SeqCst);
+    let since = Instant::now();
+    // The writer lets go of its state when it is done.
+    drop(capture);
+    while Arc::strong_count(&shared) > 1 {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(1));
+    }
+    check(&spool, Inputs::Mono(0), 0..200);
+    assert!(!armed[0].path.exists());
     Ok(())
 }
 
@@ -904,6 +915,28 @@ fn a_lost_output_is_seen_after_the_limit() -> Result<()> {
         shared.bound();
         // Losing the output after the take was heard costs nothing.
         assert_eq!(shared.failed.load(Acquire), lost == 50);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_planned_take_that_came_up_short_is_partial() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let passes = Passes {
+        frames: 1000,
+        count: 1,
+    };
+    for limit in [900, 1000] {
+        let armed = [Armed {
+            path: dir.path().join(format!("{limit}.wav")),
+            ..armed[0].clone()
+        }];
+        let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, Some(passes), None)?;
+        take.shared.limit.store(limit, Release);
+        push(&mut capture, &block(2, 0..1200));
+        assert!(take.reached_out() && !take.failed());
+        assert_eq!(takes(take.finish())[0].partial, limit == 900);
     }
     Ok(())
 }
