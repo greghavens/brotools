@@ -134,6 +134,7 @@ impl Shared {
         }
         let span = self.span();
         if span != u64::MAX
+            && clock.given(span)
             && let Some(mut end) = clock.captured_by(span)
         {
             if !clock.settled() {
@@ -978,7 +979,12 @@ impl Multitrack {
                 }
                 // A take that ended itself must hold all that was heard.
                 let held = i128::from(total) - i128::from(take.lead);
-                if take.span != u64::MAX && self.reached_out() && held < i128::from(take.span) {
+                let short = if held < i128::from(take.span) {
+                    self.reached_out()
+                } else {
+                    clock.is_some_and(|c| !c.given(take.span))
+                };
+                if take.span != u64::MAX && short {
                     take.partial = true;
                 }
                 if take.placements(total).is_empty() {
