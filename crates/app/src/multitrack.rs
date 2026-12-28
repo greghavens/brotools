@@ -941,7 +941,8 @@ impl Multitrack {
         let whole = |w: &retime::Warp| {
             let held = i128::from(w.length(frames)) - i128::from(w.lead);
             let heard = held.clamp(0, i128::from(self.shared.span())) as u64;
-            clock.is_some_and(|c| !c.gaps(heard, w.needed(heard).min(frames)))
+            let read = w.first()..w.needed(heard).min(frames) as i64;
+            clock.is_some_and(|c| !c.broken(heard, read))
         };
         if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
             fixed = correct(&written, warp);
