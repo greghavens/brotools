@@ -1,7 +1,7 @@
 //! Plug-in windows. Knob moves reach a running player directly. Changes to the
 //! chain itself prepare the session again, which stops playback.
 use super::*;
-use brotools_engine::plugins::{CATALOG, Insert, MAX_INSERTS, Param, Spec, spec};
+use brotools_engine::plugins::{CATALOG, Impulse, Insert, MAX_INSERTS, Param, Spec, spec};
 use faces::{Face, TALLEST};
 use presets::{Origin, Params, Preset, Shelf};
 use skin::*;
@@ -112,6 +112,7 @@ struct Rack {
     source: usize,
     question: Option<Question>,
     browser: Option<Browser>,
+    sound: sounds::Sound,
 }
 #[derive(Clone)]
 enum Question {
@@ -138,6 +139,7 @@ impl Rack {
     /// What was going on here concerned another insert or other settings.
     fn rest(&mut self) {
         (self.question, self.browser) = (None, None);
+        self.sound = Default::default();
     }
     fn listen(&mut self, live: Option<&brotools_engine::plugins::Live>) {
         let fresh = live.map_or(0., |l| l.take_reduction());
@@ -215,6 +217,7 @@ impl Racks {
                     if !same {
                         // The list stays open and no longer goes on by itself.
                         rack.question = None;
+                        rack.sound = Default::default();
                         rack.browser.iter_mut().for_each(|b| b.step = false);
                     }
                 }
@@ -278,6 +281,7 @@ enum Change {
     Remove(usize),
     Swap(usize, usize),
     Key(usize, Option<String>),
+    Sound(usize, Option<Impulse>),
     Structural(usize, &'static Param, f32),
     Settings(usize, Params),
 }
@@ -304,6 +308,7 @@ enum Wish {
     UseDefault(bool),
     InSession(bool),
     Root,
+    Sound(sounds::Ask),
 }
 
 impl Studio {
@@ -366,6 +371,7 @@ impl Studio {
                 map.swap(a, b);
             }
             Change::Key(i, key) => list[i].key = key,
+            Change::Sound(i, sound) => list[i].impulse = sound,
             Change::Structural(i, p, value) => list[i].set(p, value),
             Change::Settings(i, params) => list[i].params = params,
         }
@@ -431,6 +437,15 @@ impl Studio {
         self.rack.audition = Some(began).filter(|_| timed && recorded);
         Ok(())
     }
+    /// Play through this file, or through none. Trouble is told in the window.
+    fn load_sound(&mut self, rack: &mut Rack, file: Option<&Path>) {
+        rack.sound = Default::default();
+        let sound = file.map(|f| self.sound(f)).transpose();
+        let done = sound.and_then(|s| self.change_chain(rack.track, Change::Sound(rack.slot, s)));
+        if let Err(e) = done {
+            rack.sound.refused = Some(format!("Not loaded: {e}"));
+        }
+    }
     /// Every open plug-in window. Returns a key pressed in one of them.
     pub(super) fn plugin_windows(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
         let busy = std::mem::take(&mut self.rack.held)
@@ -493,7 +508,12 @@ impl Studio {
         let s = insert.as_ref().and_then(|i| spec(&i.plugin));
         let face = s.map(Face::new);
         let inside = face.as_ref().map_or(vec2(HEADER.x, 96.), |f| f.size);
-        let size = vec2(inside.x.max(HEADER.x), HEADER.y + inside.y.min(TALLEST));
+        let files = s.is_some_and(|s| s.impulse);
+        let row = if files { sounds::HIGH } else { 0. };
+        let size = vec2(
+            inside.x.max(HEADER.x),
+            HEADER.y + row + inside.y.min(TALLEST),
+        );
         let title = match &insert {
             Some(i) => format!("{} · {}", track.name, i.title()),
             None => format!("{} · Insert {}", track.name, tracks::letter(rack.slot)),
@@ -522,6 +542,12 @@ impl Studio {
             let (top, _) = ui.allocate_exact_size(vec2(width, HEADER.y), egui::Sense::hover());
             ui.add_enabled_ui(free, |ui| {
                 wish = look.header(ui, top, next.as_mut()).or(wish.take());
+                if files {
+                    let sound = next.as_ref().and_then(|i| i.impulse.as_ref());
+                    let known = &mut look.rack.sound;
+                    let ask = sounds::row(ui, sound, known, &self.path, doc.sample_rate);
+                    wish = ask.map(Wish::Sound).or(wish.take());
+                }
                 let rest = egui::ScrollArea::vertical().auto_shrink(false);
                 let high = ui.available_height().min(inside.y);
                 rest.max_height(high).show(ui, |ui| {
@@ -622,6 +648,20 @@ impl Studio {
             }
             Wish::InSession(on) => {
                 self.rack.shelf.save_in_session(on)?;
+                return Ok(true);
+            }
+            Wish::Sound(ask) => {
+                let sound = match ask {
+                    sounds::Ask::Clear => None,
+                    sounds::Ask::Choose => {
+                        let dialog = FileDialog::new().add_filter("WAV audio", &["wav", "bwf"]);
+                        let Some(file) = dialog.set_title("Sound File").pick_file() else {
+                            return Ok(true);
+                        };
+                        Some(file)
+                    }
+                };
+                self.load_sound(rack, sound.as_deref());
                 return Ok(true);
             }
             Wish::Root => {
@@ -1318,6 +1358,7 @@ impl Look<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn every_processor_has_artwork() {
         for s in CATALOG {
@@ -1866,6 +1907,66 @@ mod tests {
         desk.studio.run(Action::Undo(false))?;
         desk.studio.run(Action::Undo(false))?;
         assert!(desk.insert().params.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn a_sound_file_is_chosen_checked_and_cleared() -> Result<()> {
+        let mut desk = Desk::new(&["space"])?;
+        desk.find("no file");
+        let folder = desk.dir.path().join("Song");
+        fs::create_dir_all(&folder)?;
+        let wav = |name: &str, rate: u32| -> Result<PathBuf> {
+            let path = folder.join(name);
+            let form = hound::WavSpec {
+                channels: 1,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut file = hound::WavWriter::create(&path, form)?;
+            file.write_sample(9000i16)?;
+            file.finalize()?;
+            Ok(path)
+        };
+        let (hall, slow) = (wav("Hall.wav", 48_000)?, wav("Slow.wav", 44_100)?);
+        let broken = folder.join("Broken.wav");
+        fs::write(&broken, "not a sound")?;
+        let load = |desk: &mut Desk, file: &Path| {
+            let mut rack = desk.studio.rack.open[0].clone();
+            desk.studio.load_sound(&mut rack, Some(file));
+            desk.studio.rack.open[0] = rack;
+        };
+        let says = |desk: &mut Desk, words: &str| {
+            let all = desk.texts();
+            let all = all.iter().map(|t| t.0.as_str()).collect::<Vec<_>>();
+            assert!(all.iter().any(|t| t.contains(words)), "{words}: {all:?}");
+        };
+        load(&mut desk, &hall);
+        desk.find("Hall.wav");
+        let media = |desk: &Desk| desk.insert().impulse.as_ref().map(|i| i.media.clone());
+        assert_eq!(media(&desk), Some("Hall.wav".into()));
+        // Files that cannot be used leave the old one.
+        load(&mut desk, &slow);
+        says(&mut desk, "44100 Hz");
+        load(&mut desk, &broken);
+        says(&mut desk, "Not loaded: this file cannot be read");
+        assert_eq!(media(&desk), Some("Hall.wav".into()));
+        load(&mut desk, &hall);
+        fs::remove_file(&hall)?;
+        desk.studio.rack.open[0].sound = Default::default();
+        says(
+            &mut desk,
+            "This file is missing. Choose another or clear it.",
+        );
+        desk.click("Clear");
+        assert_eq!(media(&desk), None);
+        // One step back, once the file is there again.
+        assert!(desk.studio.run(Action::Undo(false)).is_err());
+        wav("Hall.wav", 48_000)?;
+        desk.studio.run(Action::Undo(false))?;
+        assert_eq!(media(&desk), Some("Hall.wav".into()));
+        desk.studio.run(Action::Undo(true))?;
+        desk.find("no file");
         Ok(())
     }
     #[test]
