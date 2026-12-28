@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev xvfb xauth xdotool libgl1-mesa-dri
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev xvfb xauth xdotool libgl1-mesa-dri libxkbcommon-x11-0
       - run: rustup update stable
       - run: rustc -vV
       - run: cargo fmt --check
