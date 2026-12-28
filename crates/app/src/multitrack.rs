@@ -7,10 +7,14 @@ use overdub::{Clock, MonitorIn, Tap};
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
+    collections::HashSet,
     io::{BufWriter, Seek, Write},
-    sync::atomic::{
-        AtomicU32,
-        Ordering::{Acquire, Release},
+    sync::{
+        OnceLock,
+        atomic::{
+            AtomicU32,
+            Ordering::{Acquire, Release},
+        },
     },
 };
 
@@ -73,8 +77,13 @@ struct Shared {
     busy: AtomicBool,
     /// The driver never returned from its last block.
     stalled: AtomicBool,
+    /// Names no take may get. The callback never reads them.
+    reserved: OnceLock<HashSet<PathBuf>>,
 }
 impl Shared {
+    fn reserved(&self) -> &HashSet<PathBuf> {
+        self.reserved.get_or_init(HashSet::new)
+    }
     fn new(armed: &[Armed], rate: u32, passes: Option<Passes>, clock: Option<Arc<Clock>>) -> Self {
         let width = armed.iter().map(|a| a.inputs.list().len() as u16).max();
         let ceiling = record::riff_limit(width.unwrap_or(1));
@@ -98,6 +107,7 @@ impl Shared {
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            reserved: OnceLock::new(),
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
         }
@@ -378,14 +388,23 @@ fn write(
             let _ = file.temp.close();
             return Err("capture stopped before receiving any audio".into());
         }
-        Ok(settle(file.temp, &file.path).unwrap_or(retained))
+        Ok(settle(file.temp, &file.path, shared.reserved()).unwrap_or(retained))
     };
     let written = files.into_iter().zip(faults).map(publish).collect();
     (frames, written)
 }
 
 /// Give the file its name, or a free one beside it.
-fn settle(mut temp: tempfile::NamedTempFile, path: &Path) -> Option<PathBuf> {
+fn settle(
+    mut temp: tempfile::NamedTempFile,
+    path: &Path,
+    reserved: &HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let folder = path.parent().and_then(|p| p.canonicalize().ok());
+    let barred = |target: &Path| {
+        let whole = folder.as_ref().zip(target.file_name());
+        whole.is_some_and(|(folder, name)| reserved.contains(&folder.join(name)))
+    };
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     for i in 1..1024 {
         let target = if i == 1 {
@@ -393,6 +412,9 @@ fn settle(mut temp: tempfile::NamedTempFile, path: &Path) -> Option<PathBuf> {
         } else {
             path.with_file_name(format!("{stem} {i}.wav"))
         };
+        if barred(&target) {
+            continue;
+        }
         match temp.persist_noclobber(&target) {
             Ok(_) => return Some(target),
             Err(e) => {
@@ -844,6 +866,11 @@ impl Multitrack {
             peak.map_or(0., |p| f32::from_bits(p.swap(0, Relaxed)))
         })
     }
+    /// Files that takes must not be named after, although they may be missing.
+    /// Tell it before the take ends. Only the first call counts.
+    pub fn reserve(&self, names: HashSet<PathBuf>) {
+        let _ = self.shared.reserved.set(names);
+    }
     /// Change what is heard of the nth armed track during an overdub.
     #[allow(dead_code)] // See `overdub`.
     pub fn monitor(&self, n: usize, gains: [f32; 2]) {
@@ -946,7 +973,7 @@ impl Multitrack {
             clock.is_some_and(|c| !c.broken(heard, read))
         };
         if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
-            fixed = correct(&written, warp);
+            fixed = correct(&written, warp, self.shared.reserved());
         }
         if clock.is_some_and(|c| c.unmeasured()) {
             add(&mut notices, "clock drift not measured");
@@ -1012,7 +1039,11 @@ fn add(notices: &mut String, note: &str) {
     notices.push_str(note);
 }
 /// Corrected copies beside the originals. All or none, so tracks stay aligned.
-fn correct(written: &Written, warp: retime::Warp) -> Option<Vec<Option<(PathBuf, u64)>>> {
+fn correct(
+    written: &Written,
+    warp: retime::Warp,
+    reserved: &HashSet<PathBuf>,
+) -> Option<Vec<Option<(PathBuf, u64)>>> {
     let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
         let folder = raw.parent().ok_or("no take directory")?;
         let temp = tempfile::Builder::new()
@@ -1039,7 +1070,7 @@ fn correct(written: &Written, warp: retime::Warp) -> Option<Vec<Option<(PathBuf,
         let stem = raw.file_stem().unwrap_or_default().to_string_lossy();
         let target = raw.with_file_name(format!("{stem} in time.wav"));
         let retained = temp.path().to_owned();
-        Some((settle(temp, &target).unwrap_or(retained), length))
+        Some((settle(temp, &target, reserved).unwrap_or(retained), length))
     };
     Some(
         written
