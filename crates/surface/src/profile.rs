@@ -20,6 +20,14 @@ pub enum Protocol {
     Hui,
     /// Digidesign Command|8 over its own USB port.
     Command8,
+    /// The control port of a Digi 002 console.
+    Digi002,
+    /// The control port of a 003 console.
+    Digi003,
+    /// These two speak DigiNet, which none of our ports carries. See
+    /// [`crate::held`].
+    ProControl,
+    Control24,
     /// Any controller, message by message, from `controls`.
     Midi,
     /// Tablets and network mixers, address by address, from `osc`.
@@ -52,7 +60,7 @@ pub struct Profile {
     pub protocol: Protocol,
     /// Groups of strips, each with its own pair of ports.
     pub units: u8,
-    /// Strips of a unit. Only for `midi` and `osc`; the others have eight.
+    /// Strips of a unit. Only for `midi` and `osc`; the others are fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strips: Option<u8>,
     /// Which unit from the left has the master fader, transport and counter.
@@ -111,7 +119,7 @@ impl Profile {
             self.protocol == Protocol::Osc,
         );
         if self.strips.is_some() && !midi && !network {
-            return Err("this protocol has eight strips a unit".into());
+            return Err("this protocol has a fixed number of strips".into());
         }
         if (self.mmc || !self.controls.is_empty()) && !midi {
             return Err("controls and mmc need the midi protocol".into());
@@ -125,7 +133,11 @@ impl Profile {
         generic::check(&self.controls, self.width())
     }
     pub(crate) fn width(&self) -> usize {
-        self.strips.map_or(STRIPS, usize::from)
+        let fixed = match self.protocol {
+            Protocol::Control24 => 24,
+            _ => STRIPS,
+        };
+        self.strips.map_or(fixed, usize::from)
     }
     /// An empty profile for controls the user teaches with [`crate::Learn`].
     pub fn learned(name: &str, strips: u8) -> Self {
@@ -185,6 +197,15 @@ pub fn built_in() -> Vec<Profile> {
         .filter_map(|f| Profile::parse(f).ok())
         .collect()
 }
+/// Profiles that work with simulated ports only. They wait for the owner's
+/// decision about US patent 7,733,858, so the application must not offer them.
+pub fn held() -> Vec<Profile> {
+    HELD.iter().filter_map(|f| Profile::parse(f).ok()).collect()
+}
+const HELD: &[&str] = &[
+    include_str!("../profiles/digidesign-procontrol.toml"),
+    include_str!("../profiles/digidesign-control-24.toml"),
+];
 const FILES: &[&str] = &[
     include_str!("../profiles/mackie-control.toml"),
     include_str!("../profiles/hui.toml"),
@@ -209,6 +230,8 @@ const FILES: &[&str] = &[
     include_str!("../profiles/v-control-pro.toml"),
     include_str!("../profiles/digidesign-command-8.toml"),
     include_str!("../profiles/digidesign-command-8-midi.toml"),
+    include_str!("../profiles/digidesign-002.toml"),
+    include_str!("../profiles/digidesign-003.toml"),
     include_str!("../profiles/digidesign-003-midi.toml"),
     include_str!("../profiles/osc-tablet.toml"),
     include_str!("../profiles/behringer-x32-osc.toml"),
@@ -219,11 +242,11 @@ mod tests {
     use super::*;
     #[test]
     fn every_built_in_profile_reads_and_claims_nothing() {
-        for file in FILES {
+        for file in FILES.iter().chain(HELD) {
             Profile::parse(file).unwrap();
         }
-        let all = built_in();
-        assert_eq!(all.len(), FILES.len());
+        assert_eq!(built_in().len(), FILES.len());
+        let all = [built_in(), held()].concat();
         for p in &all {
             assert_eq!(p.status, Status::Unverified, "{}", p.name);
             assert!(!p.note.is_empty(), "{}", p.name);
@@ -231,7 +254,7 @@ mod tests {
             assert_eq!(all.iter().filter(|q| q.name == p.name).count(), 1);
         }
         let shipped = fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/profiles"));
-        assert_eq!(shipped.unwrap().count(), FILES.len());
+        assert_eq!(shipped.unwrap().count(), all.len());
     }
     #[test]
     fn remaps_survive_a_round_trip_and_mistakes_are_named() {
