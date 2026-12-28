@@ -28,8 +28,6 @@ pub(super) struct Editors {
     pub silent: bool,
     /// Sounding notes and when they began.
     pub ringing: Vec<(Playback, Instant)>,
-    /// The instrument track of the Edit window that was worked on last.
-    pub lane: Option<usize>,
     /// What a window asked of the whole session, for when it is back in the
     /// list and follows its tracks.
     pub pending: Option<Action>,
@@ -58,7 +56,6 @@ impl Editors {
         self.held = None;
         self.spot = None;
         self.mark = None;
-        self.lane = None;
         self.hush();
     }
     /// Where new material goes.
@@ -86,7 +83,6 @@ impl Editors {
         self.edit.let_go();
         self.held = None;
         self.spot = None;
-        self.lane = self.lane.as_ref().and_then(to);
     }
 }
 
@@ -185,6 +181,13 @@ impl Editor {
             played: false,
             ruled: None,
             hover: None,
+        }
+    }
+    /// The pencil only writes on tracks in view.
+    fn settle(&mut self) {
+        self.pencil.retain(|t| self.shown.contains(t));
+        if self.shown.len() == 1 {
+            self.pencil.clone_from(&self.shown);
         }
     }
     /// The same view in a window of its own.
@@ -395,6 +398,8 @@ impl Studio {
         });
     }
     fn midi_command(&mut self, ed: &mut Editor, act: Do) -> bool {
+        // The track list may have changed in this very frame.
+        ed.settle();
         let (tracks, pencil) = (list(&ed.shown), list(&ed.pencil));
         let keys = self.keys(ed);
         let reach = Reach {
@@ -422,10 +427,7 @@ impl Studio {
         let Some(doc) = &self.doc else { return };
         ed.shown
             .retain(|t| doc.tracks.get(*t).is_some_and(|t| t.midi.is_some()));
-        ed.pencil.retain(|t| ed.shown.contains(t));
-        if ed.shown.len() == 1 {
-            ed.pencil = ed.shown.clone();
-        }
+        ed.settle();
         // Lanes of hidden tracks come back with them.
         for lane in ed.lanes.iter_mut().filter(|l| !l.shown(&ed.shown)) {
             lane.cancel();
@@ -1007,7 +1009,7 @@ impl Studio {
             if stopped {
                 did.push(Did::Seek(range.start));
             }
-            ed.hand.span = (!range.is_empty()).then_some(range);
+            ed.hand.time(Some(range));
         }
         let back = self.obey(&mut ed.hand, Some(ed.id), did);
         for did in back {
@@ -1038,9 +1040,9 @@ impl Studio {
         };
         match did {
             LaneDid::Edit(edits) => {
-                let span = ed.hand.span.clone();
+                let time = (ed.hand.span.clone(), ed.hand.scope.clone());
                 self.obey(&mut ed.hand, Some(ed.id), vec![Did::Edit(edits)]);
-                ed.hand.span = span;
+                (ed.hand.span, ed.hand.scope) = time;
             }
             LaneDid::Seek(tick) => {
                 self.obey(&mut ed.hand, Some(ed.id), vec![Did::Seek(tick)]);
@@ -1049,7 +1051,6 @@ impl Studio {
                 let What::Values(track, kind, channel) = lane.what else {
                     return;
                 };
-                let span = ed.hand.span.clone();
                 let done = self.edit_midi(|doc| {
                     doc.set_controller(track, kind, channel, range, &points)?;
                     Ok(BTreeSet::new())
@@ -1057,7 +1058,6 @@ impl Studio {
                 if let Err(e) = done {
                     self.status = format!("Error · {e}");
                 }
-                ed.hand.span = span;
             }
             LaneDid::Point(at, to) => {
                 let What::Values(track, ..) = lane.what else {
@@ -1075,7 +1075,7 @@ impl Studio {
                 if let Some(doc) = &self.doc {
                     ed.hand.choose(doc, chosen);
                 }
-                ed.hand.span = span.filter(|s| !s.is_empty());
+                ed.hand.time(span);
             }
             LaneDid::Remove => {
                 ed.lanes.remove(n);
@@ -1733,7 +1733,7 @@ impl Studio {
             let shown = list(&ed.shown);
             let inside = roll::begun(doc, &self.score, &shown, &range);
             ed.hand.choose(doc, inside);
-            ed.hand.span = (!range.is_empty()).then_some(range);
+            ed.hand.time(Some(range));
             self.obey(&mut ed.hand, Some(ed.id), vec![Did::Seek(from)]);
             return;
         }
