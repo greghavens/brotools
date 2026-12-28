@@ -756,6 +756,21 @@ impl Session {
             for members in objects.into_values() {
                 let mut passes = BTreeMap::<u32, (u64, u64)>::new();
                 let mut full = 0;
+                // Crossfades only join passes next to each other. Clips with an
+                // audible ramp, by track and pass.
+                let mut ramps = BTreeMap::<(usize, u32), Vec<Clip>>::new();
+                for &at in &members {
+                    let clip = doc.clip(at)?;
+                    let pass = clip.props.groups.first().and_then(|g| g.pass);
+                    if let Some(pass) = pass.filter(|_| clip.lead() > 0 || clip.fades_out()) {
+                        let row = ramps.entry((at.0, pass.number)).or_default();
+                        row.push(clip.clone());
+                    }
+                }
+                let ramps_of = |t: usize, n: Option<u32>| {
+                    let row = n.and_then(|n| ramps.get(&(t, n)));
+                    row.into_iter().flatten()
+                };
                 for &at in &members {
                     let clip = doc.clip(at)?;
                     let Some(pass) = clip.props.groups.first().and_then(|g| g.pass) else {
@@ -766,10 +781,10 @@ impl Session {
                     // A group inside knows its length even where it is silent.
                     let mut part = clip.level(1);
                     // The lead-in of a crossfade goes when the loop does.
-                    let row = members.iter().filter(|m| m.0 == at.0);
-                    let mut row = row.map(|m| &doc.tracks[m.0].clips[m.1]);
-                    if row.any(|o| hands_over(o, clip)) {
-                        part.start = (part.start + clip.lead()).min(part.end);
+                    let lead = clip.lead();
+                    let mut before = ramps_of(at.0, pass.number.checked_sub(1));
+                    if lead > 0 && before.any(|o| hands_over(o, clip)) {
+                        part.start = (part.start + lead).min(part.end);
                     }
                     let row = passes.entry(pass.number).or_insert((part.start, part.end));
                     *row = (row.0.min(part.start), row.1.max(part.end));
@@ -782,7 +797,6 @@ impl Session {
                 let longest = passes.values().map(long).max().unwrap_or(0).min(full);
                 let kept = passes.iter().find(|(_, r)| long(r) >= longest);
                 let kept = kept.map_or(0, |(n, _)| *n);
-                let old = doc.tracks.clone();
                 for &(t, c) in &members {
                     let clip = &mut doc.tracks[t].clips[c];
                     let pass = clip.props.groups.remove(0).pass;
@@ -794,10 +808,13 @@ impl Session {
                         continue;
                     }
                     // Crossfades with the passes that go have nothing to join.
-                    let row = members.iter().filter(|m| m.0 == t);
-                    let row = row.map(|m| &old[t].clips[m.1]);
-                    let row = row.filter(|o| o.props.groups[0].pass != pass);
-                    for other in row.filter(|o| joined(o, &old[t].clips[c])) {
+                    let whole = clip.clone();
+                    if whole.lead() == 0 && !whole.fades_out() {
+                        continue;
+                    }
+                    let row = ramps_of(t, kept.checked_sub(1));
+                    let row = row.chain(ramps_of(t, kept.checked_add(1)));
+                    for other in row.filter(|o| joined(o, &whole)) {
                         release(clip, other)?;
                     }
                 }
