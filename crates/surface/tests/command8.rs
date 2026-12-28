@@ -81,16 +81,18 @@ fn the_same_number_means_different_things_in_each_bank() {
         strip(100, StripKey::Mute),
     ];
     assert_eq!(s.events(), keys);
-    // Number 5 is a touch, an unnamed button and QuickPunch.
+    // Number 5 is a touch, position C and QuickPunch.
     s.receive(0, &[0x90, 5, 0x41, 5, 0x4a, 5, 0x4e, 5, 0x0e], ms(2));
     let on = Target::Track(101);
-    let button = |down| Event::Button {
-        button: Button::QuickPunch,
-        down,
-    };
+    let button = |button, down| Event::Button { button, down };
     assert_eq!(
         s.events(),
-        [Event::Touch { on, held: true }, button(true), button(false)]
+        [
+            Event::Touch { on, held: true },
+            button(Button::SendC, true),
+            button(Button::QuickPunch, true),
+            button(Button::QuickPunch, false)
+        ]
     );
     // Fader 2 at 1023 and at 513, a knob both ways.
     s.receive(
