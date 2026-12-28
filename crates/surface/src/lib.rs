@@ -16,6 +16,7 @@ mod hui;
 mod mcu;
 mod midi;
 mod model;
+mod motor;
 mod osc;
 mod profile;
 mod surface;
