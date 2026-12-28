@@ -7,7 +7,7 @@ use std::sync::{
     Mutex,
     atomic::{
         AtomicUsize,
-        Ordering::{AcqRel, Acquire, Release},
+        Ordering::{Acquire, Release},
     },
 };
 
@@ -32,13 +32,14 @@ struct Run {
     until: u64,
     last: u64,
     settled: bool,
-    /// It began after a gap.
-    resumed: bool,
+    /// Frame of the gap it began after, zero for the first. Estimates may
+    /// have been spared since.
+    began: u64,
     /// Frame of the gap that ended it.
     gap: u64,
 }
 impl Run {
-    fn new(frame: u64, resumed: bool) -> Self {
+    fn new(frame: u64, began: u64) -> Self {
         Self {
             first: vec![],
             latest: vec![],
@@ -47,7 +48,7 @@ impl Run {
             until: frame,
             last: frame,
             settled: false,
-            resumed,
+            began,
             gap: u64::MAX,
         }
     }
@@ -86,8 +87,8 @@ impl Run {
     /// The first gap at or after `start`. One soon after it may have moved the
     /// take to this run.
     fn gap(&self, start: i64) -> u64 {
-        match self.resumed && self.from as i64 > start {
-            true => self.from,
+        match self.began > 0 && self.began as i64 > start {
+            true => self.began,
             false => self.gap,
         }
     }
@@ -114,7 +115,7 @@ fn choose(runs: &[Run], slack: u64, ends: impl Fn(i64) -> (i64, i64)) -> Option<
     let mut run = runs.first()?;
     for next in &runs[1..] {
         let (start, end) = ends(run.zero());
-        let gap = next.from as i64;
+        let gap = next.began as i64;
         if gap > start.saturating_add(slack as i64) || gap >= end {
             break;
         }
@@ -126,12 +127,16 @@ fn choose(runs: &[Run], slack: u64, ends: impl Fn(i64) -> (i64, i64)) -> Option<
 /// Estimates on their way from one stream's callback to whoever reads the
 /// clock. The callback never waits and never decides what they mean.
 struct Anchors {
-    /// Frame, nanoseconds, and the frame of a gap just before.
+    /// Frame, nanoseconds, and `missed` as it was then.
     slots: Box<[[AtomicU64; 3]]>,
     noted: AtomicUsize,
     read: AtomicUsize,
-    /// A gap the callback has yet to pass on.
+    /// The latest gap: its frame, then a count in the lowest 16 bits. It stays
+    /// here, so no reader can look while it is on its way.
     missed: AtomicU64,
+    /// `missed` as the callback last passed it on, and as last read.
+    told: AtomicU64,
+    known: AtomicU64,
 }
 impl Anchors {
     /// Holds eight seconds of the smallest usual callbacks.
@@ -141,62 +146,81 @@ impl Anchors {
             slots: (0..(rate / 2).max(1)).map(slot).collect(),
             noted: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
-            missed: AtomicU64::new(u64::MAX),
+            missed: AtomicU64::new(0),
+            told: AtomicU64::new(0),
+            known: AtomicU64::new(0),
         }
     }
     /// Each stream has one callback, so one writer.
     fn note(&self, frame: u64, nanos: i64) {
+        if let Some(next) = self.fill(frame, nanos) {
+            self.noted.store(next, Release);
+        }
+    }
+    fn fill(&self, frame: u64, nanos: i64) -> Option<usize> {
         let noted = self.noted.load(Relaxed);
         if noted - self.read.load(Acquire) >= self.slots.len() {
-            // An estimate can be spared. A gap waits for the next one.
-            return;
+            // An estimate can be spared. The next one tells of any gap.
+            return None;
         }
-        let gap = self.missed.swap(u64::MAX, AcqRel);
+        let missed = self.missed.load(Acquire);
         let slot = &self.slots[noted % self.slots.len()];
-        for (part, value) in slot.iter().zip([frame, nanos as u64, gap]) {
+        for (part, value) in slot.iter().zip([frame, nanos as u64, missed]) {
             part.store(value, Relaxed);
         }
-        self.noted.store(noted + 1, Release);
+        self.told.store(missed, Release);
+        Some(noted + 1)
     }
+    /// Each stream has one error callback, so one writer here too.
     fn miss(&self, frame: u64) {
         // Nothing is lost before the stream has begun.
-        if self.noted.load(Acquire) > 0 {
-            self.missed.fetch_min(frame, AcqRel);
+        if self.noted.load(Acquire) == 0 {
+            return;
         }
+        let last = self.missed.load(Relaxed);
+        // Of several before the next estimate, the first ends the run.
+        let waits = last != self.told.load(Acquire);
+        let frame = if waits { last >> 16 } else { frame };
+        let count = (last as u16).wrapping_add(1);
+        self.missed.store(frame << 16 | u64::from(count), Release);
     }
     /// One reader at a time, which `Clock::view` sees to.
     fn drain(&self, runs: &mut Vec<Run>, window: u64) {
         // In this order a gap is seen here, in its slot, or both.
-        let pending = self.missed.load(Acquire);
+        let missed = self.missed.load(Acquire);
         let noted = self.noted.load(Acquire);
-        self.take(runs, window, pending, noted);
+        self.take(runs, window, missed, noted);
     }
-    fn take(&self, runs: &mut Vec<Run>, window: u64, mut pending: u64, noted: usize) {
+    fn take(&self, runs: &mut Vec<Run>, window: u64, missed: u64, noted: usize) {
+        let mut known = self.known.load(Relaxed);
         for n in self.read.load(Relaxed)..noted {
             let slot = &self.slots[n % self.slots.len()];
-            let [frame, nanos, gap] = [0, 1, 2].map(|i| slot[i].load(Relaxed));
-            if gap == pending {
-                pending = u64::MAX;
-            }
-            if gap != u64::MAX
+            let [frame, nanos, stamp] = [0, 1, 2].map(|i| slot[i].load(Relaxed));
+            let mut began = 0;
+            if stamp != known
                 && let Some(run) = runs.last_mut()
             {
-                run.gap = gap;
+                began = (stamp >> 16).max(run.last);
+                run.gap = run.gap.min(began);
                 run.settled = true;
             }
-            if gap != u64::MAX || runs.is_empty() {
+            if stamp != known || runs.is_empty() {
                 if runs.len() == MOST {
                     runs.pop();
                 }
-                runs.push(Run::new(frame, gap != u64::MAX));
+                runs.push(Run::new(frame, began));
             }
+            known = stamp;
             if let Some(run) = runs.last_mut() {
                 run.note(frame, nanos as i64, window);
             }
         }
         self.read.store(noted, Release);
-        if let Some(run) = runs.last_mut() {
-            run.gap = run.gap.min(pending);
+        self.known.store(known, Relaxed);
+        // The counts tell whether a slot read just now was newer.
+        let waits = (missed as u16).wrapping_sub(known as u16) as i16 > 0;
+        if waits && let Some(run) = runs.last_mut() {
+            run.gap = run.gap.min((missed >> 16).max(run.last));
         }
     }
 }
@@ -431,7 +455,7 @@ impl<'a> View<'a> {
                 let ran = at + (lost as f64 - zero - at * period) / (period + slope);
                 // What came before the last gap was all heard. Nothing says
                 // when what follows one without an estimate would be.
-                ran.max(last.from as f64).min(last.gap as f64)
+                ran.max(last.began as f64).min(last.gap as f64)
             });
             heard = heard
                 .min(clock.played.load(Acquire))
@@ -880,22 +904,55 @@ mod tests {
     fn a_gap_on_its_way_to_the_queue_stays_in_view() {
         let anchors = Anchors::new(48000);
         let mut runs = vec![];
+        let gaps = |runs: &[Run]| runs.iter().map(|r| r.gap).collect::<Vec<_>>();
         anchors.note(0, 0);
         anchors.miss(480);
-        // The callback resumes between the two looks of a reader.
-        let (pending, noted) = (anchors.missed.load(Acquire), anchors.noted.load(Acquire));
-        anchors.note(480, 0);
-        anchors.take(&mut runs, 96_000, pending, noted);
-        let gaps = |runs: &[Run]| runs.iter().map(|r| r.gap).collect::<Vec<_>>();
+        // The first reader comes while the callback is adding the next block.
+        let next = anchors.fill(480, 0).unwrap();
+        anchors.drain(&mut runs, 96_000);
         assert_eq!(gaps(&runs), [480]);
+        anchors.noted.store(next, Release);
         anchors.drain(&mut runs, 96_000);
         assert_eq!(gaps(&runs), [480, u64::MAX]);
-        // Seen both waiting and in its slot, it still counts once.
-        anchors.miss(960);
-        let pending = anchors.missed.load(Acquire);
-        anchors.note(960, 0);
-        anchors.take(&mut runs, 96_000, pending, anchors.noted.load(Acquire));
-        assert_eq!(gaps(&runs), [480, 960, u64::MAX]);
+        // The callback resumes between the two looks of a reader, which then
+        // sees the gap waiting, in its slot, or both.
+        for (n, after) in [(960, false), (1440, true)] {
+            anchors.miss(n);
+            let mut noted = anchors.noted.load(Acquire);
+            let missed = anchors.missed.load(Acquire);
+            anchors.note(n, 0);
+            if after {
+                noted = anchors.noted.load(Acquire);
+            }
+            anchors.take(&mut runs, 96_000, missed, noted);
+            assert!(gaps(&runs).contains(&n));
+            anchors.drain(&mut runs, 96_000);
+            assert_eq!(runs.last().unwrap().gap, u64::MAX);
+        }
+        assert_eq!(gaps(&runs), [480, 960, 1440, u64::MAX]);
+        // Of two gaps before the next block, the first one counts, once.
+        anchors.miss(1920);
+        anchors.miss(1930);
+        anchors.drain(&mut runs, 96_000);
+        anchors.note(1920, 0);
+        anchors.drain(&mut runs, 96_000);
+        assert_eq!(gaps(&runs), [480, 960, 1440, 1920, u64::MAX]);
+    }
+    #[test]
+    fn a_spared_estimate_after_a_gap_leaves_it_in_place() {
+        let clock = Clock::new(48000, 0, false);
+        let at = |frames: u64| clock.base + Duration::from_secs_f64(frames as f64 / 48000.);
+        let ahead = Duration::from_secs_f64(32. / 48000.);
+        for n in 0..24_000 {
+            clock.playing(16, at(n * 16), ahead);
+        }
+        clock.missed_output();
+        clock.playing(16, at(388_800), ahead);
+        clock.follow();
+        clock.playing(16, at(388_816), ahead);
+        clock.lose(at(388_824));
+        assert_eq!(clock.span(), 384_000);
+        assert!(clock.cut(384_016));
     }
     #[test]
     fn a_loss_after_a_full_queue_ends_at_the_gap() {
