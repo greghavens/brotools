@@ -1093,3 +1093,27 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn an_input_that_is_only_heard_sounds_from_the_first_block() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, mut player) = backing(dir.path(), 48000, 100)?;
+    player.seek(100);
+    let mut rig = Rig::new(8, 48000, 64);
+    let armed = arm(dir.path(), &[Inputs::Mono(5)]);
+    let also = [Listen {
+        track: 9,
+        inputs: Inputs::Mono(6),
+        gains: [[1.; 2], [0.; 2]],
+    }];
+    let (take, mut capture, mut renderer) = duplex(&armed, &also, &rig, player, 100, None)?;
+    // Nobody sets a level in between.
+    let blocks = (0..4).map(|_| rig.step(&mut capture, Some(&mut renderer)));
+    assert!(blocks.flatten().any(|x| x != 0.));
+    assert!(take.levels().unwrap().take(1)[1][0] > 0.);
+    assert!(take.reaches(Inputs::Mono(7)) && !take.reaches(Inputs::Stereo(0, 8)));
+    for _ in 0..20 {
+        rig.step(&mut capture, Some(&mut renderer));
+    }
+    assert_eq!(takes(take.finish()).len(), 1);
+    Ok(())
+}
