@@ -216,8 +216,11 @@ impl Studio {
         }
     }
 
-    /// Names were typed that no clip has yet.
+    /// Names were typed that no clip has yet, or an edit waits for leave.
     pub(super) fn renaming(&self) -> bool {
+        if matches!(self.editing.dialog, Some(Dialog::Locked(_))) {
+            return true;
+        }
         let Some(Dialog::Rename { left, named }) = &self.editing.dialog else {
             return false;
         };
