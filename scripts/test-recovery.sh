@@ -17,9 +17,9 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
   "$1" studio "$2/original.brotools" &
   pid=$!
   trap "kill $pid 2>/dev/null || true" EXIT
-  timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus
-  sleep 1
-  xdotool mousemove 586 310 sleep .25 click 1
+  timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus windowmove 0 0 windowsize 1300 800
+  sleep 2
+  xdotool mousemove 822 262 sleep .25 click 1
   sleep .35
   xdotool key --delay 55 b
   shopt -s nullglob
@@ -35,12 +35,12 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
   "$1" studio "${files[0]}" &
   pid=$!
   trap "kill $pid 2>/dev/null || true" EXIT
-  timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus
-  sleep 1
+  timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus windowmove 0 0 windowsize 1300 800
+  sleep 2
   python3 tools/request_close_x11.py "$(xdotool getwindowfocus)"
   sleep .6
   kill -0 "$pid"
-  xdotool mousemove 660 404 sleep .25 click 1
+  xdotool mousemove 675 420 sleep .25 click 1
   timeout 8 tail --pid="$pid" -f /dev/null
   wait "$pid"
   trap - EXIT
