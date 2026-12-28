@@ -102,37 +102,7 @@ impl Studio {
                 });
                 later(ui, &["Clip", "Waveforms", "Transport"]);
             });
-            ui.menu_button("Track", |ui| {
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("New…").shortcut_text("Ctrl+Shift+N"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.new_tracks();
-                }
-                if ui.button("New Instrument Track").clicked() {
-                    ui.close();
-                    if let Err(e) = self.add_midi(None) {
-                        self.status = format!("Error · {e}");
-                    }
-                }
-                later(ui, &["Group…", "Duplicate…", "Split Into Mono"]);
-                later(ui, &["Make Inactive", "Delete…", "Freeze", "Commit…"]);
-                later(ui, &["Bounce…"]);
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.scroll_to_track();
-                }
-            });
+            ui.menu_button("Track", |ui| self.track_menu(ui));
             ui.menu_button("Clip", |ui| self.clip_menu(ui));
             ui.menu_button("Event", |ui| {
                 if ui
