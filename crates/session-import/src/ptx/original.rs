@@ -41,20 +41,28 @@ pub struct Moved {
     pub reopened: Session,
     /// Folders before and after, unless the session stayed in its folder.
     away: Option<(PathBuf, PathBuf)>,
-    copies: BTreeMap<PathBuf, PathBuf>,
+    copies: Copied,
 }
+/// Where each recording went, and its identity.
+type Copied = BTreeMap<PathBuf, (PathBuf, String)>;
 impl Moved {
     pub fn left_folder(&self) -> bool {
         self.away.is_some()
     }
     /// Whether a path that the session used before still leads to the same
     /// recording.
-    pub fn keeps(&self, media: &Path) -> bool {
+    pub fn keeps(&self, media: &Path, sha256: Option<&str>) -> bool {
         let Some((old, new)) = &self.away else {
             return true;
         };
-        let from = old.join(media).canonicalize();
-        media.is_absolute() || from.is_ok_and(|f| self.copies.get(&f) == Some(&new.join(media)))
+        if media.is_absolute() {
+            return true;
+        }
+        let Ok(from) = old.join(media).canonicalize() else {
+            return false;
+        };
+        let copy = self.copies.get(&from);
+        copy.is_some_and(|(to, is)| *to == new.join(media) && sha256 == Some(is))
     }
 }
 #[derive(Clone)]
@@ -81,6 +89,9 @@ struct Note {
     project: PathBuf,
     opened: String,
     disk: Option<String>,
+    /// The session that the file was written from.
+    #[serde(default)]
+    last: Option<Session>,
 }
 
 fn folder(path: &Path) -> &Path {
@@ -99,10 +110,8 @@ fn publish(path: &Path, write: impl FnOnce(&mut NamedTempFile) -> Result<()>) ->
 }
 
 impl Copies {
-    /// Copies what is not there yet. Whatever ends up at its place has to be
-    /// the planned recording. Returns where each file went.
-    fn carry_out(&self, home: &Path) -> Result<BTreeMap<PathBuf, PathBuf>> {
-        let mut out = BTreeMap::new();
+    /// Copies what is not there yet.
+    pub(super) fn carry_out(&self, home: &Path) -> Result<()> {
         for Recording { from, to, sha256 } in &self.files {
             if !to.starts_with(home) {
                 return Err("the copies were planned for another folder".into());
@@ -119,11 +128,24 @@ impl Copies {
                     }
                 })?;
             }
-            if file_sha256(to)? != *sha256 {
-                let name = to.display();
-                return Err(format!("{name} is not the recording of this session").into());
+        }
+        Ok(())
+    }
+    /// Looks the recordings up the way opening the new file will. Each name has
+    /// to lead to the planned one. Returns where each file went.
+    pub(super) fn confirm(&self, home: &Path) -> Result<Copied> {
+        let there = local_audio(home)?;
+        let mut out = Copied::new();
+        for Recording { from, to, sha256 } in &self.files {
+            let name = to.file_name().unwrap_or_default().to_string_lossy();
+            let found = there.get(&name.to_lowercase());
+            if found.map(Vec::as_slice) != Some(std::slice::from_ref(to))
+                || file_sha256(to)? != *sha256
+            {
+                let to = to.display();
+                return Err(format!("{to} is not the recording of this session").into());
             }
-            out.insert(from.clone(), to.clone());
+            out.insert(from.clone(), (to.clone(), sha256.clone()));
         }
         Ok(out)
     }
@@ -213,21 +235,24 @@ impl Original {
             ..
         } = out;
         let mut away = None;
-        let mut copies = BTreeMap::new();
+        let mut copies = Copied::new();
         let mut audio = self.audio.clone();
         if !self.stays(&home) {
-            copies = plan.carry_out(&home)?;
+            plan.carry_out(&home)?;
+            copies = plan.confirm(&home)?;
             away = Some((folder(&self.project).canonicalize()?, home.clone()));
             for session in [&mut session, &mut reopened, &mut parted] {
                 *session = session.rebase(&self.project, &project)?;
                 let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
                 for (media, _) in clips.flat_map(|c| c.files_mut()) {
-                    if let Some(copy) = copies.get(&home.join(&*media)) {
+                    if let Some((copy, _)) = copies.get(&home.join(&*media)) {
                         *media = copy.strip_prefix(&home).unwrap_or(copy).to_owned();
                     }
                 }
             }
             audio = None;
+            // Copying took a while, and so did this.
+            plan.confirm(&home)?;
         }
         publish(path, |f| Ok(f.write_all(&bytes)?))?;
         let original = Self {
@@ -325,6 +350,7 @@ impl Original {
             project: std::path::absolute(&self.project)?,
             opened: sha256(&self.raw),
             disk: self.disk.as_ref().map(|d| sha256(d)),
+            last: self.last.as_deref().cloned(),
         };
         publish(&note, |f| Ok(serde_json::to_writer_pretty(f, &about)?))?;
         Ok(vec![document, note])
@@ -348,8 +374,8 @@ impl Original {
         Ok(Some(Self {
             path: about.path,
             raw: Arc::new(raw),
+            last: about.last.filter(|_| disk.is_some()).map(Arc::new),
             disk,
-            last: None,
             audio: about.audio,
             project: about.project,
         }))
