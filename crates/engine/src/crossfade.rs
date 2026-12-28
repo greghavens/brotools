@@ -22,7 +22,7 @@ impl FadeShape {
     }
 }
 
-fn edge(clip: &mut Clip, incoming: bool, length: u64, shape: FadeShape) -> Result<()> {
+pub(super) fn edge(clip: &mut Clip, incoming: bool, length: u64, shape: FadeShape) -> Result<()> {
     let first = clip.offset;
     let end = first
         .checked_add(clip.frames)
@@ -104,6 +104,8 @@ impl Track {
                     "overlap touches a continuous split. Edit the split envelopes manually".into(),
                 );
             }
+            a.editable()?;
+            b.editable()?;
             touched.extend([left, right]);
             edge(&mut staged[left], false, end - next, shape)?;
             edge(&mut staged[right], true, end - next, shape)?;
