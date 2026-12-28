@@ -23,7 +23,7 @@ install -m644 packaging/macos/Info.plist "$bundle/Info.plist"
 plutil -replace CFBundleShortVersionString -string "${version%%[-+]*}" "$bundle/Info.plist"
 plutil -replace CFBundleVersion -string "${version%%[-+]*}" "$bundle/Info.plist"
 install -m644 LICENSE "$bundle/Resources/LICENSE"
-scripts/notices.sh "$bundle/Resources/Third-party licenses.txt" "${targets[@]}"
+scripts/notices.sh "$bundle/Resources" "${targets[@]}"
 icons=$(mktemp -d)/brotools.iconset
 mkdir "$icons"
 for size in 16 32 128 256 512; do
