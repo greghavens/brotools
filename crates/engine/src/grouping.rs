@@ -247,7 +247,7 @@ impl Session {
                     _ => Ok(()),
                 }
             })?;
-            doc.check_tracks()
+            doc.check_mix()
         })
     }
     pub fn delete_groups(&mut self, ids: &BTreeSet<u8>, coalesce: bool) -> Result<()> {
@@ -544,7 +544,7 @@ impl Session {
                 master.ok_or("choose a VCA master track")?.group = group;
                 Ok(())
             })?;
-            doc.check_tracks()
+            doc.check_mix()
         })
     }
     /// Write the level, automation and mute of a master into its members, and
@@ -612,19 +612,25 @@ impl Session {
         }
         let mut made = automation::Products::default();
         for (track, own) in self.tracks.iter_mut().zip(&own) {
-            track.mute |= own.iter().any(|&m| before.tracks[m].mute);
             before.apply(track, own, &mut made)?;
         }
-        // A master can also pass on the mute of a folder it is in.
-        let open = |doc: &Self, i| before.is_muted(i) && !doc.is_muted(i);
-        for top in [true, false] {
-            let all = (0..self.tracks.len()).filter(|&i| reset != Some(i) && open(self, i));
-            let all = all.collect::<BTreeSet<_>>();
-            for &i in &all {
-                if !top || !self.mutes(i).iter().any(|n| all.contains(n)) {
-                    self.tracks[i].mute = true;
-                }
-            }
+        // Mutes also come from the folders that masters are in.
+        let quiet = |doc: &Self, i| &before.muters(i) - &doc.muters(i);
+        let mut quiet = (0..lost.len()).map(|i| quiet(self, i)).collect::<Vec<_>>();
+        if let Some(i) = reset {
+            quiet[i].clear();
+        }
+        let own = quiet.iter().enumerate().filter(|(i, own)| {
+            let passed = self.mutes(*i).into_iter().flat_map(|n| &quiet[n]);
+            !own.is_subset(&passed.copied().collect())
+        });
+        let own = own.map(|(i, _)| i).collect::<Vec<_>>();
+        for i in own {
+            self.tracks[i].mute = true;
+        }
+        // Masters and folders around each other pass everything in a ring.
+        for (i, quiet) in quiet.iter().enumerate() {
+            self.tracks[i].mute |= !quiet.is_empty() && !self.is_muted(i);
         }
         Ok(())
     }
