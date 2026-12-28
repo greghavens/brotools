@@ -82,6 +82,8 @@ pub(super) struct Strip {
     pub kind: Kind,
     pub name: String,
     pub active: bool,
+    /// One channel wide.
+    pub mono: bool,
     pub input: Option<Id>,
     pub inserts: Vec<Slot>,
     pub main: Option<Feed>,
@@ -186,6 +188,7 @@ fn strip(c: &Container, block: &Block, name: String, id: Id, budget: &mut usize)
         kind,
         name,
         active: true,
+        mono: false,
         input: None,
         inserts: vec![],
         main: None,
@@ -207,7 +210,7 @@ fn strip(c: &Container, block: &Block, name: String, id: Id, budget: &mut usize)
     }
     let rack = body.only(0x2627)?;
     let mut r = c.between(title, rack)?;
-    r.skip(1)?;
+    out.mono = r.u8()? == 0;
     let input = r.u16()?;
     out.active = r.u8()? != 0;
     for slot in rack.of(0x2616) {
