@@ -494,11 +494,12 @@ impl Session {
             let count = doc.tracks.len();
             let mut anchors = Vec::new();
             let mut silent = Vec::new();
+            let mut turns = Vec::new();
             for unit in &units {
                 let first = *unit.first().ok_or("select a track first")?;
                 let near = if what.after_last { last } else { first };
                 let near = doc.sides(near).last().copied().unwrap_or(near);
-                for _ in 0..what.copies {
+                for turn in 0..what.copies {
                     let mut made = doc.copy_unit(unit, what, &mut names, &mut lanes)?;
                     for (track, &i) in made.iter_mut().zip(unit) {
                         let inside = doc.folder_chain(i).unwrap_or_default();
@@ -514,10 +515,19 @@ impl Session {
                         silent.push((first + n, by.map(new).collect::<BTreeSet<_>>()));
                     }
                     anchors.extend(made.iter().map(|_| near));
+                    turns.extend(made.iter().map(|_| turn));
                     // The next copy numbers its groups past these.
                     doc.tracks.extend(made);
                 }
             }
+            // Clip groups go across tracks, so each round of copies has its own.
+            let mut made = doc.tracks.split_off(count);
+            let mut numbers = groups::Numbers::new(doc);
+            for turn in 0..what.copies {
+                let round = made.iter_mut().zip(&turns).filter(|(_, t)| **t == turn);
+                numbers.renew(round.flat_map(|(t, _)| &mut t.clips))?;
+            }
+            doc.tracks.append(&mut made);
             for (n, by) in silent {
                 if !by.is_subset(&doc.muters(n)) {
                     doc.tracks[n].mute = true;
@@ -633,7 +643,6 @@ impl Session {
                 }
             }
         }
-        self.renew_groups(out.iter_mut().flat_map(|t| &mut t.clips))?;
         Ok(out)
     }
 
@@ -717,11 +726,13 @@ impl Session {
                     t.take = None;
                     t.origin = None;
                 }
-                doc.renew_groups(made.iter_mut().flat_map(|t| &mut t.clips))?;
                 anchors.extend([sides.last().copied().unwrap_or(i); 2]);
                 doc.tracks.extend(made);
                 done.extend(sides);
             }
+            let mut made = doc.tracks.split_off(count);
+            doc.renew_groups(made.iter_mut().flat_map(|t| &mut t.clips))?;
+            doc.tracks.append(&mut made);
             let new = doc.weave(count, &anchors);
             doc.check_mix()?;
             Ok(new)
