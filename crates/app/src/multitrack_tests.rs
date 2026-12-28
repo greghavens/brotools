@@ -5,7 +5,7 @@ use cpal::{ErrorKind, I24, OutputStreamTimestamp, StreamInstant};
 const RATES: [u32; 6] = [44100, 48000, 88200, 96000, 176400, 192000];
 
 /// Names its channel and frame, exactly, for up to 64 channels.
-fn signal(channel: usize, frame: usize) -> f32 {
+pub(crate) fn signal(channel: usize, frame: usize) -> f32 {
     (channel * 4096 + frame % 4096) as f32 / 262_144.
 }
 fn block(channels: usize, frames: std::ops::Range<usize>) -> Vec<f32> {
@@ -31,6 +31,11 @@ fn check(path: &Path, inputs: Inputs, frames: std::ops::Range<usize>) {
     let wanted = frames.flat_map(|n| list.iter().map(move |c| signal(usize::from(*c), n)));
     assert!(samples(path).into_iter().eq(wanted), "{inputs:?}");
 }
+impl Multitrack {
+    pub(crate) fn unplug(&self) {
+        self.shared.fault(ErrorKind::DeviceNotAvailable);
+    }
+}
 fn takes(done: Finished) -> Vec<TrackTake> {
     assert_eq!(done.errors, []);
     done.takes
@@ -40,7 +45,7 @@ fn push(capture: &mut Capture, data: &[f32]) {
 }
 
 /// An interface whose first two outputs are cabled to its first two inputs.
-struct Rig {
+pub(crate) struct Rig {
     channels: usize,
     /// Picked output, cabled with its neighbour.
     first: usize,
@@ -53,7 +58,7 @@ struct Rig {
     cable: Vec<[f32; 2]>,
 }
 impl Rig {
-    fn new(channels: usize, rate: u32, block: usize) -> Self {
+    pub(crate) fn new(channels: usize, rate: u32, block: usize) -> Self {
         Self {
             channels,
             first: 0,
@@ -68,7 +73,11 @@ impl Rig {
     fn time(&self, frames: usize) -> Duration {
         Duration::from_secs_f64(frames as f64 / f64::from(self.rate))
     }
-    fn step(&mut self, capture: &mut Capture, renderer: Option<&mut Renderer>) -> Vec<f32> {
+    pub(crate) fn step(
+        &mut self,
+        capture: &mut Capture,
+        renderer: Option<&mut Renderer>,
+    ) -> Vec<f32> {
         let (from, to) = (self.now, self.now + self.block);
         let mut out = vec![0.; self.block * self.channels];
         if let Some(renderer) = renderer {
@@ -97,7 +106,7 @@ impl Rig {
 }
 
 /// A session with one stereo recording, and a player for it.
-fn backing(dir: &Path, rate: u32, frames: usize) -> Result<(Vec<[f32; 2]>, Player)> {
+pub(crate) fn backing(dir: &Path, rate: u32, frames: usize) -> Result<(Vec<[f32; 2]>, Player)> {
     let path = dir.join("Backing.wav");
     let spec = hound::WavSpec {
         channels: 2,
@@ -121,7 +130,7 @@ fn backing(dir: &Path, rate: u32, frames: usize) -> Result<(Vec<[f32; 2]>, Playe
     let player = Session::stems(&project, &[path])?.prepare(&project)?;
     Ok((audio, player))
 }
-fn duplex(
+pub(crate) fn duplex(
     armed: &[Armed],
     rig: &Rig,
     mut player: Player,
