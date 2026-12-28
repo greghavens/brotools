@@ -1,5 +1,6 @@
 //! Edits of a stretch of time across several tracks.
 use super::*;
+use groups::Numbers;
 use std::{collections::BTreeSet, ops::Range};
 
 impl Session {
@@ -32,7 +33,7 @@ impl Session {
         range: Range<u64>,
         close: bool,
     ) -> Result<bool> {
-        self.replace(tracks, &range, |clips| {
+        self.replace(tracks, &range, |clips, numbers| {
             let mut kept = clips.to_vec();
             let hit = clips.iter().any(|c| c.overlaps(&range));
             let later = close && clips.iter().any(|c| c.start >= range.end);
@@ -40,7 +41,7 @@ impl Session {
                 return Ok(kept);
             }
             for at in [range.start, range.end] {
-                cut(&mut kept, at, close)?;
+                cut(&mut kept, at, close, numbers)?;
             }
             let gone = |c: &Clip| range.start <= c.start && c.start < range.end;
             for clip in kept.iter().filter(|c| gone(c)) {
@@ -57,10 +58,10 @@ impl Session {
     /// Cut clips, clip groups and loops at both ends of the range without
     /// moving anything.
     pub fn separate_range(&mut self, tracks: &BTreeSet<usize>, range: Range<u64>) -> Result<bool> {
-        self.replace(tracks, &range, |clips| {
+        self.replace(tracks, &range, |clips, numbers| {
             let mut kept = clips.to_vec();
             for at in [range.start, range.end] {
-                cut(&mut kept, at, true)?;
+                cut(&mut kept, at, true, numbers)?;
             }
             Ok(kept)
         })
@@ -73,9 +74,9 @@ impl Session {
         frames: u64,
     ) -> Result<bool> {
         let end = at.checked_add(frames).ok_or("no time left to insert")?;
-        self.replace(tracks, &(at..end), |clips| {
+        self.replace(tracks, &(at..end), |clips, numbers| {
             let mut kept = clips.to_vec();
-            cut(&mut kept, at, true)?;
+            cut(&mut kept, at, true, numbers)?;
             if shove(&mut kept, at, |start| start.checked_add(frames))? < end {
                 return Err(NO_ROOM.into());
             }
@@ -99,16 +100,17 @@ impl Session {
         &mut self,
         tracks: &BTreeSet<usize>,
         range: &Range<u64>,
-        edit: impl Fn(&[Clip]) -> Result<Vec<Clip>>,
+        edit: impl Fn(&[Clip], &mut Numbers) -> Result<Vec<Clip>>,
     ) -> Result<bool> {
         if range.is_empty() {
             return Err("select a range first".into());
         }
         // Staged, so that a refused clip leaves every track as it was.
         let mut staged = Vec::new();
-        for &i in tracks {
-            let track = self.tracks.get(i).ok_or("unknown track")?;
-            let clips = edit(&track.clips)?;
+        let mut numbers = Numbers::new(self);
+        for i in self.linked(tracks.iter().copied()) {
+            let track = &self.tracks[i];
+            let clips = edit(&track.clips, &mut numbers)?;
             if clips != track.clips {
                 staged.push((i, clips));
             }
@@ -123,7 +125,7 @@ impl Session {
 
 /// Cut every clip of a track that plays across this position, and the groups
 /// around them. `loops` says whether loops end there too.
-pub(super) fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool) -> Result<()> {
+fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool, numbers: &mut Numbers) -> Result<()> {
     if clips.iter().any(|c| c.holds(at)) {
         let mut parts = Vec::with_capacity(clips.len() + 1);
         for clip in clips.drain(..) {
@@ -137,14 +139,18 @@ pub(super) fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool) -> Result<()> {
         }
         *clips = parts;
     }
-    groups::part_groups(clips, at, loops)
+    groups::part_groups(clips, at, loops, numbers)
+}
+/// Start of the first locked clip from this position on.
+pub(super) fn stop(clips: &[Clip], from: u64) -> u64 {
+    let locked = clips.iter().filter(|c| c.start >= from && c.fixed());
+    locked.map(|c| c.start).min().unwrap_or(u64::MAX)
 }
 const NO_ROOM: &str = "a locked clip leaves no room here";
 /// Move the clips from this position on. The first locked one holds itself and
 /// everything behind it in place. Returns where that is.
 pub(super) fn shove(clips: &mut [Clip], from: u64, to: impl Fn(u64) -> Option<u64>) -> Result<u64> {
-    let locked = clips.iter().filter(|c| c.start >= from && c.fixed());
-    let stop = locked.map(|c| c.start).min().unwrap_or(u64::MAX);
+    let stop = stop(clips, from);
     for clip in clips.iter_mut() {
         if clip.start >= from && clip.start < stop {
             let was = clip.start;
