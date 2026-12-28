@@ -9,8 +9,9 @@ use window::plate;
 
 /// The strip with the track, the settings and the switches.
 const HEADER: egui::Vec2 = vec2(453., 84.);
-/// A face taller than this scrolls.
-const TALLEST: f32 = 640.;
+/// A face taller than this scrolls. With the header it still fits a screen of
+/// 900 points.
+const TALLEST: f32 = 740.;
 
 /// The open plug-in windows. One of them is the target, whose place the next
 /// plug-in takes.
@@ -1325,13 +1326,13 @@ mod tests {
     #[test]
     fn nothing_in_a_plug_in_window_is_cut_off() -> Result<()> {
         for s in CATALOG {
+            let high = Face::new(s).size.y;
+            assert!(high <= TALLEST, "{} is {high} high", s.id);
             let mut desk = Desk::new(&[s.id])?;
             for (words, place, clip) in desk.texts() {
                 let place = place.shrink(1.5);
-                // Panels that scroll show the rest when they are moved.
-                let scrolls = Face::new(s).size.y > TALLEST;
                 assert!(
-                    clip.contains_rect(place) || scrolls || words.is_empty(),
+                    clip.contains_rect(place) || words.is_empty(),
                     "{}: {words} at {place:?} in {clip:?}",
                     s.id
                 );
