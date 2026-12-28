@@ -3,7 +3,7 @@
 set -euo pipefail
 work=$(mktemp -d)
 export XDG_STATE_HOME="$work/state"
-trap 'rm -rf -- "$work"' EXIT
+trap 'echo "Kept test files in $work"' EXIT
 PYTHONPATH="tools${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'from validate_midi import fixture;import sys;fixture(sys.argv[1],1)' "$work/input.mid"
 target/release/brotools import-midi "$work/notes.brotools" "$work/input.mid" 48000
 env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x800x24' bash -eu -c '
