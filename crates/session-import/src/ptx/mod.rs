@@ -750,6 +750,7 @@ fn ramp(clip: &mut Clip, length: u64, incoming: bool) -> bool {
 
 fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
     Track {
+        props: Default::default(),
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
@@ -1133,6 +1134,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         )));
     }
     let mut session = Session {
+        grouping: Default::default(),
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,
