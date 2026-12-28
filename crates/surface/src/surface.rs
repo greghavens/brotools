@@ -3,6 +3,7 @@ use crate::{
     Button, Event, Profile, State, StripKey, Target, Wheel,
     codec::{self, Codec, Face, Input, Io, MASTER, Sent, Slot, StripFace},
     model::Pot,
+    motor::{Motor, Pickup},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,40 +14,6 @@ use std::{
 /// this long.
 const REST: Duration = Duration::from_millis(500);
 const FADERS: usize = MASTER + 1;
-/// A motor reports its own travel for this long after an order.
-const TRAVEL: Duration = Duration::from_millis(300);
-/// An echo of the position just sent can take this long.
-const ECHO: Duration = Duration::from_secs(1);
-/// A little over half a step of a seven-bit control.
-const NEAR: f32 = 0.6 / 127.;
-
-/// Soft takeover. A control without a motor waits until it meets the value.
-#[derive(Clone, Copy, Default)]
-struct Pickup {
-    /// Where the control stands.
-    last: Option<f32>,
-    caught: Option<(Target, Duration)>,
-}
-impl Pickup {
-    fn accept(&mut self, on: Target, at: f32, goal: f32, now: Duration) -> bool {
-        let met = self.caught.is_some_and(|(t, _)| t == on)
-            || (at - goal).abs() <= 2. * NEAR
-            || self.last.is_some_and(|l| (l - goal) * (at - goal) <= 0.);
-        self.last = Some(at);
-        self.caught = met.then_some((on, now));
-        met
-    }
-    /// Lets go once the value has gone elsewhere without the control.
-    fn review(&mut self, on: Option<Target>, goal: f32, now: Duration) {
-        let away = self.last.is_none_or(|l| (l - goal).abs() > 2. * NEAR);
-        self.caught = self
-            .caught
-            .filter(|(t, at)| Some(*t) == on && !(away && now.saturating_sub(*at) >= REST));
-    }
-}
-
-/// The last order to a fader: from, to and when.
-type Order = (f32, f32, Duration);
 
 #[derive(Clone, Copy, Default)]
 struct Hand {
@@ -64,9 +31,11 @@ struct Unit {
     out: Vec<u8>,
     up: bool,
     hands: [Hand; FADERS],
-    faders: [Pickup; FADERS],
-    knobs: [Pickup; FADERS],
-    orders: [Option<Order>; FADERS],
+    faders: Vec<Motor>,
+    knobs: Vec<Motor>,
+    /// The same controls where they have no motor.
+    loose: [Pickup; FADERS],
+    loose_knobs: [Pickup; FADERS],
     turned: [Option<Duration>; FADERS],
     /// Buttons that are down, by their own names.
     down: BTreeSet<Button>,
@@ -109,9 +78,10 @@ impl Surface {
             out: vec![],
             up: false,
             hands: [Hand::default(); FADERS],
-            faders: [Pickup::default(); FADERS],
-            knobs: [Pickup::default(); FADERS],
-            orders: [None; FADERS],
+            faders: vec![Motor::default(); FADERS],
+            knobs: vec![Motor::default(); FADERS],
+            loose: [Pickup::default(); FADERS],
+            loose_knobs: [Pickup::default(); FADERS],
             turned: [None; FADERS],
             down: BTreeSet::new(),
         };
@@ -120,7 +90,7 @@ impl Surface {
             width: profile.width(),
             main,
             touch: profile.touch,
-            motor: profile.motor && profile.osc.as_ref().is_none_or(|m| m.write),
+            motor: profile.motor,
             travels: profile.protocol != crate::Protocol::Osc,
             remap: profile.remap.clone(),
             tracks: vec![],
@@ -204,8 +174,8 @@ impl Surface {
                 }
                 let on = self.target(unit, fader);
                 let (at, pan) = self.goal(unit, fader);
-                self.units[unit].faders[fader].review(on, at, now);
-                self.units[unit].knobs[fader].review(on, pan.unwrap_or(0.), now);
+                self.units[unit].loose[fader].review(on, at);
+                self.units[unit].loose_knobs[fader].review(on, pan.unwrap_or(0.));
             }
             self.with(unit, |codec, io| codec.tick(now, io));
             if self.units[unit].codec.ready() {
@@ -250,6 +220,7 @@ impl Surface {
                 };
             };
             StripFace {
+                used: true,
                 fader: free.then_some(track.fader),
                 name: track.name.clone(),
                 value: track.value.clone(),
@@ -273,17 +244,21 @@ impl Surface {
             assignment: &state.assignment,
             message: &state.message,
         };
-        let mut goals = [None; FADERS];
-        for (goal, strip) in goals.iter_mut().zip(&face.strips) {
-            *goal = strip.fader;
-        }
-        goals[MASTER] = face.master;
-        self.units[unit].codec.draw(&face, now, &mut sent, &mut out);
-        for (order, goal) in self.units[unit].orders.iter_mut().zip(goals) {
-            let Some(to) = goal else { continue };
-            match order {
-                Some((_, old, _)) if *old == to => {}
-                _ => *order = Some((order.map_or(to, |o| o.1), to, now)),
+        let units = &mut self.units[unit];
+        units.codec.draw(&face, now, &mut sent, &mut out);
+        // Only what was really sent can come back.
+        for slot in sent.moved() {
+            match slot {
+                Slot::Fader(MASTER) => units.faders[MASTER].order(state.master, now),
+                Slot::Fader(i) => {
+                    units.faders[i].order(face.strips[i].fader.unwrap_or(0.), now);
+                }
+                Slot::Ring(i) => {
+                    if let Pot::Pan(at) = face.strips[i].pot {
+                        units.knobs[i].order((at + 1.) / 2., now);
+                    }
+                }
+                _ => {}
             }
         }
         self.units[unit].sent = sent;
@@ -313,15 +288,10 @@ impl Surface {
         let track = self.tracks.get(self.first + unit * self.width + fader);
         track.map_or((0., None), |t| (t.fader, t.pan))
     }
-    /// Whether a fader that cannot feel a hand only repeats what it was told.
-    fn echo(&self, unit: usize, fader: usize, at: f32, now: Duration) -> bool {
-        let Some((from, to, when)) = self.units[unit].orders[fader] else {
-            return false;
-        };
-        let since = now.saturating_sub(when);
-        let way = from.min(to) - NEAR..=from.max(to) + NEAR;
-        (since < ECHO && (at - to).abs() <= NEAR)
-            || (self.travels && since < TRAVEL && way.contains(&at))
+    /// Whether a fader reports the hand on it. Otherwise it counts as held
+    /// while it moves.
+    fn feels(&self, unit: usize, fader: usize) -> bool {
+        self.touch && self.units[unit].codec.feels(fader)
     }
     /// Ends every hold whose track is no longer under the hand.
     fn regrip(&mut self) {
@@ -355,7 +325,6 @@ impl Surface {
         if hand.held {
             // The motor was left out of it, so tell it where to settle.
             self.units[unit].sent.forget(Slot::Fader(fader));
-            self.units[unit].orders[fader] = None;
             let end = hand.on.map(|on| Event::Touch { on, held: false });
             self.events.extend(end);
         }
@@ -372,9 +341,10 @@ impl Surface {
             }
             Input::Down => {
                 self.units[unit].sent.clear();
-                self.units[unit].orders = [None; FADERS];
-                self.units[unit].faders = [Pickup::default(); FADERS];
-                self.units[unit].knobs = [Pickup::default(); FADERS];
+                self.units[unit].faders = vec![Motor::default(); FADERS];
+                self.units[unit].knobs = vec![Motor::default(); FADERS];
+                self.units[unit].loose = [Pickup::default(); FADERS];
+                self.units[unit].loose_knobs = [Pickup::default(); FADERS];
                 self.units[unit].turned = [None; FADERS];
                 for fader in 0..FADERS {
                     self.release(unit, fader);
@@ -390,18 +360,21 @@ impl Surface {
             Input::Touch(fader, false) => self.release(unit, fader),
             Input::Fader(fader, position) => {
                 let hand = self.units[unit].hands[fader];
-                if !self.motor {
+                let feels = self.feels(unit, fader);
+                if !self.motor || !self.units[unit].codec.drives(Slot::Fader(fader)) {
                     let Some(on) = self.target(unit, fader) else {
                         return;
                     };
                     let (goal, _) = self.goal(unit, fader);
-                    if !self.units[unit].faders[fader].accept(on, position, goal, now) {
+                    if !self.units[unit].loose[fader].accept(on, position, goal) {
                         return;
                     }
-                } else if !self.touch && !hand.held && self.echo(unit, fader, position, now) {
+                } else if hand.held || feels {
+                    self.units[unit].faders[fader].held(position, now);
+                } else if self.units[unit].faders[fader].echo(position, self.travels, now) {
                     return;
                 }
-                if !self.touch && (!hand.held || hand.until.is_some()) {
+                if !feels && (!hand.held || hand.until.is_some()) {
                     self.take(unit, fader, Some(now + REST));
                 }
                 // A fader that can feel a hand but does not is being moved by
@@ -420,9 +393,14 @@ impl Surface {
                     return;
                 };
                 let (_, goal) = self.goal(unit, strip);
-                if let (false, Some(goal)) = (self.motor, goal) {
+                let driven = self.motor && self.units[unit].codec.drives(Slot::Ring(strip));
+                if driven {
+                    if self.units[unit].knobs[strip].echo(at, false, now) {
+                        return;
+                    }
+                } else if let Some(goal) = goal {
                     let on = Target::Track(track);
-                    if !self.units[unit].knobs[strip].accept(on, at, goal, now) {
+                    if !self.units[unit].loose_knobs[strip].accept(on, at, goal) {
                         return;
                     }
                 }
@@ -438,9 +416,9 @@ impl Surface {
             }
             Input::Button(button, down) => {
                 let held = &mut self.units[unit].down;
+                // A press that is repeated or released twice counts once.
                 let known = if down {
-                    held.insert(button);
-                    true
+                    held.insert(button)
                 } else {
                     held.remove(&button)
                 };
