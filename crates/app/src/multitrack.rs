@@ -84,6 +84,8 @@ struct Shared {
     busy: AtomicBool,
     /// The driver never returned from its last block.
     stalled: AtomicBool,
+    /// The writer deletes its files, however late it gets to it.
+    cancelled: AtomicBool,
     /// Names no take may get. The callback never reads them.
     reserved: OnceLock<Reserved>,
 }
@@ -112,6 +114,7 @@ impl Shared {
             reserved: OnceLock::new(),
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
         }
     }
     /// Heard frames the take may cover.
@@ -352,6 +355,12 @@ fn write(
     }
     let publish = |(file, fault): (File, Option<String>)| {
         let retained = file.temp.path().to_owned();
+        if shared.cancelled.load(Acquire) {
+            let gone = file.temp.close();
+            return gone
+                .map(|()| retained.clone())
+                .map_err(|e| format!("could not delete {}: {e}", retained.display()));
+        }
         if let Some(e) = fault {
             let kept = retained.display();
             return Err(format!(
@@ -926,23 +935,20 @@ impl Multitrack {
         }
         writer.join().ok()
     }
-    /// Stop, and delete everything this take wrote. Returns what is left.
+    /// Stop, and have the writer delete everything this take wrote. Returns
+    /// what is left.
     pub fn cancel(mut self) -> Vec<String> {
+        self.shared.cancelled.store(true, Release);
         let Some((_, written)) = self.close() else {
-            // The writer may still be at work on these.
-            let left = |spool: &PathBuf| format!("could not delete {}", spool.display());
+            let left = |spool: &PathBuf| {
+                format!(
+                    "{} is deleted once the driver answers again",
+                    spool.display()
+                )
+            };
             return self.spools.iter().map(left).collect();
         };
-        // A take never gets the name of another file, so all of these are its own.
-        let own = self.spools.iter().zip(written);
-        let own = own.map(|(spool, name)| name.unwrap_or_else(|_| spool.clone()));
-        own.filter_map(|path| match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Some(format!("could not delete {}: {e}", path.display()))
-            }
-            _ => None,
-        })
-        .collect()
+        written.into_iter().filter_map(|w| w.err()).collect()
     }
     /// Stop, and wait for every file to reach the disk. Takes from separate
     /// devices are resampled here, so a long one needs a moment.
