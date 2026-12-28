@@ -1612,3 +1612,32 @@ fn long_loops_come_apart_quickly() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_loop_ends_with_its_last_silence() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 120)])?;
+    b.doc.minimum_frames = None;
+    b.doc.tracks.truncate(2);
+    let pair = b.pair();
+    b.doc.group_clips(&pair, 0..480, None)?;
+    b.doc.loop_clips(&at(&[0]), LoopTo::Count(2), None)?;
+    let mut player = b.doc.compile(&b.path, &mut b.pool)?;
+    assert_eq!(player.end(), 960);
+    player.set_loop(Some(0..960))?;
+    Ok(())
+}
+#[test]
+fn copied_takes_have_names_of_their_own() -> Result<()> {
+    let mut b = bench(48_000, &[(100, 0, 100)])?;
+    for track in &mut b.doc.tracks {
+        (track.name, track.take) = ("Kick".into(), None);
+    }
+    for track in 0..3 {
+        b.doc.duplicate_take(track)?;
+    }
+    let mut names = b.doc.tracks[3..].iter().map(|t| t.name.as_str());
+    let all = names.clone().collect::<BTreeSet<_>>();
+    assert_eq!(all.len(), 3);
+    assert_eq!(names.next(), Some("Kick · Take 1"));
+    Ok(())
+}
