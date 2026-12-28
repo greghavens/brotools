@@ -98,6 +98,54 @@ fn a_tablet_works_both_ways_without_hearing_itself() {
 }
 
 #[test]
+fn a_tablet_that_repeats_everything_presses_nothing() {
+    let mut now = state(8);
+    let mut s = Surface::new(&built("tablet")).unwrap();
+    s.connect(0, ms(0));
+    s.receive(0, &framed(&packet("/refresh", ",", &[])), ms(1));
+    now.tracks[0].mute = true;
+    now.tracks[1].pot = Pot::Pan(0.5);
+    now.tracks[2].fader = 0.7;
+    now.master = 0.4;
+    now.lights.insert(Button::Record);
+    s.show(&now, ms(1));
+    s.events();
+    let out = s.output(0);
+    assert!(has(&out, &float("/strip/1/mute/light", 1.)));
+    assert!(has(&out, &float("/button/record/light", 1.)));
+    now.tracks[1].pot = Pot::Pan(-0.5);
+    now.tracks[2].fader = 0.2;
+    s.show(&now, ms(30));
+    // The first echo arrives after the values have moved on.
+    s.receive(0, &out, ms(40));
+    let second = s.output(0);
+    s.receive(0, &second, ms(50));
+    assert_eq!(s.events(), []);
+}
+
+#[test]
+fn a_lost_release_ends_by_itself() {
+    let now = state(8);
+    let mut s = Surface::new(&built("tablet")).unwrap();
+    s.connect(0, ms(0));
+    s.show(&now, ms(0));
+    s.receive(0, &framed(&float("/strip/1/touch", 1.)), ms(1));
+    s.receive(0, &framed(&float("/button/record", 1.)), ms(1));
+    s.events();
+    s.receive(0, &framed(&float("/strip/1/fader", 0.5)), ms(5000));
+    s.events();
+    // Other packets keep arriving.
+    s.receive(0, &framed(&float("/jog", 0.)), ms(10_000));
+    s.show(&now, ms(10_001));
+    let button = Button::Record;
+    let down = false;
+    assert_eq!(s.events(), [Event::Button { button, down }]);
+    s.show(&now, ms(15_000));
+    let on = Target::Track(100);
+    assert_eq!(s.events(), [Event::Touch { on, held: false }]);
+}
+
+#[test]
 fn damaged_and_strange_packets_do_nothing() {
     let mut s = Surface::new(&built("tablet")).unwrap();
     s.connect(0, ms(0));
@@ -111,6 +159,12 @@ fn damaged_and_strange_packets_do_nothing() {
         &float("/strip/1/fader", f32::NAN),
         &packet("/strip/1/fader", ",s", &text("up")),
         &packet("/strip/1/fader", ",", &[]),
+        &packet("/button/record", ",h", &[0; 8]),
+        &packet("/button/record", ",N", &[]),
+        &packet("/button/record", ",b", &[0; 4]),
+        &packet("/button/record", ",ff", &[0x3f; 8]),
+        &packet("/button/record", ",", &[0; 4]),
+        b"/jog\0\0\0\x01,i\0\0\0\0\0\x01",
         &[],
     ] {
         s.receive(0, &framed(bad), ms(2));
@@ -162,12 +216,21 @@ fn a_mixer_is_only_listened_to_until_the_user_agrees() {
     s.show(&now, ms(30_008));
     assert_eq!(s.events(), [Event::Link { unit: 0, up: false }]);
 
+    // Channels without a track belong to the console.
+    let now = state(8);
     p.osc.as_mut().unwrap().write = true;
     let mut s = Surface::new(&p).unwrap();
     s.connect(0, ms(0));
     s.receive(0, &framed(&packet("/info", ",", &[])), ms(1));
     s.show(&now, ms(1));
-    assert!(has(&s.output(0), &int("/ch/01/mix/on", 1)));
+    let out = s.output(0);
+    assert!(has(&out, &int("/ch/08/mix/on", 1)));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("/ch/08/mix/fader") && !text.contains("/ch/09/mix/fader"));
+    s.show(&state(7), ms(2));
+    assert_eq!(s.output(0), [], "a deleted track leaves its channel alone");
+    s.show(&now, ms(3));
+    assert!(has(&s.output(0), &float("/ch/08/mix/fader", 0.)));
 }
 
 #[test]
@@ -178,6 +241,10 @@ fn addresses_have_to_make_sense() {
         ("fader=\"f{n}\"", "start with /"),
         ("name=\"n{n}\"", "start with /"),
         ("fader=\"/{n}\"\npan=\"/{n}\"", "twice"),
+        (
+            "lights=\"/l\"\nmute=\"/{n}\"\nsolo=\"/{n}/l\"",
+            "a light and",
+        ),
     ] {
         let error = Profile::parse(&format!("{start}{map}")).unwrap_err();
         assert!(error.contains(reason), "{map}: {error}");
