@@ -405,6 +405,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let track = |name: &str| brotools_engine::Track::auxiliary(name.into());
         let session = |names: &[&str]| Session {
+            grouping: Default::default(),
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
