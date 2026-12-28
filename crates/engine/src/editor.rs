@@ -427,7 +427,7 @@ impl Session {
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
         let root = parent(to).canonicalize()?;
         let mut session = self.clone();
-        let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+        let clips = session.tracks.iter_mut().flat_map(|t| t.recordings_mut());
         for (media, _) in clips.flat_map(|c| c.files_mut()) {
             let full = parent(from).join(&*media).canonicalize()?;
             *media = portable_path(&full, &root);
@@ -448,7 +448,7 @@ impl Session {
         let dest = std::path::absolute(parent(to))?;
         let mut copy = self.clone();
         if root != dest {
-            let clips = copy.tracks.iter_mut().flat_map(|t| &mut t.clips);
+            let clips = copy.tracks.iter_mut().flat_map(|t| t.recordings_mut());
             for (media, _) in clips.flat_map(|c| c.files_mut()) {
                 if media.is_relative() {
                     *media = root.join(&*media);
@@ -527,7 +527,7 @@ impl History {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
             .flat_map(|session| &session.tracks)
-            .flat_map(|track| &track.clips)
+            .flat_map(|track| track.recordings())
             .flat_map(|clip| clip.files().map(|f| f.0))
     }
 
