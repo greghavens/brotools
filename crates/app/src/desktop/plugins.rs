@@ -408,7 +408,7 @@ impl Studio {
         if step && self.mix_before.is_none() {
             self.mix_before = Some(doc.clone());
         }
-        doc.tracks[track].inserts[slot] = next;
+        groups::set_insert(doc, track, slot, next);
         self.recovery.changed();
         self.update_inserts();
     }
