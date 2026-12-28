@@ -128,6 +128,58 @@ fn dynamics_follow_their_static_curves() -> Result<()> {
 }
 
 #[test]
+fn vintage_processors_follow_their_panels() -> Result<()> {
+    // Quiet audio keeps its level at the usual marks.
+    near(response(with("fet", &[]), 1000., -40.)?, -40., 0.05);
+    let louder = with("fet", &[("input", -20.), ("output", -18.)]);
+    near(response(louder, 1000., -50.)?, -40., 0.05);
+    let slow = [("release", 1100.), ("attack", 20.)];
+    let ratio = |n| [&slow[..], &[("ratio", n)]].concat();
+    near(response(with("fet", &ratio(0.)), 1000., -4.)?, -19., 0.8);
+    near(response(with("fet", &ratio(3.)), 1000., -4.)?, -19.2, 0.8);
+    near(
+        response(with("fet", &[("input", -60.)]), 1000., 0.)?,
+        -200.,
+        1.,
+    );
+    let opto = |values: &[(&str, f32)]| with("opto", values);
+    near(response(opto(&[("reduction", 0.)]), 1000., -4.)?, -4., 0.05);
+    let [soft, hard] = [0., 1.].map(|limit| {
+        let values = [("reduction", 50.), ("limit", limit)];
+        response(opto(&values), 1000., -4.).unwrap()
+    });
+    near(soft, -14.7, 1.);
+    assert!(hard < soft - 1.5, "{hard} {soft}");
+    // Without lows in the detector, a bass note passes.
+    let bass = opto(&[("reduction", 50.), ("emphasis", 100.)]);
+    assert!(response(bass, 60., -4.)? > -7.);
+    near(response(with("program", &[]), 1000., -20.)?, -20., 0.01);
+    let low = with("program", &[("low_boost", 10.), ("low_freq", 3.)]);
+    near(response(low, 20., -20.)?, -6.5, 0.6);
+    let high = with("program", &[("high_boost", 10.), ("bandwidth", 0.)]);
+    near(response(high, 8000., -20.)?, -2., 0.1);
+    let dull = with("program", &[("high_cut", 10.), ("cut_freq", 0.)]);
+    near(response(dull, 18_000., -20.)?, -36., 1.);
+    // Both low controls together lift the bottom and dip above it.
+    let trick = [("low_boost", 6.), ("low_cut", 6.), ("low_freq", 2.)];
+    let bottom = response(with("program", &trick), 25., -20.)?;
+    let above = response(with("program", &trick), 300., -20.)?;
+    assert!(bottom > -19. && above < -20.5, "{bottom} {above}");
+    let squash = [
+        ("threshold", -24.),
+        ("ratio", 4.),
+        ("knee", 0.),
+        ("release", 4000.),
+    ];
+    near(response(with("procomp", &squash), 1000., -4.)?, -19., 0.6);
+    let dry = [&squash[..], &[("dry", 100.), ("output", -6.)]].concat();
+    near(response(with("procomp", &dry), 1000., -4.)?, -10., 0.05);
+    let shallow = [&squash[..], &[("depth", 3.)]].concat();
+    near(response(with("procomp", &shallow), 1000., -4.)?, -7., 0.1);
+    Ok(())
+}
+
+#[test]
 fn every_plugin_is_finite_block_independent_and_repeatable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut seed = 1u32;
