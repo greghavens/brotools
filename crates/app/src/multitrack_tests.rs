@@ -983,11 +983,54 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
             tap.begin(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
             let late = Duration::from_secs_f64(0.1 + (n * 480) as f64 / 48048.);
             capture.push(&[0.25; 480], epoch + late, Duration::ZERO);
-            thread::sleep(Duration::from_micros(100));
+            // Leave the writer real time to end the take.
+            thread::sleep(Duration::from_micros(if n < 985 { 100 } else { 10_000 }));
         }
         assert!(take.reached_out() && take.frames() < 478_080);
         let take = takes(take.finish()).remove(0);
         assert!(take.notices.ends_with(fate), "{}", take.notices);
+    }
+    Ok(())
+}
+
+#[test]
+fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
+    let passes = Passes {
+        frames: 2400,
+        count: 1,
+    };
+    for resumes in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let clock = Arc::new(Clock::new(48000, 0, false));
+        let (sender, monitor) = overdub::monitor(48000);
+        let link = Some((clock.clone(), sender));
+        let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 0, Some(passes), link)?;
+        let mut tap = Tap {
+            clock: clock.clone(),
+            monitor,
+        };
+        let epoch = Instant::now() + Duration::from_secs(1);
+        // Playback stands still for 75 blocks, or for good, after 64.
+        for n in 0..400u64 {
+            let now = epoch + Duration::from_secs_f64((n * 32) as f64 / 48000.);
+            if n == 64 {
+                clock.missed_output();
+            }
+            if n < 64 || resumes && n >= 139 {
+                tap.begin(32, now, Duration::ZERO);
+            }
+            let from = n as usize * 32;
+            capture.push(&block(1, from..from + 32), now, Duration::ZERO);
+            thread::sleep(Duration::from_millis(1));
+            assert!(n >= 139 || !take.reached_out());
+        }
+        assert_eq!(take.reached_out(), resumes);
+        let take = takes(take.finish()).remove(0);
+        assert_eq!(take.partial, !resumes);
+        assert_eq!(take.lead, if resumes { 2400 } else { 0 });
+        let held = samples(&take.path).len() as u64;
+        assert_eq!(take.placements(held)[0].frames, 2400);
     }
     Ok(())
 }
