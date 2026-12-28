@@ -149,12 +149,12 @@ fn a_motor_that_settles_after_the_release_is_no_hand() {
     assert!(!has(&s.output(0), &[0xb0, 0]));
     s.show(&state, ms(5500));
     s.events();
-    // But a hand that was there all the time has moved it.
+    // Not even if the hand comes back at once.
     s.receive(0, &[0x90, 5, 0x40], ms(5600));
     s.receive(0, &[0x90, 5, 0], ms(5610));
     s.receive(0, &top, ms(5620));
     s.receive(0, &[0x90, 5, 0x40], ms(5630));
-    assert_eq!(s.events(), [touch(true), fader(1.)]);
+    assert_eq!(s.events(), [touch(true)]);
 }
 
 #[test]
