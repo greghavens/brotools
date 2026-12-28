@@ -18,6 +18,7 @@ mod routes;
 mod rulers;
 mod skin;
 mod solo;
+mod surfaces;
 mod tempo;
 mod toolbar;
 mod tools;
@@ -60,6 +61,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             skin::dress(&mut style);
             cc.egui_ctx.set_style(style);
             let mut studio = Studio::default();
+            studio.surfaces.load(&cc.egui_ctx);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -189,6 +191,7 @@ struct Studio {
     solo: solo::Solo,
     floats: floats::Floats,
     dialog: Option<dialogs::Dialog>,
+    surfaces: surfaces::Surfaces,
     zoom: f32,
     scroll: f32,
     peak: f32,
@@ -546,8 +549,15 @@ impl Studio {
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
         match &self.doc {
-            Some(old) if self.path == path => self.solo.follow(old, &doc),
-            _ => self.solo.reset(),
+            Some(old) if self.path == path => {
+                self.solo.follow(old, &doc);
+                let places = solo::Solo::places(old, &doc);
+                self.surfaces.follow(&places, doc.tracks.len());
+            }
+            _ => {
+                self.solo.reset();
+                self.surfaces.follow(&[], doc.tracks.len());
+            }
         }
         self.end_playback("Stopped");
         self.score = score;
@@ -2105,7 +2115,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
             self.commit_pending_mix();
         }
         if let Some(a) = action {
@@ -2273,6 +2283,7 @@ impl eframe::App for Studio {
                 });
             });
             stop |= self.floats(ctx, false);
+            stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
@@ -2365,6 +2376,8 @@ impl eframe::App for Studio {
             self.left_out_window(ctx);
         } else if self.preflight.is_some() {
             self.preflight_window(ctx);
+        } else if self.surfaces.is_open() {
+            self.peripherals(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
         } else if self.locations.is_some() {
@@ -2483,6 +2496,7 @@ impl eframe::App for Studio {
             });
         self.poll_recovery(ctx);
         self.floats(ctx, free);
+        self.surfaces(ctx, free);
     }
 }
 
