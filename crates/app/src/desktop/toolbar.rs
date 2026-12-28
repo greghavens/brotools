@@ -499,6 +499,37 @@ impl Studio {
         {
             self.status = format!("Error · {e}");
         }
+        let any = self.arm.any();
+        for (n, (name, art, help, color)) in [
+            (
+                "Track Record Enabled",
+                "status-record-enabled",
+                "Lit while a track is record-enabled",
+                RED,
+            ),
+            (
+                "Input Monitor On",
+                "status-input-monitor",
+                "Lit while a track is in Input Only",
+                arm::GREEN,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let place = at(o, 58. + 10. * n as f32, 300., 10., 14.);
+            let ink = if any[n] {
+                color
+            } else {
+                LABEL.gamma_multiply(0.4)
+            };
+            icons::mark(ui, place, art, ink);
+            let touch = ui.interact(place, ui.id().with(name), egui::Sense::hover());
+            touch.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Label, true, any[n], name)
+            });
+            touch.on_hover_text(help);
+        }
         if let Some(action) = act {
             self.action(action);
         }
