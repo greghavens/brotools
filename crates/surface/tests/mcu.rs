@@ -248,15 +248,15 @@ fn a_deleted_track_lets_go_of_its_fader() {
 fn faders_without_touch_are_held_while_they_move() {
     let mut state = tracks(2);
     let mut s = ready("units=1\ntouch=false", &state);
-    s.receive(0, &[0xe0, 0, 0x40], ms(100));
-    s.receive(0, &[0xe0, 0, 0x60], ms(400));
+    s.receive(0, &[0xe0, 0, 0x40], ms(600));
+    s.receive(0, &[0xe0, 0, 0x60], ms(900));
     let events = s.events();
     let held = |held| Event::Touch { on: ONE, held };
     assert_eq!((events.len(), events[0]), (3, held(true)));
     state.tracks[0].fader = 0.1;
-    s.show(&state, ms(899));
+    s.show(&state, ms(1399));
     assert!(s.events().is_empty() && s.output(0).is_empty());
-    s.show(&state, ms(900));
+    s.show(&state, ms(1400));
     assert_eq!(s.events(), [held(false)]);
     assert_eq!(s.output(0)[0], 0xe0);
     // With touch, movement nobody caused is the motor's own.
