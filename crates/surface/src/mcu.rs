@@ -151,6 +151,11 @@ impl Mcu {
         out.push(0xf7);
         out
     }
+    /// Asks who is there.
+    fn greet(&mut self, now: Duration, io: &mut Io) {
+        self.link = Link::Waiting(now);
+        io.bytes.extend(self.sysex(&[0]));
+    }
     fn up(&mut self, now: Duration, io: &mut Io) {
         if self.link != Link::Up {
             self.link = Link::Up;
@@ -184,7 +189,12 @@ impl Mcu {
                 return;
             }
             Message::Short(status, a, b) => (status, a, b),
-            _ => return,
+            Message::Reset => {
+                io.inputs.push(Input::Down);
+                self.greet(now, io);
+                return;
+            }
+            Message::Sysex(_) => return,
         };
         let strip = usize::from(a % 8);
         let input = match (status, a) {
@@ -230,8 +240,7 @@ impl Mcu {
 impl Codec for Mcu {
     fn open(&mut self, now: Duration, io: &mut Io) {
         self.parser = Parser::default();
-        self.link = Link::Waiting(now);
-        io.bytes.extend(self.sysex(&[0]));
+        self.greet(now, io);
     }
     fn close(&mut self) {
         self.link = Link::Off;
