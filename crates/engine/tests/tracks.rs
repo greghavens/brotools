@@ -820,3 +820,206 @@ fn any_sequence_of_track_commands_keeps_the_session_whole() -> Result<()> {
     assert!(done as u64 > seeds * 5, "{done}");
     Ok(())
 }
+
+#[test]
+fn inactive_tracks_still_vouch_for_their_files() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let project = b.path.clone();
+    let mut held = b.doc.tracks[0].clone();
+    held.name = "Held".into();
+    held.props.inactive = true;
+    held.clips[0].sha256 = Some("0".repeat(64));
+    b.doc.tracks.push(held);
+    // The file is not the one the inactive clip knows.
+    let fresh = |doc: &Session| doc.compile(&project, &mut MediaPool::default()).is_ok();
+    assert!(!fresh(&b.doc));
+    b.doc.tracks[5].clips[0].sha256 = None;
+    assert!(fresh(&b.doc));
+    for (channel, right) in [(2, false), (0, true)] {
+        let mut doc = b.doc.clone();
+        let clip = &mut doc.tracks[5].clips[0];
+        clip.props.channel = Some(channel);
+        clip.right = right.then(|| Side {
+            media: "S.wav".into(),
+            sha256: None,
+        });
+        assert!(!fresh(&doc));
+        let clip = &doc.tracks[5].clips[0];
+        if !right {
+            assert!(b.pool.peaks(&b.path, 48_000, clip, 8).is_err());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn mutes_of_folders_reach_through_and_outlast_a_vca() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let outer = b.doc.add_folder("Outer", 5, false)?;
+    let inner = b.doc.add_folder("Inner", 6, true)?;
+    let vca = b.doc.add_vca("VCA", 7)?;
+    b.doc.move_tracks(&set([inner, vca]), 8, Some(outer))?;
+    let inner = named(&b.doc, "Inner");
+    b.doc.move_tracks(&set([1]), 8, Some(inner))?;
+    let at = |doc: &Session, name| named(doc, name);
+    let (kick, vca) = (at(&b.doc, "Kick"), at(&b.doc, "VCA"));
+    b.doc
+        .put_group(Group::new(1, "Kit"), &set([kick]), Some(vca), false)?;
+    let inner = at(&b.doc, "Inner");
+    b.doc.tracks[inner].mute = true;
+    // It plays to the master, not through the folder.
+    assert!(!b.doc.is_muted(at(&b.doc, "Snare")));
+    b.doc.tracks[inner].mute = false;
+    let outer = at(&b.doc, "Outer");
+    b.doc.tracks[outer].mute = true;
+    let silent = |doc: &Session, name| doc.is_muted(at(doc, name));
+    assert!(silent(&b.doc, "Snare") && silent(&b.doc, "Kick"));
+
+    let before = b.doc.clone();
+    b.doc.delete_tracks(&set([vca]), false)?;
+    assert!(silent(&b.doc, "Kick"));
+    b.doc = before.clone();
+    b.doc.assign_vca(vca, None, true)?;
+    assert!(silent(&b.doc, "Kick"));
+    b.doc = before.clone();
+    let what = Duplicate {
+        groups: false,
+        ..Default::default()
+    };
+    let new = b.doc.duplicate_tracks(&set([kick]), &what)?;
+    assert!(new.iter().all(|&i| b.doc.is_muted(i)));
+    // The folder still mutes the master, so its members need nothing.
+    b.doc = before;
+    b.doc.coalesce_vca(vca)?;
+    assert!(silent(&b.doc, "Kick") && !b.doc.tracks[kick].mute);
+    Ok(())
+}
+#[test]
+fn split_sends_keep_their_level_or_are_refused() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let pan = |left, right| Pan {
+        left,
+        right,
+        center: -3.,
+    };
+    let wide = b.doc.tracks[2].clone();
+    let bus = b.doc.tracks[4].clone();
+    for pre_fader in [false, true] {
+        let mut track = wide.clone();
+        track.gain = 0.5;
+        for spot in [pan(0.25, None), pan(-0.5, Some(0.5))] {
+            track.routing.sends.push(Send {
+                bus: "Bus".into(),
+                gain: 0.5,
+                pan: Some(spot),
+                pre_fader,
+                ..Default::default()
+            });
+        }
+        b.doc.tracks = vec![track, bus.clone()];
+        let whole = b.render()?;
+        b.doc.split_to_mono(&b.path, &mut b.pool, &set([0]))?;
+        b.doc.delete_tracks(&set([0]), false)?;
+        assert_eq!(b.doc.tracks[1].routing.sends.len(), 2);
+        close(&b.render()?, &whole, 1e-7);
+    }
+    let mut track = wide.clone();
+    track.balance = 1.;
+    track.routing.sends.push(Send {
+        bus: "Bus".into(),
+        gain: 1.,
+        pan: Some(pan(-1., Some(1.))),
+        ..Default::default()
+    });
+    b.doc.tracks = vec![track, bus];
+    let before = b.doc.clone();
+    let mut split = |doc: &mut Session| doc.split_to_mono(&b.path, &mut b.pool, &set([0]));
+    assert!(split(&mut b.doc).is_err());
+    assert_eq!(b.doc, before);
+    // A mono strip has one side, whatever its files hold.
+    b.doc.tracks[0] = wide;
+    b.doc.tracks[0].pan = Some(pan(0., None));
+    assert!(split(&mut b.doc).is_err());
+    b.doc.tracks[0].clips[0].right = Some(Side {
+        media: "S.wav".into(),
+        sha256: None,
+    });
+    assert!(split(&mut b.doc).is_err());
+    Ok(())
+}
+#[test]
+fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let vca = b.doc.add_vca("VCA", 5)?;
+    let mut group = Group::new(1, "Kit");
+    group.attributes = Some(BTreeSet::from([Attribute::Pan, Attribute::Plugin(0)]));
+    b.doc.put_group(group, &set([0, 1, vca]), None, false)?;
+    b.doc.turn(0, Control::Left, -0.5, false)?;
+    assert_eq!(
+        [0, 1, vca].map(|i| b.doc.tracks[i].balance),
+        [-0.5, -0.5, 0.]
+    );
+    assert!(b.doc.turn(vca, Control::Left, 0.5, false).is_err());
+    b.render()?;
+
+    for i in 0..2 {
+        b.doc.tracks[i]
+            .inserts
+            .push(brotools_engine::plugins::Insert {
+                plugin: "strip".into(),
+                bypass: false,
+                params: Default::default(),
+                key: None,
+                compatibility: None,
+                original_state: None,
+            });
+    }
+    b.doc.set_param(0, 0, "trim", 6.)?;
+    assert_eq!(b.doc.tracks[1].inserts[0].params["trim"], 6.);
+    let before = b.doc.clone();
+    assert!(b.doc.set_param(0, 0, "nothing", 1.).is_err());
+    assert!(b.doc.set_param(0, 0, "trim", 99.).is_err());
+    assert_eq!(b.doc, before);
+
+    b.doc.tracks[2].routing.output = Some("Bus".into());
+    assert!(b.doc.add_vca("Bus", 0).is_err());
+    b.doc.add_vca("Snare", 0)?;
+    let folder = b.doc.add_folder("Folder", 0, false)?;
+    let before = b.doc.clone();
+    assert!(b.doc.open_folders(&set([folder, 99]), false).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
+fn midi_copies_and_removals_stay_writable() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let mut keys = track("Keys", vec![]);
+    let mut score = midi::MidiTrack::empty(480, "Keys");
+    let event = |tick, status, meta, data: &[u8]| midi::Event {
+        tick,
+        status,
+        meta,
+        data: data.to_vec(),
+    };
+    let far = 300_000_000;
+    score.events = std::sync::Arc::new(vec![
+        event(0, 0x90, None, &[60, 100]),
+        event(1, 0x80, None, &[60, 0]),
+        event(far / 2, 0xff, Some(0x51), &[6, 0, 0]),
+        event(far, 0x90, None, &[60, 100]),
+        event(far + 1, 0x80, None, &[60, 0]),
+        event(far + 1, 0xff, Some(0x2f), &[]),
+    ]);
+    keys.midi = Some(score);
+    b.doc.tracks.push(keys);
+    midi::Score::compile(&b.doc)?;
+    let before = b.doc.clone();
+    let copied = b.doc.duplicate_tracks(&set([5]), &Duplicate::default());
+    assert!(copied.is_err());
+    assert_eq!(b.doc, before);
+    let keys = b.doc.tracks[5].midi.as_mut().ok_or("no MIDI")?;
+    let events = std::sync::Arc::make_mut(&mut keys.events);
+    events.insert(0, event(0, 0xff, Some(0x58), &[]));
+    // Damaged, but no reason to crash.
+    assert!(b.doc.delete_tracks(&set([5]), false).is_err());
+    Ok(())
+}
