@@ -1,7 +1,7 @@
 //! Any other controller, message by message, and MIDI learn.
 use crate::{
     Button, Pot, Profile, StripKey,
-    codec::{Codec, Face, Input, Io, MASTER, Sent, Slot, StripFace, travel},
+    codec::{Codec, Face, Holds, Input, Io, MASTER, Sent, Slot, StripFace, travel},
     wire::{Message, Parser},
 };
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,7 @@ pub(crate) struct Generic {
     up: bool,
     /// High halves waiting for their low halves.
     high: Vec<Option<u8>>,
+    holds: Holds,
 }
 
 fn ticks(mode: Mode, value: i32) -> i32 {
@@ -170,6 +171,15 @@ fn machine(body: &[u8]) -> Option<Button> {
     })
 }
 
+/// A press without a release of its own. It adds nothing to a button that is
+/// down already.
+pub(crate) fn click(holds: &Holds, button: Button, io: &mut Io) {
+    if !holds.has(Input::Button(button, false)) {
+        let click = [true, false].map(|down| Input::Button(button, down));
+        io.inputs.extend(click);
+    }
+}
+
 impl Generic {
     pub fn new(profile: &Profile) -> Self {
         Self {
@@ -179,6 +189,7 @@ impl Generic {
             open: false,
             up: false,
             high: vec![None; profile.controls.len()],
+            holds: Holds::default(),
         }
     }
     /// Any message proves that something is there.
@@ -187,19 +198,19 @@ impl Generic {
             io.inputs.push(Input::Up);
         }
     }
-    fn message(&mut self, message: Message, io: &mut Io) {
+    fn message(&mut self, message: Message, now: Duration, io: &mut Io) {
         let (status, a, b) = match message {
             Message::Short(status, a, b) => (status, a, b),
             Message::Sysex(body) => {
                 if let Some(button) = machine(body).filter(|_| self.mmc) {
                     self.up(io);
-                    let click = [true, false].map(|down| Input::Button(button, down));
-                    io.inputs.extend(click);
+                    click(&self.holds, button, io);
                 }
                 return;
             }
             Message::Reset => {
                 self.high.fill(None);
+                self.holds.clear();
                 if std::mem::take(&mut self.up) {
                     io.inputs.push(Input::Down);
                 }
@@ -207,7 +218,7 @@ impl Generic {
             }
         };
         self.up(io);
-        for (c, high) in self.controls.iter().zip(&mut self.high) {
+        for (source, (c, high)) in self.controls.iter().zip(&mut self.high).enumerate() {
             if status & 0xf != c.channel - 1 {
                 continue;
             }
@@ -231,11 +242,16 @@ impl Generic {
             let down = at > 0. || c.mode == Mode::Latch;
             let strip = usize::from(c.strip().unwrap_or(1)) - 1;
             let key = |key| down.then_some(Input::Strip(strip, key));
-            io.inputs.extend(match c.does {
+            let mut hold = |end| self.holds.set(source, end, down, now);
+            let input = match c.does {
                 Action::Fader(_) => Some(Input::Fader(strip, at)),
                 Action::Master => Some(Input::Fader(MASTER, at)),
-                Action::Touch(_) => Some(Input::Touch(strip, down)),
-                Action::TouchMaster => Some(Input::Touch(MASTER, down)),
+                Action::Touch(_) => {
+                    hold(Input::Touch(strip, false)).then_some(Input::Touch(strip, down))
+                }
+                Action::TouchMaster => {
+                    hold(Input::Touch(MASTER, false)).then_some(Input::Touch(MASTER, down))
+                }
                 Action::Pan(_) => Some(Input::Knob(strip, at)),
                 Action::Turn(_) => Some(Input::Pot(strip, ticks(c.mode, raw.into()))),
                 Action::Jog => Some(Input::Jog(ticks(c.mode, raw.into()))),
@@ -243,11 +259,15 @@ impl Generic {
                 Action::Solo(_) => key(StripKey::Solo),
                 Action::Mute(_) => key(StripKey::Mute),
                 Action::Arm(_) => key(StripKey::Arm),
-                Action::Button(button) => Some(Input::Button(button, down)),
-            });
-            if let (Action::Button(button), Mode::Latch) = (c.does, c.mode) {
-                io.inputs.push(Input::Button(button, false));
-            }
+                Action::Button(button) if c.mode == Mode::Latch => {
+                    click(&self.holds, button, io);
+                    None
+                }
+                Action::Button(button) => {
+                    hold(Input::Button(button, false)).then_some(Input::Button(button, down))
+                }
+            };
+            io.inputs.extend(input);
         }
     }
 }
@@ -261,12 +281,13 @@ impl Codec for Generic {
     fn close(&mut self) {
         self.parser = Parser::default();
         self.high.fill(None);
+        self.holds.clear();
         (self.open, self.up) = (false, false);
     }
-    fn receive(&mut self, bytes: &[u8], _: Duration, io: &mut Io) {
+    fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io) {
         let mut parser = std::mem::take(&mut self.parser);
         for b in bytes {
-            parser.feed(*b, &mut |m| self.message(m, io));
+            parser.feed(*b, &mut |m| self.message(m, now, io));
         }
         self.parser = parser;
     }
@@ -367,7 +388,17 @@ impl Learn {
         let rank =
             |((status, _), times): &((u8, u8), usize)| ((status & 0xf0 == 0x90) == button, *times);
         // The first one moved wins a draw.
-        let best = self.seen.iter().rev().max_by_key(|s| rank(s))?;
+        let suits = |&&((status, _), _): &&((u8, u8), usize)| match status & 0xf0 {
+            0x90 => button && mode == Mode::Absolute,
+            0xe0 => !button && mode == Mode::Absolute,
+            _ => true,
+        };
+        let best = self
+            .seen
+            .iter()
+            .rev()
+            .filter(suits)
+            .max_by_key(|s| rank(s))?;
         let (status, number) = best.0;
         let half = !button && mode == Mode::Absolute;
         let (kind, number) = match status & 0xf0 {
