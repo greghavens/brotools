@@ -235,6 +235,29 @@ fn a_mixer_is_only_listened_to_until_the_user_agrees() {
 }
 
 #[test]
+fn a_knob_can_return_to_where_it_was_sent() {
+    let mut now = state(8);
+    now.tracks[0].pot = Pot::Pan(0.);
+    let mut s = Surface::new(&built("tablet")).unwrap();
+    s.connect(0, ms(0));
+    s.receive(0, &framed(&packet("/refresh", ",", &[])), ms(0));
+    s.show(&now, ms(0));
+    s.events();
+    for (at, value, pan) in [(2000, 1., 1.), (2100, 0.5, 0.)] {
+        s.receive(0, &framed(&float("/strip/1/pan", value)), ms(at));
+        assert_eq!(
+            s.events(),
+            [Event::PanTo {
+                track: 100,
+                at: pan
+            }]
+        );
+        now.tracks[0].pot = Pot::Pan(pan);
+        s.show(&now, ms(at));
+    }
+}
+
+#[test]
 fn a_master_without_touch_counts_as_held_while_it_moves() {
     let mut p = built("tablet");
     p.touch = true;
@@ -263,6 +286,8 @@ fn addresses_have_to_make_sense() {
         ),
         ("lights=\"/{n}\"", "no strip"),
         ("master=\"/{n}\"", "no strip"),
+        ("lights=\"\\u0000/light\"", "cannot have"),
+        ("fader=\"/{n} x\"", "cannot have"),
     ] {
         let error = Profile::parse(&format!("{start}{map}")).unwrap_err();
         assert!(error.contains(reason), "{map}: {error}");
