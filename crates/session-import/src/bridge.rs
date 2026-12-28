@@ -284,6 +284,7 @@ fn audio_track(name: String, mute: bool, balance: f32) -> Track {
         midi: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        pan_points: Default::default(),
         inserts: vec![],
     }
 }
