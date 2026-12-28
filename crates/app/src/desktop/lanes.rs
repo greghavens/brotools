@@ -1,6 +1,9 @@
 //! The lanes under the notes: velocities as stalks, controllers as steps.
 use super::*;
-use brotools_engine::{Controller, midi::Score};
+use brotools_engine::{
+    Controller,
+    midi::{Event, Score},
+};
 use egui::Pos2;
 use roll::{Edits, Hand, Id, Kit, Shape};
 use skin::*;
@@ -28,6 +31,13 @@ impl Lane {
             pull: None,
         }
     }
+    /// Whether its track is in view.
+    pub fn shown(&self, tracks: &BTreeSet<usize>) -> bool {
+        match self.what {
+            What::Velocity => true,
+            What::Values(t, ..) => tracks.contains(&t),
+        }
+    }
     pub fn cancel(&mut self) -> bool {
         self.pull.take().is_some()
     }
@@ -38,6 +48,8 @@ struct Pull {
     from: Pos2,
     /// Ticks and values the free hand went through.
     path: Vec<(u64, f32)>,
+    /// The tracks in reach as they were. Points are known by their order.
+    seen: Vec<(usize, Arc<Vec<Event>>)>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
@@ -56,6 +68,8 @@ type Drawn = (Range<u64>, Vec<(u64, u16)>);
 pub(super) enum LaneDid {
     Edit(Edits),
     Values(Range<u64>, Vec<(u64, u16)>),
+    /// Move one controller event, or remove it.
+    Point(usize, Option<(u64, u16)>),
     Seek(u64),
     /// Notes chosen by their stalk or by time.
     Choose(BTreeSet<Id>, Option<Range<u64>>),
@@ -144,26 +158,31 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
         (p.press_origin(), p.latest_pos(), i.modifiers)
     });
     // Everything that can be taken hold of, by where it is.
-    let mut points: Vec<(Pos2, u64, f32, Option<Id>)> = Vec::new();
+    let mut points: Vec<(Pos2, u64, f32, Id)> = Vec::new();
     match lane.what {
         What::Velocity => {
             for &t in sight.tracks {
                 let events = roll::events(sight.doc, t);
                 for n in sight.score.notes.get(t).into_iter().flatten() {
                     let (tick, v) = (events[n.on].tick, f32::from(n.velocity));
-                    points.push((pos2((sight.x)(tick), y(v)), tick, v, Some((t, n.on))));
+                    points.push((pos2((sight.x)(tick), y(v)), tick, v, (t, n.on)));
                 }
             }
         }
         What::Values(t, kind, channel) => {
             let midi = sight.doc.tracks.get(t).and_then(|t| t.midi.as_ref());
-            for (tick, v) in midi.map(|m| m.values(kind, channel)).unwrap_or_default() {
+            for (at, tick, v) in midi.map(|m| m.points(kind, channel)).unwrap_or_default() {
                 let v = f32::from(v);
-                points.push((pos2((sight.x)(tick), y(v)), tick, v, None));
+                points.push((pos2((sight.x)(tick), y(v)), tick, v, (t, at)));
             }
         }
     }
     let velocity = lane.what == What::Velocity;
+    let seen = sources(lane.what, sight);
+    if lane.pull.as_ref().is_some_and(|p| !same(&p.seen, &seen)) {
+        // Undo or another window changed what was taken hold of.
+        lane.pull = None;
+    }
     let hit = |at: Pos2| {
         let near = points.iter().enumerate().filter_map(|(n, p)| {
             let away = at - p.0;
@@ -206,6 +225,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
             way: way(from),
             from,
             path: vec![((sight.tick)(from.x), value(from.y))],
+            seen,
         });
     }
     if touch.clicked()
@@ -224,6 +244,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     }
     let mut edits = Edits::new();
     let mut drawn: Option<Drawn> = None;
+    let mut held: Option<(usize, (u64, u16))> = None;
     if let Some(mut pull) = lane.pull.take()
         && (touch.dragged() || touch.drag_stopped())
         && let Some(to) = now
@@ -239,9 +260,9 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
                 let ends = [pull.from.x, to.x].map(|x| (sight.snap)((sight.tick)(x)));
                 let range = ends[0].min(ends[1])..ends[0].max(ends[1]);
                 let inside = points.iter().filter(|p| range.contains(&p.1));
-                let mut chosen: BTreeSet<Id> = inside.filter_map(|p| p.3).collect();
+                let mut chosen: BTreeSet<Id> = inside.map(|p| p.3).collect();
                 if !velocity {
-                    chosen = begun(sight, &range);
+                    chosen = roll::begun(sight.doc, sight.score, sight.tracks, &range);
                 }
                 did.push(LaneDid::Choose(chosen, Some(range.clone())));
                 if touch.drag_stopped() {
@@ -249,7 +270,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
                 }
             }
             (Way::Hold(n), What::Velocity) => {
-                let own = points.get(n).and_then(|p| p.3);
+                let own = points.get(n).map(|p| p.3);
                 let mut chosen = sight.hand.chosen.clone();
                 if let Some(id) = own.filter(|id| !chosen.contains(id)) {
                     chosen = BTreeSet::from([id]);
@@ -268,7 +289,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
             (Way::Draw, What::Velocity) => {
                 let reach = reach(&pull.path);
                 for p in points.iter().filter(|p| reach.contains(&p.1)) {
-                    let Some(id) = p.3 else { continue };
+                    let id = p.3;
                     let only = &sight.hand.chosen;
                     if !only.is_empty() && !only.contains(&id) {
                         continue;
@@ -288,9 +309,11 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
             }
             (Way::Hold(n), What::Values(..)) => {
                 if let Some(p) = points.get(n) {
-                    // A step stays between its neighbours.
-                    let low = n.checked_sub(1).map_or(0, |n| points[n].1 + 1);
-                    let high = points.get(n + 1).map_or(u64::MAX, |p| p.1);
+                    // A step stays between its neighbours, and with those that
+                    // share its moment.
+                    let low = n.checked_sub(1).map_or(0, |n| (points[n].1 + 1).min(p.1));
+                    let high = points.get(n + 1);
+                    let high = high.map_or(u64::MAX, |next| next.1.saturating_sub(1).max(p.1));
                     let along = here.0 as i64 - pull.path[0].0 as i64;
                     let mut at = (p.1).saturating_add_signed(along);
                     if m.command && m.shift || (to.x - pull.from.x).abs() < 3. {
@@ -298,10 +321,9 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
                     } else {
                         at = (sight.snap)(at);
                     }
-                    let at = at.min(high.saturating_sub(1)).max(low);
+                    let at = at.min(high).max(low);
                     let v = (p.2 + by).round().clamp(0., most) as u16;
-                    let range = p.1.min(at)..p.1.max(at) + 1;
-                    drawn = Some((range, vec![(at, v)]));
+                    held = Some((n, (at, v)));
                 }
             }
             (Way::Scale, What::Values(..)) => {
@@ -331,6 +353,11 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
             if let Some((range, points)) = drawn.take() {
                 did.push(LaneDid::Values(range, points));
             }
+            if let Some((n, to)) = held.take()
+                && to != (points[n].1, points[n].2 as u16)
+            {
+                did.push(LaneDid::Point(points[n].3.1, Some(to)));
+            }
         } else {
             lane.pull = Some(pull);
         }
@@ -339,7 +366,6 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     match lane.what {
         What::Velocity => {
             for (at, tick, v, id) in &points {
-                let Some(id) = id else { continue };
                 if at.x < field.left() - 5. || at.x > field.right() + 5. {
                     continue;
                 }
@@ -362,6 +388,9 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
         }
         What::Values(t, kind, _) => {
             let mut all: Vec<(u64, f32)> = points.iter().map(|p| (p.1, p.2)).collect();
+            if let Some((n, (tick, v))) = held {
+                all[n] = (tick, f32::from(v));
+            }
             if let Some((range, new)) = drawn {
                 all.retain(|p| !range.contains(&p.0));
                 all.extend(new.iter().map(|p| (p.0, f32::from(p.1))));
@@ -416,7 +445,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
 fn click(
     lane: &Lane,
     sight: &Sight,
-    points: &[(Pos2, u64, f32, Option<Id>)],
+    points: &[(Pos2, u64, f32, Id)],
     hit: Option<usize>,
     at: Pos2,
     (kit, m): (Kit, egui::Modifiers),
@@ -426,7 +455,7 @@ fn click(
     let tick = (sight.tick)(at.x);
     let point = hit.map(|n| points[n]);
     match (lane.what, kit, point) {
-        (What::Velocity, Kit::Pencil, Some((.., Some(id)))) => {
+        (What::Velocity, Kit::Pencil, Some((.., id))) => {
             if let Some(note) = roll::read(sight.doc, sight.score, id) {
                 let velocity = value.round().clamp(1., 127.) as u8;
                 let new = brotools_engine::midi::NoteEdit { velocity, ..note };
@@ -434,7 +463,7 @@ fn click(
             }
         }
         (What::Velocity, Kit::Pencil, None) => {}
-        (What::Velocity, _, Some((.., Some(id)))) => {
+        (What::Velocity, _, Some((.., id))) => {
             let mut chosen = match m.shift {
                 true => sight.hand.chosen.clone(),
                 false => BTreeSet::new(),
@@ -444,8 +473,8 @@ fn click(
             }
             did.push(LaneDid::Choose(chosen, None));
         }
-        (What::Values(..), Kit::Smart | Kit::Grab | Kit::Pencil, Some((_, t, ..))) if m.alt => {
-            did.push(LaneDid::Values(t..t + 1, vec![]));
+        (What::Values(..), Kit::Smart | Kit::Grab | Kit::Pencil, Some((.., (_, at)))) if m.alt => {
+            did.push(LaneDid::Point(at, None));
         }
         (What::Values(..), Kit::Grab | Kit::Pencil, _) if !m.alt => {
             let t = if kit == Kit::Pencil {
@@ -464,15 +493,21 @@ fn click(
         _ => {}
     }
 }
-fn begun(sight: &Sight, range: &Range<u64>) -> BTreeSet<Id> {
-    let mut all = BTreeSet::new();
-    for &t in sight.tracks {
-        let events = roll::events(sight.doc, t);
-        let notes = sight.score.notes.get(t).into_iter().flatten();
-        let inside = notes.filter(|n| range.contains(&events[n.on].tick));
-        all.extend(inside.map(|n| (t, n.on)));
-    }
-    all
+/// The events a lane shows.
+fn sources(what: What, sight: &Sight) -> Vec<(usize, Arc<Vec<Event>>)> {
+    let tracks = match &what {
+        What::Velocity => sight.tracks,
+        What::Values(t, ..) => std::slice::from_ref(t),
+    };
+    let own = tracks.iter().filter_map(|&t| {
+        let midi = sight.doc.tracks.get(t)?.midi.as_ref()?;
+        Some((t, midi.events.clone()))
+    });
+    own.collect()
+}
+fn same(a: &[(usize, Arc<Vec<Event>>)], b: &[(usize, Arc<Vec<Event>>)]) -> bool {
+    let mut both = a.iter().zip(b);
+    a.len() == b.len() && both.all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1))
 }
 fn reach(path: &[(u64, f32)]) -> std::ops::RangeInclusive<u64> {
     let ticks = path.iter().map(|p| p.0);
