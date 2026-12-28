@@ -146,10 +146,19 @@ impl Command8 {
                 }
                 None
             }
-            // The number alone does not say which bank it was.
-            Message::Cut(0x90, _) => {
-                self.held = [None; 2];
-                Some(Input::DoubtAll)
+            // The number alone does not say which bank or strip it was.
+            Message::Cut(0x90, number) => {
+                let named = |n: u8| number.is_none_or(|number| number == n);
+                for (side, n) in [(0, 5), (1, 6)] {
+                    let held = self.held[side].take_if(|_| named(n));
+                    io.inputs.extend(held.map(|b| Input::Button(b, false)));
+                }
+                let lost = BUTTONS.iter().filter(|b| named(b.0));
+                io.inputs.extend(lost.map(|b| Input::Button(b.2, false)));
+                if named(5) {
+                    io.inputs.extend((0..STRIPS).map(Input::Doubt));
+                }
+                None
             }
             // Without its answer there is no end to a hold either.
             _ if !self.up => None,
