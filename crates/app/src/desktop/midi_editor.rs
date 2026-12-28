@@ -1,7 +1,6 @@
 //! The MIDI Editor: notes of several tracks over a keyboard, with lanes for
 //! velocities and controllers below. Any number of these windows can be open.
 use super::*;
-use brotools_engine::midi::Score;
 use lanes::{Lane, LaneDid, What};
 use midi_edit::{Do, Held, Reach, Spot};
 use roll::{Did, Hand, Kit, Pane, Rows, Shape, Value};
@@ -27,18 +26,30 @@ pub(super) struct Editors {
     pub mark: Option<(u64, u64)>,
     /// Notes stay quiet while they are edited.
     pub silent: bool,
-    pub ringing: Vec<Playback>,
+    /// Sounding notes and when they began.
+    pub ringing: Vec<(Playback, Instant)>,
+    /// The instrument track of the Edit window that was worked on last.
+    pub lane: Option<usize>,
+    /// What a window asked of the whole session, for when it is back in the
+    /// list and follows its tracks.
+    pub pending: Option<Action>,
     /// How many notes were sounded.
     pub heard: usize,
 }
 impl Editors {
     /// Fade out what still sounds and forget what is over.
     pub fn hush(&mut self) {
-        self.ringing
-            .retain(|p| !p.ctrl.done.load(Relaxed) && !p.ctrl.failed.load(Relaxed));
-        for p in &self.ringing {
+        self.sweep();
+        for (p, _) in &self.ringing {
             p.ctrl.retire.store(true, Relaxed);
         }
+    }
+    /// Close the outputs of notes that are over, or that a device never ended.
+    pub fn sweep(&mut self) {
+        self.ringing.retain(|(p, since)| {
+            let over = p.ctrl.done.load(Relaxed) || p.ctrl.failed.load(Relaxed);
+            !over && since.elapsed() < Duration::from_secs(8)
+        });
     }
     /// Another session has other tracks.
     pub fn reset(&mut self) {
@@ -47,6 +58,8 @@ impl Editors {
         self.held = None;
         self.spot = None;
         self.mark = None;
+        self.lane = None;
+        self.hush();
     }
     /// Where new material goes.
     pub fn insertion(&self, cursor: u64, bars: &Bars) -> u64 {
@@ -73,6 +86,7 @@ impl Editors {
         self.edit.let_go();
         self.held = None;
         self.spot = None;
+        self.lane = self.lane.as_ref().and_then(to);
     }
 }
 
@@ -255,6 +269,10 @@ impl Studio {
             {
                 self.editors.spot = None;
             }
+            // Undo can move tracks, which only listed windows hear about.
+            if let Some(action) = self.editors.pending.take() {
+                self.action(action);
+            }
         }
         space
     }
@@ -322,8 +340,7 @@ impl Studio {
         let any = !ed.hand.chosen.is_empty() || ed.hand.span.is_some();
         let act = ctx.input(|i| midi_edit::key_command(i, any));
         if let Some(act) = act.or(all.then_some(Do::All)) {
-            self.midi_command(ed, act);
-            if matches!(act, Do::Copy | Do::Cut) {
+            if self.midi_command(ed, act) && matches!(act, Do::Copy | Do::Cut) {
                 // Paste only arrives while the system's clipboard holds text.
                 ctx.copy_text("Bro Tools notes".into());
             }
@@ -343,8 +360,9 @@ impl Studio {
                 None
             }
         });
-        if let Some(action) = action {
-            return self.action(action);
+        if action.is_some() {
+            self.editors.pending = action;
+            return;
         }
         ctx.input(|i| {
             if i.modifiers.command {
@@ -376,7 +394,7 @@ impl Studio {
             }
         });
     }
-    fn midi_command(&mut self, ed: &mut Editor, act: Do) {
+    fn midi_command(&mut self, ed: &mut Editor, act: Do) -> bool {
         let (tracks, pencil) = (list(&ed.shown), list(&ed.pencil));
         let keys = self.keys(ed);
         let reach = Reach {
@@ -385,7 +403,7 @@ impl Studio {
             grid: ed.grid,
             keys: &keys,
         };
-        self.note_command(&mut ed.hand, &reach, act);
+        self.note_command(&mut ed.hand, &reach, act)
     }
     /// The rows of a window, highest first.
     fn keys(&self, ed: &Editor) -> Vec<u8> {
@@ -409,7 +427,11 @@ impl Studio {
             ed.pencil = ed.shown.clone();
         }
         // Lanes of hidden tracks come back with them.
+        for lane in ed.lanes.iter_mut().filter(|l| !l.shown(&ed.shown)) {
+            lane.cancel();
+        }
         ed.hand.watch(doc);
+        ed.hand.fill(doc, &self.score, &list(&ed.shown));
         let (all, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         ui.painter().rect_filled(all, 0., BG);
         let mut asked = None;
@@ -458,7 +480,7 @@ impl Studio {
                     self.editors.open.iter_mut().for_each(|e| e.target = false);
                 }
             }
-            Some(Ask::Command(act)) => self.midi_command(ed, act),
+            Some(Ask::Command(act)) => _ = self.midi_command(ed, act),
             Some(Ask::Solo) => self.midi_solo(&ed.shown),
             Some(Ask::Mute) => {
                 let mute = !self.muted(&ed.shown).0;
@@ -643,7 +665,10 @@ impl Studio {
         let ruler = Rect::from_min_max(area.min, pos2(right, area.top() + 4. * RULER));
         let most = ((foot - ruler.bottom()) * 0.6).max(0.);
         let lanes_high = match ed.show_lanes {
-            true => ed.lanes.iter().map(|l| l.high).sum::<f32>().min(most),
+            true => {
+                let shown = ed.lanes.iter().filter(|l| l.shown(&ed.shown));
+                shown.map(|l| l.high).sum::<f32>().min(most)
+            }
             false => 0.,
         };
         let notes = Rect::from_min_max(pos2(left, ruler.bottom()), pos2(right, foot - lanes_high));
@@ -877,7 +902,8 @@ impl Studio {
                 ..Default::default()
             });
             scroll.show(&mut inner, |ui| {
-                for (n, lane) in ed.lanes.iter_mut().enumerate() {
+                let lanes = ed.lanes.iter_mut().enumerate();
+                for (n, lane) in lanes.filter(|(_, l)| l.shown(&ed.shown)) {
                     let size = vec2(place.width(), lane.high);
                     let (row, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                     ui.push_id(("lane", n), |ui| {
@@ -976,7 +1002,7 @@ impl Studio {
             let first = if start { at } else { ed.ruled.unwrap_or(at) };
             ed.ruled = (!stopped).then_some(first);
             let range = first.min(at)..first.max(at);
-            let begun = notes_in(doc, &self.score, &shown, &range);
+            let begun = roll::begun(doc, &self.score, &shown, &range);
             ed.hand.choose(doc, begun);
             if stopped {
                 did.push(Did::Seek(range.start));
@@ -1032,6 +1058,18 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
                 ed.hand.span = span;
+            }
+            LaneDid::Point(at, to) => {
+                let What::Values(track, ..) = lane.what else {
+                    return;
+                };
+                let done = self.edit_midi(|doc| {
+                    doc.change_point(track, at, to)?;
+                    Ok(BTreeSet::new())
+                });
+                if let Err(e) = done {
+                    self.status = format!("Error · {e}");
+                }
             }
             LaneDid::Choose(chosen, span) => {
                 if let Some(doc) = &self.doc {
@@ -1693,7 +1731,7 @@ impl Studio {
             let (from, to) = (now[0] as u64, now[1] as u64);
             let range = from..to.max(from);
             let shown = list(&ed.shown);
-            let inside = notes_in(doc, &self.score, &shown, &range);
+            let inside = roll::begun(doc, &self.score, &shown, &range);
             ed.hand.choose(doc, inside);
             ed.hand.span = (!range.is_empty()).then_some(range);
             self.obey(&mut ed.hand, Some(ed.id), vec![Did::Seek(from)]);
@@ -1724,21 +1762,6 @@ impl Studio {
 
 fn list(set: &BTreeSet<usize>) -> Vec<usize> {
     set.iter().copied().collect()
-}
-fn notes_in(
-    doc: &Session,
-    score: &Score,
-    tracks: &[usize],
-    range: &Range<u64>,
-) -> BTreeSet<roll::Id> {
-    let mut all = BTreeSet::new();
-    for &t in tracks {
-        let events = roll::events(doc, t);
-        let notes = score.notes.get(t).into_iter().flatten();
-        let inside = notes.filter(|n| range.contains(&events[n.on].tick));
-        all.extend(inside.map(|n| (t, n.on)));
-    }
-    all
 }
 /// A key by its name, as in C#3, or by its number.
 fn key_number(text: &str) -> Option<u8> {
