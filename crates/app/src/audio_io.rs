@@ -4,7 +4,7 @@ use cpal::{
     BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
     SupportedStreamConfigRange,
 };
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 
 type ScanResult = std::result::Result<Found, String>;
 
@@ -96,6 +96,8 @@ pub struct Setup {
     pub endpoints: Vec<Endpoint>,
     /// A scan has finished, so `defaults` and `endpoints` say what there is.
     pub scanned: bool,
+    /// Counts the finished scans.
+    pub scans: u64,
     pub status: String,
     pub pending: Option<thread::JoinHandle<ScanResult>>,
 }
@@ -201,6 +203,18 @@ impl Setup {
         };
         width.map(|w| if input { w.input } else { w.output })
     }
+    /// What to call the selected device in a message.
+    pub fn called(&self, input: bool) -> String {
+        let (id, way) = match input {
+            true => (&self.input, "input"),
+            false => (&self.output, "output"),
+        };
+        let Some(id) = id else {
+            return format!("the default {way}");
+        };
+        let known = self.endpoints.iter().find(|e| e.id == *id);
+        format!("{way} {}", known.map_or(id, |e| &e.name))
+    }
     pub fn scan(&mut self) {
         // Listing devices can open them, which no test may do.
         if self.pending.is_some() || cfg!(test) {
@@ -228,6 +242,7 @@ impl Setup {
                     self.endpoints = found.endpoints;
                     self.defaults = found.defaults;
                     self.scanned = true;
+                    self.scans += 1;
                 }
                 Ok(Err(e)) => self.status = e,
                 Err(_) => self.status = "Device scan failed".into(),
@@ -342,6 +357,27 @@ pub fn choose_input(
     });
     Some((config, pick))
 }
+/// The layout that reaches the highest of these channels it can. It has `must`
+/// in any case.
+pub fn choose_reach(
+    configs: &[SupportedStreamConfigRange],
+    rate: u32,
+    block: Option<u32>,
+    natural: u16,
+    must: Option<u16>,
+    wishes: impl IntoIterator<Item = u16>,
+) -> Option<SupportedStreamConfig> {
+    let wishes = wishes.into_iter().filter(|w| must.is_none_or(|m| *w > m));
+    let all = wishes.chain(must).collect::<BTreeSet<_>>();
+    all.into_iter().rev().find_map(|first| {
+        let pick = Pick {
+            first,
+            stereo: false,
+        };
+        let configs = configs.iter().copied();
+        choose_input(configs, rate, block, Some(pick), natural).map(|c| c.0)
+    })
+}
 /// Puts a stereo mix onto the picked channels and silences all others.
 /// Returns the loudest sample.
 pub fn place<T: SizedSample + FromSample<f32>>(
@@ -444,6 +480,23 @@ mod tests {
         let mono = Pick::default();
         assert_eq!(open(&[(1, F32), (2, F32)], None, 1), Some((1, mono)));
         assert_eq!(open(&[(1, F32), (2, F32)], None, 2), Some((2, Pick::MAIN)));
+    }
+    #[test]
+    fn an_input_opens_as_wide_as_the_wishes_it_can_meet() {
+        use SampleFormat::F32;
+        let open = |list: &[_], must, wishes: &[u16]| {
+            let configs = offers(list).collect::<Vec<_>>();
+            let wishes = wishes.iter().copied();
+            choose_reach(&configs, 48000, None, 2, must, wishes).map(|c| c.channels())
+        };
+        let both = [(2, F32), (4, F32)];
+        assert_eq!(open(&both, Some(0), &[]), Some(2));
+        assert_eq!(open(&both, Some(0), &[3]), Some(4));
+        // A channel that is nowhere costs none of the others.
+        assert_eq!(open(&both, Some(0), &[7, 3, 1]), Some(4));
+        assert_eq!(open(&both, None, &[7, 1]), Some(2));
+        assert_eq!(open(&both, None, &[7]), None);
+        assert_eq!(open(&both, Some(7), &[1]), None);
     }
     #[test]
     fn a_mix_lands_on_its_pair_and_nowhere_else() {
