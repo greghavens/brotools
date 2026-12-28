@@ -937,6 +937,97 @@ fn groups_part_and_heal_on_all_their_tracks() -> Result<()> {
     Ok(())
 }
 #[test]
+fn groups_cut_differently_heal_in_order() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 200)])?;
+    let (all, pair) = (b.doc.linked([0, 2]), b.pair());
+    let mono = BTreeSet::from([2]);
+    b.doc.group_clips(&all, 0..200, None)?;
+    let first = b.doc.clone();
+    // One command cuts the group on all of its tracks.
+    b.doc.separate_clips(&at(&[0]), 100)?;
+    assert_eq!(b.doc.whole_clips(&at(&[0]))?.len(), 3);
+    assert_eq!(b.doc.whole_clips(&at(&[1]))?.len(), 3);
+    b.doc.separate_range(&mono, 150..200)?;
+    let cut = b.doc.clone();
+    assert!(b.doc.heal_separation(&pair, 0..200).is_err());
+    assert_eq!(b.doc, cut);
+    b.doc.heal_separation(&mono, 140..160)?;
+    b.doc.heal_separation(&pair, 0..200)?;
+    b.doc.heal_separation(&mono, 0..200)?;
+    let whole = b.doc.whole_clips(&at(&[0]))?;
+    assert_eq!(whole, first.whole_clips(&at(&[0]))?);
+    // Or all at once.
+    b.doc = cut;
+    b.doc.heal_separation(&all, 0..200)?;
+    assert_eq!(b.doc.whole_clips(&at(&[0]))?, whole);
+    assert_eq!(b.doc.tracks[2].clips[0].span(), 0..200);
+    Ok(())
+}
+#[test]
+fn cuts_in_silence_part_groups_on_every_track() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 80), (120, 500, 80)])?;
+    let all = b.doc.linked([0, 2]);
+    b.doc.group_clips(&all, 0..200, None)?;
+    b.doc
+        .separate_clips(&Clips::from([(0, 0), (0, 1), (2, 0)]), 100)?;
+    let left = Clips::from([(0, 0), (1, 0), (2, 0)]);
+    let right = Clips::from([(0, 1), (1, 1), (2, 1)]);
+    assert_eq!(b.doc.whole_clips(&at(&[0]))?, left);
+    assert_eq!(b.doc.whole_clips(&at(&[1]))?, right);
+    Ok(())
+}
+#[test]
+fn groups_on_several_tracks_stay_whole() -> Result<()> {
+    let mut done = [0; 9];
+    for seed in 1..=300 {
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed));
+        let mut b = bench(48_000, &[(100, 100, 300), (500, 900, 200)])?;
+        let all = b.doc.linked([0, 2]);
+        b.doc.tracks[2].clips = vec![clip("M.wav", 0, 0, 350), clip("M.wav", 420, 420, 400)];
+        for step in 0..20 {
+            let from = dice.roll(900);
+            let range = from..from + 1 + dice.roll(400);
+            let t = 2 * dice.roll(2) as usize;
+            let count = b.doc.tracks[t].clips.len().max(1) as u64;
+            let some = Clips::from([(t, dice.roll(count) as usize)]);
+            let kind = dice.roll(9);
+            let before = b.doc.clone();
+            let d = &mut b.doc;
+            let result = match kind {
+                0 => d.group_clips(&all, range, None),
+                1 => d.separate_range(&all, range).map(drop),
+                2 | 3 => d.separate_clips(&some, from),
+                4 => d.heal_separation(&all, range).map(drop),
+                5 => d.nudge_clips(&some, dice.roll(200) as i64 - 100),
+                6 => d.ungroup_clips(&some, dice.roll(2) == 0),
+                7 => d.loop_clips(&some, LoopTo::Count(2), None),
+                _ => d.unloop_clips(&some, Unloop::Remove),
+            };
+            let place = format!("seed {seed} step {step} kind {kind}");
+            if result.is_err() {
+                assert_eq!(b.doc, before, "{place}");
+                continue;
+            }
+            done[kind as usize] += 1;
+            spans(&b.doc);
+            // A group begins and ends at one place for all of its members.
+            let mut known = std::collections::BTreeMap::new();
+            for c in b.doc.tracks.iter().flat_map(|t| &t.clips) {
+                for g in &c.props.groups {
+                    let begin = c.start as i64 - c.offset as i64 + g.start;
+                    let end = *known.entry((g.id, begin)).or_insert(g.frames);
+                    assert_eq!(end, g.frames, "{place}");
+                    assert!(begin <= c.start as i64, "{place}");
+                    let stop = begin + g.frames as i64;
+                    assert!((c.start + c.frames) as i64 <= stop, "{place}");
+                }
+            }
+        }
+    }
+    assert!(done.iter().all(|&n| n > 20), "{done:?}");
+    Ok(())
+}
+#[test]
 fn unlooping_drops_only_what_is_left_of_a_crossfade() -> Result<()> {
     let mut b = bench(48_000, &[(100, 30, 50)])?;
     let pair = b.pair();
