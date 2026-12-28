@@ -965,16 +965,21 @@ impl Multitrack {
                 };
                 let mut total = frames;
                 if let Some(warp) = warp {
-                    let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
-                    let mut fate = "not corrected";
+                    // Two devices always drift a little. Once corrected, that
+                    // is no news.
                     if let Some((path, length)) = fixed {
                         take.original = Some(std::mem::replace(&mut take.path, path));
-                        (take.lead, total, fate) = (warp.lead, length, "removed");
+                        (take.lead, total) = (warp.lead, length);
+                    } else if warp.plausible() {
+                        let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
+                        let note = format!("{slip:.1} ms of clock drift not corrected");
+                        add(&mut take.notices, &note);
+                    } else {
+                        add(
+                            &mut take.notices,
+                            "input and output ran at different speeds, check the sample rate of both devices",
+                        );
                     }
-                    add(
-                        &mut take.notices,
-                        &format!("{slip:.1} ms of clock drift {fate}"),
-                    );
                 }
                 // A take that ended itself must hold all that was heard.
                 let held = i128::from(total) - i128::from(take.lead);
