@@ -77,7 +77,7 @@ impl Studio {
         if let Some(input) = path {
             if current.is_some() {
                 return Err(
-                    "Project already has a MIDI clock. Migrate the other file separately.".into(),
+                    "Project already has a MIDI clock. Open the other file separately.".into(),
                 );
             }
             let incoming = brotools_session_import::read_midi(&input, next.sample_rate)?;
@@ -93,6 +93,7 @@ impl Studio {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                inserts: vec![],
                 midi: Some(MidiTrack::empty(current.unwrap_or(480), &name)),
                 name,
                 gain: 1.,
