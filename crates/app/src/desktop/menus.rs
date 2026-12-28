@@ -171,6 +171,14 @@ impl Studio {
                 later(ui, &["Group…", "Duplicate…", "Split Into Mono"]);
                 later(ui, &["Make Inactive", "Delete…", "Freeze", "Commit…"]);
                 later(ui, &["Bounce…"]);
+                for (name, only) in [("Input Only", true), ("Auto Input", false)] {
+                    let name = format!("Set Record Tracks to {name}");
+                    let button = egui::Button::new(name).shortcut_text("Alt+K");
+                    if ui.add_enabled(self.arm.any()[0], button).clicked() {
+                        ui.close();
+                        self.arm.set_input(only);
+                    }
+                }
                 if ui
                     .add_enabled(
                         open,
