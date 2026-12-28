@@ -104,6 +104,10 @@ fn is_button(action: Action) -> bool {
     !matches!(action, Fader(_) | Master | Pan(_) | Turn(_) | Jog)
 }
 
+/// Whether a position is sent back.
+fn stands(c: &Control) -> bool {
+    c.feedback && matches!(c.does, Action::Fader(_) | Action::Master | Action::Pan(_))
+}
 /// Whether the action, the message and the mode go together.
 fn fits(c: &Control) -> bool {
     match c.does {
@@ -140,6 +144,8 @@ pub(crate) fn check(controls: &[Control], strips: usize) -> Result<(), String> {
             "the message or its mode does not suit the control"
         } else if controls[..i].iter().any(|b| b.overlaps(c)) {
             "another control uses the message"
+        } else if stands(c) && controls[..i].iter().any(|b| stands(b) && b.does == c.does) {
+            "its position is already sent to another control"
         } else {
             continue;
         };
@@ -219,10 +225,29 @@ impl Generic {
                 }
                 return;
             }
-            Message::Cut => {
-                self.high.fill(None);
-                self.holds.clear();
-                io.inputs.push(Input::Release);
+            Message::Cut(status, first) => {
+                let family = |c: &Control| match status & 0xf0 {
+                    0x80 | 0x90 => c.kind == Kind::Note,
+                    0xb0 => c.kind == Kind::Cc,
+                    _ => false,
+                };
+                for (source, c) in self.controls.iter().enumerate() {
+                    let here = status & 0xf == c.channel - 1 && family(c);
+                    if !here || first.is_some_and(|n| n != c.number) {
+                        continue;
+                    }
+                    let mut lost = |end| self.holds.set(source, end, false, now);
+                    let touch = |fader| (Input::Touch(fader, false), Input::Doubt(fader));
+                    let (end, doubt) = match c.does {
+                        Action::Touch(n) => touch(usize::from(n) - 1),
+                        Action::TouchMaster => touch(MASTER),
+                        Action::Button(b) => (Input::Button(b, false), Input::Button(b, false)),
+                        _ => continue,
+                    };
+                    if lost(end) {
+                        io.inputs.push(doubt);
+                    }
+                }
                 return;
             }
             Message::Reset => {
@@ -264,10 +289,14 @@ impl Generic {
                 Action::Fader(_) => Some(Input::Fader(strip, at)),
                 Action::Master => Some(Input::Fader(MASTER, at)),
                 Action::Touch(_) => {
-                    hold(Input::Touch(strip, false)).then_some(Input::Touch(strip, down))
+                    hold(Input::Touch(strip, false));
+                    let down = self.holds.has(Input::Touch(strip, false));
+                    Some(Input::Touch(strip, down))
                 }
                 Action::TouchMaster => {
-                    hold(Input::Touch(MASTER, false)).then_some(Input::Touch(MASTER, down))
+                    hold(Input::Touch(MASTER, false));
+                    let down = self.holds.has(Input::Touch(MASTER, false));
+                    Some(Input::Touch(MASTER, down))
                 }
                 Action::Pan(_) => Some(Input::Knob(strip, at)),
                 Action::Turn(_) => Some(Input::Pot(strip, ticks(c.mode, raw.into()))),
