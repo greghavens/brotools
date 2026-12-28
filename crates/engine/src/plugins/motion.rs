@@ -151,8 +151,14 @@ impl Process for Shifter {
     fn set(&mut self, p: &[f32]) {
         self.mode = p[0] as u8;
         self.step = f64::from(p[1]) / self.rate;
-        // Just short of full keeps the loop from ringing forever.
-        self.feedback = f64::from(p[2]) / 100. * 0.95;
+        // Two parts a quarter turn apart add up to the root of two at most.
+        // Just short of that keeps every loop from growing.
+        let most = if self.mode == 2 {
+            1.
+        } else {
+            std::f64::consts::FRAC_1_SQRT_2
+        };
+        self.feedback = f64::from(p[2]) / 100. * 0.95 * most;
         self.mix = f64::from(p[3]) / 100.;
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
