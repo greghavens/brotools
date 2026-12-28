@@ -150,6 +150,7 @@ impl Studio {
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
         self.selection = None;
+        self.editing.made = None;
         self.span = Some(span);
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
