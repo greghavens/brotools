@@ -1,0 +1,571 @@
+//! What editing adds to a clip, and which clips one command reaches.
+//! Frames kept with a clip count from the start of its recording, as fades do,
+//! so they hold through moves, trims and splits.
+use super::*;
+use std::{collections::BTreeSet, ops::Range};
+
+/// Clips by track and place in it.
+pub type Clips = BTreeSet<(usize, usize)>;
+
+/// 36 dB, for the gain of a clip and its line together.
+pub const MAX_CLIP_GAIN: f32 = 63.095_734;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClipProps {
+    /// The recording gives the name until the clip gets its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Lock::is_open")]
+    pub lock: Lock,
+    /// Lines up with the grid in place of the start. Out of sight it is idle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<u64>,
+    /// Multiplies the clip gain over time.
+    #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
+    pub line: Arc<[GainPoint]>,
+    /// The highest layer is heard alone where clips of a track overlap. Equal
+    /// layers and both sides of a crossfade are summed.
+    #[serde(skip_serializing_if = "bottom")]
+    pub layer: i32,
+    /// Clip groups and loops around this clip, the outermost first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<ClipGroup>,
+    /// What the last Ungroup took away, for Regroup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ungrouped: Vec<ClipGroup>,
+}
+impl ClipProps {
+    /// Nothing has been added, so the file does not mention it.
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+}
+fn bottom(layer: &i32) -> bool {
+    *layer == 0
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Lock {
+    /// Refuses every change.
+    pub edit: bool,
+    /// Refuses to move.
+    pub time: bool,
+    /// An edit the user allowed is under way.
+    #[serde(skip)]
+    allowed: bool,
+}
+impl Lock {
+    fn is_open(&self) -> bool {
+        !self.edit && !self.time
+    }
+}
+/// An edit-locked clip stopped the command. Ask, then use `allow_locked`.
+#[derive(Debug)]
+pub struct Locked(String);
+impl std::fmt::Display for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is edit locked", self.0)
+    }
+}
+impl std::error::Error for Locked {}
+
+impl Clip {
+    /// Its own name, or that of the recording.
+    pub fn title(&self) -> String {
+        let file = || self.media.file_stem().unwrap_or_default().to_string_lossy();
+        let own = self.props.name.clone();
+        own.unwrap_or_else(|| file().into_owned())
+    }
+    /// Where the sync point plays, while the clip shows it.
+    pub fn sync_point(&self) -> Option<u64> {
+        let into = self.props.sync?.checked_sub(self.offset)?;
+        (into < self.frames).then(|| self.start + into)
+    }
+    pub(super) fn end(&self) -> u64 {
+        self.start.saturating_add(self.frames)
+    }
+    pub(super) fn overlaps(&self, range: &Range<u64>) -> bool {
+        self.start < range.end && range.start < self.end()
+    }
+    pub(super) fn holds(&self, at: u64) -> bool {
+        self.start < at && at < self.end()
+    }
+    pub(super) fn editable(&self) -> Result<()> {
+        if self.props.lock.edit && !self.props.lock.allowed {
+            return Err(Box::new(Locked(self.title())));
+        }
+        Ok(())
+    }
+    /// Stays put while others close a gap or make room.
+    pub(super) fn fixed(&self) -> bool {
+        self.props.lock.time || self.editable().is_err()
+    }
+    pub(super) fn movable(&self) -> Result<()> {
+        self.editable()?;
+        if self.props.lock.time {
+            return Err(format!("{} is time locked", self.title()).into());
+        }
+        Ok(())
+    }
+}
+
+/// The two clips hand over to each other in a crossfade.
+pub(super) fn joined(a: &Clip, b: &Clip) -> bool {
+    let (a, b) = if a.start <= b.start { (a, b) } else { (b, a) };
+    if a.start == b.start || b.end() <= a.end() || a.end() <= b.start {
+        return false;
+    }
+    let shared = a.end() - b.start;
+    let out = a.fades.is_some_and(|f| {
+        f.fade_out == shared && a.offset.checked_add(a.frames).is_some_and(|e| f.end == e)
+    });
+    out && b
+        .fades
+        .is_some_and(|f| f.fade_in == shared && f.first == b.offset)
+}
+
+/// Finds the parts of clips that no higher layer hides.
+pub(super) struct Layers<'a> {
+    clips: &'a [Clip],
+    /// Clips by start, each with the latest end up to there.
+    order: Vec<(u64, u64, usize)>,
+}
+impl<'a> Layers<'a> {
+    pub fn new(clips: &'a [Clip]) -> Self {
+        let mut order = Vec::new();
+        if clips.iter().any(|c| c.props.layer != 0) {
+            order.extend(clips.iter().enumerate().map(|(i, c)| (c.start, c.end(), i)));
+            order.sort_unstable();
+            let mut latest = 0;
+            for row in &mut order {
+                latest = latest.max(row.1);
+                row.1 = latest;
+            }
+        }
+        Self { clips, order }
+    }
+    pub fn audible(&self, index: usize) -> Vec<Range<u64>> {
+        let clip = &self.clips[index];
+        let mut hidden = Vec::new();
+        let near = self.order.partition_point(|r| r.0 < clip.end());
+        for &(_, _, i) in self.order[..near]
+            .iter()
+            .rev()
+            .take_while(|r| r.1 > clip.start)
+        {
+            let over = &self.clips[i];
+            if over.props.layer > clip.props.layer && over.end() > clip.start && !joined(over, clip)
+            {
+                hidden.push((over.start, over.end()));
+            }
+        }
+        hidden.sort_unstable();
+        let mut out = Vec::new();
+        let mut at = clip.start;
+        for (start, end) in hidden {
+            if start > at {
+                out.push(at..start);
+            }
+            at = at.max(end);
+        }
+        if at < clip.end() {
+            out.push(at..clip.end());
+        }
+        out
+    }
+}
+
+impl Session {
+    /// All of the edit or none of it.
+    pub(super) fn staged<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut next = self.clone();
+        let out = edit(&mut next)?;
+        *self = next;
+        Ok(out)
+    }
+    /// Run an edit that the user allowed on edit-locked clips. What is left of
+    /// them stays locked.
+    pub fn allow_locked<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.staged(|doc| {
+            let set = |doc: &mut Self, on: bool| {
+                for clip in doc.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+                    clip.props.lock.allowed = on && clip.props.lock.edit;
+                }
+            };
+            set(doc, true);
+            let out = edit(doc)?;
+            set(doc, false);
+            Ok(out)
+        })
+    }
+    pub(super) fn clip(&self, (track, clip): (usize, usize)) -> Result<&Clip> {
+        let track = self.tracks.get(track).ok_or("unknown track")?;
+        Ok(track.clips.get(clip).ok_or("choose a clip")?)
+    }
+    /// Audio tracks, with the sides of each stereo pair together. The sides
+    /// hold the same clips in the same order, or nothing is edited.
+    pub(super) fn lanes(&self, tracks: &BTreeSet<usize>) -> Result<Vec<Vec<usize>>> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::<usize>::new();
+        for i in self.linked(tracks.iter().copied()) {
+            if seen.contains(&i) {
+                continue;
+            }
+            let lane = self.linked([i]).into_iter().collect::<Vec<_>>();
+            seen.extend(&lane);
+            let shape = |i: usize| {
+                let clips = self.tracks[i].clips.iter();
+                clips.map(|c| (c.start, c.frames, c.props.layer))
+            };
+            if !lane.iter().all(|&side| shape(side).eq(shape(lane[0]))) {
+                return Err("linked stereo clips disagree on placement".into());
+            }
+            out.push(lane);
+        }
+        Ok(out)
+    }
+    /// These clips with everything that moves along: other sides, and the rest
+    /// of their clip groups and loops.
+    pub fn whole_clips(&self, clips: &Clips) -> Result<Clips> {
+        if clips.is_empty() {
+            return Err("select a clip first".into());
+        }
+        let mut out = Clips::new();
+        let mut keys = BTreeSet::new();
+        for &at in clips {
+            out.insert(at);
+            keys.extend(self.clip(at)?.outer());
+        }
+        if !keys.is_empty() {
+            for (t, track) in self.tracks.iter().enumerate() {
+                for (c, clip) in track.clips.iter().enumerate() {
+                    if clip.outer().is_some_and(|k| keys.contains(&k)) {
+                        out.insert((t, c));
+                    }
+                }
+            }
+        }
+        let tracks = out.iter().map(|c| c.0).collect();
+        for lane in self.lanes(&tracks)? {
+            let all = out.iter().filter(|c| lane.contains(&c.0));
+            let all = all.map(|c| c.1).collect::<BTreeSet<_>>();
+            for side in lane {
+                out.extend(all.iter().map(|&c| (side, c)));
+            }
+        }
+        Ok(out)
+    }
+    /// Clips that lie completely in this range, clip groups as a whole.
+    pub fn clips_in(&self, tracks: &BTreeSet<usize>, range: &Range<u64>) -> Clips {
+        let mut out = Clips::new();
+        for t in self.linked(tracks.iter().copied()) {
+            for (c, clip) in self.tracks[t].clips.iter().enumerate() {
+                let span = clip.span();
+                if range.start <= span.start && span.end <= range.end {
+                    out.insert((t, c));
+                }
+            }
+        }
+        out
+    }
+    /// The time from the first to the last of these clips.
+    pub fn clip_range(&self, clips: &Clips) -> Result<Range<u64>> {
+        let mut out: Option<Range<u64>> = None;
+        for &at in clips {
+            let span = self.clip(at)?.span();
+            out = Some(match out {
+                Some(o) => o.start.min(span.start)..o.end.max(span.end),
+                None => span,
+            });
+        }
+        out.ok_or_else(|| "select a clip first".into())
+    }
+    /// The clip heard at a place inside it.
+    pub(super) fn top_clip(&self, track: usize, at: u64) -> Option<usize> {
+        let clips = self.tracks[track].clips.iter().enumerate();
+        let under = clips.filter(|(_, c)| {
+            let span = c.span();
+            span.start < at && at < span.end
+        });
+        // A group also counts where it holds silence, but a clip there wins.
+        under
+            .max_by_key(|(i, c)| (c.holds(at), c.props.layer, *i))
+            .map(|(i, _)| i)
+    }
+
+    /// Lock clips against every change, or unlock them if all of them are.
+    pub fn toggle_edit_lock(&mut self, clips: &Clips) -> Result<bool> {
+        let whole = self.whole_clips(clips)?;
+        let mut on = false;
+        for &at in &whole {
+            on |= !self.clip(at)?.props.lock.edit;
+        }
+        for (t, c) in whole {
+            self.tracks[t].clips[c].props.lock.edit = on;
+        }
+        Ok(on)
+    }
+    /// Lock clips in time, or unlock them if all of them are.
+    pub fn toggle_time_lock(&mut self, clips: &Clips) -> Result<bool> {
+        let whole = self.whole_clips(clips)?;
+        let mut on = false;
+        for &at in &whole {
+            let clip = self.clip(at)?;
+            clip.editable()?;
+            on |= !clip.props.lock.time;
+        }
+        for (t, c) in whole {
+            self.tracks[t].clips[c].props.lock.time = on;
+        }
+        Ok(on)
+    }
+    /// Name clips, or the clip group they are in.
+    pub fn rename_clips(&mut self, clips: &Clips, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("type a name for the clip".into());
+        }
+        for (t, c) in self.whole_clips(clips)? {
+            let props = &mut self.tracks[t].clips[c].props;
+            match props.groups.iter_mut().find(|g| g.pass.is_none()) {
+                Some(group) => group.name = name.into(),
+                None => props.name = Some(name.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The clips of a gain edit that sets rather than scales.
+    fn gained(&self, clips: &Clips) -> Result<Clips> {
+        let whole = self.whole_clips(clips)?;
+        for &at in &whole {
+            let clip = self.clip(at)?;
+            clip.editable()?;
+            if clip.props.groups.iter().any(|g| g.pass.is_none()) {
+                return Err("ungroup the clips to set the gain of one of them".into());
+            }
+        }
+        Ok(whole)
+    }
+    /// Gain for the whole clip, as a factor. A line keeps its shape on top.
+    pub fn set_clip_gain(&mut self, clips: &Clips, gain: f32) -> Result<()> {
+        let whole = self.gained(clips)?;
+        self.staged(|doc| {
+            for (t, c) in whole {
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.gain = gain;
+                loud(clip)?;
+            }
+            Ok(())
+        })
+    }
+    /// Raise or lower clips and clip groups together.
+    pub fn scale_clip_gain(&mut self, clips: &Clips, by: f32) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        self.staged(|doc| {
+            for (t, c) in whole {
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.editable()?;
+                clip.gain *= by;
+                loud(clip)?;
+            }
+            Ok(())
+        })
+    }
+    /// Draw the gain of one clip over time. Points count frames of the
+    /// recording behind the given clip, and an empty line removes it.
+    pub fn set_clip_gain_line(&mut self, clip: (usize, usize), line: &[GainPoint]) -> Result<()> {
+        let whole = self.gained(&Clips::from([clip]))?;
+        let from = self.clip(clip)?.offset;
+        self.staged(|doc| {
+            for (t, c) in whole {
+                // The other side can sit elsewhere in its recording.
+                let shift = i128::from(doc.clip((t, clip.1))?.offset) - i128::from(from);
+                let moved = line.iter().map(|p| {
+                    let frame = u64::try_from(i128::from(p.frame) + shift)
+                        .map_err(|_| "the gain line starts before the recording")?;
+                    Ok(GainPoint { frame, ..*p })
+                });
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.props.line = moved.collect::<Result<Arc<_>>>()?;
+                loud(clip)?;
+            }
+            Ok(())
+        })
+    }
+    /// Back to 0 dB, line included.
+    pub fn clear_clip_gain(&mut self, clips: &Clips) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        for &at in &whole {
+            self.clip(at)?.editable()?;
+        }
+        for (t, c) in whole {
+            let clip = &mut self.tracks[t].clips[c];
+            clip.gain = 1.;
+            clip.props.line = Default::default();
+        }
+        Ok(())
+    }
+
+    /// Mark the place in a clip that lines up with the grid.
+    pub fn set_sync_point(&mut self, tracks: &BTreeSet<usize>, at: u64) -> Result<()> {
+        self.staged(|doc| {
+            let mut found = false;
+            for lane in doc.lanes(tracks)? {
+                let clips = doc.tracks[lane[0]].clips.iter().enumerate();
+                let under = clips.filter(|(_, c)| c.start <= at && at < c.end());
+                let Some((c, _)) = under.max_by_key(|(i, c)| (c.props.layer, *i)) else {
+                    continue;
+                };
+                for t in lane {
+                    let clip = &mut doc.tracks[t].clips[c];
+                    clip.editable()?;
+                    if !clip.props.groups.is_empty() {
+                        return Err("ungroup the clip to set its sync point".into());
+                    }
+                    clip.props.sync = Some(clip.offset + (at - clip.start));
+                }
+                found = true;
+            }
+            if !found {
+                return Err("place the cursor inside a clip".into());
+            }
+            Ok(())
+        })
+    }
+    pub fn remove_sync_points(&mut self, clips: &Clips) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        for &at in &whole {
+            self.clip(at)?.editable()?;
+        }
+        for (t, c) in whole {
+            self.tracks[t].clips[c].props.sync = None;
+        }
+        Ok(())
+    }
+
+    /// Let clips cover the ones they overlap. Returns whether any does.
+    pub fn bring_to_front(&mut self, clips: &Clips) -> Result<bool> {
+        self.staged(|doc| doc.stack(clips, true))
+    }
+    /// Let clips be covered by the ones they overlap.
+    pub fn send_to_back(&mut self, clips: &Clips) -> Result<bool> {
+        self.staged(|doc| doc.stack(clips, false))
+    }
+    fn stack(&mut self, clips: &Clips, front: bool) -> Result<bool> {
+        let whole = self.whole_clips(clips)?;
+        for &at in &whole {
+            self.clip(at)?.editable()?;
+        }
+        let mut changed = false;
+        for lane in self.lanes(&whole.iter().map(|c| c.0).collect())? {
+            let row = &self.tracks[lane[0]].clips;
+            // One entry per clip, or per clip group.
+            let mut objects = BTreeMap::<_, Vec<usize>>::new();
+            for &(_, c) in whole.iter().filter(|c| c.0 == lane[0]) {
+                objects
+                    .entry(self.object((lane[0], c))?)
+                    .or_default()
+                    .push(c);
+            }
+            let mut objects = objects.into_values().collect::<Vec<_>>();
+            objects.sort_by_key(|o| std::cmp::Reverse(row[o[0]].span().start));
+            let meets = |a: &[usize], k: usize| {
+                let hit = |&m: &usize| {
+                    row[m].overlaps(&(row[k].start..row[k].end())) && !joined(&row[m], &row[k])
+                };
+                a.iter().any(hit)
+            };
+            let several = objects.iter().enumerate().any(|(n, a)| {
+                let rest = &objects[n + 1..];
+                rest.iter().flatten().any(|&k| meets(a, k))
+            });
+            let mut layers = row.iter().map(|c| c.props.layer).collect::<Vec<_>>();
+            for object in &objects {
+                let start = row[object[0]].span().start;
+                let chosen = |k: &usize| objects.iter().any(|o| o.contains(k));
+                let mut near = (0..row.len())
+                    .filter(|k| !object.contains(k) && meets(object, *k))
+                    .filter(|k| several || !chosen(k))
+                    .collect::<Vec<_>>();
+                if several {
+                    // Overlapping clips are each stacked against the next one.
+                    near.retain(|&k| row[k].start >= start);
+                    near.sort_by_key(|&k| (row[k].start, k));
+                    near.truncate(1);
+                }
+                let mut by = 0i64;
+                for k in near {
+                    if front {
+                        row[k].editable()?;
+                    }
+                    for &m in object.iter().filter(|&&m| meets(&[m], k)) {
+                        let gap = i64::from(layers[k]) - i64::from(layers[m]);
+                        by = if front {
+                            by.max(gap + 1)
+                        } else {
+                            by.min(gap - 1)
+                        };
+                    }
+                }
+                for &m in object {
+                    layers[m] = raised(layers[m], by)?;
+                }
+                changed |= by != 0;
+            }
+            for t in lane {
+                for (clip, &layer) in self.tracks[t].clips.iter_mut().zip(&layers) {
+                    clip.props.layer = layer;
+                }
+            }
+        }
+        Ok(changed)
+    }
+    /// Lift these clips above everything else they reach, `apart` excepted.
+    /// They keep their order among themselves.
+    pub(super) fn cover(
+        &mut self,
+        lane: &[usize],
+        block: &BTreeSet<usize>,
+        apart: &BTreeSet<usize>,
+    ) -> Result<()> {
+        let row = &self.tracks[lane[0]].clips;
+        let mut by = 0i64;
+        for (k, under) in row.iter().enumerate() {
+            if block.contains(&k) || apart.contains(&k) {
+                continue;
+            }
+            let span = under.start..under.end();
+            for top in block.iter().map(|&m| &row[m]) {
+                if top.overlaps(&span) && !joined(top, under) {
+                    under.editable()?;
+                    by = by.max(i64::from(under.props.layer) - i64::from(top.props.layer) + 1);
+                }
+            }
+        }
+        for &t in lane {
+            for &m in block {
+                let layer = &mut self.tracks[t].clips[m].props.layer;
+                *layer = raised(*layer, by)?;
+            }
+        }
+        Ok(())
+    }
+}
+fn raised(layer: i32, by: i64) -> Result<i32> {
+    i32::try_from(i64::from(layer) + by).map_err(|_| "too many layers of clips".into())
+}
+/// Refuses more gain than a clip can have.
+fn loud(clip: &Clip) -> Result<()> {
+    let top = clip.props.line.iter().map(|p| p.gain).fold(1f32, f32::max);
+    let most = clip.gain.abs() * top;
+    // Room for the rounding of 36 dB.
+    if !automation::valid(&clip.props.line, MAX_CLIP_GAIN * 1.0001)
+        || !(0.0..=MAX_CLIP_GAIN * 1.0001).contains(&most)
+    {
+        return Err("clip gain ends at +36 dB, and a line needs its points in order".into());
+    }
+    Ok(())
+}
