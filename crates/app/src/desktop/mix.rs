@@ -81,10 +81,19 @@ pub(super) struct Meters {
     pub ahead: bool,
 }
 impl Meters {
-    pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>, count: usize) {
+    /// The playback of the tracks in `other` is silent and not shown.
+    pub fn listen(
+        &mut self,
+        mixer: Option<&brotools_engine::Mixer>,
+        count: usize,
+        other: &std::collections::BTreeSet<usize>,
+    ) {
         self.strips.resize(count, Meter::default());
         for (i, meter) in self.strips.iter_mut().enumerate() {
-            let fresh = mixer.map(|m| m.take_peaks(i)).unwrap_or_default();
+            let mut fresh = mixer.map(|m| m.take_peaks(i)).unwrap_or_default();
+            if other.contains(&i) {
+                fresh = Default::default();
+            }
             let bars = meter.level.iter_mut().flatten();
             for (bar, peak) in bars.zip(fresh.into_iter().flatten()) {
                 *bar = (*bar * 0.9).max(peak);
@@ -657,10 +666,10 @@ mod tests {
     #[test]
     fn meters_fall_and_the_clip_light_stays() {
         let mut meters = Meters::default();
-        meters.listen(None, 1);
+        meters.listen(None, 1, &Default::default());
         meters.strips[0].level[1] = [1., 0.5];
         meters.strips[0].clipped = true;
-        (0..200).for_each(|_| meters.listen(None, 1));
+        (0..200).for_each(|_| meters.listen(None, 1, &Default::default()));
         assert_eq!(meters.strips[0].level[1], [0.; 2]);
         assert!(meters.strips[0].clipped);
     }
@@ -761,7 +770,7 @@ mod tests {
     fn another_session_starts_with_dark_meters() -> Result<()> {
         let mut window = Window::new()?;
         let path = window.studio.path.clone();
-        window.studio.meters.listen(None, 1);
+        window.studio.meters.listen(None, 1, &Default::default());
         window.studio.meters.strips[0].clipped = true;
         window.studio.run(Action::Open(path))?;
         assert!(window.studio.meters.strips.iter().all(|m| !m.clipped));
