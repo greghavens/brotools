@@ -984,14 +984,21 @@ impl Studio {
                 };
                 if let Some(audio) = held.filter(|a| a.is_range()) {
                     let (track, at) = goal.ok_or("click the target lane first")?;
-                    let span = edits::permit(self.allowed(), &mut next, |doc| {
+                    let (span, mixed) = edits::permit(self.allowed(), &mut next, |doc| {
                         audio.replace(doc, track, at)
                     })?;
+                    let clip = audio.pasted(&next, track);
                     self.refresh(next, self.path.clone(), self.pool.clone())?;
                     self.history.record(before);
                     self.cursor = span.range().start;
                     self.paste_target = Some(track);
-                    self.span = Some(span);
+                    if mixed {
+                        // The range would take in audio of other tracks.
+                        self.selection = clip;
+                    } else {
+                        self.editing.made = Some(span.clone());
+                        self.span = Some(span);
+                    }
                     self.status = "Pasted range".into();
                     return Ok(());
                 }
