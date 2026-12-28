@@ -292,7 +292,7 @@ pub(crate) struct DigiNet {
     /// When data was last sent. Acknowledgments do not keep a desk awake.
     spoke: Duration,
     /// The last frames that were carried out, and the highest number.
-    done: VecDeque<(u32, Vec<u8>)>,
+    done: VecDeque<(u32, u8, Vec<u8>)>,
     newest: Option<u32>,
     nudge: bool,
     held: [Option<Button>; 2],
@@ -467,11 +467,8 @@ impl DigiNet {
             }
             DATA if self.link == Link::Up => {
                 let number = word(4);
-                let same = self
-                    .done
-                    .iter()
-                    .find(|d| d.0 == number)
-                    .map(|d| d.1 == body);
+                let same = self.done.iter().find(|d| d.0 == number);
+                let same = same.map(|d| (d.1, &*d.2) == (header[15], body));
                 let known = same.unwrap_or(header[12..14] != [0, 0]);
                 let after = |old: u32| number.wrapping_sub(old) as i32 > 0;
                 if !known && self.newest.is_some_and(|n| !after(n)) {
@@ -488,12 +485,11 @@ impl DigiNet {
                 if self.done.len() == REMEMBERED {
                     self.done.pop_front();
                 }
-                self.done.push_back((number, body.to_vec()));
+                self.done.push_back((number, header[15], body.to_vec()));
                 self.high = None;
                 let mut parser = Parser::default();
                 let mut commands = 0;
-                // No command goes on in the next frame.
-                for b in body.iter().chain(&[0xf7]) {
+                for b in body {
                     parser.feed(*b, &mut |m| {
                         // Both halves of a position are one.
                         commands += match m {
@@ -509,7 +505,9 @@ impl DigiNet {
                 }
                 // What is missing may have been a release. Only the frame that
                 // keeps a connection alive has no command in it.
-                if body != [0] && commands < usize::from(header[15]) {
+                // No command goes on in the next frame.
+                let short = commands < usize::from(header[15]) || parser.within();
+                if body != [0] && short {
                     self.message(Message::Cut(0, None), now, io);
                 }
             }
@@ -543,10 +541,8 @@ impl DigiNet {
                     if down {
                         self.release_motor(zone);
                     }
-                    match self.grips[strip].touch(down, CALM, now) {
-                        (true, _) => Some(Input::Touch(strip, down)),
-                        (false, at) => at.map(|at| Input::Fader(strip, at)),
-                    }
+                    let tell = self.grips[strip].touch(down, CALM, now);
+                    tell.then_some(Input::Touch(strip, down))
                 } else {
                     let key = match number {
                         0 => Some(StripKey::Arm),
