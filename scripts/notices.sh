@@ -13,6 +13,15 @@ for target in "$@"; do
   trees+=(--target "$target")
   platforms+=(--filter-platform "$target")
 done
+# Print a file's copyright lines that still name someone once the prefix and dates go.
+names_holder() {
+  tr -d '\r' < "$1" | LC_ALL=C awk '{ line = tolower($0) }
+    line ~ /^[^a-z]*(\(c\) *)?copyright/ && line ~ /[0-9][0-9][0-9][0-9]|\(c\)|\302\251/ &&
+      line !~ /[<{[](yyyy|year|name|owner|author|copyright|holder)/ {
+      gsub(/\(c\)|copyright|all rights reserved|present|[^a-z]/, "", line)
+      if (length(line) > 2) print
+    }'
+}
 rule=$(printf '=%.0s' {1..72})
 used=$(cargo tree --locked -p brotools --features "${FEATURES:-}" -e normal "${trees[@]}" --prefix none -f '{p}' |
   tr -d '\r' | awk 'NF {print $1, substr($2, 2)}' | sort -u)
@@ -33,8 +42,7 @@ while IFS=$'\x1f' read -r name version license manifest authors; do
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     test -s "$file"
-    lines=$(grep -aiE '(copyright|©).*([0-9]{4}|\(c\)|©)' "$file" | grep -vE '[[{<](yyyy|year)' || true)
-    [ -z "$lines" ] || holder=yes
+    [ -z "$(names_holder "$file")" ] || holder=yes
     printf '\n--- %s\n' "${file#"$dir"/}" >> "$out"
     tr -d '\r' < "$file" >> "$out"
   done <<< "$files"
@@ -57,7 +65,7 @@ while IFS=$'\x1f' read -r name version license manifest authors; do
     ids=${ids// OR /$'\n'}
     chosen=
     # Apache-2.0 first: it asks only for notices the crate really has.
-    if grep -qxF Apache-2.0 <<< "$ids"; then chosen=Apache-2.0; else needs_holder=yes; fi
+    if grep -qxF Apache-2.0 <<< "$ids" && [ -s "$texts/Apache-2.0.txt" ]; then chosen=Apache-2.0; else needs_holder=yes; fi
     while IFS= read -r id; do
       if [ -z "$chosen" ] && [ -s "$texts/$id.txt" ]; then chosen=$id; fi
     done <<< "$ids"
