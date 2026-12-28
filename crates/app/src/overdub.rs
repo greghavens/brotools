@@ -13,6 +13,40 @@ const ANCHORS: usize = 64;
 /// Longer reported latencies are driver faults.
 const LATENCY: Duration = Duration::from_secs(2);
 
+/// The latest estimates of when frame zero crossed the converter.
+struct Recent {
+    slots: [AtomicU64; ANCHORS],
+    noted: AtomicU64,
+    /// Frame of the last estimate.
+    last: AtomicU64,
+}
+impl Default for Recent {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            noted: AtomicU64::new(0),
+            last: AtomicU64::new(0),
+        }
+    }
+}
+impl Recent {
+    fn note(&self, frame: u64, nanos: i64) {
+        let noted = self.noted.load(Relaxed);
+        self.slots[noted as usize % ANCHORS].store(nanos as u64, Relaxed);
+        self.last.store(frame, Relaxed);
+        self.noted.store(noted + 1, Release);
+    }
+    /// Their median, and the frame it belongs to.
+    fn middle(&self) -> Option<(f64, f64)> {
+        let noted = self.noted.load(Acquire);
+        let held = noted.min(ANCHORS as u64);
+        let zero = median(&self.slots[..held as usize])? as f64;
+        // Blocks are even, so the ones held cover a known share.
+        let share = (held - 1) as f64 / 2. / (noted - 1).max(1) as f64;
+        Some((self.last.load(Relaxed) as f64 * (1. - share), zero))
+    }
+}
+
 /// When frame zero of a stream crossed the converter, estimated once per
 /// callback. Medians ignore late wake-ups and startup outliers.
 struct Anchors {
@@ -21,10 +55,12 @@ struct Anchors {
     /// Frame of the last early estimate.
     until: AtomicU64,
     settled: AtomicBool,
-    /// The latest estimates, which show how far the converter drifts.
-    recent: [AtomicU64; ANCHORS],
-    noted: AtomicU64,
-    last: AtomicU64,
+    recent: Recent,
+    /// The latest before any gap, which show how far the converter drifts.
+    /// After one, lost frames would pass for drift.
+    whole: Recent,
+    /// Frame of the first gap.
+    gap: AtomicU64,
 }
 impl Default for Anchors {
     fn default() -> Self {
@@ -33,9 +69,9 @@ impl Default for Anchors {
             count: AtomicUsize::new(0),
             until: AtomicU64::new(0),
             settled: AtomicBool::new(false),
-            recent: std::array::from_fn(|_| AtomicU64::new(0)),
-            noted: AtomicU64::new(0),
-            last: AtomicU64::new(0),
+            recent: Recent::default(),
+            whole: Recent::default(),
+            gap: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -50,10 +86,10 @@ fn median(slots: &[AtomicU64]) -> Option<i64> {
 impl Anchors {
     /// Each stream has one callback, so one writer.
     fn note(&self, frame: u64, nanos: i64, window: u64) {
-        let noted = self.noted.load(Relaxed);
-        self.recent[noted as usize % ANCHORS].store(nanos as u64, Relaxed);
-        self.last.store(frame, Relaxed);
-        self.noted.store(noted + 1, Release);
+        self.recent.note(frame, nanos);
+        if self.gap.load(Acquire) == u64::MAX {
+            self.whole.note(frame, nanos);
+        }
         if self.settled.load(Relaxed) {
             return;
         }
@@ -67,25 +103,25 @@ impl Anchors {
             self.settled.store(true, Release);
         }
     }
+    fn miss(&self, frame: u64) {
+        let _ = self.gap.compare_exchange(u64::MAX, frame, Release, Relaxed);
+    }
     fn first(&self) -> Option<i64> {
         median(&self.early[..self.count.load(Acquire)])
     }
     /// Nanoseconds each frame gains on the nominal rate, and the estimate for
     /// frame zero that follows. Needs a few seconds of audio.
     fn line(&self, rate: u32) -> Option<(f64, f64)> {
-        let noted = self.noted.load(Acquire);
-        if noted < 2 * ANCHORS as u64 {
+        if self.whole.noted.load(Acquire) < 2 * ANCHORS as u64 {
             return None;
         }
         let from = self.until.load(Relaxed) as f64 / 2.;
-        // Blocks are even, so the recent ones cover a known share.
-        let share = (ANCHORS - 1) as f64 / 2. / (noted - 1) as f64;
-        let to = self.last.load(Relaxed) as f64 * (1. - share);
+        let (to, zero) = self.whole.middle()?;
         if to - from < 2. * f64::from(rate) {
             return None;
         }
         let first = self.first()? as f64;
-        let slope = (median(&self.recent)? as f64 - first) / (to - from);
+        let slope = (zero - first) / (to - from);
         Some((first - slope * from, slope))
     }
 }
@@ -189,6 +225,20 @@ impl Clock {
         };
         Some(end.max(last).saturating_add(u64::from(self.rate / 200)))
     }
+    /// The input dropped audio after `frame` captured frames.
+    pub fn missed_input(&self, frame: u64) {
+        self.input.miss(frame);
+    }
+    /// The output ran dry after what it was given so far.
+    pub fn missed_output(&self) {
+        self.output.miss(self.played.load(Relaxed));
+    }
+    /// A gap lies in what a take of `span` frames needs, reached at `last`
+    /// captured frames.
+    pub fn gaps(&self, span: u64, last: f64) -> bool {
+        let given = span.saturating_add(self.delay);
+        (self.input.gap.load(Acquire) as f64) < last || self.output.gap.load(Acquire) < given
+    }
     /// The output device failed. What it had not yet played was never heard.
     pub fn lose(&self, now: Instant) {
         let at = self.since(now) as u64;
@@ -207,11 +257,11 @@ impl Clock {
         let mut heard = self.moved.load(Acquire);
         let lost = self.lost.load(Acquire);
         if lost != u64::MAX {
-            let start = || Some((self.output.first()? as f64, 0.));
-            // A long take also shows how fast the converter really ran.
-            let line = self.output.line(self.rate).or_else(start);
-            let ran = line.map_or(0., |(zero, slope)| {
-                (lost as f64 - zero) / (1e9 / f64::from(self.rate) + slope)
+            let period = 1e9 / f64::from(self.rate);
+            let slope = self.output.line(self.rate).map_or(0., |l| l.1);
+            // Count from the latest estimates, which follow any gap.
+            let ran = self.output.recent.middle().map_or(0., |(at, zero)| {
+                at + (lost as f64 - zero - at * period) / (period + slope)
             });
             heard = heard.min(self.played.load(Relaxed)).min(ran.round() as u64);
         }
@@ -397,6 +447,30 @@ mod tests {
         assert!((end - wanted).abs() < 5., "{end} {wanted}");
     }
     #[test]
+    fn a_gap_neither_bends_the_fit_nor_hides_a_loss() {
+        let clock = Clock::new(48000, 0, true);
+        let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+        let run = |from: u64, to: u64, late: f64| {
+            for n in from..to {
+                let time = (n * 480) as f64 / 48000. + late;
+                clock.captured(n * 480, at(time), Duration::ZERO);
+                clock.playing(480, at(time), Duration::ZERO);
+            }
+        };
+        run(0, 1000, 0.);
+        let before = clock.warp().unwrap();
+        assert!((before.step - 1.).abs() < 1e-9 && !clock.gaps(480_000, 480_000.));
+        clock.missed_input(480_000);
+        clock.missed_output();
+        // Both streams stood still for a tenth of a second.
+        run(1000, 1200, 0.1);
+        assert_eq!(clock.warp(), Some(before));
+        assert!(!clock.gaps(480_000, 480_000.));
+        assert!(clock.gaps(480_001, 480_000.) && clock.gaps(480_000, 480_001.));
+        clock.lose(at(11.6));
+        assert_eq!(clock.span(), 552_000);
+    }
+    #[test]
     fn a_loss_is_timed_by_the_converter_that_failed() {
         for ppm in [-200., 200.] {
             let clock = Clock::new(48000, 0, true);
@@ -435,8 +509,11 @@ mod tests {
             let span = 126 * 4096;
             assert!(clock.warp().is_none());
             let end = clock.captured_by(span).unwrap();
+            // A dropout in the last of the reserve costs the take nothing.
+            clock.missed_input(end - 1);
             play(127);
             let warp = clock.warp().unwrap();
+            assert!(!clock.gaps(span, warp.needed(span)), "{ppm} ppm");
             let needed = warp.origin + span as f64 * warp.step;
             assert!(end as f64 >= needed, "{ppm} ppm: {end} {needed}");
         }
