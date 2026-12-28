@@ -94,6 +94,23 @@ fn silence_means_offline_and_a_reply_restores_everything() {
 }
 
 #[test]
+fn nothing_can_be_held_before_the_first_reply() {
+    let state = tracks(1);
+    let mut s = ready(&state);
+    for at in [1000, 2000, 3000] {
+        s.show(&state, ms(at));
+    }
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: false }]);
+    s.receive(0, &press(0, 0), ms(3001));
+    s.receive(0, &press(0x0e, 4), ms(3001));
+    assert_eq!(s.events(), []);
+    s.receive(0, &REPLY, ms(3100));
+    s.receive(0, &[0xb0, 0, 0x7f, 0x20, 0x7f], ms(3101));
+    // The link is back without a stale hand on the fader.
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
+}
+
+#[test]
 fn a_reset_or_a_long_pause_of_ours_redraws() {
     let state = tracks(1);
     let mut s = ready(&state);
