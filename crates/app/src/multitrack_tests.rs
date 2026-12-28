@@ -981,10 +981,13 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
                 clock.missed_output();
             }
             tap.begin(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
-            let late = Duration::from_secs_f64(0.1 + (n * 480) as f64 / 48048.);
-            capture.push(&[0.25; 480], epoch + late, Duration::ZERO);
+            // The input is ten blocks behind, as in real time.
+            if let Some(n) = n.checked_sub(10) {
+                let late = Duration::from_secs_f64(0.1 + (n * 480) as f64 / 48048.);
+                capture.push(&[0.25; 480], epoch + late, Duration::ZERO);
+            }
             // Leave the writer real time to end the take.
-            thread::sleep(Duration::from_micros(if n < 985 { 100 } else { 10_000 }));
+            thread::sleep(Duration::from_micros(if n < 990 { 100 } else { 10_000 }));
         }
         assert!(take.reached_out() && take.frames() < 478_080);
         let take = takes(take.finish()).remove(0);
