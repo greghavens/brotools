@@ -54,6 +54,13 @@
         <a href="build.html">Building from source</a>
       </nav>
     </details>
+    <script>
+      // Fold the menu once the keyboard moves on, so it never covers the text.
+      const menu = document.querySelector(".menu");
+      menu.addEventListener("focusout", (e) => {
+        if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false;
+      });
+    </script>
     <main class="doc" id="main">
 <h1>Recording</h1>
 <p class="lead">Capture takes and build the best one.</p>
