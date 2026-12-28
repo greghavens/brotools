@@ -121,6 +121,9 @@ impl Command8 {
             Arrows::Zoom => *button,
         };
         let held = &mut self.held[side];
+        if down && held.is_some() {
+            return None;
+        }
         let button = if down {
             *held.insert(now)
         } else {
