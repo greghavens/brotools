@@ -215,7 +215,7 @@ impl Panel {
 
 /// How far apart the sides of a strip were when its knob began to turn. Good
 /// only shortly after a move, and while the strip is where that move left it.
-struct Wide {
+pub(super) struct Wide {
     apart: f32,
     left_at: Option<brotools_engine::Pan>,
     when: Instant,
@@ -230,7 +230,7 @@ pub(super) struct Surfaces {
     held: Vec<(usize, Target)>,
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
-    wide: std::collections::BTreeMap<u64, Wide>,
+    pub(super) wide: std::collections::BTreeMap<u64, Wide>,
     /// The winding button that is down, and when it last moved the cursor.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
@@ -426,6 +426,7 @@ impl Studio {
             } => self.turn(id, |t| t.gain = mix::gain_at(position)),
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
+                self.surfaces.wide.remove(&track);
                 self.turn(track, |t| shift(t, ticks as f32 * 0.02));
             }
             Event::PanTo { track, at } => {
@@ -504,7 +505,10 @@ impl Studio {
                 self.pick(i);
                 self.reveal = Some(i);
             }
-            StripKey::Pot => self.turn(id, |t| place(t, 0., 1.)),
+            StripKey::Pot => {
+                self.surfaces.wide.remove(&id);
+                self.turn(id, |t| place(t, 0., 1.));
+            }
             StripKey::Insert => {
                 let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
                 if used.is_some_and(|t| !t.inserts.is_empty()) {
@@ -999,6 +1003,65 @@ mod tests {
             .as_mut()
             .unwrap()
             .left = 0.;
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-0.5, 0.5));
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        // The fader and the buttons leave a pan move alone.
+        studio.heed(0, to(1.), true);
+        let on = Target::Track(track);
+        studio.heed(0, Event::Fader { on, position: 0.5 }, true);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Mute,
+            },
+            true,
+        );
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-1., 1.));
+        // Coming back to the same place another way keeps the new width.
+        studio.heed(0, to(1.), true);
+        for ticks in [-50, 50] {
+            studio.heed(0, Event::Pan { track, ticks }, true);
+        }
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (0., 0.));
+        studio.commit_pending_mix();
+        studio.doc.as_mut().unwrap().tracks[1]
+            .pan
+            .as_mut()
+            .unwrap()
+            .right = Some(1.);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        studio.commit_pending_mix();
+        studio.heed(0, to(0.5), true);
+        for _ in 0..2 {
+            studio.action(Action::Undo(false));
+        }
+        assert_eq!(sides(&studio), (0., 1.));
         studio.heed(0, to(0.), true);
         assert_eq!(sides(&studio), (-0.5, 0.5));
         studio.heed(

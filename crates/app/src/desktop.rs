@@ -527,6 +527,7 @@ impl Studio {
         }
         self.solo = solo;
         self.surfaces.ids = ids;
+        self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
         let back = self.history.done() < from;
