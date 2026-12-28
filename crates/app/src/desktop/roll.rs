@@ -648,6 +648,8 @@ pub(super) struct Hand {
     pub chosen: BTreeSet<Id>,
     /// Chosen time takes the controllers along.
     pub span: Option<Range<u64>>,
+    /// The tracks chosen time was laid down on, or none for all in view.
+    pub scope: Option<BTreeSet<usize>>,
     seen: BTreeMap<usize, Arc<Vec<Event>>>,
     drag: Option<Drag>,
     /// The key last sounded by a drag.
@@ -676,13 +678,29 @@ impl Hand {
         }
         self.chosen = chosen;
     }
+    /// Choose time by hand, which means every track in view.
+    pub fn time(&mut self, range: Option<Range<u64>>) {
+        self.span = range.filter(|r| !r.is_empty());
+        self.scope = None;
+    }
+    /// Those of these tracks that chosen time covers.
+    pub fn covered(&self, tracks: &[usize]) -> Vec<usize> {
+        let scope = self.scope.as_ref().filter(|_| self.span.is_some());
+        let inside = |t: &&usize| scope.is_none_or(|s| s.contains(t));
+        tracks.iter().filter(inside).copied().collect()
+    }
+    /// Chosen time as one track sees it.
+    pub fn time_on(&self, track: usize) -> Option<&Range<u64>> {
+        let span = self.span.as_ref()?;
+        (!self.covered(&[track]).is_empty()).then_some(span)
+    }
     /// Chosen time stands for every note that begins in it, whatever happened
     /// to those tracks since. Commands never see one without the other.
     pub fn fill(&mut self, doc: &Session, score: &Score, tracks: &[usize]) {
         let Some(span) = self.span.clone() else {
             return;
         };
-        let found = begun(doc, score, tracks, &span);
+        let found = begun(doc, score, &self.covered(tracks), &span);
         if found != self.chosen {
             self.choose(doc, found);
         }
@@ -757,7 +775,7 @@ impl Hand {
             let moves = matches!(aim, Aim::Move(_) | Aim::Trim(_) | Aim::Velocity);
             if let Some(id) = held.filter(|id| moves && !self.chosen.contains(id)) {
                 self.choose(pane.doc, BTreeSet::from([id]));
-                self.span = None;
+                self.time(None);
             }
             if !(aim == Aim::Nothing || aim == Aim::Erase || moves && (asks || endless)) {
                 let before = match m.shift {
@@ -811,7 +829,7 @@ impl Hand {
                     chosen.insert(id);
                 }
                 self.choose(pane.doc, chosen);
-                self.span = None;
+                self.time(None);
                 if spot && !m.shift && pane.edit(id).is_some() {
                     let end = match aim {
                         Aim::Trim(end) => Some(end),
@@ -867,7 +885,7 @@ impl Hand {
                     let mut found = pane.within(|r, _| r.intersects(area));
                     found.extend(&drag.before);
                     self.choose(pane.doc, found);
-                    self.span = None;
+                    self.time(None);
                 } else if stopped && area.width() >= 4. {
                     let ticks = (pane.tick)(area.left())..(pane.tick)(area.right());
                     did.push(Did::Frame(ticks, area.top()..area.bottom()));
@@ -884,7 +902,7 @@ impl Hand {
                     found.extend(&drag.before);
                 }
                 self.choose(pane.doc, found);
-                self.span = (drag.aim == Aim::Span && !range.is_empty()).then(|| range.clone());
+                self.time((drag.aim == Aim::Span).then(|| range.clone()));
                 if stopped {
                     did.push(Did::Seek(range.start));
                 }
