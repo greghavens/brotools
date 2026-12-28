@@ -4,6 +4,7 @@ mod container;
 mod desk;
 mod document;
 mod lanes;
+mod markers;
 mod mixer;
 mod names;
 pub(crate) mod original;
@@ -370,10 +371,7 @@ impl Sources<'_> {
             .local
             .get(&name.to_lowercase())
             .map_or(&[][..], Vec::as_slice);
-        let exact = all
-            .iter()
-            .filter(|p| p.file_name().is_some_and(|n| n == name.as_str()))
-            .collect::<Vec<_>>();
+        let exact = exactly(all, name);
         // Copies between volumes can change letter case. Accept a single variant
         // only from a folder the user picked for this session.
         match (exact.as_slice(), all) {
@@ -464,6 +462,11 @@ fn needs_audio(why: String) -> Box<dyn std::error::Error> {
     super::Trouble::Audio(why).into()
 }
 
+/// The files that are spelled like this, capitals included.
+fn exactly<'a>(all: &'a [PathBuf], name: &str) -> Vec<&'a PathBuf> {
+    let same = |p: &&PathBuf| p.file_name().is_some_and(|n| n == name);
+    all.iter().filter(same).collect()
+}
 fn local_audio(folder: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
     let mut found = BTreeMap::<String, Vec<PathBuf>>::new();
     let nested = folder.join("Audio Files");
@@ -993,15 +996,15 @@ pub(super) fn save(
     let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
-    let write = |now: &Session| -> Result<(Vec<u8>, Session)> {
-        let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
+    let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
+        let (bytes, refused) = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
         let mut reopened = read(&bytes)?.1.session;
         recognize(&mut reopened, &before.session, project)?;
-        save::settle(&mut reopened, now);
-        Ok((bytes, reopened))
+        save::settle(&mut reopened, now, &refused);
+        Ok((bytes, reopened, refused))
     };
-    let (mut bytes, mut parted) = write(now)?;
-    let mut lost = save::unwritten(now, &parted);
+    let (mut bytes, mut parted, refused) = write(now)?;
+    let mut lost = save::with_refused(save::unwritten(now, &parted), &refused);
     let mut undone = vec![];
     let held;
     let last = match last {
@@ -1016,9 +1019,10 @@ pub(super) fn save(
         }
     };
     if let Some(last) = last {
-        (bytes, parted) = write(&save::fall_back(now, last, &lost))?;
-        lost = save::unwritten(now, &parted);
-        undone = save::unwritten(last, &parted);
+        let again;
+        (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
+        lost = save::with_refused(save::unwritten(now, &parted), &refused);
+        undone = save::with_refused(save::unwritten(last, &parted), &again);
     }
     let mut reopened = parted.clone();
     reopened.join_sides();
