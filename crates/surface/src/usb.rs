@@ -124,6 +124,8 @@ fn pack(message: &[u8], out: &mut Vec<u8>) {
         _ => {}
     }
 }
+/// A note without its number, which may have been any release.
+const CUT: [u8; 2] = [0x90, 0xf7];
 /// The bytes of whole packets from the first cable. The others are the MIDI
 /// sockets at the back. A packet that was cut becomes a note that was cut, as
 /// it may have been a release.
@@ -136,10 +138,16 @@ fn unpack(packets: &[u8], out: &mut Vec<u8>) {
             0x03 | 0x04 | 0x07..=0x0b | 0x0e => 3,
             _ => 0,
         };
-        out.extend(&packet[1..=length]);
+        let bytes = &packet[1..=length];
+        // The code repeats what the status byte says.
+        let whole = match packet[0] {
+            code @ 0x08..=0x0e => bytes[0] >> 4 == code && bytes[1..].iter().all(|b| *b < 0x80),
+            _ => true,
+        };
+        out.extend(if whole { bytes } else { &CUT });
     }
     if !cut.is_empty() {
-        out.extend([0x90, 0xf7]);
+        out.extend(CUT);
     }
 }
 
@@ -171,5 +179,14 @@ mod tests {
         let bytes = [0x19, 0x90, 1, 2, 0, 1, 2, 3, 0x0f, 0xf8, 0, 0, 9, 0x90, 1];
         unpack(&bytes, &mut out);
         assert_eq!(out, [0xf8, 0x90, 0xf7]);
+        for bytes in [
+            [9, 0x10, 0x0a, 0x0e],
+            [9, 0x90, 0x8a, 0x0e],
+            [9, 0x80, 1, 2],
+        ] {
+            let mut out = vec![];
+            unpack(&bytes, &mut out);
+            assert_eq!(out, CUT, "{bytes:x?}");
+        }
     }
 }
