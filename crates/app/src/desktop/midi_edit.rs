@@ -169,7 +169,7 @@ impl Studio {
             match did {
                 Did::Edit(edits) => match self.edit_midi(|doc| write(doc, edits)) {
                     Ok(written) => {
-                        hand.span = None;
+                        hand.time(None);
                         if let (Some(doc), false) = (&self.doc, written.is_empty()) {
                             hand.choose(doc, written);
                         }
@@ -222,10 +222,17 @@ impl Studio {
         }
         done.is_ok()
     }
-    fn try_note_command(&mut self, hand: &mut Hand, reach: &Reach, act: Do) -> Result<()> {
+    pub(super) fn try_note_command(
+        &mut self,
+        hand: &mut Hand,
+        reach: &Reach,
+        act: Do,
+    ) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         hand.watch(doc);
         hand.fill(doc, &self.score, reach.tracks);
+        // What chosen time covers, where the command is about that time.
+        let covered = hand.covered(reach.tracks);
         let bars = Bars::new(doc, &self.score);
         let score = &self.score;
         let span = hand.span.clone();
@@ -252,7 +259,7 @@ impl Studio {
                     .filter_map(|&t| roll::events(doc, t).last());
                 let end = ends.map(|e| e.tick).max().unwrap_or(0);
                 hand.choose(doc, all);
-                hand.span = Some(0..end + 1);
+                hand.time(Some(0..end + 1));
                 return Ok(());
             }
             Do::Step(later, more) => {
@@ -278,24 +285,24 @@ impl Studio {
                     chosen.extend(&hand.chosen);
                 }
                 hand.choose(doc, chosen);
-                hand.span = None;
+                hand.time(None);
                 let velocity = roll::read(doc, score, id).map_or(90, |n| n.velocity);
                 self.sound(id.0, key, velocity);
                 return Ok(());
             }
             Do::Copy | Do::Cut => {
-                let held = take(doc, score, reach.tracks, &notes, span.clone())?;
+                let held = take(doc, score, &covered, &notes, span.clone())?;
                 if act == Do::Cut {
-                    self.clear_notes(hand, reach.tracks, span)?;
+                    self.clear_notes(hand, &covered, span)?;
                 }
                 // There is one clipboard, whatever is in it.
                 self.editors.held = Some(held);
                 self.clipboard = None;
                 return Ok(());
             }
-            Do::Clear => return self.clear_notes(hand, reach.tracks, span),
+            Do::Clear => return self.clear_notes(hand, &covered, span),
             Do::Duplicate => {
-                let held = take(doc, score, reach.tracks, &notes, span.clone())?;
+                let held = take(doc, score, &covered, &notes, span.clone())?;
                 let first = notes.iter().map(|n| n.1.tick).min().unwrap_or(0);
                 let at = span.map_or(first + held.length, |s| s.end);
                 let same = held.tracks.iter().map(|t| (*t, *t)).collect();
@@ -311,7 +318,7 @@ impl Studio {
             Do::Separate => {
                 let cuts = span.map_or(vec![cursor], |s| vec![s.start, s.end]);
                 let mut all = Vec::new();
-                for &t in reach.tracks {
+                for &t in &covered {
                     for n in score.notes.get(t).into_iter().flatten() {
                         let id = (t, n.on);
                         if hand.chosen.is_empty()
@@ -493,7 +500,9 @@ impl Studio {
         if let Some(doc) = &self.doc {
             hand.choose(doc, written);
         }
-        hand.span = held.timed.then_some(at..end);
+        // Tracks beside the ones written on are no part of it.
+        hand.time(held.timed.then_some(at..end));
+        hand.scope = held.timed.then(|| to.values().copied().collect());
         Ok(())
     }
 
@@ -646,7 +655,7 @@ impl Held {
     fn places(&self, reach: &Reach) -> Result<BTreeMap<usize, usize>> {
         let from = self.tracks.iter().copied();
         if self.tracks.len() == 1 {
-            let to = reach.pencil.first();
+            let to = reach.pencil.iter().find(|t| reach.tracks.contains(t));
             let to = to.ok_or("choose a track with the pencil to paste on")?;
             return Ok(from.map(|t| (t, *to)).collect());
         }
