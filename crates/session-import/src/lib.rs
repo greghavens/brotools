@@ -545,6 +545,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
     let mut origins = BTreeMap::new();
     for playlist in &report.tracks {
         let mut track = Track {
+            frozen: None,
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
