@@ -515,3 +515,20 @@ fn both_menus_open_in_every_state() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_shortcut_released_within_the_frame_still_counts() -> Result<()> {
+    let mut window = Window::new()?;
+    window.pick(0.5, 0);
+    let event = |pressed, modifiers| Event::Key {
+        key: Key::L,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    // Nothing is held any more when the frame begins.
+    window.quick(vec![event(true, COMMAND), event(false, COMMAND)]);
+    assert!(window.clip(0, 0).props.lock.edit);
+    assert!(window.studio.locations.is_none());
+    Ok(())
+}
