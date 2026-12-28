@@ -12,6 +12,7 @@ mod preflight;
 mod recovery;
 mod routes;
 mod tempo;
+mod tools;
 use super::*;
 use brotools_engine::{History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
@@ -137,8 +138,11 @@ struct Studio {
     io: audio_io::Setup,
     setup_open: bool,
     score: brotools_engine::midi::Score,
+    /// Grid value used by the Grid mode.
     grid: brotools_engine::midi::Grid,
-    shuffle: bool,
+    mode: tools::Mode,
+    tool: tools::Tool,
+    span: Option<tools::Span>,
     clipboard: Option<clipboard::Audio>,
     paste_target: Option<usize>,
     roll: Option<notes::Roll>,
@@ -176,7 +180,7 @@ struct Studio {
     confirm_close: bool,
     close_cleanup_failed: bool,
     allow_close: bool,
-    drag: Option<(usize, usize, u64, f32)>,
+    drag: Option<tools::Drag>,
     inspector: Option<ClipEdit>,
     mix_before: Option<Session>,
     rack: Option<plugins::Rack>,
@@ -341,6 +345,8 @@ enum Action {
     Duplicate,
     Move(usize, usize, u64),
     Seek(u64),
+    ClearRange,
+    SeparateRange,
 }
 fn clock(frame: u64, hz: u32) -> String {
     let ms = u128::from(frame) * 1000 / u128::from(hz);
@@ -474,6 +480,7 @@ impl Studio {
         self.selection = None;
         self.paste_target = None;
         self.drag = None;
+        self.span = None;
         self.inspector = None;
         self.mix_before = None;
         if !keep {
@@ -779,6 +786,28 @@ impl Studio {
                     self.status = if redo { "Redone" } else { "Undone" }.into();
                 }
             }
+            Action::ClearRange | Action::SeparateRange => {
+                let before = self.doc.clone().ok_or("open a project")?;
+                let span = self.span.clone().ok_or("select a range first")?;
+                let mut next = before.clone();
+                let tracks = next.linked(span.tracks());
+                let clear = matches!(a, Action::ClearRange);
+                let changed = if clear {
+                    let close = self.mode == tools::Mode::Shuffle;
+                    next.clear_range(&tracks, span.range(), close)?
+                } else {
+                    next.separate_range(&tracks, span.range())?
+                };
+                if !changed {
+                    self.status = "Nothing to edit in the selection".into();
+                    return Ok(());
+                }
+                self.refresh(next, self.path.clone(), self.pool.clone())?;
+                self.history.record(before);
+                self.span = Some(span);
+                let done = if clear { "Cleared" } else { "Separated" };
+                self.status = format!("{done} the selected range");
+            }
             Action::Copy(cut) => {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
                 let (i, j) = self.selection.ok_or("choose a clip")?;
@@ -869,7 +898,7 @@ impl Studio {
                             clip.muted = !original.muted;
                         }
                         Action::Delete => {
-                            if self.shuffle {
+                            if self.mode == tools::Mode::Shuffle {
                                 next.tracks[i].shuffle_delete(j)?;
                             } else {
                                 next.tracks[i].clips.remove(j);
@@ -922,6 +951,22 @@ impl Studio {
             self.peak = 0.;
         }
     }
+    /// A selected range comes first, then the selected clip.
+    fn deletion(&self) -> Action {
+        match self.ranged() {
+            true => Action::ClearRange,
+            false => Action::Delete,
+        }
+    }
+    fn separation(&self) -> Action {
+        match self.ranged() {
+            true => Action::SeparateRange,
+            false => Action::Split,
+        }
+    }
+    fn ranged(&self) -> bool {
+        self.span.as_ref().is_some_and(|s| !s.range().is_empty())
+    }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
@@ -935,6 +980,19 @@ impl Studio {
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::R)) {
                 self.open_routes();
                 return;
+            }
+            for (mode, _, _, key) in tools::Mode::ALL {
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
+                    self.mode = mode;
+                }
+            }
+            for (tool, _, _, key) in tools::Tool::ALL {
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
+                    self.tool = tool;
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.span = None;
             }
             // egui-winit translates system clipboard shortcuts to semantic
             // events. The desktop clipboard receives only an opaque label.
@@ -990,10 +1048,10 @@ impl Studio {
                     })
                 } else if i.modifiers.is_none() && i.key_pressed(Key::U) {
                     Some(Action::ToggleClipMute)
-                } else if i.key_pressed(Key::B) {
-                    Some(Action::Split)
-                } else if i.key_pressed(Key::Delete) {
-                    Some(Action::Delete)
+                } else if i.key_pressed(Key::B) || i.modifiers.command && i.key_pressed(Key::E) {
+                    Some(self.separation())
+                } else if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                    Some(self.deletion())
                 } else {
                     None
                 }
@@ -1251,70 +1309,6 @@ impl Studio {
                 self.action(Action::Stop);
             }
             self.cycle.controls(ui, self.end, self.cursor, playing);
-            use brotools_engine::midi::Grid;
-            ui.menu_button(
-                if self.shuffle {
-                    "Shuffle"
-                } else if self.grid == Grid::Slip {
-                    "Slip"
-                } else {
-                    "Grid •"
-                },
-                |ui| {
-                    ui.label(if self.score.has_clock() {
-                        "Follow MIDI tempo map"
-                    } else {
-                        "120 BPM · default clock"
-                    });
-                    for (mode, label) in [
-                        (Grid::Slip, "Slip · free placement"),
-                        (Grid::Quarter, "1/4 note"),
-                        (Grid::Eighth, "1/8 note"),
-                        (Grid::EighthTriplet, "1/8 triplet"),
-                        (Grid::Sixteenth, "1/16 note"),
-                        (Grid::ThirtySecond, "1/32 note"),
-                    ] {
-                        if ui.selectable_value(&mut self.grid, mode, label).clicked() {
-                            ui.close();
-                        }
-                    }
-                    let key = ui.id().with("sample-grid");
-                    let mut step = match self.grid {
-                        Grid::Samples(n) => n,
-                        _ => ui.data(|d| d.get_temp::<u32>(key)).unwrap_or(100),
-                    };
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(matches!(self.grid, Grid::Samples(_)), "Samples")
-                            .clicked()
-                        {
-                            self.grid = Grid::Samples(step);
-                        }
-                        if ui
-                            .add(egui::DragValue::new(&mut step).range(1..=u32::MAX))
-                            .changed()
-                        {
-                            self.grid = Grid::Samples(step);
-                        }
-                    });
-                    ui.data_mut(|d| d.insert_temp(key, step));
-                    ui.separator();
-                    ui.checkbox(&mut self.shuffle, "Shuffle · close gap on Delete");
-                    ui.separator();
-                    for (name, action) in [
-                        ("Cut · Ctrl/Cmd X", Action::Copy(true)),
-                        ("Copy · Ctrl/Cmd C", Action::Copy(false)),
-                        ("Paste at cursor · Ctrl/Cmd V", Action::Paste),
-                        ("Duplicate after clip · Ctrl/Cmd D", Action::Duplicate),
-                    ] {
-                        if ui.button(name).clicked() {
-                            ui.close();
-                            self.action(action);
-                        }
-                    }
-                    ui.label("Hold Shift to bypass snapping while dragging.");
-                },
-            );
             if ui
                 .add_enabled(
                     self.doc.is_some(),
@@ -1343,7 +1337,7 @@ impl Studio {
                 .on_hover_text("B · split at cursor")
                 .clicked()
             {
-                self.action(Action::Split);
+                self.action(self.separation());
             }
             ui.menu_button("Fades", |ui| {
                 for (label, batch, linear) in [
@@ -1363,7 +1357,7 @@ impl Studio {
                 ui.label("Replaces inner ramps of overlapping clips.");
             });
             if ui.button("Delete").clicked() {
-                self.action(Action::Delete);
+                self.action(self.deletion());
             }
             ui.separator();
             if ui.button("−").clicked() {
@@ -1394,6 +1388,97 @@ impl Studio {
                     ACCENT
                 },
             );
+        });
+    }
+    /// Edit modes, grid value and tools, the way they sit above the tracks.
+    fn edit_bar(&mut self, ui: &mut egui::Ui) {
+        use brotools_engine::midi::Grid;
+        ui.horizontal(|ui| {
+            for (mode, name, help, _) in tools::Mode::ALL {
+                let pick = ui.selectable_label(self.mode == mode, name);
+                if pick.on_hover_text(help).clicked() {
+                    self.mode = mode;
+                }
+            }
+            let mut grid = match self.grid {
+                Grid::Slip => Grid::Quarter,
+                other => other,
+            };
+            let values = [
+                (Grid::Quarter, "1/4 note"),
+                (Grid::Eighth, "1/8 note"),
+                (Grid::EighthTriplet, "1/8 triplet"),
+                (Grid::Sixteenth, "1/16 note"),
+                (Grid::ThirtySecond, "1/32 note"),
+            ];
+            let mut known = values.iter();
+            let shown = known.find(|v| v.0 == grid).map_or("Samples", |v| v.1);
+            egui::ComboBox::from_id_salt("grid value")
+                .width(100.)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.label(if self.score.has_clock() {
+                        "Follows the tempo map"
+                    } else {
+                        "120 BPM until there is a tempo map"
+                    });
+                    for (value, name) in values {
+                        ui.selectable_value(&mut grid, value, name);
+                    }
+                    let samples = matches!(grid, Grid::Samples(_));
+                    if ui.selectable_label(samples, "Samples").clicked() {
+                        grid = Grid::Samples(100);
+                    }
+                })
+                .response
+                .on_hover_text("Grid value · Hold Shift to move freely in Grid mode");
+            if let Grid::Samples(step) = &mut grid {
+                ui.add(egui::DragValue::new(step).range(1..=u32::MAX));
+            }
+            self.grid = grid;
+            ui.separator();
+            for (tool, name, help, _) in tools::Tool::ALL {
+                let pick = ui.selectable_label(self.tool == tool, name);
+                if pick.on_hover_text(help).clicked() {
+                    self.tool = tool;
+                }
+            }
+            ui.separator();
+            ui.menu_button("Edit", |ui| {
+                for (name, action) in [
+                    ("Cut · Ctrl/Cmd X", Action::Copy(true)),
+                    ("Copy · Ctrl/Cmd C", Action::Copy(false)),
+                    ("Paste at cursor · Ctrl/Cmd V", Action::Paste),
+                    ("Duplicate after clip · Ctrl/Cmd D", Action::Duplicate),
+                    ("Separate · B", self.separation()),
+                    ("Clear · Delete", self.deletion()),
+                ] {
+                    if ui.button(name).clicked() {
+                        ui.close();
+                        self.action(action);
+                    }
+                }
+            });
+            let hz = self.doc.as_ref().map_or(48_000, |d| d.sample_rate);
+            if let Some(range) = self.span.as_ref().map(tools::Span::range)
+                && !range.is_empty()
+            {
+                ui.separator();
+                let parts = [
+                    ("Start", range.start),
+                    ("End", range.end),
+                    ("Length", range.end - range.start),
+                ];
+                for (name, at) in parts {
+                    ui.label(RichText::new(name).color(DIM));
+                    ui.monospace(clock(at, hz));
+                }
+                let playing = self.playback.is_some() && !self.paused;
+                let button = egui::Button::new("Loop selection");
+                if ui.add_enabled(!playing, button).clicked() {
+                    self.cycle.recall(Some(range));
+                }
+            }
         });
     }
     fn timeline(&mut self, ui: &mut egui::Ui) {
@@ -1441,14 +1526,16 @@ impl Studio {
             });
         }
         let start = (self.end as f64 - visible).max(0.) * self.scroll as f64;
-        let (r, response) = ui.allocate_exact_size(vec2(width + HEADER, 32.), egui::Sense::click());
+        let (r, response) =
+            ui.allocate_exact_size(vec2(width + HEADER, 32.), egui::Sense::click_and_drag());
         let left = r.left() + HEADER;
         let x = |frame: u64| left + ((frame as f64 - start) * scale) as f32;
         let frame = |x: f32| (start + f64::from(x - left) / scale).round().max(0.) as u64;
-        let grid = if ui.input(|i| i.modifiers.shift) {
-            brotools_engine::midi::Grid::Slip
-        } else {
-            self.grid
+        let free = self.mode != tools::Mode::Grid || ui.input(|i| i.modifiers.shift);
+        let grid = match self.grid {
+            _ if free => brotools_engine::midi::Grid::Slip,
+            brotools_engine::midi::Grid::Slip => brotools_engine::midi::Grid::Quarter,
+            value => value,
         };
         let sample_rate = doc.sample_rate;
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
@@ -1538,8 +1625,32 @@ impl Studio {
             && let Some(pos) = response.interact_pointer_pos()
             && pos.x >= left
         {
+            self.span = None;
             action = Some(Action::Seek(pointer_frame(pos.x)));
         }
+        // Dragging along the ruler selects that time on every track.
+        let last = doc.tracks.len().saturating_sub(1);
+        if let Some(pos) = response
+            .interact_pointer_pos()
+            .filter(|_| last < doc.tracks.len())
+        {
+            if response.drag_started()
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && from.x >= left
+            {
+                self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
+                self.drag = Some(tools::Drag::Select);
+            }
+            if response.dragged()
+                && let (Some(span), Some(tools::Drag::Select)) = (&mut self.span, &self.drag)
+            {
+                span.extend(last, pointer_frame(pos.x.clamp(left, r.right())));
+            }
+        }
+        let mut zoom_to = None;
+        let mut spot = None;
+        let (pointer, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
+        let mut under = None;
         let mut previous = None;
         let mut rack = None;
         egui::ScrollArea::vertical()
@@ -1679,8 +1790,15 @@ impl Studio {
                         self.recovery.changed();
                         mix_changed = true;
                     }
+                    if pointer.is_some_and(|p| row.y_range().contains(p.y)) {
+                        under = Some(i);
+                    }
+                    let touch = ui.interact(
+                        lane,
+                        ui.id().with(("lane", i)),
+                        egui::Sense::click_and_drag(),
+                    );
                     let track = &doc.tracks[i];
-                    let mut hit = false;
                     controls.horizontal(|ui| {
                         if let Some(m) = &track.midi
                             && ui.button("Piano roll").clicked()
@@ -1753,44 +1871,83 @@ impl Studio {
                             );
                         }
                     }
-                    for (j, clip) in track.clips.iter().enumerate() {
-                        let selected = self.selection == Some((i, j));
+                    let place = |clip: &brotools_engine::Clip| {
                         let x1 = x(clip.start);
                         let x2 = x(clip.start + clip.frames).max(x1 + 1.);
-                        let rect = Rect::from_min_max(
-                            pos2(x1, row.top() + 3.),
-                            pos2(x2, row.bottom() - 3.),
-                        )
-                        .intersect(lane);
-                        if !rect.is_positive() {
-                            continue;
-                        }
-                        let res = ui.interact(
-                            rect,
-                            ui.id().with(("clip", i, j)),
-                            egui::Sense::click_and_drag(),
-                        );
-                        hit |= res.hovered();
-                        if res.clicked() || res.drag_started() {
-                            self.selection = Some((i, j));
-                            if res.drag_started() {
-                                let anchor = ui.input(|input| {
-                                    input.pointer.press_origin().unwrap_or_default().x
-                                });
-                                self.drag = Some((i, j, clip.start, anchor));
-                            } else if let Some(pos) = res.interact_pointer_pos() {
-                                action = Some(Action::Seek(pointer_frame(pos.x)));
+                        Rect::from_min_max(pos2(x1, row.top() + 3.), pos2(x2, row.bottom() - 3.))
+                    };
+                    // The clip drawn last lies on top.
+                    let find = |at: egui::Pos2| {
+                        let clips = track.clips.iter().enumerate().rev();
+                        clips
+                            .map(|(j, c)| (j, place(c)))
+                            .find(|(_, r)| r.contains(at))
+                    };
+                    if let Some(at) = touch.hover_pos()
+                        && self.drag.is_none()
+                    {
+                        let hit = find(at);
+                        let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
+                        ui.ctx().set_cursor_icon(zone.cursor());
+                    }
+                    let pressed = ui.input(|i| i.pointer.press_origin());
+                    if touch.drag_started()
+                        && let Some(from) = pressed
+                    {
+                        let hit = find(from);
+                        let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
+                        self.paste_target = Some(i);
+                        self.selection = hit.map(|h| (i, h.0));
+                        self.span = None;
+                        self.drag = match (zone, hit) {
+                            (tools::Zone::Zoom, _) => None,
+                            (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
+                                track: i,
+                                clip: j,
+                                from: track.clips[j].start,
+                                hold: from.x,
+                            }),
+                            (tools::Zone::Select, _) | (_, None) => {
+                                self.selection = None;
+                                self.span = Some(tools::Span::new(i, pointer_frame(from.x)));
+                                Some(tools::Drag::Select)
+                            }
+                            (zone, Some((j, _))) => Some(tools::Drag::Edge {
+                                track: i,
+                                clip: j,
+                                zone,
+                            }),
+                        };
+                    } else if touch.clicked()
+                        && let Some(at) = touch.interact_pointer_pos()
+                    {
+                        let hit = find(at);
+                        let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
+                        self.paste_target = Some(i);
+                        self.span = None;
+                        if zone == tools::Zone::Zoom {
+                            zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
+                        } else {
+                            self.selection = hit.map(|h| (i, h.0));
+                            action = Some(Action::Seek(pointer_frame(at.x)));
+                            if self.mode == tools::Mode::Spot && zone == tools::Zone::Grab {
+                                spot = self.selection;
                             }
                         }
-                        if res.double_clicked() {
-                            let (fade_in, fade_out) =
-                                clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
-                            self.inspector = Some(ClipEdit {
-                                original_bounds: (clip.offset, clip.frames),
-                                clip: clip.clone(),
-                                fade_in,
-                                fade_out,
-                            });
+                    }
+                    if touch.double_clicked() && self.tool != tools::Tool::Zoom {
+                        spot = touch
+                            .interact_pointer_pos()
+                            .and_then(find)
+                            .map(|h| (i, h.0));
+                    }
+                    for (j, clip) in track.clips.iter().enumerate() {
+                        let selected = self.selection == Some((i, j));
+                        let whole = place(clip);
+                        let (x1, x2) = (whole.left(), whole.right());
+                        let rect = whole.intersect(lane);
+                        if !rect.is_positive() {
+                            continue;
                         }
                         let muted = clip.muted || track.mute || self.solo.is_some_and(|s| s != i);
                         let tint = if muted { DIM } else { color };
@@ -1855,24 +2012,76 @@ impl Studio {
                                 Stroke::new(1.5_f32, tint),
                             );
                         }
-                        if let Some((a, b, origin, anchor)) = self.drag
-                            && (a, b) == (i, j)
-                        {
-                            let to = origin.saturating_add_signed(
-                                (f64::from(
-                                    ui.input(|input| {
-                                        input.pointer.latest_pos().map_or(anchor, |p| p.x)
-                                    }) - anchor,
-                                ) / scale)
-                                    .round() as i64,
-                            );
-                            let to = snap(to);
+                    }
+                    let at = pointer.map_or(left, |p| p.x);
+                    match self.drag {
+                        Some(tools::Drag::Move {
+                            track: t,
+                            clip,
+                            from,
+                            hold,
+                        }) if t == i => {
+                            let moved = (f64::from(at - hold) / scale).round() as i64;
+                            let to = snap(from.saturating_add_signed(moved));
                             p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
-                            if res.drag_stopped() {
+                            if let Some(c) = track.clips.get(clip) {
+                                let ghost = place(c).translate(vec2(x(to) - x(from), 0.));
+                                p.rect_stroke(
+                                    ghost,
+                                    4.,
+                                    Stroke::new(1.5_f32, C::WHITE),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if touch.drag_stopped() {
                                 self.drag = None;
-                                action = Some(Action::Move(i, j, to));
+                                action = Some(Action::Move(i, clip, to));
                             }
                         }
+                        Some(tools::Drag::Edge {
+                            track: t,
+                            clip: j,
+                            zone,
+                        }) if t == i => {
+                            if let Some(clip) = track.clips.get(j) {
+                                let media = self.pool.length(&self.path, sample_rate, clip);
+                                let to = pointer_frame(at.max(left));
+                                match tools::drag_edge(clip, zone, to, media) {
+                                    Ok(edit) => {
+                                        let shape = place(&edit);
+                                        p.rect_stroke(
+                                            shape,
+                                            4.,
+                                            Stroke::new(2_f32, C::WHITE),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if let Some(f) = edit.fades {
+                                            let line = Stroke::new(2_f32, C::WHITE);
+                                            let end = edit.start + edit.frames;
+                                            if zone == tools::Zone::FadeIn {
+                                                let top =
+                                                    pos2(x(edit.start + f.fade_in), shape.top());
+                                                p.line_segment([shape.left_bottom(), top], line);
+                                            } else if zone == tools::Zone::FadeOut {
+                                                let top = pos2(x(end - f.fade_out), shape.top());
+                                                p.line_segment([top, shape.right_bottom()], line);
+                                            }
+                                        }
+                                        if touch.drag_stopped() && edit != *clip {
+                                            action = Some(Action::Edit(edit));
+                                        }
+                                    }
+                                    Err(e) if touch.drag_stopped() => {
+                                        self.status = format!("Error · {e}");
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if touch.drag_stopped() {
+                                self.drag = None;
+                            }
+                        }
+                        _ => {}
                     }
                     // Draw both sides above overlapping waveforms, including
                     // source-anchored ramps inherited by a later split.
@@ -1919,14 +2128,17 @@ impl Studio {
                             }
                         }
                     }
-                    if !hit
-                        && ui.rect_contains_pointer(lane)
-                        && ui.input(|input| input.pointer.primary_clicked())
-                        && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+                    if let Some(span) = &self.span
+                        && span.tracks().contains(&i)
+                        && !span.range().is_empty()
                     {
-                        self.selection = None;
-                        self.paste_target = Some(i);
-                        action = Some(Action::Seek(pointer_frame(pos.x)));
+                        let range = span.range();
+                        let (from, to) = (x(range.start), x(range.end));
+                        p.rect_filled(
+                            Rect::from_x_y_ranges(from..=to, lane.y_range()),
+                            0.,
+                            C::from_rgba_unmultiplied(238, 242, 246, 56),
+                        );
                     }
                     p.vline(
                         x(self.cursor),
@@ -1935,6 +2147,45 @@ impl Studio {
                     );
                 }
             });
+        if matches!(self.drag, Some(tools::Drag::Select)) {
+            let at = pointer.map_or(left, |p| p.x.clamp(left, r.right()));
+            let over_ruler = pointer.is_some_and(|p| r.y_range().contains(p.y));
+            if let (Some(span), Some(track), false) = (&mut self.span, under, over_ruler) {
+                span.extend(track, pointer_frame(at));
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.drag = None;
+                if let Some(range) = self.span.as_ref().map(tools::Span::range) {
+                    action = Some(Action::Seek(range.start));
+                }
+            }
+        }
+        if let Some((center, factor)) = zoom_to {
+            self.zoom = (self.zoom * factor).clamp(1., 128.);
+            let visible = self.end.max(1) as f64 / f64::from(self.zoom);
+            let hidden = self.end as f64 - visible;
+            let first = center as f64 - visible / 2.;
+            self.scroll = if hidden > 0. {
+                (first / hidden) as f32
+            } else {
+                0.
+            };
+        }
+        if let Some((i, j)) = spot
+            && let Some(clip) = self
+                .doc
+                .as_ref()
+                .and_then(|d| d.tracks.get(i)?.clips.get(j))
+        {
+            let (fade_in, fade_out) = clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
+            self.selection = Some((i, j));
+            self.inspector = Some(ClipEdit {
+                original_bounds: (clip.offset, clip.frames),
+                clip: clip.clone(),
+                fade_in,
+                fade_out,
+            });
+        }
         if let Some(track) = rack {
             self.open_rack(track);
         }
@@ -2180,7 +2431,10 @@ impl eframe::App for Studio {
         self.zoom = self.zoom.max(1.);
         egui::TopBottomPanel::top("transport")
             .frame(egui::Frame::new().fill(PANEL).inner_margin(14))
-            .show(ctx, |ui| self.bar(ui));
+            .show(ctx, |ui| {
+                self.bar(ui);
+                self.edit_bar(ui);
+            });
         egui::TopBottomPanel::bottom("status")
             .frame(egui::Frame::new().fill(PANEL).inner_margin(10))
             .show(ctx, |ui| {
