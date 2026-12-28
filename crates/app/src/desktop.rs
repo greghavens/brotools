@@ -21,6 +21,7 @@ mod routes;
 mod rulers;
 mod skin;
 mod solo;
+mod sounds;
 mod surfaces;
 mod tempo;
 mod toolbar;
