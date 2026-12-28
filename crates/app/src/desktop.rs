@@ -353,8 +353,12 @@ fn clock(frame: u64, hz: u32) -> String {
     )
 }
 /// A mono strip has one position. A stereo strip places each side.
-fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan) {
+/// Automation takes over the dials while it is there.
+fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
     ui.horizontal(|ui| {
+        if moving {
+            ui.disable();
+        }
         let mut dial = |at: &mut f32, name: &str| {
             let mut value = (*at * 100.).round() as i32;
             let shown = |n: f64, _: std::ops::RangeInclusive<usize>| match n as i32 {
@@ -393,7 +397,7 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan) {
         if let Some(right) = &mut pan.right {
             dial(right, "Pan right side");
         }
-        ui.label("Pan");
+        ui.label(if moving { "Pan •" } else { "Pan" });
     });
 }
 
@@ -1648,7 +1652,7 @@ impl Studio {
                             .fixed_decimals(2),
                     );
                     match &mut pan {
-                        Some(pan) => pan_dials(&mut controls, pan),
+                        Some(pan) => pan_dials(&mut controls, pan, !t.pan_points.is_empty()),
                         None => {
                             controls.add(
                                 egui::Slider::new(&mut bal, -1.0..=1.0)
