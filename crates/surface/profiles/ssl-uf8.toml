@@ -1,0 +1,6 @@
+schema = 1
+name = "SSL UF8"
+status = "unverified"
+note = "Needs SSL 360 on Mac or Windows, with a layer set to Mackie Control. It also offers HUI."
+protocol = "mackie_control"
+units = 1
