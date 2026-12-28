@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Publish the three packages as one GitHub release. The release stays an invisible
-# draft until all three files are complete. Any failure deletes that draft.
+# draft until all three files are complete. Any failure deletes that draft, and the
+# next run for the tag clears one that a lost connection left behind.
 # Usage: scripts/publish-release.sh TAG COMMIT FOLDER. Needs GH_TOKEN and GH_REPO.
 set -euo pipefail
 tag=$1 commit=$2 folder=$3
@@ -8,14 +9,18 @@ version=$(scripts/version.sh "$tag")
 files=("Bro-Tools-$version-Linux.AppImage" "Bro-Tools-$version-macOS.dmg" "Bro-Tools-$version-Windows-Setup.exe")
 for file in "${files[@]}"; do test -s "$folder/$file"; done
 
-# A tag can move or vanish while the packages build.
-test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$commit" ||
-  { echo "Tag $tag no longer points at $commit" >&2; exit 1; }
+# A tag can move or vanish while the packages build and upload.
+check_tag() {
+  test "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" = "$commit" ||
+    { echo "Tag $tag no longer points at $commit" >&2; exit 1; }
+}
+check_tag
+scripts/discard-drafts.sh "$tag"
 existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$tag\") | .html_url")
 test -z "$existing" || { echo "$tag already has a release: $existing" >&2; exit 1; }
 
-options=()
-case $version in *-*) options=(-F prerelease=true) ;; esac
+prerelease=false
+case $version in *-*) prerelease=true ;; esac
 notes="Download the file for your computer, install it and open Bro Tools.
 
 - Linux: the AppImage
@@ -23,21 +28,19 @@ notes="Download the file for your computer, install it and open Bro Tools.
 - Windows: the Setup program
 
 [Installation help](https://greghavens.github.io/brotools/getting-started.html#install)"
-# Creating by id keeps every later step on this draft and no other release.
-id=
 clean() {
   status=$?
   trap - EXIT INT TERM
-  if [ -n "$id" ] && [ "$(gh api "repos/$GH_REPO/releases/$id" --jq .draft)" = true ]; then
-    gh api -X DELETE "repos/$GH_REPO/releases/$id"
-    echo "Deleted the unfinished draft. Nothing was published." >&2
-  fi
+  [ "$status" = 0 ] || scripts/discard-drafts.sh "$tag" || true
   exit "$status"
 }
 trap clean EXIT
 trap 'exit 130' INT TERM
+# The marker lets discard-drafts.sh tell this draft from any other. Working by id
+# keeps every later step on this release.
 id=$(gh api "repos/$GH_REPO/releases" -f tag_name="$tag" -f target_commitish="$commit" \
-  -f name="Bro Tools $version" -f body="$notes" -F draft=true ${options[@]+"${options[@]}"} --jq .id)
+  -f name="Bro Tools $version" -f body="<!-- release workflow draft -->" \
+  -F draft=true -F prerelease="$prerelease" --jq .id)
 for file in "${files[@]}"; do
   gh api -X POST "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$file" \
     -H "Content-Type: application/octet-stream" --input "$folder/$file" --silent
@@ -49,4 +52,5 @@ done | sort)
 actual=$(gh api "repos/$GH_REPO/releases/$id" \
   --jq '.assets[] | "\(.name) \(.state) \(.size) \(.digest)"' | sort)
 test "$actual" = "$expected" || { printf 'Expected:\n%s\nUploaded:\n%s\n' "$expected" "$actual" >&2; exit 1; }
-gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false --jq .html_url
+check_tag
+gh api -X PATCH "repos/$GH_REPO/releases/$id" -f body="$notes" -F draft=false --jq .html_url
