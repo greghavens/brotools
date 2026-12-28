@@ -1,7 +1,7 @@
 //! Clip groups and loops. Every member notes the group it is in, so clips keep
 //! playing and editing on their own. A loop is a group of repeated passes.
 use super::*;
-use clips::joined;
+use clips::{hands_over, joined};
 use crossfade::edge;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -264,22 +264,18 @@ pub(super) fn rejoins(a: &Clip, b: &Clip) -> bool {
             x.pass == y.pass && (same || cut)
         })
 }
-/// Close the cuts that part the groups of clip `a` from those of `b`.
-pub(super) fn rejoin(clips: &mut [Clip], a: usize, b: usize) -> Result<()> {
-    let (home, next) = (clips[a].clone(), clips[b].clone());
+/// Close the cuts that part the groups of clip `home` from those of `next`, for
+/// their members on every track.
+pub(super) fn rejoin(tracks: &mut [Track], home: &Clip, next: &Clip) -> Result<()> {
     for (x, y) in home.props.groups.iter().zip(&next.props.groups) {
-        let parts = [x.key(&home), y.key(&next)];
+        let parts = [x.key(home), y.key(next)];
         if parts[0] == parts[1] {
             continue;
         }
-        let (start, end) = (x.begin(&home), y.stop(&next));
-        for clip in clips.iter_mut() {
-            if !clip
-                .props
-                .groups
-                .iter()
-                .any(|g| parts.contains(&g.key(clip)))
-            {
+        let (start, end) = (x.begin(home), y.stop(next));
+        for clip in tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            let mut own = clip.props.groups.iter();
+            if !own.any(|g| parts.contains(&g.key(clip))) {
                 continue;
             }
             clip.editable()?;
@@ -650,12 +646,13 @@ fn release(clip: &mut Clip, other: &Clip) -> Result<()> {
     let Some(mut fades) = clip.fades else {
         return Ok(());
     };
-    if other.start > clip.start {
+    if hands_over(clip, other) {
         fades.fade_out = 0;
         fades.out_shape = FadeShape::Linear;
         clip.fades = Some(fades);
     } else {
-        let lead = fades.fade_in;
+        // A cut may have taken the head of the ramp already.
+        let lead = (fades.first + fades.fade_in).saturating_sub(clip.offset);
         fades.fade_in = 0;
         fades.in_shape = FadeShape::Linear;
         let mut rest = takes::portion(clip, clip.start + lead..u64::MAX)?
