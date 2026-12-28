@@ -2990,6 +2990,23 @@ mod tests {
         assert!(close(&mut studio, vec![]));
         assert!(std::mem::take(&mut studio.confirm_close));
         studio.editing.dialog = None;
+        // They still count while the question about the lock is open.
+        studio.selection = Some((0, 0));
+        studio.run(Action::Command(edits::Command::EditLock))?;
+        studio.run(Action::Save(false))?;
+        assert!(!close(&mut studio, vec![]));
+        let names = vec![((0, 0), "Verse".into())];
+        studio.action(Action::Command(edits::Command::Rename(names)));
+        assert!(matches!(
+            studio.editing.dialog,
+            Some(edit_dialogs::Dialog::Locked(_))
+        ));
+        assert!(close(&mut studio, vec![]));
+        assert!(std::mem::take(&mut studio.confirm_close));
+        studio.editing.dialog = None;
+        studio.selection = Some((0, 0));
+        studio.run(Action::Command(edits::Command::EditLock))?;
+        studio.run(Action::Save(false))?;
         // A render that began in this frame.
         let (done, wait) = std::sync::mpsc::channel::<()>();
         studio.collection = Some(std::thread::spawn(move || {
