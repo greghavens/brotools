@@ -39,9 +39,6 @@ enum Change {
 }
 
 impl Studio {
-    pub(super) fn open_rack(&mut self, track: usize) {
-        self.open_rack_at(track, 0);
-    }
     pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
         self.rack = Some(Rack {
             track,
@@ -425,7 +422,7 @@ mod tests {
             MediaPool::default(),
         )?;
         let mut check = |names: &[&str], path: PathBuf, stays: bool| -> Result<()> {
-            app.open_rack(1);
+            app.open_rack_at(1, 0);
             app.refresh(session(names), path, MediaPool::default())?;
             assert_eq!(app.rack.is_some(), stays, "{names:?}");
             Ok(())
