@@ -29,7 +29,7 @@ impl Rack {
     }
 }
 /// A change to the chain, as opposed to a change of one control.
-enum Change {
+pub(super) enum Change {
     Add(&'static str),
     Remove(usize),
     Swap(usize, usize),
@@ -296,7 +296,7 @@ fn key_input(
     });
 }
 
-fn controls(
+pub(super) fn controls(
     ui: &mut egui::Ui,
     s: &'static Spec,
     insert: &mut Insert,
