@@ -80,8 +80,10 @@ impl Solo {
     pub fn places(before: &Session, after: &Session) -> Vec<Option<usize>> {
         // Adding an instrument changes the MIDI format, never the events.
         let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
+        let kind = |t: &Track| (t.routing.auxiliary, t.midi.is_some());
         let alike = |(a, b): (&Track, &Track)| {
-            (&a.name, &a.clips, notes(a)) == (&b.name, &b.clips, notes(b))
+            let same = (&a.name, &a.clips, notes(a)) == (&b.name, &b.clips, notes(b));
+            same && kind(a) == kind(b) && a.origin == b.origin
         };
         let (old, count) = (before.tracks.len(), after.tracks.len());
         let fewest = old.min(count);
@@ -91,12 +93,13 @@ impl Solo {
         let tail = pairs.take(fewest - head).take_while(|&p| alike(p)).count();
         let block = head + tail == fewest;
         let place = |i: usize| {
-            let name = &before.tracks.get(i)?.name;
+            let track = before.tracks.get(i)?;
+            let is = |t: &Track| t.name == track.name && kind(t) == kind(track);
             let one = |d: &Session| {
-                let mut all = (0..d.tracks.len()).filter(|&n| d.tracks[n].name == *name);
+                let mut all = (0..d.tracks.len()).filter(|&n| is(&d.tracks[n]));
                 all.next().filter(|_| all.next().is_none())
             };
-            let same = after.tracks.get(i).is_some_and(|t| t.name == *name);
+            let same = after.tracks.get(i).is_some_and(is);
             if same && before.tracks.len() == count {
                 return Some(i);
             }
