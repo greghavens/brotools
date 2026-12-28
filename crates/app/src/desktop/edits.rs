@@ -13,6 +13,8 @@ pub(super) enum Command {
     TimeLock,
     Front(bool),
     Mute,
+    /// A color, or none for the usual one.
+    Color(Paint, Option<[u8; 3]>),
     Delete,
     Split,
     /// Move the clip at this place of a track to a new start.
@@ -45,6 +47,13 @@ pub(super) enum Command {
     /// Silences as the Strip Silence window found them.
     Strip(Vec<Silence>, Strip, Option<Naming>),
 }
+/// What a color goes to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Paint {
+    #[default]
+    Tracks,
+    Clips,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Cut {
     ToSelection,
@@ -60,6 +69,7 @@ impl Command {
     fn steady(&self, old: &Session, new: &Session) -> bool {
         match self {
             Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
+            Self::Color(..) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
@@ -404,6 +414,17 @@ impl Studio {
             clips,
         })
     }
+    /// Tracks of the selected range, or the one that is selected.
+    pub(super) fn painted_tracks(&self) -> Option<BTreeSet<usize>> {
+        let doc = self.doc.as_ref()?;
+        let one = self.paste_target.or(self.selection.map(|s| s.0));
+        let tracks: BTreeSet<_> = match &self.span {
+            Some(span) => span.tracks().collect(),
+            None => one.into_iter().collect(),
+        };
+        let fit = !tracks.is_empty() && tracks.iter().all(|&t| t < doc.tracks.len());
+        fit.then_some(tracks)
+    }
     /// Audio tracks that the cursor stands on.
     fn under_cursor(&self) -> Result<BTreeSet<usize>> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -561,6 +582,16 @@ impl Studio {
                 let on = whole.iter().any(|&(t, c)| !doc.tracks[t].clips[c].muted);
                 set_muted(doc, &whole, on, self.editing.allow)?;
                 if on { "Muted" } else { "Unmuted" }.into()
+            }
+            &Command::Color(Paint::Tracks, color) => {
+                let tracks = self.painted_tracks().ok_or("select a track first")?;
+                doc.set_color(&tracks, color)?;
+                "Colored the track".into()
+            }
+            &Command::Color(Paint::Clips, color) => {
+                let clips = self.area()?.whole()?.clone();
+                doc.color_clips(&clips, color)?;
+                "Colored the clips".into()
             }
             Command::Delete => {
                 let area = self.area()?;
