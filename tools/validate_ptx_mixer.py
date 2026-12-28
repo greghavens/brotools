@@ -174,24 +174,37 @@ class Desk:
                 sent = (x*level, x*level)
             else:
                 sent = tuple(x*level for x in spread(pair, pan))
-            fader = next((m for m in self.masters if any(self.meet(p, path) for p in m["main"]["to"])), None)
-            hears = [fader] if fader and not past else [x for x in self.aux if self.meet(x["in"], path)]
-            for other in hears:
-                bus = self.m.paths[other["in"] or other["main"]["to"][0]][0]
-                into = sent
-                if len(mine) == 1 and mine[0] in bus[:2] and len(bus) > 1:
-                    into = (sent[0], 0.) if bus[0] == mine[0] else (0., sent[0])
-                elif len(bus) == 1 and len(mine) > 1:
-                    into = (sent[mine.index(bus[0]) % 2],) * 2
-                if (id(other), into) in reached:
-                    continue
-                reached.add((id(other), into))
-                got = self.run(other, into, at, depth+1)
-                out = [out[0]+got[0], out[1]+got[1]]
-            real = set(mine) & self.m.speakers
-            if real and (past or not fader) and "speakers" not in reached:
-                reached.add("speakers")
-                out = [out[0]+sent[0], out[1]+sent[1]]
+            def owner(channel):
+                return next((m for m in self.masters if not past and any(
+                    p == path or channel in self.m.paths[p][0] for p in m["main"]["to"])), None)
+
+            # Each side of a wider path can run through a master of its own.
+            owners = [owner(c) for c in mine[:2]]
+            if len(owners) == 1 or owners[0] is owners[1]:
+                parts = [(owners[0], (1, 1))]
+            else:
+                parts = [(owners[0], (1, 0)), (owners[1], (0, 1))]
+            for fader, open_sides in parts:
+                part = (sent[0]*open_sides[0], sent[1]*open_sides[1])
+                hears = [fader] if fader else [x for x in self.aux if self.meet(x["in"], path)]
+                for other in hears:
+                    bus = self.m.paths[other["in"] or other["main"]["to"][0]][0]
+                    into = part
+                    if len(mine) == 1 and mine[0] in bus[:2] and len(bus) > 1:
+                        into = (part[0], 0.) if bus[0] == mine[0] else (0., part[0])
+                    elif len(bus) == 1 and len(mine) > 1:
+                        side = mine.index(bus[0]) % 2
+                        if not open_sides[side]:
+                            continue
+                        into = (part[side],) * 2
+                    if (id(other), into) in reached:
+                        continue
+                    reached.add((id(other), into))
+                    got = self.run(other, into, at, depth+1)
+                    out = [out[0]+got[0], out[1]+got[1]]
+                if set(mine) & self.m.speakers and not fader and ("speakers", open_sides) not in reached:
+                    reached.add(("speakers", open_sides))
+                    out = [out[0]+part[0], out[1]+part[1]]
         return out
 
     def run(self, strip, pair, at, depth=0):
@@ -260,6 +273,19 @@ class Session:
         return out
 
 
+def behind_fader(strip, home, order):
+    """The converted strip that has to hold these inserts, taken off the list."""
+    fader = strip["main"]
+    resting = strip["on"] and fader["volume"] == [(0, 0)] and fader["mute"] == [(0, 0)]
+    if strip["kind"] != MASTER or not strip["inserts"] or resting:
+        return home
+    # Inserts of a master sit behind its fader, so the fader's own rack stays empty.
+    assert not home.get("inserts"), f"inserts of {strip['name']} ahead of its fader"
+    after = order.pop(0)
+    assert home["routing"]["output"] == after["name"], "master inserts"
+    return after
+
+
 def check(s, doc, report, count):
     from validate_ptx import blocks
     if 0x2624 not in s.top or 0x2519 not in s.top:
@@ -291,10 +317,7 @@ def check(s, doc, report, count):
         for lane in lanes if len(lanes) > 1 else []:
             assert order.pop(0) is lane and not lane.get("inserts"), "lane order"
             assert lane["routing"]["output"] == home["name"], "lane output"
-        if strip["kind"] == MASTER and not home.get("inserts") and strip["inserts"]:
-            after = order.pop(0)
-            assert home["routing"]["output"] == after["name"], "master inserts"
-            home = after
+        home = behind_fader(strip, home, order)
         rack = [((p["compatibility"]["name"], p["compatibility"]["manufacturer"], p["compatibility"]["product"]),
                  p.get("bypass", False), p.get("original_state", "")) for p in home.get("inserts", [])]
         assert rack == [(plugins[row], off, state.hex()) for row, off, state in strip["inserts"]], f"inserts of {strip['name']}"
