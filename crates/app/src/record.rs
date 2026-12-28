@@ -105,6 +105,9 @@ impl Recording {
             inner,
         })
     }
+    pub fn reserve(&self, names: std::collections::HashSet<PathBuf>) {
+        self.inner.reserve(names);
+    }
     pub fn frames(&self) -> u64 {
         self.inner.frames()
     }
