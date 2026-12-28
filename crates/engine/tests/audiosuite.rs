@@ -1,7 +1,7 @@
 //! Plug-ins printed into real files.
 use brotools_engine::{
     Clip, Fades, MediaPool, Result, Session, Take, Track,
-    audiosuite::{AudioSuite, Files, Handles, Pass, Progress},
+    audiosuite::{AudioSuite, Files, Handles, Pass, Progress, Target},
     file_sha256,
 };
 use std::{
@@ -84,17 +84,14 @@ impl Rig {
         self.dir.path().join("Song.brotools")
     }
     fn render(&mut self, job: &AudioSuite, range: Range<u64>) -> Result<(Session, Vec<PathBuf>)> {
-        let tracks: BTreeSet<_> = (0..self.doc.tracks.len()).collect();
+        let target = Target {
+            tracks: (0..self.doc.tracks.len()).collect(),
+            range,
+            clip: None,
+        };
         let project = self.project();
         let progress = Progress::default();
-        let out = job.render(
-            &self.doc,
-            &project,
-            &mut self.pool,
-            &tracks,
-            range,
-            &progress,
-        )?;
+        let out = job.render(&self.doc, &project, &mut self.pool, &target, &progress)?;
         assert_eq!(progress.done(), 1.);
         Ok(out)
     }
@@ -113,6 +110,13 @@ impl Rig {
         player.play();
         player.render(&mut out);
         out
+    }
+}
+fn first(range: Range<u64>) -> Target {
+    Target {
+        tracks: BTreeSet::from([0]),
+        range,
+        clip: None,
     }
 }
 fn job(plugin: &str, set: &[(&str, f32)]) -> AudioSuite {
@@ -336,14 +340,12 @@ fn a_key_opens_the_gate() {
     let mut job = AudioSuite::new("gate");
     job.insert.key = Some("Audio 2".into());
     let (project, progress) = (rig.project(), Progress::default());
-    let tracks = BTreeSet::from([0]);
     let run = |job: &AudioSuite, rig: &mut Rig| {
         job.render(
             &rig.doc,
             &project,
             &mut rig.pool,
-            &tracks,
-            0..4_800,
+            &first(0..4_800),
             &progress,
         )
     };
@@ -364,10 +366,9 @@ fn refused_and_cancelled_renders_leave_nothing_behind() {
     assert!(rig.render(&AudioSuite::new("nothing"), 0..100).is_err());
     let (project, progress) = (rig.project(), Progress::default());
     progress.cancel();
-    let tracks = BTreeSet::from([0]);
     let mut run = |project: &Path, progress: &Progress| {
         let pool = &mut rig.pool;
-        invert().render(&rig.doc, project, pool, &tracks, 0..100, progress)
+        invert().render(&rig.doc, project, pool, &first(0..100), progress)
     };
     assert!(run(&project, &progress).is_err());
     let error = run(Path::new(""), &Progress::default()).unwrap_err();
@@ -381,15 +382,14 @@ fn a_preview_sounds_like_the_print() {
         clip("mono.wav", 2_000, 3_000, 1_000),
     ]]);
     rig.doc.tracks[0].clips[0].gain = 0.5;
-    let (project, tracks) = (rig.project(), BTreeSet::from([0]));
+    let project = rig.project();
     let folder = tempfile::tempdir().unwrap();
     let preview = |job: &AudioSuite, rig: &mut Rig| {
         job.preview(
             &rig.doc,
             &project,
             &mut rig.pool,
-            &tracks,
-            1_000..3_000,
+            &first(1_000..3_000),
             folder.path(),
             &Progress::default(),
         )
@@ -407,4 +407,23 @@ fn a_preview_sounds_like_the_print() {
     assert_eq!(sound.len(), 2_000);
     near(&sound[1_000..], (3_000..4_000).map(|n| -tone(n)));
     assert_eq!(rig.names(), ["mono.wav", "wide.wav"]);
+}
+
+#[test]
+fn a_chosen_clip_leaves_its_neighbour_alone() {
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 0, 0, 1_000),
+        clip("mono.wav", 800, 2_000, 1_000),
+    ]]);
+    let (project, progress) = (rig.project(), Progress::default());
+    let target = Target {
+        clip: Some(1),
+        ..first(800..1_800)
+    };
+    let (doc, files) = invert()
+        .render(&rig.doc, &project, &mut rig.pool, &target, &progress)
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(doc.tracks[0].clips[0], rig.doc.tracks[0].clips[0]);
+    assert_eq!(spans(&doc.tracks[0])[1], (800, 0, 1_000));
 }
