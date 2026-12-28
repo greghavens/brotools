@@ -15,12 +15,13 @@ mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
 mod stems;
+mod steps;
 mod stereo;
 pub use stereo::Side;
 mod takes;
 pub use takes::Take;
 mod wav;
-pub use editor::{History, MediaPool, Mixer};
+pub use editor::{History, MediaPool, Mixer, Step};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
