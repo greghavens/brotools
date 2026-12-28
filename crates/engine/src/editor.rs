@@ -293,14 +293,12 @@ fn halve(clips: &mut Vec<Clip>, index: usize, at: u64) -> Result<()> {
 impl Session {
     /// Cut these clips at one position, clip groups and loops as a whole.
     pub fn separate_clips(&mut self, clips: &Clips, at: u64) -> Result<()> {
-        let whole = self.whole_clips(clips)?;
+        let (whole, keys) = self.cut_along(clips, at)?;
         self.staged(|doc| {
             let mut numbers = groups::Numbers::new(doc);
-            let mut keys = std::collections::BTreeSet::new();
             let mut found = false;
             // From the back, as each cut adds a clip behind it.
             for &(t, c) in whole.iter().rev() {
-                keys.extend(doc.clip((t, c))?.group_keys());
                 if doc.tracks[t].clips[c].holds(at) {
                     halve(&mut doc.tracks[t].clips, c, at)?;
                     found = true;
