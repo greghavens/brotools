@@ -57,12 +57,14 @@ fn main() -> Result<()> {
                     gain: 0.25,
                     pre_fader: true,
                     pan: None,
+                    ..Default::default()
                 });
                 t.routing.sends.push(Send {
                     bus: "Echo".into(),
                     gain: 0.125,
                     pre_fader: false,
                     pan: None,
+                    ..Default::default()
                 });
             }
             for bus in ["Main", "Cue", "Echo"] {
