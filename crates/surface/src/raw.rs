@@ -11,9 +11,6 @@ use std::{
 /// The console is the second MIDI device of its card.
 const DEVICE: u8 = 1;
 const LABEL: &str = " console (direct)";
-/// Bytes left waiting before the unit counts as gone. The driver empties its
-/// own buffer as fast as the desk reads.
-const WAITING: usize = 32 * 1024;
 /// Bytes taken in one poll.
 const BATCH: usize = 16 * 1024;
 
@@ -54,35 +51,15 @@ pub(crate) fn open(name: &str) -> Result<Box<dyn Port>, String> {
         options.custom_flags(O_NONBLOCK);
     }
     let file = options.open(&path).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Box::new(Raw {
-        file,
-        waiting: vec![],
-    }))
+    Ok(Box::new(Raw { file }))
 }
 
 struct Raw<F> {
     /// Never waits, neither to read nor to write.
     file: F,
-    waiting: Vec<u8>,
-}
-impl<F: Read + Write> Raw<F> {
-    fn flush(&mut self) -> Result<(), String> {
-        while !self.waiting.is_empty() {
-            match self.file.write(&self.waiting) {
-                Ok(0) => break,
-                Ok(n) => drop(self.waiting.drain(..n)),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Ok(())
-    }
 }
 impl<F: Read + Write + Send> Port for Raw<F> {
     fn read(&mut self, into: &mut Vec<u8>) -> Result<(), String> {
-        // What waits was sent before anything that is read now.
-        self.flush()?;
         let mut part = [0; 1024];
         let mut left = BATCH;
         while left > 0 {
@@ -99,11 +76,17 @@ impl<F: Read + Write + Send> Port for Raw<F> {
         }
         Ok(())
     }
-    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.waiting.extend(bytes);
-        self.flush()?;
-        if self.waiting.len() > WAITING {
-            return Err("the unit takes nothing more".into());
+    /// The system keeps 4096 bytes, several times what a whole drawing takes.
+    /// A desk that lets them fill up is gone, and what it missed must not
+    /// reach a motor later.
+    fn write(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+        while !bytes.is_empty() {
+            match self.file.write(bytes) {
+                Ok(n) if n > 0 => bytes = &bytes[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() != ErrorKind::WouldBlock => return Err(e.to_string()),
+                _ => return Err("the unit takes nothing more".into()),
+            }
         }
         Ok(())
     }
@@ -151,19 +134,14 @@ mod tests {
         }
     }
     #[test]
-    fn what_the_unit_cannot_take_yet_follows_in_order() {
+    fn a_unit_that_takes_nothing_more_is_gone() {
         let mut port = Raw {
             file: Slow(vec![], 4, false),
-            waiting: vec![],
         };
         port.write(&[1, 2, 3]).unwrap();
-        port.write(&[4, 5, 6]).unwrap();
+        assert!(port.write(&[4, 5, 6]).is_err());
         assert_eq!(port.file.0, [1, 2, 3, 4]);
-        port.file.1 = 9;
-        port.read(&mut vec![]).unwrap();
-        assert_eq!(port.file.0, [1, 2, 3, 4, 5, 6]);
-        port.file.1 = 0;
-        assert!(port.write(&[0; WAITING + 1]).is_err());
+        assert!(port.read(&mut vec![]).is_ok());
         port.file.2 = true;
         assert!(port.read(&mut vec![]).is_err());
     }
