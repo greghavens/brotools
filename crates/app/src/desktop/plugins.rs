@@ -1973,15 +1973,22 @@ mod tests {
         load(&mut desk, &broken);
         says(&mut desk, "Not loaded: this file cannot be read");
         assert_eq!(media(&desk), Some("Hall.wav".into()));
-        // The one in use keeps its identity, and choosing it again is no step.
+        // Choosing the one in use again is no step.
         let sum = brotools_engine::file_sha256(&hall)?;
-        let doc = desk.studio.doc.as_mut().unwrap();
-        doc.tracks[0].inserts[0].impulse.as_mut().unwrap().sha256 = Some(sum.clone());
+        let kept = |desk: &Desk| desk.insert().impulse.as_ref().unwrap().sha256.clone();
+        assert_eq!(kept(&desk), Some(sum.clone()));
         let done = desk.studio.history.revision();
         load(&mut desk, &hall);
         assert_eq!(desk.studio.history.revision(), done);
-        let kept = desk.insert().impulse.as_ref().unwrap().sha256.clone();
-        assert_eq!(kept, Some(sum));
+        // Unless it holds something else, which is told and not taken.
+        let first = fs::read(&hall)?;
+        let mut other = first.clone();
+        *other.last_mut().unwrap() ^= 1;
+        fs::write(&hall, &other)?;
+        load(&mut desk, &hall);
+        says(&mut desk, "Not loaded: media changed on disk");
+        assert_eq!(kept(&desk), Some(sum));
+        fs::write(&hall, &first)?;
         load(&mut desk, &slow);
         fs::remove_file(&hall)?;
         // A refused choice does not hide what becomes of the file in use.
