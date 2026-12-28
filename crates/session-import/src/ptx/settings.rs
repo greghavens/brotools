@@ -108,15 +108,18 @@ impl Reader<'_> {
         self.switch(id) == Some(true)
     }
     /// Turns a control on if all of these are. Without them it keeps its default.
-    fn both(&mut self, ids: [&str; 2], control: &str) -> bool {
-        let [a, b] = ids.map(|id| self.switch(id));
-        let on = match (a, b) {
-            (Some(false), _) | (_, Some(false)) => false,
-            (Some(true), Some(true)) => true,
-            _ => return false,
-        };
+    fn both(&mut self, ids: [&str; 2], control: &str) -> Option<bool> {
+        let on = self.all(ids)?;
         self.put(control, f64::from(u8::from(on)));
-        on
+        Some(on)
+    }
+    /// Whether all of these are on, if the saved state tells.
+    fn all(&mut self, ids: [&str; 2]) -> Option<bool> {
+        match ids.map(|id| self.switch(id)) {
+            [Some(false), _] | [_, Some(false)] => Some(false),
+            [Some(true), Some(true)] => Some(true),
+            _ => None,
+        }
     }
     fn put(&mut self, control: &str, value: f64) {
         let known = spec(&self.to.plugin)
@@ -305,8 +308,9 @@ fn seven_band(r: &mut Reader) {
         ("l_lfrg", "lf_type"),
         ("l_hfrg", "hf_type"),
     ] {
-        let other = r.get(id) == Some(0.);
-        r.put(control, if other { 1. } else { 0. });
+        if let Some(usual) = r.switch(id) {
+            r.put(control, if usual { 0. } else { 1. });
+        }
     }
 }
 
@@ -339,17 +343,22 @@ fn dynamics(r: &mut Reader, gate: bool) {
     } else {
         r.copy(&[("d_sldG", "knee", 1.), ("d_sldD", "gain", 1.)]);
     }
-    if r.on("l_HiFE") {
-        key_filter(r, "d_HiFF", "key_lp");
-        r.expect("l_HiRG", "High Filter Type", 1.);
-    } else {
-        r.skip(&["d_HiFF", "l_HiRG"]);
+    // Without its switch a filter stays off, and what belongs to it is reported.
+    match r.switch("l_HiFE") {
+        Some(true) => {
+            key_filter(r, "d_HiFF", "key_lp");
+            r.expect("l_HiRG", "High Filter Type", 1.);
+        }
+        Some(false) => r.skip(&["d_HiFF", "l_HiRG"]),
+        None => {}
     }
-    if r.on("l_LoFE") {
-        key_filter(r, "d_LoFF", "key_hp");
-        r.expect("l_LoRG", "Low Filter Type", 1.);
-    } else {
-        r.skip(&["d_LoFF", "l_LoRG"]);
+    match r.switch("l_LoFE") {
+        Some(true) => {
+            key_filter(r, "d_LoFF", "key_hp");
+            r.expect("l_LoRG", "Low Filter Type", 1.);
+        }
+        Some(false) => r.skip(&["d_LoFF", "l_LoRG"]),
+        None => {}
     }
     r.expect("l_Phse", "Phase Invert", 0.);
     r.expect("l_sldE", "Side Chain", 0.);
@@ -387,11 +396,11 @@ fn channel_strip(r: &mut Reader) {
     r.both(["l_Dynamics On/Off", "l_Cmp In/Out"], "comp_on");
     // A ratio of one leaves the audio alone, so its other controls do not matter.
     let mut expand = r.both(["l_Dynamics On/Off", "l_Exp In/Out"], "gate_on");
-    if expand && r.get("d_Exp Ratio").is_some_and(|n| n <= 1.) {
-        expand = false;
+    if expand == Some(true) && r.get("d_Exp Ratio").is_some_and(|n| n <= 1.) {
+        expand = Some(false);
         r.put("gate_on", 0.);
     }
-    if expand {
+    if expand == Some(true) {
         r.copy(&[
             ("d_Exp Ratio", "gate_ratio", 1.),
             ("d_Exp Knee", "gate_knee", 1.),
@@ -402,7 +411,7 @@ fn channel_strip(r: &mut Reader) {
             ("d_Exp Depth", "gate_range", 1.),
         ]);
         r.expect("d_Exp Hysteresis", "Exp Hysteresis", 0.);
-    } else {
+    } else if expand == Some(false) {
         r.skip(&[
             "d_Exp Ratio",
             "d_Exp Knee",
@@ -423,12 +432,11 @@ fn channel_strip(r: &mut Reader) {
         r.both(["l_EQ On/Off", id], control);
     }
     r.put("mf_on", 0.);
-    let filters =
-        ["1", "2"].map(|n| r.on("l_Filters On/Off") && r.on(&format!("l_Filter {n} In/Out")));
+    let filters = ["1", "2"].map(|n| r.all(["l_Filters On/Off", &format!("l_Filter {n} In/Out")]));
     for (n, on) in ["1", "2"].into_iter().zip(filters) {
         // Neither kind we apply has a width.
-        r.skip(&[&format!("l_Filter {n} In/Out"), &format!("d_Filter {n} Q")]);
-        if !on {
+        r.skip(&[&format!("d_Filter {n} Q")]);
+        if on == Some(false) {
             r.skip(&[
                 &format!("d_Filter {n} Frequency"),
                 &format!("l_Filter {n} Slope 12/24dB"),
@@ -458,32 +466,31 @@ fn channel_strip(r: &mut Reader) {
         "l_Dynamics Range",
         "l_Dynamics Reveal",
     ]);
-    if !r.on("l_Sc Filter In/Out") {
+    if r.switch("l_Sc Filter In/Out") == Some(false) {
         r.skip(&["l_Sc Filter Type"]);
     }
-    if r.on("l_Filters On/Off") {
-        let mut used = [false; 2];
-        for n in ["1", "2"] {
-            if !r.on(&format!("l_Filter {n} In/Out")) {
-                continue;
-            }
-            // High pass and low pass. Band pass and notch have no counterpart.
-            let side = match r.get(&format!("l_Filter {n} Type")) {
-                Some(0.) => 0,
-                Some(1.) => 1,
-                _ => 2,
-            };
-            if side == 2 || std::mem::replace(&mut used[side], true) {
-                r.unread.push(format!("Filter {n}"));
-                continue;
-            }
-            let name = ["hp", "lp"][side];
-            let steep = r.on(&format!("l_Filter {n} Slope 12/24dB"));
-            r.put(&format!("{name}_on"), 1.);
-            r.put(&format!("{name}_slope"), if steep { 3. } else { 1. });
-            let freq = r.get(&format!("d_Filter {n} Frequency")).unwrap_or(1_000.);
-            r.put(&format!("{name}_freq"), freq);
+    let mut used = [false; 2];
+    for (n, on) in ["1", "2"].into_iter().zip(filters) {
+        if on != Some(true) {
+            continue;
         }
+        // High pass and low pass. Band pass and notch have no counterpart.
+        let side = match r.get(&format!("l_Filter {n} Type")) {
+            Some(0.) => 0,
+            Some(1.) => 1,
+            _ => 2,
+        };
+        if side == 2 || std::mem::replace(&mut used[side], true) {
+            r.unread.push(format!("Filter {n}"));
+            continue;
+        }
+        let name = ["hp", "lp"][side];
+        r.put(&format!("{name}_on"), 1.);
+        if let Some(steep) = r.switch(&format!("l_Filter {n} Slope 12/24dB")) {
+            r.put(&format!("{name}_slope"), if steep { 3. } else { 1. });
+        }
+        let freq = format!("d_Filter {n} Frequency");
+        r.copy(&[(&freq, &format!("{name}_freq"), 1.)]);
     }
     r.expect("l_Process Order", "Process Order", 0.);
     r.expect("l_Fader Volume Pre/Post", "Fader Volume Pre/Post", 0.);
@@ -588,14 +595,14 @@ fn modern(r: &mut Reader) {
         ("d_Depth", "depth", -1.),
         ("l_Sc Listen In/Out", "key_listen", 1.),
     ]);
-    if r.on("l_Sc Filter In/Out") {
-        match r.get("l_Sc Filter Type") {
+    match r.switch("l_Sc Filter In/Out") {
+        Some(true) => match r.get("l_Sc Filter Type") {
             Some(0.) => key_filter(r, "d_Sc Filter Frequency", "key_hp"),
             Some(1.) => key_filter(r, "d_Sc Filter Frequency", "key_lp"),
             _ => r.unread.push("Sc Filter".into()),
-        }
-    } else {
-        r.skip(&["l_Sc Filter Type", "d_Sc Filter Frequency", "d_Sc Filter Q"]);
+        },
+        Some(false) => r.skip(&["l_Sc Filter Type", "d_Sc Filter Frequency", "d_Sc Filter Q"]),
+        None => {}
     }
     r.skip(&["l_Meters Tab"]);
     r.expect("l_Compression Solo", "Compression Solo", 0.);
@@ -625,13 +632,10 @@ fn tape_echo(r: &mut Reader) {
         ("d_Tilt", "tilt", 1.),
         ("l_Hiss", "hiss", 1.),
     ]);
-    match r.switch("l_4X  ") {
-        Some(longer) => {
-            let scale = if longer { 4000. } else { 1000. };
-            r.copy(&[("d_EDly", "delay", scale)]);
-        }
-        // Without it the length of the delay is not known.
-        None => r.skip(&["d_EDly"]),
+    // Without it the length of the delay is not known.
+    if let Some(longer) = r.switch("l_4X  ") {
+        let scale = if longer { 4000. } else { 1000. };
+        r.copy(&[("d_EDly", "delay", scale)]);
     }
     // The saved time already fits the tempo it was saved at.
     r.expect("l_Sync", "Sync", 0.);
@@ -1667,6 +1671,37 @@ mod tests {
         let mut echo = Insert::new("tapeecho");
         let unread = apply(&slot(&[("d_EDly", 0.5)]), &mut echo);
         assert!(told(&unread, "4X") && !echo.params.contains_key("delay"));
+        assert!(told(&unread, "EDly"));
+        // Shapes and filters whose switches are missing are named, never chosen.
+        let mut eq = Insert::new("eq7");
+        let unread = apply(&slot(&[("l_in 2", 1.), ("d_gai2", 6.)]), &mut eq);
+        for id in ["hprg", "lprg", "lfrg", "hfrg"] {
+            assert!(told(&unread, id), "{id}");
+        }
+        assert!(!eq.params.contains_key("lf_type"));
+        let mut eq = Insert::new("eq7");
+        let unread = apply(&slot(&[("l_lfrg", 0.)]), &mut eq);
+        assert!(!told(&unread, "lfrg"));
+        near(&eq, "lf_type", 1.);
+        let mut strip = stand_in("AVID", "ChSt");
+        let unread = apply(&slot(&[("d_Filter 1 Frequency", 80.)]), &mut strip);
+        for id in ["Filters On/Off", "Filter 1 In/Out", "Filter 2 In/Out"] {
+            assert!(told(&unread, id), "{id}");
+        }
+        assert!(told(&unread, "Filter 1 Frequency"));
+        let half = [
+            ("l_Filters On/Off", 1.),
+            ("l_Filter 1 In/Out", 1.),
+            ("l_Filter 1 Type", 0.),
+            ("l_Filter 2 In/Out", 0.),
+        ];
+        let unread = apply(&slot(&half), &mut strip);
+        near(&strip, "hp_on", 1.);
+        assert!(told(&unread, "d_Filter 1 Frequency") && told(&unread, "Filter 1 Slope 12/24dB"));
+        assert!(!strip.params.contains_key("hp_freq"));
+        let mut comp = Insert::new("comp");
+        let unread = apply(&slot(&[("d_HiFF", 900.)]), &mut comp);
+        assert!(told(&unread, "HiFE") && told(&unread, "HiFF"));
     }
     #[test]
     fn models_without_a_state_still_get_their_character() {
