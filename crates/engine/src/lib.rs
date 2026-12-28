@@ -441,12 +441,8 @@ impl Session {
             }
         }
 
-        // Rendering runs past the end by the latency and the longest tail.
-        if graph.as_ref().is_some_and(|g| {
-            let extra = g.latency as u64 + (f64::from(self.sample_rate) * plugins::MAX_TAIL) as u64;
-            g.processed && end.checked_add(extra).is_none()
-        }) {
-            return Err("timeline overflow".into());
+        if let Some(graph) = graph.as_ref().filter(|g| g.processed) {
+            routing::fits(end, graph.latency, self.sample_rate)?;
         }
         Ok(Player {
             graph,
@@ -494,14 +490,23 @@ impl Session {
         }
         Ok((notes, Default::default()))
     }
+    /// After edits that take something away. That can ask for more as well, but
+    /// a session that was too much already may only get lighter.
+    fn check_less(&self, before: &Self) -> Result<()> {
+        match self.check_mix() {
+            Err(e) if before.check_mix().is_ok() => Err(e),
+            _ => self.check_tracks(),
+        }
+    }
     /// After edits that can put more to work than fits. Opens no files.
     fn check_mix(&self) -> Result<()> {
         self.check_tracks()?;
         let heard = self.heard()?;
-        routing::Graph::check(&heard.tracks, self.sample_rate)?;
+        let end = self.end()?;
+        routing::Graph::check(&heard.tracks, self.sample_rate, end)?;
         let score = midi::Score::compile(&heard)?;
         let scales = score.scales(&heard)?;
-        heard.beats(&score, self.end()?)?;
+        heard.beats(&score, end)?;
         let mut room = plugins::ROOM;
         for i in 0..heard.tracks.len() {
             heard.perform(i, &score, &scales, &mut room)?;
