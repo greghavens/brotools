@@ -139,9 +139,17 @@ fn unpack(packets: &[u8], out: &mut Vec<u8>) {
             _ => 0,
         };
         let bytes = &packet[1..=length];
-        // The code repeats what the status byte says.
+        // The code repeats what the bytes say.
+        let data = |bytes: &[u8]| bytes.iter().all(|b| *b < 0x80);
         let whole = match packet[0] {
-            code @ 0x08..=0x0e => bytes[0] >> 4 == code && bytes[1..].iter().all(|b| *b < 0x80),
+            code @ 0x08..=0x0e => bytes[0] >> 4 == code && data(&bytes[1..]),
+            // Inside a long message, and its end.
+            0x04 => (bytes[0] == 0xf0 || data(&bytes[..1])) && data(&bytes[1..]),
+            0x06 | 0x07 => {
+                let (end, rest) = bytes.split_last().unwrap_or((&0, &[]));
+                *end == 0xf7 && (data(rest) || rest[0] == 0xf0 && data(&rest[1..]))
+            }
+            0x05 => bytes[0] >= 0xf0,
             _ => true,
         };
         out.extend(if whole { bytes } else { &CUT });
@@ -183,6 +191,8 @@ mod tests {
             [9, 0x10, 0x0a, 0x0e],
             [9, 0x90, 0x8a, 0x0e],
             [9, 0x80, 1, 2],
+            [7, 0x10, 0x0a, 0x0e],
+            [4, 0x10, 0x8a, 0x0e],
         ] {
             let mut out = vec![];
             unpack(&bytes, &mut out);
