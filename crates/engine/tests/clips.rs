@@ -1,7 +1,7 @@
 //! Clip commands, checked against samples that carry their own position.
 use brotools_engine::{
     Clip, Clips, FadeShape, Fades, GainPoint, History, Locked, LoopTo, MediaPool, Naming, Quiet,
-    Result, Session, Snap, Strip, Take, Track, Trim, Unloop, midi::Grid,
+    Result, Session, Side, Snap, Strip, Take, Track, Trim, Unloop, midi::Grid,
 };
 use std::{
     collections::BTreeSet,
@@ -33,6 +33,7 @@ fn clip(media: &str, start: u64, offset: u64, frames: u64) -> Clip {
         muted: false,
         sha256: None,
         media: media.into(),
+        right: None,
         start,
         offset,
         frames,
@@ -806,6 +807,73 @@ fn silence_is_cut_alike_on_both_sides() -> Result<()> {
         (1_500, 500, 500),
     ];
     assert_eq!(spans(&b.doc), expected);
+    Ok(())
+}
+/// One stereo track whose sides are separate recordings.
+fn wide() -> Result<Bench> {
+    let mut b = bench(48_000, &[])?;
+    let right = Side {
+        media: "R.wav".into(),
+        sha256: None,
+    };
+    b.doc.tracks[2].clips = vec![Clip {
+        right: Some(right),
+        ..clip("L.wav", 1_000, 0, 1_000)
+    }];
+    Ok(b)
+}
+#[test]
+fn silence_is_heard_in_a_separate_right_recording() -> Result<()> {
+    let mut b = wide()?;
+    let tone = |on: std::ops::Range<u64>| {
+        (0..LONG).map(move |n| if on.contains(&n) { 0.5 } else { 0.001 })
+    };
+    write(&b.dir.path().join("L.wav"), 48_000, tone(200..300))?;
+    write(&b.dir.path().join("R.wav"), 48_000, tone(500..600))?;
+    let quiet = Quiet {
+        below: 0.01,
+        least: 50,
+        before: 0,
+        after: 0,
+    };
+    let mono = BTreeSet::from([2]);
+    let find = |b: &mut Bench| {
+        b.doc
+            .find_silence(&b.path, &mut b.pool, &mono, &(0..3_000), &quiet)
+    };
+    let found = find(&mut b)?;
+    let expected = [1_000..1_200, 1_300..1_500, 1_600..2_000];
+    assert_eq!(found[0].spans(), expected);
+    b.doc.strip_silence(&found, Strip::Strip, None)?;
+    let clips = &b.doc.tracks[2].clips;
+    assert_eq!(clips.len(), 2);
+    assert!(clips.iter().all(|c| c.right.is_some()));
+    // A right side that ends early is refused rather than read past its end.
+    write(&b.dir.path().join("S.wav"), 48_000, tone(0..10).take(550))?;
+    b.doc.tracks[2].clips[1].right.as_mut().unwrap().media = "S.wav".into();
+    assert!(find(&mut b).is_err());
+    Ok(())
+}
+#[test]
+fn healing_compares_the_right_recording() -> Result<()> {
+    let mut b = wide()?;
+    let mono = BTreeSet::from([2]);
+    let first = b.doc.clone();
+    let heard = b.render(&[2])?;
+    b.doc.separate_range(&mono, 1_400..2_000)?;
+    let cut = b.doc.clone();
+    b.doc.tracks[2].clips[1].right.as_mut().unwrap().media = "M.wav".into();
+    assert!(b.doc.heal_separation(&mono, 1_000..2_000).is_err());
+    b.doc.tracks[2].clips[1].right = None;
+    assert!(b.doc.heal_separation(&mono, 1_000..2_000).is_err());
+    b.doc = cut;
+    b.doc.heal_separation(&mono, 1_000..2_000)?;
+    assert_eq!(b.doc, first);
+    // Both recordings go into the consolidated file.
+    b.doc
+        .consolidate_clips(&b.path, &mut b.pool, &mono, 1_000..2_000)?;
+    assert_eq!(b.doc.tracks[2].clips[0].right, None);
+    assert_eq!(b.render(&[2])?, heard);
     Ok(())
 }
 #[test]
