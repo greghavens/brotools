@@ -307,7 +307,11 @@ impl Session {
         self.check_tracks()?;
         // An inactive clip may be the one that knows the identity of a file.
         let files = assets::listed(self)?;
-        let player = self.heard()?.plan_heard(path, pool, audition, &files)?;
+        // What is inactive still takes its time.
+        let clips = self.tracks.iter().flat_map(|t| &t.clips);
+        let end = clips.map(|c| c.span().end).max().unwrap_or(0);
+        let heard = self.heard()?;
+        let player = heard.plan_heard(path, pool, audition, &files, end)?;
         // Inactive clips are still drawn, as far as their files can be found.
         for (i, track) in self.tracks.iter().enumerate() {
             if !self.is_active(i) {
@@ -326,6 +330,7 @@ impl Session {
         pool: &mut MediaPool,
         audition: bool,
         identities: &BTreeMap<PathBuf, Option<String>>,
+        end: u64,
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
         takes::validate(&self.tracks)?;
@@ -353,7 +358,8 @@ impl Session {
         let scales = score.scales(self)?;
         let mut room = plugins::ROOM;
         let mut parts = Vec::with_capacity(self.tracks.len());
-        let mut end = self.minimum_frames.unwrap_or_default().max(score.end);
+        let least = self.minimum_frames.unwrap_or_default();
+        let mut end = end.max(least).max(score.end);
         for (index, t) in self.tracks.iter().enumerate() {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
@@ -380,15 +386,9 @@ impl Session {
             if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
             }
-            let notes = plugins::perform(&t.inserts, &score.notes[index], &scales, &mut room)?;
-            // An instrument on the track plays instead of the built-in voice.
-            let played = t.inserts.iter().any(plugins::Insert::plays);
-            parts.push(if played {
-                plugins::cues(self, index, &notes, &score)?
-            } else {
-                Default::default()
-            });
-            for note in notes.iter().filter(|_| !played) {
+            let (notes, cues) = self.perform(index, &score, &scales, &mut room)?;
+            parts.push(cues);
+            for note in &notes {
                 regions.push(Region {
                     source: Source::Synth(instrument.voice(
                         note,
@@ -474,6 +474,38 @@ impl Session {
             fed: false,
             drained: 0,
         })
+    }
+
+    /// Notes for the built-in voice of a track, or for its own instrument.
+    fn perform(
+        &self,
+        track: usize,
+        score: &midi::Score,
+        scales: &[(u64, u16)],
+        room: &mut usize,
+    ) -> Result<(Vec<midi::Note>, plugins::Cues)> {
+        if !self.is_active(track) {
+            return Ok(Default::default());
+        }
+        let inserts = &self.tracks[track].inserts;
+        let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
+        if inserts.iter().any(plugins::Insert::plays) {
+            return Ok((vec![], plugins::cues(self, track, &notes, score)?));
+        }
+        Ok((notes, Default::default()))
+    }
+    /// After edits that can put more to work than fits. Opens no files.
+    fn check_mix(&self) -> Result<()> {
+        self.check_tracks()?;
+        let heard = self.heard()?;
+        routing::Graph::check(&heard.tracks, self.sample_rate)?;
+        let score = midi::Score::compile(&heard)?;
+        let scales = score.scales(&heard)?;
+        let mut room = plugins::ROOM;
+        for i in 0..heard.tracks.len() {
+            heard.perform(i, &score, &scales, &mut room)?;
+        }
+        Ok(())
     }
 }
 
