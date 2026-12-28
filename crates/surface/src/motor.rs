@@ -20,8 +20,9 @@ struct Order {
     /// How much a repetition can differ.
     same: f32,
     at: Duration,
-    /// Closest reported so far. Unknown before the first report.
-    nearest: Option<f32>,
+    /// Where it can be on the way, the goal included. Unknown before the first
+    /// report.
+    way: Option<(f32, f32)>,
 }
 
 /// What a control was told, and where it says it is.
@@ -46,15 +47,12 @@ impl Motor {
         if self.orders.len() == MOST_ORDERS {
             self.orders.remove(0);
         }
-        // Anywhere in the range is possible, so start from the far end.
-        let far = |(low, high): (f32, f32)| (low - goal).abs().max((high - goal).abs());
-        let nearest = self.range.map(far);
         self.range = self.range.map(|r| wider(r, goal));
         self.orders.push(Order {
             goal,
             same,
             at,
-            nearest,
+            way: self.range,
         });
     }
     /// Whether a report only repeats an order or shows the way there.
@@ -63,7 +61,17 @@ impl Motor {
         self.range = Some((position, position));
         let since = |at: Duration| now.saturating_sub(at);
         let away = |o: &Order| (position - o.goal).abs();
-        let on_way = |o: &Order| o.nearest.is_none_or(|n| away(o) <= n + PULL);
+        let on_way = |o: &Order| {
+            let inside = |(low, high)| (low - PULL..=high + PULL).contains(&position);
+            o.way.is_none_or(inside)
+        };
+        // It only comes closer, however far it drifts within PULL.
+        let rest = |o: &Order| {
+            let at = o
+                .way
+                .map_or(position, |(low, high)| position.clamp(low, high));
+            Some(wider((at, at), o.goal))
+        };
         let moved = self.moved;
         let Some((order, older)) = self.orders.split_last_mut() else {
             return false;
@@ -83,17 +91,17 @@ impl Motor {
         let mut ahead = wider((position, position), order.goal);
         let mut replaced = order.at;
         for old in older.iter_mut().rev() {
-            let arrived = old.nearest.is_some_and(|n| n <= PULL);
+            let near = |(low, high): (f32, f32)| old.goal - low <= PULL && high - old.goal <= PULL;
+            let arrived = old.way.is_some_and(near);
             if since(replaced) < TURN && !arrived && on_way(old) {
                 turning = true;
                 ahead = wider(ahead, old.goal);
             }
-            old.nearest = Some(old.nearest.map_or(away(old), |n| n.min(away(old))));
+            old.way = rest(old);
             replaced = old.at;
         }
         let echo = turning || stands || (since(order.at) < TRAVEL && on_way(order));
-        let nearest = order.nearest.filter(|_| !turning);
-        order.nearest = Some(nearest.map_or(away(order), |n| n.min(away(order))));
+        order.way = if turning { Some(ahead) } else { rest(order) };
         self.range = Some(ahead);
         echo
     }
@@ -211,6 +219,30 @@ mod tests {
         assert!(m.echo(0.45, true, ms(1130)));
         m.order((0.05, NEAR), ms(1140));
         assert!(m.echo(0.55, true, ms(1230)));
+    }
+    #[test]
+    fn a_motor_that_turned_late_is_no_hand() {
+        let mut m = Motor::default();
+        m.hand(0., true);
+        m.order((0.8, NEAR), ms(1000));
+        assert!(m.echo(0.4, true, ms(1100)));
+        m.order((0., NEAR), ms(1110));
+        assert!(m.echo(0.45, true, ms(1130)));
+        assert!(m.echo(0.5, true, ms(1230)));
+        assert!(m.echo(0.3, true, ms(1260)));
+        assert!(!m.echo(0.4, true, ms(1290)));
+    }
+    #[test]
+    fn a_pull_past_the_newest_goal_is_a_hand() {
+        let mut m = Motor::default();
+        m.hand(0., true);
+        m.order((0.8, NEAR), ms(1000));
+        assert!(m.echo(0.4, true, ms(1100)));
+        m.order((0.6, NEAR), ms(1110));
+        m.order((0.5, NEAR), ms(1120));
+        assert!(m.echo(0.45, true, ms(1130)));
+        m.order((0.46, NEAR), ms(1140));
+        assert!(!m.echo(0.25, true, ms(1260)));
     }
     #[test]
     fn a_pull_away_from_two_goals_ahead_is_a_hand() {
