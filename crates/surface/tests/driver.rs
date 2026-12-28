@@ -185,7 +185,9 @@ fn a_new_driver_gives_a_002_time_to_fall_asleep() {
     assert_eq!(opened(60_000, &mut driver), 0);
     assert_eq!(opened(69_999, &mut driver), 0);
     assert_eq!(opened(70_000, &mut driver), 1);
-    driver.reconnect(0, ms(80_000));
+    driver.reconnect(0, ms(77_000));
+    // Closing it took three seconds.
+    assert_eq!(opened(80_000, &mut driver), 1);
     assert_eq!(opened(89_999, &mut driver), 1);
     assert_eq!(opened(90_000, &mut driver), 2);
 }
