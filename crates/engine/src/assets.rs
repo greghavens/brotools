@@ -46,7 +46,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 
 pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let mut files = BTreeMap::new();
-    let clips = doc.tracks.iter().flat_map(|t| &t.clips);
+    let clips = doc.tracks.iter().flat_map(|t| t.recordings());
     let clips = clips.flat_map(|c| c.files());
     let sounds = doc.tracks.iter().flat_map(|t| &t.inserts);
     let sounds = sounds.filter_map(|i| i.impulse.as_ref());
@@ -73,7 +73,9 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
 /// Every media reference of a session with its identity.
 fn references(doc: &mut Session) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
     doc.tracks.iter_mut().flat_map(|t| {
-        let clips = t.clips.iter_mut().flat_map(|c| c.files_mut());
+        let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
+        let clips = t.clips.iter_mut().chain(frozen);
+        let clips = clips.flat_map(|c| c.files_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
     })
@@ -222,6 +224,9 @@ impl Session {
                 return Err("auxiliary contains clips".into());
             }
             track.clips.clear();
+            if let Some(frozen) = &mut track.frozen {
+                frozen.clips.clear();
+            }
         }
         let native = root.join("Session.brotools");
         control.prepare(&native)?;
@@ -243,7 +248,7 @@ impl Session {
             sizes.insert(target, audio.len() as u64);
         }
         for track in &next.tracks {
-            for clip in &track.clips {
+            for clip in track.recordings() {
                 for (media, _) in clip.files() {
                     super::validate_region(track, clip, sizes[media])?;
                 }
