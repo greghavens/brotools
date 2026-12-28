@@ -301,6 +301,12 @@ impl Studio {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        // The slot that is filled, which is the next free one.
+        let filled = match &wire {
+            Wire::Insert(i, _) => Some((true, next.tracks[*i].inserts.len())),
+            Wire::Send(i, _) | Wire::Bus(i) => Some((false, next.tracks[*i].routing.sends.len())),
+            _ => None,
+        };
         match wire {
             Wire::Insert(i, id) => {
                 next.tracks[i].inserts.push(self.rack.shelf.fresh(id));
@@ -327,6 +333,21 @@ impl Studio {
         }
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
+        if let Some((insert, slot)) = filled {
+            // It may be in a bank that is closed, and would seem to be lost.
+            let (edit, mix) = (&mut self.show, &mut self.mixer_show);
+            let open = match (self.view, insert, slot < BANK) {
+                (View::Edit, true, true) => &mut edit.inserts,
+                (View::Edit, true, false) => &mut edit.more_inserts,
+                (View::Edit, false, true) => &mut edit.sends,
+                (View::Edit, false, false) => &mut edit.more_sends,
+                (View::Mix, true, true) => &mut mix.inserts,
+                (View::Mix, true, false) => &mut mix.more_inserts,
+                (View::Mix, false, true) => &mut mix.sends,
+                (View::Mix, false, false) => &mut mix.more_sends,
+            };
+            *open = true;
+        }
         Ok(())
     }
 }
@@ -865,8 +886,16 @@ mod tests {
         studio.rewire(Wire::Insert(0, "trim"))?;
         assert!(studio.mixer_show.more_inserts && studio.show.more_inserts);
         studio.mixer_show.more_inserts = false;
-        studio.rewire(Wire::Insert(0, "trim"))?;
+        studio.rewire(Wire::Output(0, None))?;
         assert!(!studio.mixer_show.more_inserts);
+        // What was just added is never out of sight.
+        studio.view = View::Mix;
+        studio.rewire(Wire::Insert(0, "trim"))?;
+        assert!(studio.mixer_show.more_inserts);
+        (studio.mixer_show.sends, studio.mixer_show.more_sends) = (false, true);
+        studio.show.sends = false;
+        studio.rewire(Wire::Bus(0))?;
+        assert!(studio.mixer_show.sends && !studio.show.sends);
         Ok(())
     }
     #[test]
@@ -888,14 +917,17 @@ mod tests {
             repeat: false,
             modifiers,
         };
-        let input = egui::RawInput {
-            modifiers,
-            events: vec![key],
-            ..Default::default()
-        };
-        let _ = window.ctx.run(input, |ctx| studio.shortcuts(ctx));
-        assert!(studio.mixer_show.narrow);
-        assert_eq!(studio.doc, before);
+        // Everything is let go of again before the second frame is drawn.
+        for (held, narrow) in [(modifiers, true), (Default::default(), false)] {
+            let input = egui::RawInput {
+                modifiers: held,
+                events: vec![key.clone()],
+                ..Default::default()
+            };
+            let _ = window.ctx.run(input, |ctx| studio.shortcuts(ctx));
+            assert_eq!(studio.mixer_show.narrow, narrow);
+            assert_eq!(studio.doc, before);
+        }
         Ok(())
     }
     #[test]
