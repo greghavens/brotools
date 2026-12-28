@@ -9,6 +9,10 @@ publish.workspace=true
 [lints]
 workspace=true
 
+[features]
+# Windows only. Needs Steinberg's SDK in CPAL_ASIO_DIR and LLVM to build.
+asio=["cpal/asio"]
+
 [dependencies]
 brotools-engine={path="../engine"}
 cpal="0.18.2"
