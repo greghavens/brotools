@@ -232,6 +232,7 @@ mod tests {
             muted: false,
             sha256: None,
             media: "a.wav".into(),
+            right: None,
             start: 1_000,
             offset: 300,
             frames: 500,

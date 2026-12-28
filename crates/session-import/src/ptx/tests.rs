@@ -292,9 +292,49 @@ fn listed_sessions_match_a_separate_reading() {
         let raw = fs::read(song).unwrap();
         println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
         assert!(rewritten(&raw) == raw, "{song} changed");
+        stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
     }
+}
+
+/// Joining the sides of a real session changes neither its sound nor its file.
+fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let (before, _) = super::open(song, audio, true, &project).unwrap();
+    let mut now = before.clone();
+    now.join_sides();
+    let sides = |s: &Session| s.tracks.iter().filter(|t| t.balance == -1.).count();
+    println!(
+        "{} tracks became {}, {} of {} pairs left apart",
+        before.tracks.len(),
+        now.tracks.len(),
+        sides(&now),
+        sides(&before)
+    );
+    assert!(
+        now.part_sides(&before) == before,
+        "sides differ after parting"
+    );
+    let (bytes, lost) = super::save(raw, audio, true, &project, &now).unwrap();
+    assert!(bytes == raw && lost.is_empty(), "{lost:?}");
+    let mut pool = brotools_engine::MediaPool::default();
+    let mut a = before.audition(&project, &mut pool).unwrap();
+    let mut b = now.audition(&project, &mut pool).unwrap();
+    let mut worst = 0f32;
+    for part in 1..8 {
+        let mut out = [vec![[0f32; 2]; 48_000], vec![[0f32; 2]; 48_000]];
+        for (p, out) in [&mut a, &mut b].into_iter().zip(&mut out) {
+            p.seek(p.end() * part / 8);
+            p.play();
+            out.chunks_mut(512).for_each(|block| p.render(block));
+        }
+        for (a, b) in out[0].iter().flatten().zip(out[1].iter().flatten()) {
+            worst = worst.max((a - b).abs());
+        }
+    }
+    println!("largest difference {worst:e}");
+    assert!(worst < 1e-4);
 }
 
 /// Moves every resting fader and turns the mutes around.

@@ -114,8 +114,9 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
     let picked = choices.audio.as_deref();
     if ptx::is_document(path) {
         let project = path.with_extension("brotools");
-        let (session, left_out) =
+        let (mut session, left_out) =
             ptx::open(path, picked.unwrap_or(parent), picked.is_some(), &project)?;
+        session.join_sides();
         return Ok(Opened {
             session,
             project,

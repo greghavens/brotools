@@ -169,7 +169,7 @@ struct Studio {
     path: PathBuf,
     history: History,
     pool: MediaPool,
-    peaks: Vec<Vec<WaveTile>>,
+    peaks: Vec<Vec<Vec<WaveTile>>>,
     recording: Option<record::Recording>,
     playback: Option<Playback>,
     /// The open stream waits with its echoes intact.
@@ -484,7 +484,7 @@ impl Studio {
             peaks.push(
                 t.clips
                     .iter()
-                    .map(|c| pool.peak_tile(&path, doc.sample_rate, c, 8192))
+                    .map(|c| pool.peak_tiles(&path, doc.sample_rate, c, 8192))
                     .collect::<Result<Vec<_>>>()?,
             );
         }
@@ -1832,31 +1832,36 @@ impl Studio {
                         };
                         p.rect_filled(rect, 1., face);
                         let cp = p.with_clip_rect(rect.shrink(1.));
-                        let peaks = &self.peaks[i][j];
-                        let mid = rect.center().y;
-                        let reach = rect.height() / 2. - 2.;
-                        cp.hline(rect.x_range(), mid, Stroke::new(1_f32, ink));
-                        let bin = |px: f32| {
-                            (((px - x1) / (x2 - x1) * peaks.len() as f32) as usize)
-                                .min(peaks.len() - 1)
-                        };
-                        for px in rect.left() as i32..rect.right().ceil() as i32 {
-                            let a = bin(px as f32);
-                            let b = bin(px as f32 + 1.);
-                            let [lo, hi] = peaks[a..=b]
-                                .iter()
-                                .fold([0f32; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])]);
-                            let source = clip.offset
-                                + frame(px as f32)
-                                    .saturating_sub(clip.start)
-                                    .min(clip.frames - 1);
-                            let gain = clip.gain.abs() * clip.fades.map_or(1., |f| f.level(source));
-                            cp.vline(
-                                px as f32,
-                                mid - (hi * gain).min(1.) * reach
-                                    ..=mid - (lo * gain).max(-1.) * reach,
-                                Stroke::new(1_f32, ink),
-                            );
+                        // Left lies above right.
+                        let sides = &self.peaks[i][j];
+                        let tall = rect.height() / sides.len().max(1) as f32;
+                        for (n, peaks) in sides.iter().enumerate() {
+                            let mid = rect.top() + (n as f32 + 0.5) * tall;
+                            let reach = tall / 2. - 2.;
+                            cp.hline(rect.x_range(), mid, Stroke::new(1_f32, ink));
+                            let bin = |px: f32| {
+                                (((px - x1) / (x2 - x1) * peaks.len() as f32) as usize)
+                                    .min(peaks.len() - 1)
+                            };
+                            for px in rect.left() as i32..rect.right().ceil() as i32 {
+                                let a = bin(px as f32);
+                                let b = bin(px as f32 + 1.);
+                                let [lo, hi] = peaks[a..=b]
+                                    .iter()
+                                    .fold([0f32; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])]);
+                                let source = clip.offset
+                                    + frame(px as f32)
+                                        .saturating_sub(clip.start)
+                                        .min(clip.frames - 1);
+                                let gain =
+                                    clip.gain.abs() * clip.fades.map_or(1., |f| f.level(source));
+                                cp.vline(
+                                    px as f32,
+                                    mid - (hi * gain).min(1.) * reach
+                                        ..=mid - (lo * gain).max(-1.) * reach,
+                                    Stroke::new(1_f32, ink),
+                                );
+                            }
                         }
                         let name = clip.media.file_stem().unwrap_or_default();
                         let name = name.to_string_lossy();
@@ -2641,6 +2646,7 @@ mod tests {
                     muted: false,
                     sha256: None,
                     media: "split.wav".into(),
+                    right: None,
                     frames: length,
                     start: 0,
                     offset,
@@ -2688,6 +2694,7 @@ mod tests {
                     muted: false,
                     sha256: None,
                     media: "split.wav".into(),
+                    right: None,
                     frames: trimmed,
                     start: 0,
                     offset,
@@ -2730,6 +2737,7 @@ mod tests {
                 muted: false,
                 sha256: None,
                 media: "audio.wav".into(),
+                right: None,
                 frames: 4,
                 start: 0,
                 offset: 0,
