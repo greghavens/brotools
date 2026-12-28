@@ -12,7 +12,6 @@ install -Dm644 packaging/linux/brotools.xml "$share/mime/packages/brotools.xml"
 for size in 16 32 48 64 128 256 512; do
   install -Dm644 "assets/brand/brotools-$size.png" "$share/icons/hicolor/${size}x$size/apps/brotools.png"
 done
-install -Dm644 assets/brand/brotools.svg "$share/icons/hicolor/scalable/apps/brotools.svg"
 ln -s usr/share/applications/brotools.desktop "$app/brotools.desktop"
 ln -s usr/share/icons/hicolor/256x256/apps/brotools.png "$app/brotools.png"
 ln -s brotools.png "$app/.DirIcon"
