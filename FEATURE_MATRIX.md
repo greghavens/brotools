@@ -22,7 +22,9 @@ Vocabulary — Unresearched, Documented, Specification complete, Implemented, Un
 | Mono/stereo recording | Unit tested | Synthetic ring, overflow, write error, live checkpoint, partial file and recovery position. Hardware pending |
 | UTF-8 sample EDL subset | Integration tested | Synthetic whole-file events and loss reports |
 | PTX plus exported PTSL companion | Integration tested | Typed synthetic responses, ID and sample mapping, metadata retention, no live reference host test |
-| Standalone PTX, PTF and legacy import | Unsupported | Companion capture required for PTX. No standalone parser |
+| Standalone PTX import | Integration tested | Native reader for version 10+ documents. Five local sessions, 1,751 clips, 607 fades, 7,026 notes, 36 markers and 262 recording hashes agree with a separate Python reading. No reference application or mix comparison. Mixer, automation, inserts, plug-in state and alternate playlists not decoded |
+| PTF and earlier session import | Unsupported | Different container generation. No fixtures available |
+| Original icons and artwork | Implemented | 101 icons, app icon, splash and plug-in headers in assets/. Toolbar and window icon wired. Remaining artwork unused |
 | Original session edits and mix comparisons across workflows | Blocked | Need reference EDL and mix prints |
 | Windows and Mac targets | Implemented | Windows GNU cross-linked. Mac ARM64 and Intel plus Windows MSVC type-checked. Native runtime validation pending |
 | Phase 1 inventory | Implemented | Completed archive hashes and static metadata. No complete runtime dependency validation |
