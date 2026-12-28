@@ -111,25 +111,14 @@ pub(super) fn row(
 
 impl Studio {
     /// A sound file for this project that can be used here. The one in use
-    /// keeps its identity as long as it holds the same sound.
+    /// stays as it is while it holds the same sound.
     pub(super) fn sound(&self, now: Option<&Impulse>, file: &Path) -> Result<Impulse> {
         let rate = self.doc.as_ref().ok_or("open a session")?.sample_rate;
         let sound = Impulse::new(&self.path, file)?;
         sound.check(&self.path, rate)?;
-        if let Some(now) = now {
-            let old = self.path.parent().unwrap_or(Path::new("")).join(&now.media);
-            let there = old.canonicalize().is_ok_and(|old| {
-                let file = file.canonicalize();
-                file.is_ok_and(|file| file == old)
-            });
-            let same = match &now.sha256 {
-                Some(sum) if there => *sum == brotools_engine::file_sha256(file)?,
-                _ => there,
-            };
-            if same {
-                return Ok(now.clone());
-            }
-        }
-        Ok(sound)
+        let folder = self.path.parent().unwrap_or(Path::new(""));
+        let real = |s: &Impulse| folder.join(&s.media).canonicalize().ok();
+        let same = |now: &&Impulse| now.sha256 == sound.sha256 && real(now) == real(&sound);
+        Ok(now.filter(same).cloned().unwrap_or(sound))
     }
 }
