@@ -186,6 +186,22 @@ fn a_reset_lets_go_and_wakes_it_again() {
 }
 
 #[test]
+fn a_cut_note_ends_only_what_has_its_number() {
+    let state = tracks(8);
+    let mut s = ready(&state);
+    s.show(&state, ms(0));
+    let touch = |held| Event::Touch { on: ONE, held };
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    s.receive(0, &[0x90, 5, 0x40, 0x0a, 0x4e, 0x90, 1, 0xb0], ms(1));
+    assert_eq!(s.events(), [touch(true), play(true)]);
+    s.receive(0, &[0x90, 0x0a, 0xb0], ms(2));
+    assert_eq!(s.events(), [play(false)]);
+    s.receive(0, &[0x90, 5, 0xb0], ms(3));
+    assert_eq!(s.events(), [touch(false)]);
+}
+
+#[test]
 fn damaged_input_does_nothing() {
     let mut s = ready(&tracks(8));
     s.show(&tracks(8), ms(0));
