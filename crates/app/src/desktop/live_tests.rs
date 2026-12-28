@@ -628,6 +628,27 @@ fn loop_takes_leave_the_latest_on_the_track_and_the_rest_beside_it() -> Result<(
     Ok(())
 }
 #[test]
+fn loop_takes_leave_the_lights_of_tracks_with_one_name() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.doc.as_mut().unwrap().tracks[2].name = "Kick".into();
+    desk.arm(&[1]);
+    desk.studio.arm(2, arm::Press::Safe(arm::Reach::One));
+    desk.studio.arm(3, arm::Press::Input(arm::Reach::One));
+    let lights = |desk: &Desk| {
+        let arm = &desk.studio.arm;
+        (arm.has(1), arm.lamp(2, None).safe, arm.only().contains(&3))
+    };
+    assert_eq!(lights(&desk), (true, true, true));
+    looped(&mut desk, 0..48000, 520)?;
+    assert_eq!(desk.studio.doc.as_ref().unwrap().tracks.len(), 6);
+    assert_eq!(lights(&desk), (true, true, true));
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(lights(&desk), (true, true, true));
+    desk.studio.run(Action::Undo(true))?;
+    assert_eq!(lights(&desk), (true, true, true));
+    Ok(())
+}
+#[test]
 fn a_pass_that_ends_before_its_middle_is_given_up() -> Result<()> {
     let mut desk = Desk::new()?;
     split_pair(&mut desk)?;
