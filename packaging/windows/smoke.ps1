@@ -1,6 +1,7 @@
 # Install, upgrade, run and remove the package on a clean Windows computer.
-# Usage: smoke.ps1 SETUP VERSION. Opens no audio device.
-param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Version)
+# Usage: smoke.ps1 SETUP VERSION [MESA]. Opens no audio device. MESA is a folder with
+# Mesa's opengl32.dll and libgallium_wgl.dll, for a computer without a graphics driver.
+param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Version, [string]$Mesa)
 $ErrorActionPreference = 'Stop'
 $app = "$env:LOCALAPPDATA\Programs\Bro Tools"
 $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Bro Tools.lnk"
@@ -23,6 +24,31 @@ foreach ($pass in 'install', 'upgrade in place') {
     $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Bro Tools')
     Check "$pass leaves one installed version" ($entries.Count -eq 1 -and $entries[0].DisplayVersion -eq $Version)
 }
+# Open the app from the Start menu entry and wait for its window.
+$drivers = @()
+if ($Mesa) {
+    $env:GALLIUM_DRIVER = 'llvmpipe'
+    foreach ($name in 'opengl32.dll', 'libgallium_wgl.dll') {
+        Copy-Item -LiteralPath (Join-Path $Mesa $name) -Destination $app
+        $drivers += "$app\$name"
+    }
+}
+Start-Process -FilePath $menu
+$window = $null
+for ($i = 0; $i -lt 120 -and -not $window; $i++) {
+    Start-Sleep -Milliseconds 500
+    $window = Get-Process brotools -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -like '*Bro Tools*'
+}
+Check 'the Start menu entry opens the window' $window
+Start-Sleep -Seconds 3
+$window.Refresh()
+Check 'the window responds' (-not $window.HasExited -and $window.Responding)
+[void]$window.CloseMainWindow()
+Check 'the window closes' ($window.WaitForExit(20000))
+for ($i = 0; $i -lt 40 -and (Get-Process 'Bro Tools' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+Check 'the launcher exits with it' (-not (Get-Process 'Bro Tools' -ErrorAction SilentlyContinue))
+foreach ($file in $drivers) { Remove-Item -LiteralPath $file }
+
 Run "$app\unins000.exe"
 # The uninstaller finishes in a copy of itself.
 for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep -Milliseconds 500 }
