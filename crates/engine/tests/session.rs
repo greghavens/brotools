@@ -2089,3 +2089,39 @@ fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
     assert!(history.revision() != seen && names(&history, &doc).is_empty());
     Ok(())
 }
+#[test]
+fn clearing_the_middle_of_a_clip_is_not_called_an_addition() -> Result<()> {
+    let clip = |start, frames| -> Result<brotools_engine::Clip> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "media": "a.wav", "start": start, "offset": start, "frames": frames, "gain": 1.0
+        }))?)
+    };
+    let mut before = Session {
+        version: 1,
+        locations: vec![],
+        minimum_frames: None,
+        sample_rate: 48_000,
+        tracks: vec![brotools_engine::Track::auxiliary("Vox".into())],
+    };
+    before.tracks[0].clips = vec![clip(0, 300)?];
+    let named = |clips| {
+        let mut history = brotools_engine::History::default();
+        history.record(before.clone());
+        let mut after = before.clone();
+        after.tracks[0].clips = clips;
+        history.steps(&after).remove(0).name
+    };
+    assert_eq!(
+        named(vec![clip(0, 100)?, clip(200, 100)?]),
+        "Clear Clips · Vox"
+    );
+    assert_eq!(
+        named(vec![clip(0, 100)?, clip(100, 200)?]),
+        "Separate Clips · Vox"
+    );
+    assert_eq!(
+        named(vec![clip(0, 300)?, clip(300, 50)?]),
+        "Add Clips · Vox"
+    );
+    Ok(())
+}
