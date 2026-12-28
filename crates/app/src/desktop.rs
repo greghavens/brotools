@@ -13,6 +13,7 @@ mod mix;
 mod notes;
 mod plugins;
 mod preflight;
+mod protools;
 mod recovery;
 mod routes;
 mod rulers;
@@ -169,6 +170,10 @@ struct Studio {
     saved: Option<Session>,
     /// Opened from another format and never saved as a Bro Tools project.
     unsaved: bool,
+    /// The Pro Tools file this session came from and is saved to.
+    original: Option<brotools_session_import::Original>,
+    /// Edits that file cannot take, waiting for an answer.
+    unwritten: Option<protools::Unwritten>,
     left_out: Vec<String>,
     left_out_open: bool,
     path: PathBuf,
@@ -639,17 +644,26 @@ impl Studio {
                 let mut unsaved = false;
                 let mut note = String::new();
                 let mut left_out = Vec::new();
+                let original;
                 if foreign {
                     let opened = open_foreign(&p)?;
-                    unsaved = !opened.saved;
+                    original = opened.original;
+                    unsaved = !opened.saved && original.is_none();
                     note = opened.note;
                     left_out = opened.left_out;
                     self.refresh(opened.session, opened.project, MediaPool::default())?;
+                } else if snapshot {
+                    let found = protools::recovered(&p, Session::load(&p)?);
+                    (original, note) = (found.original, found.note);
+                    self.refresh(found.session, found.project, MediaPool::default())?;
                 } else {
                     let doc = Session::load(&p)?;
+                    original = None;
                     self.refresh(doc, p.clone(), MediaPool::default())?;
                 }
                 self.unsaved = unsaved;
+                self.original = original;
+                self.unwritten = None;
                 self.rack = None;
                 // Tempo rounding alone does not warrant an interruption.
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
@@ -669,7 +683,7 @@ impl Studio {
                 self.zoom = 1.;
                 self.scroll = 0.;
                 self.status = if snapshot {
-                    "Autosave opened · Save As to keep recovered edits".into()
+                    note
                 } else if foreign {
                     format!(
                         "Opened {} · {note}",
@@ -724,6 +738,9 @@ impl Studio {
                 );
             }
             Action::Save(copy) => {
+                if self.original.is_some() {
+                    return self.save_pro_tools(copy);
+                }
                 let Some(doc) = &self.doc else { return Ok(()) };
                 if !copy
                     && !self.unsaved
@@ -750,19 +767,8 @@ impl Studio {
                     if path.extension().is_none() {
                         path.set_extension("brotools");
                     }
-                    if !path.extension().is_some_and(|e| {
-                        e.eq_ignore_ascii_case("brotools") || e.eq_ignore_ascii_case("json")
-                    }) {
-                        return Err("save a native session with .brotools or .json".into());
-                    }
                     let next = doc.rebase(&self.path, &path)?;
-                    next.save_new_cached(&path, &mut self.pool)?;
-                    self.clipboard = None;
-                    self.path = path;
-                    self.doc = Some(next);
-                    self.history = History::default();
-                    self.status =
-                        "Saved new project · Undo history reset for new media paths".into();
+                    self.save_native(next, path)?;
                 }
                 self.saved = self.doc.clone();
                 self.unsaved = false;
@@ -2163,6 +2169,22 @@ impl Studio {
     }
 }
 impl Studio {
+    /// Writes a new project and goes on in it.
+    fn save_native(&mut self, next: Session, path: PathBuf) -> Result<()> {
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("brotools") || e.eq_ignore_ascii_case("json"))
+        {
+            return Err("save a native session with .brotools or .json".into());
+        }
+        next.save_new_cached(&path, &mut self.pool)?;
+        self.clipboard = None;
+        self.path = path;
+        self.doc = Some(next);
+        self.history = History::default();
+        self.status = "Saved new project · Undo history reset for new media paths".into();
+        Ok(())
+    }
     fn window_title(&mut self, ctx: &egui::Context) {
         let view = match self.view {
             mix::View::Edit => "Edit",
@@ -2170,9 +2192,10 @@ impl Studio {
         };
         let name = match (&self.doc, &self.saved) {
             (None, _) => "Bro Tools".to_owned(),
-            (_, None) => format!("{view}: Untitled - Bro Tools"),
+            (_, None) if self.original.is_none() => format!("{view}: Untitled - Bro Tools"),
             _ => {
-                let name = self.path.file_stem().unwrap_or_default().to_string_lossy();
+                let file = self.original.as_ref().map_or(&*self.path, |o| o.path());
+                let name = file.file_stem().unwrap_or_default().to_string_lossy();
                 let star = if self.dirty() { " *" } else { "" };
                 format!("{view}: {name}{star} - Bro Tools")
             }
@@ -2385,6 +2408,8 @@ impl eframe::App for Studio {
             });
         } else if self.scan.as_ref().is_some_and(|scan| !scan.dismissed) {
             self.scan_window(ctx);
+        } else if self.unwritten.is_some() {
+            self.unwritten_window(ctx);
         } else if self.left_out_open {
             self.left_out_window(ctx);
         } else if self.preflight.is_some() {
