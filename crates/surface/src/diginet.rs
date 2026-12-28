@@ -251,6 +251,8 @@ type Command = (Option<u8>, Vec<u8>);
 struct Flight {
     kind: u8,
     commands: Vec<Command>,
+    /// The port has it. Until then no answer can be meant for it.
+    left: bool,
     counter: u32,
     at: Duration,
     retry: u16,
@@ -365,20 +367,30 @@ impl DigiNet {
         utility.chain(COMMON).chain(own.iter().copied())
     }
 
-    /// Only for `tick` and `draw`, which come once before the output is taken.
-    /// So an answer can only mean a frame that has left.
     fn send(&mut self, kind: u8, commands: Vec<Command>, now: Duration, out: &mut Vec<u8>) {
         self.counter = self.counter.wrapping_add(commands.len() as u32);
         self.spoke = now;
         let flight = Flight {
             kind,
             commands,
+            left: false,
             counter: self.counter,
             at: now,
             retry: 0,
         };
         out.extend(flight.frame());
         self.flight = Some(flight);
+    }
+    fn answers(&self, counter: u32) -> bool {
+        let flight = self.flight.as_ref();
+        flight.is_some_and(|f| f.left && f.counter == counter)
+    }
+    fn expire(&mut self, now: Duration, io: &mut Io) {
+        for (strip, grip) in self.grips.iter_mut().enumerate() {
+            if grip.over(now) {
+                io.inputs.push(Input::Touch(strip, false));
+            }
+        }
     }
     /// Sends what waits, one frame at a time.
     fn pump(&mut self, now: Duration, out: &mut Vec<u8>) {
@@ -427,7 +439,8 @@ impl DigiNet {
             return;
         }
         match header[14] {
-            OFFLINE | ONLINE if name(body) != Some(self.desk.name) => {}
+            // Whatever is there now, it is not the desk we talked to.
+            OFFLINE | ONLINE if name(body) != Some(self.desk.name) => self.lose(io),
             // It belongs to nobody. A Control|24 says so once more after its
             // first session and stays in the second.
             OFFLINE if self.link != Link::Waking => {
@@ -440,7 +453,7 @@ impl DigiNet {
                     self.lose(io);
                 }
             }
-            ACK if self.flight.as_ref().is_some_and(|f| f.counter == word(8)) => {
+            ACK if self.answers(word(8)) => {
                 self.flight = None;
                 if self.link == Link::Waking {
                     self.link = Link::Up;
@@ -451,13 +464,16 @@ impl DigiNet {
                 let number = word(4);
                 io.bytes.extend(frame(ACK, self.counter, number, 0, 0, &[]));
                 // It repeats what it thinks was lost.
-                if self.done.contains(&number) {
+                let behind = |newest: &u32| (number.wrapping_sub(*newest) as i32) < 0;
+                let late = header[12..14] != [0, 0] && self.done.back().is_some_and(behind);
+                if late || self.done.contains(&number) {
                     return;
                 }
                 if self.done.len() == REMEMBERED {
                     self.done.pop_front();
                 }
                 self.done.push_back(number);
+                self.high = None;
                 let mut parser = Parser::default();
                 // No command goes on in the next frame.
                 for b in body.iter().chain(&[0xf7]) {
@@ -472,7 +488,12 @@ impl DigiNet {
         let high = self.high.take();
         let input = match message {
             Message::Cut(..) | Message::Reset => {
-                self.grips = [Grip::default(); MOST_STRIPS];
+                // Where the hand was gone, nothing is in doubt.
+                for (i, grip) in self.grips.iter_mut().enumerate() {
+                    if std::mem::take(grip).left() {
+                        io.inputs.push(Input::Touch(i, false));
+                    }
+                }
                 self.held = [None; 2];
                 Some(Input::DoubtAll)
             }
@@ -635,6 +656,8 @@ impl Codec for DigiNet {
         if !self.open {
             return;
         }
+        // What comes now is no part of a gesture that is over.
+        self.expire(now, io);
         self.inbox.extend(bytes);
         let mut inbox = std::mem::take(&mut self.inbox);
         let mut at = 0;
@@ -654,14 +677,15 @@ impl Codec for DigiNet {
         inbox.drain(..at);
         self.inbox = inbox;
     }
-    fn tick(&mut self, now: Duration, io: &mut Io) {
-        for strip in 0..self.desk.strips {
-            if self.grips[strip].over(now) {
-                io.inputs.push(Input::Touch(strip, false));
-            }
+    fn taken(&mut self) {
+        if let Some(flight) = &mut self.flight {
+            flight.left = true;
         }
+    }
+    fn tick(&mut self, now: Duration, io: &mut Io) {
+        self.expire(now, io);
         if let Some(f) = &mut self.flight {
-            if now.saturating_sub(f.at) < AGAIN {
+            if !f.left || now.saturating_sub(f.at) < AGAIN {
                 return;
             }
             if f.retry == TRIES {
