@@ -279,7 +279,7 @@ impl Codec for Hui {
     fn ready(&self) -> bool {
         self.up
     }
-    fn draw(&self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
+    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
         let mut light = |sent: &mut Sent, zone: u8, port: u8, on: bool| {
             let port_on = port | if on { 0x40 } else { 0 };
             let bytes = [0xb0, 0x0c, zone, 0xb0, 0x2c, port_on];
