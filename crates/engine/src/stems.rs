@@ -15,6 +15,9 @@ impl Session {
         if destination.try_exists()? {
             return Err("choose a new stem directory".into());
         }
+        if let std::borrow::Cow::Owned(doc) = self.played()? {
+            return doc.print_stems(project, destination, range, pool);
+        }
         let mut player = self.compile(project, pool)?;
         // Whole sessions include plug-in tails. A chosen range stays exact.
         let limit = player.end() + if range.is_none() { player.tail() } else { 0 };
