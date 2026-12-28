@@ -163,11 +163,16 @@ pub(super) fn drag_edge(clip: &Clip, zone: Zone, to: u64, media: Option<u64>) ->
             edit.clip.frames = to.clamp(clip.start + 1, last) - clip.start;
         }
         Zone::FadeIn => {
-            let room = clip.frames.saturating_sub(fades.fade_out);
+            // The other ramp can lie behind a cut, wholly or in part.
+            let ramp = fades.end.saturating_sub(fades.fade_out);
+            let room = ramp.saturating_sub(clip.offset).min(clip.frames);
             edit.fade_in = to.saturating_sub(clip.start).min(room);
         }
         Zone::FadeOut => {
-            let room = clip.frames.saturating_sub(fades.fade_in);
+            let ramp = fades.first.saturating_add(fades.fade_in);
+            let room = (clip.offset + clip.frames)
+                .saturating_sub(ramp)
+                .min(clip.frames);
             edit.fade_out = end.saturating_sub(to).min(room);
         }
         _ => return Ok(clip.clone()),
@@ -281,6 +286,29 @@ mod tests {
         // Dragging a fade back to its corner removes it.
         let none = drag_edge(&one, Zone::FadeIn, 900, None).unwrap();
         assert_eq!(none.fades, None);
+    }
+    #[test]
+    fn a_piece_of_a_faded_clip_takes_fades_of_its_own() {
+        // The middle of a clip whose ramps both lie outside of it.
+        let mut middle = clip();
+        middle.fades = Some(Fades {
+            in_shape: FadeShape::Linear,
+            out_shape: FadeShape::Linear,
+            first: 0,
+            end: 1_000,
+            fade_in: 200,
+            fade_out: 150,
+        });
+        let edit = |zone, to| drag_edge(&middle, zone, to, None).unwrap();
+        let one = edit(Zone::FadeIn, 1_020);
+        let level = |c: &Clip, at: u64| c.fades.unwrap().level(at);
+        assert!(level(&one, 300) < 0.1 && level(&one, 320) == 1.);
+        let two = edit(Zone::FadeOut, 1_480);
+        assert!(level(&two, 779) == 1. && level(&two, 799) < 0.1);
+        // A ramp that shows in part leaves the rest of the clip as room.
+        middle.fades.as_mut().unwrap().fade_out = 300;
+        let most = drag_edge(&middle, Zone::FadeIn, 9_999, None).unwrap();
+        assert_eq!(most.fades.unwrap().fade_in, 400);
     }
     #[test]
     fn a_selection_can_be_dragged_either_way() {
@@ -418,6 +446,52 @@ mod tests {
         window.studio.run(window.studio.deletion())?;
         assert_eq!(window.clips(0)[1].0, window.clips(0)[0].2);
         assert_eq!(window.clips(1).len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn a_range_is_cut_and_pasted_across_tracks() -> Result<()> {
+        let mut window = Window::new()?;
+        // A clip chosen earlier has no say once a range is selected.
+        window.studio.selection = Some((0, 0));
+        window.drag(window.at(0.25, 0, 0.2), window.at(0.5, 1, 0.2));
+        assert_eq!(window.studio.selection, None);
+        let range = window.studio.span.as_ref().unwrap().range();
+        let length = range.end - range.start;
+        window.studio.run(Action::Copy(true))?;
+        assert_eq!(window.clips(0).len(), 2);
+        assert_eq!(window.studio.cursor, range.start);
+        window.studio.run(Action::Paste)?;
+        for track in 0..2 {
+            let mut clips = window.clips(track);
+            clips.sort_unstable();
+            assert_eq!(clips[1], (range.start, range.start, length));
+        }
+        // It replaces what it lands on, and repeats right behind itself.
+        window.studio.run(Action::Duplicate)?;
+        let mut clips = window.clips(1);
+        clips.sort_unstable();
+        assert_eq!(clips[2], (range.end, range.start, length));
+        assert_eq!(clips[3].0, range.end + length);
+        // The lowest track has no room for two.
+        window.studio.span = None;
+        window.studio.paste_target = Some(1);
+        assert!(window.studio.run(Action::Paste).is_err());
+        for _ in 0..3 {
+            window.studio.run(Action::Undo(false))?;
+        }
+        assert_eq!(window.clips(0), [(0, 0, 48_000)]);
+        Ok(())
+    }
+    #[test]
+    fn a_selection_never_loops_past_the_end() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.span = Some(Span::new(0, 40_000));
+        window.studio.span.as_mut().unwrap().extend(1, 60_000);
+        assert_eq!(window.studio.loopable(), Some(40_000..48_000));
+        // Clearing the end shortens the session under the selection.
+        window.studio.run(Action::ClearRange)?;
+        assert_eq!(window.studio.end, 40_000);
+        assert_eq!(window.studio.loopable(), None);
         Ok(())
     }
     #[test]
