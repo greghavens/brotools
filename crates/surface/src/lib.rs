@@ -13,6 +13,7 @@ mod command8;
 mod driver;
 mod generic;
 mod hui;
+mod identity;
 mod mcu;
 mod midi;
 mod model;
