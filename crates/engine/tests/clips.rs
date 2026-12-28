@@ -855,6 +855,26 @@ fn silence_is_heard_in_a_separate_right_recording() -> Result<()> {
     Ok(())
 }
 #[test]
+fn crossfades_notice_a_split_in_the_right_recording() -> Result<()> {
+    let mut b = wide()?;
+    let track = &mut b.doc.tracks[2];
+    track.clips[0].frames = 100;
+    let mut over = clip("M.wav", 1_080, 0, 100);
+    let mut next = track.clips[0].clone();
+    (next.media, next.start, next.offset) = ("S.wav".into(), 1_100, 100);
+    // Only the right side goes on.
+    track.clips.extend([over.clone(), next]);
+    let error = track.crossfade(Some(1_090), FadeShape::Linear).unwrap_err();
+    assert!(error.to_string().contains("continuous split"), "{error}");
+    // The same file on the other side is no continuation.
+    over.start = 1_080;
+    track.clips[2].right = None;
+    track.clips[2].media = "L.wav".into();
+    track.clips[0].media = "M.wav".into();
+    assert!(track.crossfade(Some(1_090), FadeShape::Linear).is_ok());
+    Ok(())
+}
+#[test]
 fn healing_compares_the_right_recording() -> Result<()> {
     let mut b = wide()?;
     let mono = BTreeSet::from([2]);
