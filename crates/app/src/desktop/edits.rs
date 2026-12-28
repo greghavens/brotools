@@ -89,20 +89,29 @@ struct Kept {
     span: tools::Span,
     /// An edit made this range, the user did not draw it.
     made: bool,
-    /// The clip, when one was picked instead of a range, and how many on its
-    /// track were equal to it.
-    clip: Option<((usize, usize), Clip, usize)>,
+    /// The clip, when one was picked instead of a range.
+    clip: Option<(usize, usize)>,
+    /// An edit since then may have removed that clip or moved its place.
+    lost: bool,
 }
 impl Kept {
     fn same(&self, other: &Self) -> bool {
-        let place = |k: &Self| k.clip.as_ref().map(|c| c.0);
-        self.span == other.span && place(self) == place(other)
+        self.span == other.span && self.clip == other.clip
     }
 }
 impl Editing {
     /// Earlier selections mean nothing once the tracks are others.
     pub fn forget(&mut self) {
         (self.seen, self.last, self.made) = (None, None, None);
+    }
+    /// Give up remembered clips whose track this edit has rearranged.
+    pub fn follow(&mut self, old: &Session, new: &Session) {
+        for kept in [&mut self.seen, &mut self.last].into_iter().flatten() {
+            if let Some((t, _)) = kept.clip {
+                let rows = old.tracks.get(t).zip(new.tracks.get(t));
+                kept.lost |= !rows.is_some_and(|(a, b)| in_place(&a.clips, &b.clips));
+            }
+        }
     }
 }
 /// An edit that waits for leave, with the place it was meant for.
@@ -232,6 +241,16 @@ pub(super) fn same_tracks(a: &Session, b: &Session) -> bool {
         rows.collect::<Vec<_>>()
     };
     row(a) == row(b)
+}
+/// Whether each clip kept its place in the list, though it may have been moved
+/// or trimmed. Values alone cannot tell, as clips can equal each other.
+fn in_place(old: &[Clip], new: &[Clip]) -> bool {
+    let place = |c: &Clip| i128::from(c.start) - i128::from(c.offset);
+    let stayed = |(a, b): (&Clip, &Clip)| {
+        (&a.media, &a.sha256, &a.right) == (&b.media, &b.sha256, &b.right)
+            && (place(a) == place(b) || (a.offset, a.frames) == (b.offset, b.frames))
+    };
+    old.len() == new.len() && old.iter().zip(new).all(stayed)
 }
 /// Where a clip went in an edit that may have added or removed others.
 fn follow(old: &Session, new: &Session, (t, c): (usize, usize)) -> Option<(usize, usize)> {
@@ -858,13 +877,11 @@ impl Studio {
         }
         let clip = || {
             let (t, c) = self.selection?;
-            let clips = &self.doc.as_ref()?.tracks.get(t)?.clips;
-            let clip = clips.get(c)?;
-            let alike = clips.iter().filter(|o| *o == clip).count();
             Some(Kept {
                 span: self.area().ok()?.span()?,
                 made: false,
-                clip: Some(((t, c), clip.clone(), alike)),
+                clip: Some((t, c)),
+                lost: false,
             })
         };
         let now = match &self.span {
@@ -872,6 +889,7 @@ impl Studio {
                 span: span.clone(),
                 made: !self.drawn(),
                 clip: None,
+                lost: false,
             }),
             _ => clip(),
         };
@@ -891,22 +909,20 @@ impl Studio {
         if how == Select::Restore {
             let last = self.editing.last.clone();
             let last = last.filter(|k| *k.span.tracks().end() < tracks);
-            let Kept { span, made, clip } = last.ok_or("there is no earlier selection")?;
-            let Some(((t, was), clip, alike)) = clip else {
+            let last = last.ok_or("there is no earlier selection")?;
+            let Kept { span, made, .. } = last;
+            let Some((t, c)) = last.clip else {
                 self.editing.made = made.then(|| span.clone());
                 return self.mark(span);
             };
             // The range around a clip that is gone would select others.
-            let doc = self.doc.as_ref().ok_or("open a session")?;
-            let rows = doc.tracks[t].clips.iter().enumerate();
-            let same = rows.filter(|(_, c)| **c == clip).map(|(c, _)| c);
-            let same = same.collect::<Vec<_>>();
-            // With one of several equal clips gone, it may be the one picked.
-            let c = same.iter().min_by_key(|c| c.abs_diff(was));
-            let c = *c
-                .filter(|_| same.len() == alike)
-                .ok_or("the clip that was selected has changed")?;
-            self.mark(span)?;
+            if last.lost {
+                return Err("the clips on the track of that selection have changed".into());
+            }
+            // It can have been moved or trimmed since.
+            self.pick_clip(t, c);
+            let now = self.area()?.span().unwrap_or(span);
+            self.mark(now)?;
             self.pick_clip(t, c);
             return Ok(());
         }
