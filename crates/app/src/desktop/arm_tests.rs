@@ -162,6 +162,36 @@ fn clicks_arm_one_track_all_tracks_or_the_picked_one() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_armed_button_never_looks_like_the_others() -> Result<()> {
+    for view in BOTH {
+        let mut w = Window::new(view)?;
+        let record = "Record Enable";
+        w.press(record, 0, Modifiers::NONE);
+        w.press(record, 2, Modifiers::NONE);
+        assert_eq!(w.armed(), [0, 2]);
+        let places = [0, 1, 2].map(|i| w.find(record, i));
+        w.click(pos2(1390., 890.), Modifiers::NONE);
+        let mut faces = BTreeSet::new();
+        // All of a second, four frames of it.
+        for _ in 0..4 {
+            let out = w.frame(Modifiers::NONE, vec![]);
+            let face = |at: Pos2| {
+                let small = |r: Rect| r.contains(at) && r.width() < 30.;
+                let mut fills = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if small(r.rect) && r.fill.a() > 0 => Some(r.fill),
+                    _ => None,
+                });
+                fills.next_back().expect("a face").to_array()
+            };
+            let [kick, snare, keys] = places.map(face);
+            assert!(kick == keys && kick != snare && snare == FACE.to_array());
+            faces.insert(kick);
+        }
+        assert_eq!(faces.len(), 2, "it flashes");
+    }
+    Ok(())
+}
+#[test]
 fn a_safe_track_cannot_be_armed() -> Result<()> {
     for view in BOTH {
         let mut w = Window::new(view)?;
