@@ -1,5 +1,8 @@
 use brotools_engine::{Result, Session};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn fixture() -> Result<(tempfile::TempDir, PathBuf, Session)> {
     let dir = tempfile::tempdir()?;
@@ -756,6 +759,7 @@ fn nested_bus_sums_pre_and_post_sends_in_topological_order() -> Result<()> {
         gain: 0.5,
         pre_fader: false,
         pan: None,
+        ..Default::default()
     });
     let b = &mut doc.tracks[1];
     b.gain = 0.;
@@ -764,6 +768,7 @@ fn nested_bus_sums_pre_and_post_sends_in_topological_order() -> Result<()> {
         gain: 0.25,
         pre_fader: true,
         pan: None,
+        ..Default::default()
     });
     doc.tracks.insert(0, voices);
     doc.tracks.insert(0, master);
@@ -804,6 +809,7 @@ fn graph_rejects_feedback_collisions_and_invalid_sends_before_publish() -> Resul
         gain: 0.,
         pre_fader: true,
         pan: None,
+        ..Default::default()
     });
     assert!(doc.save_new(&path).is_err());
     assert!(!path.exists());
@@ -837,6 +843,7 @@ fn pre_send_monitor_mute_ramp_crosses_tiles_and_loop_boundaries() -> Result<()> 
         gain: 1.,
         pre_fader: true,
         pan: None,
+        ..Default::default()
     });
     let mut p = doc.prepare(&path)?;
     p.set_loop(Some(1..2))?;
@@ -928,6 +935,7 @@ fn consolidated_stems_and_range_bounce_reconstruct_the_master() -> Result<()> {
                 gain: 0.25,
                 pre_fader: true,
                 pan: None,
+                ..Default::default()
             });
             doc.tracks.insert(0, bus);
         }
@@ -1208,6 +1216,7 @@ fn short_routed_loops_match_individual_samples_during_live_ramps() -> Result<()>
         gain: 0.375,
         pre_fader: true,
         pan: None,
+        ..Default::default()
     });
     let mut a = Track::auxiliary("A".into());
     a.routing.output = Some("B".into());
@@ -1499,6 +1508,7 @@ fn strips_and_sends_place_each_side_on_their_own() -> Result<()> {
         gain: 1.,
         pre_fader: false,
         pan: pan(1., None),
+        ..Default::default()
     }];
     near(play(&doc)?[9], [0.25, 0.25]);
     doc.tracks[0].routing.sends[0].pre_fader = true;
@@ -1560,5 +1570,184 @@ fn strips_and_sends_place_each_side_on_their_own() -> Result<()> {
     doc.tracks[0].balance = 0.;
     doc.tracks[0].pan = pan(1.5, None);
     assert!(doc.prepare(&path).is_err());
+    Ok(())
+}
+
+/// One second of a constant signal, half as loud on the right.
+fn steady(dir: &Path) -> Result<(PathBuf, Session)> {
+    let source = dir.join("steady.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(&source, spec)?;
+    for _ in 0..48_000 {
+        w.write_sample(0.5f32)?;
+        w.write_sample(0.25f32)?;
+    }
+    w.finalize()?;
+    let path = dir.join("steady.brotools");
+    let doc = Session::stems(&path, &[source])?;
+    Ok((path, doc))
+}
+fn moving(points: &[(u64, f32, Option<f32>, bool)]) -> std::sync::Arc<[brotools_engine::PanPoint]> {
+    let point = |&(frame, left, right, step)| brotools_engine::PanPoint {
+        frame,
+        left,
+        right,
+        step,
+    };
+    points.iter().map(point).collect()
+}
+
+#[test]
+fn pans_and_sends_move_over_time() -> Result<()> {
+    use brotools_engine::{GainPoint, Pan, Send, Track, plugins::Insert};
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = steady(dir.path())?;
+    let render = |doc: &Session, from: u64, size: usize, count: usize| -> Result<Vec<[f32; 2]>> {
+        let mut p = doc.prepare(&path)?;
+        p.seek(from);
+        p.play();
+        let mut out = vec![[0.; 2]; count];
+        out.chunks_mut(size).for_each(|part| p.render(part));
+        Ok(out)
+    };
+    let pan = |left, right| Pan {
+        left,
+        right,
+        center: -3.,
+    };
+    let near = |a: [f32; 2], b: [f32; 2], within: f32| {
+        let close = a.iter().zip(b).all(|(a, b)| (a - b).abs() <= within);
+        assert!(close, "{a:?} is not {b:?}");
+    };
+    // What a pan resting at the same place gives.
+    let rest = |doc: &Session, left: f32, right: Option<f32>| -> Result<[f32; 2]> {
+        let mut doc = doc.clone();
+        doc.tracks[0].pan = Some(pan(left, right));
+        doc.tracks[0].pan_points = Default::default();
+        Ok(render(&doc, 0, 512, 1)?[0])
+    };
+    doc.tracks[0].pan = Some(pan(0., Some(0.)));
+    doc.tracks[0].pan_points = moving(&[
+        (1_000, -1., Some(1.), false),
+        (31_000, 1., Some(-1.), true),
+        (40_000, 0., Some(0.), false),
+    ]);
+    let whole = render(&doc, 0, 512, 48_000)?;
+    for (frame, at) in [
+        (0, -1.),
+        (1_000, -1.),
+        (8_500, -0.5),
+        (16_000, 0.),
+        (23_437, 0.4958),
+        (31_000, 1.),
+        (39_999, 1.),
+        (40_000, 0.),
+        (47_999, 0.),
+    ] {
+        near(whole[frame], rest(&doc, at, Some(-at))?, 2e-4);
+    }
+    // Block sizes and seeks land on the same samples.
+    assert_eq!(render(&doc, 0, 77, 48_000)?, whole);
+    assert_eq!(render(&doc, 20_011, 300, 9_000)?, whole[20_011..29_011]);
+
+    // Stems print the same moves.
+    let stems = doc.print_stems(
+        &path,
+        &dir.path().join("Stems"),
+        None,
+        &mut Default::default(),
+    )?;
+    let printed = Session::load(&stems)?;
+    let mut player = printed.prepare(&stems)?;
+    player.play();
+    let mut out = vec![[0.; 2]; 48_000];
+    player.render(&mut out);
+    assert_eq!(out, whole);
+
+    // A moving send on its own path, behind an insert that adds latency.
+    let mut late = Insert::new("gate");
+    late.params.insert("look_ahead".into(), 1.);
+    late.params.insert("threshold".into(), -90.);
+    late.params.insert("range".into(), 0.);
+    let gain = |frame, gain, step| GainPoint { frame, gain, step };
+    doc.tracks[0].gain = 0.;
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Bus".into(),
+        gain: 0.5,
+        pre_fader: true,
+        pan: Some(pan(0., Some(0.))),
+        gain_points: vec![gain(10_000, 1., false), gain(20_000, 0., true)].into(),
+        pan_points: moving(&[(0, -1., Some(1.), true), (15_000, 1., Some(-1.), true)]),
+    }];
+    let plain = render(&doc, 0, 512, 24_000)?;
+    near(plain[9_000], [0.25, 0.125], 1e-6);
+    near(plain[14_999], [0.12501, 0.0625], 1e-4);
+    near(plain[15_000], [0.0625, 0.125], 1e-4);
+    near(plain[21_000], [0.; 2], 1e-6);
+    doc.tracks[0].inserts = vec![late];
+    let latency = doc.prepare(&path)?.latency();
+    assert!(latency > 0);
+    let delayed = render(&doc, 0, 100, 24_000)?;
+    for frame in [9_000, 14_999, 15_000, 15_001, 19_000, 21_000] {
+        near(delayed[frame + latency], plain[frame], 1e-5);
+    }
+    Ok(())
+}
+#[test]
+fn a_loop_restarts_moving_pans() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = steady(dir.path())?;
+    doc.tracks[0].pan = Some(brotools_engine::Pan {
+        left: 0.,
+        right: Some(0.),
+        center: -3.,
+    });
+    doc.tracks[0].pan_points = moving(&[(0, -1., Some(1.), false), (1_000, 1., Some(-1.), false)]);
+    for range in [100..101, 100..103, 100..190, 100..700] {
+        let mut p = doc.prepare(&path)?;
+        let length = (range.end - range.start) as usize;
+        p.seek(range.start);
+        p.play();
+        let mut once = vec![[0.; 2]; length];
+        p.render(&mut once);
+        p.set_loop(Some(range.clone()))?;
+        p.seek(range.start);
+        p.play();
+        let mut out = vec![[0.; 2]; 2_000];
+        p.render(&mut out);
+        for (n, x) in out.iter().enumerate() {
+            assert_eq!(*x, once[n % length], "{range:?} at {n}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn impossible_pan_moves_are_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = steady(dir.path())?;
+    // Nothing to move.
+    doc.tracks[0].pan_points = moving(&[(0, 0., Some(0.), false)]);
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks[0].pan = Some(brotools_engine::Pan {
+        left: 0.,
+        right: Some(0.),
+        center: -3.,
+    });
+    doc.prepare(&path)?;
+    for bad in [
+        &[(0, 0., None, false)][..],
+        &[(0, 1.5, Some(0.), false)],
+        &[(0, 0., Some(f32::NAN), false)],
+        &[(5, 0., Some(0.), false), (5, 1., Some(0.), false)],
+    ] {
+        doc.tracks[0].pan_points = moving(bad);
+        assert!(doc.prepare(&path).is_err(), "{bad:?}");
+    }
     Ok(())
 }
