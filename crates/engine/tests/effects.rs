@@ -1,10 +1,10 @@
 //! Measured behavior of the effects, instruments and note effects.
 use brotools_engine::{
-    Result, Session,
+    History, MediaPool, Result, Session,
     midi::{Event, MidiTrack},
     plugins::{CATALOG, Impulse, Insert, Role, spec},
 };
-use std::{f64::consts::TAU, path::Path, sync::Arc};
+use std::{f64::consts::TAU, fs, path::Path, sync::Arc};
 
 type Frame = [f32; 2];
 const RATE: u32 = 48_000;
@@ -823,5 +823,45 @@ fn jumps_find_old_notes_and_first_hits() -> Result<()> {
         let hit = first(&out, 0.02).ok_or(effect)?;
         assert!((32..200).contains(&hit), "{effect} at {hit}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_impulse_file_follows_its_session() -> Result<()> {
+    let mut insert = with("space", &[("mix", 100.)]);
+    insert.impulse = Some(Impulse {
+        media: "room.wav".into(),
+        sha256: None,
+    });
+    let bench = Bench::new(&click(300, 4_800), insert)?;
+    let (dir, doc) = (bench.dir.path(), &bench.doc);
+    let room = dir.join("room.wav");
+    write(&room, RATE, &[1., 0., 0.5])?;
+    let song = dir.join("mix.json");
+    let play = |doc: &Session, path: &Path| -> Result<Vec<Frame>> {
+        let mut player = doc.compile(path, &mut MediaPool::default())?;
+        let mut out = vec![[0.; 2]; 4_800];
+        player.play();
+        player.render(&mut out);
+        Ok(out)
+    };
+    let heard = play(doc, &song)?;
+    // Another folder, holding a different recording of the same name.
+    let away = dir.join("Elsewhere");
+    fs::create_dir(&away)?;
+    write(&away.join("room.wav"), RATE, &[0., 1.])?;
+    let saved = away.join("New.brotools");
+    assert_eq!(play(&doc.rebase(&song, &saved)?, &saved)?, heard);
+    let copy = away.join("Recovery.brotools");
+    doc.save_recovery_copy(&song, &copy)?;
+    let copied = serde_json::from_slice::<Session>(&fs::read(&copy)?)?;
+    assert_eq!(play(&copied, &copy)?, heard);
+    // Its name stays taken for as long as undo can bring the insert back.
+    let mut bare = doc.clone();
+    bare.tracks[0].inserts.clear();
+    let mut history = History::default();
+    assert!(history.verify_take_path(&song, &bare, &room).is_ok());
+    history.record(doc.clone());
+    assert!(history.verify_take_path(&song, &bare, &room).is_err());
     Ok(())
 }
