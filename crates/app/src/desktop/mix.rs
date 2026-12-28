@@ -65,16 +65,16 @@ fn understood(text: &str) -> Option<f32> {
 
 /// What the meters show. Bars fall slowly, and the light stays on.
 #[derive(Clone, Copy, Default)]
-struct Meter {
+pub(super) struct Meter {
     /// Ahead of the fader, then behind it.
-    level: [[f32; 2]; 2],
+    pub level: [[f32; 2]; 2],
     clipped: bool,
 }
 #[derive(Default)]
 pub(super) struct Meters {
-    strips: Vec<Meter>,
+    pub strips: Vec<Meter>,
     /// Show what arrives at the fader instead of what leaves it.
-    ahead: bool,
+    pub ahead: bool,
 }
 impl Meters {
     pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>, count: usize) {
@@ -98,7 +98,7 @@ impl Meters {
 }
 
 /// A change to the wiring, as opposed to a level that moves while playing.
-enum Wire {
+pub(super) enum Wire {
     Output(usize, Option<String>),
     Send(usize, String),
     /// A new auxiliary, and the track that sends to it.
@@ -106,6 +106,20 @@ enum Wire {
     Change(usize, usize, BusSend),
     Unsend(usize, usize),
     Insert(usize, &'static str),
+}
+
+impl Wire {
+    /// The same change on this track.
+    pub fn on(self, i: usize) -> Self {
+        match self {
+            Self::Output(_, bus) => Self::Output(i, bus),
+            Self::Send(_, bus) => Self::Send(i, bus),
+            Self::Bus(_) => Self::Bus(i),
+            Self::Change(_, n, send) => Self::Change(i, n, send),
+            Self::Unsend(_, n) => Self::Unsend(i, n),
+            Self::Insert(_, id) => Self::Insert(i, id),
+        }
+    }
 }
 
 /// A label in a well that acts as a button.
@@ -119,32 +133,6 @@ fn slot(ui: &mut egui::Ui, text: &str, lit: bool) -> egui::Response {
 }
 
 impl Studio {
-    pub(super) fn view_switch(&mut self, ui: &mut egui::Ui) {
-        for (view, name) in [(View::Edit, "Edit"), (View::Mix, "Mix")] {
-            let pick = ui.selectable_label(self.view == view, name);
-            if pick
-                .on_hover_text("Ctrl/Cmd = · switch between the Edit and Mix windows")
-                .clicked()
-            {
-                self.view = view;
-            }
-        }
-    }
-    pub(super) fn mix_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            self.view_switch(ui);
-            ui.separator();
-            ui.checkbox(&mut self.meters.ahead, "Pre-fader metering");
-            if ui
-                .button("Clear clips")
-                .on_hover_text("Turns off the red lights")
-                .clicked()
-            {
-                let strips = self.meters.strips.iter_mut();
-                strips.for_each(|m| m.clipped = false);
-            }
-        });
-    }
     pub(super) fn mix_window(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = &self.doc else {
             return self.timeline(ui);
@@ -405,26 +393,7 @@ impl Studio {
                 m.clipped = false;
             }
         });
-        let level = egui::DragValue::from_get_set(|new| {
-            if let Some(level) = new {
-                track.gain = 10f32.powf(level as f32 / 20.).min(LOUDEST);
-                if level <= -144. {
-                    track.gain = 0.;
-                }
-            }
-            f64::from(decibels(track.gain).max(-144.))
-        })
-        .speed(0.1)
-        .range(-144.0..=12.04)
-        .custom_formatter(|level, _| match level {
-            l if l <= -144. => written(0.),
-            l => written(10f32.powf(l as f32 / 20.)),
-        })
-        .custom_parser(|text| {
-            let gain = understood(text)?;
-            Some(f64::from(decibels(gain).max(-144.)))
-        })
-        .suffix(" dB");
+        let level = decibel_field(&mut track.gain).suffix(" dB");
         ui.add_sized([ui.available_width(), 20.], level)
             .on_hover_text("Volume");
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.), egui::Sense::hover());
@@ -447,7 +416,7 @@ impl Studio {
         }
     }
     /// Prepares the session with another wiring, as one undo step.
-    fn rewire(&mut self, wire: Wire) -> Result<()> {
+    pub(super) fn rewire(&mut self, wire: Wire) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
@@ -485,6 +454,29 @@ impl Studio {
     }
 }
 
+/// A volume in decibels, to drag or to type.
+pub(super) fn decibel_field(gain: &mut f32) -> egui::DragValue<'_> {
+    egui::DragValue::from_get_set(|new| {
+        if let Some(level) = new {
+            *gain = 10f32.powf(level as f32 / 20.).min(LOUDEST);
+            if level <= -144. {
+                *gain = 0.;
+            }
+        }
+        f64::from(decibels(*gain).max(-144.))
+    })
+    .speed(0.1)
+    .range(-144.0..=12.04)
+    .clamp_existing_to_range(false)
+    .custom_formatter(|level, _| match level {
+        l if l <= -144. => written(0.),
+        l => written(10f32.powf(l as f32 / 20.)),
+    })
+    .custom_parser(|text| {
+        let gain = understood(text)?;
+        Some(f64::from(decibels(gain).max(-144.)))
+    })
+}
 fn fader(ui: &mut egui::Ui, gain: &mut f32) {
     let (r, touch) = ui.allocate_exact_size(vec2(62., FADER), egui::Sense::click_and_drag());
     let track = Rect::from_min_max(
