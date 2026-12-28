@@ -934,15 +934,15 @@ impl Multitrack {
         let warp = warp.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
         let mut fixed = None;
         // A gap cannot be stretched away, unless it follows the take.
-        let gaps = |last: f64| {
-            let span = self.shared.span().min(frames);
-            clock.is_some_and(|c| c.gaps(span, last.min(frames as f64)))
+        let whole = |w: &retime::Warp| {
+            let held = i128::from(w.length(frames)) - i128::from(w.lead);
+            let heard = held.clamp(0, i128::from(self.shared.span())) as u64;
+            clock.is_some_and(|c| !c.gaps(heard, w.needed(heard).min(frames)))
         };
-        if let Some(warp) = warp {
-            if warp.plausible() && !gaps(warp.needed(self.shared.span())) {
-                fixed = correct(&written, warp);
-            }
-        } else if clock.is_some_and(|c| c.independent && c.warp().is_none()) && gaps(f64::MAX) {
+        if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
+            fixed = correct(&written, warp);
+        }
+        if clock.is_some_and(|c| c.unmeasured()) {
             add(&mut notices, "clock drift not measured");
         }
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
