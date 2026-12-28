@@ -598,12 +598,7 @@ impl Studio {
                             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, shown, on, name)
                         });
                         let faint = LABEL.gamma_multiply(0.25);
-                        icons::mark(
-                            ui,
-                            pen.shrink(2.),
-                            "tool-pencil",
-                            if on { C::WHITE } else { faint },
-                        );
+                        icons::mark(ui, pen, "tool-pencil", if on { C::WHITE } else { faint });
                         if press.clicked() && shown {
                             if m.alt {
                                 ed.pencil = ed.shown.clone();
@@ -1049,8 +1044,22 @@ impl Studio {
                 ed.show_lanes &= !ed.lanes.is_empty();
             }
             LaneDid::Add => {
-                let twin = lane.what;
-                ed.lanes.insert(n + 1, Lane::new(twin));
+                let Some(doc) = &self.doc else { return };
+                let own = match lane.what {
+                    What::Values(track, ..) => Some(track),
+                    What::Velocity => ed.pencil.first().copied(),
+                };
+                let new = own.and_then(|track| {
+                    let voice = roll::voice(doc, &self.score, track);
+                    // Something that is not in view yet.
+                    let mut all = lanes::USUAL.map(|kind| What::Values(track, kind, voice));
+                    // The mod wheel is what most lanes are for.
+                    all.rotate_left(4);
+                    all.into_iter()
+                        .find(|w| ed.lanes.iter().all(|l| l.what != *w))
+                });
+                let new = new.unwrap_or(What::Velocity);
+                ed.lanes.insert(n + 1, Lane::new(new));
             }
             LaneDid::Show(what) => {
                 let high = lane.high;
@@ -1292,7 +1301,7 @@ impl Studio {
             Align2::CENTER_CENTER,
             11.,
             C::WHITE,
-            "♭",
+            "b",
         );
         if press.clicked() {
             ed.flats = !ed.flats;
