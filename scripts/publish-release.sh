@@ -27,12 +27,20 @@ notes="Download the file for your computer, install it and open Bro Tools.
 
 [Installation help](https://greghavens.github.io/brotools/getting-started.html#install)"
 uploading="<!-- release workflow: uploading -->"
-publishing="<!-- release workflow: publishing $commit -->"
+
+# List every asset of release $1 as GitHub holds it.
+assets() {
+  gh api "repos/$GH_REPO/releases/$1" --jq '.assets[] | "\(.name) \(.state) \(.size) \(.digest)"' | sort
+}
+# The body of a complete draft: its commit and its checked files, in $1.
+publishing() {
+  echo "<!-- release workflow: publishing $commit: $(tr '\n' ';' <<< "$1") -->"
+}
 
 # Make a complete draft public. Asking twice does no harm, so a lost reply is retried.
 publish() {
-  names=$(gh api "repos/$GH_REPO/releases/$1" --jq '.assets[] | select(.state == "uploaded") | .name' | sort)
-  test "$names" = "$(printf '%s\n' "${files[@]}" | sort)" || { echo "Draft $1 is not complete" >&2; exit 1; }
+  test "$(gh api "repos/$GH_REPO/releases/$1" --jq .body)" = "$(publishing "$(assets "$1")")" ||
+    { echo "The files of draft $1 have changed. Delete that draft by hand." >&2; exit 1; }
   check_tag
   for attempt in 1 2 3; do
     if gh api -X PATCH "repos/$GH_REPO/releases/$1" -f body="$notes" -F draft=false --jq .html_url; then return; fi
@@ -44,9 +52,10 @@ publish() {
 }
 
 # An earlier run may have stopped while publishing. Its draft for this commit had all
-# three files checked, so finish that one.
+# three files checked and listed, so finish that one if they are unchanged.
 ready=$(gh api --paginate "repos/$GH_REPO/releases" \
-  --jq ".[] | select(.draft and .tag_name == \"$tag\" and .body == \"$publishing\") | .id")
+  --jq ".[] | select(.draft and .tag_name == \"$tag\" and (.body // \"\" |
+    startswith(\"<!-- release workflow: publishing $commit: \"))) | .id")
 if [ -n "$ready" ]; then
   publish "$ready"
   exit
@@ -75,10 +84,9 @@ done
 expected=$(cd "$folder" && for file in "${files[@]}"; do
   echo "$file uploaded $(wc -c < "$file") sha256:$(sha256sum "$file" | cut -d' ' -f1)"
 done | sort)
-actual=$(gh api "repos/$GH_REPO/releases/$id" \
-  --jq '.assets[] | "\(.name) \(.state) \(.size) \(.digest)"' | sort)
+actual=$(assets "$id")
 test "$actual" = "$expected" || { printf 'Expected:\n%s\nUploaded:\n%s\n' "$expected" "$actual" >&2; exit 1; }
 check_tag
 # From here on the draft is complete, and no cleanup deletes it.
-gh api -X PATCH "repos/$GH_REPO/releases/$id" -f body="$publishing" --silent
+gh api -X PATCH "repos/$GH_REPO/releases/$id" -f body="$(publishing "$expected")" --silent
 publish "$id"
