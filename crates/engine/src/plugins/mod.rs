@@ -5,7 +5,7 @@ mod dynamics;
 mod eq;
 mod filter;
 mod space;
-use super::{Frame, Result, routing::TILE};
+use super::{Frame, Result, Track, routing::TILE};
 pub use catalog::{CATALOG, Param, Spec, for_identity, spec};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -102,7 +102,9 @@ impl Insert {
                 .iter()
                 .find(|p| p.id == id)
                 .ok_or_else(|| format!("{} on {track} has no control {id}", spec.name))?;
-            if !(p.min..=p.max).contains(value) {
+            // Selectors hold whole numbers only.
+            let whole = p.choices.is_empty() || value.fract() == 0.;
+            if !whole || !(p.min..=p.max).contains(value) {
                 return Err(format!("{} {} out of range on {track}", spec.name, p.name).into());
             }
         }
@@ -157,19 +159,37 @@ impl Live {
             if p.structural {
                 continue;
             }
-            let value = insert.value(p);
-            if value.is_finite() {
-                slot.store(value.clamp(p.min, p.max).to_bits(), Relaxed);
-            }
+            slot.store(p.tidy(insert.value(p)).to_bits(), Relaxed);
         }
     }
     /// Largest gain reduction in dB since the last call.
     pub fn take_reduction(&self) -> f32 {
-        f32::from_bits(self.reduction.swap(0, Relaxed))
+        -f32::from_bits(self.reduction.swap(0, Relaxed))
     }
 }
 /// Controls by track, then by insert. Unavailable inserts have none.
 pub type Controls = Arc<Vec<Vec<Option<Arc<Live>>>>>;
+
+/// Refuse unusable rates and oversized sessions before allocating anything.
+pub(super) fn preflight(tracks: &[Track], rate: u32) -> Result<()> {
+    let specs = tracks.iter().flat_map(|t| &t.inserts);
+    let mut seconds = 0.;
+    let mut any = false;
+    for spec in specs.filter_map(|i| spec(&i.plugin)) {
+        any = true;
+        seconds += spec.storage;
+    }
+    if any && !RATES.contains(&rate) {
+        return Err(format!("plug-ins do not run at {rate} Hz").into());
+    }
+    check_storage(seconds * f64::from(rate) * size_of::<f64>() as f64)
+}
+pub(super) fn check_storage(bytes: f64) -> Result<()> {
+    if bytes > MAX_STORAGE {
+        return Err("plug-in delays need more than 2 GB of memory".into());
+    }
+    Ok(())
+}
 
 /// Whole-sample delay for alignment.
 pub(super) struct Pad {
@@ -217,7 +237,6 @@ const TICK: usize = 32;
 const RATES: std::ops::RangeInclusive<u32> = 8_000..=768_000;
 /// Delay memory one session may prepare, in bytes.
 const MAX_STORAGE: f64 = 2e9;
-const TOO_LARGE: &str = "plug-in delays need more than 2 GB of memory";
 /// Longest tail rendered after the session ends, in seconds.
 pub(super) const MAX_TAIL: f64 = 30.;
 
@@ -240,8 +259,6 @@ struct Slot {
 pub(super) struct Rack {
     slots: Vec<Slot>,
     pub latency: usize,
-    /// Bytes of delay memory.
-    pub storage: f64,
 }
 impl Rack {
     /// `keys` counts key buffers across the graph. The second result lists
@@ -264,13 +281,6 @@ impl Rack {
                 controls.push(None);
                 continue;
             };
-            if !RATES.contains(&rate) {
-                return Err(format!("plug-ins do not run at {rate} Hz").into());
-            }
-            rack.storage += spec.storage * f64::from(rate) * 8.;
-            if rack.storage > MAX_STORAGE {
-                return Err(TOO_LARGE.into());
-            }
             let values = spec
                 .params
                 .iter()
@@ -321,11 +331,20 @@ impl Rack {
         let active = self.slots.iter().filter(|s| s.blend > 0.);
         active.map(|s| s.process.tail()).sum()
     }
-    pub fn check_storage(racks: &[Self]) -> Result<()> {
-        if racks.iter().map(|r| r.storage).sum::<f64>() > MAX_STORAGE {
-            return Err(TOO_LARGE.into());
-        }
-        Ok(())
+    /// Whether the insert reading this key buffer passes it on as audio.
+    pub fn hears(&self, key: usize) -> bool {
+        self.slots.iter().any(|s| {
+            let listen = s.spec.params.iter().position(|p| p.id == "key_listen");
+            s.key == Some(key) && listen.is_some_and(|i| s.current[i] > 0.5)
+        })
+    }
+}
+/// The nearest finite sample.
+fn bounded(x: f32) -> f32 {
+    if x.is_nan() {
+        0.
+    } else {
+        x.clamp(f32::MIN, f32::MAX)
     }
 }
 impl Slot {
@@ -378,15 +397,23 @@ impl Slot {
         }
     }
     fn part(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) {
+        for x in audio.iter_mut().flatten() {
+            *x = bounded(*x);
+        }
         let held = &mut self.held[..audio.len()];
         for (h, x) in held.iter_mut().zip(audio.iter()) {
             *h = self.dry.step(*x);
         }
         let reduction = self.process.run(audio, key);
-        if !audio.iter().flatten().all(|x| x.is_finite()) {
-            // Overflow must not lodge in this or any later recursive state.
+        // Processors work in double precision, so only the result can leave
+        // the range. Hold it at the limit, sample by sample.
+        let mut broken = false;
+        for x in audio.iter_mut().flatten() {
+            broken |= x.is_nan();
+            *x = bounded(*x);
+        }
+        if broken {
             self.process.reset();
-            audio.copy_from_slice(held);
         }
         let target = self.target();
         if self.blend == target {
@@ -396,15 +423,18 @@ impl Slot {
         } else {
             for (x, dry) in audio.iter_mut().zip(self.held.iter()) {
                 self.blend += (target - self.blend).clamp(-self.fade, self.fade);
+                let wet = f64::from(self.blend);
                 for ch in 0..2 {
-                    x[ch] = dry[ch] + (x[ch] - dry[ch]) * self.blend;
+                    let mix = f64::from(dry[ch]) * (1. - wet) + f64::from(x[ch]) * wet;
+                    x[ch] = mix as f32;
                 }
             }
         }
         if target > 0. && reduction < 0. {
-            let _ = self.live.reduction.fetch_update(Relaxed, Relaxed, |old| {
-                (reduction < f32::from_bits(old)).then(|| reduction.to_bits())
-            });
+            // Positive floats order like their bits, so an integer maximum works.
+            self.live
+                .reduction
+                .fetch_max((-reduction).to_bits(), Relaxed);
         }
     }
 }
