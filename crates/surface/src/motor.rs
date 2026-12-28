@@ -27,7 +27,8 @@ struct Order {
 /// What a control was told, and where it says it is.
 #[derive(Clone, Default)]
 pub(crate) struct Motor {
-    last: Option<(f32, Duration)>,
+    /// The last report, until an order makes it old news.
+    last: Option<f32>,
     orders: Vec<Order>,
     /// A hand has moved it since the last order.
     moved: bool,
@@ -41,21 +42,18 @@ impl Motor {
         if self.orders.len() == MOST_ORDERS {
             self.orders.remove(0);
         }
-        // A motor already on its way can be anywhere until it reports.
-        let quiet = |o: &Order| at.saturating_sub(o.at) >= TRAVEL;
-        let known = |l: &(f32, Duration)| self.orders.iter().all(|o| quiet(o) || o.at <= l.1);
-        let last = self.last.filter(known);
+        let last = self.last.take();
         self.orders.push(Order {
             goal,
             same,
             at,
-            nearest: last.map(|l| (l.0 - goal).abs()),
+            nearest: last.map(|l| (l - goal).abs()),
         });
     }
     /// Whether a report only repeats an order or shows the way there.
     /// `travels` is set for motors, which report where they are.
     pub fn echo(&mut self, position: f32, travels: bool, now: Duration) -> bool {
-        self.last = Some((position, now));
+        self.last = Some(position);
         let since = |at: Duration| now.saturating_sub(at);
         let away = |o: &Order| (position - o.goal).abs();
         let on_way = |o: &Order| o.nearest.is_none_or(|n| away(o) <= n + PULL);
@@ -87,8 +85,8 @@ impl Motor {
         echo
     }
     /// A hand moved it. A motor's earlier orders say nothing any more.
-    pub fn hand(&mut self, position: f32, travels: bool, now: Duration) {
-        self.last = Some((position, now));
+    pub fn hand(&mut self, position: f32, travels: bool) {
+        self.last = Some(position);
         self.moved = true;
         if travels {
             self.orders.clear();
@@ -144,12 +142,12 @@ mod tests {
     #[test]
     fn a_reversal_is_a_hand_even_when_it_is_slow() {
         let mut m = Motor::default();
-        m.hand(0., true, ms(0));
+        m.hand(0., true);
         m.order((1., NEAR), ms(0));
         assert!(m.echo(0.4, true, ms(100)));
         assert!(!m.echo(0.3, true, ms(150)));
         let mut m = Motor::default();
-        m.hand(0., true, ms(0));
+        m.hand(0., true);
         m.order((1., NEAR), ms(0));
         assert!(m.echo(0.4, true, ms(100)));
         let slow = (1..10).map(|n| m.echo(0.4 - n as f32 * 0.005, true, ms(100 + n)));
@@ -158,7 +156,7 @@ mod tests {
     #[test]
     fn a_motor_can_turn_round_past_where_it_was_told_to() {
         let mut m = Motor::default();
-        m.hand(0., true, ms(0));
+        m.hand(0., true);
         m.order((1., NEAR), ms(0));
         assert!(m.echo(0.4, true, ms(100)));
         m.order((0., NEAR), ms(110));
@@ -169,11 +167,17 @@ mod tests {
     #[test]
     fn an_order_without_reports_is_not_forgotten_on_the_way() {
         let mut m = Motor::default();
-        m.hand(0., true, ms(0));
+        m.hand(0., true);
         m.order((1., NEAR), ms(1000));
         m.order((0., NEAR), ms(1350));
         assert!(m.echo(0.7, true, ms(1360)));
         assert!(m.echo(0.3, true, ms(1600)));
+        // Also when the first order is long done.
+        let mut m = Motor::default();
+        m.hand(0., true);
+        m.order((1., NEAR), ms(1000));
+        m.order((0., NEAR), ms(1510));
+        assert!(m.echo(0.7, true, ms(1550)));
     }
     #[test]
     fn a_pull_back_to_the_last_goal_is_a_hand() {
@@ -184,7 +188,7 @@ mod tests {
             m.order((1., NEAR), ms(at));
             assert!(m.echo(0.4, true, ms(at + 30)));
             assert!(!m.echo(0.3, true, ms(pull)));
-            m.hand(0.3, true, ms(pull));
+            m.hand(0.3, true);
             m.order((0.3, NEAR), ms(at + 500));
             assert!(m.echo(0.3, true, ms(at + 600)));
         }
@@ -199,7 +203,7 @@ mod tests {
         assert!(!m.echo(0.35, false, ms(300)));
         assert!(!m.echo(0.3, false, ms(2000)));
         // A knob brought back to where it was sent long ago is a hand.
-        m.hand(0.8, false, ms(2000));
+        m.hand(0.8, false);
         assert!(!m.echo(0.9, false, ms(2100)));
         for n in 0..10_000 {
             m.order((0.5, NEAR), ms(2100 + n / 100));
