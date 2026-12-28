@@ -243,6 +243,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     muted: false,
                     sha256: None,
                     media: asset.path.clone(),
+                    right: None,
                     start,
                     offset,
                     frames,

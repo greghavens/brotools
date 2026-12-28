@@ -111,11 +111,15 @@ impl Stamp {
         })
     }
 }
+/// Offset, frames and bins, of one side or across both.
+type Tile = (u64, u64, usize, Option<usize>);
 #[derive(Clone)]
 struct Cached {
     digest: Option<String>,
-    tiles: HashMap<(u64, u64, usize), std::sync::Weak<Vec<Frame>>>,
+    tiles: HashMap<Tile, std::sync::Weak<Vec<Frame>>>,
     stamp: Stamp,
+    /// The file has two channels of its own.
+    wide: bool,
     audio: Arc<Vec<Frame>>,
 }
 #[derive(Default, Clone)]
@@ -173,7 +177,7 @@ impl MediaPool {
                             path.display()
                         )
                     };
-                    let fresh =
+                    let (fresh, _) =
                         decode(path, hz, expected).map_err(|err| changed(err.to_string()))?;
                     if fresh.as_slice() != e.get().audio.as_slice()
                         || Stamp::read(path).map_err(|err| changed(err.to_string()))? != stamp
@@ -186,7 +190,7 @@ impl MediaPool {
                 Ok(e.get().audio.clone())
             }
             Entry::Vacant(e) => {
-                let data = decode(&e.key().0, hz, expected)
+                let (data, wide) = decode(&e.key().0, hz, expected)
                     .map_err(|err| format!("{}: {err}", e.key().0.display()))?;
                 if stamp != Stamp::read(&e.key().0)? {
                     return Err(
@@ -197,6 +201,7 @@ impl MediaPool {
                     digest: expected.map(str::to_owned),
                     tiles: HashMap::new(),
                     stamp,
+                    wide,
                     audio: Arc::new(data),
                 })
                 .audio
@@ -223,8 +228,39 @@ impl MediaPool {
         clip: &Clip,
         bins: usize,
     ) -> Result<Arc<Vec<Frame>>> {
+        self.tile(path, hz, clip, &clip.media, bins, None)
+    }
+    /// One tile per side of the clip, so a mono clip has one and stereo two.
+    pub fn peak_tiles(
+        &mut self,
+        path: &Path,
+        hz: u32,
+        clip: &Clip,
+        bins: usize,
+    ) -> Result<Vec<Arc<Vec<Frame>>>> {
         let key = (parent(path).join(&clip.media).canonicalize()?, hz);
-        let range = (clip.offset, clip.frames, bins);
+        let wide = self.files.get(&key).ok_or("unprepared media")?.wide;
+        let right = match &clip.right {
+            Some(right) => &right.media,
+            None if wide => &clip.media,
+            None => return Ok(vec![self.peak_tile(path, hz, clip, bins)?]),
+        };
+        Ok(vec![
+            self.tile(path, hz, clip, &clip.media, bins, Some(0))?,
+            self.tile(path, hz, clip, right, bins, Some(1))?,
+        ])
+    }
+    fn tile(
+        &mut self,
+        path: &Path,
+        hz: u32,
+        clip: &Clip,
+        media: &Path,
+        bins: usize,
+        side: Option<usize>,
+    ) -> Result<Arc<Vec<Frame>>> {
+        let key = (parent(path).join(media).canonicalize()?, hz);
+        let range = (clip.offset, clip.frames, bins, side);
         if let Some(tile) = self
             .files
             .get(&key)
@@ -233,7 +269,8 @@ impl MediaPool {
         {
             return Ok(tile);
         }
-        let tile = Arc::new(self.peaks(path, hz, clip, bins)?);
+        let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
+        let tile = Arc::new(peaks(audio, clip, bins, side)?);
         if bins <= 8192 {
             let entry = self.files.get_mut(&key).ok_or("unprepared media")?;
             if entry.tiles.len() >= 64 && entry.tiles.len().is_power_of_two() {
@@ -245,32 +282,42 @@ impl MediaPool {
     }
     /// Length of the recording behind a clip, once it is loaded.
     pub fn length(&self, project: &Path, hz: u32, clip: &Clip) -> Option<u64> {
-        let full = parent(project).join(&clip.media).canonicalize().ok()?;
-        Some(self.files.get(&(full, hz))?.audio.len() as u64)
+        let length = |media| {
+            let full = parent(project).join(media).canonicalize().ok()?;
+            Some(self.files.get(&(full, hz))?.audio.len() as u64)
+        };
+        let all = clip
+            .files()
+            .map(|f| length(f.0))
+            .collect::<Option<Vec<_>>>();
+        all?.into_iter().min()
     }
-    /// Return signed peaks across both channels, using only the visible source interval.
+    /// Return signed peaks across both channels of the media, using only the visible source interval.
     pub fn peaks(&self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Frame>> {
         let key = (parent(path).join(&clip.media).canonicalize()?, hz);
         let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        let end = clip
-            .offset
-            .checked_add(clip.frames)
-            .ok_or("source range overflow")?;
-        let samples = audio
-            .get(clip.offset as usize..end as usize)
-            .ok_or("invalid source range")?;
-        let n = bins.min(samples.len());
-        let mut peaks = Vec::with_capacity(n);
-        for i in 0..n {
-            let part = &samples[i * samples.len() / n..(i + 1) * samples.len() / n];
-            peaks.push(
-                part.iter()
-                    .flatten()
-                    .fold([0f32; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]),
-            );
-        }
-        Ok(peaks)
+        peaks(audio, clip, bins, None)
     }
+}
+fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Result<Vec<Frame>> {
+    let end = clip
+        .offset
+        .checked_add(clip.frames)
+        .ok_or("source range overflow")?;
+    let samples = audio
+        .get(clip.offset as usize..end as usize)
+        .ok_or("invalid source range")?;
+    let n = bins.min(samples.len());
+    let mut peaks = Vec::with_capacity(n);
+    for i in 0..n {
+        let part = &samples[i * samples.len() / n..(i + 1) * samples.len() / n];
+        peaks.push(
+            part.iter()
+                .flat_map(|f| side.map_or(&f[..], |n| &f[n..=n]))
+                .fold([0f32; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]),
+        );
+    }
+    Ok(peaks)
 }
 
 impl Session {
@@ -292,9 +339,10 @@ impl Session {
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
         let root = parent(to).canonicalize()?;
         let mut session = self.clone();
-        for clip in session.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            let full = parent(from).join(&clip.media).canonicalize()?;
-            clip.media = portable_path(&full, &root);
+        let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+        for (media, _) in clips.flat_map(|c| c.files_mut()) {
+            let full = parent(from).join(&*media).canonicalize()?;
+            *media = portable_path(&full, &root);
         }
         Ok(session)
     }
@@ -312,9 +360,10 @@ impl Session {
         let dest = std::path::absolute(parent(to))?;
         let mut copy = self.clone();
         if root != dest {
-            for c in copy.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-                if c.media.is_relative() {
-                    c.media = root.join(&c.media);
+            let clips = copy.tracks.iter_mut().flat_map(|t| &mut t.clips);
+            for (media, _) in clips.flat_map(|c| c.files_mut()) {
+                if media.is_relative() {
+                    *media = root.join(&*media);
                 }
             }
         }
@@ -380,7 +429,7 @@ impl History {
             .chain(&self.redo)
             .flat_map(|session| &session.tracks)
             .flat_map(|track| &track.clips)
-            .map(|clip| clip.media.as_path())
+            .flat_map(|clip| clip.files().map(|f| f.0))
     }
 
     /// A missing take may still be required by the document or an undo step.

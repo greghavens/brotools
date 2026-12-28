@@ -586,6 +586,7 @@ fn lane(
             muted: *muted,
             sha256: None,
             media: sources.resolve(source.media, warnings)?,
+            right: None,
             start,
             offset: source.offset,
             frames: source.frames,
@@ -972,6 +973,8 @@ pub(super) fn save(
         Ok((doc, out))
     };
     let (doc, before) = read(raw)?;
+    // The document keeps the sides of a stereo track apart.
+    let now = &now.part_sides(&before.session);
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
     let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;

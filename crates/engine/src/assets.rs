@@ -46,21 +46,22 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 
 pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let mut files = BTreeMap::new();
-    for clip in doc.tracks.iter().flat_map(|t| &t.clips) {
-        if let Some(hash) = &clip.sha256
+    let clips = doc.tracks.iter().flat_map(|t| &t.clips);
+    for (media, identity) in clips.flat_map(|c| c.files()) {
+        if let Some(hash) = identity
             && (hash.len() != 64
                 || !hash
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         {
-            return Err(format!("invalid SHA-256 on {}", clip.media.display()).into());
+            return Err(format!("invalid SHA-256 on {}", media.display()).into());
         }
-        let entry = files.entry(clip.media.clone()).or_insert(None);
-        if let Some(hash) = &clip.sha256 {
+        let entry = files.entry(media.to_owned()).or_insert(None);
+        if let Some(hash) = identity {
             if entry.as_ref().is_some_and(|previous| previous != hash) {
-                return Err(format!("conflicting identities for {}", clip.media.display()).into());
+                return Err(format!("conflicting identities for {}", media.display()).into());
             }
-            *entry = Some(hash.clone());
+            *entry = Some(hash.to_owned());
         }
     }
     Ok(files)
@@ -104,8 +105,9 @@ impl Session {
             }
             verified.insert(media, actual);
         }
-        for clip in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            clip.sha256 = Some(verified[&clip.media].clone());
+        let clips = self.tracks.iter_mut().flat_map(|t| &mut t.clips);
+        for (media, identity) in clips.flat_map(|c| c.files_mut()) {
+            *identity = Some(verified[media].clone());
         }
         Ok(())
     }
@@ -196,10 +198,11 @@ impl Session {
             });
         }
         let mut next = self.clone();
-        for clip in next.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            let (target, digest) = &paths[&clip.media];
-            clip.media = target.clone();
-            clip.sha256 = Some(digest.clone());
+        let clips = next.tracks.iter_mut().flat_map(|t| &mut t.clips);
+        for (media, identity) in clips.flat_map(|c| c.files_mut()) {
+            let (target, digest) = &paths[media];
+            *media = target.clone();
+            *identity = Some(digest.clone());
         }
         // Validate graph, automation, MIDI and session metadata without
         // caching a second complete decoded copy of a large project.
@@ -214,7 +217,7 @@ impl Session {
         control.prepare(&native)?;
         let mut sizes = BTreeMap::new();
         for (hash, target) in unique {
-            let audio = super::decode(&root.join(&target), next.sample_rate, Some(&hash))?;
+            let (audio, _) = super::decode(&root.join(&target), next.sample_rate, Some(&hash))?;
             if let Some(pool) = pool {
                 for record in records
                     .iter()
@@ -231,7 +234,9 @@ impl Session {
         }
         for track in &next.tracks {
             for clip in &track.clips {
-                super::validate_region(track, clip, sizes[&clip.media])?;
+                for (media, _) in clip.files() {
+                    super::validate_region(track, clip, sizes[media])?;
+                }
             }
         }
         super::publish(&native, |f| {
