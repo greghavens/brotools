@@ -52,8 +52,9 @@ pub(crate) trait Codec: Send {
     fn open(&mut self, now: Duration, io: &mut Io);
     /// The port is gone. Nothing is drawn until the next one opens.
     fn close(&mut self);
-    /// The output so far has been taken to be sent.
-    fn taken(&mut self) {}
+    /// The output is being taken to be sent. Adds what could still have been
+    /// taken back until now.
+    fn leave(&mut self, _out: &mut Vec<u8>) {}
     fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io);
     /// Keeps the connection alive and notices when it ends.
     fn tick(&mut self, now: Duration, io: &mut Io);
@@ -62,6 +63,11 @@ pub(crate) trait Codec: Send {
     /// Whether a fader reports the hand on it, if the profile says they do.
     fn feels(&self, _fader: usize) -> bool {
         true
+    }
+    /// Whether a released fader goes back by itself, so that a movement alone
+    /// does not prove a hand.
+    fn returns(&self) -> bool {
+        false
     }
     /// Whether a fader or a knob is ever told where to stand.
     fn drives(&self, _slot: Slot) -> bool {
@@ -334,7 +340,8 @@ impl Grip {
         let over = self.ends.is_some_and(|t| now >= t);
         if over {
             (self.held, self.ends) = (false, None);
-            (self.at, self.gap) = (None, None);
+            // From here on the session says where it stands.
+            (self.at, self.gap, self.stay) = (None, None, None);
         }
         over
     }
