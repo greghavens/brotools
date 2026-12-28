@@ -179,7 +179,7 @@ fn mends(a: &Clip, b: &Clip) -> bool {
     let kept = |c: &Clip| (c.props.sync, c.props.layer, c.props.lock);
     a.end() <= b.start
         && place(a) == place(b)
-        && (&a.media, &a.sha256) == (&b.media, &b.sha256)
+        && a.files().eq(b.files())
         && (a.gain, a.muted, a.fades) == (b.gain, b.muted, b.fades)
         && a.props.line == b.props.line
         && kept(a) == kept(b)
