@@ -106,6 +106,7 @@ impl Session {
     ) -> Result<usize> {
         self.staged(|doc| {
             let mut count = 0;
+            let mut seams = Vec::new();
             for lane in doc.lanes(tracks)? {
                 let row = &doc.tracks[lane[0]].clips;
                 let near = row.iter().enumerate();
@@ -144,12 +145,15 @@ impl Session {
                     for (&a, rest) in &merges {
                         // Locks agree, or the clips would not mend.
                         doc.tracks[t].clips[a].editable()?;
+                        let clips = &mut doc.tracks[t].clips;
+                        let mut last = a;
                         for &b in rest {
-                            let clips = &mut doc.tracks[t].clips;
-                            clips[a].frames = clips[b].end() - clips[a].start;
-                            let (home, next) = (clips[a].clone(), clips[b].clone());
-                            groups::rejoin(&mut doc.tracks, &home, &next)?;
+                            if !clips[b].props.groups.is_empty() {
+                                seams.push((clips[last].clone(), clips[b].clone()));
+                            }
+                            last = b;
                         }
+                        clips[a].frames = clips[last].end() - clips[a].start;
                     }
                     let clips = &mut doc.tracks[t].clips;
                     let mut c = 0;
@@ -162,6 +166,7 @@ impl Session {
             if count == 0 {
                 return Err("nothing here was one clip. Select across an untouched cut.".into());
             }
+            groups::rejoin(&mut doc.tracks, &seams)?;
             Ok(count)
         })
     }
