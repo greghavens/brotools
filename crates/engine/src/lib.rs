@@ -7,7 +7,9 @@ mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
 pub mod midi;
+mod pan;
 pub mod plugins;
+pub use pan::Pan;
 mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
@@ -85,6 +87,9 @@ pub struct Track {
     pub name: String,
     pub gain: f32,
     pub balance: f32,
+    /// Places each side on its own, in place of the balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<Pan>,
     pub mute: bool,
     pub clips: Vec<Clip>,
 }
@@ -179,6 +184,7 @@ impl Session {
                     .into(),
                 gain: 1.,
                 balance: 0.,
+                pan: None,
                 mute: false,
                 clips: vec![Clip {
                     muted: false,
@@ -258,6 +264,12 @@ impl Session {
         for (index, t) in self.tracks.iter().enumerate() {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
+            }
+            // A placement of its own, here or on a send, replaces the balance.
+            let sends = t.routing.sends.iter().filter_map(|s| s.pan);
+            let mut pans = t.pan.into_iter().chain(sends).peekable();
+            if pans.peek().is_some() && (t.balance != 0. || !pans.all(Pan::valid)) {
+                return Err(format!("invalid pan on {}", t.name).into());
             }
             if !automation::valid(&t.gain_points) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
@@ -412,7 +424,7 @@ struct Region {
 pub struct Player {
     graph: Option<routing::Graph>,
     controls: plugins::Controls,
-    monitor: Option<Vec<[automation::Trim; 2]>>,
+    monitor: Option<Vec<[automation::Trim; 4]>>,
     repeat: Option<std::ops::Range<u64>>,
     curves: Vec<Arc<[GainPoint]>>,
     score: midi::Score,
