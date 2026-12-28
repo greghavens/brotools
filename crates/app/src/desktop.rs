@@ -1395,6 +1395,7 @@ impl Studio {
         }
     }
     fn timeline(&mut self, ui: &mut egui::Ui) {
+        let picked = self.chosen();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -1738,8 +1739,8 @@ impl Studio {
                         show: &self.show,
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, &doc.tracks[i]),
-                        arm: self.arm.lamp(i, self.io.channels(true)),
-                        picked: self.paste_target == Some(i),
+                        arm: self.arm.lamp(i, self.io.width(true)),
+                        picked: picked == Some(i),
                         color,
                         buses: &buses,
                         level: self
