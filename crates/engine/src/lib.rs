@@ -7,10 +7,14 @@ mod automation;
 pub use automation::{GainPoint, PanPoint};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
+mod commit;
+pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
+mod freeze;
+pub use freeze::Frozen;
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 pub mod midi;
@@ -18,6 +22,8 @@ mod pan;
 pub mod plugins;
 mod ranges;
 pub use pan::Pan;
+mod render;
+pub use render::{Cancelled, Depth, Watch, discard};
 mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
@@ -114,6 +120,9 @@ pub struct Track {
     pub pan_points: Arc<[PanPoint]>,
     pub mute: bool,
     pub clips: Vec<Clip>,
+    /// Audio that plays in place of the clips, the notes and some inserts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Box<Frozen>>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -215,6 +224,7 @@ impl Session {
                 balance: 0.,
                 pan: None,
                 mute: false,
+                frozen: None,
                 clips: vec![Clip {
                     muted: false,
                     sha256: None,
@@ -278,6 +288,11 @@ impl Session {
     }
     /// As `audition`, for a player whose strips report their levels.
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
+        if let std::borrow::Cow::Owned(doc) = self.played()? {
+            let mut player = doc.metered(path, pool)?;
+            player.score = midi::Score::compile(self)?;
+            return Ok(player);
+        }
         let mut player = self.plan(path, pool, true)?;
         if player.graph.is_none() {
             (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
@@ -294,6 +309,12 @@ impl Session {
         }
         Location::validate(&self.locations)?;
         takes::validate(&self.tracks)?;
+        if let std::borrow::Cow::Owned(doc) = self.played()? {
+            let mut player = doc.plan(path, pool, audition)?;
+            // Frozen notes are still there to be seen.
+            player.score = midi::Score::compile(self)?;
+            return Ok(player);
+        }
         let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
         let identities = assets::listed(self)?;
         let mixer = Mixer::new(&self.tracks);
