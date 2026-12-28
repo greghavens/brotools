@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
@@ -136,10 +136,8 @@ impl MediaPool {
     /// Evict obsolete media before an import. Undoable edits keep their original
     /// cache entries so a later undo cannot silently substitute a replacement.
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
-        let unique = history
-            .media(current)
-            .collect::<std::collections::HashSet<_>>();
-        let mut keep = std::collections::HashSet::new();
+        let unique = history.media(current).collect::<HashSet<_>>();
+        let mut keep = HashSet::new();
         for path in unique {
             // If an offline volume hides the canonical path, keep all snapshots.
             let Ok(full) = parent(project).join(path).canonicalize() else {
@@ -527,23 +525,31 @@ impl History {
             .flat_map(|session| assets::sources(session).map(|f| f.0))
     }
 
+    /// Files the document or an undo step still refers to, present or not.
+    pub fn reserved(&self, project: &Path, current: &Session) -> HashSet<PathBuf> {
+        let paths = self.media(current).collect::<HashSet<_>>();
+        let whole = |path: &Path| {
+            let source = parent(project).join(path);
+            Some(
+                parent(&source)
+                    .canonicalize()
+                    .ok()?
+                    .join(source.file_name()?),
+            )
+        };
+        paths.into_iter().filter_map(whole).collect()
+    }
+
     /// A missing take may still be required by the document or an undo step.
     pub fn verify_take_path(&self, project: &Path, current: &Session, take: &Path) -> Result<()> {
         let candidate = parent(take)
             .canonicalize()?
             .join(take.file_name().ok_or("missing take name")?);
-        for path in self
-            .media(current)
-            .collect::<std::collections::HashSet<_>>()
-        {
-            let source = parent(project).join(path);
-            if source.file_name() == candidate.file_name()
-                && parent(&source)
-                    .canonicalize()
-                    .is_ok_and(|folder| folder == parent(&candidate))
-            {
-                return Err("take name still referenced by this project or its history, choose another name".into());
-            }
+        if self.reserved(project, current).contains(&candidate) {
+            return Err(
+                "take name still referenced by this project or its history, choose another name"
+                    .into(),
+            );
         }
         Ok(())
     }
