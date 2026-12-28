@@ -75,8 +75,9 @@ impl Audio {
     pub fn is_range(&self) -> bool {
         matches!(self, Self::Range { .. })
     }
-    /// Puts a range in place of whatever plays there, silence included.
-    pub fn replace(&self, doc: &mut Session, track: usize, at: u64) -> Result<tools::Span> {
+    /// Puts a range in place of whatever plays there, silence included. Also
+    /// says whether tracks between its own ones hold audio there.
+    pub fn replace(&self, doc: &mut Session, track: usize, at: u64) -> Result<(tools::Span, bool)> {
         let Self::Range { frames, lanes } = self else {
             return Err("copy a range first".into());
         };
@@ -110,7 +111,26 @@ impl Audio {
         }
         let mut span = tools::Span::new(first, at);
         span.extend(first + lanes.last().map_or(0, |l| l.below), end);
-        Ok(span)
+        let between = span.tracks().filter(|t| !targets.contains(t));
+        let mut clips = between.flat_map(|t| &doc.tracks[t].clips);
+        let mixed = clips.any(|c| c.start < end && at < c.start + c.frames);
+        Ok((span, mixed))
+    }
+    /// A clip that stands for all that was just pasted, if they are one group.
+    pub fn pasted(&self, doc: &Session, track: usize) -> Option<(usize, usize)> {
+        let Self::Range { lanes, .. } = self else {
+            return None;
+        };
+        let first = *doc.linked([track]).first()?;
+        let lane = lanes.iter().find(|l| !l.clips.is_empty())?;
+        let count = lanes.iter().map(|l| l.clips.len()).sum::<usize>();
+        // Pasted clips come behind the others of their track.
+        let one = (
+            first + lane.below,
+            doc.tracks[first + lane.below].clips.len() - 1,
+        );
+        let whole = doc.whole_clips(&brotools_engine::Clips::from([one])).ok()?;
+        (whole.len() == count).then_some(one)
     }
 
     pub fn paste(&self, doc: &mut Session, destination: usize, at: u64) -> Result<(usize, usize)> {
