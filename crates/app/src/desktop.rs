@@ -488,6 +488,7 @@ impl Studio {
                     self.refresh(doc, p.clone(), MediaPool::default())?;
                 }
                 self.unsaved = unsaved;
+                self.rack = None;
                 // Tempo rounding alone does not warrant an interruption.
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
                 self.left_out = left_out;
@@ -640,13 +641,13 @@ impl Studio {
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
                     if !self.paused {
-                        play.ctrl.command.store(PAUSE, Relaxed);
+                        play.ctrl.command.store(PAUSE, SeqCst);
                         self.paused = true;
                         self.transport_status = "Paused".into();
                         return Ok(());
                     }
                     if self.prepared == self.setup() {
-                        play.ctrl.command.store(PLAY, Relaxed);
+                        play.ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
                         self.transport_status = "Playing".into();
                         return Ok(());
@@ -688,6 +689,10 @@ impl Studio {
             }
             Action::Seek(frame) => {
                 self.cursor = frame.min(self.end);
+                if self.paused && self.prepared != self.setup() {
+                    // This stream still folds positions into its old loop.
+                    self.end_playback("Paused");
+                }
                 if let Some(p) = &self.playback {
                     p.ctrl.seek(self.cursor);
                 }
