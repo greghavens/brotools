@@ -68,7 +68,12 @@ pub(super) fn saw(phase: f64, step: f64) -> f64 {
 /// Pulse whose upper part takes this share of the cycle.
 pub(super) fn pulse(phase: f64, step: f64, share: f64) -> f64 {
     let up = if phase < share { 1. } else { -1. };
-    up + corner(phase, step) - corner((phase + 1. - share).fract(), step)
+    let late = if phase < share {
+        phase + 1. - share
+    } else {
+        phase - share
+    };
+    up + corner(phase, step) - corner(late, step)
 }
 /// Test tones and noise in place of the input.
 pub struct Signal {
