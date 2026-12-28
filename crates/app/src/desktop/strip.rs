@@ -15,10 +15,12 @@ pub(super) struct Window {
     found: Vec<Silence>,
     /// What was searched last, and with which settings.
     searched: Option<Key>,
-    /// A long search waits until the slider is let go.
-    slow: bool,
+    /// The search under way. The next one waits for it.
+    job: Option<(Key, thread::JoinHandle<Found>)>,
     error: String,
 }
+type Found = std::result::Result<Vec<Silence>, String>;
+/// Tracks, range, revision and settings of a search.
 type Key = (
     std::collections::BTreeSet<usize>,
     std::ops::Range<u64>,
@@ -36,7 +38,7 @@ impl Default for Window {
             draft: None,
             found: vec![],
             searched: None,
-            slow: false,
+            job: None,
             error: String::new(),
         }
     }
@@ -68,9 +70,19 @@ impl Studio {
             after: self.frames_of(window.after),
         }
     }
-    fn search(&mut self, window: &mut Window, held: bool) {
-        let area = self.area().ok();
-        let key = area.map(|a| {
+    /// Search on a thread of its own, so that long recordings hold up nothing.
+    /// Returns whether what was found fits the selection and the settings.
+    fn search(&self, window: &mut Window, ctx: &egui::Context) -> bool {
+        if window.job.as_ref().is_some_and(|j| j.1.is_finished())
+            && let Some((key, job)) = window.job.take()
+        {
+            let found = job.join();
+            let found = found.unwrap_or_else(|_| Err("the search for silence failed".into()));
+            window.error = found.as_ref().err().cloned().unwrap_or_default();
+            window.found = found.unwrap_or_default();
+            window.searched = Some(key);
+        }
+        let key = self.area().ok().map(|a| {
             let set = [
                 window.threshold.to_bits(),
                 window.least,
@@ -79,21 +91,36 @@ impl Studio {
             ];
             (a.tracks, a.range, self.history.revision(), set)
         });
-        if key == window.searched || held && window.slow {
-            return;
+        // Outlines may trail a slider, but not the clips.
+        let place = |k: &Key| (k.0.clone(), k.1.clone(), k.2);
+        if key.as_ref().map(place) != window.searched.as_ref().map(place) {
+            window.found.clear();
+            window.error.clear();
+            window.searched = None;
         }
-        window.found.clear();
-        window.error.clear();
-        if let (Some((tracks, range, _, _)), Some(doc)) = (&key, &self.doc) {
+        let ready = key.is_some() && key == window.searched;
+        if !ready
+            && window.job.is_none()
+            && let (Some(key), Some(doc)) = (key, self.doc.clone())
+        {
             let quiet = self.quiet(window);
-            let since = Instant::now();
-            match doc.find_silence(&self.path, &mut self.pool, tracks, range, &quiet) {
-                Ok(found) => window.found = found,
+            let (path, mut pool) = (self.path.clone(), self.pool.clone());
+            let (tracks, range) = (key.0.clone(), key.1.clone());
+            let job = thread::Builder::new()
+                .name("strip-silence".into())
+                .spawn(move || {
+                    let found = doc.find_silence(&path, &mut pool, &tracks, &range, &quiet);
+                    found.map_err(|e| e.to_string())
+                });
+            match job {
+                Ok(job) => window.job = Some((key, job)),
                 Err(e) => window.error = e.to_string(),
             }
-            window.slow = since.elapsed() > Duration::from_millis(60);
         }
-        window.searched = key;
+        if window.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        ready
     }
     /// Returns whether its names dialog has the keyboard.
     pub(super) fn strip_window(&mut self, ctx: &egui::Context) -> bool {
@@ -113,12 +140,12 @@ impl Studio {
             });
         let naming = window.draft.is_some();
         window.names(ctx);
-        let held = ctx.input(|i| i.pointer.primary_down());
-        self.search(&mut window, held);
-        let command = act.map(|how| {
-            let quiet = self.quiet(&window);
-            Command::Strip(quiet, how, window.naming.clone())
-        });
+        let ready = self.search(&mut window, ctx);
+        if act.is_some() && !ready {
+            self.status = "Still searching for silence. Try again in a moment.".into();
+        }
+        let act = act.filter(|_| ready && window.error.is_empty());
+        let command = act.map(|how| window.command(how));
         if open {
             self.editing.strip = Some(window);
         }
@@ -129,6 +156,10 @@ impl Studio {
     }
 }
 impl Window {
+    /// Takes the silences that show now, without another search.
+    pub fn command(&self, how: Strip) -> Command {
+        Command::Strip(self.found.clone(), how, self.naming.clone())
+    }
     /// Outlines what a strip would leave and take away.
     pub fn show(&self, p: &egui::Painter, track: usize, lane: Rect, x: impl Fn(u64) -> f32) {
         for silence in self.found.iter().filter(|s| s.tracks().contains(&track)) {
