@@ -295,6 +295,7 @@ fn listed_sessions_match_a_separate_reading() {
         assert!(rewritten(&raw) == raw, "{song} changed");
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
+        automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
         original::survives_in_place(Path::new(song), Path::new(audio), &raw);
     }
@@ -362,9 +363,61 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     assert_eq!(bytes.len(), raw.len());
 }
+/// Draws on every strip that rests, and lowers one point of those that move.
+fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let doc = Document::decode(raw).unwrap();
+    let opened = super::assemble(&doc, audio, true, super::Place::Keep(&project)).unwrap();
+    let mut now = opened.session;
+    now.bind_media(&project).unwrap();
+    let (mut drawn, mut changed) = (0, 0);
+    let homes = opened.homes.iter().map(|h| h.origin).collect::<Vec<_>>();
+    let tracks = now.tracks.iter_mut();
+    let tracks = tracks.filter(|t| t.origin.is_some_and(|o| homes.contains(&o)));
+    // Ramps are close to the source, not equal. Each strip gets a time of its
+    // own, or the small errors of a track, its bus and its master would add up.
+    for (at, t) in (0..).step_by(400_000).zip(tracks) {
+        let mut points = t.gain_points.to_vec();
+        if points.is_empty() {
+            let point = |frame, gain, step| brotools_engine::GainPoint { frame, gain, step };
+            points = vec![
+                point(at + 1_000, 1., false),
+                point(at + 100_000, 0.25, true),
+                point(at + 200_001, 0.7, false),
+                point(at + 300_000, 0., false),
+            ];
+            t.gain = t.gain.min(1.);
+            drawn += 1;
+        } else {
+            let middle = points.len() / 2;
+            points[middle].gain *= 0.5;
+            changed += 1;
+        }
+        t.gain_points = points.into();
+    }
+    let (bytes, lost) = saved(raw, audio, &project, &now);
+    let count = lost.len();
+    println!("{drawn} lanes drawn, {changed} changed, {count} differences");
+    // The level behind a moving mute is not known. All else has to go in.
+    let mixer = doc.mixer.as_ref().unwrap().as_ref().unwrap();
+    let hidden = |name: &str| {
+        let mut strips = mixer.strips.iter().filter(|s| s.name == name);
+        strips.any(|s| s.main.as_ref().is_some_and(|m| m.mutes.moves()))
+    };
+    for line in &lost {
+        let name = line.strip_suffix(": volume automation");
+        assert!(name.is_some_and(hidden), "{line}");
+    }
+    let out = tempfile::tempdir().unwrap();
+    let again = out.path().join("Again.ptx");
+    fs::write(&again, &bytes).unwrap();
+    let folder = out.path().join("New");
+    convert(&again, audio, &folder).unwrap();
+    check::matches(&bytes, &folder, audio);
+}
 /// The document with these edits, and those it could not take.
 fn saved(raw: &[u8], audio: &Path, project: &Path, now: &Session) -> (Vec<u8>, Vec<String>) {
-    let out = super::save(raw, audio, true, project, now).unwrap();
+    let out = super::save(raw, audio, true, project, now, super::Before::Nothing).unwrap();
     (out.bytes, out.missing)
 }
 fn rewritten(raw: &[u8]) -> Vec<u8> {
