@@ -438,7 +438,7 @@ impl Studio {
         }
         // Without a change there is no step to go on with.
         let recorded = self.history.revision() == began.1 + 1;
-        self.rack.audition = Some(began).filter(|_| timed && recorded);
+        self.rack.audition = (timed && recorded).then_some(began);
         Ok(())
     }
     /// Play through this file, or through none. Trouble is told in the window.
@@ -592,6 +592,10 @@ impl Studio {
             self.rack.open.clear();
         }
         self.rack.held |= held;
+        if !free {
+            // What was held when a take or a dialog began is let go unheard.
+            return (stays, key);
+        }
         let wish = wish.or(browsing);
         if let (Some(old), Some(next)) = (&insert, next)
             && *old != next
@@ -1453,6 +1457,8 @@ mod tests {
         ctx: egui::Context,
         studio: Studio,
         time: f64,
+        /// Nothing else holds the session.
+        free: bool,
         dir: tempfile::TempDir,
     }
     impl Desk {
@@ -1480,6 +1486,7 @@ mod tests {
                 ctx: egui::Context::default(),
                 studio,
                 time: 0.,
+                free: true,
                 dir,
             })
         }
@@ -1496,9 +1503,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let studio = &mut self.studio;
+            let (studio, free) = (&mut self.studio, self.free);
             self.ctx.run(input, |ctx| {
-                studio.plugin_windows(ctx, true);
+                studio.plugin_windows(ctx, free);
                 if !studio.holding() {
                     studio.commit_pending_mix();
                 }
@@ -1929,6 +1936,27 @@ mod tests {
         desk.studio.run(Action::Undo(false))?;
         desk.studio.run(Action::Undo(false))?;
         assert!(desk.insert().params.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn a_control_held_while_a_take_starts_changes_nothing() -> Result<()> {
+        let mut desk = Desk::new(&["pitch"])?;
+        let from = desk.find("Grain") + vec2(0., 28.);
+        let up = from - vec2(0., 40.);
+        for held in [true, false] {
+            desk.free = true;
+            desk.frame(vec![egui::Event::PointerMoved(from)]);
+            desk.press(from, true);
+            desk.frame(vec![egui::Event::PointerMoved(up)]);
+            desk.frame(vec![]);
+            desk.free = !held;
+            desk.press(up, false);
+            desk.frame(vec![]);
+            // Without a take the same movement counts.
+            let changed = !desk.insert().params.is_empty();
+            assert_eq!(changed, !held);
+            assert_eq!(desk.studio.history.done(), usize::from(!held));
+        }
         Ok(())
     }
     #[test]
