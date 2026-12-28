@@ -73,8 +73,11 @@ impl<P: Ports> Driver<P> {
             ports,
             surface,
             lines: pairs.into_iter().map(line).collect(),
-            // Only a HUI answers all the time, so only there is silence a sign.
-            reopen: profile.protocol == crate::Protocol::Hui,
+            // Only these answer all the time, so only there is silence a sign.
+            reopen: matches!(
+                profile.protocol,
+                crate::Protocol::Hui | crate::Protocol::Command8
+            ),
         })
     }
     pub fn surface(&mut self) -> &mut Surface {
