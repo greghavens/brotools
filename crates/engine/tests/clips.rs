@@ -1548,3 +1548,52 @@ fn every_pass_of_a_loop_copies_the_clip_as_it_was() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn unlooping_keeps_the_pass_that_is_longest_without_its_crossfade() -> Result<()> {
+    let mut b = bench(48_000, &[(100, 30, 50)])?;
+    let fade = Some((10, FadeShape::Linear));
+    b.doc.loop_clips(&at(&[0]), LoopTo::Length(90), fade)?;
+    b.doc.trim_clips(&b.pair(), Trim::StartTo(105))?;
+    b.doc.unloop_clips(&at(&[0]), Unloop::Remove)?;
+    assert_eq!(spans(&b.doc), [(105, 35, 45)]);
+    Ok(())
+}
+#[test]
+fn a_loop_crossfade_never_replaces_a_fade_out() -> Result<()> {
+    let mut b = bench(48_000, &[(100, 30, 50)])?;
+    for track in &mut b.doc.tracks[..2] {
+        let clip = &mut track.clips[0];
+        clip.fades = Some(Fades {
+            in_shape: FadeShape::Linear,
+            out_shape: FadeShape::Linear,
+            first: clip.offset,
+            end: clip.offset + clip.frames,
+            fade_in: 0,
+            fade_out: 5,
+        });
+    }
+    let first = b.doc.clone();
+    let one = at(&[0]);
+    let fade = Some((10, FadeShape::Linear));
+    assert!(b.doc.loop_clips(&one, LoopTo::Count(2), fade).is_err());
+    assert_eq!(b.doc, first);
+    // Without a crossfade every pass keeps the fade, and so does the source.
+    b.doc.loop_clips(&one, LoopTo::Count(2), None)?;
+    b.doc.unloop_clips(&one, Unloop::Remove)?;
+    assert_eq!(b.doc, first);
+    Ok(())
+}
+#[test]
+fn endless_loops_are_refused() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 1)])?;
+    let first = b.doc.clone();
+    for frames in [1 << 63, u64::MAX, 100_001] {
+        assert!(
+            b.doc
+                .loop_clips(&at(&[0]), LoopTo::Length(frames), None)
+                .is_err()
+        );
+        assert_eq!(b.doc, first);
+    }
+    Ok(())
+}
