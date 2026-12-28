@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # Collect the license texts of everything compiled into the app.
-# Usage: scripts/notices.sh OUTPUT
+# Usage: scripts/notices.sh OUTPUT [TARGET...]
+# Lists this computer's target when none is given. Set FEATURES as in the build.
 set -euo pipefail
 out=$1
+shift
 apache=$(mktemp)
-host=$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')
-used=$(cargo tree --locked -p brotools -e normal --target "$host" --prefix none -f '{p}' |
+[ $# -gt 0 ] || set -- "$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')"
+trees=() platforms=()
+for target in "$@"; do
+  trees+=(--target "$target")
+  platforms+=(--filter-platform "$target")
+done
+used=$(cargo tree --locked -p brotools --features "${FEATURES:-}" -e normal "${trees[@]}" --prefix none -f '{p}' |
   tr -d '\r' | awk '{print $1, substr($2, 2)}' | sort -u)
 printf 'Bro Tools includes the following open-source software and fonts.\n' > "$out"
-cargo metadata --locked --format-version 1 --filter-platform "$host" |
+cargo metadata --locked --format-version 1 "${platforms[@]}" |
   jq -r '.packages[] | select(.source) | [.name, .version, .license // "see below", .manifest_path] | @tsv' |
   tr -d '\r' | sort | while IFS=$'\t' read -r name version license manifest; do
   grep -qxF "$name $version" <<< "$used" || continue
