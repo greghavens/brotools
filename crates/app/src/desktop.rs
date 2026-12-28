@@ -1,9 +1,13 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod automation;
+mod clip_view;
 mod clipboard;
 mod cycle;
 mod devices;
 mod dialogs;
+mod edit_dialogs;
+mod edit_menus;
+mod edits;
 mod floats;
 mod icons;
 mod locations;
@@ -18,6 +22,7 @@ mod routes;
 mod rulers;
 mod skin;
 mod solo;
+mod strip;
 mod surfaces;
 mod tempo;
 mod toolbar;
@@ -213,6 +218,7 @@ struct Studio {
     inspector: Option<ClipEdit>,
     mix_before: Option<Session>,
     rack: Option<plugins::Rack>,
+    editing: edits::Editing,
 }
 struct ClipEdit {
     original_bounds: (u64, u64),
@@ -352,6 +358,7 @@ fn paired_edit(
     Ok(target)
 }
 
+#[derive(Clone)]
 enum Action {
     Edit(brotools_engine::Clip),
     Open(PathBuf),
@@ -381,6 +388,10 @@ enum Action {
     Recall(usize),
     ClearRange,
     SeparateRange,
+    Command(edits::Command),
+    Select(edits::Select),
+    /// Duplicate the selection and select both.
+    Extend,
 }
 fn clock(frame: u64, hz: u32) -> String {
     let ms = u128::from(frame) * 1000 / u128::from(hz);
@@ -474,8 +485,8 @@ impl Studio {
         self.selection = Some((track, clip));
     }
     fn action(&mut self, a: Action) {
-        if let Err(e) = self.run(a) {
-            self.status = format!("Error · {e}");
+        if let Err(e) = self.run(a.clone()) {
+            self.refused(a, e);
         }
     }
     fn mix(&mut self) {
@@ -595,6 +606,7 @@ impl Studio {
         match a {
             Action::DuplicateTake(i) | Action::ChooseTake(i) | Action::CompTake(i) => {
                 let before = self.doc.clone().ok_or("open a session")?;
+                let allow = self.allowed();
                 let mut next = before.clone();
                 let status = match a {
                     Action::DuplicateTake(_) => {
@@ -606,12 +618,9 @@ impl Studio {
                         "Selected take · other lanes muted"
                     }
                     _ => {
-                        next.comp_take(
-                            i,
-                            self.cycle
-                                .active()
-                                .ok_or("enable a loop to define the comp range")?,
-                        )?;
+                        let range = self.cycle.active();
+                        let range = range.ok_or("enable a loop to define the comp range")?;
+                        edits::permit(allow, &mut next, |doc| doc.comp_take(i, range))?;
                         "Loop copied to main · select main to hear the comp"
                     }
                 };
@@ -876,18 +885,26 @@ impl Studio {
                 }
             }
             Action::Recall(done) => self.travel(done)?,
+            Action::Command(command) => self.command(command)?,
+            Action::Split => self.command(edits::Command::Split)?,
+            Action::Delete => self.command(edits::Command::Delete)?,
+            Action::ToggleClipMute => self.command(edits::Command::Mute)?,
+            Action::Move(track, clip, to) => {
+                self.command(edits::Command::Move(track, clip, to))?;
+            }
+            Action::Select(how) => self.reselect(how)?,
+            Action::Extend => self.duplicate_and_extend()?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
                 let mut next = before.clone();
                 let tracks = next.linked(span.tracks());
                 let clear = matches!(a, Action::ClearRange);
-                let changed = if clear {
-                    let close = self.mode == tools::Mode::Shuffle;
-                    next.clear_range(&tracks, span.range(), close)?
-                } else {
-                    next.separate_range(&tracks, span.range())?
-                };
+                let close = self.mode == tools::Mode::Shuffle;
+                let changed = edits::permit(self.allowed(), &mut next, |doc| match clear {
+                    true => doc.clear_range(&tracks, span.range(), close),
+                    false => doc.separate_range(&tracks, span.range()),
+                })?;
                 if !changed {
                     self.status = "Nothing to edit in the selection".into();
                     return Ok(());
@@ -904,7 +921,7 @@ impl Studio {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
                 let range = span.range();
-                let audio = clipboard::Audio::range(doc, &span)?;
+                let audio = clipboard::Audio::range(doc, span.tracks(), range.clone())?;
                 let upper = doc.linked(span.tracks()).first().copied();
                 if cut {
                     self.run(Action::ClearRange)?;
@@ -918,8 +935,16 @@ impl Studio {
             Action::Copy(cut) => {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
                 let (i, j) = self.selection.ok_or("choose a clip")?;
-                let audio = clipboard::Audio::copy(doc, i, j)?;
-                let at = doc.tracks[i].clips[j].start;
+                let grouped = !doc.tracks[i].clips[j].props.groups.is_empty();
+                let area = self.area()?;
+                let at = area.range.start;
+                let (audio, i) = if grouped {
+                    let first = *area.tracks.first().ok_or("choose a clip")?;
+                    let audio = clipboard::Audio::range(doc, area.tracks, area.range)?;
+                    (audio, first)
+                } else {
+                    (clipboard::Audio::copy(doc, i, j)?, i)
+                };
                 if cut {
                     self.run(Action::Delete)?;
                     self.cursor = at;
@@ -928,16 +953,15 @@ impl Studio {
                 self.clipboard = Some(audio);
                 self.status = if cut { "Cut clip" } else { "Copied clip" }.into();
             }
+            Action::Duplicate if self.repeats() => {
+                self.command(edits::Command::Repeat(1))?;
+                self.cursor = self.area()?.range.start.min(self.end);
+            }
             Action::Paste | Action::Duplicate => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let mut next = before.clone();
-                let again = matches!(a, Action::Duplicate) && self.ranged();
-                let copied = match self.span.as_ref().filter(|_| again) {
-                    Some(span) => Some(clipboard::Audio::range(&before, span)?),
-                    None => None,
-                };
                 let held = match a {
-                    Action::Duplicate => copied.as_ref(),
+                    Action::Duplicate => None,
                     _ => self.clipboard.as_ref(),
                 };
                 if let Some(audio) = held.filter(|a| a.is_range()) {
@@ -947,14 +971,15 @@ impl Studio {
                         audio.first().map_or(*span.tracks().start(), |i| *i)
                     };
                     let (track, at) = match &self.span {
-                        Some(span) if again => (upper(span), span.range().end),
                         Some(span) => (upper(span), span.range().start),
                         None => {
                             let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
                             (chosen.ok_or("click the target lane first")?, self.cursor)
                         }
                     };
-                    let span = audio.replace(&mut next, track, at)?;
+                    let span = edits::permit(self.allowed(), &mut next, |doc| {
+                        audio.replace(doc, track, at)
+                    })?;
                     self.refresh(next, self.path.clone(), self.pool.clone())?;
                     self.history.record(before);
                     self.cursor = span.range().start;
@@ -998,27 +1023,26 @@ impl Studio {
                 let Some(mut next) = self.doc.clone() else {
                     return Ok(());
                 };
-                let (source, j) = match &edit {
-                    Action::Move(track, clip, _) => (*track, *clip),
-                    _ => self.selection.ok_or("select a clip first")?,
-                };
+                let (source, j) = self.selection.ok_or("select a clip first")?;
+                let allow = self.allowed();
                 let members = clip_members(&next, source, j)?;
                 let original = next.tracks[source].clips[j].clone();
                 for i in members {
                     match &edit {
                         Action::Edit(clip) => {
-                            next.tracks[i].clips[j] = if i == source {
+                            let old = &next.tracks[i].clips[j];
+                            let new = if i == source {
                                 clip.clone()
                             } else {
-                                paired_edit(&original, clip, &next.tracks[i].clips[j])?
+                                paired_edit(&original, clip, old)?
                             };
+                            edits::may_change(old, &new, allow)?;
+                            next.tracks[i].clips[j] = new;
                         }
-                        Action::Split => next.split(i, j, self.cursor)?,
                         Action::Crossfade { batch, linear } => {
                             let (batch, linear) = (*batch, *linear);
                             use brotools_engine::FadeShape;
-                            let track = &mut next.tracks[i];
-                            let selected = &track.clips[j];
+                            let selected = &next.tracks[i].clips[j];
                             if !batch
                                 && !(selected.start..selected.start + selected.frames)
                                     .contains(&self.cursor)
@@ -1030,21 +1054,10 @@ impl Studio {
                             } else {
                                 FadeShape::EqualPower
                             };
-                            track.crossfade((!batch).then_some(self.cursor), shape)?;
-                        }
-                        Action::ToggleClipMute => {
-                            let clip = &mut next.tracks[i].clips[j];
-                            clip.muted = !original.muted;
-                        }
-                        Action::Delete => {
-                            if self.mode == tools::Mode::Shuffle {
-                                next.tracks[i].shuffle_delete(j)?;
-                            } else {
-                                next.tracks[i].clips.remove(j);
-                            }
-                        }
-                        Action::Move(_, _, start) => {
-                            next.tracks[i].clips[j].start = *start;
+                            let at = (!batch).then_some(self.cursor);
+                            edits::permit(allow, &mut next, |doc| {
+                                doc.tracks[i].crossfade(at, shape)
+                            })?;
                         }
                         _ => unreachable!(),
                     }
@@ -1122,6 +1135,9 @@ impl Studio {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input() {
+            if self.edit_shortcuts(ctx) {
+                return;
+            }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
                 self.drop_marker();
                 return;
@@ -1207,10 +1223,10 @@ impl Studio {
             });
             if let Some(cmd) = transfer {
                 let copies = matches!(cmd, Action::Copy(_));
-                match self.run(cmd) {
+                match self.run(cmd.clone()) {
                     Ok(()) if copies => ctx.copy_text("Bro Tools timeline clip".to_owned()),
                     Ok(()) => {}
-                    Err(e) => self.status = format!("Error · {e}"),
+                    Err(e) => self.refused(cmd, e),
                 }
                 return;
             }
@@ -1674,6 +1690,7 @@ impl Studio {
         let mut zoom_to = None;
         let mut spot = None;
         let (pointer, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
+        let chosen_clips = clip_view::chosen(doc, self.selection);
         let mut under = None;
         let mut asked = None;
         let buses = doc
@@ -1828,11 +1845,17 @@ impl Studio {
                         Rect::from_min_max(pos2(x1, row.top() + 1.), pos2(x2, row.bottom() - 1.))
                     };
                     // The clip drawn last lies on top.
+                    let order = clip_view::order(&track.clips);
                     let find = |at: egui::Pos2| {
-                        let clips = track.clips.iter().enumerate().rev();
-                        clips
-                            .map(|(j, c)| (j, place(c)))
-                            .find(|(_, r)| r.contains(at))
+                        let clips = order.iter().rev().map(|&j| (j, place(&track.clips[j])));
+                        let mut clips = clips.filter(|(_, r)| r.contains(at));
+                        clips.next().or_else(|| {
+                            // A clip group holds its gaps too.
+                            let j = edits::top(&track.clips, frame(at.x))?;
+                            let span = track.clips[j].span();
+                            let part = x(span.start)..=x(span.end);
+                            Some((j, Rect::from_x_y_ranges(part, row.y_range())))
+                        })
                     };
                     if let Some(at) = touch.hover_pos()
                         && self.drag.is_none()
@@ -1892,8 +1915,9 @@ impl Studio {
                             .and_then(find)
                             .map(|h| (i, h.0));
                     }
-                    for (j, clip) in track.clips.iter().enumerate() {
-                        let selected = self.selection == Some((i, j));
+                    for &j in &order {
+                        let clip = &track.clips[j];
+                        let selected = chosen_clips.contains(&(i, j));
                         let whole = place(clip);
                         let (x1, x2) = (whole.left(), whole.right());
                         let rect = whole.intersect(lane);
@@ -1935,8 +1959,9 @@ impl Studio {
                                     + frame(px as f32)
                                         .saturating_sub(clip.start)
                                         .min(clip.frames - 1);
-                                let gain =
-                                    clip.gain.abs() * clip.fades.map_or(1., |f| f.level(source));
+                                let gain = clip.gain.abs()
+                                    * clip_view::line(&clip.props.line, source)
+                                    * clip.fades.map_or(1., |f| f.level(source));
                                 cp.vline(
                                     px as f32,
                                     mid - (hi * gain).min(1.) * reach
@@ -1945,23 +1970,13 @@ impl Studio {
                                 );
                             }
                         }
-                        let name = clip.media.file_stem().unwrap_or_default();
-                        let name = name.to_string_lossy();
-                        let label = cp.layout_no_wrap(
-                            name.into_owned(),
-                            FontId::proportional(10.),
-                            C::WHITE,
-                        );
-                        let spot = Rect::from_min_size(
-                            rect.left_bottom() - vec2(-1., label.size().y + 1.),
-                            label.size() + vec2(6., 0.),
-                        );
-                        if rect.width() > 14. && rect.height() > 20. {
-                            cp.rect_filled(spot, 1., C::from_black_alpha(150));
-                            cp.galley(spot.min + vec2(3., 0.), label, C::WHITE);
-                        }
+                        clip_view::overlay(ui, &cp, clip, rect, x);
                         let edge = if selected { C::WHITE } else { C::BLACK };
                         p.rect_stroke(rect, 1., Stroke::new(1_f32, edge), egui::StrokeKind::Inside);
+                    }
+                    clip_view::groups(&p, &track.clips, lane, x);
+                    if let Some(strip) = &self.editing.strip {
+                        strip.show(&p, i, lane, x);
                     }
                     let at = pointer.map_or(left, |p| p.x);
                     match self.drag {
@@ -1972,7 +1987,11 @@ impl Studio {
                             hold,
                         }) if t == i => {
                             let moved = (f64::from(at - hold) / scale).round() as i64;
-                            let to = snap(from.saturating_add_signed(moved));
+                            // The sync point meets the grid in place of the start.
+                            let clip_ = track.clips.get(clip);
+                            let lead = clip_.map_or(0, clip_view::lead);
+                            let to = from.saturating_add_signed(lead.saturating_add(moved));
+                            let to = snap(to).saturating_add_signed(-lead);
                             p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
                             if let Some(c) = track.clips.get(clip) {
                                 let ghost = place(c).translate(vec2(x(to) - x(from), 0.));
@@ -2134,6 +2153,7 @@ impl Studio {
         if let Some(a) = action {
             self.action(a);
         }
+        self.follow_selection();
     }
     /// The bar under the tracks: drag it to move through the session.
     fn scrollbar(&mut self, ui: &mut egui::Ui, left: f32, width: f32, visible: f64) {
@@ -2393,6 +2413,8 @@ impl eframe::App for Studio {
             self.peripherals(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if self.editing.dialog.is_some() {
+            self.edit_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
         } else if self.routes.is_some() {
@@ -2468,7 +2490,9 @@ impl eframe::App for Studio {
                 self.action(Action::Import(files, false));
             }
             free = true;
-            self.shortcuts(ctx);
+            if !self.strip_window(ctx) {
+                self.shortcuts(ctx);
+            }
             self.plugins_window(ctx);
         }
         self.zoom = self.zoom.max(1.);
