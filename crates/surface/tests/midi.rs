@@ -101,7 +101,7 @@ fn motors_without_touch_do_not_feed_back() {
         assert_eq!(s.output(0), [], "{at}");
     }
     // A hand is still noticed.
-    s.receive(0, &[0xb0, 1, 100, 0x21, 0], ms(1950));
+    s.receive(0, &[0xb0, 1, 100, 0x21, 0x7f], ms(1950));
     assert_eq!(positions(&mut s), [(100, 100)]);
 }
 
