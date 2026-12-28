@@ -87,6 +87,8 @@ pub(super) struct Editing {
 #[derive(Clone)]
 struct Kept {
     span: tools::Span,
+    /// An edit made this range, the user did not draw it.
+    made: bool,
     /// The clip, when one was picked instead of a range.
     clip: Option<((usize, usize), Clip)>,
 }
@@ -855,12 +857,14 @@ impl Studio {
             let clip = self.doc.as_ref()?.tracks.get(t)?.clips.get(c)?;
             Some(Kept {
                 span: self.area().ok()?.span()?,
+                made: false,
                 clip: Some(((t, c), clip.clone())),
             })
         };
         let now = match &self.span {
             Some(span) if !span.range().is_empty() => Some(Kept {
                 span: span.clone(),
+                made: !self.drawn(),
                 clip: None,
             }),
             _ => clip(),
@@ -881,14 +885,20 @@ impl Studio {
         if how == Select::Restore {
             let last = self.editing.last.clone();
             let last = last.filter(|k| *k.span.tracks().end() < tracks);
-            let Kept { span, clip } = last.ok_or("there is no earlier selection")?;
+            let Kept { span, made, clip } = last.ok_or("there is no earlier selection")?;
+            let Some(((t, _), clip)) = clip else {
+                self.editing.made = made.then(|| span.clone());
+                return self.mark(span);
+            };
+            // The range around a clip that is gone would select others.
+            let doc = self.doc.as_ref().ok_or("open a session")?;
+            let rows = doc.tracks[t].clips.iter().enumerate();
+            let mut same = rows.filter(|(_, c)| **c == clip);
+            let (Some((c, _)), None) = (same.next(), same.next()) else {
+                return Err("the clip that was selected has changed".into());
+            };
             self.mark(span)?;
-            if let Some(((t, c), clip)) = clip {
-                let doc = self.doc.as_ref().ok_or("open a session")?;
-                if doc.tracks[t].clips.get(c) == Some(&clip) {
-                    self.pick_clip(t, c);
-                }
-            }
+            self.pick_clip(t, c);
             return Ok(());
         }
         let moves = matches!(
@@ -900,6 +910,7 @@ impl Studio {
                 | Select::RemoveTop
                 | Select::RemoveBottom
         );
+        let derived = self.selection.is_some() || self.ranged() && !self.drawn();
         // The insertion point can be moved between tracks as well.
         let point = self.paste_target.filter(|_| self.selection.is_none());
         let point = point.map(|t| tools::Span::new(t, self.cursor));
@@ -959,6 +970,8 @@ impl Studio {
         } else {
             first
         });
+        // What starts from picked clips or an edit's range was not drawn either.
+        self.editing.made = derived.then(|| span.clone());
         self.mark(span)
     }
     /// Select a range, with the insertion point and the target at its start.
