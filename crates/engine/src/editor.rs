@@ -361,6 +361,9 @@ fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Resu
     let samples = audio
         .get(clip.offset as usize..end as usize)
         .ok_or("invalid source range")?;
+    if side.is_some_and(|n| n > 1) {
+        return Err("invalid source channel".into());
+    }
     let n = bins.min(samples.len());
     let mut peaks = Vec::with_capacity(n);
     for i in 0..n {
