@@ -29,10 +29,12 @@ struct Feed {
     to: Vec<Id>,
     post: bool,
     follows: bool,
-    pan: Pan,
+    /// Hundredths over time for the left input and the right one.
+    pan: Option<(Points, Option<Points>)>,
     volume: Points,
     mute: Points,
 }
+#[derive(Clone)]
 struct Strip {
     kind: Kind,
     name: String,
@@ -42,8 +44,10 @@ struct Strip {
     main: Feed,
     sends: Vec<Feed>,
     inserts: Vec<Plugin>,
+    /// Path each insert listens to beside its own signal.
+    keys: Vec<Option<Id>>,
 }
-#[derive(PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct Plugin {
     name: String,
     maker: String,
@@ -51,6 +55,8 @@ struct Plugin {
     bypass: bool,
     state: String,
 }
+/// An insert of the source and the path its detector listens to.
+type Slot = (Plugin, Option<Id>);
 #[derive(Default)]
 struct Desk {
     /// Channel numbers of each path.
@@ -75,7 +81,7 @@ fn lane(s: &Source, (a, z): Span) -> Points {
         _ => s.i32(at),
     };
     // Lanes keep ticks without the flag that clips carry.
-    let place = |p: u64| s.frame(if ticks { p | MUSICAL } else { p }).max(0.);
+    let place = |p: u64| s.frame(if ticks { p | MUSICAL } else { p }).max(0.).round();
     let mut out = Vec::new();
     while out.len() < count {
         let base = s.u64(at);
@@ -107,8 +113,12 @@ fn feed(s: &Source, span: Span) -> Feed {
     };
     let mut sides = s.kids(span, 0x260c).into_iter();
     let mut side = |at: usize| {
-        let listed = sides.next().is_some_and(|x| !s.kids(x, 0x260a).is_empty());
-        listed.then(|| f64::from(s.i32(values + at)) / 100.)
+        let lane = lane(s, *s.kids(sides.next()?, 0x260a).first()?);
+        Some(if moves(&lane) {
+            lane
+        } else {
+            vec![(0., s.i32(values + at))]
+        })
     };
     let (left, right) = (side(13), side(41));
     let to = s.kids(span, 0x260e).into_iter();
@@ -197,7 +207,8 @@ impl Desk {
         let rack = s.kids(s.kids(body, 0x2627)[0], 0x2616).into_iter();
         let inserts = rack.map(|slot| {
             let core = s.kids(s.kids(slot, 0x2615)[0], 0x2613)[0];
-            let (_, key) = s.kids(core, 0x260e)[0];
+            let (tap, key) = s.kids(core, 0x260e)[0];
+            let wired = s.u16(tap) != 0xffff && s.d[tap + 3] != 0;
             let (name, maker, product) = plugins[usize::from(s.u16(core.0 - 11))].clone();
             let sets = s.kids(slot, 0x2614).into_iter();
             let bypass = sets.flat_map(|set| s.kids(set, 0x260f)).any(|control| {
@@ -209,15 +220,16 @@ impl Desk {
                 .kids(core, 0x1038)
                 .first()
                 .map_or(&[][..], |x| &s.d[x.0..x.1]);
-            Plugin {
+            let plugin = Plugin {
                 name,
                 maker,
                 product,
                 bypass: bypass || s.d[key] == 0,
                 state: state.iter().map(|b| format!("{b:02x}")).collect(),
-            }
+            };
+            (plugin, wired.then(|| id(s, tap + 12)))
         });
-        let inserts = inserts.collect();
+        let (inserts, keys) = inserts.collect::<Vec<Slot>>().into_iter().unzip();
         let mut feeds = feeds.into_iter().map(|f| feed(s, f));
         Strip {
             kind,
@@ -228,6 +240,7 @@ impl Desk {
             main: feeds.next().unwrap(),
             sends: feeds.filter(|f| !f.to.is_empty()).collect(),
             inserts,
+            keys,
         }
     }
 }
@@ -255,6 +268,23 @@ fn ratio(tenths: f64) -> f64 {
     } else {
         10f64.powf(tenths / 200.).min(4.)
     }
+}
+/// Pan moves in straight lines from point to point.
+fn spot(feed: &Feed, at: f64) -> Pan {
+    let place = |points: &Points| {
+        let after = points.partition_point(|p| p.0 <= at);
+        let value = |n: usize| f64::from(points[n].1) / 100.;
+        match (after.checked_sub(1), points.get(after)) {
+            (Some(n), Some(next)) => {
+                let part = (at - points[n].0) / (next.0 - points[n].0);
+                value(n) + (value(after) - value(n)) * part
+            }
+            (Some(n), None) => value(n),
+            (None, _) => value(0),
+        }
+    };
+    let (left, right) = feed.pan.as_ref()?;
+    Some((place(left), right.as_ref().map(place)))
 }
 fn gain(feed: &Feed, at: f64) -> f64 {
     if between(&feed.mute, at, f64::from, false) != 0. {
@@ -295,6 +325,38 @@ struct Signal<'a> {
     pair: Pair,
 }
 impl Desk {
+    /// The same desk with nothing but a detector to hear it.
+    fn listening(&self, tap: Id) -> Self {
+        const EAR: Id = [0xff; 8];
+        let ear = Feed {
+            to: vec![EAR],
+            post: true,
+            follows: false,
+            pan: None,
+            volume: vec![(0., 0)],
+            mute: vec![(0., 0)],
+        };
+        let mut paths = self.paths.clone();
+        paths.insert(EAR, vec![0xfffe, 0xffff]);
+        let mut strips = self.strips.clone();
+        strips.push(Strip {
+            kind: Kind::Auxiliary,
+            name: "Detector".into(),
+            on: true,
+            mono: false,
+            input: Some(tap),
+            main: ear,
+            sends: vec![],
+            inserts: vec![],
+            keys: vec![],
+        });
+        Self {
+            paths,
+            speakers: [0xfffe, 0xffff].into(),
+            strips,
+            foreign: vec![],
+        }
+    }
     fn meet(&self, a: &Id, b: &Id) -> bool {
         a == b || self.paths[a].iter().any(|c| self.paths[b].contains(c))
     }
@@ -385,7 +447,7 @@ impl Desk {
         let level = gain(main, at);
         let mut signal = Signal {
             from: strip,
-            pan: main.pan,
+            pan: spot(main, at),
             level,
             pair,
         };
@@ -393,12 +455,12 @@ impl Desk {
         // A mute that never moves also silences the sends ahead of the fader.
         let open = main.mute.len() > 1 || main.mute[0].1 == 0;
         for send in &strip.sends {
-            signal.pan = if send.follows { main.pan } else { send.pan };
-            signal.level = match (send.mute[0].1, send.post) {
-                (0, true) => level,
-                (0, false) if open => 1.,
-                _ => 0.,
-            } * ratio(f64::from(send.volume[0].1));
+            signal.pan = spot(if send.follows { main } else { send }, at);
+            signal.level = match send.post {
+                true => level,
+                false if open => 1.,
+                false => 0.,
+            } * gain(send, at);
             add(&mut out, self.deliver(&send.to, &signal, at, depth));
         }
         out
@@ -411,21 +473,35 @@ struct Project<'a> {
     buses: HashMap<&'a str, usize>,
 }
 impl Project<'_> {
-    fn run(&self, index: usize, pair: Pair, at: f64, depth: usize) -> Pair {
+    /// Levels at the speakers, or going into the track `goal`.
+    fn run(&self, index: usize, pair: Pair, at: f64, goal: Option<usize>, depth: usize) -> Pair {
         assert!(depth < 60, "feedback in the project");
+        if goal == Some(index) {
+            return pair;
+        }
         let t = &self.tracks[index];
         if t["mute"] == true {
             return [0.; 2];
         }
         let number = |v: &Value| v.as_f64().unwrap();
-        let pan = |v: &Value| {
-            let right = v["right"].as_f64();
-            v.is_object()
-                .then(|| (Some((number(&v["left"]), right)), number(&v["center"])))
+        let pan = |holder: &Value| {
+            let v = &holder["pan"];
+            let drawn = list(holder, "pan_points");
+            let side = |key: &str| {
+                let rest = v[key].as_f64()?;
+                Some(curve(drawn, key, at).unwrap_or(rest))
+            };
+            v.is_object().then(|| {
+                (
+                    side("left").map(|l| (l, side("right"))),
+                    number(&v["center"]),
+                )
+            })
         };
-        let level = number(&t["gain"]) * curve(list(t, "gain_points"), at);
+        let drawn = |holder: &Value| curve(list(holder, "gain_points"), "gain", at).unwrap_or(1.);
+        let level = number(&t["gain"]) * drawn(t);
         let balance = number(&t["balance"]);
-        let placed = match pan(&t["pan"]) {
+        let placed = match pan(t) {
             Some((pan, center)) => {
                 assert_eq!(balance, 0.);
                 spread(pair, pan, center)
@@ -438,12 +514,13 @@ impl Project<'_> {
         let placed = placed.map(|x| x * level);
         let route = &t["routing"];
         let mut out = match route["output"].as_str() {
-            Some(bus) => self.run(self.buses[bus], placed, at, depth + 1),
+            Some(bus) => self.run(self.buses[bus], placed, at, goal, depth + 1),
+            None if goal.is_some() => [0.; 2],
             None => placed,
         };
         for send in list(route, "sends") {
             let pre = send["pre_fader"] == true;
-            let into = match pan(&send["pan"]) {
+            let into = match pan(send) {
                 Some((pan, center)) => {
                     let level = if pre { 1. } else { level };
                     spread(pair, pan, center).map(|x| x * level)
@@ -451,27 +528,28 @@ impl Project<'_> {
                 None if pre => pair,
                 None => placed,
             };
-            let into = into.map(|x| x * number(&send["gain"]));
+            let into = into.map(|x| x * number(&send["gain"]) * drawn(send));
             let bus = self.buses[send["bus"].as_str().unwrap()];
-            add(&mut out, self.run(bus, into, at, depth + 1));
+            add(&mut out, self.run(bus, into, at, goal, depth + 1));
         }
         out
     }
 }
-fn curve(points: &[Value], at: f64) -> f64 {
+/// None without any points.
+fn curve(points: &[Value], key: &str, at: f64) -> Option<f64> {
     let frame = |p: &Value| p["frame"].as_f64().unwrap();
-    let gain = |p: &Value| p["gain"].as_f64().unwrap();
+    let value = |p: &Value| p[key].as_f64().unwrap();
     let after = points.partition_point(|p| frame(p) <= at);
     let Some(a) = after.checked_sub(1).map(|n| &points[n]) else {
-        return points.first().map_or(1., gain);
+        return points.first().map(value);
     };
-    match points.get(after) {
+    Some(match points.get(after) {
         Some(b) if a["step"] != true => {
             let part = (at - frame(a)) / (frame(b) - frame(a));
-            gain(a) + (gain(b) - gain(a)) * part
+            value(a) + (value(b) - value(a)) * part
         }
-        _ => gain(a),
-    }
+        _ => value(a),
+    })
 }
 
 fn rack(track: &Value) -> Vec<Plugin> {
@@ -485,6 +563,85 @@ fn rack(track: &Value) -> Vec<Plugin> {
         state: text(&p["original_state"]),
     });
     read.collect()
+}
+/// Products with a processor of ours, listed here a second time on purpose.
+const STANDS_IN: [(&str, &str, &str); 22] = [
+    ("AVID", "ChSt", "strip"),
+    ("Digi", "47e3", "eq7"),
+    ("Digi", "1be3", "eq1"),
+    ("Digi", "dn3c", "comp"),
+    ("AVID", "PrCm", "procomp"),
+    ("BFD ", "1176", "fet"),
+    ("BFD ", "MC77", "fet"),
+    ("BFD ", "LA2A", "opto"),
+    ("BFD ", "LA3A", "opto"),
+    ("BFD ", "EQP1", "program"),
+    ("Digi", "dn3e", "gate"),
+    ("Digi", "dn3d", "deesser"),
+    ("Digi", "Rvrb", "verb"),
+    ("Digi", "SRvb", "verb"),
+    ("Avid", "mdl3", "moddelay"),
+    ("Digi", "Chor", "chorus"),
+    ("Digi", "Flng", "flanger"),
+    ("Digi", "EcPl", "tapeecho"),
+    ("Digi", "GJRC", "drive"),
+    ("Digi", "BkOp", "drive"),
+    ("Digi", "LoFi", "lofi"),
+    ("Digi", "Trim", "trim"),
+];
+/// A number or switch in a saved plug-in state, found by its name alone.
+fn saved(state: &str, id: &str) -> Option<f64> {
+    let byte = |n: usize| u8::from_str_radix(&state[n..n + 2], 16).unwrap();
+    let state = (0..state.len()).step_by(2).map(byte).collect::<Vec<_>>();
+    let mut name = id.as_bytes().to_vec();
+    name.resize(id.len() + 4 - id.len() % 4, 0);
+    let found = state.windows(name.len()).position(|w| w == name)?;
+    let at = found + name.len();
+    Some(if id.starts_with("d_") {
+        f64::from_be_bytes(state.get(at..at + 8)?.try_into().unwrap())
+    } else {
+        i32::from_be_bytes(state.get(at..at + 4)?.try_into().unwrap()).into()
+    })
+}
+/// The processor that plays, and the settings that change its character.
+fn native(insert: &Value, wired: bool) {
+    let identity = &insert["compatibility"];
+    let product = identity["product"].as_str().unwrap();
+    let maker = identity["manufacturer"].as_str().unwrap();
+    let own = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product));
+    let plugin = own.map_or("", |p| p.2);
+    assert_eq!(insert["plugin"], plugin, "processor for {product}");
+    let keyed = matches!(plugin, "strip" | "comp" | "procomp" | "gate" | "deesser");
+    if !keyed {
+        assert!(insert["key"].is_null(), "{product} has no key input");
+    } else if wired {
+        assert!(insert["key"].is_string(), "{product} lost its key input");
+    }
+    let set = |id: &str| insert["params"][id].as_f64();
+    match product {
+        "BkOp" => assert_eq!(set("voice"), Some(1.), "voice of {product}"),
+        "LA3A" => assert_eq!(set("speed"), Some(1.), "speed of {product}"),
+        _ => {}
+    }
+    let state = insert["original_state"].as_str().unwrap_or_default();
+    let filters: &[_] = match product {
+        "dn3c" | "dn3e" => &[
+            ("l_HiFE", "d_HiFF", "key_lp"),
+            ("l_LoFE", "d_LoFF", "key_hp"),
+        ],
+        _ => &[],
+    };
+    for (on, freq, control) in filters {
+        let want = saved(state, freq).filter(|_| saved(state, on) == Some(1.));
+        let want = want.map(|hz| hz.clamp(20.01, 19_999.));
+        let got = set(control);
+        let close = match (want, got) {
+            (Some(a), Some(b)) => (a - b).abs() <= 0.001 * a,
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(close, "{control} of {product}: {got:?} is not {want:?}");
+    }
 }
 /// The converted strip that has to hold these inserts, taken off the list.
 fn behind_fader<'a>(
@@ -508,14 +665,19 @@ fn behind_fader<'a>(
     after
 }
 
+/// Everything about a connection that can move.
+fn lines(feed: &Feed) -> impl Iterator<Item = &Points> {
+    let sides = feed.pan.iter().flat_map(|(l, r)| [l].into_iter().chain(r));
+    [&feed.volume, &feed.mute].into_iter().chain(sides)
+}
+
 pub fn levels(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
     let warnings = list(report, "warnings");
-    let refused = warnings
-        .iter()
-        .any(|w| w.get("mixer_not_applied").is_some());
-    if refused || s.top(0x2624).is_none() || s.top(0x2519).is_none() {
+    if s.top(0x2624).is_none() || s.top(0x2519).is_none() {
         return;
     }
+    let refused = |w: &Value| w.get("mixer_not_applied").is_some();
+    assert!(!warnings.iter().any(refused), "the mixer was refused");
     let desk = Desk::read(s);
     let told = warnings.iter().flat_map(|w| list(w, "inputs_from_plugins"));
     assert!(
@@ -541,6 +703,8 @@ pub fn levels(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
     let shared = shared.collect::<Vec<_>>();
     // Converted strips follow the source order, so racks compare in place.
     let mut order = tracks.iter();
+    let mut taps = BTreeSet::new();
+    let mut all = Vec::new();
     for strip in &desk.strips {
         let home = order.next().expect("a strip is missing");
         let width = match strip.kind {
@@ -563,7 +727,10 @@ pub fn levels(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
             let into = [[1., 0.], [0., 1.], [1., 1.]][side.min(2)];
             sources.push((lane, into, [1.; 2]));
         }
-        let drawn = list(home, "gain_points");
+        let sends = list(&home["routing"], "sends");
+        let holders = sends.iter().chain([home]);
+        let drawn = holders.flat_map(|h| [list(h, "gain_points"), list(h, "pan_points")]);
+        let drawn = drawn.collect::<Vec<_>>();
         let home = behind_fader(strip, home, &mut order);
         assert_eq!(rack(home), strip.inserts, "inserts of {}", strip.name);
         *counts.entry("inserts").or_default() += strip.inserts.len();
@@ -576,33 +743,63 @@ pub fn levels(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
             }
             _ => {}
         }
+        for (insert, tap) in list(home, "inserts").iter().zip(&strip.keys) {
+            native(insert, tap.is_some());
+            let (Some(tap), Some(name)) = (tap, insert["key"].as_str()) else {
+                continue;
+            };
+            *counts.entry("keys").or_default() += 1;
+            let named = |t: &Value| t["name"] == name;
+            let goal = tracks.iter().position(named).expect("a key has no source");
+            taps.insert((*tap, goal));
+        }
         let mut moments = BTreeSet::from([0, 48_000, 3_000_001]);
         for line in shared
             .iter()
-            .chain([&&strip.main])
-            .flat_map(|f| [&f.volume, &f.mute])
+            .copied()
+            .chain([&strip.main])
+            .chain(&strip.sends)
+            .flat_map(lines)
         {
             for (at, _) in line.iter().step_by((line.len() / 40).max(1)) {
-                // Steps are one sample wide, so stay clear of their edges.
-                moments.extend([3, 997].map(|n| at.round() as i64 + n));
+                moments.extend([-1, 0, 1, 997].map(|n| *at as i64 + n));
+            }
+            for pair in line.windows(2).step_by((line.len() / 40).max(1)) {
+                let [from, to] = [pair[0].0, pair[1].0].map(|at| at as i64);
+                moments.extend([from + (to - from) / 3, from + (to - from) / 2]);
             }
         }
         // The project draws ramps with points of its own, which count too.
-        for point in drawn.iter().step_by((drawn.len() / 40).max(1)) {
-            moments.insert(point["frame"].as_i64().unwrap() + 3);
+        for line in drawn {
+            for point in line.iter().step_by((line.len() / 40).max(1)) {
+                moments.insert(point["frame"].as_i64().unwrap() + 3);
+            }
         }
-        moments.retain(|&m| {
-            let mut edges = strip.main.volume.iter();
-            m == 0 || edges.all(|p| (p.0 - m as f64).abs() > 2.)
-        });
-        for (track, into, pair) in sources {
+        moments.retain(|&m| m >= 0);
+        for &(track, into, pair) in &sources {
             for at in moments.iter().map(|&m| m as f64) {
                 let want = desk.run(strip, into, at, 0);
-                let got = project.run(index(track), pair, at, 0);
+                let got = project.run(index(track), pair, at, None, 0);
                 for (a, b) in want.into_iter().zip(got) {
                     let close = (a - b).abs() <= 0.004 * a.max(b) + 2e-4;
                     assert!(close, "{}: level {b} is not {a} at {at}", strip.name);
                     *counts.entry("levels").or_default() += 1;
+                }
+            }
+        }
+        let heard = sources.into_iter();
+        all.extend(heard.map(|(t, into, pair)| (strip, index(t), into, pair)));
+    }
+    // What a detector hears never reaches the speakers, so follow it there.
+    for (tap, goal) in taps {
+        let desk = desk.listening(tap);
+        for (strip, track, into, pair) in &all {
+            for at in [0., 48_000., 3_000_001.] {
+                let want = desk.run(strip, *into, at, 0);
+                let got = project.run(*track, *pair, at, Some(goal), 0);
+                for (a, b) in want.into_iter().zip(got) {
+                    let close = (a - b).abs() <= 0.004 * a.max(b) + 2e-4;
+                    assert!(close, "{}: a key hears {b}, not {a}", strip.name);
                 }
             }
         }
@@ -638,6 +835,7 @@ mod tests {
             main,
             sends: vec![],
             inserts: rack(&json!({"inserts":[{}]})),
+            keys: vec![None],
         }
     }
     fn fader(inserts: Value) -> Value {
