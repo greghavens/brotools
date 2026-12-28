@@ -409,14 +409,18 @@ fn strip_silence_shows_and_takes_away_the_gap() -> Result<()> {
     window.command(Command::Consolidate);
     window.press(COMMAND, Key::U);
     window.frame(vec![]);
-    let quiet = brotools_engine::Quiet {
-        below: 0.01,
-        least: 4_800,
-        before: 0,
-        after: 0,
+    let since = std::time::Instant::now();
+    let command = loop {
+        let strip = window.studio.editing.strip.as_ref().unwrap();
+        let command = strip.command(Strip::Strip);
+        if matches!(&command, Command::Strip(found, ..) if !found.is_empty()) {
+            break command;
+        }
+        assert!(since.elapsed().as_secs() < 20, "{}", window.studio.status);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        window.frame(vec![]);
     };
-    assert!(window.studio.editing.strip.is_some());
-    window.command(Command::Strip(quiet, Strip::Strip, None));
+    window.command(command);
     assert_eq!(window.sorted(0), [(0, 0, 12_000), (36_000, 36_000, 12_000)]);
     assert_eq!(window.range(), 0..48_000);
     Ok(())
@@ -530,5 +534,206 @@ fn a_shortcut_released_within_the_frame_still_counts() -> Result<()> {
     window.quick(vec![event(true, COMMAND), event(false, COMMAND)]);
     assert!(window.clip(0, 0).props.lock.edit);
     assert!(window.studio.locations.is_none());
+    Ok(())
+}
+/// Three clips on the first track, the outer two in a group and the one
+/// between them left alone.
+fn surrounded() -> Result<Window> {
+    let mut window = Window::new()?;
+    window.span(12_000..24_000, (0, 0));
+    window.studio.run(Action::ClearRange)?;
+    window.span(30_000..48_000, (0, 0));
+    window.studio.run(Action::ClearRange)?;
+    window.span(0..30_000, (0, 0));
+    window.command(Command::Group);
+    let clips = &mut window.studio.doc.as_mut().unwrap().tracks[0].clips;
+    let mut alone = clips[0].clone();
+    *alone.props = Default::default();
+    (alone.start, alone.offset, alone.frames) = (14_000, 40_000, 4_000);
+    clips.push(alone);
+    let doc = window.studio.doc.clone().unwrap();
+    let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+    window.studio.refresh(doc, path, pool)?;
+    window.studio.selection = Some((0, 0));
+    window.frame(vec![]);
+    Ok(window)
+}
+#[test]
+fn cutting_a_group_leaves_the_clip_between_its_members() -> Result<()> {
+    let mut window = surrounded()?;
+    window.studio.action(Action::Copy(true));
+    assert_eq!(window.clips(0), [(14_000, 40_000, 4_000)]);
+    window.studio.paste_target = Some(1);
+    window.studio.cursor = 48_000;
+    window.studio.action(Action::Paste);
+    let pasted = [(0, 0, 48_000), (48_000, 0, 12_000), (72_000, 24_000, 6_000)];
+    assert_eq!(window.sorted(1), pasted, "{}", window.studio.status);
+    Ok(())
+}
+#[test]
+fn duplicating_a_group_copies_its_members_alone() -> Result<()> {
+    let mut window = surrounded()?;
+    window.studio.action(Action::Duplicate);
+    assert_eq!(window.range(), 30_000..60_000);
+    let offsets = window.sorted(0).iter().map(|c| c.1).collect::<Vec<_>>();
+    assert_eq!(offsets, [0, 40_000, 24_000, 0, 24_000]);
+    let mut window = surrounded()?;
+    window.studio.mode = tools::Mode::Shuffle;
+    let before = window.clips(0);
+    window.studio.action(Action::Duplicate);
+    assert!(window.studio.status.starts_with("Error"));
+    assert_eq!(window.clips(0), before);
+    Ok(())
+}
+#[test]
+fn the_selection_stays_on_its_clip_when_others_go() -> Result<()> {
+    let mut window = surrounded()?;
+    // The second member goes on, and a clip behind it takes its old place.
+    window.studio.selection = Some((0, 1));
+    window.studio.paste_target = Some(0);
+    window.studio.cursor = 26_000;
+    window.command(Command::Trim(Cut::StartToInsertion));
+    let (track, clip) = window.studio.selection.unwrap();
+    assert_eq!(window.clips(track)[clip], (26_000, 26_000, 4_000));
+    // A clip that is gone leaves nothing selected.
+    let mut window = surrounded()?;
+    window.studio.cursor = 26_000;
+    window.command(Command::Trim(Cut::StartToInsertion));
+    assert_eq!(window.studio.selection, None);
+    Ok(())
+}
+#[test]
+fn muting_a_locked_clip_asks_first() -> Result<()> {
+    let mut window = Window::new()?;
+    window.pick(0.5, 0);
+    window.command(Command::EditLock);
+    window.span(0..48_000, (0, 1));
+    window.press(COMMAND, Key::M);
+    assert!(window.studio.editing.dialog.is_some());
+    assert!(!window.clip(0, 0).muted && !window.clip(1, 0).muted);
+    assert_eq!(window.steps(), 1);
+    window.press(Modifiers::NONE, Key::Enter);
+    assert!(window.clip(0, 0).muted && window.clip(1, 0).muted);
+    Ok(())
+}
+#[test]
+fn an_allowed_edit_happens_where_it_was_asked_for() -> Result<()> {
+    let mut window = Window::new()?;
+    window.pick(0.5, 0);
+    window.command(Command::EditLock);
+    window.studio.cursor = 24_000;
+    window.studio.action(Action::Split);
+    // Playback moves the cursor on while the question is open.
+    window.studio.cursor = 30_000;
+    window.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(window.sorted(0)[1].0, 24_000);
+    // Another session under the question voids it.
+    window.studio.selection = Some((0, 0));
+    window.studio.cursor = 12_000;
+    window.studio.action(Action::Split);
+    assert!(window.studio.editing.dialog.is_some());
+    window.studio.doc.as_mut().unwrap().tracks[1].name = "other".into();
+    window.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(window.clips(0).len(), 2);
+    assert!(window.studio.status.contains("has changed"));
+    Ok(())
+}
+#[test]
+fn a_restored_selection_is_where_a_clip_is_pasted() -> Result<()> {
+    let mut window = Window::new()?;
+    window.pick(0.5, 1);
+    window.studio.action(Action::Copy(false));
+    window.span(6_000..12_000, (0, 0));
+    window.span(24_000..36_000, (1, 1));
+    window.studio.action(Action::Select(Select::Restore));
+    assert_eq!(window.range(), 6_000..12_000);
+    assert_eq!(window.studio.cursor, 6_000);
+    assert_eq!(window.studio.paste_target, Some(0));
+    window.studio.action(Action::Select(Select::Right));
+    assert_eq!(window.studio.cursor, 12_000);
+    window.studio.action(Action::Paste);
+    assert!(window.clips(0).contains(&(12_000, 0, 48_000)));
+    assert_eq!(window.clips(1), WHOLE);
+    Ok(())
+}
+#[test]
+fn a_copy_does_not_regroup_with_the_originals() -> Result<()> {
+    let mut window = Window::new()?;
+    window.span(24_000..48_000, (0, 0));
+    window.studio.run(Action::SeparateRange)?;
+    window.span(0..48_000, (0, 0));
+    window.command(Command::Group);
+    window.command(Command::Ungroup { all: true });
+    window.pick(0.75, 0);
+    window.studio.action(Action::Duplicate);
+    let copy = window.studio.selection.unwrap();
+    assert_eq!(window.clip(copy.0, copy.1).start, 48_000);
+    window.studio.action(Action::Command(Command::Regroup));
+    assert!(window.studio.status.starts_with("Error"));
+    let clips = &window.doc().tracks[0].clips;
+    assert!(clips.iter().all(|c| c.props.groups.is_empty()));
+    Ok(())
+}
+#[test]
+fn the_inspector_mutes_a_group_as_a_whole() -> Result<()> {
+    let mut window = surrounded()?;
+    let muted = Clip {
+        muted: true,
+        ..window.clip(0, 0).clone()
+    };
+    window.studio.action(Action::Edit(muted));
+    let clips = &window.doc().tracks[0].clips;
+    let state = clips.iter().map(|c| c.muted).collect::<Vec<_>>();
+    assert_eq!(state, [true, true, false], "{}", window.studio.status);
+    Ok(())
+}
+#[test]
+fn quantized_clips_stay_selected() -> Result<()> {
+    let mut window = Window::new()?;
+    window.span(8_000..9_000, (0, 0));
+    window.command(Command::Trim(Cut::ToSelection));
+    window.studio.grid = Grid::Samples(12_000);
+    window.span(8_000..9_000, (0, 0));
+    window.command(Command::Quantize);
+    assert_eq!(window.clips(0), [(12_000, 8_000, 1_000)]);
+    assert_eq!(window.range(), 12_000..13_000);
+    Ok(())
+}
+#[test]
+fn an_unreadable_shift_is_not_applied() -> Result<()> {
+    let mut window = Window::new()?;
+    window.pick(0.5, 0);
+    window.studio.ask_shift();
+    window.frame(vec![]);
+    window.press(COMMAND, Key::A);
+    window.frame(vec![Event::Text("0|1|000x".into())]);
+    // Leaving the field keeps what was typed.
+    window.press(Modifiers::NONE, Key::Tab);
+    window.frame(vec![]);
+    window.press(Modifiers::NONE, Key::Enter);
+    assert_eq!(window.clips(0), WHOLE);
+    assert!(window.studio.editing.dialog.is_some());
+    assert!(window.studio.status.contains("type the amount"));
+    Ok(())
+}
+#[test]
+fn another_session_brings_no_earlier_selection_back() -> Result<()> {
+    let mut window = Window::new()?;
+    window.span(0..12_000, (0, 0));
+    window.span(12_000..24_000, (1, 1));
+    let path = window.studio.path.clone();
+    window.studio.run(Action::Open(path))?;
+    window.frame(vec![]);
+    assert!(window.studio.reselect(Select::Restore).is_err());
+    Ok(())
+}
+#[test]
+fn a_cut_ahead_of_the_last_grid_line_counts() -> Result<()> {
+    let mut window = Window::new()?;
+    window.studio.grid = Grid::Samples(12_000);
+    window.span(0..48_000, (0, 0));
+    window.command(Command::SeparateOnGrid(10));
+    let starts = window.sorted(0).iter().map(|c| c.0).collect::<Vec<_>>();
+    assert_eq!(starts, [0, 11_520, 23_520, 35_520, 47_520]);
     Ok(())
 }
