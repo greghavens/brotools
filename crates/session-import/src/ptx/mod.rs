@@ -506,6 +506,8 @@ struct Held {
 struct Placed {
     list: usize,
     channel: usize,
+    /// Channels of the whole track.
+    width: usize,
     origin: u64,
     /// The event behind each clip.
     events: Vec<usize>,
@@ -529,6 +531,7 @@ fn lane(
     let mut placed = Placed {
         list: place,
         channel,
+        width,
         origin,
         events: vec![],
         starts: Vec::with_capacity(list.events.len()),

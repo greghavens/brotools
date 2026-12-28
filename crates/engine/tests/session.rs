@@ -1915,6 +1915,12 @@ fn joined_sides_sound_the_same_and_come_apart_again() -> Result<()> {
     let clip = &doc.tracks[0].clips[0];
     let tiles = pool.peak_tiles(&path, 48000, clip, 8)?;
     assert!(tiles.len() == 2 && tiles[0] != tiles[1]);
+    let whole = pool.peak_tile(&path, 48000, clip, 8)?;
+    assert_eq!(*whole, pool.peaks(&path, 48000, clip, 8)?);
+    for (n, peak) in whole.iter().enumerate() {
+        assert_eq!(peak[0], tiles[0][n][0].min(tiles[1][n][0]));
+        assert_eq!(peak[1], tiles[0][n][1].max(tiles[1][n][1]));
+    }
     assert_eq!(pool.length(&path, 48000, clip), Some(4000));
 
     // Both recordings travel with the project.
@@ -1993,5 +1999,10 @@ fn sides_that_differ_stay_apart() -> Result<()> {
     assert_eq!((doc.tracks.len(), track.name.as_str()), (1, "Vocals"));
     assert_eq!((track.gain, track.balance), (0.4, 0.));
     assert_eq!(doc.part_sides(&plain), plain);
+    // Its balance turns down the other side.
+    doc.tracks[0].balance = -0.75;
+    let parted = doc.part_sides(&plain);
+    assert_eq!([0, 1].map(|n| parted.tracks[n].gain), [0.4, 0.1]);
+    assert_eq!([0, 1].map(|n| parted.tracks[n].balance), [-1., 1.]);
     Ok(())
 }

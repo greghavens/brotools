@@ -228,6 +228,10 @@ impl MediaPool {
         clip: &Clip,
         bins: usize,
     ) -> Result<Arc<Vec<Frame>>> {
+        if clip.right.is_some() {
+            let sides = self.peak_tiles(path, hz, clip, bins)?;
+            return Ok(Arc::new(widest(&sides[0], &sides[1])));
+        }
         self.tile(path, hz, clip, &clip.media, bins, None)
     }
     /// One tile per side of the clip, so a mono clip has one and stereo two.
@@ -292,12 +296,26 @@ impl MediaPool {
             .collect::<Option<Vec<_>>>();
         all?.into_iter().min()
     }
-    /// Return signed peaks across both channels of the media, using only the visible source interval.
+    /// Return signed peaks across both sides, using only the visible source interval.
     pub fn peaks(&self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Frame>> {
-        let key = (parent(path).join(&clip.media).canonicalize()?, hz);
-        let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        peaks(audio, clip, bins, None)
+        let of = |media: &Path, side| {
+            let key = (parent(path).join(media).canonicalize()?, hz);
+            let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
+            peaks(audio, clip, bins, side)
+        };
+        match &clip.right {
+            Some(right) => Ok(widest(
+                &of(&clip.media, Some(0))?,
+                &of(&right.media, Some(1))?,
+            )),
+            None => of(&clip.media, None),
+        }
     }
+}
+fn widest(a: &[Frame], b: &[Frame]) -> Vec<Frame> {
+    let both = a.iter().zip(b);
+    both.map(|(a, b)| [a[0].min(b[0]), a[1].max(b[1])])
+        .collect()
 }
 fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Result<Vec<Frame>> {
     let end = clip

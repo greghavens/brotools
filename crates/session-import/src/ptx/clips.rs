@@ -361,7 +361,13 @@ impl Lane<'_> {
             let found = media.get(c.media.as_path()).and_then(|m| m.1);
             c.sha256.is_some() && found.is_some() && c.sha256.as_deref() != found
         };
-        if self.now.iter().any(swapped) {
+        // A playlist holds one channel, so a stereo clip needs a stereo track.
+        let wide = |c: &Clip| {
+            let index = media.get(c.media.as_path()).map(|m| m.0);
+            let both = index.is_some_and(|n| book.doc.media[n].channels > 1);
+            c.right.is_some() || both && self.placed.width != 2
+        };
+        if self.now.iter().any(|c| swapped(c) || wide(c)) {
             return None;
         }
         let kept = self.kept()?;
