@@ -97,13 +97,18 @@ pub(super) fn bands(s: &Spec, insert: &Insert) -> Option<Vec<Band>> {
         inner("hf", Shape::HighShelf)?,
     ])
 }
+/// The filters go no higher than this.
+pub(super) fn highest(rate: f64) -> f64 {
+    rate * 0.49
+}
 impl Band {
-    pub fn place(&self) -> (f64, f64) {
-        (self.hz, self.db)
+    /// Where it works at this rate, which can be lower than its figure.
+    pub fn place(&self, rate: f64) -> (f64, f64) {
+        (self.hz.min(highest(rate)), self.db)
     }
     /// Decibels at a frequency, with the warp of the filters at this rate.
     pub fn response(&self, hz: f64, rate: f64) -> f64 {
-        let warp = |hz: f64| (std::f64::consts::PI * hz.clamp(1., rate * 0.49) / rate).tan();
+        let warp = |hz: f64| (std::f64::consts::PI * hz.clamp(1., highest(rate)) / rate).tan();
         let section = |shape: Shape, q: f64| {
             let (mut g, mut k) = (warp(self.hz), 1. / q.max(0.01));
             let a = 10f64.powf(self.db / 40.);
@@ -152,7 +157,13 @@ impl Band {
 }
 /// The level that leaves a dynamics processor for each steady level that
 /// enters, in decibels.
-pub(super) struct Law(Vec<Stage>);
+pub(super) struct Law {
+    stages: Vec<Stage>,
+    /// Trims before and after, and how much of the sound goes past.
+    input: f64,
+    output: f64,
+    dry: f64,
+}
 struct Stage {
     threshold: f64,
     slope: f64,
@@ -188,7 +199,7 @@ impl Law {
             })
         };
         let on = |id: &str| get(id).is_some_and(|v| v > 0.5);
-        Some(Self(match s.id {
+        let stages = match s.id {
             "comp" | "procomp" => vec![comp("")?],
             "gate" => vec![gate("")?],
             "strip" => {
@@ -197,10 +208,17 @@ impl Law {
                 gate.into_iter().chain(comp).collect()
             }
             _ => return None,
-        }))
+        };
+        Some(Self {
+            stages,
+            input: get("input").or(get("trim")).unwrap_or(0.),
+            output: get("output").unwrap_or(0.),
+            dry: get("dry").unwrap_or(0.) / 100.,
+        })
     }
     pub fn out(&self, level: f64) -> f64 {
-        self.0.iter().fold(level, |level, s| {
+        let level = level + self.input;
+        let wet = self.stages.iter().fold(level, |level, s| {
             let x = match s.below {
                 true => s.threshold - level,
                 false => level - s.threshold,
@@ -213,11 +231,14 @@ impl Law {
                 s.slope * x
             };
             level + turn.max(s.most) + s.makeup
-        })
+        });
+        let size = |db: f64| 10f64.powf(db / 20.);
+        let mix = size(wet) * (1. - self.dry) + size(level) * self.dry;
+        20. * mix.max(1e-12).log10() + self.output
     }
     /// The thresholds, to mark them.
     pub fn thresholds(&self) -> impl Iterator<Item = f64> {
-        self.0.iter().map(|s| s.threshold)
+        self.stages.iter().map(|s| s.threshold - self.input)
     }
 }
 
@@ -321,11 +342,18 @@ mod tests {
             ("comp_on", 1.),
             ("gate_on", 1.),
             ("comp_gain", 4.),
+            ("trim", 3.),
+            ("output", -5.),
             ("eq_on", 0.),
         ];
         for (s, insert) in [
             with("comp", &comp),
             with("procomp", &comp),
+            with(
+                "procomp",
+                &[("dry", 100.), ("ratio", 4.), ("output", -3.), ("knee", 0.)],
+            ),
+            with("procomp", &[("dry", 35.), ("input", 6.), ("ratio", 8.)]),
             with("gate", &gate),
             with("strip", &strip),
         ] {
