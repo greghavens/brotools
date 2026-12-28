@@ -224,7 +224,7 @@ pub(super) enum Drag {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn clip() -> Clip {
@@ -320,15 +320,15 @@ mod tests {
     }
 
     /// A session with one second of audio on two tracks, drawn in a window.
-    struct Window {
-        ctx: egui::Context,
-        studio: Studio,
+    pub struct Window {
+        pub ctx: egui::Context,
+        pub studio: Studio,
         time: f64,
         _dir: tempfile::TempDir,
     }
     impl Window {
         const WIDTH: f32 = 1_200.;
-        fn new() -> Result<Self> {
+        pub fn new() -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let mut files = Vec::new();
             for name in ["one.wav", "two.wav"] {
@@ -360,9 +360,14 @@ mod tests {
             window.frame(vec![]);
             Ok(window)
         }
-        fn frame(&mut self, events: Vec<egui::Event>) {
-            self.time += 1.;
+        pub fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.4;
+            let held = events.iter().find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            });
             let input = egui::RawInput {
+                modifiers: held.unwrap_or_default(),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(Self::WIDTH, 600.))),
                 time: Some(self.time),
                 events,
@@ -370,13 +375,19 @@ mod tests {
             };
             let studio = &mut self.studio;
             let _ = self.ctx.run(input, |ctx| {
+                // As the window does, with one dialog at a time.
+                if studio.editing.dialog.is_some() {
+                    studio.edit_dialog(ctx);
+                } else if !studio.strip_window(ctx) {
+                    studio.shortcuts(ctx);
+                }
                 let frame = egui::Frame::NONE;
                 let panel = egui::CentralPanel::default().frame(frame);
                 panel.show(ctx, |ui| studio.timeline(ui));
             });
         }
         /// Where a moment of a track is, `down` being a part of its height.
-        fn at(&self, second: f32, track: usize, down: f32) -> Pos2 {
+        pub fn at(&self, second: f32, track: usize, down: f32) -> Pos2 {
             let show = tracks::Show::default();
             let head = show.header();
             let width = Self::WIDTH - head - GUTTER;
@@ -386,7 +397,7 @@ mod tests {
                 top + 1. + down * (tracks::MEDIUM - 2.),
             )
         }
-        fn drag(&mut self, from: Pos2, to: Pos2) {
+        pub fn drag(&mut self, from: Pos2, to: Pos2) {
             let button = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -399,14 +410,15 @@ mod tests {
             self.frame(vec![egui::Event::PointerMoved(to)]);
             self.frame(vec![button(to, false)]);
             self.frame(vec![]);
+            self.frame(vec![]);
         }
-        fn clips(&self, track: usize) -> Vec<(u64, u64, u64)> {
+        pub fn clips(&self, track: usize) -> Vec<(u64, u64, u64)> {
             let doc = self.studio.doc.as_ref().unwrap();
             let clips = doc.tracks[track].clips.iter();
             clips.map(|c| (c.start, c.offset, c.frames)).collect()
         }
     }
-    fn near(a: u64, b: u64) {
+    pub fn near(a: u64, b: u64) {
         assert!(a.abs_diff(b) < 150, "{a} is not near {b}");
     }
 
