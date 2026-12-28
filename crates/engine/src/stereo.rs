@@ -32,7 +32,7 @@ impl Clip {
         let mut out = self.clone();
         out.media.clone_from(&right.media);
         out.sha256.clone_from(&right.sha256);
-        if self.right.is_some() || out != *right {
+        if self.right.is_some() || self.props.channel.is_some() || out != *right {
             return None;
         }
         // One file has one identity. Joining would lose the other.
@@ -48,7 +48,7 @@ impl Clip {
         }
         Some(out)
     }
-    fn halves(&self) -> [Self; 2] {
+    pub(super) fn halves(&self) -> [Self; 2] {
         let mut left = self.clone();
         let mut right = self.clone();
         if let Some(side) = left.right.take() {
@@ -120,7 +120,13 @@ impl Session {
             let early = l.routing.sends.iter();
             let early =
                 early.filter(|s| s.pre_fader || s.pan.is_some() || !s.pan_points.is_empty());
-            if !alike || !mixed || !wide || l.routing != r.routing || early.count() > 0 {
+            if !alike
+                || !mixed
+                || !wide
+                || l.routing != r.routing
+                || l.props != r.props
+                || early.count() > 0
+            {
                 return None;
             }
             // Someone listening to one side would lose it.

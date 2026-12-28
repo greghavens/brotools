@@ -253,6 +253,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<String> {
     if now.minimum_frames != reopened.minimum_frames {
         out.push("Session length".into());
     }
+    if now.grouping != reopened.grouping {
+        out.push("Groups".into());
+    }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
     let mut last = None;
     let mut sorted = true;
@@ -313,6 +316,7 @@ fn differences(a: &Track, b: &Track, out: &mut Vec<String>) {
         ("notes", a.midi == b.midi),
         ("output and sends", a.routing == b.routing),
         ("plug-ins", a.inserts == b.inserts),
+        ("folder, groups and state", a.props == b.props),
     ] {
         if !same {
             out.push(format!("{}: {what}", a.name));

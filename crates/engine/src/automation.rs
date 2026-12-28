@@ -21,6 +21,116 @@ pub(super) fn valid(points: &[GainPoint], most: f32) -> bool {
         && points.windows(2).all(|w| w[0].frame < w[1].frame)
 }
 
+type Points = Arc<[GainPoint]>;
+/// Multiplies the lanes of one edit or one mix, equal ones once. The limit
+/// counts what lanes hold, so it is the same after a session was reopened.
+#[derive(Default)]
+pub(super) struct Products {
+    made: Vec<(Vec<Points>, f32, Points)>,
+    count: usize,
+}
+impl Products {
+    /// All of these at once. Points end where a fader does, so a fader has to
+    /// add the factor that comes first.
+    pub fn of(&mut self, lanes: Vec<Points>) -> Result<(f32, Points)> {
+        if lanes.len() < 2 {
+            return Ok((1., lanes.into_iter().next().unwrap_or_default()));
+        }
+        let same = |(a, b): (&Points, &Points)| Arc::ptr_eq(a, b) || a == b;
+        let mut made = self.made.iter();
+        let known = made.find(|m| m.0.len() == lanes.len() && m.0.iter().zip(&lanes).all(same));
+        if let Some((_, share, out)) = known {
+            return Ok((*share, out.clone()));
+        }
+        let mut out = lanes[0].to_vec();
+        for lane in &lanes[1..] {
+            out = product(&out, lane, MAX_KNOTS - self.count)?;
+            self.count += out.len();
+        }
+        let peak = out.iter().map(|p| p.gain).fold(0., f32::max);
+        let share = (peak / MAX_GAIN).max(1.);
+        if share > 1. {
+            for p in &mut out {
+                p.gain = (p.gain / share).min(MAX_GAIN);
+            }
+        }
+        let out = Points::from(out);
+        self.made.push((lanes, share, out.clone()));
+        Ok((share, out))
+    }
+}
+/// Where both lanes move, the bend between their points is followed to within
+/// 0.0001 dB of unity.
+fn product(a: &[GainPoint], b: &[GainPoint], mut most: usize) -> Result<Vec<GainPoint>> {
+    let mut frames = a
+        .iter()
+        .chain(b.iter())
+        .map(|p| p.frame)
+        .collect::<Vec<_>>();
+    frames.sort_unstable();
+    frames.dedup();
+    let at = |frame| Curve::new(a, frame).sample() * Curve::new(b, frame).sample();
+    let full = "the mix holds too much automation";
+    let mut spend = |points: u64| -> Result<()> {
+        let left = usize::try_from(points).ok();
+        most = left.and_then(|n| most.checked_sub(n)).ok_or(full)?;
+        Ok(())
+    };
+    let mut out = Vec::<GainPoint>::with_capacity(frames.len());
+    let mut push = |frame, gain, step| match out.last_mut() {
+        Some(last) if last.frame == frame => last.step = step,
+        _ => out.push(GainPoint { frame, gain, step }),
+    };
+    for (n, &from) in frames.iter().enumerate() {
+        let Some(&to) = frames.get(n + 1) else {
+            spend(1)?;
+            push(from, at(from), false);
+            break;
+        };
+        let span = to - from;
+        let ([a0, a1], [b0, b1]) = (reach(a, from, to), reach(b, from, to));
+        let next = at(to);
+        if a0 == a1 && b0 == b1 {
+            spend(1)?;
+            push(from, at(from), next != at(from));
+            continue;
+        }
+        let bend = (a1 - a0).abs() * (b1 - b0).abs();
+        // Points sit on whole frames, so the longest piece has to fit.
+        let piece = (span as f64 * (4e-5 / bend).sqrt()).clamp(1., span as f64);
+        let count = span.div_ceil(piece as u64);
+        let place = |i: u64| (u128::from(span) * u128::from(i) / u128::from(count)) as u64;
+        // One lane jumps at the next point. Hold the frame before it.
+        let jump = (a1 * b1) as f32 != next;
+        spend(count + u64::from(jump && place(count - 1) < span - 1))?;
+        let mix = |ahead: u64| {
+            let t = ahead as f64 / span as f64;
+            ((a0 + (a1 - a0) * t) * (b0 + (b1 - b0) * t)) as f32
+        };
+        for i in 0..count {
+            push(from + place(i), mix(place(i)), false);
+        }
+        if jump {
+            push(to - 1, mix(span - 1), true);
+        }
+    }
+    Ok(out)
+}
+/// Gain at `from`, and what it heads for at `to` with no point in between.
+fn reach(points: &[GainPoint], from: u64, to: u64) -> [f64; 2] {
+    let next = points.partition_point(|p| p.frame <= from);
+    let start = f64::from(Curve::new(points, from).sample());
+    let Some(left) = next.checked_sub(1).map(|n| points[n]).filter(|p| !p.step) else {
+        return [start; 2];
+    };
+    let Some(right) = points.get(next) else {
+        return [start; 2];
+    };
+    let part = (to - left.frame) as f64 / (right.frame - left.frame) as f64;
+    let (a, b) = (f64::from(left.gain), f64::from(right.gain));
+    [start, a + (b - a) * part]
+}
+
 /// A seek costs one binary search. Strictly increasing frame indices mean
 /// at most one new knot per subsequent frame.
 pub(super) struct Curve<'a> {
@@ -314,5 +424,53 @@ impl Trim {
             self.from[0] * (1. - f) + self.to[0] * f,
             self.from[1] * (1. - f) + self.to[1] * f,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn line(points: &[(u64, f32)]) -> Points {
+        let point = |&(frame, gain): &(u64, f32)| GainPoint {
+            frame,
+            gain,
+            step: false,
+        };
+        points.iter().map(point).collect()
+    }
+    #[test]
+    fn products_stay_close_on_ramps_of_any_length() -> Result<()> {
+        for span in (1..400).chain([1_009, 48_000, 191_999]) {
+            for (from, to) in [(0., 1.), (1., 0.), (0.25, 4.)] {
+                let a = line(&[(7, from), (7 + span, to)]);
+                let out = Products::default().of(vec![a.clone(), a])?;
+                let (share, out) = out;
+                let mut curve = Curve::new(&out, 7);
+                for n in 0..=span {
+                    let at = f64::from(from) + f64::from(to - from) * n as f64 / span as f64;
+                    let now = f64::from(curve.sample()) * f64::from(share);
+                    assert!((now - at * at).abs() < 1.2e-5, "frame {n} of {span}: {now}");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn products_are_made_once_and_within_a_limit() -> Result<()> {
+        let zigzag = |n: u64| {
+            let points = (0..n).map(|i| (i * 1_000, if i % 2 == 0 { 0. } else { 4. }));
+            line(&points.collect::<Vec<_>>())
+        };
+        let (a, b) = (zigzag(100), zigzag(100));
+        let mut made = Products::default();
+        let first = made.of(vec![a.clone(), b.clone()])?.1;
+        assert_eq!(made.count, first.len());
+        // Equal is enough, since files do not know what was shared.
+        assert!(Arc::ptr_eq(&first, &made.of(vec![b, a])?.1));
+        assert_eq!(made.count, first.len());
+        assert!(made.of(vec![zigzag(6_400); 2]).is_err());
+        let whole = Products::default().of(vec![zigzag(4_000); 2])?.1;
+        assert_eq!(whole.len(), 3_999_001);
+        Ok(())
     }
 }

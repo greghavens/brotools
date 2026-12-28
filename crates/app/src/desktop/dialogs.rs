@@ -169,6 +169,7 @@ impl Studio {
         std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let path = folder.join(format!("{name}.brotools"));
         let doc = Session {
+            grouping: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

@@ -47,6 +47,7 @@ impl Session {
                     minimum_frames: Some(range.end),
                     sample_rate: doc.sample_rate,
                     tracks: vec![lone],
+                    grouping: Default::default(),
                 };
                 // Listen first, since two equal channels go into a mono file.
                 let mut stereo = false;

@@ -12,7 +12,7 @@ impl Session {
             let Some(track) = self.tracks.get(i) else {
                 continue;
             };
-            if track.routing.auxiliary || track.midi.is_some() {
+            if track.kind() != Kind::Audio {
                 continue;
             }
             out.insert(i);
@@ -206,6 +206,7 @@ mod tests {
         other.name = "R".into();
         other.take.as_mut().unwrap().side = 2;
         Session {
+            grouping: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

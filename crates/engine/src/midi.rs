@@ -429,7 +429,12 @@ impl Score {
     /// Notes of the scale in force from each frame, as twelve bits from C.
     pub(super) fn scales(&self, doc: &Session) -> Result<Vec<(u64, u16)>> {
         let mut out = Vec::new();
-        for event in events(doc).filter(|e| e.meta == Some(0x59)) {
+        let mut keys = events(doc)
+            .filter(|e| e.meta == Some(0x59))
+            .collect::<Vec<_>>();
+        // Several ticks can share a frame. The last tick counts there.
+        keys.sort_by_key(|e| e.tick);
+        for event in keys {
             // Sharps or flats already settle the notes, minor or not.
             let &[sharps, _] = event.data.as_slice() else {
                 continue;
@@ -439,7 +444,6 @@ impl Score {
             let scale = steps.iter().fold(0, |s, n| s | 1 << ((root + n) % 12));
             out.push((self.frame_at_tick(event.tick)?, scale));
         }
-        out.sort_by_key(|s| s.0);
         Ok(out)
     }
 }

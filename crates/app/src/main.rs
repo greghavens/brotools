@@ -551,6 +551,7 @@ mod tests {
     fn pause_and_seek_apply_before_the_next_sample() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc = Session {
+            grouping: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
@@ -648,6 +649,7 @@ mod tests {
     fn seek_after_last_sample_resumes_until_explicit_pause() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc = Session {
+            grouping: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],

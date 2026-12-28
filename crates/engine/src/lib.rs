@@ -11,6 +11,9 @@ mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
+mod folders;
+mod grouping;
+pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 pub mod midi;
@@ -29,8 +32,10 @@ mod stereo;
 pub use stereo::Side;
 mod takes;
 pub use takes::Take;
+mod tracks;
+pub use tracks::{Duplicate, Folder, Kind, TrackProps, Vca};
 mod trim;
-pub use trim::Trim;
+pub use trim::{Edge, Trim};
 mod wav;
 pub use editor::{History, MediaPool, Mixer, Reserved, Step};
 use serde::{Deserialize, Serialize};
@@ -56,6 +61,8 @@ pub struct Session {
     pub version: u32,
     pub sample_rate: u32,
     pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Grouping::is_plain")]
+    pub grouping: Box<Grouping>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +121,8 @@ pub struct Track {
     pub pan_points: Arc<[PanPoint]>,
     pub mute: bool,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "TrackProps::is_plain")]
+    pub props: Box<TrackProps>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +236,7 @@ impl Session {
                     gain: 1.,
                     props: Default::default(),
                 }],
+                props: Default::default(),
             });
         }
         Ok(Self {
@@ -235,6 +245,7 @@ impl Session {
             minimum_frames: None,
             sample_rate: rate.ok_or("provide one or more WAV stems")?,
             tracks,
+            grouping: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -280,7 +291,8 @@ impl Session {
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
         let mut player = self.plan(path, pool, true)?;
         if player.graph.is_none() {
-            (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
+            (player.graph, _) =
+                routing::Graph::compile(&self.heard()?.tracks, true, self.sample_rate)?;
         }
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
@@ -292,10 +304,36 @@ impl Session {
         if self.version != 1 || self.sample_rate == 0 {
             return Err("invalid version or rate".into());
         }
+        self.check_tracks()?;
+        // An inactive clip may be the one that knows the identity of a file.
+        let files = assets::listed(self)?;
+        // What is inactive still takes its time.
+        let end = self.end()?;
+        let heard = self.heard()?;
+        let player = heard.plan_heard(path, pool, audition, &files, end)?;
+        // Inactive clips are still drawn, as far as their files can be found.
+        for (i, track) in self.tracks.iter().enumerate() {
+            if !self.is_active(i) {
+                for (media, _) in track.clips.iter().flat_map(Clip::files) {
+                    if let Ok(full) = parent(path).join(media).canonicalize() {
+                        let _ = pool.resolve(full, self.sample_rate, files[media].as_deref(), true);
+                    }
+                }
+            }
+        }
+        Ok(player)
+    }
+    fn plan_heard(
+        &self,
+        path: &Path,
+        pool: &mut MediaPool,
+        audition: bool,
+        identities: &BTreeMap<PathBuf, Option<String>>,
+        end: u64,
+    ) -> Result<Player> {
         Location::validate(&self.locations)?;
-        takes::validate(&self.tracks)?;
+        self.check_strips()?;
         let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
-        let identities = assets::listed(self)?;
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
         // Resolve each logical path once per plan. Repeated edits share one
@@ -319,8 +357,100 @@ impl Session {
         let scales = score.scales(self)?;
         let mut room = plugins::ROOM;
         let mut parts = Vec::with_capacity(self.tracks.len());
-        let mut end = self.minimum_frames.unwrap_or_default().max(score.end);
+        let mut end = end;
         for (index, t) in self.tracks.iter().enumerate() {
+            let (notes, cues) = self.perform(index, &score, &scales, &mut room)?;
+            parts.push(cues);
+            for note in &notes {
+                regions.push(Region {
+                    source: Source::Synth(instrument.voice(
+                        note,
+                        self.sample_rate,
+                        t.midi.as_ref().ok_or("instrument missing")?.patch,
+                    )),
+                    start: note.start,
+                    stop: note.stop,
+                    offset: 0,
+                    track: index,
+                    gain: 1.,
+                    fades: None,
+                    line: Default::default(),
+                    channel: None,
+                });
+            }
+            let layers = clips::Layers::new(&t.clips);
+            for (n, c) in t.clips.iter().enumerate() {
+                let audio = open(&c.media)?;
+                let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
+                let length = right
+                    .as_ref()
+                    .map_or(audio.len(), |r| r.len().min(audio.len()));
+                let stop = validate_region(t, c, length as u64)?;
+                // A group or loop may go on in silence after its last clip.
+                end = end.max(stop).max(c.span().end);
+                for part in layers.audible(n) {
+                    regions.push(Region {
+                        source: Source::Audio(audio.clone(), right.clone()),
+                        start: part.start,
+                        stop: part.end,
+                        offset: c.offset + (part.start - c.start),
+                        track: index,
+                        gain: if c.muted { 0. } else { c.gain },
+                        fades: c.fades,
+                        line: c.props.line.clone(),
+                        channel: c.props.channel.map(usize::from),
+                    });
+                }
+            }
+        }
+
+        if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
+            let beats = self.beats(&score, end)?;
+            graph.attach(&parts, &plugins::beats(&beats));
+            for (i, t) in self.tracks.iter().enumerate() {
+                let files = t.inserts.iter().filter(|i| i.convolves());
+                let files = files
+                    .map(|i| i.impulse.as_ref().map(|m| open(&m.media)).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+                graph.load(i, files.into_iter());
+            }
+        }
+
+        if let Some(graph) = graph.as_ref().filter(|g| g.processed) {
+            routing::fits(end, graph.latency, self.sample_rate)?;
+        }
+        Ok(Player {
+            graph,
+            controls,
+            monitor: None,
+            repeat: None,
+            curves: self.tracks.iter().map(|t| t.gain_points.clone()).collect(),
+            score,
+            instrument,
+            schedule: schedule::Schedule::compile(&regions),
+            mixer,
+            regions,
+            end,
+            pos: 0,
+            playing: false,
+            rate: self.sample_rate,
+            fed: false,
+            drained: 0,
+        })
+    }
+
+    /// What clicks follow, where there are any.
+    fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
+        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
+        match self.tracks.iter().flat_map(|t| &t.inserts).any(beating) {
+            true => score.beats(self, end),
+            false => Ok(vec![]),
+        }
+    }
+    /// Everything about strips and clips that shows without their files.
+    fn check_strips(&self) -> Result<()> {
+        takes::validate(&self.tracks)?;
+        for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
             }
@@ -346,98 +476,53 @@ impl Session {
             if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
             }
-            let notes = plugins::perform(&t.inserts, &score.notes[index], &scales, &mut room)?;
-            // An instrument on the track plays instead of the built-in voice.
-            let played = t.inserts.iter().any(plugins::Insert::plays);
-            parts.push(if played {
-                plugins::cues(self, index, &notes, &score)?
-            } else {
-                Default::default()
-            });
-            for note in notes.iter().filter(|_| !played) {
-                regions.push(Region {
-                    source: Source::Synth(instrument.voice(
-                        note,
-                        self.sample_rate,
-                        t.midi.as_ref().ok_or("instrument missing")?.patch,
-                    )),
-                    start: note.start,
-                    stop: note.stop,
-                    offset: 0,
-                    track: index,
-                    gain: 1.,
-                    fades: None,
-                    line: Default::default(),
-                });
-            }
-            let layers = clips::Layers::new(&t.clips);
-            for (n, c) in t.clips.iter().enumerate() {
-                let audio = open(&c.media)?;
-                let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
-                let length = right
-                    .as_ref()
-                    .map_or(audio.len(), |r| r.len().min(audio.len()));
-                let stop = validate_region(t, c, length as u64)?;
-                // A group or loop may go on in silence after its last clip.
-                end = end.max(stop).max(c.span().end);
-                for part in layers.audible(n) {
-                    regions.push(Region {
-                        source: Source::Audio(audio.clone(), right.clone()),
-                        start: part.start,
-                        stop: part.end,
-                        offset: c.offset + (part.start - c.start),
-                        track: index,
-                        gain: if c.muted { 0. } else { c.gain },
-                        fades: c.fades,
-                        line: c.props.line.clone(),
-                    });
-                }
+            for clip in &t.clips {
+                validate_region(t, clip, u64::MAX)?;
             }
         }
-
-        if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
-            let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
-            let wanted = self.tracks.iter().flat_map(|t| &t.inserts).any(beating);
-            let beats = if wanted {
-                score.beats(self, end)?
-            } else {
-                vec![]
-            };
-            graph.attach(&parts, &plugins::beats(&beats));
-            for (i, t) in self.tracks.iter().enumerate() {
-                let files = t.inserts.iter().filter(|i| i.convolves());
-                let files = files
-                    .map(|i| i.impulse.as_ref().map(|m| open(&m.media)).transpose())
-                    .collect::<Result<Vec<_>>>()?;
-                graph.load(i, files.into_iter());
-            }
+        Ok(())
+    }
+    /// Notes for the built-in voice of a track, or for its own instrument.
+    fn perform(
+        &self,
+        track: usize,
+        score: &midi::Score,
+        scales: &[(u64, u16)],
+        room: &mut usize,
+    ) -> Result<(Vec<midi::Note>, plugins::Cues)> {
+        if !self.is_active(track) {
+            return Ok(Default::default());
         }
-
-        // Rendering runs past the end by the latency and the longest tail.
-        if graph.as_ref().is_some_and(|g| {
-            let extra = g.latency as u64 + (f64::from(self.sample_rate) * plugins::MAX_TAIL) as u64;
-            g.processed && end.checked_add(extra).is_none()
-        }) {
-            return Err("timeline overflow".into());
+        let inserts = &self.tracks[track].inserts;
+        let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
+        if inserts.iter().any(plugins::Insert::plays) {
+            return Ok((vec![], plugins::cues(self, track, &notes, score)?));
         }
-        Ok(Player {
-            graph,
-            controls,
-            monitor: None,
-            repeat: None,
-            curves: self.tracks.iter().map(|t| t.gain_points.clone()).collect(),
-            score,
-            instrument,
-            schedule: schedule::Schedule::compile(&regions),
-            mixer,
-            regions,
-            end,
-            pos: 0,
-            playing: false,
-            rate: self.sample_rate,
-            fed: false,
-            drained: 0,
-        })
+        Ok((notes, Default::default()))
+    }
+    /// After edits that take something away. That can ask for more as well, but
+    /// a session that was too much already may only get lighter.
+    fn check_less(&self, before: &Self) -> Result<()> {
+        match self.check_mix() {
+            Err(e) if before.check_mix().is_ok() => Err(e),
+            _ => self.check_tracks(),
+        }
+    }
+    /// After edits that can put more to work than fits. Opens no files.
+    fn check_mix(&self) -> Result<()> {
+        self.check_tracks()?;
+        let heard = self.heard()?;
+        heard.check_strips()?;
+        let end = self.end()?;
+        routing::Graph::check(&heard.tracks, self.sample_rate, end)?;
+        let score = midi::Score::compile(&heard)?;
+        let scales = score.scales(&heard)?;
+        heard.beats(&score, end)?;
+        let mut room = plugins::ROOM;
+        for i in 0..heard.tracks.len() {
+            heard.perform(i, &score, &scales, &mut room)?;
+        }
+        Ok(())
     }
 }
 
@@ -447,6 +532,7 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
         || c.frames == 0
         || c.fades.is_some_and(|f| !f.valid(len))
         || !automation::valid(&c.props.line, MAX_CLIP_GAIN * 1.0001)
+        || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
         || c.offset.checked_add(c.frames).is_none_or(|n| n > len)
     {
         return Err(format!("invalid clip in {}", t.name).into());
@@ -518,6 +604,8 @@ struct Region {
     fades: Option<Fades>,
     /// Clip gain by frame of the recording.
     line: Arc<[GainPoint]>,
+    /// Plays this channel of the recording on both sides.
+    channel: Option<usize>,
 }
 pub struct Player {
     graph: Option<routing::Graph>,
@@ -800,6 +888,13 @@ impl Player {
             // live fader transitions only incur per-sample work when active.
             if r.fades.is_none() && r.line.is_empty() && points.is_empty() && !trim.active() {
                 let gains = trim.at(0).map(|g| r.gain * g);
+                if let Some(ch) = r.channel {
+                    for (o, (x, _)) in out[dst..dst + n].iter_mut().zip(sides) {
+                        o[0] += x[ch] * gains[0];
+                        o[1] += x[ch] * gains[1];
+                    }
+                    continue;
+                }
                 for (o, (l, r)) in out[dst..dst + n].iter_mut().zip(sides) {
                     o[0] += l[0] * gains[0];
                     o[1] += r[1] * gains[1];
@@ -807,12 +902,13 @@ impl Player {
                 continue;
             }
             let mut line = automation::Curve::new(&r.line, src as u64);
+            let [from_left, from_right] = r.channel.map_or([0, 1], |ch| [ch; 2]);
             for (index, (o, (left, right))) in out[dst..dst + n].iter_mut().zip(sides).enumerate() {
                 let level = curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
                 let level = level * line.sample();
                 let gains = trim.at(index + 1);
-                o[0] += left[0] * (r.gain * gains[0]) * level;
-                o[1] += right[1] * (r.gain * gains[1]) * level;
+                o[0] += left[from_left] * (r.gain * gains[0]) * level;
+                o[1] += right[from_right] * (r.gain * gains[1]) * level;
             }
         }
         if let Some(graph) = &mut self.graph

@@ -100,6 +100,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
         return Err("MIDI requires metrical timing, SMPTE division unavailable".into());
     }
     let mut doc = Session {
+        grouping: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -118,6 +119,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
             .map(|e| String::from_utf8_lossy(&e.data).into_owned())
             .unwrap_or_else(|| format!("MIDI {i}"));
         doc.tracks.push(Track {
+            props: Default::default(),
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),

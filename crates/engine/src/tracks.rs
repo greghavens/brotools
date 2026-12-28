@@ -1,0 +1,825 @@
+//! What a track is besides its audio, how folders and VCA masters change what
+//! is heard of it, and the commands that add, copy and remove tracks.
+use super::*;
+use std::{borrow::Cow, collections::BTreeSet};
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrackProps {
+    /// The track is a folder. As an auxiliary it also routes audio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Folder>,
+    /// Number of the folder this track is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub within: Option<u32>,
+    /// The track controls others and has no audio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vca: Option<Vca>,
+    /// Numbers of the edit and mix groups it belongs to.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub groups: BTreeSet<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// Where grouped controls would be if they had no ends.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<(Control, f32)>,
+}
+impl TrackProps {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Folder {
+    /// Outlives renaming and moving. Never zero.
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Vca {
+    /// The mix group it controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u8>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Audio,
+    Auxiliary,
+    Instrument,
+    Folder,
+    RoutingFolder,
+    Vca,
+}
+impl Track {
+    pub fn kind(&self) -> Kind {
+        match (&self.props.folder, self.routing.auxiliary) {
+            _ if self.props.vca.is_some() => Kind::Vca,
+            (Some(_), true) => Kind::RoutingFolder,
+            (Some(_), false) => Kind::Folder,
+            (None, true) => Kind::Auxiliary,
+            _ if self.midi.is_some() => Kind::Instrument,
+            _ => Kind::Audio,
+        }
+    }
+    /// Carries no audio of its own or of others.
+    pub(super) fn is_control(&self) -> bool {
+        matches!(self.kind(), Kind::Folder | Kind::Vca)
+    }
+    pub(super) fn blank(name: &str) -> Self {
+        let mut track = Self::auxiliary(name.into());
+        track.routing.auxiliary = false;
+        track
+    }
+}
+
+/// What the Duplicate Tracks dialog offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Duplicate {
+    pub copies: usize,
+    pub alternates: bool,
+    pub automation: bool,
+    pub inserts: bool,
+    pub sends: bool,
+    pub groups: bool,
+    pub members: bool,
+    pub after_last: bool,
+}
+impl Default for Duplicate {
+    fn default() -> Self {
+        Self {
+            copies: 1,
+            alternates: true,
+            automation: true,
+            inserts: true,
+            sends: true,
+            groups: true,
+            members: true,
+            after_last: true,
+        }
+    }
+}
+const MAX_COPIES: usize = 256;
+/// Tempo, meter, key, markers and cues belong to the session.
+fn conducts(e: &midi::Event) -> bool {
+    e.status == 0xff && matches!(e.meta, Some(0x51 | 0x58 | 0x59 | 6 | 7))
+}
+fn defaults(e: &midi::Event) -> bool {
+    e.tick == 0
+        && match e.meta {
+            Some(0x51) => e.data == [0x07, 0xa1, 0x20],
+            Some(0x58) => e.data.starts_with(&[4, 2]),
+            _ => false,
+        }
+}
+
+impl Session {
+    /// The tracks as they play, in the same order: without what is inactive,
+    /// and with the faders and mutes of VCA masters and folders applied. Hand
+    /// these tracks to the live mixer.
+    pub fn heard(&self) -> Result<Cow<'_, Self>> {
+        if self.tracks.iter().all(|t| t.props.is_plain()) {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut out = self.clone();
+        let mut made = automation::Products::default();
+        for (i, track) in out.tracks.iter_mut().enumerate() {
+            if !self.is_active(i) {
+                track.mute = true;
+                track.clips.clear();
+                track.inserts.clear();
+                track.routing.sends.clear();
+                track.routing.output = None;
+                track.gain_points = Default::default();
+                track.pan_points = Default::default();
+                continue;
+            }
+            track.mute |= self.is_muted(i);
+            let masters = self.masters(i);
+            self.apply(track, &masters, &mut made)?;
+        }
+        Ok(Cow::Owned(out))
+    }
+    /// Multiply the faders and automation of these masters into a track.
+    pub(super) fn apply(
+        &self,
+        track: &mut Track,
+        masters: &BTreeSet<usize>,
+        made: &mut automation::Products,
+    ) -> Result<()> {
+        if masters.is_empty() {
+            return Ok(());
+        }
+        let masters = masters.iter().map(|&m| &self.tracks[m]);
+        track.gain *= masters.clone().map(|m| m.gain).product::<f32>();
+        let lanes = std::iter::once(&track.gain_points).chain(masters.map(|m| &m.gain_points));
+        let lanes = lanes.filter(|l| !l.is_empty()).cloned().collect();
+        let (share, points) = made.of(lanes)?;
+        track.gain *= share;
+        track.gain_points = points;
+        Ok(())
+    }
+    /// Neither the track nor a folder around it was made inactive.
+    pub fn is_active(&self, i: usize) -> bool {
+        !self.with_folders(i).any(|t| t.props.inactive)
+    }
+    /// Silent by its own mute, or by that of a basic folder or VCA master.
+    pub fn is_muted(&self, i: usize) -> bool {
+        !self.muters(i).is_empty()
+    }
+    /// The tracks with a mute of their own that reaches this one.
+    pub(super) fn muters(&self, i: usize) -> BTreeSet<usize> {
+        let mut seen = BTreeSet::from([i]);
+        let mut open = vec![i];
+        while let Some(i) = open.pop() {
+            open.extend(self.mutes(i).into_iter().filter(|&n| seen.insert(n)));
+        }
+        seen.retain(|&n| self.tracks[n].mute);
+        seen
+    }
+    /// The masters and basic folders whose mute reaches this track. Routing
+    /// folders mute what plays through them, not what is in them.
+    pub(super) fn mutes(&self, i: usize) -> BTreeSet<usize> {
+        let folders = self.folder_chain(i).unwrap_or_default().into_iter();
+        let basic = folders.filter(|&f| self.tracks[f].kind() == Kind::Folder);
+        self.vcas(i).chain(basic).collect()
+    }
+
+    /// Everything a saved document has to keep about folders, groups and VCAs.
+    pub(super) fn check_tracks(&self) -> Result<()> {
+        self.grouping.validate()?;
+        let mut folders = BTreeSet::new();
+        for t in &self.tracks {
+            // Checked here, as inactive clips never reach the player.
+            let stray = |c: &Clip| {
+                c.start.checked_add(c.frames).is_none()
+                    || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
+            };
+            if t.clips.iter().any(stray) {
+                return Err(format!("invalid clip in {}", t.name).into());
+            }
+            if let Some(f) = t.props.folder
+                && (f.id == 0 || !folders.insert(f.id))
+            {
+                return Err(format!("folder {} has an invalid number", t.name).into());
+            }
+        }
+        let mut led = BTreeSet::new();
+        for (i, t) in self.tracks.iter().enumerate() {
+            let p = &t.props;
+            let audio = !t.clips.is_empty() || t.midi.is_some() || t.take.is_some();
+            if (p.folder.is_some() || p.vca.is_some()) && audio
+                || p.folder.is_some() && p.vca.is_some()
+                || t.is_control()
+                    && (!t.inserts.is_empty()
+                        || !t.routing.direct()
+                        || t.pan.is_some()
+                        || t.balance != 0.)
+            {
+                return Err(format!("{} cannot hold audio", t.name).into());
+            }
+            if p.within.is_some_and(|f| !folders.contains(&f)) {
+                return Err(format!("the folder of {} is missing", t.name).into());
+            }
+            if p.folder.is_some() && self.folder_chain(i).is_none() {
+                return Err(format!("folder {} contains itself", t.name).into());
+            }
+            if let Some(id) = p.groups.iter().find(|&&g| g == 0 || !self.has_group(g)) {
+                return Err(format!("{} is in unknown group {id}", t.name).into());
+            }
+            if p.over.iter().any(|(_, v)| !v.is_finite()) {
+                return Err(format!("invalid group offset on {}", t.name).into());
+            }
+            let Some(group) = p.vca.and_then(|v| v.group) else {
+                continue;
+            };
+            if !self.group(group).is_some_and(|g| g.id != 0 && g.mix) {
+                return Err(format!("{} needs a mix group to control", t.name).into());
+            }
+            if !led.insert(group) {
+                return Err("a group follows two VCA masters".into());
+            }
+            if self.controls_itself(i) {
+                return Err(format!("{} cannot control a group it is in", t.name).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The track, the other side of its pair, and all takes with a main lane.
+    pub(super) fn strips(&self, tracks: &BTreeSet<usize>) -> Result<BTreeSet<usize>> {
+        if tracks.is_empty() {
+            return Err("select a track first".into());
+        }
+        let mut out = tracks.clone();
+        for &i in tracks {
+            let track = self.tracks.get(i).ok_or("unknown track")?;
+            out.extend(self.sides(i));
+            if let Some(main) = track.take.filter(|t| t.lane == 0) {
+                let all = self.tracks.iter().enumerate();
+                let lanes = all.filter(|(_, t)| t.take.is_some_and(|t| t.group == main.group));
+                out.extend(lanes.map(|(i, _)| i));
+            }
+        }
+        Ok(out)
+    }
+    pub(super) fn sides(&self, i: usize) -> BTreeSet<usize> {
+        let mut out = self.linked([i]);
+        out.insert(i);
+        out
+    }
+    pub(super) fn names(&self) -> BTreeSet<String> {
+        self.tracks.iter().map(|t| t.name.clone()).collect()
+    }
+
+    pub fn set_active(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {
+        self.staged(|doc| {
+            let before = doc.clone();
+            for i in doc.strips(tracks)? {
+                doc.tracks[i].props.inactive = !on;
+            }
+            match on {
+                true => doc.check_mix(),
+                false => doc.check_less(&before),
+            }
+        })
+    }
+    /// A folder takes its members along without marking them.
+    pub fn set_hidden(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {
+        for i in self.strips(tracks)? {
+            self.tracks[i].props.hidden = on;
+        }
+        Ok(())
+    }
+    pub fn show_only(&mut self, tracks: &BTreeSet<usize>) -> Result<()> {
+        let mut shown = self.strips(tracks)?;
+        for i in shown.clone() {
+            shown.extend(self.folder_chain(i).unwrap_or_default());
+        }
+        for (i, track) in self.tracks.iter_mut().enumerate() {
+            track.props.hidden = !shown.contains(&i);
+        }
+        Ok(())
+    }
+    /// Not hidden itself or by a folder. A closed folder does not count.
+    pub fn is_shown(&self, i: usize) -> bool {
+        !self.with_folders(i).any(|t| t.props.hidden)
+    }
+
+    /// Remove tracks, and the members of folders or only the folders. Members
+    /// of a VCA master keep the level it gave them.
+    pub fn delete_tracks(&mut self, tracks: &BTreeSet<usize>, members: bool) -> Result<()> {
+        self.staged(|doc| {
+            let before = doc.clone();
+            let mut gone = doc.strips(tracks)?;
+            if members {
+                for i in gone.clone() {
+                    gone.extend(doc.members(i));
+                }
+                gone = doc.strips(&gone)?;
+            }
+            for i in 0..doc.tracks.len() {
+                if gone.contains(&i) {
+                    continue;
+                }
+                let chain = doc.folder_chain(i).unwrap_or_default();
+                let kept = chain.into_iter().find(|f| !gone.contains(f));
+                let kept = kept.and_then(|f| doc.tracks[f].props.folder);
+                doc.tracks[i].props.within = kept.map(|f| f.id);
+            }
+            doc.free_of(&gone)?;
+            doc.detach(true, &gone, |doc| {
+                for &i in &gone {
+                    if let Some(vca) = &mut doc.tracks[i].props.vca {
+                        vca.group = None;
+                    }
+                }
+                Ok(())
+            })?;
+            doc.keep_conductor(&gone)?;
+            // One of them may hold the only identity of a file that stays.
+            let known = assets::listed(doc)?;
+            let mut n = 0;
+            doc.tracks.retain(|_| {
+                n += 1;
+                !gone.contains(&(n - 1))
+            });
+            for (media, sha256) in assets::references(doc) {
+                sha256.clone_from(&known[media]);
+            }
+            doc.arrange();
+            doc.check_less(&before)
+        })
+    }
+    /// Nothing that stays may still play into these.
+    fn free_of(&self, gone: &BTreeSet<usize>) -> Result<()> {
+        // Only auxiliaries are buses. Keys listen to any track.
+        let gone_tracks = || gone.iter().map(|&i| &self.tracks[i]);
+        let names = gone_tracks().map(|t| &t.name).collect::<BTreeSet<_>>();
+        let buses = gone_tracks().filter(|t| t.routing.auxiliary);
+        let buses = buses.map(|t| &t.name).collect::<BTreeSet<_>>();
+        for (i, t) in self.tracks.iter().enumerate() {
+            let sends = t.routing.sends.iter().map(|s| &s.bus);
+            let uses = t.routing.output.iter().chain(sends);
+            let mut keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
+            let mut uses = uses.filter(|n| buses.contains(n));
+            if !gone.contains(&i)
+                && let Some(bus) = uses.next().or(keys.find(|n| names.contains(n)))
+            {
+                return Err(format!("{} still uses {bus}. Disconnect it first.", t.name).into());
+            }
+        }
+        Ok(())
+    }
+    /// Hand tempo, meter and markers to a MIDI track that stays.
+    fn keep_conductor(&mut self, gone: &BTreeSet<usize>) -> Result<()> {
+        let plays = |i: &usize| self.tracks[*i].midi.is_some();
+        let Some(heir) = (0..self.tracks.len()).find(|i| !gone.contains(i) && plays(i)) else {
+            for t in gone.iter().map(|&i| &self.tracks[i]) {
+                let mut events = t.midi.iter().flat_map(|m| m.events.iter());
+                if events.any(|e| conducts(e) && !defaults(e)) {
+                    return Err(format!(
+                        "{} holds the tempo map. Add another MIDI track first.",
+                        t.name
+                    )
+                    .into());
+                }
+            }
+            return Ok(());
+        };
+        let old = self.clone();
+        let before = old.conductor();
+        for &i in gone {
+            let Some(from) = &self.tracks[i].midi else {
+                continue;
+            };
+            let moved = from.events.iter().filter(|e| conducts(e));
+            let moved = moved.cloned().collect::<Vec<_>>();
+            if moved.is_empty() {
+                continue;
+            }
+            let to = self.tracks[heir]
+                .midi
+                .as_mut()
+                .ok_or("MIDI track missing")?;
+            let events = Arc::make_mut(&mut to.events);
+            let mut end = events.pop().ok_or("MIDI end event missing")?;
+            end.tick = end.tick.max(moved.last().map_or(0, |e| e.tick));
+            // Of two changes at one place the later track wins.
+            if i > heir {
+                events.extend(moved);
+            } else {
+                events.splice(0..0, moved);
+            }
+            events.sort_by_key(|e| e.tick);
+            events.push(end);
+        }
+        let mut next = self.clone();
+        for &i in gone {
+            next.tracks[i].midi = None;
+        }
+        midi::Score::compile(&next)?;
+        if next.conductor() != before {
+            return Err(
+                "tracks disagree on the tempo, meter or key. Clear the double changes first."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    /// Tempo, meter and key changes in force. Of two at one place the later
+    /// track wins.
+    pub(super) fn conductor(&self) -> BTreeMap<(u8, u64), &[u8]> {
+        let events = self.tracks.iter().filter_map(|t| t.midi.as_ref());
+        let events = events.flat_map(|m| m.events.iter());
+        let signs = events.filter_map(|e| Some((e.meta?, e.tick, e.data.as_slice())));
+        signs
+            // Keys of any other length are not read.
+            .filter(|s| matches!(s.0, 0x51 | 0x58) || s.0 == 0x59 && s.2.len() == 2)
+            .map(|(kind, tick, data)| ((kind, tick), data))
+            .collect()
+    }
+
+    /// Copy tracks with what the dialog asked for. Returns the new ones.
+    pub fn duplicate_tracks(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        what: &Duplicate,
+    ) -> Result<BTreeSet<usize>> {
+        if !(1..=MAX_COPIES).contains(&what.copies) {
+            return Err(format!("choose 1 to {MAX_COPIES} duplicates").into());
+        }
+        self.staged(|doc| {
+            // Tracks that are copied together, by the first of them.
+            let mut units = Vec::<BTreeSet<usize>>::new();
+            let mut last = 0;
+            let covered = |doc: &Self, i| {
+                let chain = doc.folder_chain(i).unwrap_or_default();
+                what.members && chain.iter().any(|f| tracks.contains(f))
+            };
+            for &i in tracks {
+                doc.tracks.get(i).ok_or("unknown track")?;
+                if covered(doc, i) || units.iter().any(|u| u.contains(&i)) {
+                    continue;
+                }
+                let mut unit = doc.sides(i);
+                if what.alternates {
+                    unit = doc.strips(&unit)?;
+                }
+                if what.members {
+                    unit.extend(doc.members(i));
+                    if what.alternates {
+                        unit = doc.strips(&unit)?;
+                    } else {
+                        let lane = |i: &usize| doc.tracks[*i].take.is_none_or(|t| t.lane == 0);
+                        unit.retain(|n| *n == i || doc.sides(i).contains(n) || lane(n));
+                    }
+                }
+                units.push(unit);
+                last = i;
+            }
+            // An alternate take also comes along with its main lane.
+            let all = units.clone();
+            units.retain(|u| !all.iter().any(|o| o != u && u.is_subset(o)));
+            if units.is_empty() {
+                return Err("select a track first".into());
+            }
+            let home = doc.tracks[last].props.within;
+            let mut lanes = automation::Products::default();
+            let mut names = doc.names();
+            let count = doc.tracks.len();
+            let mut anchors = Vec::new();
+            let mut silent = Vec::new();
+            let mut turns = Vec::new();
+            for unit in &units {
+                let first = *unit.first().ok_or("select a track first")?;
+                let near = if what.after_last { last } else { first };
+                let near = doc.sides(near).last().copied().unwrap_or(near);
+                for turn in 0..what.copies {
+                    let mut made = doc.copy_unit(unit, what, &mut names, &mut lanes)?;
+                    for (track, &i) in made.iter_mut().zip(unit) {
+                        let inside = doc.folder_chain(i).unwrap_or_default();
+                        if what.after_last && !inside.iter().any(|f| unit.contains(f)) {
+                            track.props.within = home;
+                        }
+                    }
+                    // What masters muted is written into copies that leave them.
+                    let first = doc.tracks.len();
+                    let new = |m| unit.iter().position(|&i| i == m).map_or(m, |n| first + n);
+                    for (n, &i) in unit.iter().enumerate().filter(|_| !what.groups) {
+                        let by = doc.vcas(i).flat_map(|m| doc.muters(m));
+                        silent.push((first + n, by.map(new).collect::<BTreeSet<_>>()));
+                    }
+                    anchors.extend(made.iter().map(|_| near));
+                    turns.extend(made.iter().map(|_| turn));
+                    // The next copy numbers its groups past these.
+                    doc.tracks.extend(made);
+                }
+            }
+            // Clip groups go across tracks, so each round of copies has its own.
+            let mut made = doc.tracks.split_off(count);
+            let mut numbers = groups::Numbers::new(doc);
+            for turn in 0..what.copies {
+                let round = made.iter_mut().zip(&turns).filter(|(_, t)| **t == turn);
+                numbers.renew(round.flat_map(|(t, _)| &mut t.clips))?;
+            }
+            doc.tracks.append(&mut made);
+            for (n, by) in silent {
+                if !by.is_subset(&doc.muters(n)) {
+                    doc.tracks[n].mute = true;
+                }
+            }
+            if doc.tracks[count..].iter().any(|t| t.midi.is_some()) {
+                for m in doc.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
+                    m.format = 1;
+                }
+                // Without the tempo changes a gap can get too long to write.
+                midi::Score::compile(doc)?;
+            }
+            let new = doc.weave(count, &anchors);
+            doc.check_mix()?;
+            Ok(new)
+        })
+    }
+    fn copy_unit(
+        &mut self,
+        unit: &BTreeSet<usize>,
+        what: &Duplicate,
+        names: &mut BTreeSet<String>,
+        lanes: &mut automation::Products,
+    ) -> Result<Vec<Track>> {
+        let top = |m: Option<u32>| m.unwrap_or_default().checked_add(1);
+        let takes = self.tracks.iter().filter_map(|t| t.take.map(|t| t.group));
+        let mut take = top(takes.max()).ok_or("take group limit")?;
+        let mut folder = self.free_folder()?;
+        let (mut takes, mut folders) = (BTreeMap::new(), BTreeMap::new());
+        let (mut renamed, mut buses) = (BTreeMap::new(), BTreeMap::new());
+        let mut out = Vec::new();
+        for &i in unit {
+            let mut t = self.tracks[i].clone();
+            t.origin = None;
+            t.name = copy_name(&t.name, names);
+            renamed.insert(self.tracks[i].name.clone(), t.name.clone());
+            if t.routing.auxiliary {
+                buses.insert(self.tracks[i].name.clone(), t.name.clone());
+            }
+            if !what.groups {
+                if what.automation {
+                    self.apply(&mut t, &self.masters(i), lanes)?;
+                } else {
+                    t.gain = self.fader(i);
+                }
+                t.props.groups.clear();
+            }
+            if !what.automation {
+                t.gain_points = Default::default();
+                t.pan_points = Default::default();
+                for send in &mut t.routing.sends {
+                    send.gain_points = Default::default();
+                    send.pan_points = Default::default();
+                }
+            }
+            if !what.inserts {
+                t.inserts.clear();
+            }
+            if !what.sends {
+                t.routing.sends.clear();
+            }
+            // One group has one master.
+            if let Some(vca) = &mut t.props.vca {
+                vca.group = None;
+            }
+            if let Some(f) = &mut t.props.folder {
+                folders.insert(f.id, folder);
+                f.id = folder;
+                folder = folder.checked_add(1).ok_or("folder limit")?;
+            }
+            if let Some(old) = t.take {
+                let whole = self.tracks.iter().enumerate();
+                let mut whole = whole.filter(|(_, t)| t.take.is_some_and(|t| t.group == old.group));
+                let whole = what.alternates && whole.all(|(i, _)| unit.contains(&i));
+                if !whole && old.lane != 0 {
+                    // An alternate take was silent only next to the others.
+                    t.mute = false;
+                }
+                let group = *takes.entry(old.group).or_insert_with(|| {
+                    take = take.saturating_add(1);
+                    take - 1
+                });
+                t.take = (whole || old.side != 0).then_some(Take {
+                    group,
+                    lane: if whole { old.lane } else { 0 },
+                    ..old
+                });
+            }
+            if let Some(m) = &mut t.midi
+                && m.events.iter().any(conducts)
+            {
+                Arc::make_mut(&mut m.events).retain(|e| !conducts(e));
+            }
+            out.push(t);
+        }
+        for t in &mut out {
+            if let Some(id) = &mut t.props.within
+                && let Some(new) = folders.get(id)
+            {
+                *id = *new;
+            }
+            if folders.is_empty() {
+                continue;
+            }
+            // Inside a copied folder everything feeds the copies.
+            let sends = t.routing.sends.iter_mut().map(|s| &mut s.bus);
+            let uses = t.routing.output.iter_mut().chain(sends);
+            let keys = t.inserts.iter_mut().filter_map(|i| i.key.as_mut());
+            let uses = uses.map(|n| (n, &buses)).chain(keys.map(|n| (n, &renamed)));
+            for (name, new) in uses {
+                if let Some(new) = new.get(name) {
+                    name.clone_from(new);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Put each side of stereo tracks on a mono track of its own, next to the
+    /// source, which stays. Returns the new tracks.
+    pub fn split_to_mono(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        tracks: &BTreeSet<usize>,
+    ) -> Result<BTreeSet<usize>> {
+        if tracks.is_empty() {
+            return Err("select a track first".into());
+        }
+        self.staged(|doc| {
+            let mut names = doc.names();
+            let count = doc.tracks.len();
+            let mut anchors = Vec::new();
+            let mut done = BTreeSet::new();
+            for &i in tracks {
+                if i >= count {
+                    return Err("unknown track".into());
+                }
+                if done.contains(&i) {
+                    continue;
+                }
+                let track = &doc.tracks[i];
+                if track.kind() != Kind::Audio {
+                    return Err(format!("{} is not an audio track", track.name).into());
+                }
+                let sides = doc.sides(i);
+                let mut made = if sides.len() == 2 {
+                    let mut pair = sides.iter().map(|&s| doc.tracks[s].clone());
+                    let mut pair = [pair.next(), pair.next()].map(|t| t.ok_or("side missing"));
+                    pair.sort_by_key(|t| t.as_ref().ok().and_then(|t| t.take.map(|t| t.side)));
+                    let [l, r] = pair;
+                    [l?, r?]
+                } else {
+                    // A mono strip plays its left input alone, whatever the files hold.
+                    let mono = track.pan.is_some_and(|p| p.right.is_none());
+                    let mut wide = track.pan.is_some();
+                    let mut files = BTreeMap::new();
+                    for c in &track.clips {
+                        wide |= c.right.is_some();
+                        for (media, sha256) in c.files() {
+                            if !files.contains_key(media) {
+                                let two = doc.is_wide(project, pool, media, sha256)?;
+                                files.insert(media, two);
+                            }
+                        }
+                    }
+                    wide |= files.values().any(|w| *w);
+                    if mono || !wide || track.clips.iter().any(|c| c.props.channel.is_some()) {
+                        return Err(format!("{} is already mono", track.name).into());
+                    }
+                    let sends = &track.routing.sends;
+                    if track.balance != 0. && sends.iter().any(|s| !s.pre_fader && s.pan.is_some())
+                    {
+                        return Err(format!(
+                            "{} has a send with its own pan, which the balance does not reach. Center the balance first.",
+                            track.name
+                        )
+                        .into());
+                    }
+                    // A mono strip hears one side of each plug-in.
+                    for sound in track.inserts.iter().filter_map(|i| i.impulse.as_ref()) {
+                        let hash = sound.sha256.as_deref();
+                        if doc.is_wide(project, pool, &sound.media, hash)? {
+                            return Err(format!(
+                                "{} runs through a stereo impulse response, which a mono track cannot use. Remove it first.",
+                                track.name
+                            )
+                            .into());
+                        }
+                    }
+                    one_sided(track, &files)
+                };
+                let name = made[0].name.trim_end_matches(" · L").to_owned();
+                for (t, side) in made.iter_mut().zip(["L", "R"]) {
+                    t.name = free_name(&format!("{name}.{side}"), &mut names);
+                    t.take = None;
+                    t.origin = None;
+                }
+                anchors.extend([sides.last().copied().unwrap_or(i); 2]);
+                doc.tracks.extend(made);
+                done.extend(sides);
+            }
+            let mut made = doc.tracks.split_off(count);
+            doc.renew_groups(made.iter_mut().flat_map(|t| &mut t.clips))?;
+            doc.tracks.append(&mut made);
+            let new = doc.weave(count, &anchors);
+            doc.check_mix()?;
+            Ok(new)
+        })
+    }
+}
+
+/// Both sides of a stereo track as mono tracks. Without plug-ins they sum to
+/// the same sound. Plug-ins become their mono versions.
+fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>) -> [Track; 2] {
+    [0u8, 1].map(|side| {
+        let right = side == 1;
+        let own = if right { 1. } else { -1. };
+        let pick = |pan: Pan| Pan {
+            left: if right {
+                pan.right.unwrap_or(own)
+            } else {
+                pan.left
+            },
+            right: None,
+            ..pan
+        };
+        let hard = Pan {
+            left: own,
+            right: None,
+            center: -3.,
+        };
+        let points = |points: &[PanPoint]| {
+            let one = |p: &PanPoint| PanPoint {
+                left: if right {
+                    p.right.unwrap_or(own)
+                } else {
+                    p.left
+                },
+                right: None,
+                ..*p
+            };
+            points.iter().map(one).collect::<Arc<[_]>>()
+        };
+        let mut out = track.clone();
+        for clip in &mut out.clips {
+            let halves = clip.halves();
+            *clip = halves[usize::from(side)].clone();
+            let wide = files.get(clip.media.as_path()).copied();
+            clip.props.channel = wide.unwrap_or(true).then_some(side);
+        }
+        out.gain *= if right {
+            1. + track.balance.min(0.)
+        } else {
+            1. - track.balance.max(0.)
+        };
+        out.balance = 0.;
+        out.pan = Some(track.pan.map_or(hard, pick));
+        out.pan_points = points(&track.pan_points);
+        for send in &mut out.routing.sends {
+            // It never took the right side. Keep its slot.
+            if right && send.pan.is_some_and(|p| p.right.is_none()) {
+                send.gain = 0.;
+                send.gain_points = Default::default();
+            }
+            send.pan_points = points(&send.pan_points);
+            // Without a pan it leaves ahead of the pan of the track.
+            let ahead = send.pre_fader.then_some(hard);
+            send.pan = send.pan.map(pick).or(ahead);
+        }
+        out
+    })
+}
+
+pub(super) fn free_name(name: &str, names: &mut BTreeSet<String>) -> String {
+    let more = (2..).map(|n| format!("{name} {n}"));
+    let mut all = std::iter::once(name.to_owned()).chain(more);
+    let free = all.find(|n| !names.contains(n)).unwrap_or_default();
+    names.insert(free.clone());
+    free
+}
+/// "Bass" becomes "Bass.dup1", and the sides of a pair stay recognizable.
+fn copy_name(name: &str, names: &mut BTreeSet<String>) -> String {
+    let side = [" · L", " · R"].into_iter().find(|s| name.ends_with(s));
+    let side = side.unwrap_or_default();
+    let stem = name.strip_suffix(side).unwrap_or(name);
+    let stem = match stem.rsplit_once(".dup") {
+        Some((stem, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => stem,
+        _ => stem,
+    };
+    let mut all = (1..).map(|n| format!("{stem}.dup{n}{side}"));
+    let free = all.find(|n| !names.contains(n)).unwrap_or_default();
+    names.insert(free.clone());
+    free
+}
