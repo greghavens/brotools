@@ -118,9 +118,9 @@ def samples(x):
     return {low} if x-low < 0.5-1e-6 else {low+1} if x-low > 0.5+1e-6 else {low, low+1}
 
 
-def nearest(edges, where):
-    """The one clip a fade anchors to: closest edge, then earliest, then first."""
-    near = [(abs(e-at), e, n) for at in samples(where) for n, e in enumerate(edges) if abs(e-at) <= 2]
+def nearest(edges, at):
+    """The one clip a fade at this sample anchors to: closest edge, then earliest, then first."""
+    near = [(abs(e-at), e, n) for n, e in enumerate(edges) if abs(e-at) <= 2]
     return min(near)[2] if near else None
 
 
@@ -254,31 +254,41 @@ def main(source, folder, recordings):
                 assert media.setdefault(src, c["media"]) == c["media"], "media identity"
                 count["clips"] += 1
                 count["muted"] += muted
-            for where, kind, before, length in ramps:
-                begins, ends = set(), set()
-                # Edges as placed, before any crossfade moved them.
-                opening = nearest([c["start"] + h for c, (h, _) in zip(native["clips"], edits)], where)
-                closing = nearest([c["start"] + c["frames"] - t for c, (_, t) in zip(native["clips"], edits)], where)
-                for n, c in enumerate(native["clips"]):
+            # Edges as placed, before any crossfade moved them.
+            starts = [c["start"] + h for c, (h, _) in zip(native["clips"], edits)]
+            stops = [c["start"] + c["frames"] - t for c, (_, t) in zip(native["clips"], edits)]
+
+            def found(at, kind, before, length):
+                """Clips carrying this fade if it was anchored to sample `at`."""
+                begins, ends = {}, {}
+                n = nearest(starts, at) if kind in (1, 3) else None
+                if n is not None:
+                    c = native["clips"][n]
                     f = c.get("fades") or {}
-                    # The envelope must sit where the source document puts it.
                     # Playback anchors ramps to source frames, so use those.
                     left = c["start"] + f.get("first", c["offset"]) - c["offset"]
+                    if f.get("fade_in") == length and (left+before == at if kind == 1 else abs(left-at+before) <= 2):
+                        begins[n] = left
+                n = nearest(stops, at) if kind in (1, 2) else None
+                if n is not None:
+                    c = native["clips"][n]
+                    f = c.get("fades") or {}
                     right = c["start"] + f.get("end", c["offset"] + c["frames"]) - c["offset"]
-                    first = where - before
-                    # A crossfade half counts only on its exact sample.
-                    spots = samples(where)
-                    if kind in (1, 3) and n == opening and f.get("fade_in") == length \
-                            and (left + before in spots if kind == 1 else abs(left-first) <= 2.5):
-                        begins.add(n)
-                        if kind == 1:
-                            crossed.setdefault((where, before), set()).add(left)
-                    if kind in (1, 2) and n == closing and f.get("fade_out") == length \
-                            and (right - length + before in spots if kind == 1 else abs(right-first-length) <= 2.5):
-                        ends.add(n)
-                        if kind == 1:
-                            crossed.setdefault((where, before), set()).add(right - length)
-                good = {1: begins and ends and len(begins | ends) > 1, 2: ends, 3: begins}[kind]
+                    if f.get("fade_out") == length \
+                            and (right-length+before == at if kind == 1 else abs(right-length+before-at) <= 2):
+                        ends[n] = right - length
+                return begins, ends
+
+            def complete(kind, begins, ends):
+                return {1: begins and ends and len(begins | ends) > 1, 2: ends, 3: begins}[kind]
+
+            for where, kind, before, length in ramps:
+                # Every part of a fade has to agree on one rounded anchor.
+                options = [found(at, kind, before, length) for at in sorted(samples(where))]
+                begins, ends = next((o for o in options if complete(kind, *o)), options[-1])
+                good = complete(kind, begins, ends)
+                if kind == 1:
+                    crossed.setdefault((where, before), set()).update([*begins.values(), *ends.values()])
                 reported = [w for w in refusals if (w["track"], w["channel"], w["fade"], w["length"])
                             == (s.text(lists[channel][0])[0], side, {1: "cross", 2: "out", 3: "in"}[kind], length)
                             and abs(w["at"]-where) <= 0.5001]
@@ -300,7 +310,7 @@ def main(source, folder, recordings):
                 count["fades"] += not reported
                 count["fades_reported"] += bool(reported)
             for spots in crossed.values():
-                assert len(spots) == 1, "crossfade halves cover different samples"
+                assert len(spots) <= 1, "crossfade halves cover different samples"
             # Only an applied crossfade may move an edge.
             for c, (head, tail), (left, right), known in zip(native["clips"], edits, ramped, explained):
                 f = c.get("fades")
