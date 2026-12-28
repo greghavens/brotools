@@ -488,6 +488,15 @@ impl Studio {
                     .collect::<Result<Vec<_>>>()?,
             );
         }
+        let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
+        if !same {
+            // Lights and heights belong to tracks that may have moved.
+            self.meters.clear();
+            self.heights.clear();
+        }
+        self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
+        self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
         self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
@@ -542,6 +551,7 @@ impl Studio {
                 self.status = status.into();
             }
             Action::Open(p) => {
+                self.meters.clear();
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
@@ -837,11 +847,12 @@ impl Studio {
                 let span = self.span.clone().ok_or("select a range first")?;
                 let range = span.range();
                 let audio = clipboard::Audio::range(doc, &span)?;
+                let upper = doc.linked(span.tracks()).first().copied();
                 if cut {
                     self.run(Action::ClearRange)?;
                     self.span = None;
                     self.cursor = range.start;
-                    self.paste_target = Some(*span.tracks().start());
+                    self.paste_target = upper;
                 }
                 self.clipboard = Some(audio);
                 self.status = if cut { "Cut range" } else { "Copied range" }.into();
@@ -872,9 +883,14 @@ impl Studio {
                     _ => self.clipboard.as_ref(),
                 };
                 if let Some(audio) = held.filter(|a| a.is_range()) {
+                    // Instruments and auxiliaries above it hold no audio.
+                    let upper = |span: &tools::Span| {
+                        let audio = before.linked(span.tracks());
+                        audio.first().map_or(*span.tracks().start(), |i| *i)
+                    };
                     let (track, at) = match &self.span {
-                        Some(span) if again => (*span.tracks().start(), span.range().end),
-                        Some(span) => (*span.tracks().start(), span.range().start),
+                        Some(span) if again => (upper(span), span.range().end),
+                        Some(span) => (upper(span), span.range().start),
                         None => {
                             let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
                             (chosen.ok_or("click the target lane first")?, self.cursor)
@@ -1356,7 +1372,6 @@ impl Studio {
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
-        let mut mix_changed = false;
         let mut open_tempo = false;
         let p = ui.painter();
         let mut divisions = Vec::new();
@@ -1504,11 +1519,13 @@ impl Studio {
         // The columns are named beside the lowest ruler.
         let base = lane(n.max(1) - 1);
         let mut column = base.left() + head;
-        for (on, name, wide) in [
-            (self.show.io, "I / O", 85.),
-            (self.show.sends, "SENDS A-E", 75.),
-            (self.show.inserts, "INSERTS A-E", 75.),
-        ] {
+        let columns = self
+            .show
+            .racks()
+            .into_iter()
+            .map(|(on, name)| (on, name, 75.));
+        let columns = columns.chain([(self.show.io, "I / O", 85.)]);
+        for (on, name, wide) in columns.rev() {
             if on {
                 column -= wide;
                 p.text(
@@ -1579,8 +1596,6 @@ impl Studio {
         let mut spot = None;
         let (pointer, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
         let mut under = None;
-        let mut previous = None;
-        let mut inserts_changed = false;
         let mut asked = None;
         let buses = doc
             .tracks
@@ -1669,31 +1684,8 @@ impl Studio {
                             self.heights.insert(i, *size);
                         }
                     }
-                    match ask {
-                        Some(tracks::Ask::Mix(next)) => {
-                            let track = &doc.tracks[i];
-                            let rack = next.inserts != track.inserts;
-                            if self.mix_before.is_none() && previous.is_none() {
-                                previous = Some(doc.clone());
-                            }
-                            doc.tracks[i] = *next;
-                            self.recovery.changed();
-                            mix_changed = true;
-                            inserts_changed |= rack;
-                        }
-                        Some(tracks::Ask::Solo) => {
-                            self.solo = (self.solo != Some(i)).then_some(i);
-                            mix_changed = true;
-                        }
-                        Some(tracks::Ask::High(size)) => {
-                            self.heights.insert(i, size);
-                        }
-                        Some(tracks::Ask::Every(size)) => {
-                            self.heights = (0..doc.tracks.len()).map(|n| (n, size)).collect();
-                        }
-                        Some(tracks::Ask::Pick) => self.paste_target = Some(i),
-                        Some(ask) => asked = Some((i, ask)),
-                        None => {}
+                    if let Some(ask) = ask {
+                        asked = Some((i, ask));
                     }
                     if pointer.is_some_and(|p| row.y_range().contains(p.y)) {
                         under = Some(i);
@@ -2047,46 +2039,10 @@ impl Studio {
             });
         }
         if let Some((i, ask)) = asked {
-            match ask {
-                tracks::Ask::Do(Action::DuplicateTake(_)) => {
-                    action = Some(Action::DuplicateTake(i));
-                }
-                tracks::Ask::Do(Action::ChooseTake(_)) => action = Some(Action::ChooseTake(i)),
-                tracks::Ask::Do(Action::CompTake(_)) => action = Some(Action::CompTake(i)),
-                tracks::Ask::Do(other) => action = Some(other),
-                tracks::Ask::Rack(slot) => self.open_rack_at(i, slot),
-                tracks::Ask::Routes => self.open_routes(),
-                tracks::Ask::Wire(wire) => {
-                    if let Err(e) = self.rewire(wire.on(i)) {
-                        self.status = format!("Error · {e}");
-                    }
-                }
-                tracks::Ask::Roll => {
-                    let track = self.doc.as_ref().and_then(|d| d.tracks.get(i));
-                    if let Some(m) = track.and_then(|t| t.midi.as_ref()) {
-                        self.roll = Some(notes::Roll::new(i, m.ppq));
-                        self.selection = None;
-                    }
-                }
-                tracks::Ask::Curve => {
-                    if let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) {
-                        self.gain_editor = Some(automation::GainEditor::new(i, &track.gain_points));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(before) = previous {
-            self.mix_before = Some(before);
+            self.answer(i, ask);
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             self.commit_pending_mix();
-        }
-        if inserts_changed {
-            self.update_inserts();
-        }
-        if mix_changed {
-            self.mix();
         }
         if let Some(a) = action {
             self.action(a);
@@ -2432,7 +2388,7 @@ impl eframe::App for Studio {
                 .show(ctx, |ui| self.toolbar(ui));
         }
         self.messages(ctx);
-        if self.view == mix::View::Edit && self.doc.is_some() {
+        if self.doc.is_some() {
             let list = egui::Frame::new().fill(skin::LIST);
             if self.show.tracks {
                 egui::SidePanel::left("track list")
@@ -2441,7 +2397,7 @@ impl eframe::App for Studio {
                     .width_range(70.0..=400.)
                     .show(ctx, |ui| self.track_list(ui));
             }
-            if self.show.clips {
+            if self.show.clips && self.view == mix::View::Edit {
                 egui::SidePanel::right("clip list")
                     .frame(list)
                     .default_width(150.)
