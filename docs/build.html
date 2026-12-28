@@ -5,82 +5,41 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Building from source · Bro Tools</title>
   <meta name="description" content="Only needed for development.">
-  <meta name="theme-color" content="#0c0f14">
-  <meta property="og:title" content="Building from source · Bro Tools">
-  <meta property="og:description" content="Only needed for development.">
-  <meta property="og:type" content="website">
-  <meta property="og:url" content="https://greghavens.github.io/brotools/build.html">
-  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
-  <meta name="twitter:card" content="summary_large_image">
-  <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="icon" href="icon.png" type="image/png" sizes="64x64">
-  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css?v=14f3dbd5">
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
   <header class="top">
-    <div class="top-in">
-      <a class="brand" href="./"><img src="icon.svg" alt="" width="30" height="30">Bro Tools</a>
-      <nav aria-label="Site"><a href="getting-started.html" aria-current="true">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
-    </div>
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
   </header>
   <div class="docs">
     <nav class="side" aria-label="Documentation">
-      <p>Learn</p>
       <a href="getting-started.html">Getting started</a>
       <a href="recording.html">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html">Mixing</a>
       <a href="midi.html">MIDI</a>
-      <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html">Projects and backups</a>
-      <p>Advanced</p>
       <a href="command-line.html">Command line</a>
       <a href="build.html" aria-current="page">Building from source</a>
     </nav>
-    <details class="menu">
-      <summary>Building from source</summary>
-      <nav aria-label="Documentation">
-        <a href="getting-started.html">Getting started</a>
-        <a href="recording.html">Recording</a>
-        <a href="editing.html">Editing</a>
-        <a href="mixing.html">Mixing</a>
-        <a href="midi.html">MIDI</a>
-        <a href="open.html">Opening sessions</a>
-        <a href="projects.html">Projects and backups</a>
-        <a href="command-line.html">Command line</a>
-        <a href="build.html" aria-current="page">Building from source</a>
-      </nav>
-    </details>
-    <main class="doc" id="main">
+    <main>
 <h1>Building from source</h1>
 <p class="lead">Only needed for development.</p>
 <h2 id="get-the-source">Get the source</h2>
-<pre tabindex="0"><code>git clone https://github.com/greghavens/brotools.git
+<pre><code>git clone https://github.com/greghavens/brotools.git
 cd brotools</code></pre>
 <h2 id="build-and-run">Build and run</h2>
 <p>Use Rust 1.94 or newer, Cargo and a native linker. On Linux install the distribution's ALSA development files and pkg-config. A working OpenGL display and a desktop portal for file selection are required on Linux.</p>
-<pre tabindex="0"><code>cargo build --release --locked
+<pre><code>cargo build --release --locked
 cargo run --release --locked</code></pre>
 <p>The native executable is <code>target/release/brotools</code> or <code>target\release\brotools.exe</code> on Windows.</p>
 <h2 id="mac-app">Mac app</h2>
 <p>Run <code>packaging/macos/bundle.sh</code> on a Mac to produce <code>Bro Tools.app</code>.</p>
-<nav class="next" aria-label="More documentation"><a rel="prev" href="command-line.html"><span>Previous</span>Command line</a></nav>
     </main>
-    <nav class="toc" aria-label="On this page">
-      <p>On this page</p>
-      <a href="#get-the-source">Get the source</a>
-      <a href="#build-and-run">Build and run</a>
-      <a href="#mac-app">Mac app</a>
-    </nav>
   </div>
-  <footer class="foot">
-    <div class="wrap">
-      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
-      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
-    </div>
-  </footer>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
 </body>
 </html>

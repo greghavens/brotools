@@ -5,82 +5,37 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Projects and backups · Bro Tools</title>
   <meta name="description" content="Keep your work safe and portable.">
-  <meta name="theme-color" content="#0c0f14">
-  <meta property="og:title" content="Projects and backups · Bro Tools">
-  <meta property="og:description" content="Keep your work safe and portable.">
-  <meta property="og:type" content="website">
-  <meta property="og:url" content="https://greghavens.github.io/brotools/projects.html">
-  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
-  <meta name="twitter:card" content="summary_large_image">
-  <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="icon" href="icon.png" type="image/png" sizes="64x64">
-  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css?v=14f3dbd5">
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
   <header class="top">
-    <div class="top-in">
-      <a class="brand" href="./"><img src="icon.svg" alt="" width="30" height="30">Bro Tools</a>
-      <nav aria-label="Site"><a href="getting-started.html" aria-current="true">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
-    </div>
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
   </header>
   <div class="docs">
     <nav class="side" aria-label="Documentation">
-      <p>Learn</p>
       <a href="getting-started.html">Getting started</a>
       <a href="recording.html">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html">Mixing</a>
       <a href="midi.html">MIDI</a>
-      <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html" aria-current="page">Projects and backups</a>
-      <p>Advanced</p>
       <a href="command-line.html">Command line</a>
       <a href="build.html">Building from source</a>
     </nav>
-    <details class="menu">
-      <summary>Projects and backups</summary>
-      <nav aria-label="Documentation">
-        <a href="getting-started.html">Getting started</a>
-        <a href="recording.html">Recording</a>
-        <a href="editing.html">Editing</a>
-        <a href="mixing.html">Mixing</a>
-        <a href="midi.html">MIDI</a>
-        <a href="open.html">Opening sessions</a>
-        <a href="projects.html" aria-current="page">Projects and backups</a>
-        <a href="command-line.html">Command line</a>
-        <a href="build.html">Building from source</a>
-      </nav>
-    </details>
-    <main class="doc" id="main">
+    <main>
 <h1>Projects and backups</h1>
 <p class="lead">Keep your work safe and portable.</p>
 <h2 id="portable-copies-and-offline-recordings">Portable copies and offline recordings</h2>
-<p>Choose <strong>Media → Collect current project</strong> for a new portable folder with full WAV originals and a snapshot of current edits. <strong>Media → Relink an offline session</strong> works even if the project cannot open.</p>
-<p>Point it at one directory containing the original WAVs, including renamed files. Recovery requires exact file hashes for missing files.</p>
-<p>The source remains untouched. Wait for the completion message, then open the new Session.brotools. Media.json records the mapping and can include private paths.</p>
-<pre tabindex="0"><code>brotools collect Song.brotools Portable
+<p>Choose <strong>Media → Collect current project</strong> for a new portable folder with full WAV originals and a snapshot of current edits. <strong>Media → Relink an offline session</strong> works even if the project cannot open. Point it at one directory containing the original WAVs, including renamed files. Recovery requires exact file hashes for missing files. The source remains untouched. Wait for the completion message, then open the new Session.brotools. Media.json records the mapping and can include private paths.</p>
+<pre><code>brotools collect Song.brotools Portable
 brotools relink Portable/Session.brotools RestoredAudio Recovered</code></pre>
 <h2 id="recover-unsaved-edits">Recover unsaved edits</h2>
-<p>The desktop schedules an automatic copy three seconds after the first change in each batch. On restart use <strong>Media → Recover autosave…</strong> and save the recovered document under a new name.</p>
-<p>Snapshots reference original recordings. They exclude the undo stack, uncommitted dialog edits and in-progress takes. Keep your own media backups.</p>
-<p>Save or explicit discard retires the active window's copy.</p>
-<p>Older crash copies stay until you remove them. Find them under Brotools/Recovery in XDG_STATE_HOME (default ~/.local/state), macOS ~/Library/Application Support or Windows LOCALAPPDATA.</p>
-<nav class="next" aria-label="More documentation"><a rel="prev" href="open.html"><span>Previous</span>Opening sessions</a><a rel="next" href="command-line.html"><span>Next</span>Command line</a></nav>
+<p>The desktop schedules an automatic copy three seconds after the first change in each batch. On restart use <strong>Media → Recover autosave…</strong> and save the recovered document under a new name. Snapshots reference original recordings. They exclude the undo stack, uncommitted dialog edits and in-progress takes. Keep your own media backups. Save or explicit discard retires the active window's copy. Older crash copies stay until you remove them. Find them under Brotools/Recovery in XDG_STATE_HOME (default ~/.local/state), macOS ~/Library/Application Support or Windows LOCALAPPDATA.</p>
     </main>
-    <nav class="toc" aria-label="On this page">
-      <p>On this page</p>
-      <a href="#portable-copies-and-offline-recordings">Portable copies and offline recordings</a>
-      <a href="#recover-unsaved-edits">Recover unsaved edits</a>
-    </nav>
   </div>
-  <footer class="foot">
-    <div class="wrap">
-      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
-      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
-    </div>
-  </footer>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
 </body>
 </html>

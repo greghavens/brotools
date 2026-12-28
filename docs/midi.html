@@ -5,87 +5,39 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MIDI · Bro Tools</title>
   <meta name="description" content="Notes, sounds and tempo.">
-  <meta name="theme-color" content="#0c0f14">
-  <meta property="og:title" content="MIDI · Bro Tools">
-  <meta property="og:description" content="Notes, sounds and tempo.">
-  <meta property="og:type" content="website">
-  <meta property="og:url" content="https://greghavens.github.io/brotools/midi.html">
-  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
-  <meta name="twitter:card" content="summary_large_image">
-  <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="icon" href="icon.png" type="image/png" sizes="64x64">
-  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css?v=14f3dbd5">
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
   <header class="top">
-    <div class="top-in">
-      <a class="brand" href="./"><img src="icon.svg" alt="" width="30" height="30">Bro Tools</a>
-      <nav aria-label="Site"><a href="getting-started.html" aria-current="true">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
-    </div>
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
   </header>
   <div class="docs">
     <nav class="side" aria-label="Documentation">
-      <p>Learn</p>
       <a href="getting-started.html">Getting started</a>
       <a href="recording.html">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html">Mixing</a>
       <a href="midi.html" aria-current="page">MIDI</a>
-      <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html">Projects and backups</a>
-      <p>Advanced</p>
       <a href="command-line.html">Command line</a>
       <a href="build.html">Building from source</a>
     </nav>
-    <details class="menu">
-      <summary>MIDI</summary>
-      <nav aria-label="Documentation">
-        <a href="getting-started.html">Getting started</a>
-        <a href="recording.html">Recording</a>
-        <a href="editing.html">Editing</a>
-        <a href="mixing.html">Mixing</a>
-        <a href="midi.html" aria-current="page">MIDI</a>
-        <a href="open.html">Opening sessions</a>
-        <a href="projects.html">Projects and backups</a>
-        <a href="command-line.html">Command line</a>
-        <a href="build.html">Building from source</a>
-      </nav>
-    </details>
-    <main class="doc" id="main">
+    <main>
 <h1>MIDI</h1>
 <p class="lead">Notes, sounds and tempo.</p>
 <h2 id="midi-sequence-editing">MIDI sequence editing</h2>
-<p>Open <strong>MIDI</strong> to import a Standard MIDI File into an audio project or create a new instrument track.</p>
-<figure class="shot"><img src="img/piano-roll-2000.webp" srcset="img/piano-roll-1000.webp 1000w, img/piano-roll-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2306" height="1236" alt="The piano roll with a synth part drawn across three octaves." loading="lazy"></figure>
-<p>Only one file clock can be imported per project.</p>
-<p>Click <strong>Piano roll</strong> on a MIDI track. Select a note or an empty grid cell, set channel, key, velocity, start and length in ticks, then apply or insert. Use Done or <kbd>Escape</kbd> to return to the timeline.</p>
-<p>The editor snaps new starts to sixteenths and allows exact tick entry. Save your project to keep both MIDI and audio.</p>
-<p>Choose <strong>MIDI → Instrument sound…</strong> for sine, triangle, square or saw waves, tuning and amplitude envelope settings per MIDI track. The native synth responds to velocity and sustain.</p>
-<p>Exporting MIDI retains the other event data. Use audio prints for the original instrument sound.</p>
-<pre tabindex="0"><code>brotools import-midi Song.brotools Song.mid 96000
+<p>Open <strong>MIDI</strong> to import a Standard MIDI File into an audio project or create a new instrument track. Only one file clock can be imported per project. Click <strong>Piano roll</strong> on a MIDI track. Select a note or an empty grid cell, set channel, key, velocity, start and length in ticks, then apply or insert. Use Done or Escape to return to the timeline. The editor snaps new starts to sixteenths and allows exact tick entry. Save your project to keep both MIDI and audio. Choose <strong>MIDI → Instrument sound…</strong> for sine, triangle, square or saw waves, tuning and amplitude envelope settings per MIDI track. The native synth responds to velocity and sustain. Exporting MIDI retains the other event data. Use audio prints for the original instrument sound.</p>
+<pre><code>brotools import-midi Song.brotools Song.mid 96000
 brotools export-midi Song.brotools Revised.mid</code></pre>
 <p>Opening a .mid file on its own creates a 48 kHz project. Use import-midi to choose a sample rate. Both routes embed events in the project.</p>
 <h2 id="tempo-changes">Tempo changes</h2>
-<p>Choose <strong>MIDI → Edit tempo map…</strong> in a session with a MIDI track. Use <strong>Cursor</strong> for the nearest tick, enter a tempo in beats per minute and apply. Click a listed event to replace or remove it.</p>
-<p>Every MIDI track and the musical audio grid follow the shared tempo. The editor preserves sample-based audio placement and memory locations.</p>
-<p>Undo and redo restore the clock with the other edits. Export MIDI to retain the changes in a Standard MIDI File.</p>
+<p>Choose <strong>MIDI → Edit tempo map…</strong> in a session with a MIDI track. Use <strong>Cursor</strong> for the nearest tick, enter a tempo in beats per minute and apply. Click a listed event to replace or remove it. Every MIDI track and the musical audio grid follow the shared tempo. The editor preserves sample-based audio placement and memory locations. Undo and redo restore the clock with the other edits. Export MIDI to retain the changes in a Standard MIDI File.</p>
 <p>Native clipboard shortcuts use the operating system clipboard events. Copy and cut publish the text “Bro Tools timeline clip”. Bro Tools holds the actual references in the open editor. Use the edit menu to paste after clearing the system clipboard.</p>
-<nav class="next" aria-label="More documentation"><a rel="prev" href="mixing.html"><span>Previous</span>Mixing</a><a rel="next" href="open.html"><span>Next</span>Opening sessions</a></nav>
     </main>
-    <nav class="toc" aria-label="On this page">
-      <p>On this page</p>
-      <a href="#midi-sequence-editing">MIDI sequence editing</a>
-      <a href="#tempo-changes">Tempo changes</a>
-    </nav>
   </div>
-  <footer class="foot">
-    <div class="wrap">
-      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
-      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
-    </div>
-  </footer>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
 </body>
 </html>
