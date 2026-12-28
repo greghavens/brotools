@@ -226,11 +226,14 @@ fn follow(old: &Session, new: &Session, (t, c): (usize, usize)) -> Option<(usize
             && o.start < was.start + was.frames
             && was.start < o.start + o.frames
     };
+    // Other clips can hold the same audio at the same place.
+    let others = || before.iter().enumerate().filter(|(j, _)| *j != c);
+    let unclear = others().any(|(_, o)| part(o) && !after.contains(o));
     let rows = after.iter().enumerate();
     let same = rows.clone().filter(|(_, o)| *o == was);
     let same = same.min_by_key(|(j, _)| j.abs_diff(c));
     let rest = || {
-        rows.filter(|(_, o)| part(o))
+        rows.filter(|(_, o)| part(o) && !unclear && !others().any(|(_, b)| b == *o))
             .min_by_key(|(_, o)| (o.start != was.start, o.start))
     };
     same.or_else(rest).map(|(j, _)| (t, j))
@@ -245,6 +248,28 @@ pub(super) fn top(clips: &[Clip], at: u64) -> Option<usize> {
         .map(|(j, _)| j)
 }
 
+/// Whether a range holds audio that an edit of these clips left as it was.
+fn untouched(old: &Session, new: &Session, own: &Clips, span: &tools::Span) -> bool {
+    let range = span.range();
+    span.tracks().any(|t| {
+        let Some((old, new)) = old.tracks.get(t).zip(new.tracks.get(t)) else {
+            return false;
+        };
+        let inside = |c: &&Clip| c.start < range.end && range.start < c.start + c.frames;
+        new.clips.iter().filter(inside).any(|clip| {
+            let mut rows = old.clips.iter().enumerate();
+            rows.any(|(c, was)| was == clip && !own.contains(&(t, c)))
+        })
+    })
+}
+/// The first clip that an edit added to these tracks.
+fn added(old: &Session, new: &Session, tracks: &BTreeSet<usize>) -> Option<(usize, usize)> {
+    tracks.iter().find_map(|&t| {
+        let (old, new) = (old.tracks.get(t)?, new.tracks.get(t)?);
+        let fresh = |c: &Clip| !old.clips.contains(c);
+        Some((t, new.clips.iter().position(fresh)?))
+    })
+}
 /// Whether other clips play inside the range of the selected ones.
 fn strangers(doc: &Session, area: &Area) -> bool {
     area.tracks.iter().any(|&t| {
@@ -402,6 +427,7 @@ impl Studio {
             return Ok(());
         }
         let area = self.area().ok();
+        let ranged = self.ranged();
         let (span, selection) = (self.span.clone(), self.selection);
         let target = self.paste_target;
         if let Err(e) = self.refresh(next, self.path.clone(), pool) {
@@ -412,10 +438,23 @@ impl Studio {
             return Err(e);
         }
         self.paste_target = target;
+        // A range the user drew stays one. Clips can lie among others, which a
+        // range around them would take in.
+        let drawn = ranged && !matches!(command, Command::Snap(_) | Command::Quantize);
         match (done.range, area) {
             (Some(range), Some(mut area)) => {
                 area.range = range;
-                self.span = area.span();
+                let doc = self.doc.as_ref().ok_or("open a session")?;
+                let span = area.span();
+                let mixed = |s: &tools::Span| untouched(&before, doc, &area.clips, s);
+                if !drawn && span.as_ref().is_some_and(mixed) {
+                    self.selection = match command {
+                        Command::Repeat(_) => added(&before, doc, &area.tracks),
+                        _ => selection.and_then(|one| follow(&before, doc, one)),
+                    };
+                } else {
+                    self.span = span;
+                }
             }
             _ => {
                 self.span = span;
@@ -482,9 +521,9 @@ impl Studio {
                 let area = self.area()?;
                 let rate = doc.sample_rate;
                 let ahead = self.frames_of(*ahead);
-                // Lines behind the selection can have their cut inside it.
-                let end = area.range.end.saturating_add(ahead);
-                let reach = area.range.start..end;
+                // The lines whose cuts come to lie inside the selection.
+                let later = |at: u64| at.saturating_add(ahead);
+                let reach = later(area.range.start)..later(area.range.end);
                 let lines = grid_lines(&self.score, rate, self.grid_value(), &reach)?;
                 let cuts = lines.into_iter().map(|l| l.saturating_sub(ahead));
                 let mut cuts = cuts.collect::<Vec<_>>();
@@ -876,11 +915,18 @@ impl Studio {
     }
     /// Copy the selection behind itself and select both.
     pub(super) fn duplicate_and_extend(&mut self) -> Result<()> {
-        let from = self.area()?.range.start;
+        let old = self.doc.clone().ok_or("open a session")?;
+        let (from, ranged) = (self.area()?, self.ranged());
         self.run(Action::Duplicate)?;
         let mut area = self.area()?;
-        area.range.start = from;
-        self.span = area.span();
+        area.range.start = from.range.start;
+        let span = area.span().ok_or("select a clip or a range first")?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if !ranged && untouched(&old, doc, &from.clips, &span) {
+            self.status = "Duplicated · Other clips lie between, so the copy is selected".into();
+            return Ok(());
+        }
+        self.span = Some(span);
         self.selection = None;
         Ok(())
     }
