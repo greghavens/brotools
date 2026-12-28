@@ -182,9 +182,12 @@ impl Clock {
         }
         // A corrected copy must reach the last frame, by an estimate that
         // can still shift a little.
-        let warp = self.warp().filter(Warp::plausible);
-        let last = warp.map_or(0., |w| w.origin + span as f64 * w.step);
-        Some(end.max(last.ceil() as u64) + u64::from(self.rate / 200))
+        let last = match self.warp().filter(Warp::plausible) {
+            Some(w) => (w.origin + span as f64 * w.step).ceil() as u64,
+            // Until then, allow for the most that would be corrected.
+            None => end.saturating_add(span / 500),
+        };
+        Some(end.max(last).saturating_add(u64::from(self.rate / 200)))
     }
     /// The output device failed. What it had not yet played was never heard.
     pub fn lose(&self, now: Instant) {
@@ -204,13 +207,13 @@ impl Clock {
         let mut heard = self.moved.load(Acquire);
         let lost = self.lost.load(Acquire);
         if lost != u64::MAX {
-            let ran = self
-                .output
-                .first()
-                .map_or(0, |o| self.frames(lost as i64 - o));
-            heard = heard
-                .min(self.played.load(Relaxed))
-                .min(u64::try_from(ran).unwrap_or(0));
+            let start = || Some((self.output.first()? as f64, 0.));
+            // A long take also shows how fast the converter really ran.
+            let line = self.output.line(self.rate).or_else(start);
+            let ran = line.map_or(0., |(zero, slope)| {
+                (lost as f64 - zero) / (1e9 / f64::from(self.rate) + slope)
+            });
+            heard = heard.min(self.played.load(Relaxed)).min(ran.round() as u64);
         }
         match heard {
             u64::MAX => heard,
@@ -392,6 +395,51 @@ mod tests {
         let end = clock.captured_by(28_000_000).unwrap() as f64 - 240.;
         let wanted = heard + 28e6 * fast / slow;
         assert!((end - wanted).abs() < 5., "{end} {wanted}");
+    }
+    #[test]
+    fn a_loss_is_timed_by_the_converter_that_failed() {
+        for ppm in [-200., 200.] {
+            let clock = Clock::new(48000, 0, true);
+            let real = 48000. * (1. + ppm * 1e-6);
+            let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+            // Ten minutes, and a block still queued.
+            let total = 600 * 48000u64;
+            for n in 0..=(total / 4800) {
+                let time = (n * 4800) as f64 / real;
+                clock.playing(4800, at(time), Duration::from_millis(100));
+            }
+            let end = 0.1 + total as f64 / real;
+            for (after, cut) in [(-0.05, true), (0.05, false)] {
+                clock.lost.store(u64::MAX, Release);
+                clock.lose(at(end + after));
+                assert_eq!(clock.cut(total), cut, "{ppm} ppm, {after} s");
+                let heard = total as f64 + after * real;
+                assert!((clock.span() as f64 - heard).abs() < 5., "{ppm} ppm");
+            }
+        }
+    }
+    #[test]
+    fn capture_covers_a_fit_that_arrives_after_it_ends() {
+        for ppm in [-1000., 1000.] {
+            let clock = Clock::new(48000, 0, true);
+            let real = 48000. * (1. + ppm * 1e-6);
+            let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+            for n in 0..1200u64 {
+                clock.captured(n * 480, at((n * 480) as f64 / real), Duration::ZERO);
+            }
+            let play = |n: u64| {
+                let time = (n * 4096) as f64 / 48000.;
+                clock.playing(4096, at(time), Duration::from_millis(10));
+            };
+            (0..127).for_each(play);
+            let span = 126 * 4096;
+            assert!(clock.warp().is_none());
+            let end = clock.captured_by(span).unwrap();
+            play(127);
+            let warp = clock.warp().unwrap();
+            let needed = warp.origin + span as f64 * warp.step;
+            assert!(end as f64 >= needed, "{ppm} ppm: {end} {needed}");
+        }
     }
     #[test]
     fn a_lost_output_ends_the_take_at_the_last_heard_frame() {
