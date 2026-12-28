@@ -17,6 +17,8 @@ use std::sync::{
 const MOST: usize = 8;
 /// A knob has no touch sensor. Its moves join into one edit until it rests.
 const REST: Duration = Duration::from_millis(600);
+/// How far a tap on a winding button goes, in seconds.
+const TAP: f64 = 0.5;
 /// Without an answer from the session for this long, the last state is shown.
 const PATIENCE: Duration = Duration::from_millis(500);
 
@@ -122,8 +124,17 @@ struct Desk {
     worker: std::result::Result<Worker, String>,
 }
 impl Desk {
-    fn new(profile: String, main: u8, pairs: Vec<Pair>, ctx: &egui::Context) -> Self {
-        let worker = connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string());
+    fn new(
+        profile: String,
+        main: u8,
+        pairs: Vec<Pair>,
+        others: &[Desk],
+        ctx: &egui::Context,
+    ) -> Self {
+        let worker = match clash(&pairs, others) {
+            Some(e) => Err(e),
+            None => connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string()),
+        };
         Self {
             profile,
             main,
@@ -203,7 +214,7 @@ impl Panel {
 pub(super) struct Surfaces {
     desks: Vec<Desk>,
     /// A number for every track that stays with it while the session is open.
-    ids: Vec<u64>,
+    pub(super) ids: Vec<u64>,
     next: u64,
     held: Vec<(usize, Target)>,
     /// When a knob without a touch sensor last turned.
@@ -254,10 +265,11 @@ impl Surfaces {
             return;
         };
         let read = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
-        self.desks = understood(&read)
-            .into_iter()
-            .map(|(profile, main, pairs)| Desk::new(profile, main, pairs, ctx))
-            .collect();
+        self.desks.clear();
+        for (profile, main, pairs) in understood(&read) {
+            let desk = Desk::new(profile, main, pairs, &self.desks, ctx);
+            self.desks.push(desk);
+        }
     }
     fn save(&self) -> Result<()> {
         let file = Self::file()?;
@@ -303,7 +315,6 @@ impl Studio {
         if self.surfaces.desks.is_empty() {
             return false;
         }
-        let recording = self.recording.is_some();
         let mut stop = false;
         let mut heard = Vec::new();
         for (n, desk) in self.surfaces.desks.iter_mut().enumerate() {
@@ -312,6 +323,8 @@ impl Studio {
             }
         }
         for (desk, event) in heard {
+            // An event of this same batch may have started the recording.
+            let recording = self.recording.is_some();
             if let Event::Button { button, down: true } = event
                 && recording
             {
@@ -319,12 +332,15 @@ impl Studio {
             }
             self.heed(desk, event, free && !recording);
         }
-        self.wind(ctx, free && !recording);
+        self.wind(ctx, free && self.recording.is_none());
         if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
             self.commit_pending_mix();
         }
-        if self.surfaces.turned.is_some() {
-            ctx.request_repaint_after(REST);
+        if let Some(turned) = self.surfaces.turned {
+            match REST.saturating_sub(turned.elapsed()) {
+                Duration::ZERO => self.surfaces.turned = None,
+                left => ctx.request_repaint_after(left),
+            }
         }
         let state = Arc::new(self.shown());
         for desk in &self.surfaces.desks {
@@ -369,6 +385,10 @@ impl Studio {
             {
                 if down {
                     self.surfaces.winding = Some((desk, button, Instant::now()));
+                    // A tap can be over before the next look at the clock.
+                    if free {
+                        self.nudge(if button == Button::Rewind { -TAP } else { TAP });
+                    }
                 } else if self
                     .surfaces
                     .winding
@@ -394,11 +414,11 @@ impl Studio {
             } => self.turn(id, |t| t.gain = mix::gain_at(position)),
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
-                self.turn(track, |t| place(t, |at| at + ticks as f32 * 0.02));
+                self.turn(track, |t| shift(t, ticks as f32 * 0.02));
             }
             Event::PanTo { track, at } => {
                 self.surfaces.turned = Some(Instant::now());
-                self.turn(track, |t| place(t, |_| at));
+                self.pan_to(track, at);
             }
             Event::Strip { track, key } => self.strip(track, key),
             Event::Set { track, key, on } => {
@@ -439,6 +459,17 @@ impl Studio {
             self.answer(i, tracks::Ask::Mix(Box::new(next)));
         }
     }
+    /// Puts the middle of a strip at a place. The sides stay as far apart as
+    /// they were before the move, or as far as there is room.
+    fn pan_to(&mut self, id: u64, at: f32) {
+        let Some(i) = self.surfaces.track(id) else {
+            return;
+        };
+        let doc = self.mix_before.as_ref().or(self.doc.as_ref());
+        let pan = doc.and_then(|d| d.tracks.get(i)?.pan);
+        let apart = pan.and_then(|p| Some((p.right? - p.left) / 2.));
+        self.turn(id, |t| place(t, at, apart.unwrap_or(0.)));
+    }
     fn strip(&mut self, id: u64, key: StripKey) {
         let Some(i) = self.surfaces.track(id) else {
             return;
@@ -450,14 +481,7 @@ impl Studio {
                 self.pick(i);
                 self.reveal = Some(i);
             }
-            StripKey::Pot => self.turn(id, |t| match &mut t.pan {
-                Some(brotools_engine::Pan {
-                    left,
-                    right: Some(right),
-                    ..
-                }) if t.pan_points.is_empty() => (*left, *right) = (-1., 1.),
-                _ => place(t, |_| 0.),
-            }),
+            StripKey::Pot => self.turn(id, |t| place(t, 0., 1.)),
             StripKey::Insert => {
                 let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
                 if used.is_some_and(|t| !t.inserts.is_empty()) {
@@ -683,7 +707,12 @@ impl Studio {
                     ui.label("Bro Tools listens to this device only.");
                 }
                 let ready = |p: &Pair| !p.input.is_empty() && (network || !p.output.is_empty());
-                let ready = !panel.pairs.is_empty() && panel.pairs.iter().all(ready);
+                let clash = clash(&panel.pairs, &self.surfaces.desks);
+                if let Some(e) = &clash {
+                    ui.colored_label(C::LIGHT_RED, e);
+                }
+                let ready =
+                    clash.is_none() && !panel.pairs.is_empty() && panel.pairs.iter().all(ready);
                 ui.horizontal(|ui| {
                     add = ui
                         .add_enabled(ready, egui::Button::new("Connect"))
@@ -707,7 +736,8 @@ impl Studio {
             self.surfaces.winding = None;
         }
         if add && let Some(profile) = panel.profiles.get(panel.picked) {
-            let desk = Desk::new(profile.name.clone(), panel.main, panel.pairs.clone(), ctx);
+            let (name, pairs) = (profile.name.clone(), panel.pairs.clone());
+            let desk = Desk::new(name, panel.main, pairs, &self.surfaces.desks, ctx);
             self.surfaces.desks.push(desk);
             panel.fit();
         }
@@ -722,22 +752,59 @@ impl Studio {
     }
 }
 /// Moves both sides of a strip together. Automation keeps its own way.
-fn place(track: &mut Track, to: impl Fn(f32) -> f32) {
+fn shift(track: &mut Track, step: f32) {
     if !track.pan_points.is_empty() {
         return;
     }
     let Some(pan) = &mut track.pan else {
-        track.balance = to(track.balance).clamp(-1., 1.);
+        track.balance = (track.balance + step).clamp(-1., 1.);
         return;
     };
-    let Some(right) = &mut pan.right else {
-        pan.left = to(pan.left).clamp(-1., 1.);
-        return;
-    };
-    let middle = (pan.left + *right) / 2.;
-    let step = to(middle) - middle;
     pan.left = (pan.left + step).clamp(-1., 1.);
-    *right = (*right + step).clamp(-1., 1.);
+    if let Some(right) = &mut pan.right {
+        *right = (*right + step).clamp(-1., 1.);
+    }
+}
+/// Puts the middle of a strip at a place, with each side `apart` from it as
+/// far as there is room.
+fn place(track: &mut Track, at: f32, apart: f32) {
+    if !track.pan_points.is_empty() {
+        return;
+    }
+    let at = at.clamp(-1., 1.);
+    let Some(pan) = &mut track.pan else {
+        track.balance = at;
+        return;
+    };
+    pan.left = at;
+    if let Some(right) = &mut pan.right {
+        let room = 1. - at.abs();
+        let apart = apart.clamp(-room, room);
+        (pan.left, *right) = (at - apart, at + apart);
+    }
+}
+/// The first port of a setup that is used twice, by itself or by another desk.
+fn clash(pairs: &[Pair], desks: &[Desk]) -> Option<String> {
+    let all = pairs.iter().enumerate();
+    all.clone().find_map(|(n, pair)| {
+        let same = |p: &Pair| {
+            let one = |a: &String, b: &String| !a.is_empty() && a == b;
+            if one(&p.input, &pair.input) {
+                return Some(&pair.input);
+            }
+            one(&p.output, &pair.output).then_some(&pair.output)
+        };
+        let earlier = all.clone().take(n);
+        let here = earlier
+            .filter_map(|(k, p)| Some((same(p)?, format!("unit {}", k + 1))))
+            .next();
+        let mut others = desks.iter().filter_map(|d| {
+            let port = d.pairs.iter().find_map(same)?;
+            Some((port, d.profile.clone()))
+        });
+        let (port, user) = here.or_else(|| others.next())?;
+        Some(format!("{port} is already used by {user}"))
+    })
 }
 fn port(ui: &mut egui::Ui, label: &str, picked: &mut String, all: &[String]) {
     ui.label(label);
@@ -858,6 +925,97 @@ mod tests {
         assert_eq!((pan.left, pan.right), (-1., Some(1.)));
     }
     #[test]
+    fn a_place_sent_twice_changes_nothing_more() {
+        let mut studio = studio();
+        let track = studio.surfaces.ids[1];
+        studio.doc.as_mut().unwrap().tracks[1].pan = Some(brotools_engine::Pan {
+            left: -1.,
+            right: Some(1.),
+            center: -3.,
+        });
+        let sides = |studio: &Studio| {
+            let pan = vox(studio).pan.unwrap();
+            (pan.left, pan.right.unwrap())
+        };
+        let to = |at| Event::PanTo { track, at };
+        for (at, both) in [(1., (1., 1.)), (0.5, (0., 1.)), (-0.75, (-1., -0.5))] {
+            for _ in 0..3 {
+                studio.heed(0, to(at), true);
+                assert_eq!(sides(&studio), both);
+            }
+        }
+        // Back in the middle the strip is as wide as before the move.
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-1., 1.));
+        // A later move starts from what the last one left.
+        studio.heed(0, to(0.5), true);
+        studio.commit_pending_mix();
+        studio.heed(0, to(0.5), true);
+        assert_eq!(sides(&studio), (0., 1.));
+    }
+    #[test]
+    fn a_tap_on_a_winding_button_moves_the_cursor() {
+        let mut studio = studio();
+        studio.end = 480_000;
+        studio.cursor = 240_000;
+        let tap = |studio: &mut Studio, button, free| {
+            for down in [true, false] {
+                studio.heed(0, Event::Button { button, down }, free);
+            }
+        };
+        tap(&mut studio, Button::Forward, true);
+        assert_eq!(studio.cursor, 264_000);
+        tap(&mut studio, Button::Rewind, true);
+        assert_eq!(studio.cursor, 240_000);
+        tap(&mut studio, Button::Forward, false);
+        assert_eq!(studio.cursor, 240_000);
+        assert!(studio.surfaces.winding.is_none());
+    }
+    #[test]
+    fn a_knob_at_rest_lets_the_window_sleep() {
+        let mut studio = studio();
+        let desk = Desk {
+            profile: "HUI".into(),
+            main: 0,
+            pairs: vec![],
+            worker: Err("not started".into()),
+        };
+        studio.surfaces.desks.push(desk);
+        let ctx = egui::Context::default();
+        let look = |studio: &mut Studio| {
+            let _ = ctx.run(Default::default(), |ctx| _ = studio.surfaces(ctx, true));
+        };
+        studio.surfaces.turned = Some(Instant::now());
+        look(&mut studio);
+        assert!(studio.surfaces.turned.is_some());
+        studio.surfaces.turned = Instant::now().checked_sub(REST);
+        look(&mut studio);
+        assert!(studio.surfaces.turned.is_none());
+    }
+    #[test]
+    fn a_port_belongs_to_one_unit() {
+        let pair = |input: &str, output: &str| Pair {
+            input: input.into(),
+            output: output.into(),
+        };
+        let one = [pair("A in", "A out"), pair("B in", "B out")];
+        assert_eq!(clash(&one, &[]), None);
+        let said = clash(&[pair("A in", "A out"), pair("A in", "B out")], &[]);
+        assert_eq!(said.unwrap(), "A in is already used by unit 1");
+        let said = clash(&[pair("A in", "A out"), pair("B in", "A out")], &[]);
+        assert_eq!(said.unwrap(), "A out is already used by unit 1");
+        // Ports not chosen yet are no clash.
+        assert_eq!(clash(&[Pair::default(), Pair::default()], &[]), None);
+        let desk = Desk {
+            profile: "HUI".into(),
+            main: 0,
+            pairs: one.to_vec(),
+            worker: Err("not started".into()),
+        };
+        let said = clash(&[pair("C in", "B out")], &[desk]);
+        assert_eq!(said.unwrap(), "B out is already used by HUI");
+    }
+    #[test]
     fn setups_survive_a_restart() {
         let pairs = vec![Pair {
             input: "X-Touch in".into(),
@@ -887,7 +1045,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut studio = studio();
-        let desk = Desk::new("OSC tablet".into(), 0, vec![pair], &ctx);
+        let desk = Desk::new("OSC tablet".into(), 0, vec![pair], &[], &ctx);
         assert!(desk.worker.is_ok());
         studio.surfaces.desks.push(desk);
         let osc = |address: &str, value: f32| {
