@@ -737,3 +737,102 @@ fn a_cut_ahead_of_the_last_grid_line_counts() -> Result<()> {
     assert_eq!(starts, [0, 11_520, 23_520, 35_520, 47_520]);
     Ok(())
 }
+#[test]
+fn a_twin_does_not_take_the_place_of_a_lost_clip() -> Result<()> {
+    let mut window = surrounded()?;
+    // The same audio at the same place, but outside the group.
+    let mut doc = window.doc().clone();
+    let mut twin = doc.tracks[0].clips[0].clone();
+    *twin.props = Default::default();
+    doc.tracks[0].clips.push(twin);
+    let twin = doc.tracks[0].clips.len() - 1;
+    let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+    window.studio.refresh(doc.clone(), path, pool)?;
+    let mut next = doc.clone();
+    next.tracks[0].clips.remove(0);
+    assert_eq!(follow(&doc, &next, (0, 0)), None);
+    assert_eq!(follow(&doc, &next, (0, twin)), Some((0, twin - 1)));
+    // Nor when the twin was cut as well.
+    let last = &mut next.tracks[0].clips[twin - 1];
+    (last.start, last.offset, last.frames) = (2_000, 2_000, 10_000);
+    assert_eq!(follow(&doc, &next, (0, 0)), None);
+    Ok(())
+}
+#[test]
+fn quantized_clips_do_not_select_what_lies_between() -> Result<()> {
+    let mut window = Window::new()?;
+    for gap in [0..8_000, 9_000..21_000, 22_000..22_500, 23_500..48_000] {
+        window.span(gap, (0, 0));
+        window.studio.run(Action::ClearRange)?;
+    }
+    window.studio.grid = Grid::Samples(12_000);
+    window.span(8_000..22_000, (0, 0));
+    window.command(Command::Quantize);
+    let starts = window.sorted(0).iter().map(|c| c.0).collect::<Vec<_>>();
+    assert_eq!(starts, [12_000, 22_500, 24_000]);
+    assert!(!window.studio.ranged());
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(0).len(), 3);
+    Ok(())
+}
+#[test]
+fn copies_on_separate_tracks_do_not_select_those_between() -> Result<()> {
+    let mut window = Window::new()?;
+    // A third track, and a group on the outer two.
+    let mut doc = window.doc().clone();
+    let mut third = doc.tracks[0].clone();
+    third.name = "three".into();
+    doc.tracks.push(third);
+    doc.tracks[1].clips[0].start = 48_000;
+    doc.group_clips(&BTreeSet::from([0, 2]), 0..48_000, None)?;
+    let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+    window.studio.refresh(doc, path, pool)?;
+    for how in [Action::Duplicate, Action::Extend] {
+        window.studio.selection = Some((0, 0));
+        window.studio.action(how);
+        assert!(!window.studio.ranged(), "{}", window.studio.status);
+        assert_eq!(window.studio.area()?.range, 48_000..96_000);
+        window.studio.action(window.studio.deletion());
+        assert_eq!(window.clips(0), WHOLE);
+        assert_eq!(window.clips(1), [(48_000, 0, 48_000)]);
+        assert_eq!(window.clips(2), WHOLE);
+    }
+    Ok(())
+}
+#[test]
+fn a_fine_grid_works_with_a_long_pad() -> Result<()> {
+    let mut window = Window::new()?;
+    window.studio.grid = Grid::Samples(1);
+    window.span(0..100, (0, 0));
+    window.command(Command::SeparateOnGrid(99));
+    // One cut at each of the frames 1 to 99.
+    assert_eq!(window.clips(0).len(), 100);
+    Ok(())
+}
+#[test]
+fn strip_silence_needs_a_selection_and_spares_clips_between() -> Result<()> {
+    let mut window = surrounded()?;
+    window.studio.open_strip();
+    let found = |window: &mut Window| {
+        for _ in 0..400 {
+            window.frame(vec![]);
+            let strip = window.studio.editing.strip.as_ref().unwrap();
+            if let Command::Strip(found, ..) = strip.command(Strip::Strip)
+                && !found.is_empty()
+            {
+                return found.iter().map(|s| s.clip()).collect::<Vec<_>>();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        vec![]
+    };
+    assert_eq!(found(&mut window), [0, 1]);
+    window.span(0..30_000, (0, 0));
+    assert_eq!(found(&mut window), [0, 1, 2]);
+    window.studio.span = None;
+    window.frame(vec![]);
+    let strip = window.studio.editing.strip.as_ref().unwrap();
+    assert!(matches!(strip.command(Strip::Strip), Command::Strip(f, ..) if f.is_empty()));
+    assert!(strip.idle());
+    Ok(())
+}
