@@ -12,6 +12,8 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
+import validate_ptx_mixer
+
 ORIGIN, QUARTER, MUSICAL = 10**12, 960_000, 1 << 62
 
 
@@ -163,7 +165,8 @@ def check_notes(s, doc, report, count):
         assert [t["name"] for t in tracks] == ["Tempo"], "unexpected MIDI track"
         assert not any(e["status"] & 0xF0 == 0x90 for e in tracks[0]["midi"]["events"])
         return
-    assert [s.text(a)[0] for a, _ in lists] == [t["name"] for t in tracks], "MIDI tracks"
+    names = [s.text(a)[0] for a, _ in lists]
+    assert names == [t["name"] for t in tracks], "MIDI tracks"
     slivers = lengthened = dropped = 0
     unit = Fraction(tracks[0]["midi"]["ppq"], QUARTER) if tracks else 1
     for span, track in zip(lists, tracks):
@@ -239,7 +242,7 @@ def main(source, folder, recordings):
         fades.append((s.d[a+8+lo+hi], before, length))
     lists = s.rows(0x1054, 0x1052)
     count = collections.Counter()
-    audio = [t for t in doc["tracks"] if "midi" not in t]
+    audio = [t for t in doc["tracks"] if "midi" not in t and not t.get("routing", {}).get("auxiliary")]
     index = 0
     media = {}
     # Refusals beyond the listing limit are known by number only.
@@ -347,6 +350,7 @@ def main(source, folder, recordings):
     assert not refusals and not unlisted, "refusal without a source fade"
     check_notes(s, doc, report, count)
     check_markers(s, doc, count)
+    validate_ptx_mixer.check(s, doc, report, count)
     count["tracks"], count["media"] = len(audio), len(media)
     print(json.dumps(dict(sorted(count.items()))))
 
