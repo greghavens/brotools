@@ -291,38 +291,26 @@ fn halve(clips: &mut Vec<Clip>, index: usize, at: u64) -> Result<()> {
 }
 
 impl Session {
-    /// Cut these clips and their other sides at one position.
+    /// Cut these clips at one position, clip groups and loops as a whole.
     pub fn separate_clips(&mut self, clips: &Clips, at: u64) -> Result<()> {
-        let tracks = clips.iter().map(|c| c.0).collect();
+        let whole = self.whole_clips(clips)?;
         self.staged(|doc| {
-            let mut found = false;
             let mut numbers = groups::Numbers::new(doc);
-            for lane in doc.lanes(&tracks)? {
-                let chosen = clips.iter().filter(|c| lane.contains(&c.0));
-                let chosen = chosen
-                    .map(|c| c.1)
-                    .collect::<std::collections::BTreeSet<_>>();
-                let mut cuts = Vec::new();
-                for c in chosen {
-                    if doc.clip((lane[0], c))?.holds(at) {
-                        cuts.push(c);
-                    }
-                }
-                if cuts.is_empty() {
-                    continue;
-                }
-                found = true;
-                for t in lane {
-                    let clips = &mut doc.tracks[t].clips;
-                    // From the back, as each cut adds a clip behind it.
-                    for &c in cuts.iter().rev() {
-                        halve(clips, c, at)?;
-                    }
-                    groups::part_groups(clips, at, true, &mut numbers)?;
+            let mut keys = std::collections::BTreeSet::new();
+            let mut found = false;
+            // From the back, as each cut adds a clip behind it.
+            for &(t, c) in whole.iter().rev() {
+                keys.extend(doc.clip((t, c))?.group_keys());
+                if doc.tracks[t].clips[c].holds(at) {
+                    halve(&mut doc.tracks[t].clips, c, at)?;
+                    found = true;
                 }
             }
             if !found {
                 return Err("place the cursor inside the clip".into());
+            }
+            for track in &mut doc.tracks {
+                groups::part_groups(&mut track.clips, at, true, &mut numbers, Some(&keys))?;
             }
             Ok(())
         })
@@ -334,7 +322,8 @@ impl Session {
         let other = self.linked([track]).into_iter().find(|t| *t != track);
         let mut clips = self.tracks.get(track).ok_or("invalid track")?.clips.clone();
         halve(&mut clips, index, at)?;
-        groups::part_groups(&mut clips, at, true, &mut numbers)?;
+        let keys = clips[index].group_keys().collect();
+        groups::part_groups(&mut clips, at, true, &mut numbers, Some(&keys))?;
         if let Some(other) = other {
             groups::match_groups(&mut clips, &self.tracks[other].clips);
         }
