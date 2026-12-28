@@ -106,6 +106,9 @@ impl Arm {
         };
         let tracks = tracks.into_iter().filter(|&n| records(&doc.tracks[n]));
         let tracks = tracks.collect::<BTreeSet<_>>();
+        if tracks.is_empty() {
+            return Ok(());
+        }
         let (set, on) = match how {
             Press::Record(_) => {
                 let on = !self.has(i);
@@ -265,7 +268,7 @@ impl Studio {
         self.selection.map(|s| s.0).or(self.paste_target)
     }
     fn stopped(&self) -> bool {
-        self.playback.is_none() || self.paused
+        self.tape.live.is_none() && (self.playback.is_none() || self.paused)
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
         let (stopped, picked) = (self.stopped(), self.chosen());
@@ -276,6 +279,8 @@ impl Studio {
     }
     pub(super) fn choose_source(&mut self, i: usize, choice: Choice) {
         match choice {
+            // Looking for devices can disturb the one that records.
+            Choice::Scan if self.tape.live.is_some() => {}
             Choice::Scan => self.io.scan(),
             Choice::Input(input) => {
                 let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) else {
