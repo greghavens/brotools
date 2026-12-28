@@ -750,6 +750,7 @@ fn ramp(clip: &mut Clip, length: u64, incoming: bool) -> bool {
 
 fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
     Track {
+        frozen: None,
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
