@@ -144,11 +144,13 @@ impl Surface {
     pub fn events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
-    /// Bytes for a unit since the last call. Complete messages, each with its
+    /// Bytes for a unit since the last call. Take them right after `show`, so
+    /// that a touch cannot come between an order and its motor. Complete messages, each with its
     /// own status byte, or OSC packets behind their length.
     pub fn output(&mut self, unit: usize) -> Vec<u8> {
-        self.units[unit].codec.taken();
-        std::mem::take(&mut self.units[unit].out)
+        let mut out = std::mem::take(&mut self.units[unit].out);
+        self.units[unit].codec.leave(&mut out);
+        out
     }
     /// Shows the tracks from this position on.
     pub fn view(&mut self, first: usize) {
@@ -400,7 +402,7 @@ impl Surface {
                 if hand.doubt {
                     // The motor is off, so only a hand can have moved it. It
                     // takes nothing else than it had.
-                    if hand.was.is_some() {
+                    if hand.was.is_some() && !self.units[unit].codec.returns() {
                         self.take(unit, fader, None);
                     }
                 } else if !feels && (!hand.held || hand.until.is_some()) {
