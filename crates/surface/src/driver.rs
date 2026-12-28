@@ -128,7 +128,8 @@ impl<P: Ports> Driver<P> {
         for unit in 0..self.lines.len() {
             let line = &mut self.lines[unit];
             if line.port.is_none() && now >= line.next {
-                line.next = now + RETRY;
+                // Half of it may have been open for a moment.
+                line.next = now + RETRY.max(self.pause);
                 line.answered = now;
                 match self.ports.open(&line.pair) {
                     Ok(port) => {
