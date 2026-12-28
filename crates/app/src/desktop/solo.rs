@@ -66,9 +66,17 @@ impl Solo {
         self.on.clear();
         self.safe.clear();
     }
-    /// Follow the tracks of one session to their new places. Tracks added or
-    /// taken off at the end move nothing. Otherwise names have to tell.
+    /// Follow the tracks of one session to their new places.
     pub fn follow(&mut self, before: &Session, after: &Session) {
+        let places = Self::places(before, after);
+        let place = |i: usize| places.get(i).copied().flatten();
+        self.on = self.on.iter().filter_map(|&i| place(i)).collect();
+        let safe = std::mem::take(&mut self.safe).into_iter();
+        self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+    }
+    /// Where each track of one session went in the next. Tracks added or taken
+    /// off at the end move nothing. Otherwise names have to tell.
+    pub fn places(before: &Session, after: &Session) -> Vec<Option<usize>> {
         // Adding an instrument changes the MIDI format, never the events.
         let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
         let alike = |(a, b): (&Track, &Track)| {
@@ -91,9 +99,7 @@ impl Solo {
             }
             one(before).and_then(|_| one(after))
         };
-        self.on = self.on.iter().filter_map(|&i| place(i)).collect();
-        let safe = std::mem::take(&mut self.safe).into_iter();
-        self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+        (0..before.tracks.len()).map(place).collect()
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
         ui.radio_value(&mut self.alone, false, "Latch");
