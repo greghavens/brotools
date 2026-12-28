@@ -274,9 +274,38 @@ impl MediaPool {
 }
 
 impl Session {
+    /// Cut these clips and their other sides at one position.
+    pub fn separate_clips(&mut self, clips: &Clips, at: u64) -> Result<()> {
+        let tracks = clips.iter().map(|c| c.0).collect();
+        self.staged(|doc| {
+            let mut found = false;
+            for lane in doc.lanes(&tracks)? {
+                let chosen = clips.iter().filter(|c| lane.contains(&c.0));
+                let chosen = chosen
+                    .map(|c| c.1)
+                    .collect::<std::collections::BTreeSet<_>>();
+                // From the back, as each cut adds a clip behind it.
+                for c in chosen.into_iter().rev() {
+                    if doc.clip((lane[0], c))?.holds(at) {
+                        found = true;
+                        for &t in &lane {
+                            doc.split(t, c, at)?;
+                        }
+                    }
+                }
+            }
+            if !found {
+                return Err("place the cursor inside the clip".into());
+            }
+            Ok(())
+        })
+    }
+    /// Cut one clip on one track. For a stereo pair repeat this on the other
+    /// side of a copy, or use `separate_clips`.
     pub fn split(&mut self, track: usize, index: usize, at: u64) -> Result<()> {
-        let track = self.tracks.get_mut(track).ok_or("invalid track")?;
-        let mut clips = track.clips.clone();
+        let mut numbers = groups::Numbers::new(self);
+        let other = self.linked([track]).into_iter().find(|t| *t != track);
+        let mut clips = self.tracks.get(track).ok_or("invalid track")?.clips.clone();
         let left = clips.get_mut(index).ok_or("invalid clip")?;
         left.editable()?;
         let delta = at
@@ -289,8 +318,11 @@ impl Session {
         right.frames -= delta;
         left.frames = delta;
         clips.insert(index + 1, right);
-        groups::part_groups(&mut clips, at, true)?;
-        track.clips = clips;
+        groups::part_groups(&mut clips, at, true, &mut numbers)?;
+        if let Some(other) = other {
+            groups::match_groups(&mut clips, &self.tracks[other].clips);
+        }
+        self.tracks[track].clips = clips;
         Ok(())
     }
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
@@ -468,10 +500,11 @@ impl Track {
             }
         }
         let mut clips = self.clips.clone();
-        for at in [start, end] {
-            groups::part_groups(&mut clips, at, true)?;
-        }
         clips.remove(index);
+        let stop = ranges::stop(&clips, end);
+        groups::close_groups(&mut clips, &(start..end), |c| {
+            c.start >= end && c.start < stop
+        })?;
         ranges::shove(&mut clips, end, |start| Some(start - length))?;
         self.clips = clips;
         Ok(())
