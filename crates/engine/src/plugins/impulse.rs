@@ -196,10 +196,10 @@ impl Process for Space {
         // Files of any level play equally loud.
         let sum = |ch: usize| file.iter().map(|f| f64::from(f[ch]).powi(2)).sum::<f64>();
         let energy = sum(0).max(sum(1));
-        if energy == 0. || !energy.is_finite() {
-            return;
-        }
-        let scale = energy.sqrt().recip();
+        // A silent file is a silent space, not a missing one.
+        let silent = energy == 0. || !energy.is_finite();
+        let file = if silent { &[[0.; 2]] } else { file };
+        let scale = if silent { 0. } else { energy.sqrt().recip() };
         let bins = self.size + 1;
         self.parts = file.len().div_ceil(self.size);
         self.response = Vec::with_capacity(self.parts * bins);
