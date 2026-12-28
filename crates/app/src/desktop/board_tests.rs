@@ -377,3 +377,30 @@ fn the_live_mixer_hears_masters_folders_and_inactive_tracks() -> Result<()> {
     assert!(levels(&w)[0].1);
     Ok(())
 }
+#[test]
+fn selections_step_over_hidden_tracks() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        d.duplicate_tracks(&set([0]), &Default::default())
+    })?;
+    w.studio.choose(set([1]));
+    act(&mut w, Do::Hide(true));
+    let mut span = tools::Span::new(0, 100);
+    span.extend(0, 900);
+    w.studio.selection = None;
+    w.studio.span = Some(span);
+    use edits::Select::*;
+    for (how, rows) in [
+        (Down, 2..=2),
+        (Up, 0..=0),
+        (ExtendDown, 0..=2),
+        (RemoveTop, 2..=2),
+        (ExtendUp, 0..=2),
+        (RemoveBottom, 0..=0),
+    ] {
+        w.studio.run(Action::Select(how))?;
+        assert_eq!(w.studio.span.as_ref().unwrap().tracks(), rows, "{how:?}");
+    }
+    assert!(w.studio.run(Action::Select(Up)).is_err());
+    Ok(())
+}
