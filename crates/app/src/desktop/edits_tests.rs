@@ -941,7 +941,7 @@ fn a_group_that_is_gone_is_not_restored_as_a_range() -> Result<()> {
     window.studio.action(Action::Delete);
     window.frame(vec![]);
     window.studio.action(Action::Select(Select::Restore));
-    assert!(window.studio.status.contains("has changed"));
+    assert!(window.studio.status.contains("have changed"));
     assert!(!window.studio.ranged() && window.studio.selection.is_none());
     window.studio.action(window.studio.deletion());
     assert_eq!(window.clips(1), [(0, 0, 12_000)]);
@@ -994,5 +994,58 @@ fn drawing_the_range_of_an_edit_again_makes_it_a_drawn_one() -> Result<()> {
     window.select(0.25, 0.5, (0, 0));
     assert_eq!(window.studio.span, range);
     assert!(window.studio.drawn());
+    Ok(())
+}
+#[test]
+fn a_remembered_clip_survives_only_edits_that_leave_its_place() -> Result<()> {
+    let start = || -> Result<Window> {
+        let mut window = Window::new()?;
+        window.pick(0.5, 0);
+        window.command(Command::Trim(Cut::EndToInsertion));
+        window.studio.action(Action::Duplicate);
+        window.studio.selection = Some((0, 0));
+        window.frame(vec![]);
+        Ok(window)
+    };
+    let restore = |window: &mut Window| {
+        window.frame(vec![]);
+        window.studio.action(Action::Select(Select::Restore));
+        window.studio.selection
+    };
+    // The copy slides to where the cleared original was, equal to it.
+    let mut window = start()?;
+    let length = window.clip(0, 0).frames;
+    window.studio.mode = tools::Mode::Shuffle;
+    window.studio.action(Action::Delete);
+    assert_eq!(window.clips(0), [(0, 0, length)]);
+    assert_eq!(restore(&mut window), None);
+    assert!(window.studio.status.contains("have changed"));
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(0).len(), 1);
+    // New cuts on the track move the places of its clips.
+    let mut window = start()?;
+    window.span(length + 100..length + 200, (0, 0));
+    window.studio.action(Action::SeparateRange);
+    assert_eq!(restore(&mut window), None);
+    // Muting another clip, or cutting on another track, moves none.
+    let mut window = start()?;
+    window.studio.selection = Some((0, 1));
+    window.command(Command::Mute);
+    assert_eq!(restore(&mut window), Some((0, 0)));
+    let mut window = start()?;
+    window.span(100..200, (1, 1));
+    window.studio.action(Action::SeparateRange);
+    assert_eq!(restore(&mut window), Some((0, 0)));
+    Ok(())
+}
+#[test]
+fn a_restored_clip_puts_the_cursor_where_it_is_now() -> Result<()> {
+    let mut window = Window::new()?;
+    window.pick(0.5, 0);
+    window.command(Command::Move(0, 0, 6_000));
+    window.span(0..12_000, (1, 1));
+    window.studio.action(Action::Select(Select::Restore));
+    assert_eq!(window.studio.selection, Some((0, 0)));
+    assert_eq!(window.studio.cursor, 6_000);
     Ok(())
 }
