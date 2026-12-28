@@ -1,7 +1,9 @@
 //! One surface made of several units, whatever they speak.
 use crate::{
     Button, Event, Profile, State, StripKey, Target, Wheel,
-    codec::{self, Codec, Face, Input, Io, MASTER, STRIPS, Sent, Slot, StripFace},
+    codec::{self, Codec, Face, Input, Io, MASTER, Sent, Slot, StripFace},
+    model::Pot,
+    motor::{Motor, Pickup},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,11 +13,15 @@ use std::{
 /// A fader that cannot feel the hand counts as held until it has rested for
 /// this long.
 const REST: Duration = Duration::from_millis(500);
-const FADERS: usize = STRIPS + 1;
+const FADERS: usize = MASTER + 1;
 
 #[derive(Clone, Copy, Default)]
 struct Hand {
     held: bool,
+    /// It may have ended unheard. The motor stays off until that is settled.
+    doubt: bool,
+    /// What it stood for before the doubt, as long as it still does.
+    was: Option<Target>,
     /// When an unfelt hold ends. Absent when the unit reports the release.
     until: Option<Duration>,
     /// What the fader stood for when it was taken. Cleared when the bank moves
@@ -29,19 +35,38 @@ struct Unit {
     out: Vec<u8>,
     up: bool,
     hands: [Hand; FADERS],
+    faders: Vec<Motor>,
+    knobs: Vec<Motor>,
+    /// The same controls where they have no motor.
+    loose: [Pickup; FADERS],
+    loose_knobs: [Pickup; FADERS],
+    turned: [Option<Duration>; FADERS],
     /// Buttons that are down, by their own names.
     down: BTreeSet<Button>,
+}
+
+/// What a control without a motor has to meet.
+struct Goal {
+    id: u64,
+    fader: f32,
+    pan: Option<f32>,
 }
 
 /// Turns bytes into events and state into bytes. It opens no ports and reads
 /// no clock, so [`crate::Driver`] or a test can feed it.
 pub struct Surface {
     units: Vec<Unit>,
+    /// Strips of each unit.
+    width: usize,
     main: usize,
     touch: bool,
+    motor: bool,
+    /// Faders report where their motors take them.
+    travels: bool,
     remap: BTreeMap<Button, Button>,
     /// Every track in mixer order, from the last call to [`Surface::show`].
-    tracks: Vec<u64>,
+    tracks: Vec<Goal>,
+    master: f32,
     first: usize,
     wheel: Wheel,
     events: Vec<Event>,
@@ -52,19 +77,28 @@ impl Surface {
         profile.check()?;
         let main = usize::from(profile.main);
         let unit = |i| Unit {
-            codec: codec::codec(profile.protocol, i == main, profile.lcd_meters),
+            codec: codec::codec(profile, i == main),
             sent: Sent::default(),
             out: vec![],
             up: false,
-            hands: Default::default(),
+            hands: [Hand::default(); FADERS],
+            faders: vec![Motor::default(); FADERS],
+            knobs: vec![Motor::default(); FADERS],
+            loose: [Pickup::default(); FADERS],
+            loose_knobs: [Pickup::default(); FADERS],
+            turned: [None; FADERS],
             down: BTreeSet::new(),
         };
         Ok(Self {
             units: (0..usize::from(profile.units)).map(unit).collect(),
+            width: profile.width(),
             main,
             touch: profile.touch,
+            motor: profile.motor,
+            travels: profile.protocol != crate::Protocol::Osc,
             remap: profile.remap.clone(),
             tracks: vec![],
+            master: 0.,
             first: 0,
             wheel: Wheel::Jog,
             events: vec![],
@@ -75,7 +109,7 @@ impl Surface {
     }
     /// Channel strips over all units.
     pub fn strips(&self) -> usize {
-        self.units.len() * STRIPS
+        self.units.len() * self.width
     }
     /// Position in the track list of the first strip.
     pub fn first(&self) -> usize {
@@ -108,7 +142,7 @@ impl Surface {
         std::mem::take(&mut self.events)
     }
     /// Bytes for a unit since the last call. Complete messages, each with its
-    /// own status byte.
+    /// own status byte, or OSC packets behind their length.
     pub fn output(&mut self, unit: usize) -> Vec<u8> {
         std::mem::take(&mut self.units[unit].out)
     }
@@ -126,7 +160,15 @@ impl Surface {
     /// when nothing has: it also keeps the units awake.
     pub fn show(&mut self, state: &State, now: Duration) {
         self.tracks.clear();
-        self.tracks.extend(state.tracks.iter().map(|t| t.id));
+        self.tracks.extend(state.tracks.iter().map(|t| Goal {
+            id: t.id,
+            fader: t.fader,
+            pan: match t.pot {
+                Pot::Pan(at) => Some((at + 1.) / 2.),
+                _ => None,
+            },
+        }));
+        self.master = state.master;
         self.view(self.first);
         for unit in 0..self.units.len() {
             for fader in 0..FADERS {
@@ -134,6 +176,10 @@ impl Surface {
                 if hand.until.is_some_and(|t| now >= t) {
                     self.release(unit, fader);
                 }
+                let on = self.target(unit, fader);
+                let (at, pan) = self.goal(unit, fader);
+                self.units[unit].loose[fader].review(on, at);
+                self.units[unit].loose_knobs[fader].review(on, pan.unwrap_or(0.));
             }
             self.with(unit, |codec, io| codec.tick(now, io));
             if self.units[unit].codec.ready() {
@@ -156,17 +202,20 @@ impl Surface {
     fn draw(&mut self, unit: usize, state: &State, now: Duration) {
         let mut sent = std::mem::take(&mut self.units[unit].sent);
         let mut out = std::mem::take(&mut self.units[unit].out);
-        let lit = |button: Button| match self.mapped(button) {
+        let (remap, wheel) = (&self.remap, self.wheel);
+        let lit = |button: Button| match remap.get(&button).copied().unwrap_or(button) {
             Button::Nothing => false,
-            Button::Scrub => self.wheel == Wheel::Scrub,
-            Button::Shuttle => self.wheel == Wheel::Shuttle,
+            Button::Scrub => wheel == Wheel::Scrub,
+            Button::Shuttle => wheel == Wheel::Shuttle,
             button => state.lights.contains(&button),
         };
         let hands = &self.units[unit].hands;
+        let turned = &self.units[unit].turned;
+        let width = self.width;
         let main = unit == self.main;
-        let strips = std::array::from_fn(|i| {
+        let strip = |i: usize| {
             let free = !hands[i].held;
-            let track = state.tracks.get(self.first + unit * STRIPS + i);
+            let track = state.tracks.get(self.first + unit * width + i);
             let Some(track) = track else {
                 return StripFace {
                     fader: free.then_some(0.),
@@ -175,10 +224,12 @@ impl Surface {
                 };
             };
             StripFace {
+                used: true,
                 fader: free.then_some(track.fader),
                 name: track.name.clone(),
                 value: track.value.clone(),
                 pot: track.pot,
+                turning: turned[i].is_some_and(|t| now.saturating_sub(t) < REST),
                 mute: track.mute,
                 solo: track.solo,
                 arm: track.arm,
@@ -186,9 +237,9 @@ impl Surface {
                 peak: track.peak,
                 clip: track.clip,
             }
-        });
+        };
         let face = Face {
-            strips,
+            strips: (0..width).map(strip).collect(),
             master: (main && !hands[MASTER].held).then_some(state.master),
             main,
             lit: &lit,
@@ -197,7 +248,26 @@ impl Surface {
             assignment: &state.assignment,
             message: &state.message,
         };
-        self.units[unit].codec.draw(&face, now, &mut sent, &mut out);
+        let units = &mut self.units[unit];
+        units.codec.draw(&face, now, &mut sent, &mut out);
+        // Only what was really sent can come back.
+        for slot in sent.moved() {
+            let (motor, at) = match slot {
+                Slot::Fader(MASTER) => (&mut units.faders[MASTER], Some(state.master)),
+                Slot::Fader(i) => (&mut units.faders[i], face.strips[i].fader),
+                Slot::Ring(i) => {
+                    let pan = match face.strips[i].pot {
+                        Pot::Pan(at) => Some((at + 1.) / 2.),
+                        _ => None,
+                    };
+                    (&mut units.knobs[i], pan)
+                }
+                _ => continue,
+            };
+            if let Some(at) = at {
+                motor.order(units.codec.repeats(slot, at), now);
+            }
+        }
         self.units[unit].sent = sent;
         self.units[unit].out = out;
     }
@@ -206,7 +276,9 @@ impl Surface {
         self.remap.get(&button).copied().unwrap_or(button)
     }
     fn track(&self, unit: usize, strip: usize) -> Option<u64> {
-        self.tracks.get(self.first + unit * STRIPS + strip).copied()
+        self.tracks
+            .get(self.first + unit * self.width + strip)
+            .map(|t| t.id)
     }
     fn target(&self, unit: usize, fader: usize) -> Option<Target> {
         if fader == MASTER {
@@ -215,11 +287,27 @@ impl Surface {
             self.track(unit, fader).map(Target::Track)
         }
     }
+    /// Where a fader and the knob above it should stand.
+    fn goal(&self, unit: usize, fader: usize) -> (f32, Option<f32>) {
+        if fader == MASTER {
+            return (self.master, None);
+        }
+        let track = self.tracks.get(self.first + unit * self.width + fader);
+        track.map_or((0., None), |t| (t.fader, t.pan))
+    }
+    /// Whether a fader reports the hand on it. Otherwise it counts as held
+    /// while it moves.
+    fn feels(&self, unit: usize, fader: usize) -> bool {
+        self.touch && self.units[unit].codec.feels(fader)
+    }
     /// Ends every hold whose track is no longer under the hand.
     fn regrip(&mut self) {
         for unit in 0..self.units.len() {
             for fader in 0..FADERS {
-                let on = self.units[unit].hands[fader].on;
+                let Hand { on, was, .. } = self.units[unit].hands[fader];
+                if was != self.target(unit, fader) {
+                    self.units[unit].hands[fader].was = None;
+                }
                 if let Some(on) = on.filter(|on| self.target(unit, fader) != Some(*on)) {
                     self.units[unit].hands[fader].on = None;
                     self.events.push(Event::Touch { on, held: false });
@@ -230,12 +318,14 @@ impl Surface {
     fn take(&mut self, unit: usize, fader: usize, until: Option<Duration>) {
         let on = self.target(unit, fader);
         let hand = &mut self.units[unit].hands[fader];
-        if hand.held {
+        if hand.held && !hand.doubt {
             hand.until = until;
             return;
         }
         *hand = Hand {
             held: true,
+            doubt: false,
+            was: None,
             until,
             on,
         };
@@ -263,21 +353,52 @@ impl Surface {
             }
             Input::Down => {
                 self.units[unit].sent.clear();
-                for fader in 0..FADERS {
-                    self.release(unit, fader);
-                }
-                for button in std::mem::take(&mut self.units[unit].down) {
-                    self.button(button, false);
-                }
+                self.units[unit].faders = vec![Motor::default(); FADERS];
+                self.units[unit].knobs = vec![Motor::default(); FADERS];
+                self.units[unit].loose = [Pickup::default(); FADERS];
+                self.units[unit].loose_knobs = [Pickup::default(); FADERS];
+                self.units[unit].turned = [None; FADERS];
+                self.let_go(unit);
                 if std::mem::take(&mut self.units[unit].up) {
                     self.events.push(Event::Link { unit, up: false });
                 }
+            }
+            Input::Doubt(fader) => self.doubt(unit, fader),
+            Input::DoubtAll => {
+                (0..FADERS).for_each(|fader| self.doubt(unit, fader));
+                self.let_go_buttons(unit);
             }
             Input::Touch(fader, true) => self.take(unit, fader, None),
             Input::Touch(fader, false) => self.release(unit, fader),
             Input::Fader(fader, position) => {
                 let hand = self.units[unit].hands[fader];
-                if !self.touch && (!hand.held || hand.until.is_some()) {
+                let feels = self.feels(unit, fader);
+                if !self.motor || !self.units[unit].codec.drives(Slot::Fader(fader)) {
+                    let Some(on) = self.target(unit, fader) else {
+                        return;
+                    };
+                    let (goal, _) = self.goal(unit, fader);
+                    if !self.units[unit].loose[fader].accept(on, position, goal) {
+                        return;
+                    }
+                } else {
+                    let travels = self.travels;
+                    let motor = &mut self.units[unit].faders[fader];
+                    let echo = motor.echo(position, travels, now);
+                    // A motor lets go of a held fader, but a late echo can
+                    // still arrive from a tablet.
+                    if echo && !(travels && (hand.held || feels)) {
+                        return;
+                    }
+                    motor.hand(position, travels);
+                }
+                if hand.doubt {
+                    // The motor is off, so only a hand can have moved it. It
+                    // takes nothing else than it had.
+                    if hand.was.is_some() {
+                        self.take(unit, fader, None);
+                    }
+                } else if !feels && (!hand.held || hand.until.is_some()) {
                     self.take(unit, fader, Some(now + REST));
                 }
                 // A fader that can feel a hand but does not is being moved by
@@ -291,17 +412,44 @@ impl Surface {
                 self.events
                     .extend(track.map(|track| Event::Pan { track, ticks }));
             }
+            Input::Knob(strip, at) => {
+                let Some(track) = self.track(unit, strip) else {
+                    return;
+                };
+                let (_, goal) = self.goal(unit, strip);
+                let driven = self.motor && self.units[unit].codec.drives(Slot::Ring(strip));
+                if driven {
+                    let knob = &mut self.units[unit].knobs[strip];
+                    if knob.echo(at, false, now) {
+                        return;
+                    }
+                    knob.hand(at, false);
+                } else if let Some(goal) = goal {
+                    let on = Target::Track(track);
+                    if !self.units[unit].loose_knobs[strip].accept(on, at, goal) {
+                        return;
+                    }
+                }
+                self.units[unit].turned[strip] = Some(now);
+                let at = at * 2. - 1.;
+                self.events.push(Event::PanTo { track, at });
+            }
             Input::Strip(strip, key) => self.strip(unit, strip, key),
+            Input::Set(strip, key, on) => {
+                let track = self.track(unit, strip);
+                self.events
+                    .extend(track.map(|track| Event::Set { track, key, on }));
+            }
             Input::Button(button, down) => {
                 let held = &mut self.units[unit].down;
+                // A press that is repeated or released twice counts once.
                 let known = if down {
-                    held.insert(button);
-                    true
+                    held.insert(button)
                 } else {
                     held.remove(&button)
                 };
                 if known {
-                    self.button(button, down);
+                    self.press(unit, button, down);
                 }
             }
             Input::Jog(0) | Input::Parameter(_, 0) => {}
@@ -310,6 +458,40 @@ impl Surface {
                 self.events.push(Event::Jog { wheel, ticks });
             }
             Input::Parameter(knob, ticks) => self.events.push(Event::Parameter { knob, ticks }),
+        }
+    }
+    fn let_go(&mut self, unit: usize) {
+        for fader in 0..FADERS {
+            self.release(unit, fader);
+        }
+        self.let_go_buttons(unit);
+    }
+    /// Ends a hold for the session, but not for the motor.
+    fn doubt(&mut self, unit: usize, fader: usize) {
+        let hand = &mut self.units[unit].hands[fader];
+        if hand.held && hand.until.is_none() {
+            hand.doubt = true;
+            if let Some(on) = hand.on.take() {
+                hand.was = Some(on);
+                self.events.push(Event::Touch { on, held: false });
+            }
+        }
+    }
+    fn let_go_buttons(&mut self, unit: usize) {
+        while let Some(button) = self.units[unit].down.pop_first() {
+            self.press(unit, button, false);
+        }
+    }
+    /// Several buttons can do the same, on one unit or on two. Only the first
+    /// press and the last release count.
+    fn press(&mut self, unit: usize, button: Button, down: bool) {
+        let action = self.mapped(button);
+        let same = |(i, u): (usize, &Unit)| {
+            let mut others = u.down.iter().filter(|b| (i, **b) != (unit, button));
+            others.any(|b| self.mapped(*b) == action)
+        };
+        if !self.units.iter().enumerate().any(same) {
+            self.button(button, down);
         }
     }
     fn strip(&mut self, unit: usize, strip: usize, key: StripKey) {

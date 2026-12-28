@@ -1,0 +1,249 @@
+//! Stereo clips whose sides are separate recordings.
+use super::{Clip, Session, Take, Track};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+/// The recording behind the right side of a clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Side {
+    pub media: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl Clip {
+    /// Every recording this clip plays, with its identity.
+    pub fn files(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
+        let right = self.right.iter();
+        std::iter::once((self.media.as_path(), self.sha256.as_deref()))
+            .chain(right.map(|r| (r.media.as_path(), r.sha256.as_deref())))
+    }
+    pub fn files_mut(&mut self) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
+        let right = self.right.iter_mut();
+        std::iter::once((&mut self.media, &mut self.sha256))
+            .chain(right.map(|r| (&mut r.media, &mut r.sha256)))
+    }
+    /// One clip for both sides, if they differ in nothing but the recording.
+    fn joined(&self, right: &Self) -> Option<Self> {
+        let mut out = self.clone();
+        out.media.clone_from(&right.media);
+        out.sha256.clone_from(&right.sha256);
+        if self.right.is_some() || out != *right {
+            return None;
+        }
+        out = self.clone();
+        if self.media != right.media {
+            out.right = Some(Side {
+                media: right.media.clone(),
+                sha256: right.sha256.clone(),
+            });
+        }
+        Some(out)
+    }
+    fn halves(&self) -> [Self; 2] {
+        let mut left = self.clone();
+        let mut right = self.clone();
+        if let Some(side) = left.right.take() {
+            right.right = None;
+            right.media = side.media;
+            right.sha256 = side.sha256;
+        }
+        [left, right]
+    }
+}
+
+/// Two tracks that are the sides of one, and the auxiliary they alone feed.
+struct Pair {
+    bus: Option<usize>,
+    left: usize,
+    right: usize,
+}
+impl Pair {
+    /// The place of the whole track among the others.
+    fn home(&self) -> usize {
+        self.bus.unwrap_or(self.left)
+    }
+}
+fn plain(t: &Track) -> bool {
+    let still = t.gain_points.is_empty() && t.pan_points.is_empty();
+    t.gain == 1. && !t.mute && still && t.routing.sends.is_empty()
+}
+fn title(left: &Track) -> &str {
+    left.name.strip_suffix(" · L").unwrap_or(&left.name)
+}
+
+impl Session {
+    fn pairs(&self) -> Vec<Pair> {
+        let mut sides = BTreeMap::<(u32, u32), [Option<usize>; 2]>::new();
+        for (i, t) in self.tracks.iter().enumerate() {
+            if let Some(Take { group, lane, side }) = t.take
+                && let Some(n) = usize::from(side).checked_sub(1).filter(|n| *n < 2)
+            {
+                sides.entry((group, lane)).or_default()[n] = Some(i);
+            }
+        }
+        let mut uses = BTreeMap::<&str, usize>::new();
+        for t in &self.tracks {
+            let sends = t.routing.sends.iter().map(|s| &s.bus);
+            let keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
+            for name in t.routing.output.iter().chain(sends).chain(keys) {
+                *uses.entry(name).or_default() += 1;
+            }
+        }
+        let find = |name: &String| self.tracks.iter().position(|t| t.name == *name);
+        let pair = |[left, right]: [Option<usize>; 2]| {
+            let (left, right) = (left?, right?);
+            let (l, r) = (&self.tracks[left], &self.tracks[right]);
+            let alike = l.clips.len() == r.clips.len()
+                && l.clips
+                    .iter()
+                    .zip(&r.clips)
+                    .all(|(l, r)| l.joined(r).is_some());
+            let mixed = (l.gain, l.mute, &l.gain_points) == (r.gain, r.mute, &r.gain_points);
+            let wide = (l.balance, r.balance) == (-1., 1.)
+                && [l, r].iter().all(|t| {
+                    t.pan.is_none()
+                        && t.pan_points.is_empty()
+                        && t.inserts.is_empty()
+                        && !t.routing.auxiliary
+                        && t.midi.is_none()
+                });
+            if !alike || !mixed || !wide || l.routing != r.routing {
+                return None;
+            }
+            // Someone listening to one side would lose it.
+            if [l, r].iter().any(|t| uses.contains_key(t.name.as_str())) {
+                return None;
+            }
+            let bus = l.routing.output.as_ref().and_then(find).filter(|&b| {
+                let bus = &self.tracks[b];
+                bus.routing.auxiliary
+                    && bus.clips.is_empty()
+                    && uses[bus.name.as_str()] == 2
+                    && plain(l)
+            });
+            // The whole track must not take the name of another one.
+            if bus.is_none() && find(&title(l).to_owned()).is_some_and(|n| n != left) {
+                return None;
+            }
+            Some(Pair { bus, left, right })
+        };
+        // The lanes of a take group have to keep the same layout.
+        let mut groups = BTreeMap::<u32, Option<Vec<Pair>>>::new();
+        for ((group, _), found) in sides {
+            let all = groups.entry(group).or_insert_with(|| Some(vec![]));
+            match (pair(found), &mut *all) {
+                (Some(one), Some(list)) => list.push(one),
+                _ => *all = None,
+            }
+        }
+        groups.into_values().flatten().flatten().collect()
+    }
+
+    /// Turn every linked left and right that agree into one stereo track.
+    pub fn join_sides(&mut self) {
+        let pairs = self.pairs();
+        let mut lanes = BTreeMap::<u32, BTreeSet<u32>>::new();
+        for take in self.tracks.iter().filter_map(|t| t.take) {
+            lanes.entry(take.group).or_default().insert(take.lane);
+        }
+        let mut gone = BTreeSet::new();
+        for pair in &pairs {
+            let (l, r) = (&self.tracks[pair.left], &self.tracks[pair.right]);
+            let sides = l.clips.iter().zip(&r.clips);
+            let clips = sides.filter_map(|(l, r)| l.joined(r)).collect();
+            let take = l.take.filter(|t| lanes[&t.group].len() > 1);
+            let name = match pair.bus {
+                Some(bus) => self.tracks[bus].name.clone(),
+                None => title(l).to_owned(),
+            };
+            gone.insert(pair.right);
+            if pair.bus.is_some() {
+                gone.insert(pair.left);
+            }
+            let whole = &mut self.tracks[pair.home()];
+            whole.name = name;
+            whole.balance = if pair.bus.is_some() {
+                whole.balance
+            } else {
+                0.
+            };
+            whole.routing.auxiliary = false;
+            whole.take = take.map(|t| Take { side: 0, ..t });
+            whole.clips = clips;
+        }
+        let mut n = 0;
+        self.tracks.retain(|_| {
+            n += 1;
+            !gone.contains(&(n - 1))
+        });
+    }
+
+    /// Undo `join_sides`, for a format that keeps the sides apart. `before` is
+    /// the session as it was before joining. Tracks are matched by origin.
+    pub fn part_sides(&self, before: &Self) -> Self {
+        let mut known = BTreeMap::new();
+        for pair in before.pairs() {
+            if let Some(origin) = before.tracks[pair.home()].origin {
+                known.insert(origin, pair);
+            }
+        }
+        let mut out = self.clone();
+        out.tracks.clear();
+        for track in &self.tracks {
+            let whole = !track.routing.auxiliary && track.take.is_none_or(|t| t.side == 0);
+            let pair = track.origin.filter(|_| whole).and_then(|o| known.get(&o));
+            let Some(pair) = pair else {
+                out.tracks.push(track.clone());
+                continue;
+            };
+            let halves = track.clips.iter().map(Clip::halves);
+            let (left, right): (Vec<_>, Vec<_>) = halves.map(|[l, r]| (l, r)).unzip();
+            // What the balance leaves of each side.
+            let turn = track.balance;
+            let level = [1. - turn.max(0.), 1. + turn.min(0.)];
+            let sides = [(pair.left, left, level[0]), (pair.right, right, level[1])];
+            let sides = sides.map(|(n, clips, level)| {
+                let old = &before.tracks[n];
+                let mut side = match pair.bus {
+                    Some(_) => old.clone(),
+                    None => Track {
+                        name: old.name.clone(),
+                        origin: old.origin,
+                        balance: old.balance,
+                        gain: track.gain * level,
+                        ..track.clone()
+                    },
+                };
+                side.take = match (track.take, old.take) {
+                    (Some(new), Some(old)) if new.lane != 0 => Some(Take {
+                        side: old.side,
+                        ..new
+                    }),
+                    _ => old.take,
+                };
+                side.clips = clips;
+                side
+            });
+            if pair.bus.is_some() {
+                let mut bus = track.clone();
+                bus.clips.clear();
+                bus.take = None;
+                bus.routing.auxiliary = true;
+                out.tracks.push(bus);
+            } else if track.name != title(&before.tracks[pair.left]) {
+                let mut sides = sides;
+                sides[0].name = format!("{} · L", track.name);
+                sides[1].name = format!("{} · R", track.name);
+                out.tracks.extend(sides);
+                continue;
+            }
+            out.tracks.extend(sides);
+        }
+        out
+    }
+}

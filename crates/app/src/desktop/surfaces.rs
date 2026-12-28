@@ -1,0 +1,918 @@
+//! Control surfaces: their threads, what their controls do to the session, and
+//! the Peripherals window that sets them up.
+use super::*;
+use brotools_engine::Track;
+use brotools_surface::{
+    Button, Counter, Driver, Event, Midi, Names, Pair, Ports, Pot, Profile, Protocol, State,
+    StripKey, Target, Udp, Wheel, built_in,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::{
+    Mutex, MutexGuard, PoisonError,
+    atomic::AtomicBool,
+    mpsc::{Receiver, Sender, channel},
+};
+
+const MOST: usize = 8;
+/// A knob has no touch sensor. Its moves join into one edit until it rests.
+const REST: Duration = Duration::from_millis(600);
+/// Without an answer from the session for this long, the last state is shown.
+const PATIENCE: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct Board {
+    /// Batches of events the state already includes.
+    applied: u64,
+    state: Arc<State>,
+    errors: Vec<Option<String>>,
+}
+fn open(board: &Mutex<Board>) -> MutexGuard<'_, Board> {
+    board.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One surface on a thread of its own, because ports can be slow.
+struct Worker {
+    events: Receiver<Vec<Event>>,
+    heard: u64,
+    board: Arc<Mutex<Board>>,
+    stop: Arc<AtomicBool>,
+}
+impl Worker {
+    fn start<P: Ports + Send + 'static>(
+        ports: P,
+        profile: &Profile,
+        pairs: Vec<Pair>,
+        ctx: egui::Context,
+    ) -> Result<Self> {
+        let units = pairs.len();
+        let driver = Driver::new(ports, profile, pairs)?;
+        let (send, events) = channel();
+        let board = Arc::new(Mutex::new(Board::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (theirs, ended) = (board.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("control surface".into())
+            .spawn(move || run(driver, units, &send, &theirs, &ended, &ctx))?;
+        Ok(Self {
+            events,
+            heard: 0,
+            board,
+            stop,
+        })
+    }
+    fn hear(&mut self) -> Vec<Event> {
+        let batches: Vec<_> = self.events.try_iter().collect();
+        self.heard += batches.len() as u64;
+        batches.into_iter().flatten().collect()
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+fn run<P: Ports>(
+    mut driver: Driver<P>,
+    units: usize,
+    send: &Sender<Vec<Event>>,
+    board: &Mutex<Board>,
+    stop: &AtomicBool,
+    ctx: &egui::Context,
+) {
+    let start = Instant::now();
+    let (mut sent, mut level) = (0, Duration::ZERO);
+    while !stop.load(Relaxed) {
+        let now = start.elapsed();
+        let events = driver.poll(now);
+        if !events.is_empty() {
+            sent += 1;
+            if send.send(events).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+        let errors: Vec<_> = (0..units)
+            .map(|n| driver.error(n).map(str::to_owned))
+            .collect();
+        let (applied, state) = {
+            let mut board = open(board);
+            board.errors = errors;
+            (board.applied, board.state.clone())
+        };
+        // An older state would send a fader back to where the hand came from.
+        if applied == sent {
+            level = now;
+        }
+        if now.saturating_sub(level) < PATIENCE && applied != sent {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        driver.show(&state, now);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+/// A surface the user has set up, kept for the next start.
+struct Desk {
+    profile: String,
+    /// The unit from the left with the transport.
+    main: u8,
+    pairs: Vec<Pair>,
+    worker: std::result::Result<Worker, String>,
+}
+impl Desk {
+    fn new(profile: String, main: u8, pairs: Vec<Pair>, ctx: &egui::Context) -> Self {
+        let worker = connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string());
+        Self {
+            profile,
+            main,
+            pairs,
+            worker,
+        }
+    }
+}
+fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
+    let mut profile = built_in()
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or("this surface is no longer known")?;
+    (profile.main, profile.units) = (main, u8::try_from(pairs.len())?);
+    let (pairs, ctx) = (pairs.to_vec(), ctx.clone());
+    if profile.protocol != Protocol::Osc {
+        return Worker::start(Midi::default(), &profile, pairs, ctx);
+    }
+    let here = |p: &Pair| {
+        let listen = p.input.parse::<std::net::SocketAddr>();
+        listen.is_ok_and(|a| a.ip().is_loopback())
+    };
+    // Setting up an address outside this computer is the user's consent.
+    let ports = match pairs.iter().all(here) {
+        true => Udp::loopback(),
+        false => Udp::network(),
+    };
+    Worker::start(ports, &profile, pairs, ctx)
+}
+
+struct Panel {
+    profiles: Vec<Profile>,
+    picked: usize,
+    main: u8,
+    pairs: Vec<Pair>,
+    names: Names,
+    error: String,
+}
+impl Panel {
+    fn new() -> Self {
+        let mut panel = Self {
+            profiles: built_in(),
+            picked: 0,
+            main: 0,
+            pairs: vec![],
+            names: Names::default(),
+            error: String::new(),
+        };
+        panel.look();
+        panel.fit();
+        panel
+    }
+    fn look(&mut self) {
+        self.error.clear();
+        match Midi::default().names() {
+            Ok(names) => self.names = names,
+            Err(e) => self.error = e,
+        }
+    }
+    fn fit(&mut self) {
+        let Some(profile) = self.profiles.get(self.picked) else {
+            return;
+        };
+        let fresh = match profile.protocol {
+            Protocol::Osc => Pair {
+                input: "0.0.0.0:9000".into(),
+                output: String::new(),
+            },
+            _ => Pair::default(),
+        };
+        self.main = profile.main;
+        self.pairs = vec![fresh; usize::from(profile.units)];
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Surfaces {
+    desks: Vec<Desk>,
+    /// A number for every track that stays with it while the session is open.
+    ids: Vec<u64>,
+    next: u64,
+    held: Vec<(usize, Target)>,
+    /// When a knob without a touch sensor last turned.
+    turned: Option<Instant>,
+    /// The winding button that is down, and when it last moved the cursor.
+    winding: Option<(usize, Button, Instant)>,
+    panel: Option<Panel>,
+}
+impl Surfaces {
+    pub fn open(&mut self) {
+        self.panel = Some(Panel::new());
+    }
+    pub fn is_open(&self) -> bool {
+        self.panel.is_some()
+    }
+    /// A hand is on a control, so its edit is not finished.
+    pub fn holding(&self) -> bool {
+        !self.held.is_empty() || self.turned.is_some_and(|t| t.elapsed() < REST)
+    }
+    /// Tracks keep their numbers wherever they went. `places` has the new
+    /// place of each old track.
+    pub fn follow(&mut self, places: &[Option<usize>], count: usize) {
+        let mut ids = vec![None; count];
+        for (id, place) in self.ids.iter().zip(places) {
+            if let Some(slot) = place.and_then(|n| ids.get_mut(n)) {
+                *slot = Some(*id);
+            }
+        }
+        let mut fresh = || {
+            self.next += 1;
+            self.next
+        };
+        self.ids = ids
+            .into_iter()
+            .map(|id| id.unwrap_or_else(&mut fresh))
+            .collect();
+    }
+    fn track(&self, id: u64) -> Option<usize> {
+        self.ids.iter().position(|&n| n == id)
+    }
+    fn file() -> Result<PathBuf> {
+        let folder = recovery::root()?;
+        Ok(folder.with_file_name("surfaces.json"))
+    }
+    /// Reconnects what was set up before.
+    pub fn load(&mut self, ctx: &egui::Context) {
+        let Ok(bytes) = Self::file().and_then(|f| Ok(std::fs::read(f)?)) else {
+            return;
+        };
+        let read = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+        self.desks = understood(&read)
+            .into_iter()
+            .map(|(profile, main, pairs)| Desk::new(profile, main, pairs, ctx))
+            .collect();
+    }
+    fn save(&self) -> Result<()> {
+        let file = Self::file()?;
+        let folder = file.parent().ok_or("no settings folder")?;
+        std::fs::create_dir_all(folder)?;
+        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), &self.written())?;
+        temp.as_file().sync_all()?;
+        temp.persist(file)?;
+        Ok(())
+    }
+    fn written(&self) -> Value {
+        let pair = |p: &Pair| json!([p.input, p.output]);
+        let desk = |d: &Desk| {
+            let pairs: Vec<_> = d.pairs.iter().map(pair).collect();
+            json!({"profile": d.profile, "main": d.main, "ports": pairs})
+        };
+        self.desks.iter().map(desk).collect()
+    }
+}
+fn understood(file: &Value) -> Vec<(String, u8, Vec<Pair>)> {
+    let word = |v: &Value| v.as_str().map(str::to_owned);
+    let pair = |v: &Value| {
+        Some(Pair {
+            input: word(v.get(0)?)?,
+            output: word(v.get(1)?)?,
+        })
+    };
+    let desk = |v: &Value| {
+        let pairs = v["ports"].as_array()?.iter().map(pair);
+        let main = v["main"].as_u64().unwrap_or(0).try_into().ok()?;
+        Some((word(&v["profile"])?, main, pairs.collect::<Option<_>>()?))
+    };
+    let all = file.as_array().into_iter().flatten();
+    all.filter_map(desk).take(MOST).collect()
+}
+
+impl Studio {
+    /// Carries out what the surfaces did, then tells them how things stand.
+    /// `free` is false while a dialog holds the session. Returns whether a
+    /// recording should stop.
+    pub(super) fn surfaces(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        if self.surfaces.desks.is_empty() {
+            return false;
+        }
+        let recording = self.recording.is_some();
+        let mut stop = false;
+        let mut heard = Vec::new();
+        for (n, desk) in self.surfaces.desks.iter_mut().enumerate() {
+            if let Ok(worker) = &mut desk.worker {
+                heard.extend(worker.hear().into_iter().map(|e| (n, e)));
+            }
+        }
+        for (desk, event) in heard {
+            if let Event::Button { button, down: true } = event
+                && recording
+            {
+                stop |= matches!(button, Button::Stop | Button::Play | Button::Record);
+            }
+            self.heed(desk, event, free && !recording);
+        }
+        self.wind(ctx, free && !recording);
+        if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
+            self.commit_pending_mix();
+        }
+        if self.surfaces.turned.is_some() {
+            ctx.request_repaint_after(REST);
+        }
+        let state = Arc::new(self.shown());
+        for desk in &self.surfaces.desks {
+            if let Ok(worker) = &desk.worker {
+                let mut board = open(&worker.board);
+                (board.applied, board.state) = (worker.heard, state.clone());
+            }
+        }
+        stop
+    }
+    /// Moves the cursor for as long as a winding button is down.
+    fn wind(&mut self, ctx: &egui::Context, free: bool) {
+        let Some((_, button, since)) = &mut self.surfaces.winding else {
+            return;
+        };
+        let passed = since.elapsed().min(Duration::from_millis(100));
+        *since = Instant::now();
+        let back = *button == Button::Rewind;
+        ctx.request_repaint_after(Duration::from_millis(16));
+        if free {
+            // Ten times the normal speed, like the buttons on the screen.
+            self.nudge(passed.as_secs_f64() * if back { -10. } else { 10. });
+        }
+    }
+    fn nudge(&mut self, seconds: f64) {
+        let Some(doc) = &self.doc else { return };
+        let to = self.cursor as f64 + seconds * f64::from(doc.sample_rate);
+        self.action(Action::Seek(to.max(0.) as u64));
+    }
+    fn heed(&mut self, desk: usize, event: Event, free: bool) {
+        // Holds are followed in every state, or one could last for ever.
+        match event {
+            Event::Touch { on, held } => {
+                self.surfaces.held.retain(|h| *h != (desk, on));
+                if held {
+                    self.surfaces.held.push((desk, on));
+                }
+                return;
+            }
+            Event::Button { button, down }
+                if matches!(button, Button::Rewind | Button::Forward) =>
+            {
+                if down {
+                    self.surfaces.winding = Some((desk, button, Instant::now()));
+                } else if self
+                    .surfaces
+                    .winding
+                    .is_some_and(|w| (w.0, w.1) == (desk, button))
+                {
+                    self.surfaces.winding = None;
+                }
+                return;
+            }
+            Event::Link { up, .. } => {
+                let name = self.surfaces.desks.get(desk).map(|d| d.profile.clone());
+                let how = if up { "connected" } else { "stopped answering" };
+                self.status = format!("{} {how}", name.unwrap_or_default());
+                return;
+            }
+            _ if !free => return,
+            _ => {}
+        }
+        match event {
+            Event::Fader {
+                on: Target::Track(id),
+                position,
+            } => self.turn(id, |t| t.gain = mix::gain_at(position)),
+            Event::Pan { track, ticks } => {
+                self.surfaces.turned = Some(Instant::now());
+                self.turn(track, |t| place(t, |at| at + ticks as f32 * 0.02));
+            }
+            Event::PanTo { track, at } => {
+                self.surfaces.turned = Some(Instant::now());
+                self.turn(track, |t| place(t, |_| at));
+            }
+            Event::Strip { track, key } => self.strip(track, key),
+            Event::Set { track, key, on } => {
+                let Some(i) = self.surfaces.track(track) else {
+                    return;
+                };
+                match key {
+                    StripKey::Mute => self.turn(track, |t| t.mute = on),
+                    StripKey::Solo if self.solo.has(i) != on => {
+                        self.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
+                    }
+                    _ => {}
+                }
+            }
+            Event::Button { button, down: true } => self.button(button),
+            Event::Jog { wheel, ticks } => {
+                let click = match wheel {
+                    Wheel::Scrub => 0.01,
+                    Wheel::Jog => 0.05,
+                    Wheel::Shuttle => 0.5,
+                };
+                self.nudge(f64::from(ticks) * click);
+            }
+            _ => {}
+        }
+    }
+    /// The same edit as on the screen, for the track with this number.
+    fn turn(&mut self, id: u64, change: impl FnOnce(&mut Track)) {
+        let Some(i) = self.surfaces.track(id) else {
+            return;
+        };
+        let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) else {
+            return;
+        };
+        let mut next = track.clone();
+        change(&mut next);
+        if next != *track {
+            self.answer(i, tracks::Ask::Mix(Box::new(next)));
+        }
+    }
+    fn strip(&mut self, id: u64, key: StripKey) {
+        let Some(i) = self.surfaces.track(id) else {
+            return;
+        };
+        match key {
+            StripKey::Mute => self.turn(id, |t| t.mute = !t.mute),
+            StripKey::Solo => self.answer(i, tracks::Ask::Solo(solo::Press::Toggle)),
+            StripKey::Select => {
+                self.pick(i);
+                self.reveal = Some(i);
+            }
+            StripKey::Pot => self.turn(id, |t| match &mut t.pan {
+                Some(brotools_engine::Pan {
+                    left,
+                    right: Some(right),
+                    ..
+                }) if t.pan_points.is_empty() => (*left, *right) = (-1., 1.),
+                _ => place(t, |_| 0.),
+            }),
+            StripKey::Insert => {
+                let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
+                if used.is_some_and(|t| !t.inserts.is_empty()) {
+                    self.answer(i, tracks::Ask::Rack(0));
+                }
+            }
+            StripKey::Arm | StripKey::Auto => {}
+        }
+    }
+    fn button(&mut self, button: Button) {
+        let playing = self.playback.is_some() && !self.paused;
+        let action = match button {
+            Button::Play if !playing => Action::Play,
+            Button::Stop if playing => Action::Play,
+            Button::ToStart => Action::Seek(0),
+            Button::ToEnd => Action::Seek(self.end),
+            Button::Save => Action::Save(false),
+            Button::Undo => Action::Undo(false),
+            Button::Copy => Action::Copy(false),
+            Button::Cut => Action::Copy(true),
+            Button::Paste => Action::Paste,
+            Button::Delete => self.deletion(),
+            Button::Separate => self.separation(),
+            Button::Record => {
+                if let Err(e) = self.begin_take(None) {
+                    self.status = format!("Error · {e}");
+                }
+                return;
+            }
+            Button::Loop => {
+                let range = self.loopable();
+                let idle = self.playback.is_none() || self.paused;
+                if idle && (self.cycle.enabled || range.is_some()) {
+                    let on = self.cycle.enabled;
+                    self.cycle.recall(range.filter(|_| !on));
+                }
+                return;
+            }
+            Button::Marker => return self.drop_marker(),
+            Button::MemoryLocations => return self.open_locations(),
+            Button::ShowMix => return self.view = mix::View::Mix,
+            Button::ShowEdit => return self.view = mix::View::Edit,
+            Button::ShowTransport => return self.floats.transport ^= true,
+            Button::CounterMode => {
+                let all = rulers::Units::ALL;
+                let at = all.iter().position(|u| u.0 == self.units).unwrap_or(0);
+                return self.units = all[(at + 1) % all.len()].0;
+            }
+            Button::EditMode => {
+                let all = tools::Mode::ALL;
+                let at = all.iter().position(|m| m.0 == self.mode).unwrap_or(0);
+                return self.mode = all[(at + 1) % all.len()].0;
+            }
+            Button::EditTool => {
+                let all = tools::Tool::ALL;
+                let at = all.iter().position(|t| t.0 == self.tool).unwrap_or(0);
+                return self.tool = all[(at + 1) % all.len()].0;
+            }
+            _ => return,
+        };
+        if self.doc.is_some() {
+            self.action(action);
+        }
+    }
+    fn shown(&self) -> State {
+        let mut state = State {
+            assignment: "PN".into(),
+            ..State::default()
+        };
+        let playing = self.playback.is_some() && !self.paused;
+        let recording = self.recording.is_some();
+        for (light, on) in [
+            (Button::Play, playing || recording),
+            (Button::Stop, !playing && !recording),
+            (Button::Record, recording),
+            (Button::Loop, self.cycle.enabled),
+            (Button::ShowMix, self.view == mix::View::Mix),
+            (Button::ShowEdit, self.view == mix::View::Edit),
+        ] {
+            if on {
+                state.lights.insert(light);
+            }
+        }
+        let Some(doc) = &self.doc else { return state };
+        state.message = [
+            self.path
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            self.status.clone(),
+        ];
+        let rate = doc.sample_rate.max(1);
+        state.counter = match self.units {
+            rulers::Units::Bars => {
+                let (bar, beat, tick) = rulers::Bars::new(doc, &self.score).place(self.cursor);
+                Counter::Bars {
+                    bar: bar as u32,
+                    beat: beat as u32,
+                    tick: tick as u32,
+                }
+            }
+            rulers::Units::Minutes => {
+                let ms = u128::from(self.cursor) * 1000 / u128::from(rate);
+                Counter::Time {
+                    minutes: (ms / 60_000) as u32,
+                    seconds: (ms / 1000 % 60) as u32,
+                    millis: (ms % 1000) as u32,
+                }
+            }
+            rulers::Units::Samples => Counter::Samples(self.cursor),
+        };
+        let picked = self.selection.map(|s| s.0).or(self.paste_target);
+        let tracks = doc.tracks.iter().zip(&self.surfaces.ids).enumerate();
+        state.tracks = tracks
+            .map(|(i, (t, &id))| {
+                let meter = self.meters.strips.get(i).copied().unwrap_or_default();
+                let bars = meter.level[usize::from(!self.meters.ahead)];
+                brotools_surface::Track {
+                    id,
+                    name: t.name.clone(),
+                    value: mix::written(t.gain),
+                    fader: mix::throw(t.gain),
+                    pot: match t.pan {
+                        Some(p) => match p.right {
+                            Some(right) => Pot::Pan((p.left + right) / 2.),
+                            None => Pot::Pan(p.left),
+                        },
+                        None => Pot::Pan(t.balance),
+                    },
+                    mute: t.mute,
+                    solo: self.solo.has(i),
+                    arm: false,
+                    select: picked == Some(i),
+                    peak: bars.map(|level| 20. * level.log10()),
+                    clip: meter.clipped,
+                }
+            })
+            .collect();
+        state
+    }
+    pub(super) fn peripherals(&mut self, ctx: &egui::Context) {
+        let Some(mut panel) = self.surfaces.panel.take() else {
+            return;
+        };
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut remove, mut add) = (None, false);
+        egui::Modal::new("peripherals".into()).show(ctx, |ui| {
+            ui.set_width(560.);
+            ui.heading("Peripherals");
+            ui.label("Control surfaces");
+            for (n, desk) in self.surfaces.desks.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.button("Remove").clicked() {
+                        remove = Some(n);
+                    }
+                    ui.strong(&desk.profile);
+                    let troubles = match &desk.worker {
+                        Ok(worker) => open(&worker.board)
+                            .errors
+                            .iter()
+                            .flatten()
+                            .cloned()
+                            .collect(),
+                        Err(e) => vec![e.clone()],
+                    };
+                    match troubles.first() {
+                        Some(e) => ui.colored_label(C::LIGHT_RED, e),
+                        None => ui.label("Ports open"),
+                    };
+                });
+            }
+            if self.surfaces.desks.len() < MOST {
+                ui.separator();
+                let shown = panel.profiles.get(panel.picked).map_or("", |p| &p.name);
+                let before = panel.picked;
+                egui::ComboBox::from_id_salt("surface")
+                    .width(400.)
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for (n, profile) in panel.profiles.iter().enumerate() {
+                            ui.selectable_value(&mut panel.picked, n, &profile.name);
+                        }
+                    });
+                if panel.picked != before {
+                    panel.fit();
+                }
+                let profile = panel.profiles.get(panel.picked);
+                let network = profile.is_some_and(|p| p.protocol == Protocol::Osc);
+                if let Some(note) = profile.map(|p| &p.note).filter(|n| !n.is_empty()) {
+                    ui.label(note);
+                }
+                if !network {
+                    ui.horizontal(|ui| {
+                        let mut units = panel.pairs.len();
+                        ui.label("Units");
+                        ui.add(egui::DragValue::new(&mut units).range(1..=16));
+                        panel.pairs.resize(units, Pair::default());
+                        panel.main = panel.main.min(units as u8 - 1);
+                        let mut main = panel.main + 1;
+                        ui.label("Transport on unit");
+                        ui.add(egui::DragValue::new(&mut main).range(1..=units as u8));
+                        panel.main = main - 1;
+                    });
+                }
+                for (n, pair) in panel.pairs.iter_mut().enumerate() {
+                    ui.push_id(n, |ui| {
+                        ui.horizontal(|ui| {
+                            if network {
+                                ui.label("Listen on");
+                                let edit = |text| egui::TextEdit::singleline(text);
+                                ui.add(edit(&mut pair.input).desired_width(150.));
+                                ui.label("Device address and port");
+                                ui.add(edit(&mut pair.output).desired_width(150.));
+                            } else {
+                                ui.label(format!("Unit {}", n + 1));
+                                port(ui, "Receive from", &mut pair.input, &panel.names.inputs);
+                                port(ui, "Send to", &mut pair.output, &panel.names.outputs);
+                            }
+                        });
+                    });
+                }
+                if network {
+                    ui.label("Bro Tools listens to this device only.");
+                }
+                let ready = |p: &Pair| !p.input.is_empty() && (network || !p.output.is_empty());
+                let ready = !panel.pairs.is_empty() && panel.pairs.iter().all(ready);
+                ui.horizontal(|ui| {
+                    add = ui
+                        .add_enabled(ready, egui::Button::new("Connect"))
+                        .clicked();
+                    if ui.button("Refresh").clicked() {
+                        panel.look();
+                    }
+                });
+            }
+            if !panel.error.is_empty() {
+                ui.colored_label(C::LIGHT_RED, &panel.error);
+            }
+            ui.separator();
+            close |= ui.button("Close").clicked();
+        });
+        // Ports open on another thread, so look again for the outcome.
+        ctx.request_repaint_after(Duration::from_millis(250));
+        if let Some(n) = remove {
+            self.surfaces.desks.remove(n);
+            self.surfaces.held.clear();
+            self.surfaces.winding = None;
+        }
+        if add && let Some(profile) = panel.profiles.get(panel.picked) {
+            let desk = Desk::new(profile.name.clone(), panel.main, panel.pairs.clone(), ctx);
+            self.surfaces.desks.push(desk);
+            panel.fit();
+        }
+        if (add || remove.is_some())
+            && let Err(e) = self.surfaces.save()
+        {
+            panel.error = format!("This setup will not be remembered: {e}");
+        }
+        if !close {
+            self.surfaces.panel = Some(panel);
+        }
+    }
+}
+/// Moves both sides of a strip together. Automation keeps its own way.
+fn place(track: &mut Track, to: impl Fn(f32) -> f32) {
+    if !track.pan_points.is_empty() {
+        return;
+    }
+    let Some(pan) = &mut track.pan else {
+        track.balance = to(track.balance).clamp(-1., 1.);
+        return;
+    };
+    let Some(right) = &mut pan.right else {
+        pan.left = to(pan.left).clamp(-1., 1.);
+        return;
+    };
+    let middle = (pan.left + *right) / 2.;
+    let step = to(middle) - middle;
+    pan.left = (pan.left + step).clamp(-1., 1.);
+    *right = (*right + step).clamp(-1., 1.);
+}
+fn port(ui: &mut egui::Ui, label: &str, picked: &mut String, all: &[String]) {
+    ui.label(label);
+    let shown = if picked.is_empty() {
+        "Choose…"
+    } else {
+        picked.as_str()
+    }
+    .to_owned();
+    let unique: BTreeSet<_> = all.iter().collect();
+    egui::ComboBox::from_id_salt(label)
+        .width(150.)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for name in unique {
+                ui.selectable_value(picked, name.clone(), name);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    fn studio() -> Studio {
+        let names = ["Kick", "Vox", "Verb"];
+        let doc = Session {
+            version: 1,
+            locations: vec![],
+            minimum_frames: None,
+            sample_rate: 48_000,
+            tracks: names.map(|n| Track::auxiliary(n.into())).into(),
+        };
+        let mut studio = Studio::default();
+        let path = std::env::temp_dir().join("surfaces.brotools");
+        studio.refresh(doc, path, MediaPool::default()).unwrap();
+        studio
+    }
+    fn vox(studio: &Studio) -> &Track {
+        &studio.doc.as_ref().unwrap().tracks[1]
+    }
+
+    #[test]
+    fn a_held_fader_is_one_edit_and_dialogs_keep_it_out() {
+        let mut studio = studio();
+        let id = studio.surfaces.ids[1];
+        let on = Target::Track(id);
+        let fader = |position| Event::Fader { on, position };
+        studio.heed(0, Event::Touch { on, held: true }, true);
+        for step in 1..=5 {
+            studio.heed(0, fader(step as f32 / 10.), true);
+        }
+        assert!(studio.surfaces.holding());
+        assert!((mix::throw(vox(&studio).gain) - 0.5).abs() < 1e-3);
+        studio.heed(0, fader(0.9), false);
+        assert!((mix::throw(vox(&studio).gain) - 0.5).abs() < 1e-3);
+        // Letting go counts even while a dialog is open.
+        studio.heed(0, Event::Touch { on, held: false }, false);
+        assert!(!studio.surfaces.holding());
+        studio.action(Action::Undo(false));
+        assert_eq!(vox(&studio).gain, 1.);
+        assert_eq!(studio.history.done(), 0);
+    }
+    #[test]
+    fn strips_keep_their_numbers_when_tracks_move() {
+        let mut studio = studio();
+        let (vox_id, verb_id) = (studio.surfaces.ids[1], studio.surfaces.ids[2]);
+        let mut next = studio.doc.clone().unwrap();
+        next.tracks.remove(0);
+        let path = studio.path.clone();
+        studio.refresh(next, path, MediaPool::default()).unwrap();
+        assert_eq!(studio.surfaces.ids, [vox_id, verb_id]);
+        let key = StripKey::Mute;
+        studio.heed(0, Event::Strip { track: vox_id, key }, true);
+        let doc = studio.doc.as_ref().unwrap();
+        assert_eq!(
+            doc.tracks.iter().map(|t| t.mute).collect::<Vec<_>>(),
+            [true, false]
+        );
+        let key = StripKey::Solo;
+        for on in [true, true, false] {
+            studio.heed(
+                0,
+                Event::Set {
+                    track: verb_id,
+                    key,
+                    on,
+                },
+                true,
+            );
+            assert_eq!(studio.solo.has(1), on);
+        }
+    }
+    #[test]
+    fn a_wide_strip_moves_both_sides_and_centers_apart() {
+        let mut studio = studio();
+        let id = studio.surfaces.ids[1];
+        studio.doc.as_mut().unwrap().tracks[1].pan = Some(brotools_engine::Pan {
+            left: -1.,
+            right: Some(0.5),
+            center: -3.,
+        });
+        studio.heed(
+            0,
+            Event::Pan {
+                track: id,
+                ticks: 10,
+            },
+            true,
+        );
+        let pan = vox(&studio).pan.unwrap();
+        assert!((pan.left + 0.8).abs() < 1e-6 && (pan.right.unwrap() - 0.7).abs() < 1e-6);
+        assert!(studio.surfaces.holding());
+        let key = StripKey::Pot;
+        studio.heed(0, Event::Strip { track: id, key }, true);
+        let pan = vox(&studio).pan.unwrap();
+        assert_eq!((pan.left, pan.right), (-1., Some(1.)));
+    }
+    #[test]
+    fn setups_survive_a_restart() {
+        let pairs = vec![Pair {
+            input: "X-Touch in".into(),
+            output: "X-Touch out".into(),
+        }];
+        let mut surfaces = Surfaces::default();
+        surfaces.desks.push(Desk {
+            profile: "HUI".into(),
+            main: 2,
+            pairs: pairs.clone(),
+            worker: Err("not started".into()),
+        });
+        let read = understood(&surfaces.written());
+        assert_eq!(read, [("HUI".to_owned(), 2, pairs)]);
+        assert!(understood(&json!({"profile": 1})).is_empty());
+        assert!(understood(&json!([{"profile": "HUI", "ports": [["one"]]}])).is_empty());
+    }
+    #[test]
+    fn a_tablet_moves_a_fader_and_hears_back() -> Result<()> {
+        let tablet = UdpSocket::bind("127.0.0.1:0")?;
+        tablet.set_read_timeout(Some(Duration::from_millis(20)))?;
+        // A port that was free a moment ago.
+        let listen = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        let pair = Pair {
+            input: listen.to_string(),
+            output: tablet.local_addr()?.to_string(),
+        };
+        let ctx = egui::Context::default();
+        let mut studio = studio();
+        let desk = Desk::new("OSC tablet".into(), 0, vec![pair], &ctx);
+        assert!(desk.worker.is_ok());
+        studio.surfaces.desks.push(desk);
+        let osc = |address: &str, value: f32| {
+            let mut bytes = address.as_bytes().to_vec();
+            bytes.resize((bytes.len() / 4 + 1) * 4, 0);
+            bytes.extend(b",f\0\0");
+            bytes.extend(value.to_be_bytes());
+            bytes
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut buffer = [0; 2048];
+        let mut named = false;
+        while (mix::throw(vox(&studio).gain) - 0.25).abs() > 1e-3 || !named {
+            assert!(
+                Instant::now() < until,
+                "gain {}, named {named}",
+                vox(&studio).gain
+            );
+            let _ = ctx.run(Default::default(), |ctx| _ = studio.surfaces(ctx, true));
+            // The screen shows the name of the second strip.
+            if let Ok(size) = tablet.recv(&mut buffer) {
+                named |= buffer[..size].windows(3).any(|w| w == b"Vox");
+            }
+            tablet.send_to(&osc("/strip/2/fader", 0.25), listen)?;
+        }
+        Ok(())
+    }
+}

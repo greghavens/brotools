@@ -227,8 +227,11 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
 fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
     // A file can be swapped for another recording under the same name.
     let source = |a: &Clip, b: &Clip| {
-        let known = a.sha256.is_none() || a.sha256 == b.sha256;
-        a.media == b.media && known
+        let known = |a: Option<&str>, b| a.is_none() || a == b;
+        a.right.is_some() == b.right.is_some()
+            && a.files()
+                .zip(b.files())
+                .all(|(a, b)| a.0 == b.0 && known(a.1, b.1))
     };
     a == b
         || a.len() == b.len()

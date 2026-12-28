@@ -116,6 +116,12 @@ fn response([a, b, c, d]: [u8; 4]) -> [u8; 4] {
     .map(|r| (r & 0x7f) as u8)
 }
 
+/// The ninth fader is the master.
+fn number(fader: u8) -> usize {
+    let fader = usize::from(fader);
+    if fader < STRIPS { fader } else { MASTER }
+}
+
 /// Clicks from a wheel: six bits and a sign, set for counter-clockwise.
 fn ticks(value: u8) -> i32 {
     let n = i32::from(value & 0x3f);
@@ -144,6 +150,11 @@ impl Mcu {
         out.extend(body);
         out.push(0xf7);
         out
+    }
+    /// Asks who is there.
+    fn greet(&mut self, now: Duration, io: &mut Io) {
+        self.link = Link::Waiting(now);
+        io.bytes.extend(self.sysex(&[0]));
     }
     fn up(&mut self, now: Duration, io: &mut Io) {
         if self.link != Link::Up {
@@ -178,13 +189,31 @@ impl Mcu {
                 return;
             }
             Message::Short(status, a, b) => (status, a, b),
-            _ => return,
+            Message::Reset => {
+                io.inputs.push(Input::Down);
+                self.greet(now, io);
+                return;
+            }
+            // Only notes hold anything.
+            Message::Cut(0x80 | 0x90, first) => {
+                let button = |a| BUTTONS.iter().find(|(n, _)| *n == a);
+                io.inputs.extend(match first {
+                    None => Some(Input::DoubtAll),
+                    Some(a) if (TOUCH..=TOUCH + 8).contains(&a) => {
+                        Some(Input::Doubt(number(a - TOUCH)))
+                    }
+                    Some(a) => button(a).map(|(_, b)| Input::Button(*b, false)),
+                });
+                return;
+            }
+            Message::Cut(..) => return,
+            Message::Sysex(_) => return,
         };
         let strip = usize::from(a % 8);
         let input = match (status, a) {
             (0xe0..=0xe8, _) => {
                 let raw = u16::from(b) << 7 | u16::from(a);
-                let fader = usize::from(status & 0xf);
+                let fader = number(status & 0xf);
                 Input::Fader(fader, f32::from(raw) / 16383.)
             }
             (0x80 | 0x90, _) => {
@@ -204,7 +233,7 @@ impl Mcu {
                     // Still proof that somebody is there.
                     Some(_) => return self.up(now, io),
                     None if (TOUCH..=TOUCH + 8).contains(&a) => {
-                        Input::Touch(usize::from(a - TOUCH), down)
+                        Input::Touch(number(a - TOUCH), down)
                     }
                     None => match BUTTONS.iter().find(|(n, _)| *n == a) {
                         Some((_, button)) => Input::Button(*button, down),
@@ -224,8 +253,7 @@ impl Mcu {
 impl Codec for Mcu {
     fn open(&mut self, now: Duration, io: &mut Io) {
         self.parser = Parser::default();
-        self.link = Link::Waiting(now);
-        io.bytes.extend(self.sysex(&[0]));
+        self.greet(now, io);
     }
     fn close(&mut self) {
         self.link = Link::Off;
@@ -247,7 +275,7 @@ impl Codec for Mcu {
     fn ready(&self) -> bool {
         matches!(self.link, Link::Assumed | Link::Up)
     }
-    fn draw(&self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
+    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
         if self.lcd_meters {
             sent.put(Slot::Setup(STRIPS), &self.sysex(&[0x21, 1]), now, out);
         }
@@ -281,7 +309,12 @@ impl Codec for Mcu {
         }
         let mut fader = |sent: &mut Sent, i: usize, at: f32| {
             let [high, low] = travel(at);
-            sent.put(Slot::Fader(i), &[0xe0 + i as u8, low, high], now, out);
+            sent.put(
+                Slot::Fader(i),
+                &[0xe0 + i.min(STRIPS) as u8, low, high],
+                now,
+                out,
+            );
         };
         if let Some(at) = face.master {
             fader(sent, MASTER, at);

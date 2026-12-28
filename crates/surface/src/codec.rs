@@ -1,11 +1,13 @@
-//! What both protocols share: one unit's controls, its face, and the record
+//! What the protocols share: one unit's controls, its face, and the record
 //! of what it already shows.
-use crate::{Button, Counter, Protocol, StripKey, model::Pot};
+use crate::{Button, Counter, Profile, Protocol, StripKey, model::Pot, motor::NEAR};
 use std::{collections::HashMap, time::Duration};
 
+/// Strips of a unit whose protocol fixes the number.
 pub(crate) const STRIPS: usize = 8;
-/// Fader number of the master on a Mackie Control main unit.
-pub(crate) const MASTER: usize = STRIPS;
+pub(crate) const MOST_STRIPS: usize = 64;
+/// Fader number of the master.
+pub(crate) const MASTER: usize = MOST_STRIPS;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Input {
@@ -14,10 +16,18 @@ pub(crate) enum Input {
     /// The unit is there but silent. Drive it anyway.
     Assumed,
     Down,
+    /// The release of a touch may have been lost. The motor stays off until
+    /// the fader is moved, touched or let go.
+    Doubt(usize),
+    /// The same for everything that is down.
+    DoubtAll,
     Touch(usize, bool),
     Fader(usize, f32),
     Pot(usize, i32),
+    /// Position of a knob with ends, from 0 to 1.
+    Knob(usize, f32),
     Strip(usize, StripKey),
+    Set(usize, StripKey, bool),
     Button(Button, bool),
     Jog(i32),
     Parameter(u8, i32),
@@ -39,23 +49,43 @@ pub(crate) trait Codec: Send {
     fn tick(&mut self, now: Duration, io: &mut Io);
     /// Whether the unit can be drawn on.
     fn ready(&self) -> bool;
-    fn draw(&self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>);
+    /// Whether a fader reports the hand on it, if the profile says they do.
+    fn feels(&self, _fader: usize) -> bool {
+        true
+    }
+    /// Whether a fader or a knob is ever told where to stand.
+    fn drives(&self, _slot: Slot) -> bool {
+        true
+    }
+    /// What a position becomes on its way to a fader or a knob, and how much
+    /// a repetition of it can differ. Motors do not stop exactly.
+    fn repeats(&self, _slot: Slot, at: f32) -> (f32, f32) {
+        (at, NEAR)
+    }
+    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>);
 }
 
-pub(crate) fn codec(protocol: Protocol, main: bool, lcd_meters: bool) -> Box<dyn Codec> {
-    match protocol {
-        Protocol::MackieControl => Box::new(crate::mcu::Mcu::new(main, lcd_meters)),
+pub(crate) fn codec(profile: &Profile, main: bool) -> Box<dyn Codec> {
+    match profile.protocol {
+        Protocol::MackieControl => Box::new(crate::mcu::Mcu::new(main, profile.lcd_meters)),
         Protocol::Hui => Box::new(crate::hui::Hui::default()),
+        Protocol::Command8 => Box::new(crate::command8::Command8::default()),
+        Protocol::Midi => Box::new(crate::generic::Generic::new(profile)),
+        Protocol::Osc => Box::new(crate::osc::Osc::new(profile)),
     }
 }
 
 #[derive(Default)]
 pub(crate) struct StripFace {
+    /// A track is here. Everything else is empty without one.
+    pub used: bool,
     /// Absent while a hand holds it.
     pub fader: Option<f32>,
     pub name: String,
     pub value: String,
     pub pot: Pot,
+    /// The knob is being turned, so its position is not sent back.
+    pub turning: bool,
     pub mute: bool,
     pub solo: bool,
     pub arm: bool,
@@ -64,7 +94,7 @@ pub(crate) struct StripFace {
     pub clip: bool,
 }
 pub(crate) struct Face<'a> {
-    pub strips: [StripFace; STRIPS],
+    pub strips: Vec<StripFace>,
     /// Absent on extenders and while a hand holds it.
     pub master: Option<f32>,
     /// Whether this unit has the parts that exist once per surface.
@@ -90,16 +120,24 @@ pub(crate) enum Slot {
     Counter,
     Assignment,
     Message(usize),
+    Key(usize, StripKey),
+    Control(usize),
 }
 
 /// The last bytes sent for each part of a unit.
 #[derive(Default)]
-pub(crate) struct Sent(HashMap<Slot, (Vec<u8>, Duration)>);
+pub(crate) struct Sent {
+    shown: HashMap<Slot, (Vec<u8>, Duration)>,
+    moved: Vec<Slot>,
+}
 impl Sent {
     pub fn put(&mut self, slot: Slot, bytes: &[u8], now: Duration, out: &mut Vec<u8>) {
-        if self.0.get(&slot).is_none_or(|(old, _)| old != bytes) {
+        if self.shown.get(&slot).is_none_or(|(old, _)| old != bytes) {
             out.extend(bytes);
-            self.0.insert(slot, (bytes.to_vec(), now));
+            self.shown.insert(slot, (bytes.to_vec(), now));
+            if matches!(slot, Slot::Fader(_) | Slot::Ring(_)) {
+                self.moved.push(slot);
+            }
         }
     }
     /// Meters fall by themselves, so a steady level has to be repeated.
@@ -113,16 +151,20 @@ impl Sent {
     ) {
         const AGAIN: Duration = Duration::from_millis(250);
         let stale = |at: Duration| !silent && now.saturating_sub(at) >= AGAIN;
-        if self.0.get(&slot).is_some_and(|(_, at)| stale(*at)) {
-            self.0.remove(&slot);
+        if self.shown.get(&slot).is_some_and(|(_, at)| stale(*at)) {
+            self.shown.remove(&slot);
         }
         self.put(slot, bytes, now, out);
     }
+    /// Faders and rings sent since the last call.
+    pub fn moved(&mut self) -> Vec<Slot> {
+        std::mem::take(&mut self.moved)
+    }
     pub fn forget(&mut self, slot: Slot) {
-        self.0.remove(&slot);
+        self.shown.remove(&slot);
     }
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.shown.clear();
     }
 }
 
@@ -154,4 +196,39 @@ pub(crate) fn level(db: f32) -> u8 {
         -60., -50., -40., -30., -20., -14., -10., -8., -6., -4., -2., 0.,
     ];
     STEPS.iter().filter(|s| db >= **s).count() as u8
+}
+
+/// What is down, by the control that holds it. Two controls can do the same.
+#[derive(Default)]
+pub(crate) struct Holds(Vec<(usize, Input, Duration)>);
+impl Holds {
+    /// Notes a press or a release of `end`, the input that ends the hold.
+    /// Answers whether the first took hold or the last let go.
+    pub fn set(&mut self, source: usize, end: Input, down: bool, now: Duration) -> bool {
+        let before = self.has(end);
+        self.0.retain(|h| (h.0, h.1) != (source, end));
+        if down {
+            self.0.push((source, end, now));
+        }
+        before != self.has(end)
+    }
+    pub fn has(&self, end: Input) -> bool {
+        self.0.iter().any(|h| h.1 == end)
+    }
+    pub fn renew(&mut self, end: Input, now: Duration) {
+        for hold in self.0.iter_mut().filter(|h| h.1 == end) {
+            hold.2 = now;
+        }
+    }
+    /// Ends holds that were not renewed for so long.
+    pub fn expire(&mut self, lease: Duration, now: Duration) -> Vec<Input> {
+        let over = |h: &(usize, Input, Duration)| now.saturating_sub(h.2) >= lease;
+        let mut ends: Vec<_> = self.0.iter().filter(|h| over(h)).map(|h| h.1).collect();
+        self.0.retain(|h| !over(h));
+        ends.retain(|end| !self.has(*end));
+        ends
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
 }

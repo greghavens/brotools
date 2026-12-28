@@ -184,6 +184,7 @@ mod tests {
             muted: false,
             sha256: None,
             media: "a.wav".into(),
+            right: None,
             start,
             offset: 1_000 + start,
             frames,

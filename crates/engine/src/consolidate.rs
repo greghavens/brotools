@@ -60,6 +60,7 @@ impl Session {
                     muted: false,
                     sha256: Some(sha256?),
                     media: portable_path(&file, &root),
+                    right: None,
                     start: range.start,
                     offset: 0,
                     frames: range.end - range.start,

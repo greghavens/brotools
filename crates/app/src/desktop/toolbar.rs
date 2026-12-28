@@ -6,6 +6,7 @@ use rulers::{Bars, Units};
 use skin::*;
 
 pub(super) const HIGH: f32 = 84.;
+const SOLOS: &str = "Clear Solos";
 const BLUE: C = C::from_rgb(47, 121, 163);
 const GREEN: C = C::from_rgb(63, 150, 82);
 const AMBER: C = C::from_rgb(196, 128, 40);
@@ -182,7 +183,7 @@ impl Studio {
             self.cycle.recall(range.filter(|_| !on));
         }
     }
-    fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
+    pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
         let press = ui.interact(place, ui.id().with("counter units"), egui::Sense::click());
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Counter units")
@@ -270,12 +271,21 @@ impl Studio {
             .as_ref()
             .is_some_and(|d| d.tracks.iter().any(|t| t.mute));
         for (left, art, on, color) in [
-            (282., "status-solo", self.solo.is_some(), AMBER),
+            (282., "status-solo", self.solo.any(), AMBER),
             (300., "status-mute", muted, AMBER),
         ] {
             let ink = if on { color } else { C::from_gray(60) };
             icons::mark(ui, at(o, 60., left, 12., 12.), art, ink);
         }
+        let place = at(o, 60., 282., 12., 12.);
+        let press = ui.interact(place, ui.id().with(SOLOS), egui::Sense::click());
+        press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, SOLOS));
+        if press.clicked() {
+            self.solo.clear();
+            self.mix();
+        }
+        egui::Popup::context_menu(&press).show(|ui| self.solo.choices(ui));
+        press.on_hover_text("Click to clear every solo · right-click for how solos add up");
     }
     fn grids(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         well(ui, at(o, 17., 8., 50., 149.));
@@ -335,7 +345,7 @@ impl Studio {
                 });
             });
     }
-    fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+    pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         well(ui, at(o, 7., 10., 45., 300.));
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);

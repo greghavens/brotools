@@ -9,7 +9,7 @@ files = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "LICENSE", ".gitign
                                 ".cargo/config.toml", ".github/workflows/ci.yml",
                                 ".github/workflows/release.yml")]
 files += [Path("README.md"), Path("AGENTS.md")]
-for root, patterns in {"crates": ["Cargo.toml","*.rs"], "scripts":["*.sh"], "tools":["*.py"],
+for root, patterns in {"crates": ["*.toml","*.rs"], "scripts":["*.sh"], "tools":["*.py"],
                        "packaging":["*.plist","*.sh","*.desktop"], "docs":["*.html","*.css","*.jpg","*.png","*.webp","*.svg","*.woff2","*.txt",".nojekyll"],
                        "assets":["*.svg","*.png","*.ico","*.json","*.md"]}.items():
     for pattern in patterns:

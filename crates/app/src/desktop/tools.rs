@@ -232,6 +232,7 @@ mod tests {
             muted: false,
             sha256: None,
             media: "a.wav".into(),
+            right: None,
             start: 1_000,
             offset: 300,
             frames: 500,
@@ -518,6 +519,36 @@ mod tests {
         window.studio.run(Action::Paste)?;
         let total = |clips: &[(u64, u64, u64)]| clips.iter().map(|c| c.2).sum::<u64>();
         assert_eq!(total(&window.clips(1)), total(&before));
+        Ok(())
+    }
+    #[test]
+    fn choosing_a_track_or_clip_lets_go_of_the_old_target() -> Result<()> {
+        let mut window = Window::new()?;
+        let studio = &mut window.studio;
+        studio.span = Some(Span::new(0, 12_000));
+        studio.span.as_mut().unwrap().extend(1, 24_000);
+        studio.run(Action::Copy(false))?;
+        studio.pick_clip(1, 0);
+        assert!(studio.span.is_none() && !studio.ranged());
+        assert_eq!(studio.selection, Some((1, 0)));
+        studio.pick(0);
+        assert_eq!((studio.selection, studio.paste_target), (None, Some(0)));
+        studio.pick_clip(0, 0);
+        studio.pick(0);
+        assert_eq!(studio.selection, Some((0, 0)));
+        Ok(())
+    }
+    #[test]
+    fn a_refused_open_keeps_the_meters_and_a_missing_clock_is_explained() -> Result<()> {
+        let mut window = Window::new()?;
+        let studio = &mut window.studio;
+        studio.meters.strips.resize(2, Default::default());
+        studio.doc.as_mut().unwrap().tracks[0].gain = 0.5;
+        assert!(studio.run(Action::Open("Other.brotools".into())).is_err());
+        assert_eq!(studio.meters.strips.len(), 2);
+        studio.open_tempo();
+        assert!(studio.tempo.is_none());
+        assert!(studio.status.contains("MIDI track"));
         Ok(())
     }
     #[test]

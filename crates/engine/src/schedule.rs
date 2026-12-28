@@ -84,7 +84,7 @@ mod tests {
         let audio = Arc::new(vec![[0.; 2]]);
         let regions: Vec<_> = (0..65536)
             .map(|i| Region {
-                source: crate::Source::Audio(audio.clone()),
+                source: crate::Source::Audio(audio.clone(), None),
                 start: i * 1024,
                 stop: i * 1024 + 1,
                 offset: 0,

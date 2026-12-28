@@ -1827,3 +1827,301 @@ fn strips_report_their_levels_on_both_sides_of_the_fader() -> Result<()> {
     assert_eq!(plain.mixer().take_peaks(0), [[0.; 2]; 2]);
     Ok(())
 }
+
+/// A linked pair feeding its own bus, the way older documents hold stereo.
+fn linked() -> Result<(tempfile::TempDir, PathBuf, Session)> {
+    let (dir, path, _) = fixture()?;
+    let mut files = vec![];
+    for (name, step) in [("left.wav", 1103), ("right.wav", 2801)] {
+        let file = dir.path().join(name);
+        let mut writer = hound::WavWriter::create(
+            &file,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for n in 0..4000i32 {
+            writer.write_sample((n * step % 30_000 - 15_000) as i16)?
+        }
+        writer.finalize()?;
+        files.push(file);
+    }
+    let mut doc = Session::stems(&path, &files)?;
+    doc.bind_media(&path)?;
+    let mut bus = brotools_engine::Track::auxiliary("Vocals".into());
+    (bus.gain, bus.origin) = (0.7, Some(40));
+    bus.pan = Some(brotools_engine::Pan {
+        left: -0.5,
+        right: Some(0.25),
+        center: -3.,
+    });
+    for (n, t) in doc.tracks.iter_mut().enumerate() {
+        t.name = format!("Vocals · {}", ["L", "R"][n]);
+        t.balance = [-1., 1.][n];
+        t.origin = Some(41 + n as u64);
+        t.routing.output = Some("Vocals".into());
+        t.take = Some(brotools_engine::Take {
+            group: 1,
+            lane: 0,
+            side: n as u8 + 1,
+        });
+        t.clips[0].frames = 3000;
+        t.clips[0].gain = 0.8;
+        t.clips[0].fades = Some(brotools_engine::Fades {
+            in_shape: Default::default(),
+            out_shape: Default::default(),
+            first: 0,
+            end: 3000,
+            fade_in: 500,
+            fade_out: 0,
+        });
+    }
+    doc.tracks.insert(0, bus);
+    Ok((dir, path, doc))
+}
+
+#[test]
+fn joined_sides_sound_the_same_and_come_apart_again() -> Result<()> {
+    let (dir, path, before) = linked()?;
+    let mut doc = before.clone();
+    doc.join_sides();
+    assert_eq!(doc.tracks.len(), 1);
+    let track = &doc.tracks[0];
+    assert_eq!((track.name.as_str(), track.take), ("Vocals", None));
+    assert!(!track.routing.auxiliary);
+    let right = track.clips[0].right.as_ref().unwrap();
+    assert_eq!(right.media.to_str(), Some("right.wav"));
+    assert_eq!(doc.part_sides(&before), before);
+
+    let render = |doc: &Session| -> Result<Vec<[f32; 2]>> {
+        let mut out = vec![[0.; 2]; 3500];
+        let mut p = doc.prepare(&path)?;
+        p.play();
+        out.chunks_mut(333).for_each(|b| p.render(b));
+        Ok(out)
+    };
+    let (a, b) = (render(&before)?, render(&doc)?);
+    assert!(a[2000][0] != a[2000][1]);
+    for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
+        assert!((a - b).abs() < 1e-6, "{a} {b}");
+    }
+
+    // Each side draws its own waveform.
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.compile(&path, &mut pool)?;
+    let clip = &doc.tracks[0].clips[0];
+    let tiles = pool.peak_tiles(&path, 48000, clip, 8)?;
+    assert!(tiles.len() == 2 && tiles[0] != tiles[1]);
+    let whole = pool.peak_tile(&path, 48000, clip, 8)?;
+    assert_eq!(*whole, pool.peaks(&path, 48000, clip, 8)?);
+    let again = pool.peak_tile(&path, 48000, clip, 8)?;
+    assert!(std::sync::Arc::ptr_eq(&whole, &again));
+    let mut other = clip.clone();
+    other.right.as_mut().unwrap().media = "left.wav".into();
+    assert!(whole != pool.peak_tile(&path, 48000, &other, 8)?);
+    for (n, peak) in whole.iter().enumerate() {
+        assert_eq!(peak[0], tiles[0][n][0].min(tiles[1][n][0]));
+        assert_eq!(peak[1], tiles[0][n][1].max(tiles[1][n][1]));
+    }
+    assert_eq!(pool.length(&path, 48000, clip), Some(4000));
+
+    // Both recordings travel with the project.
+    let moved = doc.collect_media(&path, &dir.path().join("Moved"), None)?;
+    let kept = Session::load(&moved)?;
+    let clip = &kept.tracks[0].clips[0];
+    assert!(clip.right.as_ref().is_some_and(|r| r.media != clip.media));
+    kept.prepare(&moved)?;
+    Ok(())
+}
+
+#[test]
+fn a_replaced_right_side_gets_a_new_waveform() -> Result<()> {
+    let (dir, path, mut doc) = linked()?;
+    let left = doc.clone();
+    doc.join_sides();
+    doc.tracks[0].clips[0].sha256 = None;
+    doc.tracks[0].clips[0].right.as_mut().unwrap().sha256 = None;
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.compile(&path, &mut pool)?;
+    let clip = doc.tracks[0].clips[0].clone();
+    let old = pool.peak_tile(&path, 48000, &clip, 8)?;
+    // Only the left recording stays in use while the right one is replaced.
+    let mut one = left;
+    one.tracks.truncate(2);
+    pool.retain_referenced(&path, &one, &Default::default());
+    fs::copy(dir.path().join("left.wav"), dir.path().join("right.wav"))?;
+    doc.compile(&path, &mut pool)?;
+    let new = pool.peak_tile(&path, 48000, &clip, 8)?;
+    assert_eq!(*new, pool.peaks(&path, 48000, &clip, 8)?);
+    assert!(new != old);
+    Ok(())
+}
+
+#[test]
+fn edits_to_a_joined_track_reach_both_sides() -> Result<()> {
+    let (_dir, _, before) = linked()?;
+    let mut doc = before.clone();
+    doc.join_sides();
+    doc.split(0, 0, 1000)?;
+    doc.tracks[0].clips[1].start = 5000;
+    doc.tracks[0].gain = 0.5;
+    let parted = doc.part_sides(&before);
+    assert_eq!(parted.tracks.len(), 3);
+    assert_eq!(parted.tracks[0].gain, 0.5);
+    for (now, old) in parted.tracks[1..].iter().zip(&before.tracks[1..]) {
+        assert_eq!(
+            (&now.name, now.origin, now.take),
+            (&old.name, old.origin, old.take)
+        );
+        assert!(
+            now.clips
+                .iter()
+                .all(|c| c.media == old.clips[0].media && c.right.is_none())
+        );
+        assert_eq!((now.clips[1].start, now.clips[1].offset), (5000, 1000));
+    }
+    Ok(())
+}
+
+#[test]
+fn sides_that_differ_stay_apart() -> Result<()> {
+    let (_dir, _, before) = linked()?;
+    let changes: [fn(&mut Session); 6] = [
+        |d| d.tracks[2].clips[0].offset = 1,
+        |d| d.tracks[1].clips[0].fades = None,
+        |d| d.tracks[2].balance = 0.5,
+        |d| d.tracks[1].mute = true,
+        |d| d.tracks[2].routing.output = None,
+        |d| {
+            d.tracks[1].clips.pop();
+        },
+    ];
+    for change in changes {
+        let mut doc = before.clone();
+        change(&mut doc);
+        let same = doc.clone();
+        doc.join_sides();
+        assert_eq!(doc, same);
+    }
+    // A bus with another feeder stays, and its name is taken.
+    let mut doc = before.clone();
+    let mut other = doc.tracks[1].clone();
+    (other.name, other.take, other.origin) = ("Other".into(), None, None);
+    doc.tracks.push(other);
+    let shared = doc.clone();
+    doc.join_sides();
+    assert_eq!(doc, shared);
+    // Without a bus the left side becomes the whole track.
+    let mut plain = before.clone();
+    plain.tracks.remove(0);
+    for t in &mut plain.tracks {
+        t.routing.output = None;
+        t.gain = 0.4;
+    }
+    let mut doc = plain.clone();
+    doc.join_sides();
+    let track = &doc.tracks[0];
+    assert_eq!((doc.tracks.len(), track.name.as_str()), (1, "Vocals"));
+    assert_eq!((track.gain, track.balance), (0.4, 0.));
+    assert_eq!(doc.part_sides(&plain), plain);
+    // Its balance turns down the other side.
+    doc.tracks[0].balance = -0.75;
+    let parted = doc.part_sides(&plain);
+    assert_eq!([0, 1].map(|n| parted.tracks[n].gain), [0.4, 0.1]);
+    assert_eq!([0, 1].map(|n| parted.tracks[n].balance), [-1., 1.]);
+    Ok(())
+}
+#[test]
+fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
+    use brotools_engine::Track;
+    let base = Session {
+        version: 1,
+        locations: vec![],
+        minimum_frames: None,
+        sample_rate: 48_000,
+        tracks: vec![Track::auxiliary("Verb".into())],
+    };
+    let mut history = brotools_engine::History::default();
+    let mut doc = base.clone();
+    let mut states = vec![base];
+    let edits: [fn(&mut Session); 5] = [
+        |d| d.tracks[0].gain = 0.5,
+        |d| d.tracks[0].mute = true,
+        |d| d.tracks[0].name = "Hall".into(),
+        |d| d.tracks.push(Track::auxiliary("Delay".into())),
+        |d| {
+            d.tracks[0].gain = 1.;
+            d.tracks[1].balance = 1.;
+        },
+    ];
+    for edit in edits {
+        history.record(doc.clone());
+        edit(&mut doc);
+        states.push(doc.clone());
+    }
+    let names = |history: &brotools_engine::History, doc: &Session| {
+        let steps = history.steps(doc).into_iter();
+        steps.map(|s| s.name).collect::<Vec<_>>()
+    };
+    let wanted = [
+        "Volume · Verb",
+        "Mute · Verb",
+        "Rename Track · Hall",
+        "New Track",
+        "Several Changes",
+    ];
+    let times: Vec<_> = history.steps(&doc).iter().map(|s| s.at).collect();
+    for to in [2, 5, 0, 4, 1, 3] {
+        assert!(history.go(&mut doc, to));
+        assert_eq!((history.done(), &doc), (to, &states[to]));
+        assert_eq!(names(&history, &doc), wanted);
+        let now: Vec<_> = history.steps(&doc).iter().map(|s| s.at).collect();
+        assert_eq!(now, times);
+    }
+    assert!(!history.go(&mut doc, 3));
+    assert!(history.go(&mut doc, 99));
+    assert_eq!(history.done(), 5);
+    let seen = history.revision();
+    history.clear();
+    assert!(history.revision() != seen && names(&history, &doc).is_empty());
+    Ok(())
+}
+#[test]
+fn clearing_the_middle_of_a_clip_is_not_called_an_addition() -> Result<()> {
+    let clip = |start, frames| -> Result<brotools_engine::Clip> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "media": "a.wav", "start": start, "offset": start, "frames": frames, "gain": 1.0
+        }))?)
+    };
+    let mut before = Session {
+        version: 1,
+        locations: vec![],
+        minimum_frames: None,
+        sample_rate: 48_000,
+        tracks: vec![brotools_engine::Track::auxiliary("Vox".into())],
+    };
+    before.tracks[0].clips = vec![clip(0, 300)?];
+    let named = |clips| {
+        let mut history = brotools_engine::History::default();
+        history.record(before.clone());
+        let mut after = before.clone();
+        after.tracks[0].clips = clips;
+        history.steps(&after).remove(0).name
+    };
+    assert_eq!(
+        named(vec![clip(0, 100)?, clip(200, 100)?]),
+        "Clear Clips · Vox"
+    );
+    assert_eq!(
+        named(vec![clip(0, 100)?, clip(100, 200)?]),
+        "Separate Clips · Vox"
+    );
+    assert_eq!(
+        named(vec![clip(0, 300)?, clip(300, 50)?]),
+        "Add Clips · Vox"
+    );
+    Ok(())
+}

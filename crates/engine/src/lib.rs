@@ -24,12 +24,15 @@ mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
 mod stems;
+mod steps;
+mod stereo;
+pub use stereo::Side;
 mod takes;
 pub use takes::Take;
 mod trim;
 pub use trim::Trim;
 mod wav;
-pub use editor::{History, MediaPool, Mixer};
+pub use editor::{History, MediaPool, Mixer, Step};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -120,6 +123,9 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub media: PathBuf,
+    /// Its own recording for the right side. Otherwise the media fills both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<Side>,
     pub start: u64,
     pub offset: u64,
     pub frames: u64,
@@ -213,6 +219,7 @@ impl Session {
                     muted: false,
                     sha256: None,
                     media: portable_path(&full, &root),
+                    right: None,
                     start: 0,
                     offset: 0,
                     frames: reader.duration().into(),
@@ -341,27 +348,34 @@ impl Session {
             }
             let layers = clips::Layers::new(&t.clips);
             for (n, c) in t.clips.iter().enumerate() {
-                let audio = if let Some(audio) = resolved.get(c.media.as_path()) {
-                    audio.clone()
-                } else {
-                    let source = parent(path).join(&c.media);
+                let mut load = |media| -> Result<Arc<Vec<Frame>>> {
+                    if let Some(audio) = resolved.get(media) {
+                        return Ok(audio.clone());
+                    }
+                    let source = parent(path).join(media);
                     let key = source
                         .canonicalize()
                         .map_err(|e| format!("{}: {e}", source.display()))?;
                     let data = pool.resolve(
                         key,
                         self.sample_rate,
-                        identities[&c.media].as_deref(),
+                        identities[media].as_deref(),
                         audition,
                     )?;
-                    resolved.insert(&c.media, data.clone());
-                    data
+                    resolved.insert(media, data.clone());
+                    Ok(data)
                 };
-                let stop = validate_region(t, c, audio.len() as u64)?;
+                let audio = load(c.media.as_path())?;
+                let right = c.right.as_ref().map(|r| load(r.media.as_path()));
+                let right = right.transpose()?;
+                let length = right
+                    .as_ref()
+                    .map_or(audio.len(), |r| r.len().min(audio.len()));
+                let stop = validate_region(t, c, length as u64)?;
                 end = end.max(stop);
                 for part in layers.audible(n) {
                     regions.push(Region {
-                        source: Source::Audio(audio.clone()),
+                        source: Source::Audio(audio.clone(), right.clone()),
                         start: part.start,
                         stop: part.end,
                         offset: c.offset + (part.start - c.start),
@@ -415,7 +429,8 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
     Ok(c.start.checked_add(c.frames).ok_or("timeline overflow")?)
 }
 
-fn decode(path: &Path, hz: u32, identity: Option<&str>) -> Result<Vec<Frame>> {
+/// The samples, and whether the file has two channels.
+fn decode(path: &Path, hz: u32, identity: Option<&str>) -> Result<(Vec<Frame>, bool)> {
     let mut r = if let Some(expected) = identity {
         // Decode the bytes we hashed. Never reopen by path between verification
         // and decode. Only one additional source file is staged at a time.
@@ -460,11 +475,12 @@ fn decode(path: &Path, hz: u32, identity: Option<&str>) -> Result<Vec<Frame>> {
             }
         }
     }
-    Ok(frames)
+    Ok((frames, s.channels == 2))
 }
 
 enum Source {
-    Audio(Arc<Vec<Frame>>),
+    /// The second one, if any, supplies the right side.
+    Audio(Arc<Vec<Frame>>, Option<Arc<Vec<Frame>>>),
     Synth(midi::Voice),
 }
 struct Region {
@@ -746,35 +762,32 @@ impl Player {
             let n = (last - first) as usize;
             trim.advance(dst);
             let mut curve = automation::Curve::new(points, first);
-            let audio = match &r.source {
-                Source::Audio(audio) => audio,
+            let (audio, right) = match &r.source {
+                Source::Audio(audio, right) => (audio, right.as_ref().unwrap_or(audio)),
                 Source::Synth(voice) => {
                     self.instrument
                         .mix(voice, src as u64, trim, curve, &mut out[dst..dst + n]);
                     continue;
                 }
             };
+            let sides = audio[src..src + n].iter().zip(&right[src..src + n]);
             // Keep the common static path vectorizable. Curves, fades and
             // live fader transitions only incur per-sample work when active.
             if r.fades.is_none() && r.line.is_empty() && points.is_empty() && !trim.active() {
                 let gains = trim.at(0).map(|g| r.gain * g);
-                for (o, i) in out[dst..dst + n].iter_mut().zip(&audio[src..src + n]) {
-                    o[0] += i[0] * gains[0];
-                    o[1] += i[1] * gains[1];
+                for (o, (l, r)) in out[dst..dst + n].iter_mut().zip(sides) {
+                    o[0] += l[0] * gains[0];
+                    o[1] += r[1] * gains[1];
                 }
                 continue;
             }
             let mut line = automation::Curve::new(&r.line, src as u64);
-            for (index, (o, i)) in out[dst..dst + n]
-                .iter_mut()
-                .zip(&audio[src..src + n])
-                .enumerate()
-            {
+            for (index, (o, (left, right))) in out[dst..dst + n].iter_mut().zip(sides).enumerate() {
                 let level = curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
                 let level = level * line.sample();
                 let gains = trim.at(index + 1);
-                o[0] += i[0] * (r.gain * gains[0]) * level;
-                o[1] += i[1] * (r.gain * gains[1]) * level;
+                o[0] += left[0] * (r.gain * gains[0]) * level;
+                o[1] += right[1] * (r.gain * gains[1]) * level;
             }
         }
         if let Some(graph) = &mut self.graph

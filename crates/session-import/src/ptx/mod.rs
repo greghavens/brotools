@@ -506,6 +506,8 @@ struct Held {
 struct Placed {
     list: usize,
     channel: usize,
+    /// Channels of the whole track.
+    width: usize,
     origin: u64,
     /// The event behind each clip.
     events: Vec<usize>,
@@ -529,6 +531,7 @@ fn lane(
     let mut placed = Placed {
         list: place,
         channel,
+        width,
         origin,
         events: vec![],
         starts: Vec::with_capacity(list.events.len()),
@@ -586,6 +589,7 @@ fn lane(
             muted: *muted,
             sha256: None,
             media: sources.resolve(source.media, warnings)?,
+            right: None,
             start,
             offset: source.offset,
             frames: source.frames,
@@ -973,6 +977,8 @@ pub(super) fn save(
         Ok((doc, out))
     };
     let (doc, before) = read(raw)?;
+    // The document keeps the sides of a stereo track apart.
+    let now = &now.part_sides(&before.session);
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
     let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;

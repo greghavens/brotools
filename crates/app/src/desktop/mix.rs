@@ -70,7 +70,7 @@ fn understood(text: &str) -> Option<f32> {
 pub(super) struct Meter {
     /// Ahead of the fader, then behind it.
     pub level: [[f32; 2]; 2],
-    clipped: bool,
+    pub clipped: bool,
     /// The loudest moment behind the fader since the lights were put out.
     peak: f32,
 }
@@ -156,12 +156,19 @@ impl Studio {
                 for (i, track) in doc.tracks.iter().enumerate() {
                     let left = area.left() + i as f32 * STRIP;
                     let place = Rect::from_min_size(pos2(left, area.top()), vec2(STRIP, high));
+                    if self.reveal == Some(i) {
+                        self.reveal = None;
+                        // Across only, or the strip's foot would come along.
+                        let view = ui.clip_rect().y_range();
+                        ui.scroll_to_rect(Rect::from_x_y_ranges(place.x_range(), view), None);
+                    }
                     if !ui.is_rect_visible(place) {
                         continue;
                     }
                     let look = Strip {
                         color: tracks::color(doc, i),
-                        solo: self.solo == Some(i),
+                        solo: self.solo.has(i),
+                        safe: self.solo.safe(i, track),
                         picked: self.paste_target == Some(i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,
@@ -186,7 +193,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
             self.commit_pending_mix();
         }
     }
@@ -204,8 +211,14 @@ impl Studio {
                 }
                 self.mix();
             }
-            Ask::Solo => {
-                self.solo = (self.solo != Some(i)).then_some(i);
+            Ask::Solo(how) => {
+                self.solo.press(doc, i, how);
+                self.mix();
+            }
+            Ask::MuteAll(mute) => {
+                self.mix_before.get_or_insert_with(|| doc.clone());
+                doc.tracks.iter_mut().for_each(|t| t.mute = mute);
+                self.recovery.changed();
                 self.mix();
             }
             Ask::High(size) => {
@@ -214,7 +227,7 @@ impl Studio {
             Ask::Every(size) => {
                 self.heights = (0..doc.tracks.len()).map(|n| (n, size)).collect();
             }
-            Ask::Pick => self.paste_target = Some(i),
+            Ask::Pick => self.pick(i),
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
             Ask::Routes => self.open_routes(),
@@ -265,10 +278,7 @@ impl Studio {
                 next.tracks[i].routing.sends.remove(n);
             }
         }
-        // Keep the view where it was. A new session would reset it.
-        let solo = self.solo;
         self.refresh(next, self.path.clone(), self.pool.clone())?;
-        self.solo = solo;
         self.history.record(before);
         Ok(())
     }
@@ -301,6 +311,7 @@ pub(super) fn decibel_field(gain: &mut f32) -> egui::DragValue<'_> {
 struct Strip<'a> {
     color: C,
     solo: bool,
+    safe: bool,
     picked: bool,
     meter: Meter,
     ahead: bool,
@@ -385,7 +396,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
             at(y + 191., 42., 20., 28.),
         ],
         track,
-        look.solo,
+        (look.solo, look.safe),
     )
     .or(ask);
     let mut gain = track.gain;

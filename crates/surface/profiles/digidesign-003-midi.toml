@@ -1,0 +1,49 @@
+schema = 1
+name = "Digidesign 003 in MIDI mode"
+status = "unverified"
+note = "Switch the 003 to MIDI mode and recall preset A1. From the MIDI map printed in the 003 guide. The mode has no motors, lights or text."
+protocol = "midi"
+units = 1
+strips = 8
+touch = false
+motor = false
+mmc = true
+controls = [
+    { does = { fader = 1 }, kind = "cc", channel = 1, number = 7 },
+    { does = { pan = 1 }, kind = "cc", channel = 1, number = 10 },
+    { does = { mute = 1 }, kind = "cc", channel = 1, number = 14, mode = "latch" },
+    { does = { solo = 1 }, kind = "cc", channel = 1, number = 15, mode = "latch" },
+    { does = { fader = 2 }, kind = "cc", channel = 2, number = 7 },
+    { does = { pan = 2 }, kind = "cc", channel = 2, number = 10 },
+    { does = { mute = 2 }, kind = "cc", channel = 2, number = 14, mode = "latch" },
+    { does = { solo = 2 }, kind = "cc", channel = 2, number = 15, mode = "latch" },
+    { does = { fader = 3 }, kind = "cc", channel = 3, number = 7 },
+    { does = { pan = 3 }, kind = "cc", channel = 3, number = 10 },
+    { does = { mute = 3 }, kind = "cc", channel = 3, number = 14, mode = "latch" },
+    { does = { solo = 3 }, kind = "cc", channel = 3, number = 15, mode = "latch" },
+    { does = { fader = 4 }, kind = "cc", channel = 4, number = 7 },
+    { does = { pan = 4 }, kind = "cc", channel = 4, number = 10 },
+    { does = { mute = 4 }, kind = "cc", channel = 4, number = 14, mode = "latch" },
+    { does = { solo = 4 }, kind = "cc", channel = 4, number = 15, mode = "latch" },
+    { does = { fader = 5 }, kind = "cc", channel = 5, number = 7 },
+    { does = { pan = 5 }, kind = "cc", channel = 5, number = 10 },
+    { does = { mute = 5 }, kind = "cc", channel = 5, number = 14, mode = "latch" },
+    { does = { solo = 5 }, kind = "cc", channel = 5, number = 15, mode = "latch" },
+    { does = { fader = 6 }, kind = "cc", channel = 6, number = 7 },
+    { does = { pan = 6 }, kind = "cc", channel = 6, number = 10 },
+    { does = { mute = 6 }, kind = "cc", channel = 6, number = 14, mode = "latch" },
+    { does = { solo = 6 }, kind = "cc", channel = 6, number = 15, mode = "latch" },
+    { does = { fader = 7 }, kind = "cc", channel = 7, number = 7 },
+    { does = { pan = 7 }, kind = "cc", channel = 7, number = 10 },
+    { does = { mute = 7 }, kind = "cc", channel = 7, number = 14, mode = "latch" },
+    { does = { solo = 7 }, kind = "cc", channel = 7, number = 15, mode = "latch" },
+    { does = { fader = 8 }, kind = "cc", channel = 8, number = 7 },
+    { does = { pan = 8 }, kind = "cc", channel = 8, number = 10 },
+    { does = { mute = 8 }, kind = "cc", channel = 8, number = 14, mode = "latch" },
+    { does = { solo = 8 }, kind = "cc", channel = 8, number = 15, mode = "latch" },
+    { does = { button = "up" }, kind = "cc", channel = 1, number = 102 },
+    { does = { button = "down" }, kind = "cc", channel = 1, number = 103 },
+    { does = { button = "left" }, kind = "cc", channel = 1, number = 104 },
+    { does = { button = "right" }, kind = "cc", channel = 1, number = 105 },
+    { does = { button = "foot_a" }, kind = "cc", channel = 8, number = 11 },
+]

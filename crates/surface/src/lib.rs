@@ -1,4 +1,5 @@
-//! Control surfaces of any brand, reached through Mackie Control or HUI.
+//! Control surfaces of any brand, reached through Mackie Control, HUI, the
+//! Command|8's own protocol, plain MIDI messages or OSC.
 //!
 //! The application sees tracks and buttons, never bytes. Call
 //! [`Driver::poll`], apply the events to the session, then pass the resulting
@@ -8,18 +9,27 @@
 //! allocate and talk to the operating system.
 mod button;
 mod codec;
+mod command8;
 mod driver;
+mod generic;
 mod hui;
+mod identity;
 mod mcu;
 mod midi;
 mod model;
+mod motor;
+mod osc;
 mod profile;
 mod surface;
+mod udp;
 mod wire;
 
 pub use button::Button;
 pub use driver::{Driver, Names, Pair, Port, Ports};
+pub use generic::{Action, Control, Kind, Learn, Mode};
 pub use midi::Midi;
 pub use model::{Counter, Event, Pot, State, StripKey, Target, Track, Wheel};
+pub use osc::Map;
 pub use profile::{Profile, Protocol, Status, built_in};
 pub use surface::Surface;
+pub use udp::Udp;

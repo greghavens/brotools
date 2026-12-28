@@ -3,6 +3,8 @@ mod automation;
 mod clipboard;
 mod cycle;
 mod devices;
+mod dialogs;
+mod floats;
 mod icons;
 mod locations;
 mod media;
@@ -15,6 +17,8 @@ mod recovery;
 mod routes;
 mod rulers;
 mod skin;
+mod solo;
+mod surfaces;
 mod tempo;
 mod toolbar;
 mod tools;
@@ -57,6 +61,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             skin::dress(&mut style);
             cc.egui_ctx.set_style(style);
             let mut studio = Studio::default();
+            studio.surfaces.load(&cc.egui_ctx);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -169,7 +174,7 @@ struct Studio {
     path: PathBuf,
     history: History,
     pool: MediaPool,
-    peaks: Vec<Vec<WaveTile>>,
+    peaks: Vec<Vec<Vec<WaveTile>>>,
     recording: Option<record::Recording>,
     playback: Option<Playback>,
     /// The open stream waits with its echoes intact.
@@ -183,7 +188,10 @@ struct Studio {
     cursor: u64,
     end: u64,
     selection: Option<(usize, usize)>,
-    solo: Option<usize>,
+    solo: solo::Solo,
+    floats: floats::Floats,
+    dialog: Option<dialogs::Dialog>,
+    surfaces: surfaces::Surfaces,
     zoom: f32,
     scroll: f32,
     peak: f32,
@@ -358,7 +366,10 @@ enum Action {
     DuplicateTake(usize),
     ChooseTake(usize),
     CompTake(usize),
-    Crossfade { batch: bool, linear: bool },
+    Crossfade {
+        batch: bool,
+        linear: bool,
+    },
     Delete,
     ToggleClipMute,
     Copy(bool),
@@ -366,6 +377,8 @@ enum Action {
     Duplicate,
     Move(usize, usize, u64),
     Seek(u64),
+    /// Undo or redo until this many operations are done.
+    Recall(usize),
     ClearRange,
     SeparateRange,
 }
@@ -449,6 +462,17 @@ impl Studio {
     fn dirty(&self) -> bool {
         self.doc != self.saved
     }
+    /// Choose the track that commands and pasted audio go to.
+    fn pick(&mut self, track: usize) {
+        self.span = None;
+        self.selection = self.selection.filter(|s| s.0 == track);
+        self.paste_target = Some(track);
+    }
+    /// Choose one clip in place of any selected time.
+    fn pick_clip(&mut self, track: usize, clip: usize) {
+        self.pick(track);
+        self.selection = Some((track, clip));
+    }
     fn action(&mut self, a: Action) {
         if let Err(e) = self.run(a) {
             self.status = format!("Error · {e}");
@@ -459,7 +483,7 @@ impl Studio {
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             for (i, t) in doc.tracks.iter().enumerate() {
                 let mut level = t.clone();
-                level.mute |= !t.routing.auxiliary && self.solo.is_some_and(|s| s != i);
+                level.mute |= self.solo.hides(i, t);
                 current &= play.mixer.set(i, &level);
             }
         }
@@ -467,6 +491,33 @@ impl Studio {
             // The strip changed its kind of pan. Prepare again on the next play.
             self.end_playback("Stopped to change the pan");
         }
+    }
+    fn travel(&mut self, done: usize) -> Result<()> {
+        let Some(mut doc) = self.doc.clone() else {
+            return Ok(());
+        };
+        let from = self.history.done();
+        // Solos follow every edit on the way, as single steps would have them.
+        let mut solo = self.solo.clone();
+        while self.history.done() != done {
+            let (at, before) = (self.history.done(), doc.clone());
+            let next = if done > at { at + 1 } else { at - 1 };
+            if !self.history.go(&mut doc, next) {
+                break;
+            }
+            solo.follow(&before, &doc);
+        }
+        if self.history.done() == from {
+            return Ok(());
+        }
+        if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
+            self.history.go(&mut doc, from);
+            return Err(err);
+        }
+        self.solo = solo;
+        let back = self.history.done() < from;
+        self.status = if back { "Undone" } else { "Redone" }.into();
+        Ok(())
     }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         self.commit_pending_mix();
@@ -484,7 +535,7 @@ impl Studio {
             peaks.push(
                 t.clips
                     .iter()
-                    .map(|c| pool.peak_tile(&path, doc.sample_rate, c, 8192))
+                    .map(|c| pool.peak_tiles(&path, doc.sample_rate, c, 8192))
                     .collect::<Result<Vec<_>>>()?,
             );
         }
@@ -497,6 +548,17 @@ impl Studio {
         }
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
+        match &self.doc {
+            Some(old) if self.path == path => {
+                self.solo.follow(old, &doc);
+                let places = solo::Solo::places(old, &doc);
+                self.surfaces.follow(&places, doc.tracks.len());
+            }
+            _ => {
+                self.solo.reset();
+                self.surfaces.follow(&[], doc.tracks.len());
+            }
+        }
         self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
@@ -516,7 +578,6 @@ impl Studio {
         if !keep {
             self.rack = None;
         }
-        self.solo = None;
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -551,7 +612,6 @@ impl Studio {
                 self.status = status.into();
             }
             Action::Open(p) => {
-                self.meters.clear();
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
@@ -585,6 +645,7 @@ impl Studio {
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
                 self.left_out = left_out;
                 self.clipboard = None;
+                self.meters.clear();
                 self.cycle = cycle::Cycle::default();
                 self.cycle.resize(self.end);
                 self.playback_warning.clear();
@@ -758,14 +819,12 @@ impl Studio {
                 self.meters.clear();
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
-                if let Some(s) = self.solo {
-                    let m = p.mixer();
-                    for (i, t) in doc.tracks.iter().enumerate() {
-                        if i != s && !t.routing.auxiliary {
-                            let mut muted = t.clone();
-                            muted.mute = true;
-                            m.set(i, &muted);
-                        }
+                let m = p.mixer();
+                for (i, t) in doc.tracks.iter().enumerate() {
+                    if self.solo.hides(i, t) {
+                        let mut muted = t.clone();
+                        muted.mute = true;
+                        m.set(i, &muted);
                     }
                 }
                 self.retiring = None;
@@ -796,28 +855,17 @@ impl Studio {
                 }
             }
             Action::Undo(redo) => {
-                let Some(mut doc) = self.doc.clone() else {
-                    return Ok(());
-                };
-                let changed = if redo {
-                    self.history.redo(&mut doc)
+                let done = self.history.done();
+                let to = if redo {
+                    Some(done + 1)
                 } else {
-                    self.history.undo(&mut doc)
+                    done.checked_sub(1)
                 };
-                if changed {
-                    if let Err(err) =
-                        self.refresh(doc.clone(), self.path.clone(), self.pool.clone())
-                    {
-                        if redo {
-                            self.history.undo(&mut doc);
-                        } else {
-                            self.history.redo(&mut doc);
-                        }
-                        return Err(err);
-                    }
-                    self.status = if redo { "Redone" } else { "Undone" }.into();
+                if let Some(to) = to {
+                    self.travel(to)?;
                 }
             }
+            Action::Recall(done) => self.travel(done)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
@@ -1084,6 +1132,18 @@ impl Studio {
             };
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
+            }
+            if pressed(all | Modifiers::SHIFT, Key::N) {
+                return self.new_tracks();
+            }
+            if pressed(all | Modifiers::ALT, Key::F) {
+                return self.scroll_to_track();
+            }
+            if pressed(all, Key::N) {
+                return self.new_session();
+            }
+            if pressed(all, Key::A) {
+                return self.select_all();
             }
             if pressed(all, Key::O) {
                 return self.open();
@@ -1362,11 +1422,17 @@ impl Studio {
         let left = r.left() + head;
         let x = |frame: u64| left + ((frame as f64 - start) * scale) as f32;
         let frame = |x: f32| (start + f64::from(x - left) / scale).round().max(0.) as u64;
-        let free = self.mode != tools::Mode::Grid || ui.input(|i| i.modifiers.shift);
-        let grid = match self.grid {
-            _ if free => brotools_engine::midi::Grid::Slip,
+        let chosen = match self.grid {
             brotools_engine::midi::Grid::Slip => brotools_engine::midi::Grid::Quarter,
             value => value,
+        };
+        let gridded = self.mode == tools::Mode::Grid;
+        // Holding Shift lets go of the grid but leaves it in view.
+        let held = gridded && !ui.input(|i| i.modifiers.shift);
+        let grid = if held {
+            chosen
+        } else {
+            brotools_engine::midi::Grid::Slip
         };
         let sample_rate = doc.sample_rate;
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
@@ -1375,11 +1441,11 @@ impl Studio {
         let mut open_tempo = false;
         let p = ui.painter();
         let mut divisions = Vec::new();
-        if grid != brotools_engine::midi::Grid::Slip && scale > 0. {
+        if gridded && self.show.grid && scale > 0. {
             let mut point = left;
             // Bound work by visible pixels even on long, heavily zoomed-out projects.
             while point <= r.right() && divisions.len() < 512 {
-                let tx = x(pointer_frame(point));
+                let tx = x(self.score.snap(frame(point), sample_rate, chosen));
                 if tx >= left
                     && tx <= r.right()
                     && divisions.last().is_none_or(|last| tx - last >= 7.)
@@ -1648,7 +1714,8 @@ impl Studio {
                     let header = Rect::from_min_max(row.min, pos2(left, row.bottom()));
                     let look = tracks::Look {
                         show: &self.show,
-                        solo: self.solo == Some(i),
+                        solo: self.solo.has(i),
+                        safe: self.solo.safe(i, &doc.tracks[i]),
                         picked: self.paste_target == Some(i),
                         color,
                         buses: &buses,
@@ -1701,6 +1768,8 @@ impl Studio {
                         let low = notes.iter().map(|n| n.key).min().unwrap_or(48);
                         let high = notes.iter().map(|n| n.key).max().unwrap_or(72);
                         let dy = ((row.height() - 12.) / f32::from(high - low + 1)).min(10.);
+                        let quiet = track.mute || self.solo.hides(i, track);
+                        let ink = if quiet { C::from_gray(119) } else { color };
                         for n in notes {
                             let box_ = Rect::from_min_max(
                                 pos2(
@@ -1726,7 +1795,7 @@ impl Studio {
                                 p.rect_filled(
                                     box_,
                                     1.,
-                                    color.gamma_multiply(0.4 + f32::from(n.velocity) / 210.),
+                                    ink.gamma_multiply(0.4 + f32::from(n.velocity) / 210.),
                                 );
                             }
                         }
@@ -1818,7 +1887,7 @@ impl Studio {
                         if !rect.is_positive() {
                             continue;
                         }
-                        let muted = clip.muted || track.mute || self.solo.is_some_and(|s| s != i);
+                        let muted = clip.muted || track.mute || self.solo.hides(i, track);
                         let ink = match (muted, selected) {
                             (true, _) => C::from_gray(119),
                             (_, true) => color,
@@ -1832,31 +1901,36 @@ impl Studio {
                         };
                         p.rect_filled(rect, 1., face);
                         let cp = p.with_clip_rect(rect.shrink(1.));
-                        let peaks = &self.peaks[i][j];
-                        let mid = rect.center().y;
-                        let reach = rect.height() / 2. - 2.;
-                        cp.hline(rect.x_range(), mid, Stroke::new(1_f32, ink));
-                        let bin = |px: f32| {
-                            (((px - x1) / (x2 - x1) * peaks.len() as f32) as usize)
-                                .min(peaks.len() - 1)
-                        };
-                        for px in rect.left() as i32..rect.right().ceil() as i32 {
-                            let a = bin(px as f32);
-                            let b = bin(px as f32 + 1.);
-                            let [lo, hi] = peaks[a..=b]
-                                .iter()
-                                .fold([0f32; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])]);
-                            let source = clip.offset
-                                + frame(px as f32)
-                                    .saturating_sub(clip.start)
-                                    .min(clip.frames - 1);
-                            let gain = clip.gain.abs() * clip.fades.map_or(1., |f| f.level(source));
-                            cp.vline(
-                                px as f32,
-                                mid - (hi * gain).min(1.) * reach
-                                    ..=mid - (lo * gain).max(-1.) * reach,
-                                Stroke::new(1_f32, ink),
-                            );
+                        // Left lies above right.
+                        let sides = &self.peaks[i][j];
+                        let tall = rect.height() / sides.len().max(1) as f32;
+                        for (n, peaks) in sides.iter().enumerate() {
+                            let mid = rect.top() + (n as f32 + 0.5) * tall;
+                            let reach = tall / 2. - 2.;
+                            cp.hline(rect.x_range(), mid, Stroke::new(1_f32, ink));
+                            let bin = |px: f32| {
+                                (((px - x1) / (x2 - x1) * peaks.len() as f32) as usize)
+                                    .min(peaks.len() - 1)
+                            };
+                            for px in rect.left() as i32..rect.right().ceil() as i32 {
+                                let a = bin(px as f32);
+                                let b = bin(px as f32 + 1.);
+                                let [lo, hi] = peaks[a..=b]
+                                    .iter()
+                                    .fold([0f32; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])]);
+                                let source = clip.offset
+                                    + frame(px as f32)
+                                        .saturating_sub(clip.start)
+                                        .min(clip.frames - 1);
+                                let gain =
+                                    clip.gain.abs() * clip.fades.map_or(1., |f| f.level(source));
+                                cp.vline(
+                                    px as f32,
+                                    mid - (hi * gain).min(1.) * reach
+                                        ..=mid - (lo * gain).max(-1.) * reach,
+                                    Stroke::new(1_f32, ink),
+                                );
+                            }
                         }
                         let name = clip.media.file_stem().unwrap_or_default();
                         let name = name.to_string_lossy();
@@ -2041,7 +2115,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
             self.commit_pending_mix();
         }
         if let Some(a) = action {
@@ -2208,6 +2282,8 @@ impl eframe::App for Studio {
                     stop |= ui.button("Stop and keep take   [Space]").clicked();
                 });
             });
+            stop |= self.floats(ctx, false);
+            stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
@@ -2258,6 +2334,8 @@ impl eframe::App for Studio {
         {
             self.action(Action::Play);
         }
+        // No dialog holds the session.
+        let mut free = false;
         if self.confirm_close {
             egui::Modal::new("discard".into()).show(ctx, |ui| {
                 if self.close_cleanup_failed {
@@ -2298,6 +2376,10 @@ impl eframe::App for Studio {
             self.left_out_window(ctx);
         } else if self.preflight.is_some() {
             self.preflight_window(ctx);
+        } else if self.surfaces.is_open() {
+            self.peripherals(ctx);
+        } else if self.dialog.is_some() {
+            self.dialog_window(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
         } else if self.routes.is_some() {
@@ -2372,6 +2454,7 @@ impl eframe::App for Studio {
             } else if !files.is_empty() {
                 self.action(Action::Import(files, false));
             }
+            free = true;
             self.shortcuts(ctx);
             self.plugins_window(ctx);
         }
@@ -2412,6 +2495,8 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.poll_recovery(ctx);
+        self.floats(ctx, free);
+        self.surfaces(ctx, free);
     }
 }
 
@@ -2641,6 +2726,7 @@ mod tests {
                     muted: false,
                     sha256: None,
                     media: "split.wav".into(),
+                    right: None,
                     frames: length,
                     start: 0,
                     offset,
@@ -2689,6 +2775,7 @@ mod tests {
                     muted: false,
                     sha256: None,
                     media: "split.wav".into(),
+                    right: None,
                     frames: trimmed,
                     start: 0,
                     offset,
@@ -2732,6 +2819,7 @@ mod tests {
                 muted: false,
                 sha256: None,
                 media: "audio.wav".into(),
+                right: None,
                 frames: 4,
                 start: 0,
                 offset: 0,
