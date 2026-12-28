@@ -3,30 +3,30 @@ use super::super::super::{Position, mixer};
 use super::*;
 use brotools_engine::{GainPoint, PanPoint};
 
-struct Desk {
-    raw: Vec<u8>,
+pub(super) struct Desk {
+    pub raw: Vec<u8>,
     dir: tempfile::TempDir,
-    now: Session,
+    pub now: Session,
 }
 impl Desk {
     fn new(strips: &[Strip]) -> Self {
         Self::of(converted(tables(strips), check::matches))
     }
-    fn of((raw, dir): (Vec<u8>, tempfile::TempDir)) -> Self {
+    pub fn of((raw, dir): (Vec<u8>, tempfile::TempDir)) -> Self {
         let project = dir.path().join("Song.brotools");
         let (now, _) = super::super::super::open(&raw, dir.path(), true, &project).unwrap();
         Self { raw, dir, now }
     }
-    fn track(&mut self, name: &str) -> &mut Track {
+    pub fn track(&mut self, name: &str) -> &mut Track {
         let mut tracks = self.now.tracks.iter_mut();
         tracks.find(|t| t.name == name).unwrap()
     }
-    fn save(&self) -> (Vec<u8>, Vec<String>) {
+    pub fn save(&self) -> (Vec<u8>, Vec<String>) {
         let project = self.dir.path().join("Song.brotools");
         saved(&self.raw, self.dir.path(), &project, &self.now)
     }
     /// Saves everything, has the separate reading confirm it, and opens it.
-    fn kept(&self) -> (Vec<u8>, Session) {
+    pub fn kept(&self) -> (Vec<u8>, Session) {
         let (saved, lost) = self.save();
         assert_eq!(lost, Vec::<String>::new());
         let song = self.dir.path().join("Again.ptx");
@@ -222,4 +222,163 @@ fn moves_the_lanes_cannot_hold_are_named() {
         (saved, lost),
         (desk.raw.clone(), vec!["Mono: volume automation".into()])
     );
+}
+
+#[test]
+fn a_small_move_under_a_mute_is_not_taken_for_saved() {
+    let mut desk = Desk::new(&sources(
+        vec![Feed {
+            mutes: &[(0, 0), (5_000, 1), (6_000, 0)],
+            ..PLAIN_FEED
+        }],
+        vec![PLAIN_FEED],
+    ));
+    let mono = desk.track("Mono");
+    let mut points = mono.gain_points.to_vec();
+    points[0].gain = 0.99;
+    mono.gain_points = points.into();
+    let (saved, lost) = desk.save();
+    assert_eq!(
+        (saved, lost),
+        (desk.raw.clone(), vec!["Mono: volume automation".into()])
+    );
+}
+
+#[test]
+fn a_closed_fader_does_not_wipe_out_the_curve_below_it() {
+    let drawn = [up(0, 0.25, false), up(9_000, 1., false)];
+    let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    let track = desk.track("Mono");
+    (track.gain, track.gain_points) = (0., drawn.to_vec().into());
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Mono: fader", "Mono: volume automation"]);
+    // The same with a curve the session came with.
+    let moving = Feed {
+        volumes: &[(0, -100), (10_000, 0)],
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![moving], vec![PLAIN_FEED]));
+    desk.track("Mono").gain = 0.;
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert!(lost.contains(&"Mono: volume automation".into()), "{lost:?}");
+}
+
+#[test]
+fn edits_on_both_sides_of_a_jump_leave_it_alone() {
+    const DRIFT: &[(u64, i32)] = &[(0, -100), (1_000, 50), (1_000, 0), (3_000, 20)];
+    let mut desk = Desk::new(&sources(
+        vec![Feed {
+            pans: &[0],
+            drift: DRIFT,
+            ..PLAIN_FEED
+        }],
+        vec![Feed {
+            drift: DRIFT,
+            ..PLAIN_FEED
+        }],
+    ));
+    let track = desk.track("Mono");
+    let mut points = track.pan_points.to_vec();
+    points[0].left = -0.5;
+    points.last_mut().unwrap().left = 0.4;
+    track.pan_points = points.into();
+    // Two moves of the right side do not touch the left one.
+    let track = desk.track("Wide");
+    let mut points = track.pan_points.to_vec();
+    points[0].right = Some(0.5);
+    points.last_mut().unwrap().right = Some(-0.5);
+    track.pan_points = points.into();
+    let (raw, _) = desk.kept();
+    let at = |frame, v| (Position::Samples(frame), v);
+    let mono = feed(&raw, "Mono").lefts.points;
+    assert_eq!(
+        mono[mono.len() - 3..],
+        [at(1_000, 50), at(1_000, 0), at(3_000, 40)]
+    );
+    assert_eq!(mono[0], at(0, -50));
+    let (old, new) = (feed(&desk.raw, "Wide"), feed(&raw, "Wide"));
+    assert_eq!(old.lefts.points, new.lefts.points);
+    assert!(new.rights.moves());
+}
+
+#[test]
+fn a_strip_without_a_lane_does_not_stop_the_others() {
+    let bare = Feed {
+        base: Base::Missing,
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![bare], vec![PLAIN_FEED]));
+    desk.track("Mono").gain_points = vec![up(0, 1., false), up(100, 0.5, false)].into();
+    desk.track("Wide").gain = 0.5;
+    let (saved, lost) = desk.save();
+    assert_eq!(lost, ["Mono: volume automation"]);
+    assert_eq!(feed(&saved, "Wide").volume, -60);
+}
+
+#[test]
+fn musical_lanes_stay_musical() {
+    let points = |n: u64| (ORIGIN + n * BEAT, -(n as i32) * 10);
+    let moving = [points(0), points(1), points(2)];
+    for volumes in [&moving[..], &[]] {
+        let musical = Feed {
+            volumes,
+            base: Base::Musical,
+            ..PLAIN_FEED
+        };
+        let mut desk = Desk::new(&sources(vec![musical], vec![PLAIN_FEED]));
+        let track = desk.track("Mono");
+        let mut points = track.gain_points.to_vec();
+        points.push(up(200_000, 0.5, false));
+        points.push(up(200_100, 0.25, true));
+        track.gain_points = points.into();
+        let (raw, _) = desk.kept();
+        let lane = feed(&raw, "Mono").volumes;
+        assert!(lane.musical);
+        assert!(
+            lane.points
+                .iter()
+                .all(|p| matches!(p.0, Position::Ticks(_)))
+        );
+        let old = feed(&desk.raw, "Mono").volumes.points;
+        assert_eq!(lane.points[..old.len()], old);
+
+        desk.track("Mono").gain_points = vec![].into();
+        desk.track("Mono").gain = 0.5;
+        assert!(feed(&desk.kept().0, "Mono").volumes.musical);
+    }
+}
+
+#[test]
+fn short_fades_use_every_sample_they_need() {
+    for length in [1, 2, 3, 10, 40, 300] {
+        let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+        desk.track("Mono").gain_points = vec![
+            up(500, 1., false),
+            up(500 + length, 0., false),
+            up(2_000, 0., true),
+            up(3_000, 0., false),
+            up(3_000 + length, 1., false),
+        ]
+        .into();
+        desk.kept();
+    }
+}
+
+#[test]
+fn comparing_goes_up_to_the_last_sample() {
+    let end = |gain| Track {
+        gain_points: vec![up(0, 1., false), up(u64::MAX, gain, false)].into(),
+        ..Track::auxiliary("End".into())
+    };
+    use super::super::super::lanes;
+    assert!(lanes::alike(&end(0.5), &end(0.5)));
+    assert!(!lanes::alike(&end(0.5), &end(0.8)));
+    let pans = |left| Track {
+        pan_points: vec![over(0, 0., None, false), over(u64::MAX, left, None, false)].into(),
+        ..Track::auxiliary("End".into())
+    };
+    assert!(lanes::alike_pans(&pans(1.), &pans(1.)));
+    assert!(!lanes::alike_pans(&pans(1.), &pans(0.5)));
 }
