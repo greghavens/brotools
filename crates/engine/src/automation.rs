@@ -1,6 +1,7 @@
 //! Track-relative gain applied at absolute session frames.
 use super::{Frame, Pan, Result, plugins::Pad};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -97,64 +98,120 @@ struct Knot {
 /// belongs to. Nothing here allocates after preparation.
 #[derive(Default)]
 pub(super) struct Lane {
-    knots: Vec<Knot>,
+    knots: Arc<[Knot]>,
     next: usize,
     frame: u64,
     late: Option<[Pad; 2]>,
 }
 /// Straight pieces for a pan that moves all the way across.
 const PIECES: f32 = 128.;
+/// Points one mix may prepare, all lanes together.
 const MAX_KNOTS: usize = 4_000_000;
-impl Lane {
-    pub fn gain(points: &[GainPoint]) -> Self {
+
+/// Points of a pan and the level at its center.
+type PanLane<'a> = (&'a [PanPoint], f32);
+/// Prepares the lanes of one mix. Equal lanes share their points.
+#[derive(Default)]
+pub(super) struct Lanes<'a> {
+    gains: Vec<(&'a [GainPoint], Arc<[Knot]>)>,
+    pans: Vec<(PanLane<'a>, Arc<[Knot]>)>,
+    count: usize,
+}
+impl<'a> Lanes<'a> {
+    fn spend(&mut self, knots: usize) -> Result<()> {
+        self.count += knots;
+        if self.count > MAX_KNOTS {
+            return Err("the mix holds too much automation".into());
+        }
+        Ok(())
+    }
+    pub fn gain(&mut self, points: &'a [GainPoint]) -> Result<Lane> {
+        if let Some((_, knots)) = self.gains.iter().find(|l| l.0 == points) {
+            return Ok(Lane::new(knots.clone()));
+        }
+        self.spend(points.len())?;
         let knot = |p: &GainPoint| Knot {
             frame: p.frame,
             step: p.step,
             spot: [[p.gain; 2]; 2],
         };
-        Self {
-            knots: points.iter().map(knot).collect(),
-            ..Self::default()
-        }
+        let knots = points.iter().map(knot).collect::<Arc<_>>();
+        self.gains.push((points, knots.clone()));
+        Ok(Lane::new(knots))
     }
     /// The pan law is curved, so long moves are laid out in short pieces.
-    pub fn pan(points: &[PanPoint], center: f32) -> Result<Self> {
-        let mut knots = Vec::with_capacity(points.len());
+    pub fn pan(&mut self, points: &'a [PanPoint], center: f32) -> Result<Lane> {
+        let mut made = self.pans.iter();
+        if let Some((_, knots)) = made.find(|l| l.0 == (points, center)) {
+            return Ok(Lane::new(knots.clone()));
+        }
+        let mut knots = Vec::new();
         for (n, p) in points.iter().enumerate() {
-            let mut lay = |frame, left, right, step| {
-                let pan = Pan {
-                    left,
-                    right,
-                    center,
-                };
-                let spot = pan.spread();
-                knots.push(Knot { frame, step, spot });
+            let next = points.get(n + 1);
+            let span = match next {
+                Some(to) => to.frame.checked_sub(p.frame).filter(|s| *s > 0),
+                None => Some(1),
             };
-            lay(p.frame, p.left, p.right, p.step);
-            let Some(to) = points.get(n + 1).filter(|_| !p.step) else {
-                continue;
-            };
-            let sides = p.right.zip(to.right);
-            let far = (to.left - p.left)
-                .abs()
-                .max(sides.map_or(0., |(a, b)| (b - a).abs()));
-            let span = to.frame - p.frame;
-            let pieces = ((far / 2. * PIECES).ceil() as u64).min(span);
-            for i in 1..pieces {
-                let ahead = (u128::from(span) * u128::from(i) / u128::from(pieces)) as u64;
+            let span = span.ok_or("pan automation is out of order")?;
+            let ahead = next.map_or(vec![0], |to| pieces(p, to, span));
+            self.spend(ahead.len())?;
+            for ahead in ahead {
                 let part = (ahead as f64 / span as f64) as f32;
                 let mix = |a: f32, b: f32| (a + (b - a) * part).clamp(-1., 1.);
-                let right = sides.map(|(a, b)| mix(a, b));
-                lay(p.frame + ahead, mix(p.left, to.left), right, false);
-            }
-            if knots.len() > MAX_KNOTS {
-                return Err("too much pan automation".into());
+                let to = next.unwrap_or(p);
+                let pan = Pan {
+                    left: mix(p.left, to.left),
+                    right: p.right.zip(to.right).map(|(a, b)| mix(a, b)),
+                    center,
+                };
+                knots.push(Knot {
+                    frame: p.frame + ahead,
+                    step: p.step,
+                    spot: pan.spread(),
+                });
             }
         }
-        Ok(Self {
+        let knots = Arc::<[Knot]>::from(knots);
+        self.pans.push(((points, center), knots.clone()));
+        Ok(Lane::new(knots))
+    }
+}
+/// Frames after `from` at which a move to `to` is worked out, starting at zero.
+fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
+    let sides = [(from.left, to.left)]
+        .into_iter()
+        .chain(from.right.zip(to.right));
+    let moves = sides
+        .filter(|(a, b)| !from.step && a != b)
+        .collect::<Vec<_>>();
+    let far = moves.iter().map(|(a, b)| (b - a).abs()).fold(0., f32::max);
+    let count = ((far / 2. * PIECES).ceil() as u64).clamp(1, span);
+    let place = |i| (u128::from(span) * i / u128::from(count)) as u64;
+    let mut out = (0..u128::from(count)).map(place).collect::<Vec<_>>();
+    // Hard left and right are silent on the far side, and the law is steep
+    // next to them. Close in on them sample by sample.
+    let edge = |at: f32| at.abs() == 1.;
+    let first = out.get(1).copied().unwrap_or(span);
+    let last = out.last().copied().unwrap_or(0);
+    let steps = |room: u64| {
+        std::iter::successors(Some(1u64), |n| n.checked_mul(2)).take_while(move |n| *n < room)
+    };
+    if moves.iter().any(|m| edge(m.0)) {
+        out.extend(steps(first));
+    }
+    if moves.iter().any(|m| edge(m.1)) {
+        out.extend(steps(span - last).map(|n| span - n));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+impl Lane {
+    fn new(knots: Arc<[Knot]>) -> Self {
+        Self {
             knots,
             ..Self::default()
-        })
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.knots.is_empty()
