@@ -28,7 +28,7 @@ UTF-8 object with integer version 1, positive u32 sample_rate in Hz and ordered 
 - **Timeline fidelity** is tested on synthetic native edits. For interchange, export consolidated stems or committed tracks from a common origin with identical rates, tails and documented processing. Loose Audio Files entries cannot establish placement.
 - **Structural fidelity** includes supplied stem order and the text EDL and AAF subsets below. OMF conversion and DAWproject remain pending.
 - **Parameter fidelity** requires authorized exports and per-field comparisons. Do not infer controls from rendered audio.
-- **Complete editability** is unverified. Standalone PTX, PTF and legacy session decoding remain unavailable. Keep the source, request a vendor-supported export from a licensed reference environment, and report unsupported data with each conversion. No automatic replacement of processors.
+- **Complete editability** is unverified. PTX decoding is partial, as listed under Native PTX reading. PTF and legacy session decoding remain unavailable. Keep the source, request a vendor-supported export from a licensed reference environment, and report unsupported data with each conversion. No automatic replacement of processors.
 
 ## Session text migration contract
 
@@ -36,7 +36,7 @@ Accept an English UTF-8 tab-separated export with SAMPLE RATE, TRACK NAME and tr
 
 Spot BWF follows the [EBU Tech 3285 time reference definition](https://tech.ebu.ch/files/live/sites/tech/files/shared/tech/tech3285.pdf#page=11). Absolute positions assume a common day and clock. Midnight wrap and cross-device drift are unresolved. A zero value is accepted. The importer rejects absent, duplicate, truncated or out-of-day time references.
 
-## AAF audio migration
+## AAF audio import
 
 Choose one composition with little-endian structured storage. Timeline sound slots must have zero origin and a common integral sample edit rate equal to the source rate. Ordered sequences of source clips and fillers, or a single clip, are supported. References may point directly to a file source or pass through one master clip. Source offsets are added in samples. Non-audio slots are listed as omitted. The native optional `minimum_frames` field preserves trailing silence. Older files without this field still end at the last clip. Earlier strict v1 applications reject documents containing optional fields they do not recognize. Retain the originals when testing newer builds.
 
@@ -64,7 +64,7 @@ An optional track `gain_points` array in v1 holds objects with a u64 `frame`, a 
 
 ## PTX companion interchange
 
-A saved PTX is associated with a versioned JSON snapshot by matching its complete SHA-256. The importer can instead consume the snapshot independently. Capture depends on an authorized running reference host with the required query commands. PTX binary decoding, standalone PTF import and legacy import are unsupported. The hash identifies the saved disk file. It cannot detect simultaneous unsaved changes to the open session.
+A saved PTX is associated with a versioned JSON snapshot by matching its complete SHA-256. The importer can instead consume the snapshot independently. Capture depends on an authorized running reference host with the required query commands. A PTX without an adjacent companion now uses the native reader described below. An adjacent .ptbridge stays authoritative. Standalone PTF and legacy import are unsupported. The hash identifies the saved disk file. It cannot detect simultaneous unsaved changes to the open session.
 
 The optional capture tool stores track, file and clip rows, playlists by track ID, playlist elements by playlist ID, session identifiers and available supplementary data. The original snapshot survives byte-for-byte in Source.ptbridge. Session text can contain plug-in and marker information. Incomplete supplementary queries are reported. Main audio playlists in samples map to mono or interleaved stereo WAVs by unique local basename. Conflicting original paths for one basename stop bridge and AAF import. The selected audio folder must contain the correct sources. An equal-length substitute can pass the initial format checks. Supplied directories and URLs inside the transfer do not direct filesystem access.
 
@@ -90,7 +90,7 @@ Fades may include in_shape and out_shape. Omitted shapes and linear use a straig
 
 ## Audio takes and split stereo
 
-Choose migrate-takes for main and alternate audio playlists. An explicit selection imports every supported alternate, including empty lanes. Any unresolved event in that selection aborts before project publication. The default migration retains unselected alternates in the snapshot and reports their count. Import.json maps each selected playlist and source event to native track indices at transfer time. Source identity, track and playlist IDs, clip and file IDs, start, offset, length, clip mute and track mute remain available for reconciliation. Supplementary metadata stays in the original snapshot.
+Opening a .ptbridge snapshot imports main and alternate audio playlists, including empty lanes. If any alternate cannot be resolved, the application asks before opening the main playlists alone. The snapshot keeps the alternates. Import.json maps each selected playlist and source event to native track indices at transfer time. Source identity, track and playlist IDs, clip and file IDs, start, offset, length, clip mute and track mute remain available for reconciliation. Supplementary metadata stays in the original snapshot.
 
 Two channel rows on a stereo playlist require matching mono WAV sources with the same base and unique .L and .R suffixes before the extension, using case-insensitive matching. Sides follow filenames. Each receives a hard-panned track and retains the original file, trims, independent offset and identity. A single interleaved file remains one track. Mixed split and interleaved events within one playlist, incomplete pairs and ambiguous side names require a new export. Verify channel identity against reference prints.
 
@@ -118,4 +118,25 @@ Standalone AIFF and AIFF-C migration accepts signed mono and stereo 8/16/24/32-b
 
 An optional source_media_sha256 map in the version-one companion uses original file IDs as keys and lowercase SHA-256 text as values. When supplied, every imported audio source needs a matching digest. Unknown IDs, invalid digests and unresolved selected media stop migration. The check establishes identity with the audio folder selected at capture time. Confirm that directory against the open reference session. Sessions paired to PTX continue to require the saved project hash. A standalone snapshot relies on the supplied snapshot and user-selected assets. Re-export after changes.
 
-The --require-hashes flag and Media → Require original audio hashes explicitly require the reference-side identity table for a companion transfer. The Import.json required_original_hashes boolean records the selected policy. The presence of media hashes does not establish who authored the companion.
+The library can require the reference-side identity table for a companion transfer. The application has no control for this policy. The Import.json required_original_hashes boolean records it. The presence of media hashes does not establish who authored the companion.
+
+
+## Native PTX reading
+
+**Open** reads version 10+ little-endian documents directly, in memory, against the original recordings. `inspect-ptx SESSION.ptx` prints a structural summary without media. The media folder and an `Audio Files` folder inside it are searched by file name. An exact name wins. A single variant that differs only in letter case is accepted only from a folder the user picks, and is listed. Two session recordings never share one file. The PTX is never written. A companion snapshot next to it is ignored unless opened itself.
+
+| Information | Handling |
+|---|---|
+| Container | 20-byte header, page-constant byte mask derived from header byte 19, nested length-prefixed blocks. Any gap, bad count or unresolved reference stops the import |
+| Audio | Each referenced WAV must match the recorded rate, channel count and frame count. No rate conversion |
+| Clips | Source offset, length and placement in samples. Musical placements convert through the tempo map and round once |
+| Stereo | Channel playlists become a linked, hard-balanced pair. Interleaved stereo sources must place their left channel left and right channel right on a stereo track. Other channel choices are refused. Wider tracks become centred mono tracks with a warning |
+| Fades | Type, length and anchor. Crossfades extend both clips into their handles. Curves apply as linear. Raw curve codes other than 2 are reported |
+| Clip mute | Inferred from 12 events in one session. Confirm against the reference application |
+| MIDI | Notes, velocity, clip windows, tempo. Division reduces from 960,000 to 32,000 per quarter, at most half a native tick of rounding. Channel, controllers and instruments are not decoded |
+| Markers | Number, name and position in samples or ticks. Window-layout memory locations are skipped |
+| Not applied | Levels, pan, automation, clip gain, sends, buses, folders, inserts, plug-in state, alternate playlists, meter, video |
+
+Import.json lists the plug-in identities named in the document. They are not evidence that a processor was active on a track.
+
+Audio positions use the exact session tempo. MIDI stores whole microseconds per quarter, so the MIDI grid can sit a few samples away from audio placed musically. The largest offset in five local sessions was 8.9 samples. Overlapping notes of one key where the later note ends first use a second MIDI channel to keep their lengths. Notes shorter than 1/32000 quarter at a clip edge are omitted and counted. Shorter notes elsewhere are lengthened to one tick and counted. Audio-only sessions with a tempo map gain an empty Tempo track. Inactive fades are left out. Stereo pairs whose sides have different edit points open as unlinked tracks.
