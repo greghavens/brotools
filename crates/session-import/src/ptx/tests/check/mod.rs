@@ -14,6 +14,15 @@ pub type Counts = BTreeMap<&'static str, usize>;
 /// `project` holds the converted session and `audio` the original recordings.
 #[track_caller]
 pub fn matches(raw: &[u8], project: &Path, audio: &Path) -> Counts {
+    compare(raw, project, audio, false)
+}
+/// The same for a session whose mixer is meant to be refused.
+#[track_caller]
+pub fn matches_without_mixer(raw: &[u8], project: &Path, audio: &Path) -> Counts {
+    compare(raw, project, audio, true)
+}
+#[track_caller]
+fn compare(raw: &[u8], project: &Path, audio: &Path, refused: bool) -> Counts {
     let read = |name: &str| -> Value {
         serde_json::from_slice(&fs::read(project.join(name)).unwrap()).unwrap()
     };
@@ -25,7 +34,12 @@ pub fn matches(raw: &[u8], project: &Path, audio: &Path) -> Counts {
     edits::audio(&source, &doc, &report, project, audio, &mut counts);
     edits::notes(&source, &doc, &report, &mut counts);
     edits::markers(&source, &doc, &mut counts);
-    mixer::levels(&source, &doc, &report, &mut counts);
+    if refused {
+        let mut told = list(&report, "warnings").iter();
+        assert!(told.any(|w| w.get("mixer_not_applied").is_some()));
+    } else {
+        mixer::levels(&source, &doc, &report, &mut counts);
+    }
     counts
 }
 
