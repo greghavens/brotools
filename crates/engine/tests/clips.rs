@@ -710,9 +710,9 @@ fn consolidating_prints_clips_only() -> Result<()> {
         let sources = ["L.wav", "R.wav", "M.wav"].map(|n| b.dir.path().join(n));
         let bytes = sources.each_ref().map(|p| std::fs::read(p).unwrap());
         let pair = b.pair();
-        let files = b
-            .doc
-            .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350)?;
+        let files =
+            b.doc
+                .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350, &Default::default())?;
         assert_eq!(files.len(), 2);
         assert!(
             files
@@ -733,12 +733,33 @@ fn consolidating_prints_clips_only() -> Result<()> {
         assert_eq!(bytes, sources.each_ref().map(|p| std::fs::read(p).unwrap()));
         // Another print takes another name, and undo needs nothing but the session.
         b.doc = first;
-        let again = b
-            .doc
-            .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350)?;
+        let again =
+            b.doc
+                .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350, &Default::default())?;
         assert!(again[0].ends_with("L-02.wav"));
         b.doc.save_new(&b.path)?;
         assert_eq!(Session::load(&b.path)?, b.doc);
+    }
+    // A name that undo still needs stays free, although its file is away.
+    let mut b = bench(48_000, &[(0, 0, 100)])?;
+    let pair = b.pair();
+    // Other capitals are the same file on many disks.
+    let away = b.dir.path().canonicalize()?.join("l-01.WAV");
+    let reserved = [away.clone()].into_iter().collect();
+    let files = b
+        .doc
+        .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50, &reserved)?;
+    assert!(files[0].ends_with("L-02.wav") && !away.exists());
+    let folder = b.dir.path().canonicalize()?;
+    let names = ["Straße-01.WAV", "ΟΔΟΣ.wav"].map(|name| folder.join(name));
+    let reserved = names.into_iter().collect::<brotools_engine::Reserved>();
+    for (name, taken) in [
+        ("STRAẞE-01.wav", true),
+        ("οδος.wav", true),
+        ("οδοσ.wav", true),
+        ("Strase-01.wav", false),
+    ] {
+        assert_eq!(reserved.contains(&folder.join(name)), taken, "{name}");
     }
     let mut b = bench(48_000, &[(0, 0, 100)])?;
     b.doc.toggle_edit_lock(&at(&[0]))?;
@@ -746,7 +767,7 @@ fn consolidating_prints_clips_only() -> Result<()> {
     let pair = b.pair();
     assert!(
         b.doc
-            .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50)
+            .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50, &Default::default())
             .is_err()
     );
     assert_eq!(b.doc, first);
@@ -890,8 +911,13 @@ fn healing_compares_the_right_recording() -> Result<()> {
     b.doc.heal_separation(&mono, 1_000..2_000)?;
     assert_eq!(b.doc, first);
     // Both recordings go into the consolidated file.
-    b.doc
-        .consolidate_clips(&b.path, &mut b.pool, &mono, 1_000..2_000)?;
+    b.doc.consolidate_clips(
+        &b.path,
+        &mut b.pool,
+        &mono,
+        1_000..2_000,
+        &Default::default(),
+    )?;
     assert_eq!(b.doc.tracks[2].clips[0].right, None);
     assert_eq!(b.render(&[2])?, heard);
     Ok(())

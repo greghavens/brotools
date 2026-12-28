@@ -4,6 +4,7 @@ use cpal::{
     BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
     SupportedStreamConfigRange,
 };
+use std::sync::Mutex;
 
 type ScanResult = std::result::Result<Found, String>;
 
@@ -97,36 +98,89 @@ pub struct Setup {
     pub pending: Option<thread::JoinHandle<ScanResult>>,
 }
 
-fn enumerate() -> ScanResult {
-    let mut entries = vec![];
-    let mut skipped = 0;
-    let host = cpal::default_host();
-    for d in host.devices().map_err(|e| e.to_string())? {
-        let Ok(id) = d.id() else {
-            skipped += 1;
-            continue;
-        };
-        let name = d
+/// ASIO loads one driver at a time, so an open stream hides the other drivers
+/// from every scan. Keep the ones already seen. They hold no driver open.
+static ASIO: Mutex<Known<cpal::Device>> = Mutex::new(Known(Vec::new()));
+
+struct Known<D>(Vec<(String, D)>);
+impl<D: Clone> Known<D> {
+    fn remember(&mut self, id: &str, device: &D) {
+        if is_asio(id) {
+            self.0.retain(|(known, _)| known != id);
+            self.0.push((id.to_owned(), device.clone()));
+        }
+    }
+    fn recall(&self, id: &str) -> Option<D> {
+        let mut seen = self.0.iter().filter(|(known, _)| known == id);
+        seen.next().map(|(_, device)| device.clone())
+    }
+}
+fn known() -> std::sync::MutexGuard<'static, Known<cpal::Device>> {
+    ASIO.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn is_asio(id: &str) -> bool {
+    id.split_once(':')
+        .is_some_and(|(host, _)| host.eq_ignore_ascii_case("asio"))
+}
+
+fn endpoint(id: String, d: &cpal::Device) -> Endpoint {
+    Endpoint {
+        name: d
             .description()
             .map(|v| v.name().to_owned())
-            .unwrap_or_else(|_| id.to_string());
-        entries.push(Endpoint {
-            id: id.to_string(),
-            name,
-            input: d.supports_input(),
-            output: d.supports_output(),
-            width: Width::of(&d),
-        });
+            .unwrap_or_else(|_| id.clone()),
+        id,
+        input: d.supports_input(),
+        output: d.supports_output(),
+        width: Width::of(d),
     }
-    let width = |d: Option<cpal::Device>| d.map_or(Width::default(), |d| Width::of(&d));
-    Ok(Found {
-        endpoints: entries,
-        defaults: Width {
-            input: width(host.default_input_device()).input,
-            output: width(host.default_output_device()).output,
-        },
-        skipped,
-    })
+}
+
+/// Devices of every host this build and computer offer. IDs start with the
+/// host, so one interface reached two ways stays two choices.
+pub fn enumerate() -> ScanResult {
+    let mut entries = vec![];
+    let mut skipped = 0;
+    let mut failure = None;
+    for host in cpal::available_hosts() {
+        let devices = cpal::host_from_id(host).and_then(|h| h.devices());
+        let devices = match devices {
+            Ok(devices) => devices,
+            Err(e) => {
+                failure = Some(format!("{}: {e}", host.name()));
+                continue;
+            }
+        };
+        for d in devices {
+            let Ok(id) = d.id() else {
+                skipped += 1;
+                continue;
+            };
+            let id = id.to_string();
+            known().remember(&id, &d);
+            entries.push(endpoint(id, &d));
+        }
+    }
+    for (id, d) in &known().0 {
+        if !entries.iter().any(|e| e.id == *id) {
+            entries.push(endpoint(id.clone(), d));
+        }
+    }
+    match failure {
+        Some(e) if entries.is_empty() => Err(e),
+        _ => {
+            let host = cpal::default_host();
+            let width = |d: Option<cpal::Device>| d.map_or(Width::default(), |d| Width::of(&d));
+            Ok(Found {
+                endpoints: entries,
+                defaults: Width {
+                    input: width(host.default_input_device()).input,
+                    output: width(host.default_output_device()).output,
+                },
+                skipped,
+            })
+        }
+    }
 }
 impl Setup {
     /// Channels of the selected device, zero until a scan has seen it.
@@ -175,13 +229,17 @@ impl Setup {
 }
 
 pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
-    let host = cpal::default_host();
     if let Some(id) = id {
-        let device = host
-            .device_by_id(&id.parse()?)
-            .ok_or_else(|| format!("Selected device unavailable · {id}"))?;
-        return Ok(device);
+        let parsed = id.parse::<cpal::DeviceId>()?;
+        if let Some(device) = cpal::host_from_id(parsed.host())?.device_by_id(&parsed) {
+            known().remember(id, &device);
+            return Ok(device);
+        }
+        return known()
+            .recall(id)
+            .ok_or_else(|| format!("Selected device unavailable · {id}").into());
     }
+    let host = cpal::default_host();
     if input {
         host.default_input_device()
             .ok_or_else(|| "no default input".into())
@@ -191,17 +249,39 @@ pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
     }
 }
 
+/// Both directions of one piece of hardware share its converter clock. Other
+/// names, such as ALSA's default, can hide two devices behind one.
+pub fn one_clock(input: &str, output: &str) -> bool {
+    input == output && (!input.starts_with("alsa:") || input.contains("hw:"))
+}
+
+/// Input and output for one overdub, both found before either opens.
+pub fn pair(setup: &Setup) -> Result<(cpal::Device, cpal::Device)> {
+    if let (Some(input), Some(output)) = (&setup.input, &setup.output) {
+        if input == output {
+            let device = resolve(Some(input), true)?;
+            return Ok((device.clone(), device));
+        }
+        if is_asio(input) && is_asio(output) {
+            return Err("ASIO runs one driver at a time. Choose the same input and output".into());
+        }
+    }
+    let output = resolve(setup.output.as_deref(), false)?;
+    Ok((resolve(setup.input.as_deref(), true)?, output))
+}
+
 pub fn precision(format: SampleFormat) -> u8 {
     match format {
-        SampleFormat::F32 => 3,
+        SampleFormat::F32 => 4,
+        SampleFormat::F64 => 3,
         SampleFormat::I32 => 2,
         SampleFormat::I24 => 1,
         _ => 0,
     }
 }
 fn readable(format: SampleFormat) -> bool {
-    use SampleFormat::{F32, I16, I24, I32};
-    matches!(format, F32 | I32 | I24 | I16)
+    use SampleFormat::{F32, F64, I16, I24, I32};
+    matches!(format, F32 | F64 | I32 | I24 | I16)
 }
 fn usable(
     configs: impl Iterator<Item = SupportedStreamConfigRange>,
@@ -402,5 +482,29 @@ mod tests {
             }
         );
         assert_eq!(stream_config(config, None).buffer_size, BufferSize::Default);
+    }
+    #[test]
+    fn asio_drivers_stay_known_and_cannot_be_mixed() {
+        assert!(is_asio("asio:Fireface USB") && !is_asio("alsa:asio"));
+        let mut seen = Known(vec![]);
+        for (id, device) in [("asio:A", 1), ("wasapi:B", 2), ("asio:A", 3)] {
+            seen.remember(id, &device);
+        }
+        assert_eq!((seen.0.len(), seen.recall("asio:A")), (1, Some(3)));
+        assert_eq!(seen.recall("wasapi:B"), None);
+        assert!(one_clock("asio:A", "asio:A") && one_clock("alsa:hw:CARD=1", "alsa:hw:CARD=1"));
+        assert!(!one_clock("asio:A", "wasapi:A") && !one_clock("alsa:default", "alsa:default"));
+        let setup = Setup {
+            input: Some("asio:One".into()),
+            output: Some("asio:Two".into()),
+            ..Default::default()
+        };
+        assert!(
+            pair(&setup)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("one driver")
+        );
     }
 }

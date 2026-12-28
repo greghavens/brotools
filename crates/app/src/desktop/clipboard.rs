@@ -32,9 +32,12 @@ impl Audio {
             .collect();
         Ok(Self::Clip(clips))
     }
-    pub fn range(doc: &Session, span: &tools::Span) -> Result<Self> {
-        let range = span.range();
-        let tracks = doc.linked(span.tracks());
+    pub fn range(
+        doc: &Session,
+        tracks: impl IntoIterator<Item = usize>,
+        range: std::ops::Range<u64>,
+    ) -> Result<Self> {
+        let tracks = doc.linked(tracks);
         let first = *tracks.first().ok_or("select a range on audio tracks")?;
         let lanes = tracks.iter().map(|&i| {
             Ok(Lane {
@@ -48,11 +51,33 @@ impl Audio {
             lanes: lanes.collect::<Result<_>>()?,
         })
     }
+    /// The selected clips alone, without others that play between them.
+    pub fn members(doc: &Session, area: &edits::Area) -> Result<Self> {
+        let first = *area.tracks.first().ok_or("choose a clip")?;
+        let lanes = area.tracks.iter().map(|&i| {
+            let own = area.clips.iter().filter(|c| c.0 == i);
+            let clips = own.map(|&(t, c)| {
+                let mut clip = doc.tracks[t].clips[c].clone();
+                clip.start -= area.range.start;
+                clip
+            });
+            Lane {
+                below: i - first,
+                side: side(&doc.tracks[i]),
+                clips: clips.collect(),
+            }
+        });
+        Ok(Self::Range {
+            frames: area.range.end - area.range.start,
+            lanes: lanes.collect(),
+        })
+    }
     pub fn is_range(&self) -> bool {
         matches!(self, Self::Range { .. })
     }
-    /// Puts a range in place of whatever plays there, silence included.
-    pub fn replace(&self, doc: &mut Session, track: usize, at: u64) -> Result<tools::Span> {
+    /// Puts a range in place of whatever plays there, silence included. Also
+    /// says whether tracks between its own ones hold audio there.
+    pub fn replace(&self, doc: &mut Session, track: usize, at: u64) -> Result<(tools::Span, bool)> {
         let Self::Range { frames, lanes } = self else {
             return Err("copy a range first".into());
         };
@@ -75,8 +100,10 @@ impl Audio {
             return Err("the tracks here do not match the copied ones".into());
         }
         doc.clear_range(&targets, at..end, false)?;
-        for lane in lanes {
-            let clips = lane.clips.iter().cloned().map(|mut clip| {
+        let mut copies = lanes.iter().map(|l| l.clips.clone()).collect::<Vec<_>>();
+        doc.renew_groups(copies.iter_mut().flatten())?;
+        for (lane, clips) in lanes.iter().zip(copies) {
+            let clips = clips.into_iter().map(|mut clip| {
                 clip.start += at;
                 clip
             });
@@ -84,7 +111,26 @@ impl Audio {
         }
         let mut span = tools::Span::new(first, at);
         span.extend(first + lanes.last().map_or(0, |l| l.below), end);
-        Ok(span)
+        let between = span.tracks().filter(|t| !targets.contains(t));
+        let mut clips = between.flat_map(|t| &doc.tracks[t].clips);
+        let mixed = clips.any(|c| c.start < end && at < c.start + c.frames);
+        Ok((span, mixed))
+    }
+    /// A clip that stands for all that was just pasted, if they are one group.
+    pub fn pasted(&self, doc: &Session, track: usize) -> Option<(usize, usize)> {
+        let Self::Range { lanes, .. } = self else {
+            return None;
+        };
+        let first = *doc.linked([track]).first()?;
+        let lane = lanes.iter().find(|l| !l.clips.is_empty())?;
+        let count = lanes.iter().map(|l| l.clips.len()).sum::<usize>();
+        // Pasted clips come behind the others of their track.
+        let one = (
+            first + lane.below,
+            doc.tracks[first + lane.below].clips.len() - 1,
+        );
+        let whole = doc.whole_clips(&brotools_engine::Clips::from([one])).ok()?;
+        (whole.len() == count).then_some(one)
     }
 
     pub fn paste(&self, doc: &mut Session, destination: usize, at: u64) -> Result<(usize, usize)> {
@@ -119,10 +165,11 @@ impl Audio {
             return Err("match the source and target stereo layouts".into());
         }
         let selected = (destination, track.clips.len());
-        for (&i, source) in tracks.iter().zip(clips) {
-            at.checked_add(source.frames)
+        let mut copies = clips.clone();
+        doc.renew_groups(&mut copies)?;
+        for (&i, mut clip) in tracks.iter().zip(copies) {
+            at.checked_add(clip.frames)
                 .ok_or("paste exceeds timeline")?;
-            let mut clip = source.clone();
             clip.start = at;
             doc.tracks[i].clips.push(clip);
         }

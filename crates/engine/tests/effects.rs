@@ -863,5 +863,39 @@ fn an_impulse_file_follows_its_session() -> Result<()> {
     assert!(history.verify_take_path(&song, &bare, &room).is_ok());
     history.record(doc.clone());
     assert!(history.verify_take_path(&song, &bare, &room).is_err());
+    fs::remove_file(&room)?;
+    let reserved = history.reserved(&song, &bare);
+    assert!(reserved.contains(&dir.canonicalize()?.join("room.wav")));
+    Ok(())
+}
+
+#[test]
+fn a_chosen_impulse_file_is_checked() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let song = dir.path().join("mix.brotools");
+    let room = dir.path().join("room.wav");
+    write(&room, RATE, &[1., 0.5])?;
+    let near = Impulse::new(&song, &room)?;
+    assert_eq!(near.media, Path::new("room.wav"));
+    near.check(&song, RATE)?;
+    // Another file in its place is refused when the session comes back.
+    let mut insert = with("space", &[]);
+    insert.impulse = Some(near.clone());
+    let bench = Bench::new(&click(3, 48), insert)?;
+    let chosen = bench.dir.path().join("room.wav");
+    fs::copy(&room, &chosen)?;
+    let saved = bench.dir.path().join("saved.brotools");
+    bench.doc.save_new(&saved)?;
+    Session::load(&saved)?.prepare(&saved)?;
+    write(&chosen, RATE, &[1., 0.25])?;
+    assert!(Session::load(&saved)?.prepare(&saved).is_err());
+    assert!(near.check(&song, RATE + 1).is_err());
+    let other = tempfile::tempdir()?;
+    let far = Impulse::new(&other.path().join("mix.brotools"), &room)?;
+    assert!(far.media.is_absolute());
+    fs::write(&room, "not a sound")?;
+    assert!(near.check(&song, RATE).is_err());
+    fs::remove_file(&room)?;
+    assert!(near.check(&song, RATE).is_err());
     Ok(())
 }

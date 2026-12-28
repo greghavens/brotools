@@ -1,0 +1,1061 @@
+//! The commands of the Edit and Clip menus. Each one is a single undo step,
+//! and asks before it changes a clip that is edit locked.
+use super::*;
+use brotools_engine::{
+    Clip, Clips, FadeShape, Locked, LoopTo, Naming, Silence, Snap, Strip, Trim, Unloop,
+    midi::{Grid, Score},
+};
+use std::{collections::BTreeSet, ops::Range};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Command {
+    EditLock,
+    TimeLock,
+    Front(bool),
+    Mute,
+    Delete,
+    Split,
+    /// Move the clip at this place of a track to a new start.
+    Move(usize, usize, u64),
+    /// Cut at every grid line, this many milliseconds ahead of it.
+    SeparateOnGrid(u32),
+    Heal,
+    Consolidate,
+    Trim(Cut),
+    Snap(Snap),
+    /// Frames, later or earlier.
+    Shift(i64),
+    Repeat(u32),
+    Silence,
+    Group,
+    Ungroup {
+        all: bool,
+    },
+    Regroup,
+    Loop(LoopTo, Option<(u64, FadeShape)>),
+    Unloop(Unloop),
+    /// A new name for each clip or clip group.
+    Rename(Vec<((usize, usize), String)>),
+    ClearGain,
+    Sync,
+    Unsync,
+    Quantize,
+    /// Copy the selection of an alternate take to the main one.
+    ToMain,
+    /// Silences as the Strip Silence window found them.
+    Strip(Vec<Silence>, Strip, Option<Naming>),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Cut {
+    ToSelection,
+    StartToInsertion,
+    EndToInsertion,
+    /// Draw out the start, the end or both, as far as the selection reaches.
+    Fill(bool, bool),
+    /// The same as far as the recording reaches.
+    File(bool, bool),
+}
+impl Command {
+    /// Whether it adds, removes and reorders no clip.
+    fn steady(&self, old: &Session, new: &Session) -> bool {
+        match self {
+            Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
+            Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
+            Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
+            // It can only remove clips.
+            Self::Trim(_) => {
+                let count = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+                count(old) == count(new)
+            }
+            _ => false,
+        }
+    }
+}
+/// Changes to the selection alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Select {
+    Restore,
+    Double,
+    Halve,
+    Left,
+    Right,
+    Up,
+    Down,
+    ExtendUp,
+    ExtendDown,
+    RemoveTop,
+    RemoveBottom,
+}
+
+#[derive(Default)]
+pub(super) struct Editing {
+    pub dialog: Option<edit_dialogs::Dialog>,
+    pub strip: Option<strip::Window>,
+    /// The user allowed the edit under way to change locked clips.
+    allow: bool,
+    /// The selection as it is, and the one before it.
+    seen: Option<Kept>,
+    last: Option<Kept>,
+    /// A range that an edit put around its clips. Any other one was drawn.
+    pub made: Option<tools::Span>,
+    /// The edit under way leaves every clip its place in the list.
+    pub steady: bool,
+}
+/// A selection to come back to.
+#[derive(Clone)]
+struct Kept {
+    span: tools::Span,
+    /// An edit made this range, the user did not draw it.
+    made: bool,
+    /// The clip, when one was picked instead of a range.
+    clip: Option<(usize, usize)>,
+    /// An edit since then may have removed that clip or moved its place.
+    lost: bool,
+}
+impl Kept {
+    fn same(&self, other: &Self) -> bool {
+        self.span == other.span && self.clip == other.clip
+    }
+}
+impl Editing {
+    /// Earlier selections mean nothing once the tracks are others.
+    pub fn forget(&mut self) {
+        (self.seen, self.last, self.made) = (None, None, None);
+    }
+    /// Give up remembered clips on tracks that this edit changed, unless it is
+    /// one that leaves every clip its place in the list. What a track held
+    /// before and after does not tell, as clips can equal each other.
+    pub fn follow(&mut self, old: &Session, new: &Session, steady: bool) {
+        for kept in [&mut self.seen, &mut self.last].into_iter().flatten() {
+            if let Some((t, _)) = kept.clip {
+                let rows = old.tracks.get(t).zip(new.tracks.get(t));
+                kept.lost |= !steady && !rows.is_some_and(|(a, b)| a.clips == b.clips);
+            }
+        }
+    }
+    /// Give up all remembered clips, as undo can pass over many edits.
+    pub fn lose(&mut self) {
+        for kept in [&mut self.seen, &mut self.last].into_iter().flatten() {
+            kept.lost = true;
+        }
+    }
+}
+/// An edit that waits for leave, with the place it was meant for.
+pub(super) struct Waiting {
+    action: Action,
+    doc: Option<Session>,
+    cursor: u64,
+    span: Option<tools::Span>,
+    selection: Option<(usize, usize)>,
+    target: Option<usize>,
+}
+/// What a command works on.
+pub(super) struct Area {
+    pub tracks: BTreeSet<usize>,
+    pub range: Range<u64>,
+    /// Clips that are selected as a whole.
+    pub clips: Clips,
+}
+impl Area {
+    fn whole(&self) -> Result<&Clips> {
+        match self.clips.is_empty() {
+            true => Err("select one or more whole clips first".into()),
+            false => Ok(&self.clips),
+        }
+    }
+    fn span(&self) -> Option<tools::Span> {
+        let mut span = tools::Span::new(*self.tracks.first()?, self.range.start);
+        span.extend(*self.tracks.last()?, self.range.end);
+        Some(span)
+    }
+}
+struct Done {
+    status: String,
+    /// What is selected now, unless the old selection stays.
+    range: Option<Range<u64>>,
+    /// A clip that was made and stands for them all.
+    clip: Option<(usize, usize)>,
+    /// Audio written for this step.
+    files: Vec<PathBuf>,
+}
+impl From<&str> for Done {
+    fn from(status: &str) -> Self {
+        Self {
+            status: status.into(),
+            range: None,
+            clip: None,
+            files: vec![],
+        }
+    }
+}
+
+/// An edit-locked clip refused an edit made in the window.
+#[derive(Debug)]
+struct Held(String);
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is edit locked", self.0)
+    }
+}
+impl std::error::Error for Held {}
+
+fn is_locked(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.is::<Locked>() || e.is::<Held>()
+}
+/// Run an engine edit, on locked clips too once the user allowed it.
+pub(super) fn permit<T>(
+    allow: bool,
+    doc: &mut Session,
+    edit: impl FnOnce(&mut Session) -> Result<T>,
+) -> Result<T> {
+    match allow {
+        true => doc.allow_locked(edit),
+        false => edit(doc),
+    }
+}
+/// Whether one clip may be changed like this on its own.
+pub(super) fn may_change(old: &Clip, new: &Clip, allow: bool) -> Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    if old.props.lock.edit && !allow {
+        return Err(Box::new(Held(old.title())));
+    }
+    let place = |c: &Clip| i128::from(c.start) - i128::from(c.offset);
+    if old.props.lock.time && place(old) != place(new) {
+        return Err(format!("{} is time locked", old.title()).into());
+    }
+    if !old.props.groups.is_empty() {
+        return Err("ungroup the clips to edit one of them".into());
+    }
+    Ok(())
+}
+/// Mute or unmute complete clip groups.
+fn set_muted(doc: &mut Session, clips: &Clips, on: bool, allow: bool) -> Result<()> {
+    for (t, c) in doc.whole_clips(clips)? {
+        let clip = &mut doc.tracks[t].clips[c];
+        if clip.muted != on && clip.props.lock.edit && !allow {
+            return Err(Box::new(Held(clip.title())));
+        }
+        clip.muted = on;
+    }
+    Ok(())
+}
+/// Change only the mute of a clip in a group, which then goes for all of it.
+/// Returns false when the edit is another one.
+pub(super) fn mute_group(
+    doc: &mut Session,
+    (track, clip): (usize, usize),
+    new: &Clip,
+    allow: bool,
+) -> Result<bool> {
+    let old = &doc.tracks[track].clips[clip];
+    let muted = Clip {
+        muted: new.muted,
+        ..old.clone()
+    };
+    if old.props.groups.is_empty() || old.muted == new.muted || muted != *new {
+        return Ok(false);
+    }
+    set_muted(doc, &Clips::from([(track, clip)]), new.muted, allow)?;
+    Ok(true)
+}
+/// Whether two sessions have the same tracks in the same order.
+pub(super) fn same_tracks(a: &Session, b: &Session) -> bool {
+    let row = |d: &Session| {
+        let rows = d.tracks.iter().map(|t| (t.name.clone(), t.take, t.origin));
+        rows.collect::<Vec<_>>()
+    };
+    row(a) == row(b)
+}
+/// Where a clip went in an edit that may have added or removed others.
+fn follow(
+    old: &Session,
+    new: &Session,
+    (t, c): (usize, usize),
+    steady: bool,
+) -> Option<(usize, usize)> {
+    let (before, after) = (&old.tracks.get(t)?.clips, &new.tracks.get(t)?.clips);
+    let was = before.get(c)?;
+    if steady || before == after {
+        return Some((t, c));
+    }
+    let place = |c: &Clip| i128::from(c.start) - i128::from(c.offset);
+    let part = |o: &Clip| {
+        (&o.media, &o.sha256, &o.right) == (&was.media, &was.sha256, &was.right)
+            && place(o) == place(was)
+            && o.start < was.start + was.frames
+            && was.start < o.start + o.frames
+    };
+    // Other clips can hold the same audio at the same place.
+    let others = || before.iter().enumerate().filter(|(j, _)| *j != c);
+    let unclear = others().any(|(_, o)| part(o) && !after.contains(o));
+    let rows = after.iter().enumerate();
+    // Clips that are alike in everything can stand in for each other, unless
+    // the edit changed one of them.
+    let alike = |clips: &[Clip]| clips.iter().filter(|o| *o == was).count();
+    if alike(after) < alike(before) && alike(before) > 1 {
+        return None;
+    }
+    let same = rows.clone().filter(|(_, o)| *o == was);
+    let same = same.min_by_key(|(j, _)| j.abs_diff(c));
+    let rest = || {
+        rows.filter(|(_, o)| part(o) && !unclear && !others().any(|(_, b)| b == *o))
+            .min_by_key(|(_, o)| (o.start != was.start, o.start))
+    };
+    same.or_else(rest).map(|(j, _)| (t, j))
+}
+/// The clip that is seen at a moment of a track. A clip group also counts
+/// where it holds silence, but a clip there wins.
+pub(super) fn top(clips: &[Clip], at: u64) -> Option<usize> {
+    let rows = clips.iter().enumerate();
+    let holds = |c: &Clip| c.start <= at && at < c.start + c.frames;
+    rows.filter(|(_, c)| c.span().contains(&at))
+        .max_by_key(|(j, c)| (holds(c), c.props.layer, *j))
+        .map(|(j, _)| j)
+}
+
+/// Whether a range holds audio that an edit of these clips left as it was.
+fn untouched(old: &Session, new: &Session, own: &Clips, span: &tools::Span) -> bool {
+    let range = span.range();
+    span.tracks().any(|t| {
+        let Some((old, new)) = old.tracks.get(t).zip(new.tracks.get(t)) else {
+            return false;
+        };
+        let inside = |c: &&Clip| c.start < range.end && range.start < c.start + c.frames;
+        new.clips.iter().filter(inside).any(|clip| {
+            let mut rows = old.clips.iter().enumerate();
+            rows.any(|(c, was)| was == clip && !own.contains(&(t, c)))
+        })
+    })
+}
+/// Whether other clips play inside the range of the selected ones.
+fn strangers(doc: &Session, area: &Area) -> bool {
+    area.tracks.iter().any(|&t| {
+        let mut rows = doc.tracks[t].clips.iter().enumerate();
+        rows.any(|(c, clip)| {
+            !area.clips.contains(&(t, c))
+                && clip.start < area.range.end
+                && area.range.start < clip.start + clip.frames
+        })
+    })
+}
+/// Lay copies of the selected clips alone behind them.
+fn repeat_members(doc: &mut Session, area: &Area, times: u32) -> Result<Range<u64>> {
+    const MOST: u64 = 10_000;
+    if times == 0 || (area.clips.len() as u64).saturating_mul(times.into()) > MOST {
+        return Err("too many repeats".into());
+    }
+    let audio = clipboard::Audio::members(doc, area)?;
+    let first = *area.tracks.first().ok_or("select clips to repeat")?;
+    let mut at = area.range.end;
+    for _ in 0..times {
+        at = audio.replace(doc, first, at)?.0.range().end;
+    }
+    Ok(area.range.end..at)
+}
+/// Grid lines inside a range. A line is found by going forward until the
+/// nearest one is another.
+fn grid_lines(score: &Score, rate: u32, grid: Grid, range: &Range<u64>) -> Result<Vec<u64>> {
+    const MOST: usize = 4_096;
+    let mut out = Vec::new();
+    let mut at = score.snap(range.start, rate, grid);
+    while at < range.end {
+        if at > range.start {
+            out.push(at);
+        }
+        if out.len() > MOST {
+            return Err("the grid is too fine for this selection".into());
+        }
+        let mut step = 1u64;
+        let next = loop {
+            let near = score.snap(at.saturating_add(step), rate, grid);
+            if near > at {
+                break near;
+            }
+            step = step.checked_mul(2).ok_or("choose a grid value first")?;
+        };
+        at = next;
+    }
+    Ok(out)
+}
+
+impl Studio {
+    /// The selected range, or the selected clip with all that belongs to it.
+    pub(super) fn area(&self) -> Result<Area> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if let Some(span) = self.span.as_ref().filter(|s| !s.range().is_empty()) {
+            let tracks = doc.linked(span.tracks());
+            if tracks.is_empty() {
+                return Err("select a range on audio tracks".into());
+            }
+            let clips = doc.clips_in(&tracks, &span.range());
+            return Ok(Area {
+                tracks,
+                range: span.range(),
+                clips,
+            });
+        }
+        let one = self.selection.ok_or("select a clip or a range first")?;
+        let clips = doc.whole_clips(&Clips::from([one]))?;
+        Ok(Area {
+            tracks: clips.iter().map(|c| c.0).collect(),
+            range: doc.clip_range(&clips)?,
+            clips,
+        })
+    }
+    /// Audio tracks that the cursor stands on.
+    fn under_cursor(&self) -> Result<BTreeSet<usize>> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let tracks = match (&self.span, self.selection) {
+            (Some(span), _) => doc.linked(span.tracks()),
+            (None, Some((i, _))) => doc.linked([i]),
+            (None, None) => doc.linked(self.paste_target),
+        };
+        if tracks.is_empty() {
+            return Err("click in an audio track first".into());
+        }
+        Ok(tracks)
+    }
+    /// The grid value in force. Without one the grid shows quarter notes.
+    pub(super) fn grid_value(&self) -> Grid {
+        match self.grid {
+            Grid::Slip => Grid::Quarter,
+            value => value,
+        }
+    }
+    pub(super) fn frames_of(&self, ms: u32) -> u64 {
+        let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate);
+        u64::from(ms) * u64::from(rate) / 1_000
+    }
+    /// Whether Duplicate lays a whole stretch behind itself.
+    pub(super) fn repeats(&self) -> bool {
+        let one = self.selection.zip(self.doc.as_ref());
+        let clip = one.and_then(|((i, j), d)| d.tracks.get(i)?.clips.get(j));
+        let grouped = clip.is_some_and(|c| !c.props.groups.is_empty());
+        self.ranged() || clip.is_some() && (grouped || self.mode == tools::Mode::Shuffle)
+    }
+    pub(super) fn allowed(&self) -> bool {
+        self.editing.allow
+    }
+
+    /// Say why an action failed, or ask when only a lock is in the way.
+    pub(super) fn refused(&mut self, again: Action, e: Box<dyn std::error::Error>) {
+        if is_locked(e.as_ref()) && !self.editing.allow {
+            self.editing.dialog = Some(edit_dialogs::Dialog::Locked(Box::new(Waiting {
+                action: again,
+                doc: self.doc.clone(),
+                cursor: self.cursor,
+                span: self.span.clone(),
+                selection: self.selection,
+                target: self.paste_target,
+            })));
+        } else {
+            self.status = format!("Error · {e}");
+        }
+    }
+    /// Run an edit that was asked about, at the place it was asked for.
+    pub(super) fn allow(&mut self, edit: Waiting) {
+        if edit.doc != self.doc {
+            self.status = "Error · the session has changed. Try the edit again.".into();
+            return;
+        }
+        self.cursor = edit.cursor;
+        self.span = edit.span;
+        self.selection = edit.selection;
+        self.paste_target = edit.target;
+        self.editing.allow = true;
+        self.action(edit.action);
+        self.editing.allow = false;
+    }
+
+    pub(super) fn command(&mut self, command: Command) -> Result<()> {
+        let before = self.doc.clone().ok_or("open a session")?;
+        let mut next = before.clone();
+        let mut pool = self.pool.clone();
+        let done = permit(self.editing.allow, &mut next, |doc| {
+            self.apply(doc, &mut pool, &command)
+        })?;
+        if next == before {
+            self.status = match command {
+                Command::Strip(..) => "No silence to strip in the selection",
+                Command::Front(_) => "The clip overlaps no other",
+                _ => "Nothing to change in the selection",
+            }
+            .into();
+            return Ok(());
+        }
+        let area = self.area().ok();
+        // One clip or group is selected again by any part of it.
+        let first = area
+            .as_ref()
+            .and_then(|a| Some((a.clips.first().copied()?, &a.clips)));
+        let first = first.filter(|(one, all)| {
+            let whole = before.whole_clips(&Clips::from([*one]));
+            whole.is_ok_and(|w| w == **all)
+        });
+        let first = self.selection.or(first.map(|f| f.0));
+        let drawn = self.drawn() && !matches!(command, Command::Snap(_) | Command::Quantize);
+        let (span, selection) = (self.span.clone(), self.selection);
+        let target = self.paste_target;
+        let steady = command.steady(&before, &next);
+        self.editing.steady = steady;
+        if let Err(e) = self.refresh(next, self.path.clone(), pool) {
+            // Written a moment ago for this step, and nothing refers to it.
+            for file in &done.files {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(e);
+        }
+        self.paste_target = target;
+        // A range the user drew stays one. Clips can lie among others, which a
+        // range around them would take in.
+        match (done.range, area) {
+            (Some(range), Some(mut area)) => {
+                area.range = range;
+                let doc = self.doc.as_ref().ok_or("open a session")?;
+                let span = area.span();
+                let mixed = |s: &tools::Span| untouched(&before, doc, &area.clips, s);
+                if !drawn && span.as_ref().is_some_and(mixed) {
+                    self.selection = match command {
+                        Command::Repeat(_) => done.clip,
+                        _ => first.and_then(|one| follow(&before, doc, one, steady)),
+                    };
+                } else {
+                    self.editing.made = span.clone().filter(|_| !drawn);
+                    self.span = span;
+                }
+            }
+            _ => {
+                self.span = span;
+                let doc = self.doc.as_ref();
+                let kept = selection.filter(|_| !matches!(command, Command::Delete));
+                self.selection = kept.and_then(|one| follow(&before, doc?, one, steady));
+            }
+        }
+        self.history.record(before);
+        self.status = done.status;
+        Ok(())
+    }
+    fn apply(&self, doc: &mut Session, pool: &mut MediaPool, command: &Command) -> Result<Done> {
+        let shuffle = self.mode == tools::Mode::Shuffle;
+        Ok(match command {
+            Command::EditLock => {
+                let on = doc.toggle_edit_lock(self.area()?.whole()?)?;
+                if on { "Edit locked" } else { "Edit unlocked" }.into()
+            }
+            Command::TimeLock => {
+                let on = doc.toggle_time_lock(self.area()?.whole()?)?;
+                if on { "Time locked" } else { "Time unlocked" }.into()
+            }
+            Command::Front(true) => {
+                doc.bring_to_front(self.area()?.whole()?)?;
+                "Brought to front".into()
+            }
+            Command::Front(false) => {
+                doc.send_to_back(self.area()?.whole()?)?;
+                "Sent to back".into()
+            }
+            Command::Mute => {
+                let whole = doc.whole_clips(self.area()?.whole()?)?;
+                let on = whole.iter().any(|&(t, c)| !doc.tracks[t].clips[c].muted);
+                set_muted(doc, &whole, on, self.editing.allow)?;
+                if on { "Muted" } else { "Unmuted" }.into()
+            }
+            Command::Delete => {
+                let area = self.area()?;
+                self.delete(doc, &area, shuffle)?;
+                "Cleared".into()
+            }
+            Command::Split => {
+                let clips = match self.selection {
+                    Some(one) => Clips::from([one]),
+                    None => {
+                        let tracks = self.under_cursor()?.into_iter();
+                        let hit = |t: usize| Some((t, top(&doc.tracks[t].clips, self.cursor)?));
+                        tracks.filter_map(hit).collect()
+                    }
+                };
+                doc.separate_clips(&clips, self.cursor)?;
+                "Separated at the cursor".into()
+            }
+            Command::Move(track, clip, to) => {
+                let found = doc.tracks.get(*track).and_then(|t| t.clips.get(*clip));
+                let from = found.ok_or("choose a clip")?.start;
+                let by = i128::from(*to) - i128::from(from);
+                let by = i64::try_from(by).map_err(|_| "move exceeds the timeline")?;
+                doc.nudge_clips(&Clips::from([(*track, *clip)]), by)?;
+                "Moved".into()
+            }
+            Command::SeparateOnGrid(ahead) => {
+                let area = self.area()?;
+                let rate = doc.sample_rate;
+                let ahead = self.frames_of(*ahead);
+                // The lines whose cuts come to lie inside the selection.
+                let later = |at: u64| at.saturating_add(ahead);
+                let reach = later(area.range.start)..later(area.range.end);
+                let lines = grid_lines(&self.score, rate, self.grid_value(), &reach)?;
+                let cuts = lines.into_iter().map(|l| l.saturating_sub(ahead));
+                let mut cuts = cuts.collect::<Vec<_>>();
+                cuts.retain(|c| area.range.start < *c && *c < area.range.end);
+                for pair in cuts.chunks(2) {
+                    // A lone cut at the end is paired with the end of time.
+                    let end = pair.get(1).copied().unwrap_or(u64::MAX);
+                    doc.separate_range(&area.tracks, pair[0]..end)?;
+                }
+                "Separated on the grid".into()
+            }
+            Command::Heal => {
+                let area = self.area()?;
+                let count = doc.heal_separation(&area.tracks, area.range)?;
+                let s = if count == 1 { "" } else { "s" };
+                format!("Healed {count} separation{s}").as_str().into()
+            }
+            Command::Consolidate => {
+                let area = self.area()?;
+                let range = area.range.clone();
+                let now = self.doc.as_ref().ok_or("open a session")?;
+                let reserved = self.history.reserved(&self.path, now);
+                let (path, tracks) = (&self.path, &area.tracks);
+                let files = doc.consolidate_clips(path, pool, tracks, area.range, &reserved)?;
+                Done {
+                    status: format!("Consolidated into {} new files", files.len()),
+                    range: Some(range),
+                    clip: None,
+                    files,
+                }
+            }
+            Command::Trim(cut) => {
+                match *cut {
+                    Cut::ToSelection => {
+                        let area = self.area()?;
+                        doc.trim_clips(&area.tracks, Trim::To(area.range))?;
+                    }
+                    Cut::StartToInsertion => {
+                        doc.trim_clips(&self.under_cursor()?, Trim::StartTo(self.cursor))?;
+                    }
+                    Cut::EndToInsertion => {
+                        doc.trim_clips(&self.under_cursor()?, Trim::EndTo(self.cursor))?;
+                    }
+                    Cut::Fill(start, end) => {
+                        let area = self.area()?;
+                        let mut clips = Clips::new();
+                        for &t in &area.tracks {
+                            let rows = doc.tracks[t].clips.iter().enumerate();
+                            let hit = rows.filter(|(_, c)| {
+                                c.start < area.range.end && area.range.start < c.start + c.frames
+                            });
+                            clips.extend(hit.map(|(j, _)| (t, j)));
+                        }
+                        let reach = (start, end, area.range);
+                        self.draw_out(doc, pool, &clips, &reach)?;
+                    }
+                    Cut::File(start, end) => {
+                        let reach = (start, end, 0..u64::MAX);
+                        self.draw_out(doc, pool, self.area()?.whole()?, &reach)?;
+                    }
+                }
+                "Trimmed".into()
+            }
+            Command::Snap(to) => {
+                doc.snap_clips(self.area()?.whole()?, *to)?;
+                let mut done = Done::from("Snapped");
+                // Tracks move apart, so a range no longer fits all of them.
+                if self.ranged() {
+                    let moved = doc.clip_range(&self.area()?.clips)?;
+                    done.range = Some(moved);
+                }
+                done
+            }
+            Command::Shift(by) => {
+                let mut done = Done::from("Shifted");
+                let area = self.area()?;
+                if self.ranged() {
+                    done.range = Some(doc.shift_range(&area.tracks, area.range, *by)?);
+                } else {
+                    doc.nudge_clips(area.whole()?, *by)?;
+                }
+                done
+            }
+            Command::Repeat(times) => {
+                let area = self.area()?;
+                let made = match self.ranged() || !strangers(doc, &area) {
+                    true => doc.repeat_range(&area.tracks, area.range, *times, shuffle)?,
+                    false if shuffle => {
+                        return Err("shuffle needs a clip without others in its range".into());
+                    }
+                    false => repeat_members(doc, &area, *times)?,
+                };
+                // Copies are added behind the clips of their track.
+                let clip = area
+                    .clips
+                    .first()
+                    .map(|c| (c.0, doc.tracks[c.0].clips.len() - 1));
+                Done {
+                    clip,
+                    range: Some(made),
+                    ..format!("Repeated {times} times").as_str().into()
+                }
+            }
+            Command::Silence => {
+                let area = self.area()?;
+                doc.insert_silence(&area.tracks, area.range, shuffle)?;
+                "Inserted silence".into()
+            }
+            Command::Group => {
+                let area = self.area()?;
+                doc.group_clips(&area.tracks, area.range.clone(), None)?;
+                Done {
+                    range: Some(area.range),
+                    ..Done::from("Grouped")
+                }
+            }
+            Command::Ungroup { all } => {
+                doc.ungroup_clips(self.area()?.whole()?, *all)?;
+                self.kept("Ungrouped")?
+            }
+            Command::Regroup => {
+                let area = self.area()?;
+                let clips = area.whole()?;
+                doc.regroup_clips(clips)?;
+                Done {
+                    range: Some(doc.clip_range(clips)?),
+                    ..Done::from("Regrouped")
+                }
+            }
+            Command::Loop(to, fade) => {
+                let area = self.area()?;
+                let clips = area.whole()?;
+                doc.loop_clips(clips, *to, *fade)?;
+                // The first pass keeps its place among the clips.
+                Done {
+                    range: Some(doc.clip_range(clips)?),
+                    ..Done::from("Looped")
+                }
+            }
+            Command::Unloop(how) => {
+                doc.unloop_clips(self.area()?.whole()?, *how)?;
+                self.kept("Unlooped")?
+            }
+            Command::Rename(names) => {
+                for (clip, name) in names {
+                    doc.rename_clips(&Clips::from([*clip]), name)?;
+                }
+                "Renamed".into()
+            }
+            Command::ClearGain => {
+                doc.clear_clip_gain(self.area()?.whole()?)?;
+                "Cleared clip gain".into()
+            }
+            Command::Sync => {
+                doc.set_sync_point(&self.under_cursor()?, self.cursor)?;
+                "Identified the sync point".into()
+            }
+            Command::Unsync => {
+                doc.remove_sync_points(self.area()?.whole()?)?;
+                "Removed the sync point".into()
+            }
+            Command::Quantize => {
+                doc.quantize_clips(self.area()?.whole()?, self.grid_value())?;
+                let mut done = Done::from("Quantized to the grid");
+                if self.ranged() {
+                    done.range = Some(doc.clip_range(&self.area()?.clips)?);
+                }
+                done
+            }
+            Command::ToMain => {
+                let area = self.area()?;
+                let mut takes = std::collections::BTreeMap::new();
+                for &t in &area.tracks {
+                    if let Some(take) = doc.tracks[t].take.filter(|t| t.lane != 0) {
+                        let row = takes.entry(take.group).or_insert((take.lane, t));
+                        if row.0 != take.lane {
+                            return Err("select one take of each track".into());
+                        }
+                    }
+                }
+                if takes.is_empty() {
+                    return Err("select a range on an alternate take".into());
+                }
+                for (_, t) in takes.into_values() {
+                    doc.comp_take(t, area.range.clone())?;
+                }
+                "Copied the selection to the main playlist".into()
+            }
+            Command::Strip(found, how, naming) => {
+                doc.strip_silence(found, *how, naming.as_ref())?;
+                self.kept(match how {
+                    Strip::Strip => "Stripped silence",
+                    Strip::Extract => "Extracted silence",
+                    Strip::Separate => "Separated at silences",
+                })?
+            }
+        })
+    }
+    /// The time that was selected stays so, though the clips in it changed.
+    fn kept(&self, status: &str) -> Result<Done> {
+        Ok(Done {
+            range: Some(self.area()?.range),
+            ..Done::from(status)
+        })
+    }
+    fn delete(&self, doc: &mut Session, area: &Area, shuffle: bool) -> Result<()> {
+        let whole = area.whole()?;
+        for &(t, c) in whole {
+            let clip = &doc.tracks[t].clips[c];
+            if clip.props.lock.edit && !self.editing.allow {
+                return Err(Box::new(Held(clip.title())));
+            }
+        }
+        let grouped = |&(t, c): &(usize, usize)| !doc.tracks[t].clips[c].props.groups.is_empty();
+        if shuffle && whole.iter().any(grouped) {
+            // Only what the group covers may go along with it.
+            if strangers(doc, area) {
+                return Err("shuffle delete requires a clip without overlaps".into());
+            }
+            doc.clear_range(&area.tracks, area.range.clone(), true)?;
+            return Ok(());
+        }
+        for &(t, c) in whole.iter().rev() {
+            match shuffle {
+                true => doc.tracks[t].shuffle_delete(c)?,
+                false => {
+                    doc.tracks[t].clips.remove(c);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Move the ends of clips outwards, up to the next clip on the track and
+    /// no further than the recording goes.
+    fn draw_out(
+        &self,
+        doc: &mut Session,
+        pool: &MediaPool,
+        clips: &Clips,
+        (start, end, reach): &(bool, bool, Range<u64>),
+    ) -> Result<()> {
+        if clips.is_empty() {
+            return Err("select clips to trim".into());
+        }
+        let rate = doc.sample_rate;
+        let mut done = Clips::new();
+        for &(t, c) in clips {
+            if done.contains(&(t, c)) {
+                continue;
+            }
+            let members = clip_members(doc, t, c)?;
+            done.extend(members.iter().map(|&m| (m, c)));
+            let clip = doc.tracks[t].clips[c].clone();
+            let last = clip.start + clip.frames;
+            let rows = doc.tracks[t].clips.iter().enumerate();
+            let others = rows.filter(|(j, _)| *j != c).map(|(_, o)| o);
+            let (mut from, mut to) = (reach.start, reach.end);
+            for other in others {
+                let stop = other.start + other.frames;
+                if other.start < clip.start {
+                    from = from.max(stop);
+                }
+                if stop > last {
+                    to = to.min(other.start);
+                }
+            }
+            for &m in &members {
+                let side = &doc.tracks[m].clips[c];
+                let length = pool.length(&self.path, rate, side);
+                let length = length.ok_or("the recording is not loaded")?;
+                from = from.max(clip.start.saturating_sub(side.offset));
+                let rest = length.saturating_sub(side.offset);
+                to = to.min(clip.start.saturating_add(rest));
+            }
+            let mut edit = clip.clone();
+            if *start {
+                let to = from.min(clip.start);
+                edit = tools::drag_edge(&edit, tools::Zone::TrimStart, to, None)?;
+            }
+            if *end {
+                edit = tools::drag_edge(&edit, tools::Zone::TrimEnd, to.max(last), None)?;
+            }
+            for m in members {
+                let side = &mut doc.tracks[m].clips[c];
+                let new = match m == t {
+                    true => edit.clone(),
+                    false => paired_edit(&clip, &edit, side)?,
+                };
+                may_change(side, &new, self.editing.allow)?;
+                *side = new;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the selected range is one that the user chose.
+    fn drawn(&self) -> bool {
+        self.ranged() && self.span != self.editing.made
+    }
+    /// Remember the selection that a new one takes the place of.
+    pub(super) fn follow_selection(&mut self) {
+        if let Some(drag) = &self.drag {
+            if matches!(drag, tools::Drag::Select) {
+                self.editing.made = None;
+            }
+            return;
+        }
+        let clip = || {
+            let (t, c) = self.selection?;
+            Some(Kept {
+                span: self.area().ok()?.span()?,
+                made: false,
+                clip: Some((t, c)),
+                lost: false,
+            })
+        };
+        let now = match &self.span {
+            Some(span) if !span.range().is_empty() => Some(Kept {
+                span: span.clone(),
+                made: !self.drawn(),
+                clip: None,
+                lost: false,
+            }),
+            _ => clip(),
+        };
+        let same = match (&now, &self.editing.seen) {
+            (Some(a), Some(b)) => a.same(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if let Some(old) = std::mem::replace(&mut self.editing.seen, now)
+            && !same
+        {
+            self.editing.last = Some(old);
+        }
+    }
+    pub(super) fn reselect(&mut self, how: Select) -> Result<()> {
+        self.follow_selection();
+        let tracks = self.doc.as_ref().ok_or("open a session")?.tracks.len();
+        if how == Select::Restore {
+            let last = self.editing.last.clone();
+            let last = last.filter(|k| *k.span.tracks().end() < tracks);
+            let last = last.ok_or("there is no earlier selection")?;
+            let Kept { span, made, .. } = last;
+            let Some((t, c)) = last.clip else {
+                self.editing.made = made.then(|| span.clone());
+                return self.mark(span);
+            };
+            // The range around a clip that is gone would select others.
+            if last.lost {
+                return Err("the clips on the track of that selection have changed".into());
+            }
+            // It can have been moved or trimmed since.
+            self.pick_clip(t, c);
+            let now = self.area()?.span().unwrap_or(span);
+            self.mark(now)?;
+            self.pick_clip(t, c);
+            return Ok(());
+        }
+        let moves = matches!(
+            how,
+            Select::Up
+                | Select::Down
+                | Select::ExtendUp
+                | Select::ExtendDown
+                | Select::RemoveTop
+                | Select::RemoveBottom
+        );
+        let derived = self.selection.is_some() || self.ranged() && !self.drawn();
+        // The insertion point can be moved between tracks as well.
+        let point = self.paste_target.filter(|_| self.selection.is_none());
+        let point = point.map(|t| tools::Span::new(t, self.cursor));
+        let now = match &self.span {
+            Some(span) => span.clone(),
+            None => match self.area() {
+                Ok(area) => area.span().ok_or("select a range first")?,
+                Err(e) => point.filter(|_| moves).ok_or(e)?,
+            },
+        };
+        let range = now.range();
+        let length = range.end - range.start;
+        if length == 0 && !moves {
+            return Err("select a range first".into());
+        }
+        let (first, last) = now.tracks().into_inner();
+        let far = "the selection would leave the session";
+        let (range, first, last) = match how {
+            Select::Restore => return Ok(()),
+            Select::Double => {
+                let end = range.end.checked_add(length).ok_or(far)?;
+                (range.start..end, first, last)
+            }
+            Select::Halve if length < 2 => return Err("the selection is too short".into()),
+            Select::Halve => (range.start..range.start + length / 2, first, last),
+            Select::Left => {
+                let start = range.start.checked_sub(length).ok_or(far)?;
+                (start..range.start, first, last)
+            }
+            Select::Right => {
+                let end = range.end.checked_add(length).ok_or(far)?;
+                (range.end..end, first, last)
+            }
+            Select::Up => {
+                let up = first.checked_sub(1).ok_or("there is no track above")?;
+                (range, up, last - 1)
+            }
+            Select::ExtendUp => {
+                let up = first.checked_sub(1).ok_or("there is no track above")?;
+                (range, up, last)
+            }
+            Select::Down | Select::ExtendDown if last + 1 >= tracks => {
+                return Err("there is no track below".into());
+            }
+            Select::Down => (range, first + 1, last + 1),
+            Select::ExtendDown => (range, first, last + 1),
+            Select::RemoveTop | Select::RemoveBottom if first == last => {
+                return Err("only one track is selected".into());
+            }
+            Select::RemoveTop => (range, first + 1, last),
+            Select::RemoveBottom => (range, first, last - 1),
+        };
+        let mut span = tools::Span::new(first, range.start);
+        span.extend(last, range.end);
+        self.reveal = Some(if how == Select::ExtendDown {
+            last
+        } else {
+            first
+        });
+        // What starts from picked clips or an edit's range was not drawn either.
+        self.editing.made = derived.then(|| span.clone());
+        self.mark(span)
+    }
+    /// Select a range, with the insertion point and the target at its start.
+    fn mark(&mut self, span: tools::Span) -> Result<()> {
+        self.selection = None;
+        self.paste_target = Some(*span.tracks().start());
+        // While the session plays the cursor belongs to the playback.
+        if self.playback.is_none() || self.paused {
+            self.run(Action::Seek(span.range().start))?;
+        }
+        self.span = Some(span);
+        Ok(())
+    }
+    /// Copy the selection behind itself and select both.
+    pub(super) fn duplicate_and_extend(&mut self) -> Result<()> {
+        let old = self.doc.clone().ok_or("open a session")?;
+        let (from, drawn) = (self.area()?, self.drawn());
+        self.run(Action::Duplicate)?;
+        let mut area = self.area()?;
+        area.range.start = from.range.start;
+        let span = area.span().ok_or("select a clip or a range first")?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if !drawn && untouched(&old, doc, &from.clips, &span) {
+            self.status = "Duplicated · Other clips lie between, so the copy is selected".into();
+            return Ok(());
+        }
+        self.editing.made = (!drawn).then(|| span.clone());
+        self.span = Some(span);
+        self.selection = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "edits_tests.rs"]
+mod tests;

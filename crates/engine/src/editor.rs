@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
@@ -136,11 +136,8 @@ impl MediaPool {
     /// Evict obsolete media before an import. Undoable edits keep their original
     /// cache entries so a later undo cannot silently substitute a replacement.
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
-        let unique = history
-            .media(current)
-            .map(|f| f.0)
-            .collect::<std::collections::HashSet<_>>();
-        let mut keep = std::collections::HashSet::new();
+        let unique = history.media(current).map(|f| f.0).collect::<HashSet<_>>();
+        let mut keep = HashSet::new();
         for path in unique {
             // If an offline volume hides the canonical path, keep all snapshots.
             let Ok(full) = parent(project).join(path).canonicalize() else {
@@ -652,6 +649,24 @@ struct Past {
     state: Session,
     at: std::time::SystemTime,
 }
+/// File names that must not be given to new files. Spellings that differ only in
+/// capitals count as one, since many disks keep them as one file.
+#[derive(Default)]
+pub struct Reserved(HashSet<String>);
+impl Reserved {
+    fn plain(path: &Path) -> String {
+        // Both ways, since some capitals only meet in the small letter.
+        path.to_string_lossy().to_lowercase().to_uppercase()
+    }
+    pub fn contains(&self, path: &Path) -> bool {
+        self.0.contains(&Self::plain(path))
+    }
+}
+impl FromIterator<PathBuf> for Reserved {
+    fn from_iter<T: IntoIterator<Item = PathBuf>>(paths: T) -> Self {
+        Self(paths.into_iter().map(|path| Self::plain(&path)).collect())
+    }
+}
 #[derive(Default)]
 pub struct History {
     undo: VecDeque<Past>,
@@ -669,24 +684,31 @@ impl History {
             .flat_map(assets::sources)
     }
 
+    /// Files the document or an undo step still refers to, present or not.
+    pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
+        let paths = self.media(current).map(|f| f.0).collect::<HashSet<_>>();
+        let whole = |path: &Path| {
+            let source = parent(project).join(path);
+            Some(
+                parent(&source)
+                    .canonicalize()
+                    .ok()?
+                    .join(source.file_name()?),
+            )
+        };
+        paths.into_iter().filter_map(whole).collect()
+    }
+
     /// A missing take may still be required by the document or an undo step.
     pub fn verify_take_path(&self, project: &Path, current: &Session, take: &Path) -> Result<()> {
         let candidate = parent(take)
             .canonicalize()?
             .join(take.file_name().ok_or("missing take name")?);
-        for path in self
-            .media(current)
-            .map(|f| f.0)
-            .collect::<std::collections::HashSet<_>>()
-        {
-            let source = parent(project).join(path);
-            if source.file_name() == candidate.file_name()
-                && parent(&source)
-                    .canonicalize()
-                    .is_ok_and(|folder| folder == parent(&candidate))
-            {
-                return Err("take name still referenced by this project or its history, choose another name".into());
-            }
+        if self.reserved(project, current).contains(&candidate) {
+            return Err(
+                "take name still referenced by this project or its history, choose another name"
+                    .into(),
+            );
         }
         Ok(())
     }

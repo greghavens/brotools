@@ -32,7 +32,7 @@ pub use takes::Take;
 mod trim;
 pub use trim::Trim;
 mod wav;
-pub use editor::{History, MediaPool, Mixer, Step, replace_file};
+pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
