@@ -166,7 +166,8 @@ impl Session {
             if count == 0 {
                 return Err("nothing here was one clip. Select across an untouched cut.".into());
             }
-            groups::rejoin(&mut doc.tracks, &seams)?;
+            let chosen = doc.linked(tracks.iter().copied());
+            groups::rejoin(&mut doc.tracks, &chosen, &seams)?;
             Ok(count)
         })
     }
