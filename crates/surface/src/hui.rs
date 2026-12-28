@@ -210,6 +210,10 @@ impl Hui {
                 }
                 return;
             }
+            Message::Cut => {
+                io.inputs.push(Input::Release);
+                return;
+            }
             // Without a reply there is no end to a hold either.
             Message::Short(0xb0, control, value) if self.up => (control, value),
             _ => return,
