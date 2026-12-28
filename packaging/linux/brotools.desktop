@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Brotools
+Name=Bro Tools
 Comment=Record and edit multitrack audio
 Icon=brotools
 Exec=brotools studio %f
