@@ -173,7 +173,7 @@ impl Studio {
                     said += &format!(" · {} recordings not copied", copies.absent.len());
                 }
                 // Undo steps name the recordings of the old folder.
-                let known = self.history.media(&doc).all(|m| moved.keeps(m));
+                let known = self.history.media(&doc).all(|(m, is)| moved.keeps(m, is));
                 if moved.session != doc || !known {
                     said += " · Undo history reset for new media paths";
                     self.history = History::default();
@@ -499,6 +499,24 @@ mod tests {
         // Without the edit that had no place, the session is the saved one.
         studio.run(Action::Undo(false))?;
         assert!(studio.doc == clean && !studio.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovered_session_keeps_the_exact_saved_level() -> Result<()> {
+        let mut song = song()?;
+        let studio = &mut song.studio;
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.run(Action::Save(false))?;
+        lose(studio)?;
+        let autosave = studio.autosave_into(&song.dir.path().join("Recovery"))?;
+        let mut other = Studio::default();
+        other.run(Action::Open(autosave))?;
+        other.run(Action::Save(false))?;
+        other.save_without()?;
+        assert!(other.dirty());
+        other.doc.as_mut().unwrap().tracks[0].clips[0].props.name = None;
+        assert!(!other.dirty());
         Ok(())
     }
 
