@@ -1475,3 +1475,74 @@ fn plug_ins_need_room_behind_the_end() -> Result<()> {
     assert_eq!(b.doc, before);
     Ok(())
 }
+#[test]
+fn coalescing_is_refused_when_the_rest_gets_too_much() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let points = (0..2_500).map(|i| (i * 1_000, if i % 2 == 0 { 0. } else { 4. }, false));
+    let zigzag = line(&points.collect::<Vec<_>>());
+    b.doc.tracks[0].gain_points = zigzag.clone();
+    let lanes = [line(&[(0, 0., false)]), zigzag, line(&[(0, 1., false)])];
+    for (n, points) in lanes.into_iter().enumerate() {
+        let vca = b.doc.add_vca(&format!("VCA {n}"), 5 + n)?;
+        b.doc.tracks[vca].gain_points = points;
+        let group = Group::new(n as u8 + 1, "Kit");
+        b.doc.put_group(group, &set([0]), Some(vca), false)?;
+    }
+    b.doc.audition(&b.path, &mut b.pool)?;
+    let before = b.doc.clone();
+    assert!(b.doc.coalesce_vca(6).is_err());
+    assert_eq!(b.doc, before);
+    b.doc.coalesce_vca(7)?;
+    Ok(())
+}
+#[test]
+fn damaged_strips_and_clips_stay_inactive() -> Result<()> {
+    let damage: [fn(&mut Track); 4] = [
+        |t| t.gain_points = line(&[(0, 5., false)]),
+        |t| t.balance = 2.,
+        |t| t.clips[0].frames = 0,
+        |t| {
+            t.routing.sends.push(Send {
+                bus: "Bus".into(),
+                gain: 1.,
+                gain_points: line(&[(0, 5., false)]),
+                ..Default::default()
+            });
+        },
+    ];
+    for damage in damage {
+        let mut b = bench(48_000)?;
+        b.doc.set_active(&set([0]), false)?;
+        damage(&mut b.doc.tracks[0]);
+        let before = b.doc.clone();
+        assert!(b.doc.set_active(&set([0]), true).is_err());
+        assert_eq!(b.doc, before);
+    }
+    Ok(())
+}
+#[test]
+fn an_overloaded_master_goes_with_its_members() -> Result<()> {
+    let points = (0..6_400).map(|i| (i * 1_000, if i % 2 == 0 { 0. } else { 4. }, false));
+    let zigzag = line(&points.collect::<Vec<_>>());
+    for folder in [false, true] {
+        let mut b = bench(48_000)?;
+        let vca = b.doc.add_vca("VCA", 5)?;
+        b.doc
+            .put_group(Group::new(1, "Kit"), &set([0]), Some(vca), false)?;
+        let mut gone = set([0, vca]);
+        if folder {
+            let made = b.doc.move_to_new_folder(&gone, "Both", false, false)?;
+            gone = set([made]);
+        }
+        for t in &mut b.doc.tracks {
+            if ["Kick", "VCA"].contains(&t.name.as_str()) {
+                t.gain_points = zigzag.clone();
+            }
+        }
+        assert!(b.doc.audition(&b.path, &mut b.pool).is_err());
+        b.doc.delete_tracks(&gone, true)?;
+        assert_eq!(names(&b.doc), ["Snare", "Wide", "Two", "Bus"]);
+        b.doc.audition(&b.path, &mut b.pool)?;
+    }
+    Ok(())
+}
