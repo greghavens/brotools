@@ -4,6 +4,7 @@ use brotools_engine::{Pan, Track};
 use serde_json::json;
 
 mod drawn;
+mod names;
 
 const TAG: [u8; 4] = [0x2a, 0, 0, 0];
 
@@ -85,6 +86,15 @@ struct Feed<'a> {
     mutes: &'a [(u64, i32)],
     /// Moves of the left panner.
     drift: &'a [(u64, i32)],
+    base: Base,
+}
+/// How the lanes of a feed count time.
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    Samples,
+    Musical,
+    /// There are no lanes for volume and mutes.
+    Missing,
 }
 const MAIN: (&str, u8) = ("Main", 100);
 const PLAIN_FEED: Feed = Feed {
@@ -97,6 +107,7 @@ const PLAIN_FEED: Feed = Feed {
     volumes: &[(0, 0)],
     mutes: &[(0, 0)],
     drift: &[],
+    base: Base::Samples,
 };
 impl Feed<'_> {
     fn bytes(&self) -> Vec<u8> {
@@ -110,8 +121,13 @@ impl Feed<'_> {
         values.resize(78, 0);
         values.push(u8::from(self.follows));
         let mut body = block(0x1029, 1, &values);
-        body.extend(lane(0x260a, self.volumes, true));
-        body.extend(lane(0x260a, self.mutes, false));
+        if self.base != Base::Missing {
+            let mut volumes = lane(0x260a, self.volumes, true);
+            // Behind the block's own nine bytes and the size of the lane.
+            volumes[17] = u8::from(self.base == Base::Musical);
+            body.extend(volumes);
+            body.extend(lane(0x260a, self.mutes, false));
+        }
         for n in 0..2 {
             let at = self.pans.get(n).map(|p| match self.drift {
                 [_, ..] if n == 0 => lane(0x260a, self.drift, false),
