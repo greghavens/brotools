@@ -97,17 +97,16 @@ impl Meters {
         }
     }
     /// The input of a track that records takes the place of its playback.
-    pub fn feed(&mut self, i: usize, peaks: [f32; 2], gains: [f32; 2]) {
+    pub fn feed(&mut self, i: usize, levels: [[f32; 2]; 2]) {
         let Some(meter) = self.strips.get_mut(i) else {
             return;
         };
-        let after = [0, 1].map(|s| peaks[s] * gains[s]);
         let bars = meter.level.iter_mut().flatten();
-        for (bar, peak) in bars.zip([peaks, after].into_iter().flatten()) {
+        for (bar, peak) in bars.zip(levels.into_iter().flatten()) {
             *bar = bar.max(peak);
             meter.clipped |= peak >= 1.;
         }
-        meter.peak = after.into_iter().fold(meter.peak, f32::max);
+        meter.peak = levels[1].into_iter().fold(meter.peak, f32::max);
     }
     /// A new stream starts with the lights off.
     pub fn clear(&mut self) {
