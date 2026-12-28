@@ -131,11 +131,9 @@ impl Studio {
         if did.is_empty() {
             return;
         }
-        if let Some((track, _)) = self.editors.edit.chosen.first() {
-            self.paste_target = Some(*track);
-            self.selection = None;
-            self.span = None;
-        }
+        // Notes were taken hold of, so nothing else is.
+        self.selection = None;
+        self.span = None;
         let mut hand = std::mem::take(&mut self.editors.edit);
         self.obey(&mut hand, None, did);
         self.editors.edit = hand;
@@ -143,28 +141,29 @@ impl Studio {
     /// Keys that mean chosen notes and not clips. Returns whether one did.
     pub(super) fn edit_window_notes(&mut self, ctx: &egui::Context) -> bool {
         // Before the first frame of a new session nothing is drawn of it yet.
-        let Some(doc) = &self.doc else { return false };
-        self.editors.edit.watch(doc);
-        if self.ranged() || self.selection.is_some() {
-            self.editors.lane = None;
+        if self.doc.is_none() || self.ranged() || self.selection.is_some() {
             return false;
         }
-        if self.editors.edit.chosen.is_empty() {
-            return self.paste_on_lane(ctx);
+        let every = self.instruments();
+        let Some(doc) = &self.doc else { return false };
+        let hand = &mut self.editors.edit;
+        hand.watch(doc);
+        hand.fill(doc, &self.score, &every);
+        // Pasting is one action, whoever asks for it.
+        if hand.chosen.is_empty() && hand.span.is_none() {
+            return false;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if !self.editors.edit.cancel() {
-                self.editors.edit.let_go();
+            if !hand.cancel() {
+                hand.let_go();
             }
             return true;
         }
-        let Some(act) = ctx.input(|i| key_command(i, true)) else {
+        let act = ctx.input(|i| key_command(i, true));
+        let Some(act) = act.filter(|a| *a != Do::Paste) else {
             return false;
         };
-        let tracks: std::collections::BTreeSet<_> =
-            self.editors.edit.chosen.iter().map(|n| n.0).collect();
-        let tracks: Vec<usize> = tracks.into_iter().collect();
-        let every = self.instruments();
+        let tracks = self.note_tracks();
         let keys: Vec<u8> = (0..128).rev().collect();
         let reach = Reach {
             tracks: &tracks,
@@ -173,13 +172,6 @@ impl Studio {
             keys: &keys,
         };
         let mut hand = std::mem::take(&mut self.editors.edit);
-        let reach = match act {
-            Do::Paste => Reach {
-                tracks: &every,
-                ..reach
-            },
-            _ => reach,
-        };
         let done = self.note_command(&mut hand, &reach, act);
         self.editors.edit = hand;
         if done && matches!(act, Do::Copy | Do::Cut) {
@@ -187,17 +179,34 @@ impl Studio {
         }
         true
     }
-    /// Notes are pasted on the track that was worked on last, as long as
-    /// nothing on the timeline is chosen and nothing else was copied since.
-    fn paste_on_lane(&mut self, ctx: &egui::Context) -> bool {
+    /// The tracks of the Edit window that notes or time are chosen on.
+    fn note_tracks(&self) -> Vec<usize> {
+        let hand = &self.editors.edit;
         let every = self.instruments();
-        let lane = self.editors.lane.filter(|t| every.contains(t));
-        let Some(lane) = lane.filter(|_| self.editors.held.is_some()) else {
-            return false;
-        };
-        if ctx.input(|i| key_command(i, false)) != Some(Do::Paste) {
-            return false;
+        if hand.span.is_some() {
+            return hand.covered(&every);
         }
+        let on = |t: &usize| hand.chosen.iter().any(|n| n.0 == *t);
+        every.into_iter().filter(on).collect()
+    }
+    /// The instrument that copied notes would be pasted on, as long as nothing
+    /// on the timeline is chosen and nothing else was copied since.
+    fn note_target(&self) -> Option<usize> {
+        if self.editors.held.is_none() || self.ranged() || self.selection.is_some() {
+            return None;
+        }
+        let first = self.note_tracks().first().copied();
+        let picked = self.paste_target.filter(|t| self.instruments().contains(t));
+        first.or(picked)
+    }
+    pub(super) fn pastes_notes(&self) -> bool {
+        self.note_target().is_some()
+    }
+    pub(super) fn paste_notes(&mut self) -> Result<()> {
+        let lane = self
+            .note_target()
+            .ok_or("click an instrument track first")?;
+        let every = self.instruments();
         let keys: Vec<u8> = (0..128).rev().collect();
         let reach = Reach {
             tracks: &every,
@@ -206,9 +215,9 @@ impl Studio {
             keys: &keys,
         };
         let mut hand = std::mem::take(&mut self.editors.edit);
-        self.note_command(&mut hand, &reach, Do::Paste);
+        let done = self.try_note_command(&mut hand, &reach, Do::Paste);
         self.editors.edit = hand;
-        true
+        done
     }
     /// Every track that can hold notes.
     fn instruments(&self) -> Vec<usize> {
