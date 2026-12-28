@@ -563,6 +563,22 @@ fn files_are_never_replaced_and_empty_ones_never_kept() -> Result<()> {
 }
 
 #[test]
+fn a_name_that_undo_still_needs_stays_free() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, None, None)?;
+    // The missing file of a cleared insert, and one that appears meanwhile.
+    let folder = dir.path().canonicalize()?;
+    take.reserve([folder.join("Track 0 2.wav")].into());
+    push(&mut capture, &block(4, 0..10));
+    std::fs::write(&armed[0].path, b"other")?;
+    let takes = takes(take.finish());
+    assert_eq!(takes[0].path, dir.path().join("Track 0 3.wav"));
+    check(&takes[0].path, Inputs::Mono(0), 0..10);
+    Ok(())
+}
+
+#[test]
 fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
@@ -838,11 +854,12 @@ fn one_failed_correction_leaves_every_track_as_captured() -> Result<()> {
         step: 1.0001,
     };
     let unwritten = Err("disk full".to_owned());
-    let fixed = correct(&vec![unwritten, Ok(good.clone())], warp).unwrap();
+    let none = HashSet::new();
+    let fixed = correct(&vec![unwritten, Ok(good.clone())], warp, &none).unwrap();
     assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.is_file());
     let before = std::fs::read_dir(dir.path())?.count();
     let missing = dir.path().join("Missing.wav");
-    assert!(correct(&vec![Ok(good), Ok(missing)], warp).is_none());
+    assert!(correct(&vec![Ok(good), Ok(missing)], warp, &none).is_none());
     assert_eq!(std::fs::read_dir(dir.path())?.count(), before);
     Ok(())
 }
