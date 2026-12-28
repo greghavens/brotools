@@ -565,7 +565,7 @@ fn rack(track: &Value) -> Vec<Plugin> {
     read.collect()
 }
 /// Products with a processor of ours, listed here a second time on purpose.
-const STANDS_IN: [(&str, &str, &str); 22] = [
+const STANDS_IN: [(&str, &str, &str); 46] = [
     ("AVID", "ChSt", "strip"),
     ("Digi", "47e3", "eq7"),
     ("Digi", "1be3", "eq1"),
@@ -588,6 +588,30 @@ const STANDS_IN: [(&str, &str, &str); 22] = [
     ("Digi", "BkOp", "drive"),
     ("Digi", "LoFi", "lofi"),
     ("Digi", "Trim", "trim"),
+    ("Digi", "TpSt", "tape"),
+    ("BFD ", "PSA1", "preamp"),
+    ("Digi", "Elmk", "amp"),
+    ("Digi", "pcok", "warmth"),
+    ("Wzoo", "Chor", "ensemble"),
+    ("Wzoo", "FrqS", "shifter"),
+    ("Wzoo", "Wdth", "width"),
+    ("TrLn", "APan", "autopan"),
+    ("Digi", "SciF", "modular"),
+    ("BFD ", "LOWP", "ladder"),
+    ("Wzoo", "VFlt", "ladder"),
+    ("Digi", "mpct", "bus"),
+    ("Digi", "rvb1", "hall"),
+    ("Digi", "svrb", "hall"),
+    ("Digi", "clik", "click"),
+    ("Wzoo", "MiGr", "grand"),
+    ("Wzoo", "WSL1", "layers"),
+    ("AVID", "AVPC", "layers"),
+    ("Wzoo", "Vacu", "solo"),
+    ("Avid", "GVCL", "drums"),
+    ("Wzoo", "DB33", "organ"),
+    ("AVID", "NtSt", "notestack"),
+    ("AVID", "PtCt", "pitchcontrol"),
+    ("AVID", "VlCr", "velocitycontrol"),
 ];
 /// A number or switch in a saved plug-in state, found by its name alone.
 fn saved(state: &str, id: &str) -> Option<f64> {
@@ -611,7 +635,10 @@ fn native(insert: &Value, wired: bool) {
     let own = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product));
     let plugin = own.map_or("", |p| p.2);
     assert_eq!(insert["plugin"], plugin, "processor for {product}");
-    let keyed = matches!(plugin, "strip" | "comp" | "procomp" | "gate");
+    let keyed = matches!(
+        plugin,
+        "strip" | "comp" | "procomp" | "gate" | "autopan" | "bus"
+    );
     let heard = insert["key"].is_string();
     assert_eq!(heard, keyed && wired, "key input of {product}");
     let set = |id: &str| insert["params"][id].as_f64();
@@ -621,6 +648,46 @@ fn native(insert: &Value, wired: bool) {
         _ => {}
     }
     let state = insert["original_state"].as_str().unwrap_or_default();
+    // Controls that mean the same on both sides, up to their unit.
+    let same: &[(&str, &str, f64)] = match product {
+        "mpct" => &[
+            ("d_sldC", "threshold", 1.),
+            ("d_sld1", "attack", 1000.),
+            ("d_sld3", "release", 1000.),
+            ("d_sldD", "makeup", 1.),
+        ],
+        "TpSt" => &[("d_sld3", "noise", 1.)],
+        "Elmk" => &[
+            ("d_sld4", "gate_release", 1000.),
+            ("d_sld7", "gain1", 1.),
+            ("d_sldA", "treble", 1.),
+            ("d_sldC", "bass", 1.),
+        ],
+        "APan" => &[("d_temp", "tempo", 1.), ("d_wdth", "width", 1.)],
+        "NtSt" => &[
+            ("l_Note_Control_2_NoteOffset", "note_2_offset", 1.),
+            ("l_Note_Control_4_Enabled", "note_4", 1.),
+            ("l_Note_Control_9_Enabled", "note_9", 1.),
+        ],
+        "PtCt" => &[("l_PitchTrans_Type_ID", "mode", 1.)],
+        "VlCr" => &[
+            ("l_VelCtrl_Type_ID", "mode", 1.),
+            ("l_VelSelByPitch_RangeMin_ID", "key_low", 1.),
+            ("d_VelCtrl_Randomize_ID", "amount", 100.),
+        ],
+        _ => &[],
+    };
+    for &(id, control, scale) in same {
+        let want = saved(state, id).map(|v| v * scale);
+        let want = want.unwrap_or_else(|| panic!("{product} has no {id}"));
+        // A control at rest is left out.
+        let rest = brotools_engine::plugins::spec(plugin)
+            .and_then(|s| s.params.iter().find(|p| p.id == control))
+            .map(|p| f64::from(p.default));
+        let got = set(control).or(rest).unwrap_or(f64::NAN);
+        let close = (got - want).abs() <= 0.001 * want.abs().max(1.);
+        assert!(close, "{control} of {product}: {got} is not {want}");
+    }
     // One switch and frequency for each side, or one for both and a type.
     let filters: &[(_, _, _, Option<f64>)] = match product {
         "dn3c" | "dn3e" => &[
