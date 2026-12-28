@@ -242,8 +242,38 @@ fn only_the_recordings_that_were_reviewed_are_copied() {
     fs::write(&there, &other).unwrap();
     assert!(plan.confirm(&away).is_err());
     fs::write(&there, &good).unwrap();
+    // Even with its contents back, a file that was touched is looked at again.
+    let stamps = plan.confirm(&away).unwrap();
+    plan.unchanged(&away, &stamps).unwrap();
+    fs::write(&there, &other).unwrap();
+    assert!(plan.unchanged(&away, &stamps).is_err());
+    fs::write(&there, &good).unwrap();
+    let stamps = plan.confirm(&away).unwrap();
     fs::write(away.join("Mono.wav"), &good).unwrap();
+    assert!(plan.unchanged(&away, &stamps).is_err());
     assert!(plan.confirm(&away).is_err());
+}
+
+#[test]
+fn names_that_differ_in_capitals_are_two_recordings() {
+    let mut blocks = sample();
+    blocks[0] = media(&[("Mono.wav", 1, 96_000), ("mono.wav", 2, 48_000)]);
+    let mut song = Song::new();
+    let files = song.path.parent().unwrap().join("Audio Files");
+    if files.join("mono.wav").exists() {
+        // This disk takes them for one.
+        return;
+    }
+    wav(&files.join("mono.wav"), 2, 48_000);
+    song.raw = document(&blocks, 0xc5);
+    fs::write(&song.path, &song.raw).unwrap();
+    let (now, original) = song.open();
+    let away = song.dir.path().join("Away");
+    fs::create_dir(&away).unwrap();
+    for name in ["Song.ptx", "Again.ptx"] {
+        let moved = elsewhere(&original, &away.join(name), &now).unwrap();
+        assert!(opened(&away.join(name)).0 == moved.session);
+    }
 }
 
 #[test]
