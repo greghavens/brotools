@@ -33,6 +33,7 @@ fn clip(media: &str, start: u64, offset: u64, frames: u64) -> Clip {
         muted: false,
         sha256: None,
         media: media.into(),
+        right: None,
         start,
         offset,
         frames,
