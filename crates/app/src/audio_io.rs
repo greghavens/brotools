@@ -205,14 +205,15 @@ impl Setup {
     }
     /// What to call the selected device in a message.
     pub fn called(&self, input: bool) -> String {
-        let (id, way) = match input {
-            true => (&self.input, "input"),
-            false => (&self.output, "output"),
-        };
+        let id = if input { &self.input } else { &self.output };
+        self.label(id.as_deref(), input)
+    }
+    pub fn label(&self, id: Option<&str>, input: bool) -> String {
+        let way = if input { "input" } else { "output" };
         let Some(id) = id else {
             return format!("the default {way}");
         };
-        let known = self.endpoints.iter().find(|e| e.id == *id);
+        let known = self.endpoints.iter().find(|e| e.id == id);
         format!("{way} {}", known.map_or(id, |e| &e.name))
     }
     pub fn scan(&mut self) {
