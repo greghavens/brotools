@@ -60,7 +60,7 @@ fn wide(p: &Param) -> bool {
 fn short(name: &str) -> &str {
     name.split(" (").next().unwrap_or(name)
 }
-fn capital(text: &str) -> String {
+pub(super) fn capital(text: &str) -> String {
     let mut all = text.chars();
     let first = all.next().into_iter().flat_map(char::to_uppercase);
     first.chain(all).collect()
