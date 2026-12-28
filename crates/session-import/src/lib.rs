@@ -99,7 +99,7 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
             session,
             project,
             saved: false,
-            note: "levels, automation, plug-ins and alternate playlists are not loaded yet".into(),
+            note: "plug-in automation is not loaded yet".into(),
             left_out,
         });
     }
