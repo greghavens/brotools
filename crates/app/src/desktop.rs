@@ -212,6 +212,7 @@ struct Studio {
     allow_close: bool,
     drag: Option<tools::Drag>,
     show: tracks::Show,
+    mixer_show: mix::Show,
     units: rulers::Units,
     /// Track heights that differ from the usual one.
     heights: std::collections::BTreeMap<usize, f32>,
@@ -579,8 +580,18 @@ impl Studio {
         } else if let Some(old) = &self.doc {
             self.editing.follow(old, &doc, steady);
         }
-        self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
-        self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
+        // The second banks open once something is in them, and may be closed again.
+        let filled = |f: fn(&brotools_engine::Track) -> usize| {
+            let second = |doc: &Session| doc.tracks.iter().any(|t| f(t) > 5);
+            let already = self.path == path && self.doc.as_ref().is_some_and(second);
+            second(&doc) && !already
+        };
+        if filled(|t| t.inserts.len()) {
+            (self.show.more_inserts, self.mixer_show.more_inserts) = (true, true);
+        }
+        if filled(|t| t.routing.sends.len()) {
+            (self.show.more_sends, self.mixer_show.more_sends) = (true, true);
+        }
         match &self.doc {
             Some(old) if self.path == path => {
                 self.solo.follow(old, &doc);
@@ -1187,6 +1198,10 @@ impl Studio {
             }
             if pressed(all | Modifiers::ALT, Key::F) {
                 return self.scroll_to_track();
+            }
+            if pressed(all | Modifiers::ALT, Key::M) {
+                self.mixer_show.narrow ^= true;
+                return;
             }
             if pressed(all, Key::N) {
                 return self.new_session();
