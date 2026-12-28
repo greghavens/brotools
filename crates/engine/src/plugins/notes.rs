@@ -10,6 +10,7 @@ pub fn perform(
     scales: &[(u64, u16)],
     room: &mut usize,
 ) -> Result<Vec<Note>> {
+    let given = notes.len();
     let mut notes = notes.to_vec();
     for (place, insert) in inserts.iter().enumerate() {
         if insert.plays() {
@@ -35,7 +36,27 @@ pub fn perform(
         }
         *room -= notes.len().saturating_sub(before);
     }
+    if notes.len() > given && peak(&notes) > TOGETHER {
+        return Err("note effects sound too many notes at once".into());
+    }
     Ok(notes)
+}
+/// Most notes of one track that may sound together once effects or instruments
+/// work on them.
+pub const TOGETHER: usize = 512;
+/// How many notes sound at once at most.
+pub fn peak(notes: &[Note]) -> usize {
+    let real = notes.iter().filter(|n| n.stop > n.start);
+    let ends = real.flat_map(|n| [(n.start, true), (n.stop, false)]);
+    let mut ends = ends.collect::<Vec<_>>();
+    // Ends come first, so notes in a row do not overlap.
+    ends.sort_unstable();
+    let (mut now, mut most) = (0usize, 0);
+    for (_, starts) in ends {
+        now = if starts { now + 1 } else { now - 1 };
+        most = most.max(now);
+    }
+    most
 }
 /// Notes the effects of one session may add.
 pub const ROOM: usize = 1 << 20;
