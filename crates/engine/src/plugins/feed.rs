@@ -1,5 +1,8 @@
 //! Notes and beats on their way to the plug-ins that sound them.
-use super::{Process, TILE};
+use super::{
+    Process, TILE,
+    notes::{TOGETHER, peak},
+};
 use crate::{
     Result, Session,
     midi::{Note, Score},
@@ -31,17 +34,15 @@ pub struct Cue {
     pub frame: u64,
     pub act: Act,
 }
-/// Cues in order, with what still sounds at every `STRIDE`th of them.
+/// Cues in order, with everything that still sounds at every `stride`th of them.
 #[derive(Default)]
 pub struct Timeline {
     cues: Vec<Cue>,
     marks: Vec<Held>,
+    stride: usize,
 }
 pub type Cues = Arc<Timeline>;
 
-const STRIDE: usize = 64;
-/// Most notes taken up again after a jump, more than any instrument sounds.
-const HELD: usize = 64;
 /// Cues one instrument takes within so many frames.
 const DENSE: usize = 1024;
 const WINDOW: u64 = 64;
@@ -56,10 +57,10 @@ impl Held {
     fn take(&mut self, act: Act) {
         match act {
             Act::On { .. } => {
-                if self.notes.len() == HELD {
-                    self.notes.remove(0);
+                // Checked while a session is prepared.
+                if self.notes.len() < TOGETHER {
+                    self.notes.push(act);
                 }
-                self.notes.push(act);
             }
             Act::Off { id } => {
                 let same = |n: &Act| matches!(n, Act::On { id: other, .. } if *other == id);
@@ -76,6 +77,13 @@ impl Held {
 
 /// Everything an instrument on this track plays, in order.
 pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Result<Cues> {
+    let most = peak(notes);
+    if most > TOGETHER {
+        let name = &doc.tracks[track].name;
+        return Err(format!("too many notes sound at once on {name}").into());
+    }
+    // Marks this far apart never take more memory than the cues themselves.
+    let stride = most.max(64);
     let mut out = Vec::with_capacity(notes.len() * 2);
     for (id, note) in notes.iter().enumerate().filter(|(_, n)| n.stop > n.start) {
         let id = u32::try_from(id)?;
@@ -146,15 +154,19 @@ pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Resul
         return Err(format!("too many notes at one moment on {name}").into());
     }
     let mut held = Held::default();
-    let mut marks = Vec::with_capacity(cues.len() / STRIDE + 1);
+    let mut marks = Vec::with_capacity(cues.len() / stride + 1);
     for (i, cue) in cues.iter().enumerate() {
-        if i % STRIDE == 0 {
+        if i % stride == 0 {
             marks.push(held.clone());
         }
         held.take(cue.act);
     }
     marks.push(held);
-    Ok(Arc::new(Timeline { cues, marks }))
+    Ok(Arc::new(Timeline {
+        cues,
+        marks,
+        stride,
+    }))
 }
 
 /// Beats and whether each opens a bar.
@@ -172,6 +184,7 @@ pub fn beats(list: &[(u64, bool)]) -> Cues {
     Arc::new(Timeline {
         cues,
         marks: vec![],
+        stride: 1,
     })
 }
 
@@ -188,8 +201,10 @@ pub struct Feed {
     valid: usize,
     times: [u64; TILE],
     held: Held,
-    /// Frames since the last jump. Loops shorter than the window stay silent.
+    /// Frames since the last jump, and where it led. Repeats shorter than the
+    /// window stay silent.
     ran: u64,
+    entry: u64,
     idle: bool,
 }
 impl Feed {
@@ -203,10 +218,11 @@ impl Feed {
             valid: 0,
             times: [NONE; TILE],
             held: Held {
-                notes: Vec::with_capacity(HELD),
+                notes: Vec::with_capacity(TOGETHER),
                 ..Held::default()
             },
             ran: 0,
+            entry: NONE,
             idle: false,
         }
     }
@@ -214,13 +230,13 @@ impl Feed {
     fn chase(&mut self, time: u64, to: &mut dyn Process) {
         let line = &self.cues;
         self.next = line.cues.partition_point(|c| c.frame < time);
-        let Some(mark) = line.marks.get(self.next / STRIDE) else {
+        let Some(mark) = line.marks.get(self.next / line.stride.max(1)) else {
             return;
         };
         self.held.notes.clear();
         self.held.notes.extend_from_slice(&mark.notes);
         (self.held.bend, self.held.wheel) = (mark.bend, mark.wheel);
-        for cue in &line.cues[self.next / STRIDE * STRIDE..self.next] {
+        for cue in &line.cues[self.next / line.stride * line.stride..self.next] {
             self.held.take(cue.act);
         }
         // Notes that end right here do not start again.
@@ -273,8 +289,8 @@ impl Feed {
             if !fresh {
                 to.hush();
             }
-            self.idle = !fresh && self.ran < WINDOW;
-            self.ran = 0;
+            self.idle = !fresh && self.ran < WINDOW && time == self.entry;
+            (self.ran, self.entry) = (0, time);
             if !self.idle {
                 self.chase(time, to);
             }
@@ -318,6 +334,6 @@ impl Feed {
     pub fn reset(&mut self) {
         self.last = NONE;
         self.valid = 0;
-        (self.ran, self.idle) = (0, false);
+        (self.ran, self.entry, self.idle) = (0, NONE, false);
     }
 }
