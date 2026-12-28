@@ -116,6 +116,12 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
         unread: vec![],
     };
     let bare = r.from.is_empty();
+    // One of our processors can cover several models, whatever else is known.
+    match r.to.compatibility.as_ref().map(|c| c.product.as_str()) {
+        Some("BkOp") => r.put("voice", 1.),
+        Some("LA3A") => r.put("speed", 1.),
+        _ => {}
+    }
     match plugin.as_str() {
         "moddelay" => delay(&mut r, slot),
         "verb" if bare => reverb(&mut r, slot),
@@ -403,7 +409,13 @@ fn crush(r: &mut Reader, slot: &Slot) {
 /// The ends of our key filters switch them off, so an active one stays just inside.
 fn key_filter(r: &mut Reader, id: &str, control: &str) {
     match r.get(id) {
-        Some(hz) => r.put(control, hz.clamp(20.01, 19_999.)),
+        Some(hz) => {
+            let kept = hz.clamp(20.01, 19_999.);
+            r.put(control, kept);
+            if (kept - hz).abs() > 0.01 * hz.abs().max(1.) {
+                r.unread.push(id.trim_start_matches("d_").into());
+            }
+        }
         None => r.unread.push(id.into()),
     }
 }
@@ -471,10 +483,6 @@ fn drive(r: &mut Reader) {
         ("d_InpG", "input", 1.),
         ("d_OutG", "output", 1.),
     ]);
-    let product = r.to.compatibility.as_ref().map(|c| c.product.as_str());
-    if product == Some("BkOp") {
-        r.put("voice", 1.);
-    }
 }
 
 /// Knob marks sit at even distances on the panel.
@@ -502,9 +510,6 @@ fn fet(r: &mut Reader, slot: &Slot) {
 fn opto(r: &mut Reader, slot: &Slot) {
     let product = r.to.compatibility.as_ref().map(|c| c.product.as_str());
     let later = product == Some("LA3A");
-    if later {
-        r.put("speed", 1.);
-    }
     let at = positions(&slot.state, b"All ", 0);
     if at.len() < 4 {
         r.unread.push("all settings".into());
@@ -776,11 +781,11 @@ mod tests {
     }
     #[test]
     fn active_key_filters_never_land_on_their_off_positions() {
-        for (kind, hz, control, want) in [
-            (0., 20., "key_hp", 20.01),
-            (0., 5., "key_hp", 20.01),
-            (1., 20_000., "key_lp", 19_999.),
-            (1., 24_000., "key_lp", 19_999.),
+        for (kind, hz, control, want, moved) in [
+            (0., 20., "key_hp", 20.01, false),
+            (0., 5., "key_hp", 20.01, true),
+            (1., 20_000., "key_lp", 19_999., false),
+            (1., 24_000., "key_lp", 19_999., true),
         ] {
             let mut comp = Insert::new("procomp");
             let saved = [
@@ -788,23 +793,27 @@ mod tests {
                 ("l_Sc Filter Type", kind),
                 ("d_Sc Filter Frequency", hz),
             ];
-            apply(&slot(&saved), &mut comp);
+            let unread = apply(&slot(&saved), &mut comp);
+            let told = unread.iter().any(|u| u == "Sc Filter Frequency");
+            assert_eq!(told, moved, "{hz} Hz");
             near(&comp, control, want);
             assert!(comp.params.contains_key(control), "{control} is off");
         }
     }
     #[test]
-    fn a_leveler_without_a_state_still_gets_its_speed() {
-        let mut opto = Insert::standing_in(brotools_engine::plugins::Identity {
-            manufacturer: "BFD ".into(),
-            product: "LA3A".into(),
-            ..Default::default()
-        });
+    fn models_without_a_state_still_get_their_character() {
         let empty = Slot {
             state: vec![],
             ..slot(&[])
         };
-        assert_eq!(apply(&empty, &mut opto), ["all settings"]);
-        near(&opto, "speed", 1.);
+        for (maker, product, control) in [("BFD ", "LA3A", "speed"), ("Digi", "BkOp", "voice")] {
+            let mut insert = Insert::standing_in(brotools_engine::plugins::Identity {
+                manufacturer: maker.into(),
+                product: product.into(),
+                ..Default::default()
+            });
+            assert_eq!(apply(&empty, &mut insert), ["all settings"]);
+            near(&insert, control, 1.);
+        }
     }
 }
