@@ -648,9 +648,8 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     let strips = sources(vec![feed], vec![PLAIN_FEED]);
     let (raw, dir) = converted(tables(&strips), check::matches);
     let project = dir.path().join("Song.brotools");
-    let save = |now: &Session| super::super::save(&raw, dir.path(), true, &project, now).unwrap();
-    let song = dir.path().join("Song.ptx");
-    let (mut now, _) = super::super::open(&song, dir.path(), true, &project).unwrap();
+    let save = |now: &Session| saved(&raw, dir.path(), &project, now);
+    let (mut now, _) = super::super::open(&raw, dir.path(), true, &project).unwrap();
     // Without edits not a byte changes.
     assert_eq!(save(&now), (raw.clone(), vec![]));
 
@@ -672,6 +671,7 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     assert_eq!(lost, Vec::<String>::new());
     assert_eq!(saved.len(), raw.len(), "only values changed");
     // The separate reading agrees with what a fresh conversion makes of it.
+    let song = dir.path().join("Song.ptx");
     fs::write(&song, &saved).unwrap();
     let out = dir.path().join("Again");
     convert(&song, dir.path(), &out).unwrap();
