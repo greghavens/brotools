@@ -1009,6 +1009,37 @@ fn groups_cut_apart_on_each_track_heal() -> Result<()> {
     Ok(())
 }
 #[test]
+fn partial_heals_keep_other_groups_apart() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 200)])?;
+    let (all, pair) = (b.doc.linked([0, 2]), b.pair());
+    let mono = BTreeSet::from([2]);
+    b.doc.tracks[2].clips = vec![clip("M.wav", 0, 0, 200)];
+    b.doc.group_clips(&all, 0..200, None)?;
+    let first = b.doc.clone();
+    // The other track was cut at one end of what heals, on its own.
+    b.doc.separate_range(&mono, 50..100)?;
+    b.doc.separate_range(&mono, 150..200)?;
+    b.doc.separate_range(&pair, 50..200)?;
+    b.doc.heal_separation(&mono, 90..110)?;
+    whole_groups(&b.doc, "healed");
+    assert_eq!(b.doc.whole_clips(&Clips::from([(2, 1)]))?.len(), 1);
+    b.doc.heal_separation(&all, 0..200)?;
+    assert_eq!(b.doc, first);
+
+    // A group around one half does not hold the whole.
+    b.doc.separate_range(&all, 100..200)?;
+    b.doc.group_clips(&mono, 0..100, None)?;
+    let wrapped = b.doc.clone();
+    assert!(b.doc.heal_separation(&pair, 90..110).is_err());
+    assert_eq!(b.doc, wrapped);
+    b.doc.ungroup_clips(&Clips::from([(2, 0)]), false)?;
+    b.doc.heal_separation(&pair, 90..110)?;
+    whole_groups(&b.doc, "unwrapped");
+    b.doc.heal_separation(&mono, 90..110)?;
+    assert_eq!(b.doc.whole_clips(&at(&[0]))?.len(), 3);
+    Ok(())
+}
+#[test]
 fn cuts_reach_a_group_inside_others() -> Result<()> {
     let mut b = bench(48_000, &[(0, 0, 200)])?;
     let all = b.doc.linked([0, 2]);
@@ -1035,6 +1066,21 @@ fn cuts_in_silence_part_groups_on_every_track() -> Result<()> {
     assert_eq!(b.doc.whole_clips(&at(&[0]))?, left);
     assert_eq!(b.doc.whole_clips(&at(&[1]))?, right);
     Ok(())
+}
+/// A group begins and ends at one place for all of its members, and each one
+/// holds those inside it.
+fn whole_groups(doc: &Session, place: &str) {
+    let mut known = std::collections::BTreeMap::new();
+    for c in doc.tracks.iter().flat_map(|t| &t.clips) {
+        let mut inner = (c.start as i64, (c.start + c.frames) as i64);
+        for g in c.props.groups.iter().rev() {
+            let begin = c.start as i64 - c.offset as i64 + g.start;
+            let end = begin + g.frames as i64;
+            assert_eq!(*known.entry((g.id, begin)).or_insert(end), end, "{place}");
+            assert!(begin <= inner.0 && inner.1 <= end, "{place}");
+            inner = (begin, end);
+        }
+    }
 }
 #[test]
 fn groups_on_several_tracks_stay_whole() -> Result<()> {
@@ -1070,18 +1116,7 @@ fn groups_on_several_tracks_stay_whole() -> Result<()> {
             }
             done[kind as usize] += 1;
             spans(&b.doc);
-            // A group begins and ends at one place for all of its members.
-            let mut known = std::collections::BTreeMap::new();
-            for c in b.doc.tracks.iter().flat_map(|t| &t.clips) {
-                for g in &c.props.groups {
-                    let begin = c.start as i64 - c.offset as i64 + g.start;
-                    let end = *known.entry((g.id, begin)).or_insert(g.frames);
-                    assert_eq!(end, g.frames, "{place}");
-                    assert!(begin <= c.start as i64, "{place}");
-                    let stop = begin + g.frames as i64;
-                    assert!((c.start + c.frames) as i64 <= stop, "{place}");
-                }
-            }
+            whole_groups(&b.doc, &place);
         }
     }
     assert!(done.iter().all(|&n| n > 20), "{done:?}");
@@ -1109,6 +1144,7 @@ fn healing_everything_undoes_any_cuts() -> Result<()> {
             } else {
                 healed += usize::from(b.doc.heal_separation(some, range).is_ok());
             }
+            whole_groups(&b.doc, &format!("seed {seed}"));
         }
         if b.doc != first {
             b.doc.heal_separation(&all, 0..2_000)?;
