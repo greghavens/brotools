@@ -46,7 +46,9 @@ fn float(
             .frame(egui::Frame::NONE.fill(LIST))
             .show(ctx, |ui| add(ui));
         ctx.input_mut(|i| {
-            let key = if live::record_key(i) {
+            let key = if live::cancel_key(i) {
+                Some(Action::Cancel)
+            } else if live::record_key(i) {
                 Some(Action::Record)
             } else if i.key_pressed(egui::Key::Space) {
                 Some(Action::Play)
@@ -96,7 +98,13 @@ impl Studio {
             self.floats.seen = None;
             self.floats.steps.clear();
         }
-        let key = keys.into_iter().flatten().next();
+        let mut key = keys.into_iter().flatten().next();
+        if matches!(key, Some(Action::Cancel))
+            && let Some(action) = key.take()
+        {
+            // Even while a dialog holds the session.
+            self.action(action);
+        }
         if !free {
             return matches!(key, Some(Action::Play | Action::Record));
         }
