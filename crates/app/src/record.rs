@@ -10,6 +10,17 @@ pub struct Passes {
 }
 
 impl Passes {
+    /// The most passes one take can hold.
+    pub const MOST: u32 = 999;
+    /// As many as fit a file of this width, with some room before the first.
+    pub fn endless(frames: u64, channels: u16, spare: u64) -> Self {
+        let room = riff_limit(channels).saturating_sub(spare);
+        let count = (room / frames.max(1)).clamp(1, u64::from(Self::MOST));
+        Self {
+            frames,
+            count: count as u32,
+        }
+    }
     pub(crate) fn total(self) -> u64 {
         self.frames.saturating_mul(u64::from(self.count))
     }
@@ -19,11 +30,12 @@ impl Passes {
             .checked_mul(u64::from(self.count))
             .ok_or("loop take length overflow")?;
         if self.frames == 0
-            || !(1..=128).contains(&self.count)
+            || !(1..=Self::MOST).contains(&self.count)
             || !(1..=2).contains(&channels)
             || total > riff_limit(channels)
         {
-            return Err("choose 1–128 passes fitting a single WAV recording".into());
+            let most = Self::MOST;
+            return Err(format!("choose 1–{most} passes fitting a single WAV recording").into());
         }
         Ok(total)
     }
@@ -158,7 +170,7 @@ mod tests {
         for (frames, count) in [
             (0, 1),
             (1, 0),
-            (1, 129),
+            (1, Passes::MOST + 1),
             (u64::MAX, 2),
             (riff_limit(2) + 1, 1),
         ] {
