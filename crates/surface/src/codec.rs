@@ -187,3 +187,38 @@ pub(crate) fn level(db: f32) -> u8 {
     ];
     STEPS.iter().filter(|s| db >= **s).count() as u8
 }
+
+/// What is down, by the control that holds it. Two controls can do the same.
+#[derive(Default)]
+pub(crate) struct Holds(Vec<(usize, Input, Duration)>);
+impl Holds {
+    /// Notes a press or a release of `end`, the input that ends the hold.
+    /// Answers whether the first took hold or the last let go.
+    pub fn set(&mut self, source: usize, end: Input, down: bool, now: Duration) -> bool {
+        let before = self.has(end);
+        self.0.retain(|h| (h.0, h.1) != (source, end));
+        if down {
+            self.0.push((source, end, now));
+        }
+        before != self.has(end)
+    }
+    pub fn has(&self, end: Input) -> bool {
+        self.0.iter().any(|h| h.1 == end)
+    }
+    pub fn renew(&mut self, end: Input, now: Duration) {
+        for hold in self.0.iter_mut().filter(|h| h.1 == end) {
+            hold.2 = now;
+        }
+    }
+    /// Ends holds that were not renewed for so long.
+    pub fn expire(&mut self, lease: Duration, now: Duration) -> Vec<Input> {
+        let over = |h: &(usize, Input, Duration)| now.saturating_sub(h.2) >= lease;
+        let mut ends: Vec<_> = self.0.iter().filter(|h| over(h)).map(|h| h.1).collect();
+        self.0.retain(|h| !over(h));
+        ends.retain(|end| !self.has(*end));
+        ends
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
