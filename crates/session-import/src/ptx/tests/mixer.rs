@@ -14,6 +14,7 @@ fn lane(kind: u16, points: &[(u64, i32)], packed: bool) -> Vec<u8> {
         let bytes = v.to_le_bytes();
         bytes[..if wide { 4 } else { 2 }].to_vec()
     };
+    let packed = packed && !points.is_empty();
     let more = if packed { points.len() as u16 - 1 } else { 0 };
     let mut rest = vec![0, 0];
     rest.extend((points.len() as u32).to_le_bytes());
@@ -134,6 +135,8 @@ fn insert(row: u16, key: Option<(&str, u8)>, controls: &[(&str, i32)]) -> Vec<u8
 #[derive(Clone)]
 struct Strip<'a> {
     kind: u16,
+    /// 0 is mono and 1 is stereo.
+    format: u8,
     name: &'a str,
     active: bool,
     input: Option<(&'a str, u8)>,
@@ -143,6 +146,7 @@ struct Strip<'a> {
 fn strip<'a>(kind: u16, name: &'a str, feeds: Vec<Feed<'a>>) -> Strip<'a> {
     Strip {
         kind,
+        format: 1,
         name,
         active: true,
         input: None,
@@ -157,7 +161,7 @@ impl Strip<'_> {
         title.extend(TAG);
         title.extend(id(n));
         let mut body = block(0x102d, 1, &block(0x2619, 1, &title));
-        body.push(1);
+        body.push(self.format);
         body.extend(if self.input.is_some() {
             [1, 0]
         } else {
@@ -214,6 +218,7 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
                 path("Main", 100, &[1, 2], true),
                 path("Band", 101, &[3, 4], false),
                 path("Band.L", 102, &[3], false),
+                path("Band.R", 106, &[4], false),
                 path("Hall", 103, &[5, 6], false),
                 path("Nowhere", 104, &[7, 8], false),
                 path("Trigger", 105, &[9], false),
@@ -231,8 +236,11 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
     ]
 }
 fn opened(strips: &[Strip]) -> (Session, Vec<serde_json::Value>) {
+    opened_with(tables(strips))
+}
+fn opened_with(tables: Vec<Vec<u8>>) -> (Session, Vec<serde_json::Value>) {
     let mut blocks = sample();
-    blocks.extend(tables(strips));
+    blocks.extend(tables);
     let dir = tempfile::tempdir().unwrap();
     let song = dir.path().join("Song.ptx");
     fs::write(&song, document(&blocks, 9)).unwrap();
@@ -251,7 +259,10 @@ fn opened(strips: &[Strip]) -> (Session, Vec<serde_json::Value>) {
 }
 fn sources<'a>(mono: Vec<Feed<'a>>, wide: Vec<Feed<'a>>) -> [Strip<'a>; 3] {
     [
-        strip(0x261c, "Mono", mono),
+        Strip {
+            format: 0,
+            ..strip(0x261c, "Mono", mono)
+        },
         strip(0x261c, "Wide", wide),
         strip(0x2621, "Keys", vec![PLAIN_FEED]),
     ]
@@ -432,13 +443,13 @@ fn masters_keys_and_several_listeners_keep_the_signal_flow() {
     // The trigger is only heard by the compressor.
     assert_eq!(
         find(&doc, "Wide").inserts[0].key.as_deref(),
-        Some("Trigger")
+        Some("Trigger key")
     );
     assert_eq!(
         find(&doc, "Mono").routing.output.as_deref(),
-        Some("Trigger")
+        Some("Trigger key")
     );
-    let trigger = find(&doc, "Trigger");
+    let trigger = find(&doc, "Trigger key");
     assert!(find(&doc, trigger.routing.output.as_deref().unwrap()).mute);
 }
 #[test]
@@ -482,6 +493,142 @@ fn an_unreadable_mixer_still_opens_the_edits() {
     let mut wrong = tracks;
     wrong[0].name = "Other";
     let (doc, warnings) = opened(&wrong);
+    assert_eq!(doc.tracks.len(), 4);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.get("mixer_not_applied").is_some())
+    );
+}
+
+fn aux<'a>(name: &'a str, input: (&'a str, u8), feeds: Vec<Feed<'a>>) -> Strip<'a> {
+    Strip {
+        input: Some(input),
+        ..strip(0x261e, name, feeds)
+    }
+}
+/// What the strip after `name` hears when left and right of `name` hold these levels.
+fn follow(doc: &Session, name: &str, stop: &str, mut at: [f32; 2]) -> [f32; 2] {
+    let mut track = find(doc, name);
+    while track.name != stop {
+        at = match track.pan {
+            Some(pan) => {
+                let place = |x: f32| match x {
+                    -1. => [1., 0.],
+                    1. => [0., 1.],
+                    _ => [10f32.powf(pan.center / 20.); 2],
+                };
+                let (l, r) = (place(pan.left), pan.right.map_or([0.; 2], place));
+                [0, 1].map(|n| at[0] * l[n] + at[1] * r[n])
+            }
+            None => [
+                at[0] * (1. - track.balance.max(0.)),
+                at[1] * (1. + track.balance.min(0.)),
+            ],
+        };
+        at = at.map(|x| x * track.gain);
+        track = find(doc, track.routing.output.as_deref().unwrap());
+    }
+    at
+}
+#[test]
+fn a_mono_listener_hears_only_its_side_of_a_stereo_bus() {
+    for (input, heard) in [(("Band.L", 102), 0.25), (("Band.R", 106), 0.5)] {
+        let [mono, wide, keys] = sources(
+            vec![PLAIN_FEED],
+            vec![Feed {
+                to: ("Band", 101),
+                ..PLAIN_FEED
+            }],
+        );
+        let mut half = aux(
+            "Half",
+            input,
+            vec![Feed {
+                pans: &[0],
+                ..PLAIN_FEED
+            }],
+        );
+        half.format = 0;
+        let (doc, _) = opened(&[mono, wide, keys, half]);
+        assert_eq!(follow(&doc, "Wide", "Half", [0.25, 0.5]), [heard; 2]);
+    }
+}
+#[test]
+fn a_mono_strip_without_a_panner_keeps_its_level() {
+    for (to, heard) in [(("Band.L", 102), [0.5, 0.]), (("Band.R", 106), [0., 0.5])] {
+        let feed = Feed {
+            to,
+            pans: &[],
+            ..PLAIN_FEED
+        };
+        let [mono, wide, keys] = sources(vec![feed], vec![PLAIN_FEED]);
+        let band = aux("Band", ("Band", 101), vec![PLAIN_FEED]);
+        let (doc, _) = opened(&[mono, wide, keys, band]);
+        assert_eq!(follow(&doc, "Mono", "Band", [0.5; 2]), heard);
+    }
+}
+#[test]
+fn a_key_input_never_hears_the_inserts_of_another_listener() {
+    let hall = Feed {
+        to: ("Hall", 103),
+        ..PLAIN_FEED
+    };
+    let [mono, mut wide, keys] = sources(vec![hall], vec![PLAIN_FEED]);
+    wide.inserts = vec![insert(0, Some(("Hall", 103)), &[])];
+    let mut verb = aux("Verb", ("Hall", 103), vec![PLAIN_FEED]);
+    verb.inserts = vec![insert(1, None, &[])];
+    let (doc, _) = opened(&[verb, mono, wide, keys]);
+    let key = find(&doc, "Wide").inserts[0].key.as_deref();
+    assert_eq!(key, Some("Hall key"));
+    let tap = find(&doc, "Hall key");
+    assert!(tap.inserts.is_empty() && tap.gain == 1. && tap.pan.is_none());
+    let mono = find(&doc, "Mono");
+    assert_eq!(mono.routing.output.as_deref(), Some("Verb"));
+    assert_eq!(mono.routing.sends[0].bus, "Hall key");
+}
+#[test]
+fn only_connections_inside_a_loop_are_opened() {
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let send = |to| Feed { to, ..PLAIN_FEED };
+    let echo = aux(
+        "Echo",
+        ("Band", 101),
+        vec![PLAIN_FEED, send(("Hall", 103)), send(("Band", 101))],
+    );
+    let hall = aux("Hall", ("Hall", 103), vec![PLAIN_FEED]);
+    let (doc, warnings) = opened(&[mono, wide, keys, echo, hall]);
+    let left = &find(&doc, "Echo").routing.sends;
+    assert_eq!(
+        left.iter().map(|s| s.bus.as_str()).collect::<Vec<_>>(),
+        ["Hall"]
+    );
+    assert!(!find(&doc, "Hall").mute);
+    let lost = warnings.iter().filter(|w| w.get("feedback_send").is_some());
+    assert_eq!(lost.count(), 1);
+}
+#[test]
+fn moving_mutes_keep_a_fader_that_never_moved() {
+    let feed = Feed {
+        volume: -60,
+        volumes: &[],
+        mutes: &[(0, 0), (48_000, 1)],
+        ..PLAIN_FEED
+    };
+    let [mono, wide, keys] = sources(vec![feed], vec![PLAIN_FEED]);
+    let (doc, _) = opened(&[mono, wide, keys]);
+    let mono = find(&doc, "Mono");
+    near(mono.gain * mono.gain_points[0].gain, 0.5012);
+    near(mono.gain_points.last().unwrap().gain, 0.);
+}
+#[test]
+fn a_damaged_plugin_table_still_opens_the_edits() {
+    let mut tables = tables(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    tables[1] = list(
+        0x1018,
+        &[block(0x1017, 1, &[&[0][..], &text("Cut")].concat())],
+    );
+    let (doc, warnings) = opened_with(tables);
     assert_eq!(doc.tracks.len(), 4);
     assert!(
         warnings
