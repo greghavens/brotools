@@ -105,7 +105,7 @@ pub(super) fn title(kind: Controller) -> String {
     };
     format!("{name} ({n})")
 }
-const USUAL: [Controller; 9] = [
+pub(super) const USUAL: [Controller; 9] = [
     Controller::Number(7),
     Controller::Number(10),
     Controller::PitchBend,
