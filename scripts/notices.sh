@@ -13,22 +13,28 @@ for target in "$@"; do
   trees+=(--target "$target")
   platforms+=(--filter-platform "$target")
 done
-# Words that only the full text of a license holds, whatever the file is called.
-phrase() {
+# True when $2 holds the whole text of license $1: its opening terms, its closing
+# words and any clause that tells it from a relative.
+holds() {
+  local phrases phrase
   case $1 in
-    MIT) echo "to deal in the Software without restriction" ;;
-    Apache-2.0) echo "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" ;;
-    BSL-1.0) echo "Boost Software License - Version 1.0" ;;
-    BSD-2-Clause | BSD-3-Clause) echo "Redistribution and use in source and binary forms" ;;
-    Zlib) echo "without any express or implied warranty. In no event" ;;
-    ISC | 0BSD) echo "Permission to use, copy, modify, and" ;;
-    Unlicense) echo "This is free and unencumbered software released into the public domain" ;;
-    CC0-1.0) echo "CC0 1.0 Universal" ;;
-    Unicode-3.0) echo "UNICODE LICENSE V3" ;;
-    OFL-1.1) echo "SIL OPEN FONT LICENSE Version 1.1" ;;
-    Ubuntu-font-1.0) echo "UBUNTU FONT LICENCE Version 1.0" ;;
+    MIT) phrases="to deal in the Software without restriction|shall be included in all|OR THE USE OR OTHER DEALINGS IN THE SOFTWARE" ;;
+    Apache-2.0) phrases="TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION|9. Accepting Warranty or Additional Liability|END OF TERMS AND CONDITIONS" ;;
+    BSL-1.0) phrases="Boost Software License - Version 1.0|must be included in all copies of the Software|OR THE USE OR OTHER DEALINGS IN THE SOFTWARE" ;;
+    BSD-2-Clause) phrases="Redistribution and use in source and binary forms|Redistributions in binary form must reproduce|EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE" ;;
+    BSD-3-Clause) phrases="Redistribution and use in source and binary forms|Redistributions in binary form must reproduce|Neither the name|EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE" ;;
+    Zlib) phrases="without any express or implied warranty|must not be misrepresented|may not be removed or altered from any source distribution" ;;
+    ISC) phrases="Permission to use, copy, modify, and|copyright notice and this permission notice appear in all copies|PERFORMANCE OF THIS SOFTWARE" ;;
+    0BSD) phrases="Permission to use, copy, modify, and|PERFORMANCE OF THIS SOFTWARE" ;;
+    Unlicense) phrases="This is free and unencumbered software released into the public domain|OR OTHER DEALINGS IN THE SOFTWARE" ;;
+    Unicode-3.0) phrases="UNICODE LICENSE V3|this copyright and permission notice appear|without prior written authorization of the copyright holder" ;;
+    OFL-1.1) phrases="SIL OPEN FONT LICENSE Version 1.1|PERMISSION & CONDITIONS|OTHER DEALINGS IN THE FONT SOFTWARE" ;;
+    Ubuntu-font-1.0) phrases="UBUNTU FONT LICENCE Version 1.0|PERMISSION & CONDITIONS|OTHER DEALINGS IN THE FONT SOFTWARE" ;;
     *) return 1 ;;
   esac
+  while IFS= read -r phrase; do
+    grep -qiF -- "$phrase" <<< "$2" || return 1
+  done <<< "${phrases//|/$'\n'}"
 }
 rule=$(printf '=%.0s' {1..72})
 used=$(cargo tree --locked -p brotools --features "${FEATURES:-}" -e normal "${trees[@]}" --prefix none -f '{p}' |
@@ -57,16 +63,21 @@ while IFS=$'\x1f' read -r name version license manifest authors; do
   # leave the text out of the published crate, so print the standard one.
   parts=$(tr -s ' ' <<< "${license//\// OR }")
   parts=${parts// AND /$'\n'}
-  if [[ $license == *AND* && $(tr -d '()' <<< "$parts") == *OR* && $license != *\(* ]]; then
-    echo "Cannot read the license of $name $version: $license" >&2
-    exit 1
-  fi
+  # Only plain lists and groups of alternatives joined by AND are understood.
+  while IFS= read -r part; do
+    if [[ $part == \(*\) ]]; then part=${part#\(}; part=${part%\)}
+    elif [[ $license == *AND* && $part == *" OR "* ]]; then part="("; fi
+    if [[ $part == *[\(\)]* ]]; then
+      echo "Cannot read the license of $name $version: $license" >&2
+      exit 1
+    fi
+  done <<< "$parts"
   while IFS= read -r part; do
     ids=$(tr -d '()' <<< "$part")
     ids=${ids// OR /$'\n'}
     covered=no
     while IFS= read -r id; do
-      if phrase=$(phrase "$id") && grep -qiF -- "$phrase" <<< "$found"; then covered=yes; fi
+      if holds "$id" "$found"; then covered=yes; fi
     done <<< "$ids"
     [ "$covered" = no ] || continue
     printf '\nThis crate is published without the full text of its license. ' >> "$out"
