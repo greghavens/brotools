@@ -146,6 +146,10 @@ impl Command8 {
                 }
                 None
             }
+            Message::Cut => {
+                self.held = [None; 2];
+                Some(Input::Release)
+            }
             // Without its answer there is no end to a hold either.
             _ if !self.up => None,
             Message::Short(0x90, number, value) => {
