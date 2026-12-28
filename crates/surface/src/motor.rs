@@ -27,7 +27,8 @@ struct Order {
 /// What a control was told, and where it says it is.
 #[derive(Clone, Default)]
 pub(crate) struct Motor {
-    /// The last report, until an order makes it old news.
+    /// Where it rests, until an order moves it. A report on the way does not
+    /// say where it stopped.
     last: Option<f32>,
     orders: Vec<Order>,
     /// A hand has moved it since the last order.
@@ -53,7 +54,7 @@ impl Motor {
     /// Whether a report only repeats an order or shows the way there.
     /// `travels` is set for motors, which report where they are.
     pub fn echo(&mut self, position: f32, travels: bool, now: Duration) -> bool {
-        self.last = Some(position);
+        self.last = None;
         let since = |at: Duration| now.saturating_sub(at);
         let away = |o: &Order| (position - o.goal).abs();
         let on_way = |o: &Order| o.nearest.is_none_or(|n| away(o) <= n + PULL);
@@ -78,6 +79,9 @@ impl Motor {
             turning |= since(replaced) < TURN && !arrived && on_way(old);
             old.nearest = Some(old.nearest.map_or(away(old), |n| n.min(away(old))));
             replaced = old.at;
+        }
+        if away(order) <= PULL && !turning {
+            self.last = Some(position);
         }
         let echo = turning || stands || (since(order.at) < TRAVEL && on_way(order));
         let nearest = order.nearest.filter(|_| !turning);
@@ -172,6 +176,14 @@ mod tests {
         m.order((0., NEAR), ms(1350));
         assert!(m.echo(0.7, true, ms(1360)));
         assert!(m.echo(0.3, true, ms(1600)));
+        // Nor when only a part of its way was reported.
+        let mut m = Motor::default();
+        m.hand(0., true);
+        m.order((1., NEAR), ms(1000));
+        assert!(m.echo(0.2, true, ms(1100)));
+        m.order((0., NEAR), ms(1510));
+        assert!(m.echo(0.7, true, ms(1550)));
+        assert!(!m.echo(0.8, true, ms(1600)), "now it is a hand");
         // Also when the first order is long done.
         let mut m = Motor::default();
         m.hand(0., true);
