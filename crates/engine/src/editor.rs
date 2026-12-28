@@ -114,10 +114,15 @@ impl Stamp {
 /// Offset, frames and bins, of one side or across both, with the recording
 /// of the right side if that is another one.
 type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>);
+/// A tile, and the right side's samples it was made from.
+type Held = (
+    std::sync::Weak<Vec<Frame>>,
+    Option<std::sync::Weak<Vec<Frame>>>,
+);
 #[derive(Clone)]
 struct Cached {
     digest: Option<String>,
-    tiles: HashMap<Tile, std::sync::Weak<Vec<Frame>>>,
+    tiles: HashMap<Tile, Held>,
     stamp: Stamp,
     /// The file has two channels of its own.
     wide: bool,
@@ -280,7 +285,18 @@ impl MediaPool {
         self.hold(key, range, tile)
     }
     fn held(&self, key: &(PathBuf, u32), range: &Tile) -> Option<Arc<Vec<Frame>>> {
-        self.files.get(key)?.tiles.get(range)?.upgrade()
+        let (tile, made) = self.files.get(key)?.tiles.get(range)?;
+        // The file on the right may have been replaced since.
+        let now = self.right(key.1, range);
+        let same = match (made, now) {
+            (Some(made), Some(now)) => made.upgrade().is_some_and(|m| Arc::ptr_eq(&m, now)),
+            (made, now) => made.is_none() && now.is_none(),
+        };
+        tile.upgrade().filter(|_| same)
+    }
+    fn right(&self, hz: u32, range: &Tile) -> Option<&Arc<Vec<Frame>>> {
+        let key = (range.4.clone()?, hz);
+        Some(&self.files.get(&key)?.audio)
     }
     fn hold(
         &mut self,
@@ -290,11 +306,12 @@ impl MediaPool {
     ) -> Result<Arc<Vec<Frame>>> {
         let tile = Arc::new(tile);
         if range.2 <= 8192 {
+            let right = self.right(key.1, &range).map(Arc::downgrade);
             let entry = self.files.get_mut(&key).ok_or("unprepared media")?;
             if entry.tiles.len() >= 64 && entry.tiles.len().is_power_of_two() {
-                entry.tiles.retain(|_, tile| tile.strong_count() > 0);
+                entry.tiles.retain(|_, held| held.0.strong_count() > 0);
             }
-            entry.tiles.insert(range, Arc::downgrade(&tile));
+            entry.tiles.insert(range, (Arc::downgrade(&tile), right));
         }
         Ok(tile)
     }
@@ -449,16 +466,27 @@ impl Session {
     }
 }
 
+/// One operation in the undo history.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub name: String,
+    pub at: std::time::SystemTime,
+}
+/// The state on the far side of an operation, and when that was made.
+struct Past {
+    state: Session,
+    at: std::time::SystemTime,
+}
 #[derive(Default)]
 pub struct History {
-    undo: VecDeque<Session>,
-    redo: Vec<Session>,
+    undo: VecDeque<Past>,
+    redo: Vec<Past>,
+    revision: u64,
 }
 impl History {
     fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
         std::iter::once(current)
-            .chain(&self.undo)
-            .chain(&self.redo)
+            .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
             .flat_map(|session| &session.tracks)
             .flat_map(|track| &track.clips)
             .flat_map(|clip| clip.files().map(|f| f.0))
@@ -486,24 +514,70 @@ impl History {
     }
 
     pub fn record(&mut self, before: Session) {
-        if self.undo.len() >= 128 {
+        if self.full() {
             self.undo.pop_front();
         }
-        self.undo.push_back(before);
+        self.undo.push_back(Past {
+            state: before,
+            at: std::time::SystemTime::now(),
+        });
         self.redo.clear();
+        self.revision += 1;
+    }
+    /// The next operation pushes out the oldest.
+    pub fn full(&self) -> bool {
+        self.undo.len() >= 128
+    }
+    /// Operations that can be undone.
+    pub fn done(&self) -> usize {
+        self.undo.len()
+    }
+    /// Changes whenever the list of operations does.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.revision += 1;
+    }
+    /// Every operation from the oldest to the last one that can be redone.
+    pub fn steps(&self, current: &Session) -> Vec<Step> {
+        let undo = self.undo.iter().map(|p| &p.state);
+        let redo = self.redo.iter().rev().map(|p| &p.state);
+        let states: Vec<_> = undo.chain([current]).chain(redo).collect();
+        let times = self.undo.iter().chain(self.redo.iter().rev());
+        let pairs = states.windows(2).zip(times);
+        pairs
+            .map(|(pair, past)| Step {
+                name: crate::steps::name(pair[0], pair[1]),
+                at: past.at,
+            })
+            .collect()
+    }
+    /// Undo or redo until this many operations are done, or none are left.
+    pub fn go(&mut self, current: &mut Session, done: usize) -> bool {
+        let from = self.done();
+        while self.done() > done && self.undo(current) {}
+        while self.done() < done && self.redo(current) {}
+        self.done() != from
     }
     pub fn undo(&mut self, current: &mut Session) -> bool {
-        let Some(doc) = self.undo.pop_back() else {
+        let Some(mut past) = self.undo.pop_back() else {
             return false;
         };
-        self.redo.push(std::mem::replace(current, doc));
+        std::mem::swap(current, &mut past.state);
+        self.redo.push(past);
+        self.revision += 1;
         true
     }
     pub fn redo(&mut self, current: &mut Session) -> bool {
-        let Some(doc) = self.redo.pop() else {
+        let Some(mut past) = self.redo.pop() else {
             return false;
         };
-        self.undo.push_back(std::mem::replace(current, doc));
+        std::mem::swap(current, &mut past.state);
+        self.undo.push_back(past);
+        self.revision += 1;
         true
     }
 }

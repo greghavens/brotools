@@ -207,8 +207,19 @@ impl Studio {
                     ui.close();
                     self.open_locations();
                 }
-                later(ui, &["Workspace", "Big Counter", "Automation"]);
-                later(ui, &["Undo History", "System Usage", "Color Palette"]);
+                later(ui, &["Workspace"]);
+                let counter = egui::Button::new("Big Counter");
+                if ui.add(counter.selected(self.floats.counter)).clicked() {
+                    ui.close();
+                    self.floats.counter ^= true;
+                }
+                later(ui, &["Automation"]);
+                let undo = egui::Button::new("Undo History").selected(self.floats.undo);
+                if ui.add(undo).clicked() {
+                    ui.close();
+                    self.floats.undo ^= true;
+                }
+                later(ui, &["System Usage", "Color Palette"]);
             });
             ui.menu_button("Help", |ui| {
                 ui.hyperlink_to("Bro Tools Help", "https://greghavens.github.io/brotools/");

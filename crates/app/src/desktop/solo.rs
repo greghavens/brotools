@@ -66,8 +66,16 @@ impl Solo {
         self.on.clear();
         self.safe.clear();
     }
-    /// Follow the tracks of one session to their new places by name.
+    /// Follow the tracks of one session to their new places. Tracks added or
+    /// taken off at the end move nothing. Otherwise names have to tell.
     pub fn follow(&mut self, before: &Session, after: &Session) {
+        // Adding an instrument changes the MIDI format, never the events.
+        let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
+        let alike = |(a, b): (&Track, &Track)| {
+            (&a.name, &a.clips, notes(a)) == (&b.name, &b.clips, notes(b))
+        };
+        let count = after.tracks.len();
+        let extended = before.tracks.iter().zip(&after.tracks).all(alike);
         let place = |i: usize| {
             let name = &before.tracks.get(i)?.name;
             let one = |d: &Session| {
@@ -75,8 +83,11 @@ impl Solo {
                 all.next().filter(|_| all.next().is_none())
             };
             let same = after.tracks.get(i).is_some_and(|t| t.name == *name);
-            if same && before.tracks.len() == after.tracks.len() {
+            if same && before.tracks.len() == count {
                 return Some(i);
+            }
+            if extended {
+                return (i < count).then_some(i);
             }
             one(before).and_then(|_| one(after))
         };
@@ -146,6 +157,49 @@ mod tests {
         assert_eq!(heard(&solo, &doc).len(), 4);
         solo.press(&doc, 2, Press::Every);
         assert!(!solo.any());
+    }
+    #[test]
+    fn tracks_of_one_name_keep_their_solos_when_others_come_and_go() {
+        let mut before = doc();
+        before.tracks[1].name = "Kick".into();
+        let mut after = before.clone();
+        after.tracks.push(Track::auxiliary("New".into()));
+        let mut solo = Solo::default();
+        solo.press(&before, 0, Press::Toggle);
+        solo.press(&before, 1, Press::Safe);
+        solo.follow(&before, &after);
+        assert_eq!(heard(&solo, &after), [0, 1, 3, 4]);
+        solo.press(&after, 4, Press::Toggle);
+        solo.follow(&after, &before);
+        assert_eq!(heard(&solo, &before), [0, 1, 3]);
+        assert!(!solo.has(4));
+    }
+    #[test]
+    fn adding_an_instrument_to_single_track_midi_keeps_solos() -> Result<()> {
+        let mut before = doc();
+        before.tracks[0].midi.as_mut().unwrap().format = 0;
+        for (i, name) in ["Notes", "Vox", "Vox"].into_iter().enumerate() {
+            before.tracks[i].name = name.into();
+            if i > 0 {
+                before.tracks[i].midi = None;
+            }
+        }
+        let mut studio = Studio {
+            doc: Some(before.clone()),
+            path: std::env::temp_dir().join("solo.brotools"),
+            ..Default::default()
+        };
+        studio.solo.press(&before, 1, Press::Toggle);
+        studio.solo.press(&before, 2, Press::Safe);
+        studio.add_midi(None)?;
+        let after = studio.doc.clone().unwrap();
+        assert_eq!(after.tracks[0].midi.as_ref().unwrap().format, 1);
+        assert_eq!(heard(&studio.solo, &after), [1, 2, 3]);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(heard(&studio.solo, &before), [1, 2, 3]);
+        studio.run(Action::Undo(true))?;
+        assert_eq!(heard(&studio.solo, &after), [1, 2, 3]);
+        Ok(())
     }
     #[test]
     fn solos_follow_their_tracks() {

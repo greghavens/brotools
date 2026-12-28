@@ -354,8 +354,10 @@ pub(super) fn switches(
     }
     let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
     let yellow = C::from_rgb(232, 196, 60);
-    let help = "Solo · Ctrl-click keeps the track audible, Alt-click solos all";
-    let press = key(ui, solo_at, Key::new("Solo", help).lit(soloed, yellow));
+    let safely = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
+    let all = ui.ctx().format_modifiers(egui::Modifiers::ALT);
+    let help = format!("Solo · {safely}-click keeps the track audible, {all}-click solos all");
+    let press = key(ui, solo_at, Key::new("Solo", &help).lit(soloed, yellow));
     let ink = match (soloed, safe) {
         (true, _) => C::BLACK,
         // Safe tracks wear a faint button.
