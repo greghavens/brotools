@@ -7,6 +7,13 @@ pub fn settle(x: f64) -> f64 {
     if x.abs() < 1e-18 { 0. } else { x }
 }
 
+/// Leave double precision for a stage's output without reaching infinity,
+/// which no recursive stage behind it could recover from.
+#[inline]
+pub fn narrow(x: f64) -> f32 {
+    x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Shape {
     Low,
@@ -93,6 +100,25 @@ impl Section {
     pub fn reset(&mut self) {
         self.z = [[0.; 2]; 2];
     }
+    /// Frames until the response is sixty decibels down, from the slowest pole.
+    pub fn ring(&self) -> f64 {
+        let pole = match self.order {
+            Order::Flat => return 0.,
+            Order::First => (1. - 2. * self.a[0]).abs(),
+            Order::Second => {
+                let product = 2. * (self.a[0] + self.a[2]) - 1.;
+                let half = self.a[0] - self.a[2];
+                let split = half * half - product;
+                if split > 0. {
+                    half.abs() + split.sqrt()
+                } else {
+                    product.max(0.).sqrt()
+                }
+            }
+        };
+        // The margin covers the first frames, where poles add up.
+        4. + 7.6 / -pole.clamp(1e-3, 1. - 1e-9).ln()
+    }
 }
 
 /// 6, 12, 18 or 24 dB per octave Butterworth cut.
@@ -128,6 +154,10 @@ impl Cut {
     }
     pub fn reset(&mut self) {
         self.0.iter_mut().for_each(Section::reset);
+    }
+    /// Frames until the response is sixty decibels down.
+    pub fn ring(&self) -> f64 {
+        self.0.iter().map(Section::ring).sum()
     }
 }
 
