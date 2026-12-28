@@ -20,6 +20,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
+      - run: cargo build --release --locked -p brotools-session-import --example convert
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
