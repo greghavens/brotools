@@ -4,7 +4,7 @@ use brotools_engine::{
     Pan, Result, Send, Session, Side, Take, Track, midi,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -1545,4 +1545,43 @@ fn an_overloaded_master_goes_with_its_members() -> Result<()> {
         b.doc.audition(&b.path, &mut b.pool)?;
     }
     Ok(())
+}
+
+#[test]
+fn clip_groups_across_tracks_are_copied_whole() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.group_clips(&set([2, 3]), 0..1_000, None)?;
+    let starts = |d: &Session| {
+        let one = |t: &Track| (t.name.clone(), t.clips.first().map(|c| c.start));
+        d.tracks.iter().map(one).collect::<BTreeMap<_, _>>()
+    };
+    // Nudging one new clip moves exactly the tracks named here.
+    let moves = |doc: &Session, from: &str, all: &[&str]| -> Result<()> {
+        let mut moved = doc.clone();
+        moved.nudge_clips(&Clips::from([(named(doc, from), 0)]), 7)?;
+        for (name, start) in starts(doc) {
+            let by = if all.contains(&name.as_str()) { 7 } else { 0 };
+            assert_eq!(
+                starts(&moved)[&name],
+                start.map(|s| s + by),
+                "{from}: {name}"
+            );
+        }
+        Ok(())
+    };
+    let mut copied = b.doc.clone();
+    let twice = Duplicate {
+        copies: 2,
+        ..Default::default()
+    };
+    copied.duplicate_tracks(&set([2, 3]), &twice)?;
+    moves(&copied, "Wide", &["Wide", "Two"])?;
+    moves(&copied, "Wide.dup1", &["Wide.dup1", "Two.dup1"])?;
+    moves(&copied, "Two.dup2", &["Wide.dup2", "Two.dup2"])?;
+    let mut split = b.doc.clone();
+    split.split_to_mono(&b.path, &mut b.pool, &set([2, 3]))?;
+    let all = ["Wide.L", "Wide.R", "Two.L", "Two.R"];
+    moves(&split, "Wide.L", &all)?;
+    moves(&split, "Two.R", &all)?;
+    moves(&split, "Two", &["Wide", "Two"])
 }
