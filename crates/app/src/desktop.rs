@@ -2130,7 +2130,7 @@ impl Studio {
                         }
                     }
                     if let Some(live) = &self.tape.live {
-                        live.draw(&p, i, lane, &x);
+                        live.draw(&p, i, lane, x);
                     }
                     if let Some(span) = &self.span
                         && span.tracks().contains(&i)
