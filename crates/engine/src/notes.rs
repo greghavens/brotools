@@ -9,6 +9,13 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 /// The note to replace, if any, and what takes its place, if anything.
 pub type NoteChange = (Option<usize>, Option<NoteEdit>);
 
+/// How a note ends: a note-off, or a note-on without velocity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub off: bool,
+    pub velocity: u8,
+}
+
 /// A stream of values in a track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Controller {
@@ -75,6 +82,25 @@ impl MidiTrack {
         });
         all.collect()
     }
+    /// As `values`, with the event that holds each one.
+    pub fn points(&self, kind: Controller, channel: u8) -> Vec<(usize, u64, u16)> {
+        let all = self.events.iter().enumerate().filter_map(|(at, e)| {
+            let (k, c, value) = Controller::read(e)?;
+            (k == kind && c == channel).then_some((at, e.tick, value))
+        });
+        all.collect()
+    }
+    /// How a note ends, given its last event.
+    pub fn release(&self, off: usize) -> Option<Release> {
+        let event = self.events.get(off).filter(|e| {
+            let note = matches!(e.status >> 4, 8 | 9) && e.data.len() == 2;
+            note && releases(e)
+        })?;
+        Some(Release {
+            off: event.status >> 4 == 8,
+            velocity: event.data[1],
+        })
+    }
 }
 
 fn releases(event: &Event) -> bool {
@@ -89,6 +115,15 @@ impl Session {
     /// Replace, add and remove notes of one track together. Returns where each
     /// written note now begins, in the order it was given.
     pub fn edit_notes(&mut self, track: usize, changes: &[NoteChange]) -> Result<Vec<usize>> {
+        let changes = changes.iter().map(|c| (*c, None));
+        self.edit_released(track, &changes.collect::<Vec<_>>())
+    }
+    /// As `edit_notes`, for notes that bring their own way to end.
+    pub fn edit_released(
+        &mut self,
+        track: usize,
+        changes: &[(NoteChange, Option<Release>)],
+    ) -> Result<Vec<usize>> {
         let score = Score::compile(self)?;
         let notes = score.notes.get(track).ok_or("unknown track")?;
         let midi = self.tracks[track].midi.as_ref().ok_or("not a MIDI track")?;
@@ -98,11 +133,15 @@ impl Session {
         let mut expected: BTreeMap<_, _> = notes.iter().map(|n| (n.on, n.off)).collect();
         // Every event has a number, so that notes can be told apart afterwards.
         let mut touched = std::collections::BTreeSet::new();
+        let mut used = std::collections::BTreeSet::new();
         let mut fresh = Vec::new();
         let mut written = Vec::new();
-        for (n, &(old, new)) in changes.iter().enumerate() {
+        for (n, &((old, new), ends)) in changes.iter().enumerate() {
             let (on, off) = match old {
                 Some(on) => {
+                    if !used.insert(on) {
+                        return Err("one note cannot change twice at once".into());
+                    }
                     let off = expected.remove(&on).flatten();
                     (on, off.ok_or("choose a matched MIDI note")?)
                 }
@@ -120,9 +159,15 @@ impl Session {
             }
             let stop = edit.tick.checked_add(edit.length).ok_or("tick overflow")?;
             // The release keeps its own velocity.
-            let (status, release) = events
-                .get(off)
-                .map_or((0x80, 0), |e| (e.status & 0xf0, e.data[1]));
+            let (status, release) = match ends {
+                Some(r) if r.velocity > 127 || !r.off && r.velocity != 0 => {
+                    return Err("invalid release velocity".into());
+                }
+                Some(r) => (if r.off { 0x80 } else { 0x90 }, r.velocity),
+                None => events
+                    .get(off)
+                    .map_or((0x80, 0), |e| (e.status & 0xf0, e.data[1])),
+            };
             let make = |tick, status: u8, velocity| Event {
                 tick,
                 status: status | edit.channel,
@@ -195,6 +240,34 @@ impl Session {
         let made = points.iter().map(|&(t, v)| kind.write(channel, t, v));
         let made = made.collect();
         self.replace_events(track, own, |events| merge(events, made))
+    }
+
+    /// Move one controller event, or remove it. Others at the same moment stay.
+    pub fn change_point(&mut self, track: usize, at: usize, to: Option<(u64, u16)>) -> Result<()> {
+        let midi = self.tracks.get(track).and_then(|t| t.midi.as_ref());
+        let event = midi.and_then(|m| m.events.get(at));
+        let event = event.ok_or("unknown controller event")?.clone();
+        let (kind, channel, _) = Controller::read(&event).ok_or("not a controller event")?;
+        if to.is_some_and(|t| t.1 > kind.most()) {
+            return Err("controller value out of range".into());
+        }
+        let made = to.map(|(tick, value)| kind.write(channel, tick, value));
+        let mut next = self.clone();
+        let midi = next.tracks[track].midi.as_mut().ok_or("not a MIDI track")?;
+        let events = Arc::make_mut(&mut midi.events);
+        match made {
+            Some(new) if new.tick == event.tick => events[at] = new,
+            made => {
+                events.remove(at);
+                let mut end = events.pop().ok_or("missing end of track")?;
+                merge(events, made.into_iter().collect());
+                end.tick = end.tick.max(events.last().map_or(0, |e| e.tick));
+                events.push(end);
+            }
+        }
+        Score::compile(&next)?;
+        *self = next;
+        Ok(())
     }
 
     /// Remove pressure, controllers, programs and bends in a range.
@@ -367,6 +440,8 @@ mod tests {
         assert!(doc.edit_notes(0, &inside).is_err());
         let twice = [(Some(on[0]), None), (Some(on[0]), None)];
         assert!(doc.edit_notes(0, &twice).is_err());
+        let both = [60, 64].map(|k| (Some(on[0]), Some(note(k, 0, 480))));
+        assert!(doc.edit_notes(0, &both).is_err());
         assert!(doc.edit_notes(0, &[(None, None)]).is_err());
         assert!(doc.edit_notes(1, &[]).is_err());
         assert!(
@@ -377,6 +452,49 @@ mod tests {
             doc.set_controller(0, Controller::Number(1), 0, 0..10, &[(1, 128)])
                 .is_err()
         );
+        assert_eq!(doc, before);
+    }
+    #[test]
+    fn a_note_can_bring_its_own_release() {
+        let mut doc = session();
+        for (tick, off, velocity) in [(0, true, 75), (480, false, 0)] {
+            let ends = Some(Release { off, velocity });
+            let new = (None, Some(note(60, tick, 240)));
+            let on = doc.edit_released(0, &[(new, ends)]).unwrap();
+            let score = Score::compile(&doc).unwrap();
+            let midi = doc.tracks[0].midi.as_ref().unwrap();
+            let n = score.notes[0].iter().find(|n| n.on == on[0]).unwrap();
+            assert_eq!(midi.release(n.off.unwrap()), ends);
+            assert_eq!(midi.release(n.on), None);
+        }
+        let wrong = Some(Release {
+            off: false,
+            velocity: 9,
+        });
+        let new = (None, Some(note(60, 960, 240)));
+        assert!(doc.edit_released(0, &[(new, wrong)]).is_err());
+    }
+    #[test]
+    fn one_point_changes_beside_others_at_its_moment() {
+        let mut doc = session();
+        let wheel = Controller::Number(1);
+        let all = [(100, 10), (100, 20), (300, 30)];
+        doc.set_controller(0, wheel, 0, 0..1_000, &all).unwrap();
+        let points = |d: &Session| d.tracks[0].midi.as_ref().unwrap().points(wheel, 0);
+        let values = |d: &Session| {
+            let all = points(d).into_iter().map(|p| (p.1, p.2));
+            all.collect::<Vec<_>>()
+        };
+        let first = points(&doc)[0].0;
+        doc.change_point(0, first, Some((100, 99))).unwrap();
+        assert_eq!(values(&doc), [(100, 99), (100, 20), (300, 30)]);
+        doc.change_point(0, first + 1, Some((200, 21))).unwrap();
+        assert_eq!(values(&doc), [(100, 99), (200, 21), (300, 30)]);
+        doc.change_point(0, first, None).unwrap();
+        assert_eq!(values(&doc), [(200, 21), (300, 30)]);
+        let before = doc.clone();
+        assert!(doc.change_point(0, first, Some((0, 128))).is_err());
+        assert!(doc.change_point(0, 999, None).is_err());
         assert_eq!(doc, before);
     }
     #[test]
