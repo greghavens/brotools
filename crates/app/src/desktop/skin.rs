@@ -16,6 +16,8 @@ pub(super) const NUMBER: C = C::from_rgb(56, 209, 119);
 pub(super) const NUMBER_DIM: C = C::from_rgb(30, 119, 67);
 pub(super) const PICKED: C = C::from_rgb(30, 110, 153);
 pub(super) const LIST: C = C::from_rgb(57, 57, 57);
+/// A bypassed effect.
+pub(super) const ORANGE: C = C::from_rgb(206, 116, 32);
 pub(super) const RED: C = C::from_rgb(254, 51, 51);
 
 /// How a button reads: what it does, whether it is lit, and in which colour.
