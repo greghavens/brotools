@@ -1,8 +1,11 @@
-Copyright holders of crates that state neither a notice nor an author. Reviewed by
-hand, one line for each name and version.
-Source for objc2: LICENSE-MIT.txt in https://github.com/madsmtm/objc2.
-Source for winnow: COPYRIGHT in https://github.com/winnow-rs/winnow at v1.0.5.
-objc2-app-kit 0.2.2: Copyright (c) Mads Marquart
-objc2-foundation 0.2.2: Copyright (c) Mads Marquart
-objc2-foundation 0.3.2: Copyright (c) Mads Marquart
-winnow 1.0.5: Copyright (c) the winnow contributors, and Geal and other nom contributors
+Copyright holders of crates that state no author. Reviewed by hand, one line for
+each name and version. Sources: the license files in each crate, and for objc2 and
+winnow LICENSE-MIT.txt in https://github.com/madsmtm/objc2 and COPYRIGHT in
+https://github.com/winnow-rs/winnow at v1.0.5.
+byteorder-lite 0.1.0: Andrew Gallant
+dpi 0.1.2: the winit contributors, and the holders listed in the license files above
+objc2-app-kit 0.2.2: Mads Marquart
+objc2-foundation 0.2.2: Mads Marquart
+objc2-foundation 0.3.2: Mads Marquart
+quick-xml 0.41.0: Johann Tuffe
+winnow 1.0.5: the winnow contributors, and Geal and other nom contributors
