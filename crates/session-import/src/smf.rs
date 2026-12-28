@@ -118,6 +118,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
             .map(|e| String::from_utf8_lossy(&e.data).into_owned())
             .unwrap_or_else(|| format!("MIDI {i}"));
         doc.tracks.push(Track {
+            frozen: None,
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
