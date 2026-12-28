@@ -438,4 +438,7 @@ impl Process for Strip {
         self.gate.reset();
         self.comp.reset();
     }
+    fn tail(&self) -> f64 {
+        if self.on[0] { self.eq.tail() } else { 0. }
+    }
 }
