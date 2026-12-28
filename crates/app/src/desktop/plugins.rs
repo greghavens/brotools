@@ -13,6 +13,17 @@ pub(super) struct Rack {
     source: usize,
 }
 impl Rack {
+    fn listen(&mut self, live: Option<&brotools_engine::plugins::Live>) {
+        let fresh = live.map_or(0., |l| l.take_reduction());
+        let source = live.map_or(0, |l| std::ptr::from_ref(l) as usize);
+        if source == self.source {
+            self.meter = fresh.min(self.meter * 0.9);
+        } else {
+            // What this slot collected while nobody watched is old news.
+            self.source = source;
+            self.meter = 0.;
+        }
+    }
     pub(super) fn track(&self) -> usize {
         self.track
     }
@@ -84,19 +95,7 @@ impl Studio {
         let title = format!("Inserts · {}", track.name);
         let mut inserts = track.inserts.clone();
         rack.slot = rack.slot.min(inserts.len().saturating_sub(1));
-        let live = self
-            .playback
-            .as_ref()
-            .and_then(|p| p.inserts.get(rack.track)?.get(rack.slot)?.as_ref());
-        let fresh = live.map_or(0., |live| live.take_reduction());
-        let source = live.map_or(0, |live| std::sync::Arc::as_ptr(live) as usize);
-        if source == rack.source {
-            rack.meter = fresh.min(rack.meter * 0.9);
-        } else {
-            // What this slot collected while nobody watched is old news.
-            rack.source = source;
-            rack.meter = 0.;
-        }
+        let playback = self.playback.as_ref();
         let mut open = true;
         let mut change = None;
         egui::Window::new(title)
@@ -111,6 +110,9 @@ impl Studio {
                         ui.set_width(190.);
                         chain(ui, &mut inserts, &mut rack.slot, &mut change);
                     });
+                    // Selecting an insert above already decides whose meter shows.
+                    let lane = playback.and_then(|p| p.inserts.get(rack.track));
+                    rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
                     ui.separator();
                     ui.vertical(|ui| {
                         let slot = rack.slot;
