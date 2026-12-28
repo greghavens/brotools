@@ -4,7 +4,7 @@ use super::{
     filter::{Cut, Line, Section, Shape, db, gain, narrow, pole, settle},
 };
 
-fn peak(f: Frame) -> f64 {
+pub(super) fn peak(f: Frame) -> f64 {
     f64::from(f[0].abs().max(f[1].abs()))
 }
 
@@ -54,12 +54,12 @@ impl Key {
 }
 
 /// Envelopes in decibels stop once the remainder is inaudible.
-fn rest(x: f64) -> f64 {
+pub(super) fn rest(x: f64) -> f64 {
     if x.abs() < 1e-7 { 0. } else { x }
 }
 
 /// Decibels of gain change above the threshold for a given knee width.
-fn over(level: f64, threshold: f64, slope: f64, knee: f64) -> f64 {
+pub(super) fn over(level: f64, threshold: f64, slope: f64, knee: f64) -> f64 {
     let x = level - threshold;
     if x <= -knee / 2. {
         0.
