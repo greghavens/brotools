@@ -1,8 +1,11 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
-use crate::{Names, Pair, Port, Ports, wire::messages};
-use midir::{Ignore, MidiIO, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+use crate::{Names, Pair, Port, Ports, identity::Identity, wire::messages};
+use midir::{
+    Ignore, MidiIO, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput,
+    MidiOutputConnection, MidiOutputPort,
+};
 use std::sync::{
-    Arc,
+    Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
 };
@@ -13,7 +16,10 @@ const CLIENT: &str = "Bro Tools surface";
 
 /// The MIDI ports of this computer.
 #[derive(Default)]
-pub struct Midi;
+pub struct Midi {
+    /// Inputs and outputs. Open ports keep watch on them.
+    known: Arc<Mutex<(Identity, Identity)>>,
+}
 
 fn input() -> Result<MidiInput, String> {
     let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
@@ -39,10 +45,9 @@ fn stable(name: &str) -> &str {
         _ => name,
     }
 }
-/// Ports by name, without our own. Identical devices are numbered in the
-/// order the system lists them.
-fn list<T: MidiIO>(io: &T) -> Vec<(String, T::Port)> {
-    let mut found: Vec<(String, T::Port)> = vec![];
+/// Ports with their stable names, without our own.
+fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> (Vec<(String, String)>, Vec<T::Port>) {
+    let mut found = (vec![], vec![]);
     for port in io.ports() {
         // A port that vanishes while being listed has no name any more.
         let Ok(name) = io.port_name(&port) else {
@@ -51,54 +56,56 @@ fn list<T: MidiIO>(io: &T) -> Vec<(String, T::Port)> {
         if name.starts_with(CLIENT) {
             continue;
         }
-        found.push((unique(stable(&name), found.iter().map(|f| &*f.0)), port));
+        found.0.push((stable(&name).to_owned(), id(&port)));
+        found.1.push(port);
     }
     found
 }
-fn unique<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
-    let free = |n: &String| taken.clone().all(|t| t != n);
-    let mut names = (2..).map(|n| format!("{name} #{n}"));
-    Some(name.to_owned())
-        .filter(free)
-        .unwrap_or_else(|| names.find(free).unwrap_or_default())
-}
-fn find<T: MidiIO>(io: &T, name: &str) -> Result<T::Port, String> {
-    let found = list(io).into_iter().find(|(n, _)| n == name);
-    found
-        .map(|(_, port)| port)
-        .ok_or_else(|| format!("{name} is not connected"))
-}
 
 impl Ports for Midi {
+    fn expect(&mut self, pairs: &[Pair]) {
+        *lock(&self.known) = (
+            Identity::new(pairs.iter().map(|p| &*p.input)),
+            Identity::new(pairs.iter().map(|p| &*p.output)),
+        );
+    }
     fn names(&mut self) -> Result<Names, String> {
-        fn names<T: MidiIO>(io: &T) -> Vec<String> {
-            list(io).into_iter().map(|(name, _)| name).collect()
-        }
+        let known = lock(&self.known);
         Ok(Names {
-            inputs: names(&input()?),
-            outputs: names(&output()?),
+            inputs: known.0.names(&list(&input()?, MidiInputPort::id).0),
+            outputs: known.1.names(&list(&output()?, MidiOutputPort::id).0),
         })
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
         let (from, to) = (input()?, output()?);
-        let source = find(&from, &pair.input)?;
-        let sink = find(&to, &pair.output)?;
+        let (sources, sinks) = (
+            list(&from, MidiInputPort::id),
+            list(&to, MidiOutputPort::id),
+        );
+        let mut known = lock(&self.known);
+        let source = &sources.1[known.0.find(&pair.input, &sources.0)?];
+        let sink = &sinks.1[known.1.find(&pair.output, &sinks.0)?];
         let ids = (source.id(), sink.id());
         let (sender, received) = sync_channel(WAITING);
         let full = Arc::new(AtomicBool::new(false));
         let gate = (sender, full.clone());
         let input = from
-            .connect(&source, "in", arrive, gate)
+            .connect(source, "in", arrive, gate)
             .map_err(|e| e.to_string())?;
-        let output = to.connect(&sink, "out").map_err(|e| e.to_string())?;
+        let output = to.connect(sink, "out").map_err(|e| e.to_string())?;
         Ok(Box::new(Open {
             _input: input,
             output,
             received,
             full,
             ids,
+            known: self.known.clone(),
         }))
     }
+}
+
+fn lock<T>(known: &Mutex<T>) -> MutexGuard<'_, T> {
+    known.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 type Gate = (SyncSender<Vec<u8>>, Arc<AtomicBool>);
@@ -115,6 +122,7 @@ struct Open {
     received: Receiver<Vec<u8>>,
     full: Arc<AtomicBool>,
     ids: (String, String),
+    known: Arc<Mutex<(Identity, Identity)>>,
 }
 impl Port for Open {
     fn read(&mut self, into: &mut Vec<u8>) -> Result<(), String> {
@@ -135,8 +143,13 @@ impl Port for Open {
     }
     fn check(&mut self) -> Result<(), String> {
         // midir reports no removals, so ask for the same port again.
-        let gone = input()?.find_port_by_id(&self.ids.0).is_none()
-            || output()?.find_port_by_id(&self.ids.1).is_none();
+        let sources = list(&input()?, MidiInputPort::id).0;
+        let sinks = list(&output()?, MidiOutputPort::id).0;
+        let mut known = lock(&self.known);
+        known.0.observe(&sources);
+        known.1.observe(&sinks);
+        let gone = !sources.iter().any(|(_, id)| *id == self.ids.0)
+            || !sinks.iter().any(|(_, id)| *id == self.ids.1);
         if gone {
             return Err("the unit was disconnected".into());
         }
@@ -155,8 +168,5 @@ mod tests {
         }
         assert_eq!(stable("nanoKONTROL 2"), "nanoKONTROL 2");
         assert_eq!(stable("Desk 1:a"), "Desk 1:a");
-        let taken = ["Unit", "Unit #2"];
-        assert_eq!(unique("Unit", taken.into_iter()), "Unit #3");
-        assert_eq!(unique("Other", taken.into_iter()), "Other");
     }
 }

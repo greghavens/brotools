@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Every button outside the channel strips, named for what it does. Mackie
-/// Control and HUI units each have some of these.
+/// Every button outside the channel strips, named for what it does. Each
+/// protocol has some of these.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Button {
@@ -14,6 +14,7 @@ pub enum Button {
     Rewind,
     Forward,
     Loop,
+    LoopRecord,
     ToStart,
     ToEnd,
     Online,
@@ -59,6 +60,7 @@ pub enum Button {
     AssignPan,
     AssignPlugin,
     AssignEq,
+    AssignDynamics,
     AssignInstrument,
     AssignOutput,
     AssignInput,

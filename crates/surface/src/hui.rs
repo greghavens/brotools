@@ -210,7 +210,26 @@ impl Hui {
                 }
                 return;
             }
-            Message::Short(0xb0, control, value) => (control, value),
+            Message::Cut(0xb0, first @ (None | Some(0x0f | 0x2f))) => {
+                match (first, self.zone) {
+                    (Some(0x2f), Some(zone)) if zone < FIRST_ZONE => {
+                        io.inputs.push(Input::Doubt(usize::from(zone)));
+                    }
+                    (Some(0x2f), Some(zone)) => {
+                        let buttons = ZONES.get(usize::from(zone - FIRST_ZONE));
+                        let buttons = buttons.into_iter().flatten();
+                        io.inputs.extend(buttons.map(|b| Input::Button(*b, false)));
+                    }
+                    // The next port may belong to a zone that was lost.
+                    _ => {
+                        self.zone = None;
+                        io.inputs.push(Input::DoubtAll);
+                    }
+                }
+                return;
+            }
+            // Without a reply there is no end to a hold either.
+            Message::Short(0xb0, control, value) if self.up => (control, value),
             _ => return,
         };
         let input = match control {
@@ -279,7 +298,7 @@ impl Codec for Hui {
     fn ready(&self) -> bool {
         self.up
     }
-    fn draw(&self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
+    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
         let mut light = |sent: &mut Sent, zone: u8, port: u8, on: bool| {
             let port_on = port | if on { 0x40 } else { 0 };
             let bytes = [0xb0, 0x0c, zone, 0xb0, 0x2c, port_on];
