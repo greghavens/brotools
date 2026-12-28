@@ -1528,3 +1528,23 @@ fn any_sequence_of_edits_keeps_the_session_whole() -> Result<()> {
     assert!(done > 600, "{done}");
     Ok(())
 }
+#[test]
+fn every_pass_of_a_loop_copies_the_clip_as_it_was() -> Result<()> {
+    for fade in [None, Some((10, FadeShape::Linear))] {
+        let mut b = bench(48_000, &[(100, 20, 50)])?;
+        let one = at(&[0]);
+        let source = b.doc.tracks[0].clips[0].clone();
+        b.doc.loop_clips(&one, LoopTo::Count(3), fade)?;
+        for track in &b.doc.tracks[..2] {
+            assert!(track.clips.iter().all(|c| c.props.groups.len() == 1));
+            // Nothing follows the last pass, so it does not fade out.
+            let last = track.clips.iter().max_by_key(|c| c.start).unwrap();
+            assert_eq!(last.fades.map_or(0, |f| f.fade_out), 0);
+        }
+        b.doc.unloop_clips(&one, Unloop::Flatten)?;
+        let clips = &b.doc.tracks[0].clips;
+        assert!(clips.iter().all(|c| c.props == source.props));
+        assert_eq!(clips.len(), 3);
+    }
+    Ok(())
+}
