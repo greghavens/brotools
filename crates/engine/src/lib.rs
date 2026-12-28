@@ -766,6 +766,8 @@ impl Player {
     }
     /// The whole session, including delay and reverb tails after its end.
     pub fn bounce(mut self, path: &Path) -> Result<()> {
+        // Settle live controls first, since they decide how long tails last.
+        self.silence();
         let end = self.end + self.tail();
         self.write(path, 0..end)
     }
