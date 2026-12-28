@@ -147,7 +147,11 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     let y = |v: f32| inner.bottom() - inner.height() * v / most;
     let value = |y: f32| ((inner.bottom() - y) / inner.height() * most).clamp(0., most);
     p.hline(field.x_range(), y(most / 2.), (1., C::from_gray(44)));
-    if let Some(span) = &sight.hand.span {
+    let chosen = match lane.what {
+        What::Velocity => sight.hand.span.clone(),
+        What::Values(track, ..) => sight.hand.time_on(track).cloned(),
+    };
+    if let Some(span) = &chosen {
         let across = (sight.x)(span.start)..=(sight.x)(span.end);
         let place = Rect::from_x_y_ranges(across, field.y_range());
         p.rect_filled(place, 0., C::from_white_alpha(40));
@@ -327,7 +331,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
                 }
             }
             (Way::Scale, What::Values(..)) => {
-                let range = sight.hand.span.clone().unwrap_or_else(|| {
+                let range = chosen.clone().unwrap_or_else(|| {
                     // Without a selection, the step under the mouse.
                     let at = pull.path[0].0;
                     let n = points.partition_point(|p| p.1 <= at);
@@ -408,7 +412,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
                 if at.x >= field.left() {
                     p.hline(from.x..=at.x, from.y, line);
                     p.vline(at.x, from.y.min(at.y)..=from.y.max(at.y), line);
-                    let on = sight.hand.span.as_ref().is_some_and(|s| s.contains(&tick));
+                    let on = chosen.as_ref().is_some_and(|s| s.contains(&tick));
                     if !dense {
                         p.circle_filled(at, 2.5, if on { C::WHITE } else { color });
                     }
