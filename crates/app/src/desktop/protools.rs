@@ -503,6 +503,35 @@ mod tests {
     }
 
     #[test]
+    fn closing_asks_about_unsaved_edits_and_open_questions() -> Result<()> {
+        let mut song = song()?;
+        let studio = &mut song.studio;
+        let ctx = egui::Context::default();
+        let close = |studio: &mut Studio| {
+            let mut input = egui::RawInput::default();
+            let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            root.events.push(egui::ViewportEvent::Close);
+            let out = ctx.run(input, |ctx| studio.closing(ctx));
+            let stays = out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose);
+            stays && std::mem::take(&mut studio.confirm_close)
+        };
+        assert!(!close(studio));
+        studio.run(Action::Move(0, 0, 3000))?;
+        assert!(close(studio));
+        studio.run(Action::Save(false))?;
+        assert!(!close(studio) && !studio.taken());
+        lose(studio)?;
+        studio.run(Action::Save(false))?;
+        assert!(studio.taken() && close(studio));
+        // What the file does not have is still unsaved.
+        studio.save_without()?;
+        assert!(!studio.taken() && close(studio));
+        Ok(())
+    }
+
+    #[test]
     fn a_recovered_session_keeps_the_exact_saved_level() -> Result<()> {
         let mut song = song()?;
         let studio = &mut song.studio;
