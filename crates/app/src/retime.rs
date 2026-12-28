@@ -23,11 +23,12 @@ impl Warp {
     pub fn plausible(&self) -> bool {
         (self.step - 1.).abs() < 0.002
     }
-    /// Captured frames needed for `span` frames after `lead`.
-    pub fn needed(&self, span: u64) -> f64 {
-        self.origin + span as f64 * self.step + (TAPS / 2) as f64
+    /// Captured frames read for `span` frames after `lead`.
+    pub fn needed(&self, span: u64) -> u64 {
+        let last = self.origin + (span as f64 - 1.) * self.step;
+        (last.floor() + (TAPS / 2 + 1) as f64) as u64
     }
-    fn length(&self, total: u64) -> u64 {
+    pub fn length(&self, total: u64) -> u64 {
         let last = (total as f64 - 1. - self.origin) / self.step + self.lead as f64;
         (last.floor() + 1.).max(0.) as u64
     }
@@ -110,6 +111,39 @@ pub fn retime(path: &Path, file: &std::fs::File, warp: Warp) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn needed_frames_end_at_the_last_one_read() -> Result<()> {
+        let warp = Warp {
+            origin: 796.796,
+            lead: 797,
+            step: 1.001,
+        };
+        let read = warp.needed(1000);
+        assert_eq!(read, 1796 + 33);
+        // Only a change before that end can reach the last frame.
+        let last = |changed: u64| -> Result<f32> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("raw.wav");
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut wav = hound::WavWriter::create(&path, spec)?;
+            for i in 0..3000 {
+                wav.write_sample(if i >= changed { 1e6f32 } else { 0. })?;
+            }
+            wav.finalize()?;
+            let file = tempfile::NamedTempFile::new_in(dir.path())?;
+            retime(&path, file.as_file(), warp)?;
+            let mut wav = hound::WavReader::open(file.path())?;
+            Ok(wav.samples::<f32>().nth(797 + 999).unwrap()?)
+        };
+        assert_eq!(last(read)?, 0.);
+        assert!(last(read - 1)? != 0.);
+        Ok(())
+    }
     #[test]
     fn a_fast_converter_is_brought_back_to_the_playback_clock() -> Result<()> {
         for ppm in [-300., 100., 1500.] {
