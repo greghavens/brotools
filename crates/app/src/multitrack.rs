@@ -126,6 +126,7 @@ impl Shared {
     /// Follow the clock from the writer thread.
     fn bound(&self) {
         let Some(clock) = &self.clock else { return };
+        clock.follow();
         if clock.cut(self.passes.map_or(u64::MAX, Passes::total)) {
             self.failed.store(true, Release);
         }
