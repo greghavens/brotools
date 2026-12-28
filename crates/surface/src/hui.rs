@@ -210,10 +210,22 @@ impl Hui {
                 }
                 return;
             }
-            Message::Cut(0xb0, None | Some(0x0f | 0x2f)) => {
-                // The zone may be the part that was lost.
-                self.zone = None;
-                io.inputs.push(Input::DoubtAll);
+            Message::Cut(0xb0, first @ (None | Some(0x0f | 0x2f))) => {
+                match (first, self.zone) {
+                    (Some(0x2f), Some(zone)) if zone < FIRST_ZONE => {
+                        io.inputs.push(Input::Doubt(usize::from(zone)));
+                    }
+                    (Some(0x2f), Some(zone)) => {
+                        let buttons = ZONES.get(usize::from(zone - FIRST_ZONE));
+                        let buttons = buttons.into_iter().flatten();
+                        io.inputs.extend(buttons.map(|b| Input::Button(*b, false)));
+                    }
+                    // The next port may belong to a zone that was lost.
+                    _ => {
+                        self.zone = None;
+                        io.inputs.push(Input::DoubtAll);
+                    }
+                }
                 return;
             }
             // Without a reply there is no end to a hold either.
