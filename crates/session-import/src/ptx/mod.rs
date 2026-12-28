@@ -4,6 +4,7 @@ mod container;
 mod desk;
 mod document;
 mod mixer;
+pub(crate) mod original;
 mod save;
 mod settings;
 #[cfg(test)]
@@ -236,7 +237,7 @@ pub(super) fn is_document(path: &Path) -> bool {
     })
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -944,12 +945,12 @@ use save::{Homes, Origin};
 
 /// Read a session against its original recordings without writing anything.
 pub(super) fn open(
-    input: &Path,
+    raw: &[u8],
     folder: &Path,
     chosen: bool,
     project: &Path,
 ) -> Result<(Session, Vec<String>)> {
-    let doc = Document::decode(&read(input)?)?;
+    let doc = Document::decode(raw)?;
     let Assembled {
         mut session,
         warnings,
@@ -969,21 +970,48 @@ pub(super) fn save(
     chosen: bool,
     project: &Path,
     now: &Session,
-) -> Result<(Vec<u8>, Vec<String>)> {
+) -> Result<original::Rewritten> {
     let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
         let doc = Document::decode(raw)?;
-        let mut out = assemble(&doc, folder, chosen, Place::Keep(project))?;
-        out.session.bind_media(project)?;
+        let out = assemble(&doc, folder, chosen, Place::Keep(project))?;
         Ok((doc, out))
     };
-    let (doc, before) = read(raw)?;
+    let (doc, mut before) = read(raw)?;
+    before.session.bind_media(project)?;
     // The document keeps the sides of a stereo track apart.
     let now = &now.part_sides(&before.session);
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
     let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
-    let (_, after) = read(&bytes)?;
-    Ok((bytes, save::unwritten(now, &after.session)))
+    let mut reopened = read(&bytes)?.1.session;
+    recognize(&mut reopened, &before.session, project)?;
+    let missing = save::unwritten(now, &reopened);
+    reopened.join_sides();
+    Ok(original::Rewritten {
+        bytes,
+        missing,
+        reopened,
+    })
+}
+/// Gives recordings the identities that were just found for the same files.
+fn recognize(session: &mut Session, known: &Session, project: &Path) -> Result<()> {
+    let clips = known.tracks.iter().flat_map(|t| &t.clips);
+    let files = clips.flat_map(|c| c.files());
+    let files = files.collect::<HashMap<_, _>>();
+    let mut all = true;
+    let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    for (media, sha256) in clips.flat_map(|c| c.files_mut()) {
+        *sha256 = files
+            .get(media.as_path())
+            .copied()
+            .flatten()
+            .map(Into::into);
+        all &= sha256.is_some();
+    }
+    if !all {
+        session.bind_media(project)?;
+    }
+    Ok(())
 }
 
 pub(super) fn import(input: &Path, folder: &Path, root: &Path) -> Result<Session> {
