@@ -214,7 +214,7 @@ impl Studio {
             Ask::Every(size) => {
                 self.heights = (0..doc.tracks.len()).map(|n| (n, size)).collect();
             }
-            Ask::Pick => self.paste_target = Some(i),
+            Ask::Pick => self.pick(i),
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
             Ask::Routes => self.open_routes(),

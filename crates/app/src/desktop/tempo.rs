@@ -9,8 +9,12 @@ pub(super) struct Editor {
 
 impl Studio {
     pub(super) fn open_tempo(&mut self) {
-        let Ok(tick) = self.score.tick_at_frame(self.cursor) else {
-            return;
+        let tick = match self.score.tick_at_frame(self.cursor) {
+            Ok(tick) => tick,
+            Err(e) => {
+                self.status = format!("Error · {e}");
+                return;
+            }
         };
         self.tempo = Some(Editor {
             tick,

@@ -321,7 +321,7 @@ fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
     let mut pool = brotools_engine::MediaPool::default();
     let mut a = before.audition(&project, &mut pool).unwrap();
     let mut b = now.audition(&project, &mut pool).unwrap();
-    let mut worst = 0f32;
+    let (mut worst, mut loudest) = (0f32, 0f32);
     for part in 1..8 {
         let mut out = [vec![[0f32; 2]; 48_000], vec![[0f32; 2]; 48_000]];
         for (p, out) in [&mut a, &mut b].into_iter().zip(&mut out) {
@@ -331,10 +331,11 @@ fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
         }
         for (a, b) in out[0].iter().flatten().zip(out[1].iter().flatten()) {
             worst = worst.max((a - b).abs());
+            loudest = loudest.max(a.abs());
         }
     }
-    println!("largest difference {worst:e}");
-    assert!(worst < 1e-4);
+    println!("largest difference {worst:e} at peaks of {loudest}");
+    assert!(worst < 1e-4 && loudest > 0.01);
 }
 
 /// Moves every resting fader and turns the mutes around.
