@@ -1,5 +1,6 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod automation;
+mod board;
 mod clip_view;
 mod clipboard;
 mod curves;
@@ -11,6 +12,7 @@ mod edit_menus;
 mod edits;
 mod faces;
 mod floats;
+mod groups;
 mod icons;
 mod locations;
 mod media;
@@ -225,6 +227,7 @@ struct Studio {
     mix_before: Option<Session>,
     rack: plugins::Racks,
     editing: edits::Editing,
+    board: board::Board,
 }
 struct ClipEdit {
     original_bounds: (u64, u64),
@@ -484,6 +487,7 @@ impl Studio {
         self.span = None;
         self.selection = self.selection.filter(|s| s.0 == track);
         self.paste_target = Some(track);
+        self.board.pick(track);
     }
     /// Choose one clip in place of any selected time.
     fn pick_clip(&mut self, track: usize, clip: usize) {
@@ -498,15 +502,21 @@ impl Studio {
     fn mix(&mut self) {
         let mut current = true;
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
-            for (i, t) in doc.tracks.iter().enumerate() {
-                let mut level = t.clone();
-                level.mute |= self.solo.hides(i, t);
-                current &= play.mixer.set(i, &level);
+            // As they play: under their VCA masters and folders.
+            match doc.heard() {
+                Ok(heard) => {
+                    for (i, t) in heard.tracks.iter().enumerate() {
+                        let mut level = t.clone();
+                        level.mute |= self.solo.hides(i, &doc.tracks[i]);
+                        current &= play.mixer.set(i, &level);
+                    }
+                }
+                Err(_) => current = false,
             }
         }
         if !current {
             // The strip changed its kind of pan. Prepare again on the next play.
-            self.end_playback("Stopped to change the pan");
+            self.end_playback("Stopped to change the mix");
         }
     }
     fn travel(&mut self, done: usize) -> Result<()> {
@@ -572,6 +582,7 @@ impl Studio {
             // Lights and heights belong to tracks that may have moved.
             self.meters.clear();
             self.heights.clear();
+            self.board.forget();
         }
         let kept = |d: &Session| edits::same_tracks(d, &doc);
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
@@ -911,7 +922,7 @@ impl Studio {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
                 let mut next = before.clone();
-                let tracks = next.linked(span.tracks());
+                let tracks = board::reach(&next, span.tracks());
                 let clear = matches!(a, Action::ClearRange);
                 let close = self.mode == tools::Mode::Shuffle;
                 let changed = edits::permit(self.allowed(), &mut next, |doc| match clear {
@@ -934,8 +945,9 @@ impl Studio {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
                 let range = span.range();
-                let audio = clipboard::Audio::range(doc, span.tracks(), range.clone())?;
-                let upper = doc.linked(span.tracks()).first().copied();
+                let tracks = board::reach(doc, span.tracks());
+                let upper = tracks.first().copied();
+                let audio = clipboard::Audio::range(doc, tracks, range.clone())?;
                 if cut {
                     self.run(Action::ClearRange)?;
                     self.span = None;
@@ -948,8 +960,10 @@ impl Studio {
             Action::Copy(cut) => {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
                 let (i, j) = self.selection.ok_or("choose a clip")?;
-                let grouped = !doc.tracks[i].clips[j].props.groups.is_empty();
                 let area = self.area()?;
+                let own = clip_members(doc, i, j)?.len();
+                let grouped =
+                    !doc.tracks[i].clips[j].props.groups.is_empty() || area.clips.len() > own;
                 let at = area.range.start;
                 let (audio, i) = if grouped {
                     let first = *area.tracks.first().ok_or("choose a clip")?;
@@ -980,7 +994,7 @@ impl Studio {
                 // A selected range is where the audio goes.
                 // Instruments and auxiliaries above it hold no audio.
                 let upper = |span: &tools::Span| {
-                    let audio = before.linked(span.tracks());
+                    let audio = board::reach(&before, span.tracks());
                     audio.first().map_or(*span.tracks().start(), |i| *i)
                 };
                 let goal = match &self.span {
@@ -1159,7 +1173,7 @@ impl Studio {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input() {
-            if self.edit_shortcuts(ctx) {
+            if self.track_shortcuts(ctx) || self.edit_shortcuts(ctx) {
                 return;
             }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
@@ -1430,6 +1444,11 @@ impl Studio {
         }
     }
     fn timeline(&mut self, ui: &mut egui::Ui) {
+        let picks = self.chosen();
+        let chosen_clips = match self.selection {
+            Some(_) if !self.ranged() => self.area().map(|a| a.clips).unwrap_or_default(),
+            one => one.into_iter().collect(),
+        };
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -1718,7 +1737,15 @@ impl Studio {
         let mut zoom_to = None;
         let mut spot = None;
         let (pointer, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
-        let chosen_clips = clip_view::chosen(doc, self.selection);
+        let marked = match self.span.as_ref().filter(|s| !s.range().is_empty()) {
+            Some(span) => {
+                let own = span.tracks().filter(|&i| board::seen(doc, i));
+                doc.edit_tracks(&own.collect())
+            }
+            None => Default::default(),
+        };
+        let folders = board::Folders::new(doc);
+        let mut rows = Vec::new();
         let mut under = None;
         let mut asked = None;
         let buses = doc
@@ -1740,8 +1767,9 @@ impl Studio {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                for i in 0..doc.tracks.len() {
+                for i in (0..doc.tracks.len()).filter(|&i| board::seen(doc, i)) {
                     let color = tracks::color(doc, i);
+                    let silent = doc.is_muted(i) || !doc.is_active(i);
                     let high = self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
                     let (row, _) =
                         ui.allocate_exact_size(vec2(width + head, high), egui::Sense::hover());
@@ -1752,6 +1780,7 @@ impl Studio {
                     if !ui.is_rect_visible(row) {
                         continue;
                     }
+                    rows.push((i, row));
                     let lane = Rect::from_min_max(pos2(left, row.top()), row.max);
                     let p = ui.painter_at(lane);
                     p.rect_filled(lane, 0., C::from_gray(24));
@@ -1774,7 +1803,10 @@ impl Studio {
                         show: &self.show,
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, &doc.tracks[i]),
-                        picked: self.paste_target == Some(i),
+                        picked: picks.contains(&i),
+                        doc,
+                        track: i,
+                        folders: &folders,
                         color,
                         buses: &buses,
                         level: self
@@ -1786,7 +1818,7 @@ impl Studio {
                     };
                     let ask = ui
                         .push_id(("track", i), |ui| {
-                            tracks::header(ui, header, &doc.tracks[i], &look)
+                            tracks::header(ui, header, &groups::shown(doc, i), &look)
                         })
                         .inner;
                     // The lower edge of the header changes the height.
@@ -1826,7 +1858,7 @@ impl Studio {
                         let low = notes.iter().map(|n| n.key).min().unwrap_or(48);
                         let high = notes.iter().map(|n| n.key).max().unwrap_or(72);
                         let dy = ((row.height() - 12.) / f32::from(high - low + 1)).min(10.);
-                        let quiet = track.mute || self.solo.hides(i, track);
+                        let quiet = silent || self.solo.hides(i, track);
                         let ink = if quiet { C::from_gray(119) } else { color };
                         for n in notes {
                             let box_ = Rect::from_min_max(
@@ -1866,6 +1898,9 @@ impl Studio {
                                 DIM,
                             );
                         }
+                    }
+                    if track.props.folder.is_some() {
+                        board::overview(&p, doc, i, lane, x);
                     }
                     let place = |clip: &brotools_engine::Clip| {
                         let x1 = x(clip.start);
@@ -1952,7 +1987,7 @@ impl Studio {
                         if !rect.is_positive() {
                             continue;
                         }
-                        let muted = clip.muted || track.mute || self.solo.hides(i, track);
+                        let muted = clip.muted || silent || self.solo.hides(i, track);
                         let ink = match (muted, selected) {
                             (true, _) => C::from_gray(119),
                             (_, true) => color,
@@ -2123,7 +2158,7 @@ impl Studio {
                         }
                     }
                     if let Some(span) = &self.span
-                        && span.tracks().contains(&i)
+                        && marked.contains(&i)
                         && !span.range().is_empty()
                     {
                         let range = span.range();
@@ -2149,6 +2184,12 @@ impl Studio {
                     action = Some(Action::Seek(range.start));
                 }
             }
+        }
+        let names = Rect::from_min_max(r.left_bottom(), pos2(left, r.bottom() + below));
+        self.drop_tracks(ui, names, &rows, false);
+        if !ui.input(|i| i.pointer.primary_down()) {
+            // It was let go where no track can land.
+            self.board.drag = None;
         }
         self.scrollbar(ui, left, width, visible);
         if open_tempo {
@@ -2414,6 +2455,8 @@ impl eframe::App for Studio {
             self.peripherals(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if self.board.dialog.is_some() {
+            self.track_dialog(ctx);
         } else if self.editing.dialog.is_some() {
             self.edit_dialog(ctx);
         } else if self.locations.is_some() {
@@ -2515,7 +2558,15 @@ impl eframe::App for Studio {
                     .frame(list)
                     .default_width(130.)
                     .width_range(70.0..=400.)
-                    .show(ctx, |ui| self.track_list(ui));
+                    .show(ctx, |ui| {
+                        egui::TopBottomPanel::bottom("group list")
+                            .frame(list)
+                            .resizable(true)
+                            .default_height(140.)
+                            .height_range(40.0..=ui.available_height() * 0.7)
+                            .show_inside(ui, |ui| self.group_list(ui));
+                        self.track_list(ui);
+                    });
             }
             if self.show.clips && self.view == mix::View::Edit {
                 egui::SidePanel::right("clip list")
@@ -2552,6 +2603,7 @@ impl Studio {
             || self.preflight.is_some()
             || self.surfaces.is_open()
             || self.dialog.is_some()
+            || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
