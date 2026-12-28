@@ -25,6 +25,12 @@ pub trait Port: Send {
     fn check(&mut self) -> Result<(), String>;
 }
 pub trait Ports {
+    /// Whether these ports lead to devices that speak this protocol. Those
+    /// with a network frame of their own need a port that says so.
+    fn carries(&self, protocol: crate::Protocol) -> bool {
+        use crate::Protocol::{Control24, ProControl};
+        !matches!(protocol, ProControl | Control24)
+    }
     /// Learns every pair that will be opened, before the first one is.
     fn expect(&mut self, _pairs: &[Pair]) {}
     fn names(&mut self) -> Result<Names, String>;
@@ -37,6 +43,10 @@ const CHECK: Duration = Duration::from_secs(5);
 /// A unit with an open port that stays silent this long gets a new port. A
 /// device plugged back in can look unchanged to the system.
 const REOPEN: Duration = Duration::from_secs(6);
+
+/// A Digi 002 taken again while it is still falling asleep hears nothing until
+/// it is switched off.
+const ASLEEP: Duration = Duration::from_secs(10);
 
 struct Line {
     pair: Pair,
@@ -53,11 +63,16 @@ pub struct Driver<P> {
     surface: Surface,
     lines: Vec<Line>,
     reopen: bool,
+    /// Time a unit needs between two connections.
+    pause: Duration,
 }
 impl<P: Ports> Driver<P> {
     /// Takes one pair of ports for each unit, in order from the left.
     pub fn new(mut ports: P, profile: &crate::Profile, pairs: Vec<Pair>) -> Result<Self, String> {
         let surface = Surface::new(profile)?;
+        if !ports.carries(profile.protocol) {
+            return Err("these ports cannot reach this device".into());
+        }
         if pairs.len() != surface.units() {
             let (want, got) = (surface.units(), pairs.len());
             return Err(format!(
@@ -65,10 +80,14 @@ impl<P: Ports> Driver<P> {
             ));
         }
         ports.expect(&pairs);
+        let pause = match profile.protocol {
+            crate::Protocol::Digi002 => ASLEEP,
+            _ => Duration::ZERO,
+        };
         let line = |pair| Line {
             pair,
             port: None,
-            next: Duration::ZERO,
+            next: pause,
             answered: Duration::ZERO,
             error: None,
         };
@@ -76,6 +95,7 @@ impl<P: Ports> Driver<P> {
             ports,
             surface,
             lines: pairs.into_iter().map(line).collect(),
+            pause,
             // Only these answer all the time, so only there is silence a sign.
             reopen: matches!(
                 profile.protocol,
@@ -90,9 +110,9 @@ impl<P: Ports> Driver<P> {
     pub fn error(&self, unit: usize) -> Option<&str> {
         self.lines[unit].error.as_deref()
     }
-    /// Closes and opens a unit's ports at the next poll.
-    pub fn reconnect(&mut self, unit: usize) {
-        self.lose(unit, Duration::ZERO, None);
+    /// Closes a unit's ports and opens them as soon as it allows.
+    pub fn reconnect(&mut self, unit: usize, now: Duration) {
+        self.lose(unit, now, None);
     }
 
     /// Opens missing ports and collects what the units have done.
@@ -151,7 +171,7 @@ impl<P: Ports> Driver<P> {
     fn lose(&mut self, unit: usize, next: Duration, error: Option<String>) {
         let line = &mut self.lines[unit];
         line.port = None;
-        line.next = next;
+        line.next = next + self.pause;
         line.error = error;
         self.surface.disconnect(unit);
     }
