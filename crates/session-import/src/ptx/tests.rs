@@ -1,0 +1,672 @@
+//! Generated documents only. No reference application content.
+use super::{
+    super::{Choices, Trouble, convert, open},
+    container::Container,
+    document::Document,
+    inspect,
+};
+use brotools_engine::Session;
+use std::{fs, path::Path};
+
+const ORIGIN: u64 = 1_000_000_000_000;
+const MUSICAL: u64 = 1 << 62;
+
+fn block(kind: u16, version: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x5a, version, 0];
+    out.extend((body.len() as u32 + 2).to_le_bytes());
+    out.extend(kind.to_le_bytes());
+    out.extend(body);
+    out
+}
+fn text(s: &str) -> Vec<u8> {
+    [&(s.len() as u32).to_le_bytes()[..], s.as_bytes()].concat()
+}
+fn list(kind: u16, items: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = (items.len() as u32).to_le_bytes().to_vec();
+    body.extend(items.concat());
+    block(kind, 1, &body)
+}
+fn span(name: &str, offset: u64, length: u64) -> Vec<u8> {
+    let mut body = text(name);
+    body.extend([0, 0x80, 0x80, 0, 0]);
+    body.extend(offset.to_le_bytes());
+    body.extend(length.to_le_bytes());
+    block(0x2628, 3, &body)
+}
+fn clip(name: &str, offset: u64, frames: u64, media: u32, channel: u32) -> Vec<u8> {
+    let mut body = span(name, offset, frames);
+    body.extend(media.to_le_bytes());
+    body.extend(channel.to_le_bytes());
+    body.extend([0; 40]);
+    block(0x2629, 7, &body)
+}
+fn fade(kind: u8, before: u64, length: u64) -> Vec<u8> {
+    let mut body = vec![0, 0, 0, 0, 0, if before == 0 { 0x40 } else { 0x44 }, 0, 0];
+    if before != 0 {
+        body.extend((before as u32).to_le_bytes());
+    }
+    body.extend((length as u32).to_le_bytes());
+    body.extend([kind, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+    block(0x262f, 2, &body)
+}
+struct At(u32, u64, [u8; 3]);
+const PLAIN: [u8; 3] = [0, 1, 1];
+const FADE: [u8; 3] = [1, 1, 1];
+const MUTED: [u8; 3] = [0, 0, 1];
+fn playlist(outer: u16, inner: u16, name: &str, events: &[At]) -> Vec<u8> {
+    let mut body = text(name);
+    body.extend((events.len() as u32).to_le_bytes());
+    for At(index, position, flags) in events {
+        let mut core = vec![0, 0];
+        core.extend(index.to_le_bytes());
+        core.push(0);
+        core.extend(position.to_le_bytes());
+        core.extend([0; 20]);
+        let mut row = block(0x104f, 10, &core);
+        if inner == 0x1050 {
+            row.extend(flags);
+        }
+        body.extend(block(inner, 1, &row));
+    }
+    block(outer, 3, &body)
+}
+fn track(name: &str, channels: &[u16]) -> Vec<u8> {
+    let mut body = text(name);
+    body.push(u8::from(channels.len() > 1));
+    body.extend((channels.len() as u32).to_le_bytes());
+    channels.iter().for_each(|c| body.extend(c.to_le_bytes()));
+    body.extend([0; 12]);
+    block(0x1014, 6, &body)
+}
+fn media(files: &[(&str, u8, u64)]) -> Vec<u8> {
+    let mut names = (files.len() as u32 + 1).to_le_bytes().to_vec();
+    names.push(1);
+    names.extend([0; 4]);
+    names.extend(text("Audio Files"));
+    names.extend([0; 4]);
+    let mut records = Vec::new();
+    for (name, channels, frames) in files {
+        names.push(2);
+        names.extend([0; 4]);
+        names.extend(text(name));
+        names.extend(b"EVAW");
+        let mut info = 48_000u32.to_le_bytes().to_vec();
+        info.extend([*channels, 16]);
+        info.extend(frames.to_le_bytes());
+        info.extend([0; 17]);
+        records.extend(block(0x1003, 9, &block(0x1001, 2, &info)));
+    }
+    let mut body = (files.len() as u32).to_le_bytes().to_vec();
+    body.extend(block(0x103a, 1, &names));
+    body.extend(block(0x103a, 1, &[0; 4]));
+    body.extend(records);
+    block(0x1004, 2, &body)
+}
+fn tempo(events: &[(u64, f64)]) -> Vec<u8> {
+    let mut body = b"Tempo".to_vec();
+    for (tick, bpm) in events {
+        body.extend(b"TMS\x01\0");
+        body.extend([0; 14]);
+        body.extend((ORIGIN + tick).to_le_bytes());
+        body.extend([0; 2]);
+        body.extend(bpm.to_le_bytes());
+        body.extend([0; 8]);
+    }
+    block(0x2028, 3, &body)
+}
+fn notes(chunks: &[&[(u64, u64, u8, u8)]]) -> Vec<u8> {
+    let mut body = (chunks.len() as u32).to_le_bytes().to_vec();
+    for chunk in chunks {
+        let mut inner = b"MdNLB\x03\0\0\0\0\0".to_vec();
+        inner.extend((chunk.len() as u32).to_le_bytes());
+        for (at, ticks, key, velocity) in *chunk {
+            inner.extend((MUSICAL | (ORIGIN + at)).to_le_bytes());
+            inner.push(*key);
+            inner.extend((MUSICAL | ticks).to_le_bytes());
+            inner.push(*velocity);
+            inner.extend([0; 17]);
+        }
+        body.extend(b"MdChun\x01\0");
+        body.extend((inner.len() as u32).to_le_bytes());
+        body.extend(inner);
+    }
+    block(0x2000, 1, &body)
+}
+fn marker(number: u16, name: &str, position: u64, kind: u8) -> Vec<u8> {
+    let mut body = number.to_le_bytes().to_vec();
+    body.extend([1, kind, 0, 0]);
+    body.extend(text(name));
+    body.extend(position.to_le_bytes());
+    block(0x2077, 14, &body)
+}
+fn document(blocks: &[Vec<u8>], seed: u8) -> Vec<u8> {
+    let mut raw = b"\x030010111100101011\0\x05".to_vec();
+    raw.push(seed);
+    raw.extend(block(0x5501, 1, &[0, 0]));
+    // Padding pushes records across mask pages.
+    raw.extend(block(0x7000, 1, &[0; 5000]));
+    let mut format = vec![3, 24];
+    format.extend(48_000u32.to_le_bytes());
+    format.extend([0; 20]);
+    raw.extend(block(0x1028, 10, &format));
+    raw.extend(blocks.concat());
+    let step = (0..=255u8)
+        .find(|s| s.wrapping_mul(11) == seed.wrapping_neg())
+        .unwrap();
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b ^= ((i / 4096) as u8).wrapping_mul(step);
+    }
+    raw
+}
+fn wav(path: &Path, channels: u16, frames: u32) {
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for n in 0..frames {
+        for c in 0..channels {
+            w.write_sample(if c == 0 { 8192i16 } else { -(n as i16 % 100) })
+                .unwrap();
+        }
+    }
+    w.finalize().unwrap();
+}
+/// Quarter note at 120 BPM and 48 kHz.
+const BEAT: u64 = 960_000;
+fn sample() -> Vec<Vec<u8>> {
+    vec![
+        media(&[("Mono.wav", 1, 96_000), ("Wide.wav", 2, 48_000)]),
+        list(
+            0x262a,
+            &[
+                clip("a", 1000, 24_000, 0, 0),
+                clip("b", 40_000, 10_000, 0, 0),
+                clip("w.L", 0, 48_000, 1, 0),
+                clip("w.R", 0, 48_000, 1, 1),
+            ],
+        ),
+        list(
+            0x2630,
+            &[fade(3, 0, 480), fade(2, 960, 960), fade(1, 100, 300)],
+        ),
+        list(
+            0x1054,
+            &[
+                playlist(
+                    0x1052,
+                    0x1050,
+                    "Mono",
+                    &[
+                        At(0, 0, FADE),
+                        At(0, 0, PLAIN),
+                        At(2, 24_000, FADE),
+                        At(1, 24_000, PLAIN),
+                        At(1, 34_000, FADE),
+                        At(1, 60_000, MUTED),
+                    ],
+                ),
+                playlist(
+                    0x1052,
+                    0x1050,
+                    "Wide",
+                    &[At(2, MUSICAL | (ORIGIN + 2 * BEAT), PLAIN)],
+                ),
+                playlist(
+                    0x1052,
+                    0x1050,
+                    "Wide",
+                    &[At(3, MUSICAL | (ORIGIN + 2 * BEAT), PLAIN)],
+                ),
+            ],
+        ),
+        list(0x1015, &[track("Mono", &[0]), track("Wide", &[1, 2])]),
+        tempo(&[(0, 120.), (4 * BEAT, 60.)]),
+        notes(&[&[
+            (0, BEAT, 60, 100),
+            (BEAT, 9 * BEAT, 64, 90),
+            (3 * BEAT, BEAT, 67, 80),
+        ]]),
+        list(
+            0x2634,
+            &[block(
+                0x2633,
+                1,
+                &[span("m", ORIGIN + BEAT, 2 * BEAT), vec![0; 4]].concat(),
+            )],
+        ),
+        list(
+            0x1058,
+            &[playlist(
+                0x1057,
+                0x1056,
+                "Keys",
+                &[At(0, MUSICAL | (ORIGIN + 4 * BEAT), PLAIN)],
+            )],
+        ),
+        list(
+            0x2030,
+            &[
+                marker(1, "Layout", 0, 8),
+                marker(2, "Verse", 96, 9),
+                marker(3, "Chorus", MUSICAL | (ORIGIN + 5 * BEAT), 9),
+            ],
+        ),
+    ]
+}
+fn converted(raw: &[u8], prepare: impl FnOnce(&Path)) -> brotools_engine::Result<Session> {
+    let dir = tempfile::tempdir()?;
+    let song = dir.path().join("Song.ptx");
+    fs::write(&song, raw)?;
+    let audio = dir.path().join("Audio Files");
+    fs::create_dir(&audio)?;
+    wav(&audio.join("Mono.wav"), 1, 96_000);
+    wav(&audio.join("Wide.wav"), 2, 48_000);
+    prepare(&audio);
+    let out = dir.path().join("New");
+    let project = convert(&song, dir.path(), &out)?;
+    assert_eq!(fs::read(out.join("Source.ptx"))?, raw);
+    let doc = Session::load(&project)?;
+    doc.prepare(&project)?;
+    Ok(doc)
+}
+
+#[test]
+fn edits_survive_every_mask_seed() {
+    for seed in [0, 1, 0xc5, 0xff] {
+        let doc = converted(&document(&sample(), seed), |_| {}).unwrap();
+        let names = doc
+            .tracks
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Mono", "Wide · L", "Wide · R", "Keys"]);
+    }
+}
+#[test]
+fn clips_fades_and_mutes_land_on_their_samples() {
+    let doc = converted(&document(&sample(), 7), |_| {}).unwrap();
+    let mono = &doc.tracks[0].clips;
+    // The crossfade spans [23900, 24200) and borrows handles on both sides.
+    assert_eq!(
+        (mono[0].start, mono[0].offset, mono[0].frames),
+        (0, 1000, 24_200)
+    );
+    assert_eq!(
+        (mono[1].start, mono[1].offset, mono[1].frames),
+        (23_900, 39_900, 10_100)
+    );
+    let (a, b) = (mono[0].fades.unwrap(), mono[1].fades.unwrap());
+    assert_eq!(
+        (a.first, a.end, a.fade_in, a.fade_out),
+        (1000, 25_200, 480, 300)
+    );
+    assert_eq!(
+        (b.first, b.end, b.fade_in, b.fade_out),
+        (39_900, 50_000, 300, 960)
+    );
+    assert_eq!(
+        mono.iter().map(|c| c.muted).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    let (l, r) = (&doc.tracks[1], &doc.tracks[2]);
+    assert_eq!((l.balance, r.balance), (-1., 1.));
+    assert_eq!((l.clips[0].start, r.clips[0].start), (48_000, 48_000));
+    assert_eq!(l.clips[0].media, r.clips[0].media);
+    assert_eq!((l.take.unwrap().side, r.take.unwrap().side), (1, 2));
+}
+#[test]
+fn tempo_notes_and_markers_follow_the_session_clock() {
+    let doc = converted(&document(&sample(), 9), |_| {}).unwrap();
+    // Four beats at 120, then one second per beat.
+    let cues = doc
+        .locations
+        .iter()
+        .map(|l| (l.number, l.start))
+        .collect::<Vec<_>>();
+    assert_eq!(cues, [(2, 96), (3, 144_000)]);
+    let events = &doc.tracks[3].midi.as_ref().unwrap().events;
+    let keys = events
+        .iter()
+        .filter(|e| e.status < 0xf0)
+        .map(|e| (e.tick, e.status, e.data[0]))
+        .collect::<Vec<_>>();
+    // The clip hides the first and last notes and cuts the held one at its end.
+    assert_eq!(keys, [(4 * 32_000, 0x90, 64), (6 * 32_000, 0x80, 64)]);
+}
+#[test]
+fn damaged_or_unresolved_documents_create_nothing() {
+    let good = document(&sample(), 3);
+    for (cut, seed) in [(good.len() - 1, 0), (good.len() - 400, 0), (19, 0), (0, 0)] {
+        assert!(converted(&good[..cut], |_| {}).is_err(), "{cut} {seed}");
+    }
+    let mut older = good.clone();
+    older[18] = 1;
+    assert!(Container::parse(&older).is_err());
+    let mut bad = sample();
+    bad[1] = list(0x262a, &[clip("a", 90_000, 24_000, 0, 0)]);
+    assert!(Document::decode(&document(&bad, 3)).is_err());
+    let mut bad = sample();
+    bad[4] = list(0x1015, &[track("Mono", &[9])]);
+    assert!(Document::decode(&document(&bad, 3)).is_err());
+    let mut bad = sample();
+    bad[1][9] = 99;
+    assert!(Document::decode(&document(&bad, 3)).is_err());
+}
+#[test]
+fn audio_must_match_the_session_record() {
+    let raw = document(&sample(), 3);
+    let error = converted(&raw, |d| fs::remove_file(d.join("Mono.wav")).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("missing audio file Mono.wav"), "{error}");
+    let error = converted(&raw, |d| wav(&d.join("Mono.wav"), 1, 95_999))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("does not match"), "{error}");
+}
+#[test]
+fn inspection_needs_no_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.ptx");
+    fs::write(&song, document(&sample(), 3)).unwrap();
+    let info = inspect(&song).unwrap();
+    assert_eq!(info["sample_rate"], 48_000);
+    assert_eq!(info["notes"], 3);
+    assert_eq!(info["audio_files"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn opening_leaves_the_session_and_audio_where_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.ptx");
+    let raw = document(&sample(), 5);
+    fs::write(&song, &raw).unwrap();
+    let audio = dir.path().join("Audio Files");
+    fs::create_dir(&audio).unwrap();
+    wav(&audio.join("Mono.wav"), 1, 96_000);
+    let error = open(&song, &Choices::default()).err().unwrap().to_string();
+    assert!(error.contains("missing audio file Wide.wav"), "{error}");
+    wav(&audio.join("Wide.wav"), 2, 48_000);
+    let opened = open(&song, &Choices::default()).unwrap();
+    assert!(!opened.saved && opened.project == dir.path().join("Song.brotools"));
+    assert_eq!(
+        opened.session.tracks[0].clips[0].media,
+        Path::new("Audio Files").join("Mono.wav")
+    );
+    opened.session.prepare(&opened.project).unwrap();
+    // Nothing is written until the user saves.
+    let names = fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!((names, fs::read(&song).unwrap()), (2, raw));
+}
+/// The sample with its audio playlists and fades replaced.
+fn edited(fades: &[Vec<u8>], events: &[At], clips: &[Vec<u8>]) -> Vec<u8> {
+    let mut parts = sample();
+    parts[1] = list(0x262a, clips);
+    parts[2] = list(0x2630, fades);
+    parts[3] = list(0x1054, &[playlist(0x1052, 0x1050, "Mono", events)]);
+    parts[4] = list(0x1015, &[track("Mono", &[0])]);
+    document(&parts, 3)
+}
+#[test]
+fn a_crossfade_applies_to_both_clips_or_neither() {
+    let events = [At(0, 0, PLAIN), At(0, 1000, FADE), At(1, 1000, PLAIN)];
+    // The incoming clip is too short for the ramp even with its handle.
+    let raw = edited(
+        &[fade(1, 100, 300)],
+        &events,
+        &[clip("a", 0, 1000, 0, 0), clip("b", 5000, 50, 0, 0)],
+    );
+    let doc = converted(&raw, |_| {}).unwrap();
+    for (c, want) in doc.tracks[0]
+        .clips
+        .iter()
+        .zip([(0, 0, 1000), (1000, 5000, 50)])
+    {
+        assert_eq!((c.start, c.offset, c.frames), want);
+        assert!(c.fades.is_none());
+    }
+    // Rounded edges overlap by one sample around a ramp that ends at the cut.
+    let raw = edited(
+        &[fade(1, 300, 300)],
+        &events,
+        &[clip("a", 0, 1001, 0, 0), clip("b", 5000, 900, 0, 0)],
+    );
+    let doc = converted(&raw, |_| {}).unwrap();
+    let c = &doc.tracks[0].clips;
+    assert_eq!((c[0].frames, c[1].start, c[1].offset), (1000, 700, 4700));
+    assert_eq!(
+        (c[0].fades.unwrap().fade_out, c[1].fades.unwrap().fade_in),
+        (300, 300)
+    );
+}
+#[test]
+fn extreme_positions_and_unknown_flags_are_refused() {
+    let clips = [clip("a", 0, 1000, 0, 0)];
+    let far = [At(0, (1 << 60) - 1, PLAIN)];
+    assert!(converted(&edited(&[], &far, &clips), |_| {}).is_err());
+    let late = [At(0, MUSICAL | (MUSICAL - 1), PLAIN)];
+    assert!(converted(&edited(&[], &late, &clips), |_| {}).is_err());
+    let odd = [At(0, 0, [2, 1, 1])];
+    assert!(converted(&edited(&[], &odd, &clips), |_| {}).is_err());
+}
+#[test]
+fn repeated_tables_and_shared_recordings_are_refused() {
+    let mut twice = sample();
+    twice.push(twice[8].clone());
+    let error = Document::decode(&document(&twice, 3)).err().unwrap();
+    assert!(error.to_string().contains("repeats table"), "{error}");
+    let mut parts = sample();
+    parts[0] = media(&[("Mono.wav", 1, 96_000), ("mono.wav", 1, 96_000)]);
+    parts[1] = list(0x262a, &[clip("a", 0, 9, 0, 0), clip("b", 0, 9, 1, 0)]);
+    parts[2] = list(0x2630, &[]);
+    parts[3] = list(
+        0x1054,
+        &[playlist(
+            0x1052,
+            0x1050,
+            "M",
+            &[At(0, 0, PLAIN), At(1, 9, PLAIN)],
+        )],
+    );
+    parts[4] = list(0x1015, &[track("M", &[0])]);
+    let error = converted(&document(&parts, 3), |_| {}).unwrap_err();
+    assert!(
+        error.to_string().contains("only one matching file"),
+        "{error}"
+    );
+}
+#[test]
+fn dense_repeated_references_stop_early() {
+    let chunk = vec![(0u64, 10u64, 60u8, 100u8); 3000];
+    let mut parts = sample();
+    parts[6] = notes(&[&chunk]);
+    let many = (0..1000).map(|n| At(0, MUSICAL | (ORIGIN + n * BEAT), PLAIN));
+    parts[7] = list(
+        0x2634,
+        &[block(
+            0x2633,
+            1,
+            &[span("m", ORIGIN, BEAT), vec![0; 4]].concat(),
+        )],
+    );
+    parts[8] = list(
+        0x1058,
+        &[playlist(0x1057, 0x1056, "Keys", &many.collect::<Vec<_>>())],
+    );
+    let error = converted(&document(&parts, 3), |_| {}).unwrap_err();
+    assert!(error.to_string().contains("too many events"), "{error}");
+    let nested = block(0x7000, 1, &[0x5a, 1, 0, 2, 0, 0, 0, 1, 0].repeat(2_100_000));
+    let error = Container::parse(&document(&[nested], 3)).err().unwrap();
+    assert!(error.to_string().contains("too many blocks"), "{error}");
+}
+#[test]
+fn nested_and_tiny_notes_keep_their_own_lengths() {
+    let mut parts = sample();
+    parts[6] = notes(&[&[
+        (0, 100 * 30, 60, 100),
+        (20 * 30, 20 * 30, 60, 40),
+        (2 * BEAT - 10, 10, 72, 90),
+    ]]);
+    parts[7] = list(
+        0x2634,
+        &[block(
+            0x2633,
+            1,
+            &[span("m", ORIGIN, 2 * BEAT), vec![0; 4]].concat(),
+        )],
+    );
+    parts[8] = list(
+        0x1058,
+        &[playlist(
+            0x1057,
+            0x1056,
+            "Keys",
+            &[At(0, MUSICAL | ORIGIN, PLAIN)],
+        )],
+    );
+    let doc = converted(&document(&parts, 3), |_| {}).unwrap();
+    let events = &doc.tracks[3].midi.as_ref().unwrap().events;
+    let keys = events
+        .iter()
+        .filter(|e| e.status < 0xf0)
+        .map(|e| (e.tick, e.status))
+        .collect::<Vec<_>>();
+    // The final note is shorter than a tick at the clip edge, so it is reported.
+    assert_eq!(keys, [(0, 0x90), (20, 0x91), (40, 0x81), (100, 0x80)]);
+}
+#[test]
+fn audio_only_sessions_keep_their_tempo() {
+    let mut parts = sample();
+    parts.truncate(6);
+    let doc = converted(&document(&parts, 3), |_| {}).unwrap();
+    let last = doc.tracks.last().unwrap();
+    assert_eq!(last.name, "Tempo");
+    let map = last.midi.as_ref().unwrap();
+    assert_eq!(
+        map.events.iter().filter(|e| e.meta == Some(0x51)).count(),
+        2
+    );
+}
+
+#[test]
+fn letter_case_needs_a_chosen_folder_and_omissions_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.ptx");
+    let events = [At(0, 0, PLAIN), At(0, 1000, FADE), At(1, 1000, PLAIN)];
+    let clips = [clip("a", 0, 1000, 0, 0), clip("b", 5000, 50, 0, 0)];
+    fs::write(&song, edited(&[fade(1, 100, 300)], &events, &clips)).unwrap();
+    wav(&dir.path().join("mono.WAV"), 1, 96_000);
+    let error = open(&song, &Choices::default()).err().unwrap();
+    assert!(matches!(
+        error.downcast_ref::<Trouble>(),
+        Some(Trouble::Audio(_))
+    ));
+    let choices = Choices {
+        audio: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    let opened = open(&song, &choices).unwrap();
+    let all = opened.left_out.join("|");
+    assert!(all.contains("mono.WAV was used for Mono.wav"), "{all}");
+    assert!(
+        all.contains("cross fade at sample 1000 not applied"),
+        "{all}"
+    );
+}
+#[test]
+fn uneven_pairs_stay_editable_and_inactive_fades_do_nothing() {
+    let mut parts = sample();
+    parts[1] = list(
+        0x262a,
+        &[clip("w.L", 0, 1001, 1, 0), clip("w.R", 0, 1000, 1, 1)],
+    );
+    parts[2] = list(0x2630, &[fade(3, 0, 480)]);
+    parts[3] = list(
+        0x1054,
+        &[
+            playlist(0x1052, 0x1050, "W", &[At(0, 0, [1, 0, 1]), At(0, 0, PLAIN)]),
+            playlist(0x1052, 0x1050, "W", &[At(1, 0, PLAIN)]),
+        ],
+    );
+    parts[4] = list(0x1015, &[track("W", &[0, 1])]);
+    let doc = converted(&document(&parts, 3), |_| {}).unwrap();
+    assert!(doc.tracks[0].take.is_none() && doc.tracks[1].take.is_none());
+    assert!(doc.tracks[0].clips[0].fades.is_none());
+}
+#[test]
+fn repeated_lanes_and_nested_tables_are_refused() {
+    let mut parts = sample();
+    let wide = track("Many", &[0; 64]);
+    parts[4] = list(0x1015, &vec![wide; 200]);
+    let error = converted(&document(&parts, 3), |_| {}).unwrap_err();
+    assert!(error.to_string().contains("too many events"), "{error}");
+    let mut parts = sample();
+    let core = span("a", 0, 10);
+    let body = [core.clone(), core, vec![0; 48]].concat();
+    parts[1] = list(0x262a, &[block(0x2629, 7, &body)]);
+    let error = Document::decode(&document(&parts, 3)).err().unwrap();
+    assert!(error.to_string().contains("repeats 0x2628"), "{error}");
+    let mut parts = sample();
+    let names = [
+        &1u32.to_le_bytes()[..],
+        &[2, 0, 0, 0, 0],
+        &text("X"),
+        b"EVAW",
+    ]
+    .concat();
+    let mut table = parts[0][9..].to_vec();
+    table.extend(block(0x103a, 1, &names));
+    parts[0] = block(0x1004, 2, &table);
+    let error = Document::decode(&document(&parts, 3)).err().unwrap();
+    assert!(
+        error.to_string().contains("repeats its audio names"),
+        "{error}"
+    );
+}
+
+#[test]
+fn empty_clips_need_no_recording_and_aliases_are_one_file() {
+    let mut parts = sample();
+    parts[1] = list(0x262a, &[clip("a", 0, 9, 0, 0), clip("none", 0, 0, 1, 0)]);
+    parts[2] = list(0x2630, &[]);
+    let lane = playlist(0x1052, 0x1050, "M", &[At(0, 0, PLAIN), At(1, 9, PLAIN)]);
+    parts[3] = list(0x1054, &[lane]);
+    parts[4] = list(0x1015, &[track("M", &[0])]);
+    converted(&document(&parts, 3), |d| {
+        fs::remove_file(d.join("Wide.wav")).unwrap()
+    })
+    .unwrap();
+    parts[0] = media(&[("Mono.wav", 1, 96_000), ("Alias.wav", 1, 96_000)]);
+    parts[1] = list(0x262a, &[clip("a", 0, 9, 0, 0), clip("b", 0, 9, 1, 0)]);
+    let linked = |d: &Path| fs::hard_link(d.join("Mono.wav"), d.join("Alias.wav")).unwrap();
+    // Volumes without hard links cannot raise the question.
+    let probe = tempfile::tempdir().unwrap();
+    fs::write(probe.path().join("a"), "").unwrap();
+    if fs::hard_link(probe.path().join("a"), probe.path().join("b")).is_ok() {
+        let error = converted(&document(&parts, 3), linked).unwrap_err();
+        assert!(
+            error.to_string().contains("only one matching file"),
+            "{error}"
+        );
+    }
+}
+#[test]
+fn harmless_notices_cannot_hide_refusals() {
+    let mut w = super::Warnings::default();
+    for n in 0..6000 {
+        w.push(serde_json::json!({"track":"A","applied":"linear","at":n}));
+    }
+    w.push(serde_json::json!({"track":"A","applied":"no","at":1}));
+    let all = w.finish();
+    assert!(all.iter().any(|v| v["applied"] == "no"));
+    assert_eq!(all.last().unwrap()["count"], 1000);
+    let mut w = super::Warnings::default();
+    for _ in 0..5001 {
+        w.push(serde_json::json!({"midi_track":"A","omitted_notes":10}));
+    }
+    let last = w.finish().pop().unwrap();
+    assert_eq!((&last["count"], &last["affected"]), (&1.into(), &10.into()));
+}
