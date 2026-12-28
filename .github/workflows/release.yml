@@ -1,0 +1,64 @@
+# Tag v* to build packages into a draft release. Publishing stays manual.
+name: Release packages
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-24.04, name: linux-x86_64}
+          - {os: windows-2025, name: windows-x86_64}
+          - {os: macos-15, name: macos-arm64}
+          - {os: macos-15-intel, name: macos-x86_64}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGE: brotools-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup update stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - run: mkdir "$PACKAGE" && cp LICENSE DEPENDENCIES.md "$PACKAGE/"
+      - if: runner.os == 'Linux'
+        run: |
+          cp target/release/brotools packaging/linux/install.sh packaging/linux/brotools.desktop "$PACKAGE/"
+          cp assets/brand/brotools-256.png "$PACKAGE/brotools.png"
+          tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+      - if: runner.os == 'Windows'
+        run: |
+          cp target/release/brotools.exe "$PACKAGE/"
+          7z a "$PACKAGE.zip" "$PACKAGE"
+      - if: runner.os == 'macOS'
+        run: |
+          packaging/macos/bundle.sh
+          cp -R target/release/Brotools.app "$PACKAGE/"
+          ditto -c -k --keepParent "$PACKAGE" "$PACKAGE.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: brotools-${{ matrix.name }}.*
+          if-no-files-found: error
+  draft:
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum brotools-* > SHA256SUMS
+      - run: gh release create "$TAG" --draft --verify-tag --title "Brotools $TAG" brotools-* SHA256SUMS
