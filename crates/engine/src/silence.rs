@@ -82,6 +82,7 @@ impl Session {
         if !(0.0..=1.0).contains(&quiet.below) {
             return Err("the threshold ends at 0 dB".into());
         }
+        self.check_tracks()?;
         let mut out = Vec::new();
         let mut count = 0;
         for lane in self.lanes(tracks)? {
