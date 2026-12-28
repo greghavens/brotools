@@ -28,6 +28,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - run: mkdir "$PACKAGE" && cp LICENSE "$PACKAGE/"
+      - run: scripts/notices.sh "$PACKAGE/Third-party licenses.txt"
       - if: runner.os == 'Linux'
         run: |
           cp target/release/brotools packaging/linux/install.sh packaging/linux/brotools.desktop "$PACKAGE/"
@@ -36,6 +37,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: |
           cp target/release/brotools.exe "$PACKAGE/"
+          cp target/release/studio.exe "$PACKAGE/Bro Tools.exe"
           7z a "$PACKAGE.zip" "$PACKAGE"
       - if: runner.os == 'macOS'
         run: |
