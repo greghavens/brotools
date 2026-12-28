@@ -164,6 +164,7 @@ fn damaged_and_strange_packets_do_nothing() {
         &packet("/button/record", ",b", &[0; 4]),
         &packet("/button/record", ",ff", &[0x3f; 8]),
         &packet("/button/record", ",", &[0; 4]),
+        &text("/button/record"),
         b"/jog\0\0\0\x01,i\0\0\0\0\0\x01",
         &[],
     ] {
@@ -234,6 +235,21 @@ fn a_mixer_is_only_listened_to_until_the_user_agrees() {
 }
 
 #[test]
+fn a_master_without_touch_counts_as_held_while_it_moves() {
+    let mut p = built("tablet");
+    p.touch = true;
+    let mut s = Surface::new(&p).unwrap();
+    s.connect(0, ms(0));
+    s.show(&state(8), ms(0));
+    s.receive(0, &framed(&float("/master/fader", 0.5)), ms(1));
+    let on = Target::Master;
+    let position = 0.5;
+    let held = Event::Touch { on, held: true };
+    let link = Event::Link { unit: 0, up: true };
+    assert_eq!(s.events(), [link, held, Event::Fader { on, position }]);
+}
+
+#[test]
 fn addresses_have_to_make_sense() {
     let start = "schema=1\nname=\"T\"\nprotocol=\"osc\"\nunits=1\nstrips=2\n[osc]\n";
     for (map, reason) in [
@@ -245,6 +261,8 @@ fn addresses_have_to_make_sense() {
             "lights=\"/l\"\nmute=\"/{n}\"\nsolo=\"/{n}/l\"",
             "a light and",
         ),
+        ("lights=\"/{n}\"", "no strip"),
+        ("master=\"/{n}\"", "no strip"),
     ] {
         let error = Profile::parse(&format!("{start}{map}")).unwrap_err();
         assert!(error.contains(reason), "{map}: {error}");
