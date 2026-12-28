@@ -5,7 +5,7 @@
 <p align="center"><b>Record the band. Comp the best take. Mix the song.</b><br>
 The free, open-source studio for Linux, macOS and Windows.</p>
 
-<p align="center"><a href="https://github.com/greghavens/brotools/releases"><b>Download</b></a> · <a href="https://greghavens.github.io/brotools/">Documentation</a></p>
+<p align="center"><a href="https://greghavens.github.io/brotools/">Documentation</a></p>
 
 ## Made for tracking musicians
 
@@ -30,10 +30,7 @@ No subscription. No account. No iLok. No internet connection needed. Your sessio
 
 ## Get started
 
-1. [Download Bro Tools](https://github.com/greghavens/brotools/releases) for your system.
-2. Unpack it and run it.
-
-On Linux, `./install.sh` adds Bro Tools to your app menu.
+Install it, open it, hit record. Coming as an AppImage for Linux, a DMG for macOS and an installer for Windows.
 
 ---
 
