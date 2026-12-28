@@ -15,6 +15,7 @@ mod recovery;
 mod routes;
 mod rulers;
 mod skin;
+mod solo;
 mod tempo;
 mod toolbar;
 mod tools;
@@ -183,7 +184,7 @@ struct Studio {
     cursor: u64,
     end: u64,
     selection: Option<(usize, usize)>,
-    solo: Option<usize>,
+    solo: solo::Solo,
     zoom: f32,
     scroll: f32,
     peak: f32,
@@ -470,7 +471,7 @@ impl Studio {
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             for (i, t) in doc.tracks.iter().enumerate() {
                 let mut level = t.clone();
-                level.mute |= !t.routing.auxiliary && self.solo.is_some_and(|s| s != i);
+                level.mute |= self.solo.hides(i, t);
                 current &= play.mixer.set(i, &level);
             }
         }
@@ -508,6 +509,10 @@ impl Studio {
         }
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
+        match &self.doc {
+            Some(old) if self.path == path => self.solo.follow(old, &doc),
+            _ => self.solo.reset(),
+        }
         self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
@@ -527,7 +532,6 @@ impl Studio {
         if !keep {
             self.rack = None;
         }
-        self.solo = None;
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -769,14 +773,12 @@ impl Studio {
                 self.meters.clear();
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
-                if let Some(s) = self.solo {
-                    let m = p.mixer();
-                    for (i, t) in doc.tracks.iter().enumerate() {
-                        if i != s && !t.routing.auxiliary {
-                            let mut muted = t.clone();
-                            muted.mute = true;
-                            m.set(i, &muted);
-                        }
+                let m = p.mixer();
+                for (i, t) in doc.tracks.iter().enumerate() {
+                    if self.solo.hides(i, t) {
+                        let mut muted = t.clone();
+                        muted.mute = true;
+                        m.set(i, &muted);
                     }
                 }
                 self.retiring = None;
@@ -1665,7 +1667,8 @@ impl Studio {
                     let header = Rect::from_min_max(row.min, pos2(left, row.bottom()));
                     let look = tracks::Look {
                         show: &self.show,
-                        solo: self.solo == Some(i),
+                        solo: self.solo.has(i),
+                        safe: self.solo.safe(i, &doc.tracks[i]),
                         picked: self.paste_target == Some(i),
                         color,
                         buses: &buses,
@@ -1718,6 +1721,8 @@ impl Studio {
                         let low = notes.iter().map(|n| n.key).min().unwrap_or(48);
                         let high = notes.iter().map(|n| n.key).max().unwrap_or(72);
                         let dy = ((row.height() - 12.) / f32::from(high - low + 1)).min(10.);
+                        let quiet = track.mute || self.solo.hides(i, track);
+                        let ink = if quiet { C::from_gray(119) } else { color };
                         for n in notes {
                             let box_ = Rect::from_min_max(
                                 pos2(
@@ -1743,7 +1748,7 @@ impl Studio {
                                 p.rect_filled(
                                     box_,
                                     1.,
-                                    color.gamma_multiply(0.4 + f32::from(n.velocity) / 210.),
+                                    ink.gamma_multiply(0.4 + f32::from(n.velocity) / 210.),
                                 );
                             }
                         }
@@ -1835,7 +1840,7 @@ impl Studio {
                         if !rect.is_positive() {
                             continue;
                         }
-                        let muted = clip.muted || track.mute || self.solo.is_some_and(|s| s != i);
+                        let muted = clip.muted || track.mute || self.solo.hides(i, track);
                         let ink = match (muted, selected) {
                             (true, _) => C::from_gray(119),
                             (_, true) => color,
