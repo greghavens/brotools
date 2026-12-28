@@ -72,8 +72,10 @@ impl Window {
     }
 }
 const WHOLE: [(u64, u64, u64); 1] = [(0, 0, 48_000)];
+/// As the system reports it. On a Mac, Control is a key of its own.
 const COMMAND: Modifiers = Modifiers {
-    ctrl: true,
+    ctrl: !cfg!(target_os = "macos"),
+    mac_cmd: cfg!(target_os = "macos"),
     command: true,
     ..Modifiers::NONE
 };

@@ -16,5 +16,6 @@ test -f "$sdk/common/asio.h"
 echo "CPAL_ASIO_DIR=$sdk"
 # SDK 2.3.5 includes its headers from its root, which asio-sys 0.4 leaves out.
 echo "CXXFLAGS_x86_64_pc_windows_msvc=-I$sdk"
-echo "BINDGEN_EXTRA_CLANG_ARGS=-I$sdk"
+# The runner's Clang can be older than its Visual Studio headers accept.
+echo "BINDGEN_EXTRA_CLANG_ARGS=-I$sdk -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
 echo "LIBCLANG_PATH=C:/Program Files/LLVM/bin"

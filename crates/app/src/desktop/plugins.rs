@@ -1203,7 +1203,7 @@ impl Look<'_> {
             (
                 any(|e| matches!(e, egui::Event::Copy)),
                 any(|e| matches!(e, egui::Event::Paste(_))),
-                held && i.key_pressed(egui::Key::S),
+                window::struck(i, egui::Key::S).is_some_and(|m| m.command && m.shift),
             )
         });
         if copy {
@@ -1255,7 +1255,7 @@ impl Look<'_> {
         let mut done = false;
         let (stays, key) = window::show(ctx, &shell, |ui| {
             let turn = ui.input(|i| {
-                let hit = |key| i.modifiers.command && i.key_pressed(key);
+                let hit = |key| window::struck(i, key).is_some_and(|m| m.command);
                 i32::from(hit(egui::Key::ArrowDown)) - i32::from(hit(egui::Key::ArrowUp))
             });
             // Windows inside the main one all see the same keys.
@@ -1290,7 +1290,7 @@ impl Look<'_> {
                     });
                     ui.separator();
                     let (up, down) = ui.input(|i| {
-                        let hit = |key| i.modifiers.is_none() && i.key_pressed(key);
+                        let hit = |key| window::struck(i, key).is_some_and(|m| m.is_none());
                         (hit(egui::Key::ArrowUp), hit(egui::Key::ArrowDown))
                     });
                     let moved = alone && (up || down) && !ui.ctx().wants_keyboard_input();

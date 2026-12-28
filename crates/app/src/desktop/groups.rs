@@ -16,6 +16,14 @@ pub(super) fn shown(doc: &Session, i: usize) -> Cow<'_, Track> {
     track.gain = gain;
     Cow::Owned(track)
 }
+/// The strips as they play: under their VCA masters, folders and solos.
+pub(super) fn levels(doc: &Session, solo: &solo::Solo) -> Result<Vec<Track>> {
+    let mut heard = doc.heard()?.into_owned().tracks;
+    for (i, track) in heard.iter_mut().enumerate() {
+        track.mute |= solo.hides(i, &doc.tracks[i]);
+    }
+    Ok(heard)
+}
 /// Take over what changed on the controls of a track, and move its group.
 pub(super) fn set(doc: &mut Session, i: usize, next: &Track) -> Result<()> {
     let now = shown(doc, i).into_owned();

@@ -214,6 +214,7 @@ struct Studio {
     allow_close: bool,
     drag: Option<tools::Drag>,
     show: tracks::Show,
+    mixer_show: mix::Show,
     units: rulers::Units,
     /// Track heights that differ from the usual one.
     heights: std::collections::BTreeMap<usize, f32>,
@@ -502,13 +503,10 @@ impl Studio {
     fn mix(&mut self) {
         let mut current = true;
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
-            // As they play: under their VCA masters and folders.
-            match doc.heard() {
-                Ok(heard) => {
-                    for (i, t) in heard.tracks.iter().enumerate() {
-                        let mut level = t.clone();
-                        level.mute |= self.solo.hides(i, &doc.tracks[i]);
-                        current &= play.mixer.set(i, &level);
+            match groups::levels(doc, &self.solo) {
+                Ok(levels) => {
+                    for (i, level) in levels.iter().enumerate() {
+                        current &= play.mixer.set(i, level);
                     }
                 }
                 Err(_) => current = false,
@@ -590,8 +588,18 @@ impl Studio {
         } else if let Some(old) = &self.doc {
             self.editing.follow(old, &doc, steady);
         }
-        self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
-        self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
+        // The second banks open once something is in them, and may be closed again.
+        let filled = |f: fn(&brotools_engine::Track) -> usize| {
+            let second = |doc: &Session| doc.tracks.iter().any(|t| f(t) > 5);
+            let already = self.path == path && self.doc.as_ref().is_some_and(second);
+            second(&doc) && !already
+        };
+        if filled(|t| t.inserts.len()) {
+            (self.show.more_inserts, self.mixer_show.more_inserts) = (true, true);
+        }
+        if filled(|t| t.routing.sends.len()) {
+            (self.show.more_sends, self.mixer_show.more_sends) = (true, true);
+        }
         match &self.doc {
             Some(old) if self.path == path => {
                 self.solo.follow(old, &doc);
@@ -1176,15 +1184,19 @@ impl Studio {
             if self.track_shortcuts(ctx) || self.edit_shortcuts(ctx) {
                 return;
             }
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
+            let plain = |key| {
+                let held = ctx.input(|i| window::struck(i, key));
+                held.is_some_and(|m| m.is_none())
+            };
+            if plain(egui::Key::M) {
                 self.drop_marker();
                 return;
             }
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
+            if plain(egui::Key::L) {
                 self.open_locations();
                 return;
             }
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::R)) {
+            if plain(egui::Key::R) {
                 self.open_routes();
                 return;
             }
@@ -1202,6 +1214,10 @@ impl Studio {
             }
             if pressed(all | Modifiers::ALT, Key::F) {
                 return self.scroll_to_track();
+            }
+            if pressed(all | Modifiers::ALT, Key::M) {
+                self.mixer_show.narrow ^= true;
+                return;
             }
             if pressed(all, Key::N) {
                 return self.new_session();
@@ -1237,12 +1253,12 @@ impl Studio {
                 }
             }
             for (mode, _, _, key) in tools::Mode::ALL {
-                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
+                if plain(key) {
                     self.mode = mode;
                 }
             }
             for (tool, _, _, key) in tools::Tool::ALL {
-                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
+                if plain(key) {
                     self.tool = tool;
                 }
             }
@@ -1270,38 +1286,40 @@ impl Studio {
             }
             let action = ctx.input(|i| {
                 use egui::Key;
+                let with = |key| window::struck(i, key).filter(|m| m.command);
+                let without = |key| window::struck(i, key).filter(|m| !m.command);
                 if i.key_pressed(Key::Space) {
                     Some(Action::Play)
                 } else if i.key_pressed(Key::Home) {
                     Some(Action::Stop)
-                } else if i.modifiers.command && i.key_pressed(Key::C) {
+                } else if with(Key::C).is_some() {
                     Some(Action::Copy(false))
-                } else if i.modifiers.command && i.key_pressed(Key::X) {
+                } else if with(Key::X).is_some() {
                     Some(Action::Copy(true))
-                } else if i.modifiers.command && i.key_pressed(Key::V) {
+                } else if with(Key::V).is_some() {
                     Some(Action::Paste)
-                } else if i.modifiers.command && i.key_pressed(Key::D) {
+                } else if with(Key::D).is_some() {
                     Some(Action::Duplicate)
-                } else if i.modifiers.command && i.key_pressed(Key::Z) {
-                    Some(Action::Undo(i.modifiers.shift))
-                } else if i.modifiers.command && i.key_pressed(Key::S) {
-                    Some(Action::Save(i.modifiers.shift))
-                } else if !i.modifiers.command && i.key_pressed(Key::X) {
+                } else if let Some(held) = with(Key::Z) {
+                    Some(Action::Undo(held.shift))
+                } else if let Some(held) = with(Key::S) {
+                    Some(Action::Save(held.shift))
+                } else if let Some(held) = without(Key::X) {
                     Some(Action::Crossfade {
-                        batch: i.modifiers.alt,
-                        linear: i.modifiers.shift,
+                        batch: held.alt,
+                        linear: held.shift,
                     })
-                } else if i.key_pressed(Key::T) && !i.modifiers.command {
+                } else if let Some(held) = without(Key::T) {
                     self.selection.map(|(track, _)| {
-                        if i.modifiers.alt {
+                        if held.alt {
                             Action::CompTake(track)
-                        } else if i.modifiers.shift {
+                        } else if held.shift {
                             Action::DuplicateTake(track)
                         } else {
                             Action::ChooseTake(track)
                         }
                     })
-                } else if i.modifiers.is_none() && i.key_pressed(Key::U) {
+                } else if without(Key::U).is_some_and(|m| m.is_none()) {
                     Some(Action::ToggleClipMute)
                 } else if i.key_pressed(Key::B) {
                     Some(self.separation())

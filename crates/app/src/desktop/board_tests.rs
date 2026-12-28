@@ -353,3 +353,27 @@ fn new_folders_and_masters_take_their_place() -> Result<()> {
     doc(&w).audition(&w.studio.path, &mut MediaPool::default())?;
     Ok(())
 }
+#[test]
+fn the_live_mixer_hears_masters_folders_and_inactive_tracks() -> Result<()> {
+    let mut w = Window::new()?;
+    let build = |d: &mut Session, _: &std::path::Path, _: &mut MediaPool| {
+        d.put_group(Group::new(1, "G"), &set([0]), None, true)?;
+        let at = d.add_vca("VCA 1", 9)?;
+        d.assign_vca(at, Some(1), true)?;
+        d.tracks[at].gain = 0.5;
+        Ok(set([d.move_to_new_folder(&set([1]), "F", false, false)?]))
+    };
+    w.studio.rework("", build)?;
+    assert_eq!(names(&w), ["one", "F", "two", "VCA 1"]);
+    let levels = |w: &Window| {
+        let all = groups::levels(doc(w), &w.studio.solo).unwrap();
+        all.iter().map(|t| (t.gain, t.mute)).collect::<Vec<_>>()
+    };
+    assert_eq!((levels(&w)[0], levels(&w)[2]), ((0.5, false), (1., false)));
+    w.studio.arrange("", |d| d.set_mute(1, true))?;
+    assert!(levels(&w)[2].1 && !doc(&w).tracks[2].mute);
+    w.studio.choose(set([0]));
+    act(&mut w, Do::Active(false));
+    assert!(levels(&w)[0].1);
+    Ok(())
+}
