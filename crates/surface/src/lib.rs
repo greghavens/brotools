@@ -1,0 +1,25 @@
+//! Control surfaces of any brand, reached through Mackie Control or HUI.
+//!
+//! The application sees tracks and buttons, never bytes. Call
+//! [`Driver::poll`], apply the events to the session, then pass the resulting
+//! [`State`] to [`Driver::show`], in that order. Applying first keeps a fader
+//! from returning to a position the hand has already left. Run both on a
+//! control thread or a thread of their own, never on an audio thread: they
+//! allocate and talk to the operating system.
+mod button;
+mod codec;
+mod driver;
+mod hui;
+mod mcu;
+mod midi;
+mod model;
+mod profile;
+mod surface;
+mod wire;
+
+pub use button::Button;
+pub use driver::{Driver, Names, Pair, Port, Ports};
+pub use midi::Midi;
+pub use model::{Counter, Event, Pot, State, StripKey, Target, Track, Wheel};
+pub use profile::{Profile, Protocol, Status, built_in};
+pub use surface::Surface;

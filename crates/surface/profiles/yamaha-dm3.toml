@@ -1,0 +1,6 @@
+schema = 1
+name = "Yamaha DM3"
+status = "unverified"
+note = "Set the console's DAW remote to HUI."
+protocol = "hui"
+units = 1

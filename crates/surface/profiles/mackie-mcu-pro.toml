@@ -1,0 +1,7 @@
+schema = 1
+name = "Mackie MCU Pro"
+status = "unverified"
+note = "Set the unit to Mackie Control mode. It also has a HUI mode."
+protocol = "mackie_control"
+units = 1
+lcd_meters = true
