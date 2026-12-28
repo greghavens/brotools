@@ -27,7 +27,7 @@ jobs:
       - run: rustup update stable
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
-      - run: mkdir "$PACKAGE" && cp LICENSE DEPENDENCIES.md "$PACKAGE/"
+      - run: mkdir "$PACKAGE" && cp LICENSE "$PACKAGE/"
       - if: runner.os == 'Linux'
         run: |
           cp target/release/brotools packaging/linux/install.sh packaging/linux/brotools.desktop "$PACKAGE/"
@@ -40,7 +40,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: |
           packaging/macos/bundle.sh
-          cp -R target/release/Brotools.app "$PACKAGE/"
+          cp -R "target/release/Bro Tools.app" "$PACKAGE/"
           ditto -c -k --keepParent "$PACKAGE" "$PACKAGE.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -61,4 +61,4 @@ jobs:
         with:
           merge-multiple: true
       - run: sha256sum brotools-* > SHA256SUMS
-      - run: gh release create "$TAG" --draft --verify-tag --title "Brotools $TAG" brotools-* SHA256SUMS
+      - run: gh release create "$TAG" --draft --verify-tag --title "Bro Tools $TAG" brotools-* SHA256SUMS
