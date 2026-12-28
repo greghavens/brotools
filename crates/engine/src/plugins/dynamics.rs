@@ -9,15 +9,15 @@ pub(super) fn peak(f: Frame) -> f64 {
 }
 
 /// Detector filters shared by the keyed processors.
-struct Key {
+pub(super) struct Key {
     rate: f64,
     high: Cut,
     low: Cut,
     on: [bool; 2],
-    listen: bool,
+    pub listen: bool,
 }
 impl Key {
-    fn new(rate: f64) -> Self {
+    pub fn new(rate: f64) -> Self {
         Self {
             rate,
             high: Cut::default(),
@@ -27,13 +27,13 @@ impl Key {
         }
     }
     // high pass Hz (20 is off), low pass Hz (20000 is off), listen
-    fn set(&mut self, p: &[f32]) {
+    pub fn set(&mut self, p: &[f32]) {
         self.on = [p[0] > 20., p[1] < 20_000.];
         self.high.design(true, p[0].into(), 2, self.rate);
         self.low.design(false, p[1].into(), 2, self.rate);
         self.listen = p[2] > 0.5;
     }
-    fn run(&mut self, f: Frame) -> Frame {
+    pub fn run(&mut self, f: Frame) -> Frame {
         let mut out = f;
         for (ch, x) in out.iter_mut().enumerate() {
             let mut y = f64::from(*x);
@@ -47,12 +47,12 @@ impl Key {
         }
         out
     }
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.high.reset();
         self.low.reset();
     }
     /// Seconds the filters ring on while they are what plays.
-    fn tail(&self) -> f64 {
+    pub fn tail(&self) -> f64 {
         if !self.listen {
             return 0.;
         }

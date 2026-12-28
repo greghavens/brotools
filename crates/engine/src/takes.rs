@@ -94,13 +94,18 @@ impl Session {
             side: 0,
         });
         self.tracks[index].take = Some(origin);
-        let mut copies = Vec::new();
+        let mut copies = Vec::<Track>::new();
         for track in &self.tracks {
             if let Some(take) = track.take
                 && (take.group, take.lane) == (group, origin.lane)
             {
                 let mut copy = track.clone();
-                copy.name = format!("{} · Take {lane}", track.name);
+                // Key inputs find their source by name, so no two may match.
+                let name = format!("{} · Take {lane}", track.name);
+                let taken = |n: &str| self.tracks.iter().chain(&copies).any(|t| t.name == n);
+                let more = (2..).map(|n| format!("{name} ({n})"));
+                let mut names = std::iter::once(name.clone()).chain(more);
+                copy.name = names.find(|n| !taken(n)).ok_or("track name limit")?;
                 copy.mute = true;
                 copy.take = Some(Take { lane, ..take });
                 copies.push(copy);
