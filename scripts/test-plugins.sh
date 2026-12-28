@@ -17,7 +17,7 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
   "$1" studio "$2/song.brotools" &
   pid=$!
   trap "kill $pid 2>/dev/null || true" EXIT
-  timeout 15 xdotool search --sync --onlyvisible --name Brotools windowfocus
+  timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus
   sleep 1.5
   shot() { if command -v import >/dev/null; then import -window root "$2/$1.png"; fi; }
   shot start "$2"
