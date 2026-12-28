@@ -407,6 +407,17 @@ fn identities_resolve_and_unknown_plugins_survive() -> Result<()> {
             assert_eq!(for_identity(&who("any", m, p)).unwrap().id, s.id);
         }
     }
+    // Bundled plug-ins without a known code go by name, others never do.
+    let mut names = std::collections::BTreeSet::new();
+    for s in CATALOG {
+        for name in s.names {
+            assert!(names.insert(name.to_lowercase()), "{name} is listed twice");
+            for maker in ["Digi", "Wzoo"] {
+                assert_eq!(for_identity(&who(name, maker, "????")).unwrap().id, s.id);
+            }
+            assert!(for_identity(&who(name, "Else", "????")).is_none());
+        }
+    }
     let dir = tempfile::tempdir()?;
     let (path, mut doc) = session(dir.path(), vec![("T", sine(1000., 0.5).collect())])?;
     let plain = play(&doc, &path, 4800, 512)?;
