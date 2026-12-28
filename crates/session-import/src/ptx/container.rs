@@ -6,7 +6,7 @@ use brotools_engine::Result;
 use std::ops::Range;
 
 const SIGNATURE: &[u8] = b"\x030010111100101011";
-const HEADER: usize = 20;
+pub(super) const HEADER: usize = 20;
 const PAGE: usize = 4096;
 /// Tag, version and size. The size counts the kind field and the payload.
 const PREFIX: usize = 7;
@@ -82,6 +82,10 @@ impl Container {
         }
         Ok(first)
     }
+    #[cfg(test)]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
     pub fn cursor(&self, range: Range<usize>) -> Cursor<'_> {
         Cursor {
             data: &self.data[range],
@@ -119,7 +123,7 @@ impl Container {
     }
 }
 
-fn unmask(raw: &[u8]) -> Vec<u8> {
+pub(super) fn unmask(raw: &[u8]) -> Vec<u8> {
     // The page step satisfies step * 11 = -seed (mod 256). 163 inverts 11.
     let step = raw[19].wrapping_neg().wrapping_mul(163);
     let mut data = raw.to_vec();
