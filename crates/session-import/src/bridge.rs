@@ -276,6 +276,7 @@ fn split_side(leaf: &str) -> Result<(String, usize)> {
 
 fn audio_track(name: String, mute: bool, balance: f32) -> Track {
     Track {
+        frozen: None,
         take: None,
         name,
         clips: vec![],
