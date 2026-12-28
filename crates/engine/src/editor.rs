@@ -10,6 +10,8 @@ pub struct Mixer(Arc<[Strip]>);
 struct Strip {
     /// Prepared with a pan of its own. The graph is built for one or the other.
     placed: bool,
+    /// Prepared without its inserts, as a take lane nobody hears.
+    asleep: bool,
     /// Fader and balance in one word, so a mute reaches every output at once.
     level: AtomicU64,
     /// Where the left and right inputs go.
@@ -30,22 +32,29 @@ fn unpack(pair: u64) -> Frame {
 }
 impl Mixer {
     pub(super) fn new(tracks: &[Track]) -> Self {
-        let strip = |t: &Track| Strip {
+        let asleep = crate::takes::asleep(tracks);
+        let strip = |(t, asleep): (&Track, bool)| Strip {
             placed: t.pan.is_some(),
+            asleep,
             level: Default::default(),
             places: Default::default(),
             peaks: Default::default(),
         };
-        let m = Self(tracks.iter().map(strip).collect());
+        let m = Self(tracks.iter().zip(asleep).map(strip).collect());
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
         }
         m
     }
     /// Returns false and changes nothing when the strip gained or lost a pan of
-    /// its own. The session then has to be prepared again.
+    /// its own, or a sleeping take lane is to be heard. The session then has to
+    /// be prepared again.
     pub fn set(&self, i: usize, t: &Track) -> bool {
-        let Some(strip) = self.0.get(i).filter(|s| s.placed == t.pan.is_some()) else {
+        let Some(strip) = self
+            .0
+            .get(i)
+            .filter(|s| s.placed == t.pan.is_some() && (t.mute || !s.asleep))
+        else {
             return false;
         };
         let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
