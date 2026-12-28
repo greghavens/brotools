@@ -227,6 +227,16 @@ fn a_doubtful_touch_outlives_the_release_of_another() {
     s.receive(0, &[0x80, 3, 0], ms(8));
     s.show(&state, ms(8));
     assert_eq!(s.output(0), [0xb0, 1, 127]);
+    // The press of note 3 is cut. Note 4 does not speak for it.
+    state.tracks[0].fader = 0.;
+    s.receive(0, &[0x90, 4, 9, 0x90, 3, 0x80, 4, 0], ms(9));
+    assert_eq!(s.events(), [touch(true), touch(false)]);
+    s.show(&state, ms(10));
+    assert_eq!(s.output(0), []);
+    // A release that is cut was no press.
+    s.receive(0, &[0x90, 3, 9, 3, 0, 4, 9, 0x80, 3, 0x80, 4, 0], ms(11));
+    s.show(&state, ms(11));
+    assert_eq!(s.output(0), [0xb0, 1, 0]);
 }
 
 #[test]
