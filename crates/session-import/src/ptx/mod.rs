@@ -201,10 +201,6 @@ fn describe_mixer(v: &Value) -> Option<String> {
         format!("{track}: {n} inactive inserts opened bypassed")
     } else if let Some(n) = count("plugin_automation") {
         format!("{track}: automation of {n} plug-in controls not applied")
-    } else if let Some(n) = count("send_automation") {
-        format!("{track}: automation of {n} sends not applied")
-    } else if v.get("pan_automation").is_some() {
-        format!("{track}: pan automation not applied")
     } else if let Some(n) = v["muted_send"].as_i64() {
         format!(
             "{track}: a muted send at {:.1} dB opened at zero",
@@ -227,7 +223,7 @@ fn spend(budget: &mut usize, amount: usize) -> Result<()> {
     Ok(())
 }
 
-const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume and mute automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Pan, send and plug-in automation, solo, VCA and folder grouping, surround positions, clip gain, controllers, MIDI channels, meter and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
+const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume, mute, pan and send automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Plug-in automation, solo, VCA and folder grouping, surround positions, clip gain, controllers, MIDI channels, meter and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
 
 pub(super) fn is_document(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -676,6 +672,7 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        pan_points: Default::default(),
         inserts: vec![],
         midi: None,
         name,
@@ -910,7 +907,7 @@ fn strips(
     let plain = |sources: Vec<Source>| {
         sources.into_iter().flat_map(|s| match s {
             Source::Audio(lanes) => lanes,
-            Source::Midi(track) => vec![track],
+            Source::Midi(track) => vec![*track],
         })
     };
     let refused = match &doc.mixer {
@@ -1083,7 +1080,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     let mut score = Vec::new();
     for (i, list) in doc.midi_playlists.iter().enumerate() {
         let track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
-        score.push(desk::Source::Midi(track));
+        score.push(desk::Source::Midi(Box::new(track)));
     }
     session.tracks = strips(doc, audio, score, &clock, &mut warnings, &mut budget)?;
     let steady = matches!(doc.tempos.as_slice(), [] | [Tempo { bpm: 120., .. }]);
