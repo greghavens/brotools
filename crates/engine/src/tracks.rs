@@ -25,10 +25,22 @@ pub struct TrackProps {
     /// Where grouped controls would be if they had no ends.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub over: Vec<(Control, f32)>,
+    /// Red, green and blue, once one was chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 impl TrackProps {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
+    }
+    /// Nothing here has to do with the sound.
+    fn is_silent(&self) -> bool {
+        let color = self.color;
+        *self
+            == Self {
+                color,
+                ..Self::default()
+            }
     }
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +134,7 @@ impl Session {
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
-        if self.tracks.iter().all(|t| t.props.is_plain()) {
+        if self.tracks.iter().all(|t| t.props.is_silent()) {
             return Ok(Cow::Borrowed(self));
         }
         let mut out = self.clone();
@@ -302,6 +314,13 @@ impl Session {
         }
         for (i, track) in self.tracks.iter_mut().enumerate() {
             track.props.hidden = !shown.contains(&i);
+        }
+        Ok(())
+    }
+    /// Without a color the tracks look like others of their kind.
+    pub fn set_color(&mut self, tracks: &BTreeSet<usize>, color: Option<[u8; 3]>) -> Result<()> {
+        for i in self.strips(tracks)? {
+            self.tracks[i].props.color = color;
         }
         Ok(())
     }

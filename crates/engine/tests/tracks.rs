@@ -1585,3 +1585,28 @@ fn clip_groups_across_tracks_are_copied_whole() -> Result<()> {
     moves(&split, "Two.R", &all)?;
     moves(&split, "Two", &["Wide", "Two"])
 }
+
+#[test]
+fn colors_stay_with_their_tracks_and_change_no_sound() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let (plain, sound) = (b.doc.clone(), b.render()?);
+    assert!(!serde_json::to_string(&plain)?.contains("color"));
+    b.doc.set_color(&set([0, 2]), Some([200, 30, 7]))?;
+    assert_eq!(again(&b.doc), b.doc);
+    assert_eq!(b.render()?, sound);
+    let red = |d: &Session, name: &str| d.tracks[named(d, name)].props.color == Some([200, 30, 7]);
+    b.doc
+        .duplicate_tracks(&set([0, 1]), &Duplicate::default())?;
+    b.doc.move_tracks(&set([0]), 4, None)?;
+    assert!(red(&b.doc, "Kick") && red(&b.doc, "Kick.dup1") && red(&b.doc, "Wide"));
+    assert!(!red(&b.doc, "Snare") && !red(&b.doc, "Snare.dup1"));
+    b.doc
+        .split_to_mono(&b.path, &mut b.pool, &set([named(&b.doc, "Wide")]))?;
+    assert!(red(&b.doc, "Wide.L") && red(&b.doc, "Wide.R"));
+    let mut doc = plain.clone();
+    doc.set_color(&set([1]), Some([0; 3]))?;
+    doc.set_color(&set([1]), None)?;
+    assert_eq!(doc, plain);
+    assert!(doc.set_color(&set([99]), None).is_err());
+    Ok(())
+}
