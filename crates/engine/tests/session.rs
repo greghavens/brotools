@@ -755,6 +755,7 @@ fn nested_bus_sums_pre_and_post_sends_in_topological_order() -> Result<()> {
         bus: "Mix".into(),
         gain: 0.5,
         pre_fader: false,
+        pan: None,
     });
     let b = &mut doc.tracks[1];
     b.gain = 0.;
@@ -762,6 +763,7 @@ fn nested_bus_sums_pre_and_post_sends_in_topological_order() -> Result<()> {
         bus: "Mix".into(),
         gain: 0.25,
         pre_fader: true,
+        pan: None,
     });
     doc.tracks.insert(0, voices);
     doc.tracks.insert(0, master);
@@ -801,6 +803,7 @@ fn graph_rejects_feedback_collisions_and_invalid_sends_before_publish() -> Resul
         bus: "A".into(),
         gain: 0.,
         pre_fader: true,
+        pan: None,
     });
     assert!(doc.save_new(&path).is_err());
     assert!(!path.exists());
@@ -833,6 +836,7 @@ fn pre_send_monitor_mute_ramp_crosses_tiles_and_loop_boundaries() -> Result<()> 
         bus: "Cue".into(),
         gain: 1.,
         pre_fader: true,
+        pan: None,
     });
     let mut p = doc.prepare(&path)?;
     p.set_loop(Some(1..2))?;
@@ -923,6 +927,7 @@ fn consolidated_stems_and_range_bounce_reconstruct_the_master() -> Result<()> {
                 bus: "Returns".into(),
                 gain: 0.25,
                 pre_fader: true,
+                pan: None,
             });
             doc.tracks.insert(0, bus);
         }
@@ -1202,6 +1207,7 @@ fn short_routed_loops_match_individual_samples_during_live_ramps() -> Result<()>
         bus: "B".into(),
         gain: 0.375,
         pre_fader: true,
+        pan: None,
     });
     let mut a = Track::auxiliary("A".into());
     a.routing.output = Some("B".into());
@@ -1413,5 +1419,124 @@ fn shuffle_delete_respects_gaps_overlaps_and_source_positions() -> Result<()> {
     late.start = 11;
     assert_eq!(track.clips, [late, early]);
     doc.prepare(&path)?;
+    Ok(())
+}
+
+#[test]
+fn strips_and_sends_place_each_side_on_their_own() -> Result<()> {
+    use brotools_engine::{GainPoint, Pan, Send, Track};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pan.brotools");
+    let source = dir.path().join("wide.wav");
+    let mut w = hound::WavWriter::create(
+        &source,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )?;
+    for _ in 0..600 {
+        w.write_sample(0.5f32)?;
+        w.write_sample(0.25f32)?;
+    }
+    w.finalize()?;
+    let mut doc = Session::stems(&path, &[source])?;
+    let play = |doc: &Session| -> Result<Vec<[f32; 2]>> {
+        let mut p = doc.prepare(&path)?;
+        let mut out = vec![[0.; 2]; 600];
+        p.play();
+        p.render(&mut out);
+        Ok(out)
+    };
+    let near = |a: [f32; 2], b: [f32; 2]| {
+        assert!(
+            (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5,
+            "{a:?} {b:?}"
+        );
+    };
+    let half = 0.5f32.sqrt();
+    let center = 10. * 0.5f32.log10();
+    let pan = |left, right| {
+        Some(Pan {
+            left,
+            right,
+            center,
+        })
+    };
+    // Wide open is the source itself, reversed sides swap, mono ignores the right.
+    doc.tracks[0].pan = pan(-1., Some(1.));
+    near(play(&doc)?[9], [0.5, 0.25]);
+    doc.tracks[0].pan = pan(1., Some(-1.));
+    near(play(&doc)?[9], [0.25, 0.5]);
+    doc.tracks[0].pan = pan(0., None);
+    near(play(&doc)?[9], [0.5 * half; 2]);
+    doc.tracks[0].pan = pan(0., Some(0.));
+    near(play(&doc)?[9], [0.75 * half; 2]);
+
+    // The slow path with automation agrees with the constant one.
+    let still = play(&doc)?;
+    let flat = |frame| GainPoint {
+        frame,
+        gain: 1.,
+        step: false,
+    };
+    doc.tracks[0].gain_points = vec![flat(0), flat(500)].into();
+    for (a, b) in play(&doc)?.into_iter().zip(still) {
+        near(a, b);
+    }
+    doc.tracks[0].gain_points = Default::default();
+
+    // One send follows the strip, one has its own place, one leaves early.
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    doc.tracks[0].routing.output = Some("Bus".into());
+    doc.tracks[0].pan = pan(-1., None);
+    doc.tracks[0].gain = 0.5;
+    near(play(&doc)?[9], [0.25, 0.]);
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Bus".into(),
+        gain: 1.,
+        pre_fader: false,
+        pan: pan(1., None),
+    }];
+    near(play(&doc)?[9], [0.25, 0.25]);
+    doc.tracks[0].routing.sends[0].pre_fader = true;
+    near(play(&doc)?[9], [0.25, 0.5]);
+    doc.tracks[0].routing.sends[0].pan = None;
+    near(play(&doc)?[9], [0.75, 0.25]);
+    let stems = doc.print_stems(
+        &path,
+        &dir.path().join("stems"),
+        None,
+        &mut Default::default(),
+    )?;
+    let mut printed = Session::load(&stems)?.prepare(&stems)?;
+    let mut out = [[0.; 2]; 10];
+    printed.play();
+    printed.render(&mut out);
+    near(out[9], [0.75, 0.25]);
+
+    // Live moves glide and arrive.
+    let mut p = doc.prepare(&path)?;
+    p.enable_monitoring();
+    let mixer = p.mixer();
+    p.play();
+    let mut out = vec![[0.; 2]; 600];
+    p.render(&mut out[..100]);
+    let mut moved = doc.tracks[0].clone();
+    moved.routing.sends.clear();
+    moved.pan = pan(1., None);
+    mixer.set(0, &moved);
+    p.render(&mut out[100..]);
+    near(out[99], [0.75, 0.25]);
+    assert!(out[150][0] < 0.75 && out[150][0] > 0.5);
+    near(out[590], [0.5, 0.5]);
+
+    doc.tracks[0].balance = 0.5;
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks[0].balance = 0.;
+    doc.tracks[0].pan = pan(1.5, None);
+    assert!(doc.prepare(&path).is_err());
     Ok(())
 }
