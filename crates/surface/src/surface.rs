@@ -43,6 +43,8 @@ struct Unit {
     turned: [Option<Duration>; FADERS],
     /// Buttons that are down, by their own names.
     down: BTreeSet<Button>,
+    /// Where the shuttle ring stands.
+    ring: i32,
 }
 
 /// What a control without a motor has to meet.
@@ -88,6 +90,7 @@ impl Surface {
             loose_knobs: [Pickup::default(); FADERS],
             turned: [None; FADERS],
             down: BTreeSet::new(),
+            ring: 0,
         };
         Ok(Self {
             units: (0..usize::from(profile.units)).map(unit).collect(),
@@ -352,6 +355,7 @@ impl Surface {
                 }
             }
             Input::Down => {
+                self.shuttle(unit, 0);
                 self.units[unit].sent.clear();
                 self.units[unit].faders = vec![Motor::default(); FADERS];
                 self.units[unit].knobs = vec![Motor::default(); FADERS];
@@ -452,12 +456,21 @@ impl Surface {
                     self.press(unit, button, down);
                 }
             }
+            Input::Shuttle(at) => self.shuttle(unit, at),
             Input::Jog(0) | Input::Parameter(_, 0) => {}
             Input::Jog(ticks) => {
                 let wheel = self.wheel;
                 self.events.push(Event::Jog { wheel, ticks });
             }
             Input::Parameter(knob, ticks) => self.events.push(Event::Parameter { knob, ticks }),
+        }
+    }
+    /// Clicks add up to where the ring stands, so letting go ends in zero.
+    fn shuttle(&mut self, unit: usize, at: i32) {
+        let ticks = at - std::mem::replace(&mut self.units[unit].ring, at);
+        if ticks != 0 {
+            let wheel = Wheel::Shuttle;
+            self.events.push(Event::Jog { wheel, ticks });
         }
     }
     fn let_go(&mut self, unit: usize) {
