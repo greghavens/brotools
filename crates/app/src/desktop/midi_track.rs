@@ -1,7 +1,7 @@
 //! Notes on the instrument tracks of the Edit window.
 use super::*;
 use brotools_engine::midi::{Grid, Score};
-use midi_edit::{Reach, key_command};
+use midi_edit::{Do, Reach, key_command};
 use roll::{Did, Hand, Kit, Pane, Rows, Shape, Value};
 use rulers::Bars;
 
@@ -26,6 +26,7 @@ impl Strip<'_> {
         touch: &egui::Response,
         hand: &mut Hand,
         did: &mut Vec<Did>,
+        lane: &mut Option<usize>,
     ) -> bool {
         let notes = self.score.notes.get(self.track).map_or(&[][..], |n| n);
         let rows = fit(notes.iter().map(|n| n.key), self.lane);
@@ -89,6 +90,9 @@ impl Strip<'_> {
             return false;
         }
         did.extend(hand.touch(ui, touch, &pane, self.mode == tools::Mode::Spot));
+        if touch.clicked() || touch.drag_started() {
+            *lane = Some(self.track);
+        }
         true
     }
 }
@@ -141,8 +145,12 @@ impl Studio {
         // Before the first frame of a new session nothing is drawn of it yet.
         let Some(doc) = &self.doc else { return false };
         self.editors.edit.watch(doc);
-        if self.editors.edit.chosen.is_empty() || self.ranged() || self.selection.is_some() {
+        if self.ranged() || self.selection.is_some() {
+            self.editors.lane = None;
             return false;
+        }
+        if self.editors.edit.chosen.is_empty() {
+            return self.paste_on_lane(ctx);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if !self.editors.edit.cancel() {
@@ -156,6 +164,7 @@ impl Studio {
         let tracks: std::collections::BTreeSet<_> =
             self.editors.edit.chosen.iter().map(|n| n.0).collect();
         let tracks: Vec<usize> = tracks.into_iter().collect();
+        let every = self.instruments();
         let keys: Vec<u8> = (0..128).rev().collect();
         let reach = Reach {
             tracks: &tracks,
@@ -164,11 +173,47 @@ impl Studio {
             keys: &keys,
         };
         let mut hand = std::mem::take(&mut self.editors.edit);
-        self.note_command(&mut hand, &reach, act);
+        let reach = match act {
+            Do::Paste => Reach {
+                tracks: &every,
+                ..reach
+            },
+            _ => reach,
+        };
+        let done = self.note_command(&mut hand, &reach, act);
         self.editors.edit = hand;
-        if matches!(act, midi_edit::Do::Copy | midi_edit::Do::Cut) {
+        if done && matches!(act, Do::Copy | Do::Cut) {
             ctx.copy_text("Bro Tools notes".into());
         }
         true
+    }
+    /// Notes are pasted on the track that was worked on last, as long as
+    /// nothing on the timeline is chosen and nothing else was copied since.
+    fn paste_on_lane(&mut self, ctx: &egui::Context) -> bool {
+        let every = self.instruments();
+        let lane = self.editors.lane.filter(|t| every.contains(t));
+        let Some(lane) = lane.filter(|_| self.editors.held.is_some()) else {
+            return false;
+        };
+        if ctx.input(|i| key_command(i, false)) != Some(Do::Paste) {
+            return false;
+        }
+        let keys: Vec<u8> = (0..128).rev().collect();
+        let reach = Reach {
+            tracks: &every,
+            pencil: &[lane],
+            grid: value(self.grid),
+            keys: &keys,
+        };
+        let mut hand = std::mem::take(&mut self.editors.edit);
+        self.note_command(&mut hand, &reach, Do::Paste);
+        self.editors.edit = hand;
+        true
+    }
+    /// Every track that can hold notes.
+    fn instruments(&self) -> Vec<usize> {
+        let tracks = self.doc.iter().flat_map(|d| d.tracks.iter().enumerate());
+        let own = tracks.filter(|(_, t)| t.midi.is_some());
+        own.map(|(i, _)| i).collect()
     }
 }
