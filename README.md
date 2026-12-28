@@ -2,6 +2,8 @@
 
 <h1 align="center">Bro Tools</h1>
 
+<h3 align="center"><i>Bros before Pros</i></h3>
+
 <p align="center"><b>Record the band. Comp the best take. Mix the song.</b><br>
 The free, open-source studio for Linux, macOS and Windows.</p>
 
