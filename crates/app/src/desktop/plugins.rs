@@ -83,6 +83,18 @@ impl Racks {
             ..Rack::default()
         });
     }
+    /// One more window, which is not the target.
+    pub fn beside(&mut self, track: usize, slot: usize) {
+        if !self.open.iter().any(|r| (r.track, r.slot) == (track, slot)) {
+            self.next += 1;
+            self.open.push(Rack {
+                id: self.next,
+                track,
+                slot,
+                ..Rack::default()
+            });
+        }
+    }
     fn close(&mut self, id: u64) {
         self.open.retain(|r| r.id != id);
         if self.target == Some(id) {
@@ -289,8 +301,9 @@ impl Studio {
             target: self.rack.target,
         };
         let mut next = insert.clone();
-        let (mut wish, mut held) = (None, false);
+        let (mut wish, mut held, mut alt) = (None, false, false);
         let (mut stays, key) = window::show(ctx, &shell, |ui| {
+            alt = ui.input(|i| i.modifiers.alt);
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             let width = ui.available_width().max(size.x);
             let (top, _) = ui.allocate_exact_size(vec2(width, HEADER.y), egui::Sense::hover());
@@ -318,9 +331,14 @@ impl Studio {
             });
             held = free && ui.input(|i| i.pointer.primary_down());
         });
+        let every = !stays && alt;
         let browsing = look.browse(ctx, free);
         let stepping = rack.browser.as_ref().is_some_and(|b| b.step);
         self.rack.shelf = shelf;
+        if every {
+            // Alt-click on the close box closes them all.
+            self.rack.open.clear();
+        }
         self.rack.held |= held || stepping;
         let wish = wish.or(browsing);
         if let (Some(old), Some(next)) = (&insert, next)
@@ -918,6 +936,18 @@ impl Look<'_> {
         let mut chosen = None;
         let mut done = false;
         let (stays, _) = window::show(ctx, &shell, |ui| {
+            let turn = ui.input(|i| {
+                let hit = |key| i.modifiers.command && i.key_pressed(key);
+                i32::from(hit(egui::Key::ArrowDown)) - i32::from(hit(egui::Key::ArrowUp))
+            });
+            if free && turn != 0 {
+                // All folders together come first.
+                let at = browser.folder.as_ref();
+                let at = at.and_then(|f| folders.iter().position(|o| o == f));
+                let at = at.map_or(0, |n| n as i32 + 1) + turn;
+                let at = at.clamp(0, folders.len() as i32) as usize;
+                browser.folder = at.checked_sub(1).map(|n| folders[n].clone());
+            }
             let frame = egui::Frame::NONE.inner_margin(8);
             frame.show(ui, |ui| {
                 ui.add_enabled_ui(free, |ui| {
@@ -1321,6 +1351,12 @@ mod tests {
         assert_eq!(desk.studio.rack.open.len(), 2);
         desk.frame(vec![]);
         assert_eq!(desk.studio.rack.open.len(), 2);
+        // Shift-click adds a window and leaves the target alone.
+        let target = desk.studio.rack.target;
+        desk.studio.answer(1, tracks::Ask::Another(0));
+        desk.studio.answer(1, tracks::Ask::Another(0));
+        assert_eq!(desk.studio.rack.open.len(), 3);
+        assert_eq!(desk.studio.rack.target, target);
         Ok(())
     }
     #[test]
