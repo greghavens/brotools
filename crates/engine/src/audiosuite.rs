@@ -42,6 +42,14 @@ pub struct AudioSuite {
     pub multi: bool,
     pub reverse: bool,
 }
+/// What was selected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub tracks: BTreeSet<usize>,
+    pub range: Range<u64>,
+    /// Only this clip of each track. Others that overlap it are left alone.
+    pub clip: Option<usize>,
+}
 /// Shared with whoever waits for a render.
 #[derive(Default)]
 pub struct Progress {
@@ -131,6 +139,7 @@ struct Work<'a> {
     project: &'a Path,
     pool: &'a mut MediaPool,
     range: Range<u64>,
+    only: Option<usize>,
     /// How long the plug-in rings, in frames.
     ring: u64,
 }
@@ -171,29 +180,26 @@ impl AudioSuite {
         doc: &Session,
         project: &Path,
         pool: &mut MediaPool,
-        tracks: &BTreeSet<usize>,
-        range: Range<u64>,
+        target: &Target,
         progress: &Progress,
     ) -> Result<(Session, Vec<PathBuf>)> {
         if project.as_os_str().is_empty() {
             return Err("Save the session first. New files go beside it.".into());
         }
         let folder = parent(project).canonicalize()?;
-        self.render_into(&folder, doc, project, pool, tracks, range, progress)
+        self.render_into(&folder, doc, project, pool, target, progress)
     }
-    #[allow(clippy::too_many_arguments)]
     fn render_into(
         &self,
         folder: &Path,
         doc: &Session,
         project: &Path,
         pool: &mut MediaPool,
-        tracks: &BTreeSet<usize>,
-        range: Range<u64>,
+        target: &Target,
         progress: &Progress,
     ) -> Result<(Session, Vec<PathBuf>)> {
-        let mut work = Work::new(self, doc, project, pool, range)?;
-        let lanes = work.lanes(tracks)?;
+        let mut work = Work::new(self, doc, project, pool, target)?;
+        let lanes = work.lanes(&target.tracks)?;
         let share = Share {
             progress,
             from: 0.,
@@ -224,21 +230,19 @@ impl AudioSuite {
     /// plug-in live on its last track. It holds the first lane only, and the
     /// first clip only unless the selection is taken as one. In reverse the
     /// sound is printed into the folder first, and the plug-in is bypassed.
-    #[allow(clippy::too_many_arguments)]
     pub fn preview(
         &self,
         doc: &Session,
         project: &Path,
         pool: &mut MediaPool,
-        tracks: &BTreeSet<usize>,
-        range: Range<u64>,
+        target: &Target,
         folder: &Path,
         progress: &Progress,
     ) -> Result<Session> {
-        let work = Work::new(self, doc, project, pool, range.clone())?;
-        let lane = *work.lanes(tracks)?.first().ok_or(NOTHING)?;
+        let work = Work::new(self, doc, project, pool, target)?;
+        let lane = *work.lanes(&target.tracks)?.first().ok_or(NOTHING)?;
         let mut pieces = work.pieces(lane)?;
-        let mut span = range.clone();
+        let mut span = target.range.clone();
         // The gain of a clip that keeps it comes after the plug-in.
         let mut after = None;
         // In mono mode only the first channel is played.
@@ -258,15 +262,18 @@ impl AudioSuite {
         let made;
         let mut from = doc;
         if self.reverse {
-            let lone = lane.tracks().iter().map(|t| t.0).collect();
-            let work = (doc, project, pool, &lone, span.clone());
-            let (doc, project, pool, lone, span) = work;
-            made = self
-                .render_into(folder, doc, project, pool, lone, span, progress)?
-                .0;
+            let lone = Target {
+                tracks: lane.tracks().iter().map(|t| t.0).collect(),
+                range: span.clone(),
+                clip: target.clip,
+            };
+            let done = self.render_into(folder, doc, project, pool, &lone, progress)?;
+            made = done.0;
             from = &made;
             insert.bypass = true;
         }
+        // A reversed print may have changed the order of the clips.
+        let only = target.clip.filter(|_| !self.reverse);
         let mut list = Vec::new();
         for (n, (track, side)) in lane.tracks().into_iter().enumerate() {
             let mut t = lone(format!("Part {}", n + 1));
@@ -277,7 +284,7 @@ impl AudioSuite {
                 _ if first => -1.,
                 _ => 0.,
             };
-            t.clips = heard(&from.tracks[track], &span)?;
+            t.clips = heard(&from.tracks[track], &span, only)?;
             if after.is_some() {
                 t.clips.iter_mut().for_each(|c| c.gain = 1.);
             }
@@ -287,7 +294,7 @@ impl AudioSuite {
             && !self.reverse
         {
             let mut key = lone("Key".into());
-            key.clips = heard(&doc.tracks[key_track(doc, name)?], &span)?;
+            key.clips = heard_as_is(&doc.tracks[key_track(doc, name)?], &span)?;
             // It drives the detector and is not heard itself.
             let mut sink = Track::auxiliary("Key sink".into());
             sink.mute = true;
@@ -317,9 +324,10 @@ fn lone(name: String) -> Track {
     track
 }
 /// Clips of a range, counted from its start. Processing takes mutes away.
-fn heard(track: &Track, range: &Range<u64>) -> Result<Vec<Clip>> {
+fn heard(track: &Track, range: &Range<u64>, only: Option<usize>) -> Result<Vec<Clip>> {
     let mut out = Vec::new();
-    for clip in &track.clips {
+    let clips = track.clips.iter().enumerate();
+    for (_, clip) in clips.filter(|(n, _)| only.is_none_or(|o| o == *n)) {
         if let Some(mut part) = takes::portion(clip, range.clone())? {
             part.start -= range.start;
             part.muted = false;
@@ -349,8 +357,9 @@ impl<'a> Work<'a> {
         doc: &'a Session,
         project: &'a Path,
         pool: &'a mut MediaPool,
-        range: Range<u64>,
+        target: &Target,
     ) -> Result<Self> {
+        let range = target.range.clone();
         if range.is_empty() {
             return Err(NOTHING.into());
         }
@@ -373,8 +382,12 @@ impl<'a> Work<'a> {
             project,
             pool,
             range,
+            only: target.clip,
             ring,
         })
+    }
+    fn heard(&self, track: usize) -> Result<Vec<Clip>> {
+        heard(&self.doc.tracks[track], &self.range, self.only)
     }
     fn wide(&self, clip: &Clip) -> Result<bool> {
         self.pool.wide(self.project, self.doc.sample_rate, clip)
@@ -382,7 +395,7 @@ impl<'a> Work<'a> {
     fn lanes(&self, tracks: &BTreeSet<usize>) -> Result<Vec<Lane>> {
         let mut left = Vec::new();
         for t in self.doc.linked(tracks.iter().copied()) {
-            if !heard(&self.doc.tracks[t], &self.range)?.is_empty() {
+            if !self.heard(t)?.is_empty() {
                 left.push(t);
             }
         }
@@ -390,7 +403,7 @@ impl<'a> Work<'a> {
             return Err(NOTHING.into());
         }
         let spans = |t: usize| -> Result<Vec<_>> {
-            let clips = heard(&self.doc.tracks[t], &self.range)?;
+            let clips = self.heard(t)?;
             Ok(clips.iter().map(|c| (c.start, c.frames)).collect())
         };
         let mut lanes = Vec::new();
@@ -440,7 +453,7 @@ impl<'a> Work<'a> {
         if track.take.is_some_and(|v| v.side != 0) {
             return Ok(false);
         }
-        for clip in heard(track, &self.range)? {
+        for clip in self.heard(t)? {
             if self.wide(&clip)? {
                 return Ok(false);
             }
@@ -450,7 +463,7 @@ impl<'a> Work<'a> {
     fn pieces(&self, lane: Lane) -> Result<Vec<Piece>> {
         let mut out = Vec::<Piece>::new();
         for (n, (t, _)) in lane.tracks().into_iter().enumerate() {
-            let mut clips = heard(&self.doc.tracks[t], &self.range)?;
+            let mut clips = self.heard(t)?;
             for clip in &mut clips {
                 clip.start += self.range.start;
             }
@@ -569,7 +582,11 @@ impl<'a> Work<'a> {
         }
         for ((t, _), made) in lane.tracks().into_iter().zip(made) {
             let mut clips = Vec::new();
-            for clip in &self.doc.tracks[t].clips {
+            for (n, clip) in self.doc.tracks[t].clips.iter().enumerate() {
+                if self.only.is_some_and(|o| o != n) {
+                    clips.push(clip.clone());
+                    continue;
+                }
                 clips.extend(takes::portion(clip, 0..self.range.start)?);
                 clips.extend(takes::portion(clip, self.range.end..u64::MAX)?);
             }
