@@ -234,7 +234,12 @@ impl Studio {
                     ui.close();
                     self.open_routes();
                 }
-                later(ui, &["Session", "MIDI", "Peripherals…", "Preferences…"]);
+                later(ui, &["Session", "MIDI"]);
+                if ui.button("Peripherals…").clicked() {
+                    ui.close();
+                    self.surfaces.open();
+                }
+                later(ui, &["Preferences…"]);
             });
             ui.menu_button("Window", |ui| {
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {
