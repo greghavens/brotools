@@ -865,3 +865,23 @@ fn an_impulse_file_follows_its_session() -> Result<()> {
     assert!(history.verify_take_path(&song, &bare, &room).is_err());
     Ok(())
 }
+
+#[test]
+fn a_chosen_impulse_file_is_checked() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let song = dir.path().join("mix.brotools");
+    let room = dir.path().join("room.wav");
+    write(&room, RATE, &[1., 0.5])?;
+    let near = Impulse::new(&song, &room)?;
+    assert_eq!(near.media, Path::new("room.wav"));
+    near.check(&song, RATE)?;
+    assert!(near.check(&song, RATE + 1).is_err());
+    let other = tempfile::tempdir()?;
+    let far = Impulse::new(&other.path().join("mix.brotools"), &room)?;
+    assert!(far.media.is_absolute());
+    fs::write(&room, "not a sound")?;
+    assert!(near.check(&song, RATE).is_err());
+    fs::remove_file(&room)?;
+    assert!(near.check(&song, RATE).is_err());
+    Ok(())
+}
