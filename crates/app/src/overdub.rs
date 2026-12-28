@@ -5,7 +5,7 @@ use retime::Warp;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{
     AtomicUsize,
-    Ordering::{Acquire, Release},
+    Ordering::{AcqRel, Acquire, Release},
 };
 
 type Frame = [f32; 2];
@@ -17,7 +17,8 @@ const LATENCY: Duration = Duration::from_secs(2);
 struct Recent {
     slots: [AtomicU64; ANCHORS],
     noted: AtomicU64,
-    /// Frame of the last estimate.
+    /// Frames of the first and last estimate.
+    base: AtomicU64,
     last: AtomicU64,
 }
 impl Default for Recent {
@@ -25,6 +26,7 @@ impl Default for Recent {
         Self {
             slots: std::array::from_fn(|_| AtomicU64::new(0)),
             noted: AtomicU64::new(0),
+            base: AtomicU64::new(0),
             last: AtomicU64::new(0),
         }
     }
@@ -32,6 +34,9 @@ impl Default for Recent {
 impl Recent {
     fn note(&self, frame: u64, nanos: i64) {
         let noted = self.noted.load(Relaxed);
+        if noted == 0 {
+            self.base.store(frame, Relaxed);
+        }
         self.slots[noted as usize % ANCHORS].store(nanos as u64, Relaxed);
         self.last.store(frame, Relaxed);
         self.noted.store(noted + 1, Release);
@@ -43,7 +48,9 @@ impl Recent {
         let zero = median(&self.slots[..held as usize])? as f64;
         // Blocks are even, so the ones held cover a known share.
         let share = (held - 1) as f64 / 2. / (noted - 1).max(1) as f64;
-        Some((self.last.load(Relaxed) as f64 * (1. - share), zero))
+        let last = self.last.load(Relaxed) as f64;
+        let ran = last - self.base.load(Relaxed) as f64;
+        Some((last - ran * share, zero))
     }
 }
 
@@ -55,12 +62,15 @@ struct Anchors {
     /// Frame of the last early estimate.
     until: AtomicU64,
     settled: AtomicBool,
+    /// The latest since the last gap.
     recent: Recent,
     /// The latest before any gap, which show how far the converter drifts.
     /// After one, lost frames would pass for drift.
     whole: Recent,
     /// Frame of the first gap.
     gap: AtomicU64,
+    /// A gap the callback has yet to act on.
+    broken: AtomicBool,
 }
 impl Default for Anchors {
     fn default() -> Self {
@@ -72,6 +82,7 @@ impl Default for Anchors {
             recent: Recent::default(),
             whole: Recent::default(),
             gap: AtomicU64::new(u64::MAX),
+            broken: AtomicBool::new(false),
         }
     }
 }
@@ -86,6 +97,15 @@ fn median(slots: &[AtomicU64]) -> Option<i64> {
 impl Anchors {
     /// Each stream has one callback, so one writer.
     fn note(&self, frame: u64, nanos: i64, window: u64) {
+        if self.broken.swap(false, AcqRel) {
+            self.recent.noted.store(0, Release);
+            if frame <= window / 40 {
+                // Nearly the whole take follows a gap this early.
+                self.count.store(0, Release);
+            } else if self.count.load(Relaxed) > 0 {
+                self.settled.store(true, Release);
+            }
+        }
         self.recent.note(frame, nanos);
         if self.gap.load(Acquire) == u64::MAX {
             self.whole.note(frame, nanos);
@@ -104,6 +124,11 @@ impl Anchors {
         }
     }
     fn miss(&self, frame: u64) {
+        // Nothing is lost before the stream has begun.
+        if self.whole.noted.load(Acquire) == 0 {
+            return;
+        }
+        self.broken.store(true, Release);
         let _ = self.gap.compare_exchange(u64::MAX, frame, Release, Relaxed);
     }
     fn first(&self) -> Option<i64> {
@@ -233,11 +258,15 @@ impl Clock {
     pub fn missed_output(&self) {
         self.output.miss(self.played.load(Relaxed));
     }
-    /// A gap lies in what a take of `span` frames needs, reached at `last`
-    /// captured frames.
-    pub fn gaps(&self, span: u64, last: f64) -> bool {
-        let given = span.saturating_add(self.delay);
-        (self.input.gap.load(Acquire) as f64) < last || self.output.gap.load(Acquire) < given
+    /// A gap lies in the first `heard` timeline frames, or in the first
+    /// `read` captured ones.
+    pub fn gaps(&self, heard: u64, read: u64) -> bool {
+        let given = heard.saturating_add(self.delay);
+        self.input.gap.load(Acquire) < read || self.output.gap.load(Acquire) < given
+    }
+    /// A gap came before the drift could be measured.
+    pub fn unmeasured(&self) -> bool {
+        self.independent && self.warp().is_none() && self.gaps(u64::MAX, u64::MAX)
     }
     /// The output device failed. What it had not yet played was never heard.
     pub fn lose(&self, now: Instant) {
@@ -259,8 +288,9 @@ impl Clock {
         if lost != u64::MAX {
             let period = 1e9 / f64::from(self.rate);
             let slope = self.output.line(self.rate).map_or(0., |l| l.1);
-            // Count from the latest estimates, which follow any gap.
-            let ran = self.output.recent.middle().map_or(0., |(at, zero)| {
+            // Count from the latest estimates. Without any since a gap, all
+            // that was played before it had been heard.
+            let ran = self.output.recent.middle().map_or(f64::MAX, |(at, zero)| {
                 at + (lost as f64 - zero - at * period) / (period + slope)
             });
             heard = heard.min(self.played.load(Relaxed)).min(ran.round() as u64);
@@ -459,16 +489,70 @@ mod tests {
         };
         run(0, 1000, 0.);
         let before = clock.warp().unwrap();
-        assert!((before.step - 1.).abs() < 1e-9 && !clock.gaps(480_000, 480_000.));
+        assert!((before.step - 1.).abs() < 1e-9 && !clock.gaps(480_000, 480_000));
         clock.missed_input(480_000);
         clock.missed_output();
         // Both streams stood still for a tenth of a second.
         run(1000, 1200, 0.1);
         assert_eq!(clock.warp(), Some(before));
-        assert!(!clock.gaps(480_000, 480_000.));
-        assert!(clock.gaps(480_001, 480_000.) && clock.gaps(480_000, 480_001.));
+        assert!(!clock.gaps(480_000, 480_000) && !clock.unmeasured());
+        assert!(clock.gaps(480_001, 480_000) && clock.gaps(480_000, 480_001));
         clock.lose(at(11.6));
         assert_eq!(clock.span(), 552_000);
+    }
+    #[test]
+    fn a_loss_soon_after_a_gap_counts_from_the_gap() {
+        for resumed in [0u64, 1, 10] {
+            let clock = Clock::new(48000, 0, true);
+            let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+            let play = |n: u64, late: f64| {
+                clock.playing(480, at(n as f64 / 100. + late), Duration::ZERO);
+            };
+            (0..1000).for_each(|n| play(n, 0.));
+            clock.missed_output();
+            (1000..1000 + resumed).for_each(|n| play(n, 0.1));
+            clock.lose(at(10.15));
+            let heard = if resumed == 10 {
+                482_400
+            } else {
+                480_000 + 480 * resumed
+            };
+            assert_eq!(clock.span(), heard);
+        }
+    }
+    #[test]
+    fn a_gap_moves_placement_only_at_the_very_start() {
+        // Playback stands still for 50 ms before the given block.
+        let lead = |broken: u64| {
+            let clock = Clock::new(48000, 0, false);
+            let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+            clock.missed_output();
+            for n in 0..200 {
+                let time = n as f64 / 100.;
+                clock.captured(n * 480, at(time), Duration::ZERO);
+                if n == broken {
+                    clock.missed_output();
+                }
+                let late = if n < broken { 0. } else { 0.05 };
+                clock.playing(480, at(time + late), Duration::ZERO);
+            }
+            clock.lead().unwrap()
+        };
+        assert_eq!((lead(2), lead(10), lead(500)), (2400, 0, 0));
+    }
+    #[test]
+    fn a_gap_before_the_first_fit_is_told() {
+        let clock = Clock::new(48000, 0, true);
+        for n in 0..300 {
+            let at = clock.base + Duration::from_millis(n * 10);
+            if n == 100 {
+                clock.missed_output();
+            }
+            clock.captured(n * 480, at, Duration::ZERO);
+            clock.playing(480, at, Duration::ZERO);
+        }
+        // Even if the take itself ended before the gap.
+        assert!(clock.unmeasured() && !clock.gaps(48_000, 48_000));
     }
     #[test]
     fn a_loss_is_timed_by_the_converter_that_failed() {
@@ -514,6 +598,7 @@ mod tests {
             play(127);
             let warp = clock.warp().unwrap();
             assert!(!clock.gaps(span, warp.needed(span)), "{ppm} ppm");
+            assert!(!clock.unmeasured());
             let needed = warp.origin + span as f64 * warp.step;
             assert!(end as f64 >= needed, "{ppm} ppm: {end} {needed}");
         }
