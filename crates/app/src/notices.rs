@@ -28,9 +28,6 @@ impl Notices {
         }
         true
     }
-    pub fn dropped(&self) -> bool {
-        self.xruns.load(Acquire) > 0
-    }
     // Only call from the control thread.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
