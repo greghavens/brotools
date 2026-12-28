@@ -91,6 +91,7 @@ mod tests {
                 track: 0,
                 gain: 1.,
                 fades: None,
+                line: Default::default(),
             })
             .collect();
         let schedule = Schedule::compile(&regions);
