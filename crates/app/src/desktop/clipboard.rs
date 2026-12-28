@@ -51,6 +51,27 @@ impl Audio {
             lanes: lanes.collect::<Result<_>>()?,
         })
     }
+    /// The selected clips alone, without others that play between them.
+    pub fn members(doc: &Session, area: &edits::Area) -> Result<Self> {
+        let first = *area.tracks.first().ok_or("choose a clip")?;
+        let lanes = area.tracks.iter().map(|&i| {
+            let own = area.clips.iter().filter(|c| c.0 == i);
+            let clips = own.map(|&(t, c)| {
+                let mut clip = doc.tracks[t].clips[c].clone();
+                clip.start -= area.range.start;
+                clip
+            });
+            Lane {
+                below: i - first,
+                side: side(&doc.tracks[i]),
+                clips: clips.collect(),
+            }
+        });
+        Ok(Self::Range {
+            frames: area.range.end - area.range.start,
+            lanes: lanes.collect(),
+        })
+    }
     pub fn is_range(&self) -> bool {
         matches!(self, Self::Range { .. })
     }
@@ -124,10 +145,11 @@ impl Audio {
             return Err("match the source and target stereo layouts".into());
         }
         let selected = (destination, track.clips.len());
-        for (&i, source) in tracks.iter().zip(clips) {
-            at.checked_add(source.frames)
+        let mut copies = clips.clone();
+        doc.renew_groups(&mut copies)?;
+        for (&i, mut clip) in tracks.iter().zip(copies) {
+            at.checked_add(clip.frames)
                 .ok_or("paste exceeds timeline")?;
-            let mut clip = source.clone();
             clip.start = at;
             doc.tracks[i].clips.push(clip);
         }
