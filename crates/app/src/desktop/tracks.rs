@@ -99,6 +99,8 @@ pub(super) enum Ask {
     MuteAll(bool),
     Wire(mix::Wire),
     Rack(usize),
+    /// A plug-in window beside the others.
+    Another(usize),
     Roll,
     Curve,
     Routes,
@@ -418,16 +420,19 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
     };
     let lit = !now.bypass && spec(&now.plugin).is_some();
     let title = Insert::title(now).to_string();
-    let press =
-        field(ui, place, &id, &title, lit).on_hover_text(format!("{title}\nCtrl-click to bypass"));
+    let press = field(ui, place, &id, &title, lit).on_hover_text(format!(
+        "{title}\nCtrl-click to bypass · Shift-click for another window"
+    ));
     if press.clicked() {
-        ask = Some(match ui.input(|i| i.modifiers.command) {
-            true => {
-                let mut next = track.clone();
-                next.inserts[n].bypass = !now.bypass;
-                Ask::Mix(Box::new(next))
-            }
-            false => Ask::Rack(n),
+        let held = ui.input(|i| i.modifiers);
+        ask = Some(if held.command {
+            let mut next = track.clone();
+            next.inserts[n].bypass = !now.bypass;
+            Ask::Mix(Box::new(next))
+        } else if held.shift {
+            Ask::Another(n)
+        } else {
+            Ask::Rack(n)
         });
     }
     ask
