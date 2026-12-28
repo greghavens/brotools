@@ -69,8 +69,11 @@ impl Solo {
     /// Follow the tracks of one session to their new places. Tracks added or
     /// taken off at the end move nothing. Otherwise names have to tell.
     pub fn follow(&mut self, before: &Session, after: &Session) {
-        let alike =
-            |(a, b): (&Track, &Track)| (&a.name, &a.clips, &a.midi) == (&b.name, &b.clips, &b.midi);
+        // Adding an instrument changes the MIDI format, never the events.
+        let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
+        let alike = |(a, b): (&Track, &Track)| {
+            (&a.name, &a.clips, notes(a)) == (&b.name, &b.clips, notes(b))
+        };
         let count = after.tracks.len();
         let extended = before.tracks.iter().zip(&after.tracks).all(alike);
         let place = |i: usize| {
@@ -170,6 +173,33 @@ mod tests {
         solo.follow(&after, &before);
         assert_eq!(heard(&solo, &before), [0, 1, 3]);
         assert!(!solo.has(4));
+    }
+    #[test]
+    fn adding_an_instrument_to_single_track_midi_keeps_solos() -> Result<()> {
+        let mut before = doc();
+        before.tracks[0].midi.as_mut().unwrap().format = 0;
+        for (i, name) in ["Notes", "Vox", "Vox"].into_iter().enumerate() {
+            before.tracks[i].name = name.into();
+            if i > 0 {
+                before.tracks[i].midi = None;
+            }
+        }
+        let mut studio = Studio {
+            doc: Some(before.clone()),
+            path: std::env::temp_dir().join("solo.brotools"),
+            ..Default::default()
+        };
+        studio.solo.press(&before, 1, Press::Toggle);
+        studio.solo.press(&before, 2, Press::Safe);
+        studio.add_midi(None)?;
+        let after = studio.doc.clone().unwrap();
+        assert_eq!(after.tracks[0].midi.as_ref().unwrap().format, 1);
+        assert_eq!(heard(&studio.solo, &after), [1, 2, 3]);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(heard(&studio.solo, &before), [1, 2, 3]);
+        studio.run(Action::Undo(true))?;
+        assert_eq!(heard(&studio.solo, &after), [1, 2, 3]);
+        Ok(())
     }
     #[test]
     fn solos_follow_their_tracks() {
