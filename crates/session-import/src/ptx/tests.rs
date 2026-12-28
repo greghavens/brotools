@@ -290,6 +290,21 @@ fn listed_sessions_match_a_separate_reading() {
         convert(Path::new(song), Path::new(audio), &out).unwrap();
         let raw = fs::read(song).unwrap();
         println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
+        assert!(rewritten(&raw) == raw, "{song} changed");
+    }
+}
+
+fn rewritten(raw: &[u8]) -> Vec<u8> {
+    super::tree::Document::read(raw).unwrap().write().unwrap()
+}
+#[test]
+fn an_untouched_document_is_written_back_byte_for_byte() {
+    for seed in [0, 1, 0xc5, 0xff] {
+        // Long enough for several differently masked pages.
+        let mut parts = sample();
+        parts.push(block(0x7777, 4, &[0x5a; 20_000]));
+        let raw = document(&parts, seed);
+        assert_eq!(rewritten(&raw), raw);
     }
 }
 
