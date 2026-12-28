@@ -1414,74 +1414,67 @@
     "sha256": "d6e10c7018307aced85a022d8c7a095d24af62dacc55441a6558d509eaeb528a"
   },
   {
-    "file": "brand/brotools.svg",
-    "purpose": "Bro Tools app icon master",
-    "width": 256,
-    "height": 256,
-    "sha256": "c28e213b2a73f571d1c5966df991647f3e8eb3d91f15627a29a095c6b98a3928"
-  },
-  {
     "file": "brand/brotools-16.png",
     "purpose": "Bro Tools app icon",
     "width": 16,
     "height": 16,
-    "sha256": "91c43ff6d20ab94d279e95679b515299b266bcc4c1435dc6ff1717e2b1efeacd"
+    "sha256": "2ca23bd2a89e4c8348985764808db036887e64ddc3e6e72b32138e07f3f0e90c"
   },
   {
     "file": "brand/brotools-32.png",
     "purpose": "Bro Tools app icon",
     "width": 32,
     "height": 32,
-    "sha256": "d37794a5779f35eb72a9b67f6c5cc52d1dc6ecb47b7571f6239d148432379dd7"
+    "sha256": "bbd45b85aed9c4c1eadac52a7279bd2f5c510c4a742ac603e2929387264b8972"
   },
   {
     "file": "brand/brotools-48.png",
     "purpose": "Bro Tools app icon",
     "width": 48,
     "height": 48,
-    "sha256": "f498e0a0224efd2a7dd7fa427114d19c8d1bb48387c31812078c4698dbbbe7a5"
+    "sha256": "0b9916f3233080f69c8fbe30cc72381447ab39e58ed00bab8ce9838bb146469f"
   },
   {
     "file": "brand/brotools-64.png",
     "purpose": "Bro Tools app icon",
     "width": 64,
     "height": 64,
-    "sha256": "d7771c680fcdc4a452d02fbbb80e0e68583df64b561838435154dc1de8ec3e70"
+    "sha256": "c534b53f0fcc1d4b6c988801a6f4d4ee115346bc709f664dc36cfcad9d06d01f"
   },
   {
     "file": "brand/brotools-128.png",
     "purpose": "Bro Tools app icon",
     "width": 128,
     "height": 128,
-    "sha256": "dfe50ee101225ba4729eaf6f0406a92cb53bffaa2eedb4a108bd84383c86c8f3"
+    "sha256": "064303f3d33e11565b5ce9ce6fca13deb9f743642f40f6019c4140d437cc3378"
   },
   {
     "file": "brand/brotools-256.png",
     "purpose": "Bro Tools app icon",
     "width": 256,
     "height": 256,
-    "sha256": "be99e8def954f2c8b9063e786cc8e0d78aec237eb35a122ce8994c7815fd3568"
+    "sha256": "1afe30f33246277f98d30df9a4970163f53ded3a6618d12da510aae83b67ef49"
   },
   {
     "file": "brand/brotools-512.png",
     "purpose": "Bro Tools app icon",
     "width": 512,
     "height": 512,
-    "sha256": "bbaf270f5ea06c2b184c4a7142da09820c3738f973748b78d09207beca67d23f"
+    "sha256": "6e61146ed806eac35e206daa52cbc673c7c4f95e390c38ac30ffc1ac6363ef53"
   },
   {
     "file": "brand/brotools-1024.png",
     "purpose": "Bro Tools app icon",
     "width": 1024,
     "height": 1024,
-    "sha256": "0ab3328d50b390aab91ee9f1010466263b8a157af414ed8ff89dcb1a626eb991"
+    "sha256": "e00f2f07632130608534b899fc034393f3bb68d60c582456611f7c6c9929a8ae"
   },
   {
     "file": "brand/brotools.ico",
     "purpose": "Multiresolution desktop icon",
     "width": 256,
     "height": 256,
-    "sha256": "d13785e0baa4f49c64dd90005af3ae7dedf0823ce23686f753c5ef352da0d4ec"
+    "sha256": "fe3590066de7d7c9cea16c440ad9dc7d61beaaa6774fc3c247313b4044b0ed62"
   },
   {
     "file": "brand/splash.png",
@@ -1568,17 +1561,10 @@
     "sha256": "3e308c744920ddd5818c6276cff63ab7720108c7d3bd60ca675c1869d36e9a95"
   },
   {
-    "file": "contact.png",
-    "purpose": "Icon review at 48 and 16 pixels",
-    "width": 800,
-    "height": 1100,
-    "sha256": "6a124a20af5edad6e1211fbb1f19bf4ab3ab7d160f1c3ee48f1d4903fb8abd44"
-  },
-  {
     "file": "PROVENANCE.md",
     "purpose": "Production methods and originality statement",
     "width": null,
     "height": null,
-    "sha256": "066c2be17a0a5c997fd831471dafbf49c509e9dda9d30f57181bdef71ac18012"
+    "sha256": "eed288aabea57cc1613a18ff0a450c9e1ed2a648585b7953f754ceb610c53adc"
   }
 ]
