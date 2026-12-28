@@ -4,7 +4,6 @@ use super::*;
 use brotools_engine::{Clip, Track};
 use multitrack::{Armed, Inputs, Multitrack, TrackTake};
 use record::Passes;
-use skin::*;
 use std::collections::BTreeSet;
 
 pub(super) const BUSY: &str = "stop recording first";
