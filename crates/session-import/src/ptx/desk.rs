@@ -6,11 +6,14 @@ use super::{
     settings, spend,
 };
 use brotools_engine::{
-    GainPoint, Pan, Result, Send, Track,
+    GainPoint, Pan, PanPoint, Result, Send, Track,
     plugins::{Identity, Insert, spec},
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Faders bottom out here and mean silence.
 const SILENT: i32 = -1440;
@@ -23,7 +26,7 @@ const RAMP: i32 = 10;
 pub(super) enum Source {
     /// One engine track per channel.
     Audio(Vec<Track>),
-    Midi(Track),
+    Midi(Box<Track>),
 }
 
 /// How the channels of a path land on what hears it.
@@ -123,11 +126,13 @@ fn curve(
 ) -> Result<Vec<GainPoint>> {
     let mut line = Vec::<(u64, f32)>::new();
     let mut from = 0;
+    // Where the ramp into the last point began.
+    let mut origin = (0, 0);
     for &(at, v) in &volumes.points {
         let at = frame(at, clock)?;
-        let Some(&(before, held)) = line.last() else {
+        let Some(&(before, _)) = line.last() else {
             line.push((at, level(v)));
-            from = v;
+            (from, origin) = (v, (at, v));
             continue;
         };
         if at < before {
@@ -137,10 +142,14 @@ fn curve(
             // A jump. Keep the old value up to the sample ahead of it.
             line.pop();
             if at > 0 && line.last().is_none_or(|p| p.0 < at - 1) {
-                line.push((at - 1, held));
+                let part = match at - origin.0 {
+                    0 => 1.,
+                    span => (at - 1 - origin.0) as f64 / span as f64,
+                };
+                line.push((at - 1, between(origin.1, from, part)));
             }
             line.push((at, level(v)));
-            from = v;
+            (from, origin) = (v, (at, v));
             continue;
         }
         // Ramps are straight in decibels and the engine's are straight in level.
@@ -154,7 +163,7 @@ fn curve(
             line.push((place, between(from, v, part)));
         }
         line.push((at, level(v)));
-        from = v;
+        (origin, from) = ((before, from), v);
     }
     let point = |frame, gain, step| GainPoint { frame, gain, step };
     let value = |at: u64| {
@@ -212,11 +221,81 @@ fn curve(
     Ok(out)
 }
 
+/// Volume and mute of a strip or send as a fixed gain and a curve on top.
+fn gains(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<(f32, Vec<GainPoint>)> {
+    if !feed.volumes.moves() && !feed.mutes.moves() {
+        return Ok((level(feed.volume), vec![]));
+    }
+    let still = Lane::default();
+    let moving = |lane| if Lane::moves(lane) { lane } else { &still };
+    let (volumes, mutes) = (moving(&feed.volumes), moving(&feed.mutes));
+    Ok((1., curve(volumes, mutes, clock, budget, feed.volume)?))
+}
+/// Position of a panner in the engine's range.
+fn spot(at: i32) -> f32 {
+    at.clamp(-100, 100) as f32 / 100.
+}
+/// Moves of both sides, joined at every point of either.
+fn pans(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<Vec<PanPoint>> {
+    let Some(left) = feed
+        .left
+        .filter(|_| feed.lefts.moves() || feed.rights.moves())
+    else {
+        return Ok(vec![]);
+    };
+    // A side that rests keeps its stored position.
+    let mut line = |lane: &Lane, rest: i32| -> Result<Vec<(u64, f32)>> {
+        if !lane.moves() {
+            return Ok(vec![(0, spot(rest))]);
+        }
+        spend(budget, 2 * lane.points.len())?;
+        let mut out = Vec::<(u64, f32)>::new();
+        for &(at, v) in &lane.points {
+            let at = frame(at, clock)?;
+            if let Some(&(before, held)) = out.last() {
+                if at < before {
+                    return Err("pan automation runs backwards".into());
+                }
+                if at == before {
+                    // A jump. Keep the old place up to the sample ahead of it.
+                    out.pop();
+                    if at > 0 && out.last().is_none_or(|p| p.0 < at - 1) {
+                        out.push((at - 1, held));
+                    }
+                }
+            }
+            out.push((at, spot(v)));
+        }
+        Ok(out)
+    };
+    let left = line(&feed.lefts, left)?;
+    let right = feed.right.map(|r| line(&feed.rights, r)).transpose()?;
+    let value = |line: &[(u64, f32)], at: u64| {
+        let after = line.partition_point(|p| p.0 <= at);
+        match (after.checked_sub(1).map(|n| line[n]), line.get(after)) {
+            (Some((a, x)), Some(&(b, y))) => {
+                (x + (y - x) * ((at - a) as f64 / (b - a) as f64) as f32).clamp(-1., 1.)
+            }
+            (Some((_, x)), None) => x,
+            (None, Some(&(_, y))) => y,
+            (None, None) => 0.,
+        }
+    };
+    let sides = left.iter().chain(right.iter().flatten());
+    let frames = sides.map(|p| p.0).collect::<BTreeSet<_>>();
+    let point = |frame| PanPoint {
+        frame,
+        left: value(&left, frame),
+        right: right.as_ref().map(|r| value(r, frame)),
+        step: false,
+    };
+    Ok(frames.into_iter().map(point).collect())
+}
+
 fn pan(feed: &Feed) -> Option<Pan> {
-    let place = |at: i32| at.clamp(-100, 100) as f32 / 100.;
     Some(Pan {
-        left: place(feed.left?),
-        right: feed.right.map(place),
+        left: spot(feed.left?),
+        right: feed.right.map(spot),
         center: CENTER,
     })
 }
@@ -467,23 +546,10 @@ impl Desk<'_> {
         track.balance = 0.;
         track.pan = pan(main);
         track.mute = !strip.active || (main.mute && !main.mutes.moves());
-        if main.volumes.moves() || main.mutes.moves() {
-            let still = Lane::default();
-            let mutes = if main.mutes.moves() {
-                &main.mutes
-            } else {
-                &still
-            };
-            let volumes = if main.volumes.moves() {
-                &main.volumes
-            } else {
-                &still
-            };
-            track.gain = 1.;
-            track.gain_points = curve(volumes, mutes, clock, budget, main.volume)?.into();
-        } else {
-            track.gain = level(main.volume);
-        }
+        let (gain, drawn) = gains(main, clock, budget)?;
+        track.gain = gain;
+        track.gain_points = drawn.into();
+        let paths: Arc<[PanPoint]> = pans(main, clock, budget)?.into();
         // Only the output of a strip can be the master itself.
         let mut targets = self.all(&main.to, strip.kind == Kind::Master);
         targets.sort_by_key(|t| (t.bus.is_some(), t.fit != Fit::Same));
@@ -495,24 +561,43 @@ impl Desk<'_> {
             let first = targets.remove(0);
             track.pan = first.fit.pan(own, strip.mono);
             moved = track.pan != own;
+            if first.fit == Fit::Same {
+                track.pan_points = paths.clone();
+            }
             track.routing.output = first.bus;
         }
         for target in targets {
             let Some(bus) = target.bus else { continue };
+            let pan = (moved || target.fit != Fit::Same)
+                .then(|| target.fit.placed(own, strip.mono))
+                .flatten();
+            let along = pan.is_some() && target.fit == Fit::Same;
             track.routing.sends.push(Send {
                 bus,
                 gain: 1.,
-                pre_fader: false,
-                pan: (moved || target.fit != Fit::Same)
-                    .then(|| target.fit.placed(own, strip.mono))
-                    .flatten(),
+                pan,
+                pan_points: if along {
+                    paths.clone()
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
             });
         }
         let mut silent = Vec::new();
-        let mut moving = 0u64;
         for feed in &strip.sends {
-            moving += u64::from(feed.volumes.moves() || feed.mutes.moves() || feed.pan_moves);
-            let place = if feed.follows { own } else { pan(feed) };
+            let (place, drift) = if feed.follows {
+                (own, paths.clone())
+            } else {
+                (pan(feed), pans(feed, clock, budget)?.into())
+            };
+            let closed = feed.mute && !feed.mutes.moves();
+            let (gain, drawn) = if closed {
+                (0., vec![])
+            } else {
+                gains(feed, clock, budget)?
+            };
+            let drawn: Arc<[GainPoint]> = drawn.into();
             let mut reached = false;
             for path in &feed.to {
                 for target in self.follow(path, false) {
@@ -522,9 +607,16 @@ impl Desk<'_> {
                         None => self.direct(path),
                     };
                     let along = feed.follows && feed.post && !moved && target.fit == Fit::Same;
+                    let own_path = !along && target.fit == Fit::Same;
                     track.routing.sends.push(Send {
                         bus,
-                        gain: if feed.mute { 0. } else { level(feed.volume) },
+                        gain,
+                        gain_points: drawn.clone(),
+                        pan_points: if own_path {
+                            drift.clone()
+                        } else {
+                            Default::default()
+                        },
                         pre_fader: !feed.post,
                         pan: if along {
                             None
@@ -537,18 +629,12 @@ impl Desk<'_> {
             if !reached {
                 silent.extend(feed.to.iter().map(|p| p.name.clone()));
             }
-            if feed.mute {
+            if closed {
                 warnings.push(json!({"track":strip.name,"muted_send":feed.volume}));
             }
         }
         if !silent.is_empty() {
             warnings.push(json!({"track":strip.name,"sends_without_listener":silent}));
-        }
-        if moving > 0 {
-            warnings.push(json!({"track":strip.name,"send_automation":moving}));
-        }
-        if main.pan_moves {
-            warnings.push(json!({"track":strip.name,"pan_automation":1}));
         }
         Ok(())
     }
@@ -581,7 +667,7 @@ pub(super) fn build(
     for source in sources {
         let tracks = match source {
             Source::Audio(lanes) => lanes.as_slice(),
-            Source::Midi(track) => std::slice::from_ref(track),
+            Source::Midi(track) => std::slice::from_ref(&**track),
         };
         names.0.extend(tracks.iter().map(|t| t.name.clone()));
     }
@@ -644,7 +730,7 @@ pub(super) fn build(
     let mut out = Vec::new();
     for (strip, source, bus) in rows {
         let mut track = match source {
-            Some(Source::Midi(track)) => track.clone(),
+            Some(Source::Midi(track)) => (**track).clone(),
             Some(Source::Audio(lanes)) if lanes.len() == 1 => lanes[0].clone(),
             _ => Track::auxiliary(bus.clone().unwrap_or_default()),
         };
