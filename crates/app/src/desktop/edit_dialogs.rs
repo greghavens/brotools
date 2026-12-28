@@ -8,7 +8,7 @@ use skin::*;
 
 pub(super) enum Dialog {
     /// An action that needs leave to change locked clips.
-    Locked(Box<Action>),
+    Locked(Box<edits::Waiting>),
     Repeat(u32),
     Shift(Shift),
     Loop(Loop),
@@ -375,7 +375,7 @@ impl Studio {
             return;
         }
         let command = match dialog {
-            Dialog::Locked(action) => return self.allow(*action),
+            Dialog::Locked(edit) => return self.allow(*edit),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),
@@ -504,9 +504,11 @@ fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
         };
         let held = shift.typed.as_ref().filter(|t| t.0 == units);
         let mut text = held.map_or_else(|| shift.written(units, bars), |t| t.1.clone());
+        let readable =
+            held.is_none() || read_length(units, &text, shift.from, shift.later, bars).is_some();
         let edit = egui::TextEdit::singleline(&mut text)
             .id_salt(name)
-            .text_color(NUMBER)
+            .text_color(if readable { NUMBER } else { RED })
             .font(FontId::proportional(11.));
         let edit = ui.put(place, edit);
         if units == Units::Bars {
@@ -517,10 +519,9 @@ fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
                 shift.frames = frames;
             }
             shift.typed = Some((units, text));
-        } else if edit.lost_focus() && !ui.input(|i| i.key_pressed(Key::Enter)) {
-            // What cannot be read gives way to the last amount that could.
+        } else if edit.lost_focus() {
+            // What cannot be read stays, and OK says so.
             let _ = shift.settle(bars);
-            shift.typed = None;
         }
     }
     let name = RichText::new("Use Subframes").size(11.);
