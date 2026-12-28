@@ -683,6 +683,17 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     assert!(again.tracks[wide].mute);
     assert_eq!(again.tracks[keys].gain, 0.);
 
+    // Levels just past either end of the fader are not rounded onto it.
+    for gain in [4., 6.2e-8] {
+        let mut far = now.clone();
+        far.tracks[mono].gain = gain;
+        let (same, lost) = save(&far);
+        assert_eq!(lost, ["Mono: fader"], "{gain}");
+        assert_eq!(same.len(), raw.len());
+    }
+    now.tracks[mono].gain = 10f32.powf(0.6);
+    assert_eq!(save(&now).1, Vec::<String>::new());
+
     // Whatever has no record yet is named, never dropped in silence.
     now.tracks[mono].clips[0].gain = 0.5;
     now.tracks[keys].name = "Piano".into();
