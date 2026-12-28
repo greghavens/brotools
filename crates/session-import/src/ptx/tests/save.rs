@@ -211,6 +211,21 @@ fn stereo_clips_on_a_mono_track_are_reported() {
 }
 
 #[test]
+fn a_stereo_edit_is_saved_on_both_sides_or_neither() {
+    let mut desk = Desk::new(&sample());
+    desk.now.join_sides();
+    let clip = &mut desk.track("Wide").clips[0];
+    clip.start += 10;
+    clip.right = Some(brotools_engine::Side {
+        media: "Elsewhere.wav".into(),
+        sha256: None,
+    });
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost.len(), 2, "{lost:?}");
+}
+
+#[test]
 fn tracks_are_recognized_after_renaming_removing_and_copying() {
     let mut desk = Desk::new(&sample());
     // The next track takes over both the place and the name of a removed one.
