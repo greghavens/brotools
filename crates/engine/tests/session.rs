@@ -1938,6 +1938,29 @@ fn joined_sides_sound_the_same_and_come_apart_again() -> Result<()> {
 }
 
 #[test]
+fn a_replaced_right_side_gets_a_new_waveform() -> Result<()> {
+    let (dir, path, mut doc) = linked()?;
+    let left = doc.clone();
+    doc.join_sides();
+    doc.tracks[0].clips[0].sha256 = None;
+    doc.tracks[0].clips[0].right.as_mut().unwrap().sha256 = None;
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.compile(&path, &mut pool)?;
+    let clip = doc.tracks[0].clips[0].clone();
+    let old = pool.peak_tile(&path, 48000, &clip, 8)?;
+    // Only the left recording stays in use while the right one is replaced.
+    let mut one = left;
+    one.tracks.truncate(2);
+    pool.retain_referenced(&path, &one, &Default::default());
+    fs::copy(dir.path().join("left.wav"), dir.path().join("right.wav"))?;
+    doc.compile(&path, &mut pool)?;
+    let new = pool.peak_tile(&path, 48000, &clip, 8)?;
+    assert_eq!(*new, pool.peaks(&path, 48000, &clip, 8)?);
+    assert!(new != old);
+    Ok(())
+}
+
+#[test]
 fn edits_to_a_joined_track_reach_both_sides() -> Result<()> {
     let (_dir, _, before) = linked()?;
     let mut doc = before.clone();
