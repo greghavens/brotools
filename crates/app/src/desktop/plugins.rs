@@ -39,9 +39,10 @@ enum Change {
 }
 
 impl Studio {
-    pub(super) fn open_rack(&mut self, track: usize) {
+    pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
         self.rack = Some(Rack {
             track,
+            slot,
             ..Rack::default()
         });
     }
@@ -71,10 +72,7 @@ impl Studio {
             Change::Structural(i, p, value) => list[i].set(p, value),
             Change::Reset(i) => list[i].params.clear(),
         }
-        // Keep the view where it was. A new session would reset it.
-        let solo = self.solo;
         self.refresh(next, self.path.clone(), self.pool.clone())?;
-        self.solo = solo;
         self.history.record(before);
         Ok(())
     }
@@ -421,7 +419,7 @@ mod tests {
             MediaPool::default(),
         )?;
         let mut check = |names: &[&str], path: PathBuf, stays: bool| -> Result<()> {
-            app.open_rack(1);
+            app.open_rack_at(1, 0);
             app.refresh(session(names), path, MediaPool::default())?;
             assert_eq!(app.rack.is_some(), stays, "{names:?}");
             Ok(())

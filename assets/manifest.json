@@ -1414,74 +1414,67 @@
     "sha256": "d6e10c7018307aced85a022d8c7a095d24af62dacc55441a6558d509eaeb528a"
   },
   {
-    "file": "brand/brotools.svg",
-    "purpose": "Bro Tools app icon master",
-    "width": 256,
-    "height": 256,
-    "sha256": "c28e213b2a73f571d1c5966df991647f3e8eb3d91f15627a29a095c6b98a3928"
-  },
-  {
     "file": "brand/brotools-16.png",
     "purpose": "Bro Tools app icon",
     "width": 16,
     "height": 16,
-    "sha256": "91c43ff6d20ab94d279e95679b515299b266bcc4c1435dc6ff1717e2b1efeacd"
+    "sha256": "2ca23bd2a89e4c8348985764808db036887e64ddc3e6e72b32138e07f3f0e90c"
   },
   {
     "file": "brand/brotools-32.png",
     "purpose": "Bro Tools app icon",
     "width": 32,
     "height": 32,
-    "sha256": "d37794a5779f35eb72a9b67f6c5cc52d1dc6ecb47b7571f6239d148432379dd7"
+    "sha256": "bbd45b85aed9c4c1eadac52a7279bd2f5c510c4a742ac603e2929387264b8972"
   },
   {
     "file": "brand/brotools-48.png",
     "purpose": "Bro Tools app icon",
     "width": 48,
     "height": 48,
-    "sha256": "f498e0a0224efd2a7dd7fa427114d19c8d1bb48387c31812078c4698dbbbe7a5"
+    "sha256": "0b9916f3233080f69c8fbe30cc72381447ab39e58ed00bab8ce9838bb146469f"
   },
   {
     "file": "brand/brotools-64.png",
     "purpose": "Bro Tools app icon",
     "width": 64,
     "height": 64,
-    "sha256": "d7771c680fcdc4a452d02fbbb80e0e68583df64b561838435154dc1de8ec3e70"
+    "sha256": "c534b53f0fcc1d4b6c988801a6f4d4ee115346bc709f664dc36cfcad9d06d01f"
   },
   {
     "file": "brand/brotools-128.png",
     "purpose": "Bro Tools app icon",
     "width": 128,
     "height": 128,
-    "sha256": "dfe50ee101225ba4729eaf6f0406a92cb53bffaa2eedb4a108bd84383c86c8f3"
+    "sha256": "064303f3d33e11565b5ce9ce6fca13deb9f743642f40f6019c4140d437cc3378"
   },
   {
     "file": "brand/brotools-256.png",
     "purpose": "Bro Tools app icon",
     "width": 256,
     "height": 256,
-    "sha256": "be99e8def954f2c8b9063e786cc8e0d78aec237eb35a122ce8994c7815fd3568"
+    "sha256": "1afe30f33246277f98d30df9a4970163f53ded3a6618d12da510aae83b67ef49"
   },
   {
     "file": "brand/brotools-512.png",
     "purpose": "Bro Tools app icon",
     "width": 512,
     "height": 512,
-    "sha256": "bbaf270f5ea06c2b184c4a7142da09820c3738f973748b78d09207beca67d23f"
+    "sha256": "6e61146ed806eac35e206daa52cbc673c7c4f95e390c38ac30ffc1ac6363ef53"
   },
   {
     "file": "brand/brotools-1024.png",
     "purpose": "Bro Tools app icon",
     "width": 1024,
     "height": 1024,
-    "sha256": "0ab3328d50b390aab91ee9f1010466263b8a157af414ed8ff89dcb1a626eb991"
+    "sha256": "e00f2f07632130608534b899fc034393f3bb68d60c582456611f7c6c9929a8ae"
   },
   {
     "file": "brand/brotools.ico",
     "purpose": "Multiresolution desktop icon",
     "width": 256,
     "height": 256,
-    "sha256": "d13785e0baa4f49c64dd90005af3ae7dedf0823ce23686f753c5ef352da0d4ec"
+    "sha256": "fe3590066de7d7c9cea16c440ad9dc7d61beaaa6774fc3c247313b4044b0ed62"
   },
   {
     "file": "brand/splash.png",
@@ -1568,17 +1561,1298 @@
     "sha256": "3e308c744920ddd5818c6276cff63ab7720108c7d3bd60ca675c1869d36e9a95"
   },
   {
-    "file": "contact.png",
-    "purpose": "Icon review at 48 and 16 pixels",
-    "width": 800,
-    "height": 1100,
-    "sha256": "6a124a20af5edad6e1211fbb1f19bf4ab3ab7d160f1c3ee48f1d4903fb8abd44"
-  },
-  {
     "file": "PROVENANCE.md",
     "purpose": "Production methods and originality statement",
     "width": null,
     "height": null,
-    "sha256": "066c2be17a0a5c997fd831471dafbf49c509e9dda9d30f57181bdef71ac18012"
+    "sha256": "9c7109a546d4022451dc26f26b95d6281a0af5d1f3c3ad7599f432effe0ae9aa"
+  },
+  {
+    "file": "toolbar/automation-follows-edit.svg",
+    "purpose": "Vector toolbar icon for automation-follows-edit",
+    "width": 31,
+    "height": 20,
+    "sha256": "b007d2b18f8ed305c0d8dcdab8df3b929b79124da26852a21d940778eead21dc"
+  },
+  {
+    "file": "toolbar/clock-small.svg",
+    "purpose": "Vector toolbar icon for clock-small",
+    "width": 13,
+    "height": 13,
+    "sha256": "afeaa4f39267f2f5b24827af7746d18f5188de16836f80beac1002c1297985e3"
+  },
+  {
+    "file": "toolbar/conductor.svg",
+    "purpose": "Vector toolbar icon for conductor",
+    "width": 31,
+    "height": 20,
+    "sha256": "55b3caf719086d24b18e7f7af1ee3227cabc59e3af442121dba0b9c8a3774b81"
+  },
+  {
+    "file": "toolbar/count-off.svg",
+    "purpose": "Vector toolbar icon for count-off",
+    "width": 31,
+    "height": 20,
+    "sha256": "743f91762067c0f7ba9fa4c3feeec8f368c1eb45773150aa4905fe590163d440"
+  },
+  {
+    "file": "toolbar/disclose-closed.svg",
+    "purpose": "Vector toolbar icon for disclose-closed",
+    "width": 13,
+    "height": 13,
+    "sha256": "f892f2df1b408c4c031fd96b7aa195cd4c371e1d73dd3ea9e169820814cec319"
+  },
+  {
+    "file": "toolbar/disclose-open.svg",
+    "purpose": "Vector toolbar icon for disclose-open",
+    "width": 13,
+    "height": 13,
+    "sha256": "74e3f561f6a85ebad7d5df2bd3aef7c80330e400cc2b9d87d60ff1d0b576d973"
+  },
+  {
+    "file": "toolbar/dropdown-small.svg",
+    "purpose": "Vector toolbar icon for dropdown-small",
+    "width": 13,
+    "height": 13,
+    "sha256": "d2f271db4647fe4df2c9bfb071385e0570e34bd27a98b73aa62c6b9ca66f5df3"
+  },
+  {
+    "file": "toolbar/dropdown.svg",
+    "purpose": "Vector toolbar icon for dropdown",
+    "width": 13,
+    "height": 13,
+    "sha256": "9c183e412ea2056220de43b504a89a81b4e96bd7cb713c0fecaf976000e6f12f"
+  },
+  {
+    "file": "toolbar/elastic.svg",
+    "purpose": "Vector toolbar icon for elastic",
+    "width": 13,
+    "height": 13,
+    "sha256": "02e30ceb1e1e32165fba47147907f9f38322eeaeec412e830ef20c933e8b1bfc"
+  },
+  {
+    "file": "toolbar/fast-forward.svg",
+    "purpose": "Vector toolbar icon for fast-forward",
+    "width": 33,
+    "height": 33,
+    "sha256": "17d619fe581a8933f9ce3b8810ad67d123f6662a85f5fc69e86a5d3a76899471"
+  },
+  {
+    "file": "toolbar/freeze.svg",
+    "purpose": "Vector toolbar icon for freeze",
+    "width": 13,
+    "height": 13,
+    "sha256": "2f66f7d19d3cec719d25276611b539c28a5b7fefd7f8fe8fa33ecf92f09348fe"
+  },
+  {
+    "file": "toolbar/go-to-end.svg",
+    "purpose": "Vector toolbar icon for go-to-end",
+    "width": 33,
+    "height": 33,
+    "sha256": "35d9f6e7333a3bc334e136a5482ceae96483ef6f4fcd304174a9e935000df3b4"
+  },
+  {
+    "file": "toolbar/hide-dot.svg",
+    "purpose": "Vector toolbar icon for hide-dot",
+    "width": 13,
+    "height": 13,
+    "sha256": "5dd548a9341a8319ddbc4725910ae0b8b9befbdc9fb1c6dc6de1fc4715378956"
+  },
+  {
+    "file": "toolbar/hide-lists.svg",
+    "purpose": "Vector toolbar icon for hide-lists",
+    "width": 15,
+    "height": 15,
+    "sha256": "a17c6fef7fa1d6631d31a3b17efd39c4515806a42f8f2086a12a2c08b819e1da"
+  },
+  {
+    "file": "toolbar/input-monitor.svg",
+    "purpose": "Vector toolbar icon for input-monitor",
+    "width": 13,
+    "height": 13,
+    "sha256": "aec835cdbce79ae323c66f81c4f464c1baa3e1126131ce3dd6443229571629c6"
+  },
+  {
+    "file": "toolbar/insertion-follows-playback.svg",
+    "purpose": "Vector toolbar icon for insertion-follows-playback",
+    "width": 31,
+    "height": 20,
+    "sha256": "f7a8164ffec4403966df70916dd73c073e7651b83a5cca6c4ab697fe37c02c02"
+  },
+  {
+    "file": "toolbar/keyboard-focus.svg",
+    "purpose": "Vector toolbar icon for keyboard-focus",
+    "width": 13,
+    "height": 13,
+    "sha256": "d0583dc7a82de30619e11101bba14f607d95cf835d6570f12cb3866c23587da1"
+  },
+  {
+    "file": "toolbar/layered-editing.svg",
+    "purpose": "Vector toolbar icon for layered-editing",
+    "width": 31,
+    "height": 20,
+    "sha256": "5385fa058a864337506f3a046ad58b9acb373d679dc748a342db56193df8876f"
+  },
+  {
+    "file": "toolbar/link-timeline-edit.svg",
+    "purpose": "Vector toolbar icon for link-timeline-edit",
+    "width": 31,
+    "height": 20,
+    "sha256": "3507cb1196d78aca1e477f7afe60344bdb68061b78b7958845abc3d4ff4979ef"
+  },
+  {
+    "file": "toolbar/link-track-edit.svg",
+    "purpose": "Vector toolbar icon for link-track-edit",
+    "width": 31,
+    "height": 20,
+    "sha256": "0a125ede480d774ed425f325b773bcf1beefea323c7129ac14857cd7108a5d20"
+  },
+  {
+    "file": "toolbar/markers-follow-edit.svg",
+    "purpose": "Vector toolbar icon for markers-follow-edit",
+    "width": 31,
+    "height": 20,
+    "sha256": "2b3f574611c274bab12d3ecb0664909621cdb90895f490c7ed54b07655a6ce6a"
+  },
+  {
+    "file": "toolbar/menu-round.svg",
+    "purpose": "Vector toolbar icon for menu-round",
+    "width": 13,
+    "height": 13,
+    "sha256": "bf8d5f60e8bfc33575a5684447e73b2d685a1ab9e73538c7c71aca5f08423962"
+  },
+  {
+    "file": "toolbar/metronome.svg",
+    "purpose": "Vector toolbar icon for metronome",
+    "width": 31,
+    "height": 20,
+    "sha256": "a6aba08a2b696e7751bae4dae53dd67304c81469bec31282bef0e05970378cae"
+  },
+  {
+    "file": "toolbar/midi-merge.svg",
+    "purpose": "Vector toolbar icon for midi-merge",
+    "width": 31,
+    "height": 20,
+    "sha256": "ca6b47f9fef87c2c92e4abe928ec8b51661efd7cf48d9914749b870978c85a90"
+  },
+  {
+    "file": "toolbar/mirrored-midi.svg",
+    "purpose": "Vector toolbar icon for mirrored-midi",
+    "width": 31,
+    "height": 20,
+    "sha256": "98d62259ec53f12698f2e039651fe3e46c8fca1c5f7099a7aabde366344dd852"
+  },
+  {
+    "file": "toolbar/note-duration-follows-clip.svg",
+    "purpose": "Vector toolbar icon for note-duration-follows-clip",
+    "width": 31,
+    "height": 20,
+    "sha256": "11928d3b56777a84bcb151be596bfa0925da226e76bcaa1979378b6b61edc1a1"
+  },
+  {
+    "file": "toolbar/note-eighth.svg",
+    "purpose": "Vector toolbar icon for note-eighth",
+    "width": 13,
+    "height": 13,
+    "sha256": "60cb818eb38b8099d37daa53bdd8150b2a2bf853b8b2c444ecc1c0b3b2d168b5"
+  },
+  {
+    "file": "toolbar/note-eighth-triplet.svg",
+    "purpose": "Vector toolbar icon for note-eighth-triplet",
+    "width": 13,
+    "height": 13,
+    "sha256": "1672fbd81f2ff987ae947d02dfe11c437d84b75b133ce4d236d80803c189278e"
+  },
+  {
+    "file": "toolbar/note-pitch.svg",
+    "purpose": "Vector toolbar icon for note-pitch",
+    "width": 13,
+    "height": 13,
+    "sha256": "61cf955c7b6385343902dcf98dded8234658370cce0dc34f443bdd94c8edd278"
+  },
+  {
+    "file": "toolbar/note-quarter.svg",
+    "purpose": "Vector toolbar icon for note-quarter",
+    "width": 13,
+    "height": 13,
+    "sha256": "c98c0bb1c10b4e093b351eb53210a88cfe5176c0edac74f3ce4a0f8f604b9471"
+  },
+  {
+    "file": "toolbar/note-sixteenth.svg",
+    "purpose": "Vector toolbar icon for note-sixteenth",
+    "width": 13,
+    "height": 13,
+    "sha256": "d4ea09fac420ed06a1b0091104bfdcd0bc0b31ae1fccd980565b006ffbd40638"
+  },
+  {
+    "file": "toolbar/note-thirtysecond.svg",
+    "purpose": "Vector toolbar icon for note-thirtysecond",
+    "width": 13,
+    "height": 13,
+    "sha256": "75198f474718b76354760669f1065c17fb50bd264587fb1e8da0856ad1f9ec5d"
+  },
+  {
+    "file": "toolbar/online.svg",
+    "purpose": "Vector toolbar icon for online",
+    "width": 33,
+    "height": 33,
+    "sha256": "f46c376d8663b299363ca77624586860ce43583731d973244e7858290fd449da"
+  },
+  {
+    "file": "toolbar/open-mix-window.svg",
+    "purpose": "Vector toolbar icon for open-mix-window",
+    "width": 31,
+    "height": 20,
+    "sha256": "f9d48a5314dda26612cedde13c6f9a39501ea622ea101b8eb3a1d4363cbf4358"
+  },
+  {
+    "file": "toolbar/playlists-follow-edit.svg",
+    "purpose": "Vector toolbar icon for playlists-follow-edit",
+    "width": 31,
+    "height": 20,
+    "sha256": "8f4420ac94f67c32de82e4454d4b3f1f5c2ae897289bb923e7e28d15d7f3f890"
+  },
+  {
+    "file": "toolbar/play-loop.svg",
+    "purpose": "Vector toolbar icon for play-loop",
+    "width": 33,
+    "height": 33,
+    "sha256": "f3c17e9b2206578261b01076832bb78949c76f952c223a730bb8d774af1bc639"
+  },
+  {
+    "file": "toolbar/play.svg",
+    "purpose": "Vector toolbar icon for play",
+    "width": 33,
+    "height": 33,
+    "sha256": "9e23fce4dcf3b2ffff0099ed979fb08e1d8073c0eb4a681c88ea5af8087f1fb4"
+  },
+  {
+    "file": "toolbar/record-destructive.svg",
+    "purpose": "Vector toolbar icon for record-destructive",
+    "width": 33,
+    "height": 33,
+    "sha256": "63de434dd1582af3a0995b64625e6e2e1a6232ee3b8ce1cfa28524a2fea91740"
+  },
+  {
+    "file": "toolbar/record-enable.svg",
+    "purpose": "Vector toolbar icon for record-enable",
+    "width": 13,
+    "height": 13,
+    "sha256": "053c3e4e9e6b6e87acd8e59b0f6087fe747f84b7690dab00af624c4a0445c36f"
+  },
+  {
+    "file": "toolbar/record-loop.svg",
+    "purpose": "Vector toolbar icon for record-loop",
+    "width": 33,
+    "height": 33,
+    "sha256": "eeceaa8d8564c53b872e1e6fd24b2f17ddf209c6903d7ae1faa6840eb031ae5b"
+  },
+  {
+    "file": "toolbar/record-quickpunch.svg",
+    "purpose": "Vector toolbar icon for record-quickpunch",
+    "width": 33,
+    "height": 33,
+    "sha256": "3838c6091538ad1b7101d0703460fd0cb681bcf48df1a82c3af6e969e6b27c3a"
+  },
+  {
+    "file": "toolbar/record.svg",
+    "purpose": "Vector toolbar icon for record",
+    "width": 33,
+    "height": 33,
+    "sha256": "f63099f2a1d0d0fbe05b804857c8fe667059161ca6d9cfca21b558366f585f87"
+  },
+  {
+    "file": "toolbar/return-to-zero.svg",
+    "purpose": "Vector toolbar icon for return-to-zero",
+    "width": 33,
+    "height": 33,
+    "sha256": "5acc7ef08cd8fd4ad27a758c03fb9729912fff58d29649be28df24ef28b976d5"
+  },
+  {
+    "file": "toolbar/rewind.svg",
+    "purpose": "Vector toolbar icon for rewind",
+    "width": 33,
+    "height": 33,
+    "sha256": "42fad86d73fda2ea453ca6268ed5e6a3a7959cf83a09cb4dac887e2730fa8cfe"
+  },
+  {
+    "file": "toolbar/ruler-add.svg",
+    "purpose": "Vector toolbar icon for ruler-add",
+    "width": 12,
+    "height": 12,
+    "sha256": "50ee1c34125347fbd84057a3d6121e0b43997288071964ede7ca8116f0a77c0b"
+  },
+  {
+    "file": "toolbar/ruler-marker.svg",
+    "purpose": "Vector toolbar icon for ruler-marker",
+    "width": 12,
+    "height": 12,
+    "sha256": "1f2eac8a3f926213b5f899d5700c5d2ecb15371faa6150d96d63b87a6db26e78"
+  },
+  {
+    "file": "toolbar/ruler-song-start.svg",
+    "purpose": "Vector toolbar icon for ruler-song-start",
+    "width": 12,
+    "height": 12,
+    "sha256": "6c8dac14b76eed7347732c5cd04d0c462abfae3629e93d044f75789b956921e1"
+  },
+  {
+    "file": "toolbar/show-dot.svg",
+    "purpose": "Vector toolbar icon for show-dot",
+    "width": 13,
+    "height": 13,
+    "sha256": "d2da521c7e53d35aafedccb9949ff08c5bb7da1651475b30ad1a060931cf5ff3"
+  },
+  {
+    "file": "toolbar/show-editor.svg",
+    "purpose": "Vector toolbar icon for show-editor",
+    "width": 15,
+    "height": 15,
+    "sha256": "9c584f8abf378b66bf8dc371e2114542b24742caaa7b74925b62fcb2d0705084"
+  },
+  {
+    "file": "toolbar/show-lists.svg",
+    "purpose": "Vector toolbar icon for show-lists",
+    "width": 15,
+    "height": 15,
+    "sha256": "8cca1232496c242b0a5d86fc3f2308605c47703eada7f82f732906ee49bd8b54"
+  },
+  {
+    "file": "toolbar/status-freeze.svg",
+    "purpose": "Vector toolbar icon for status-freeze",
+    "width": 12,
+    "height": 12,
+    "sha256": "29f43074283e0c7dff24298da9054056d317a1828cf939e215f8d031be06713b"
+  },
+  {
+    "file": "toolbar/status-mute.svg",
+    "purpose": "Vector toolbar icon for status-mute",
+    "width": 12,
+    "height": 12,
+    "sha256": "09421b9b5489ea80a2ed715815abe86532a4eafc35f3bc61d1fdde3c1d279127"
+  },
+  {
+    "file": "toolbar/status-session-online.svg",
+    "purpose": "Vector toolbar icon for status-session-online",
+    "width": 12,
+    "height": 12,
+    "sha256": "ecc0d93ea3ae7915368b1ca49784af0911695187f99798eadb94b76af0f2b765"
+  },
+  {
+    "file": "toolbar/status-solo.svg",
+    "purpose": "Vector toolbar icon for status-solo",
+    "width": 12,
+    "height": 12,
+    "sha256": "1d4ecb78622df6eabbd36f0247af26589eb86c666e7a8ed0ef1f7d2d3a61002f"
+  },
+  {
+    "file": "toolbar/status-task.svg",
+    "purpose": "Vector toolbar icon for status-task",
+    "width": 12,
+    "height": 12,
+    "sha256": "b408a2e17af730584f9c2706d8b02ba6ff4333bf977e9d2c246adef68957d5c7"
+  },
+  {
+    "file": "toolbar/status-timeline-online.svg",
+    "purpose": "Vector toolbar icon for status-timeline-online",
+    "width": 12,
+    "height": 12,
+    "sha256": "f807cf9fa4e9cbf9e6cf61df511bbe3f8ba7035ff6a843f70c1e47c58b89628b"
+  },
+  {
+    "file": "toolbar/stop.svg",
+    "purpose": "Vector toolbar icon for stop",
+    "width": 33,
+    "height": 33,
+    "sha256": "db22c4a7e23e18ccbbbad801f0b0cdf46a00318325619014072daa3b972cdfaf"
+  },
+  {
+    "file": "toolbar/tab-to-transient.svg",
+    "purpose": "Vector toolbar icon for tab-to-transient",
+    "width": 31,
+    "height": 20,
+    "sha256": "d83e023f3a4fd22a91d5594906028d21e58ba235ef542f0bc896db56825245b4"
+  },
+  {
+    "file": "toolbar/timebase-samples.svg",
+    "purpose": "Vector toolbar icon for timebase-samples",
+    "width": 13,
+    "height": 13,
+    "sha256": "00f26f110ea6d444ae14649f9980c38816eef58b86ef789441952c085884d756"
+  },
+  {
+    "file": "toolbar/timebase-ticks.svg",
+    "purpose": "Vector toolbar icon for timebase-ticks",
+    "width": 13,
+    "height": 13,
+    "sha256": "497b26b21e1c1b636754be175fd13b95e4ac534050e454b44d94fd9c77f65dbc"
+  },
+  {
+    "file": "toolbar/tool-grabber-separation.svg",
+    "purpose": "Vector toolbar icon for tool-grabber-separation",
+    "width": 38,
+    "height": 33,
+    "sha256": "3d41e940ac60b2264110dca2e06c93068185f56260e4a23b35a52d1da8321768"
+  },
+  {
+    "file": "toolbar/tool-grabber.svg",
+    "purpose": "Vector toolbar icon for tool-grabber",
+    "width": 38,
+    "height": 33,
+    "sha256": "2c2ad7d0a11cf2894866b9f73f7c507713b3008e4f62422ce85cfbd928715f2a"
+  },
+  {
+    "file": "toolbar/tool-pencil-line.svg",
+    "purpose": "Vector toolbar icon for tool-pencil-line",
+    "width": 38,
+    "height": 33,
+    "sha256": "77b71545c3d852f765a6b3f4255ccf70fd379bfc83f63570082af1731c355b9f"
+  },
+  {
+    "file": "toolbar/tool-pencil.svg",
+    "purpose": "Vector toolbar icon for tool-pencil",
+    "width": 38,
+    "height": 33,
+    "sha256": "34432e809a8e924961cb9f187667ce924c55b028bccf48450621a93657f88a92"
+  },
+  {
+    "file": "toolbar/tool-scrubber.svg",
+    "purpose": "Vector toolbar icon for tool-scrubber",
+    "width": 38,
+    "height": 33,
+    "sha256": "4d62c1cc6e4d2c81f03c3e124825b7d330f9f397ade36a6ea1965e1677129c1f"
+  },
+  {
+    "file": "toolbar/tool-selector.svg",
+    "purpose": "Vector toolbar icon for tool-selector",
+    "width": 38,
+    "height": 33,
+    "sha256": "8ae067cc6ed0dd127ebec90c991032d16e055c027f0dcf7f6c400af68b8f7726"
+  },
+  {
+    "file": "toolbar/tool-trim-loop.svg",
+    "purpose": "Vector toolbar icon for tool-trim-loop",
+    "width": 38,
+    "height": 33,
+    "sha256": "ca79694cc4197641abefcfbfc9935827bce30b5836c165ad118ec9e5d1c8ea50"
+  },
+  {
+    "file": "toolbar/tool-trim.svg",
+    "purpose": "Vector toolbar icon for tool-trim",
+    "width": 38,
+    "height": 33,
+    "sha256": "e7707edd1099f24b96fbfad08e568ec00e3a7f64af54e651fa021691c0f7a406"
+  },
+  {
+    "file": "toolbar/tool-trim-tce.svg",
+    "purpose": "Vector toolbar icon for tool-trim-tce",
+    "width": 38,
+    "height": 33,
+    "sha256": "d65b0b0cb7ab07a133bfd497ed8c38f84eb65155e89533c9a253b5588f2d7d4e"
+  },
+  {
+    "file": "toolbar/tool-zoom.svg",
+    "purpose": "Vector toolbar icon for tool-zoom",
+    "width": 38,
+    "height": 33,
+    "sha256": "cc91286da8ba666ab38666702a6d21787d8fea93e3a2dc303d6c423d7f102d46"
+  },
+  {
+    "file": "toolbar/track-audio.svg",
+    "purpose": "Vector toolbar icon for track-audio",
+    "width": 13,
+    "height": 13,
+    "sha256": "c894df058b79276173fbb19d79ed5bc8cbff64ea017c2089947bad16503efbee"
+  },
+  {
+    "file": "toolbar/track-aux.svg",
+    "purpose": "Vector toolbar icon for track-aux",
+    "width": 13,
+    "height": 13,
+    "sha256": "5ff47ee99b13e5766b29e5210d1079a8399e10cf7df01fb5b348f92ed4627829"
+  },
+  {
+    "file": "toolbar/track-folder.svg",
+    "purpose": "Vector toolbar icon for track-folder",
+    "width": 13,
+    "height": 13,
+    "sha256": "74564e0159ef0f7a2f9cdd6d173c5859add9ebf88ce7db4dc090d05463683855"
+  },
+  {
+    "file": "toolbar/track-instrument.svg",
+    "purpose": "Vector toolbar icon for track-instrument",
+    "width": 13,
+    "height": 13,
+    "sha256": "d0b74d028c790154552790a48468c7c11d81344357bb5d5bba4bab6d99694c0a"
+  },
+  {
+    "file": "toolbar/track-master.svg",
+    "purpose": "Vector toolbar icon for track-master",
+    "width": 13,
+    "height": 13,
+    "sha256": "4954c7764fcb0f27cb349225f7ef7ebe584b9eaf82ed4e55215cadb1269f0b5c"
+  },
+  {
+    "file": "toolbar/track-midi.svg",
+    "purpose": "Vector toolbar icon for track-midi",
+    "width": 13,
+    "height": 13,
+    "sha256": "5a006415f5a75ad8e99ba578e7fb11a3024a3fa6121db37391b456c7436d3926"
+  },
+  {
+    "file": "toolbar/track-routing-folder.svg",
+    "purpose": "Vector toolbar icon for track-routing-folder",
+    "width": 13,
+    "height": 13,
+    "sha256": "baa679196dd0baafe7223e06a812222c0fa679998886311820f02cc0eb3da045"
+  },
+  {
+    "file": "toolbar/track-vca.svg",
+    "purpose": "Vector toolbar icon for track-vca",
+    "width": 13,
+    "height": 13,
+    "sha256": "e22e040f7faa605106a4b0170811d51effe4ba13e40618ae95a7f37ccbd81a51"
+  },
+  {
+    "file": "toolbar/track-video.svg",
+    "purpose": "Vector toolbar icon for track-video",
+    "width": 13,
+    "height": 13,
+    "sha256": "27fc7fee984a10f4a86c23574e928b7a2425f48e95ce70c96ec6380c788d3ee3"
+  },
+  {
+    "file": "toolbar/velocity-off.svg",
+    "purpose": "Vector toolbar icon for velocity-off",
+    "width": 13,
+    "height": 13,
+    "sha256": "5c7037e440af0b1c242ac29557fd1a17373c7d89965a0811b3f2490c01a8d3be"
+  },
+  {
+    "file": "toolbar/velocity-on.svg",
+    "purpose": "Vector toolbar icon for velocity-on",
+    "width": 13,
+    "height": 13,
+    "sha256": "ad0bc00072aa4a604ce9ec462034eea0438080287e31084f11bd227909ab4255"
+  },
+  {
+    "file": "toolbar/view-selector.svg",
+    "purpose": "Vector toolbar icon for view-selector",
+    "width": 15,
+    "height": 15,
+    "sha256": "5c5e3a1a68e50386a636dd3ec2ec0d18e5bf991fb5317940a4ffd9079327113c"
+  },
+  {
+    "file": "toolbar/wait-for-note.svg",
+    "purpose": "Vector toolbar icon for wait-for-note",
+    "width": 31,
+    "height": 20,
+    "sha256": "10b294178fbab9e81af49b31d0ede737efd818306f28fe6b2ad582e9f101db55"
+  },
+  {
+    "file": "toolbar/zoom-audio.svg",
+    "purpose": "Vector toolbar icon for zoom-audio",
+    "width": 31,
+    "height": 33,
+    "sha256": "72256a0bbb1dbd500aeba949627284dbe8372b555b8f6a8ed952364a26351512"
+  },
+  {
+    "file": "toolbar/zoom-h-in.svg",
+    "purpose": "Vector toolbar icon for zoom-h-in",
+    "width": 15,
+    "height": 15,
+    "sha256": "f01767f6f1b77b194fb88f326e4d126849b5faa26b9100b461ae966ab7945611"
+  },
+  {
+    "file": "toolbar/zoom-h-out.svg",
+    "purpose": "Vector toolbar icon for zoom-h-out",
+    "width": 15,
+    "height": 15,
+    "sha256": "f93b7e240529a2b8eccdfdda875d322339aa8b72e23fbddcd40cf3bb5713f3b0"
+  },
+  {
+    "file": "toolbar/zoom-in-h.svg",
+    "purpose": "Vector toolbar icon for zoom-in-h",
+    "width": 15,
+    "height": 33,
+    "sha256": "9f829762d2fd9e67c20d863072182316ec8160772811f892b6b5151eafd1bf13"
+  },
+  {
+    "file": "toolbar/zoom-midi.svg",
+    "purpose": "Vector toolbar icon for zoom-midi",
+    "width": 31,
+    "height": 33,
+    "sha256": "774c0336f8f04e2d960b5f11b854ff2b9b5046477e2e4175c6bbfe8674e5f61f"
+  },
+  {
+    "file": "toolbar/zoom-out-h.svg",
+    "purpose": "Vector toolbar icon for zoom-out-h",
+    "width": 15,
+    "height": 33,
+    "sha256": "d089876be875da4b8f65198f36c6d0d2bd8dd42c0fc82b9601520cac102d1c14"
+  },
+  {
+    "file": "toolbar/zoom-toggle.svg",
+    "purpose": "Vector toolbar icon for zoom-toggle",
+    "width": 31,
+    "height": 20,
+    "sha256": "3eee499d18e881363a3b392643d396e142640efc0649961ee833c28fda8334d5"
+  },
+  {
+    "file": "toolbar/zoom-v-in.svg",
+    "purpose": "Vector toolbar icon for zoom-v-in",
+    "width": 15,
+    "height": 15,
+    "sha256": "a1c1f8b81496cba011282ebfb9299177073cda8fa851524576369f4c98bbd817"
+  },
+  {
+    "file": "toolbar/zoom-v-out.svg",
+    "purpose": "Vector toolbar icon for zoom-v-out",
+    "width": 15,
+    "height": 15,
+    "sha256": "66ca0d8a30e0656f525b9b7c36a1dca172eb06cb68bad9afd782187ee71542bc"
+  },
+  {
+    "file": "toolbar/automation-follows-edit.png",
+    "purpose": "Raster toolbar icon for automation-follows-edit",
+    "width": 124,
+    "height": 80,
+    "sha256": "4b3429a90aec8bfd0faf21d9ae3f24816f7728b97acf184e4e31486da04e1bfc"
+  },
+  {
+    "file": "toolbar/clock-small.png",
+    "purpose": "Raster toolbar icon for clock-small",
+    "width": 52,
+    "height": 52,
+    "sha256": "36c6d53167cc85862c6f0122bd1a1eee46e652b3e650cf30b556043bd539342d"
+  },
+  {
+    "file": "toolbar/conductor.png",
+    "purpose": "Raster toolbar icon for conductor",
+    "width": 124,
+    "height": 80,
+    "sha256": "7a61758d57ebb6caa11cf5aaa6e2aa7804d927fb9521b01b4bb0ffaf0fa5746d"
+  },
+  {
+    "file": "toolbar/count-off.png",
+    "purpose": "Raster toolbar icon for count-off",
+    "width": 124,
+    "height": 80,
+    "sha256": "6d5b720481cc4173949545ac95c375d342b51f570a1614000633ad473995726b"
+  },
+  {
+    "file": "toolbar/disclose-closed.png",
+    "purpose": "Raster toolbar icon for disclose-closed",
+    "width": 52,
+    "height": 52,
+    "sha256": "2cb7d91f49a7be1ae2d9fab5cd7a2a80613fc6cf05e8d92d79b6d440e8b98132"
+  },
+  {
+    "file": "toolbar/disclose-open.png",
+    "purpose": "Raster toolbar icon for disclose-open",
+    "width": 52,
+    "height": 52,
+    "sha256": "3149c9947983c0b3a299f98dcfcb7e032a2fa782d052d531c6d0186fcee1d2af"
+  },
+  {
+    "file": "toolbar/dropdown.png",
+    "purpose": "Raster toolbar icon for dropdown",
+    "width": 52,
+    "height": 52,
+    "sha256": "1523ce48c57781676897bf23a8ff08ed0e701fdd72b430c6f70109bd73d9a811"
+  },
+  {
+    "file": "toolbar/dropdown-small.png",
+    "purpose": "Raster toolbar icon for dropdown-small",
+    "width": 52,
+    "height": 52,
+    "sha256": "d804adf783a1d6e8c7607dcac00b014939f0910ed8cde08404ecc4c23d9c74ec"
+  },
+  {
+    "file": "toolbar/elastic.png",
+    "purpose": "Raster toolbar icon for elastic",
+    "width": 52,
+    "height": 52,
+    "sha256": "cc3245f914aad858f6ceadb873fb2e2f5e047f25b8e21ace609fe837658b7edb"
+  },
+  {
+    "file": "toolbar/fast-forward.png",
+    "purpose": "Raster toolbar icon for fast-forward",
+    "width": 132,
+    "height": 132,
+    "sha256": "7461578e186244c75afdbdee74437ae79fe5e3f3f14c12cb2b8b8fb79be8ec3b"
+  },
+  {
+    "file": "toolbar/freeze.png",
+    "purpose": "Raster toolbar icon for freeze",
+    "width": 52,
+    "height": 52,
+    "sha256": "82dda5b6f1380b87d2c71478eec592f52ecafcbc0f4de841893cf2efc9ca4c6d"
+  },
+  {
+    "file": "toolbar/go-to-end.png",
+    "purpose": "Raster toolbar icon for go-to-end",
+    "width": 132,
+    "height": 132,
+    "sha256": "70db6ef744a9b9a9a69be84dd414ef0f4f6240187a62438be1f1b6155200e11f"
+  },
+  {
+    "file": "toolbar/hide-dot.png",
+    "purpose": "Raster toolbar icon for hide-dot",
+    "width": 52,
+    "height": 52,
+    "sha256": "c55286ca85c3a6ecef9c47755b765db467229a1b27afa8fb10587059c024e40a"
+  },
+  {
+    "file": "toolbar/hide-lists.png",
+    "purpose": "Raster toolbar icon for hide-lists",
+    "width": 60,
+    "height": 60,
+    "sha256": "d1474a17b294be70c27b0094aaca96d7e88b239ddd94e4f300a58f0e8d1fb95d"
+  },
+  {
+    "file": "toolbar/input-monitor.png",
+    "purpose": "Raster toolbar icon for input-monitor",
+    "width": 52,
+    "height": 52,
+    "sha256": "5480afea958bc4b4279e2463f269388054c36cb3018619483c1761ec46141fd1"
+  },
+  {
+    "file": "toolbar/insertion-follows-playback.png",
+    "purpose": "Raster toolbar icon for insertion-follows-playback",
+    "width": 124,
+    "height": 80,
+    "sha256": "3f7966b030d42fbe071b0776f81f984f93fbb88b4f253ba666296491e21aabd1"
+  },
+  {
+    "file": "toolbar/keyboard-focus.png",
+    "purpose": "Raster toolbar icon for keyboard-focus",
+    "width": 52,
+    "height": 52,
+    "sha256": "c49fad61579533e997a22a854f86c098181fdfed69c18cded841349d02da4939"
+  },
+  {
+    "file": "toolbar/layered-editing.png",
+    "purpose": "Raster toolbar icon for layered-editing",
+    "width": 124,
+    "height": 80,
+    "sha256": "5974bf3182b71fb4ab360cbe9f984c7a5b6c5b85f45e902e62a558b6c05ccc80"
+  },
+  {
+    "file": "toolbar/link-timeline-edit.png",
+    "purpose": "Raster toolbar icon for link-timeline-edit",
+    "width": 124,
+    "height": 80,
+    "sha256": "07afd2289e2a60e794b8f4a1c96a2a2ef7ea93e0d26431b4cd7ed627686d8b04"
+  },
+  {
+    "file": "toolbar/link-track-edit.png",
+    "purpose": "Raster toolbar icon for link-track-edit",
+    "width": 124,
+    "height": 80,
+    "sha256": "2862d258bba6aaf9e56ad08e6cd5be0d1ca509db230e1c9fb1820a92e8cae499"
+  },
+  {
+    "file": "toolbar/markers-follow-edit.png",
+    "purpose": "Raster toolbar icon for markers-follow-edit",
+    "width": 124,
+    "height": 80,
+    "sha256": "f9efab74964601514d9f4c2a2a9074fdc8cec9c2a0752701bc50663bb9138114"
+  },
+  {
+    "file": "toolbar/menu-round.png",
+    "purpose": "Raster toolbar icon for menu-round",
+    "width": 52,
+    "height": 52,
+    "sha256": "2ada31edd58172b1f4470290e93b0ff4e20c8323245efc77d7fbaa2b574ec078"
+  },
+  {
+    "file": "toolbar/metronome.png",
+    "purpose": "Raster toolbar icon for metronome",
+    "width": 124,
+    "height": 80,
+    "sha256": "1030835fb335234c15fcca8a4426aef8081628a219bd76ddffaf8f82eba1ec93"
+  },
+  {
+    "file": "toolbar/midi-merge.png",
+    "purpose": "Raster toolbar icon for midi-merge",
+    "width": 124,
+    "height": 80,
+    "sha256": "daee03b6910c292dac1ad35bf0075c5d37dacf3b35ad148c04e11e022fbb4b18"
+  },
+  {
+    "file": "toolbar/mirrored-midi.png",
+    "purpose": "Raster toolbar icon for mirrored-midi",
+    "width": 124,
+    "height": 80,
+    "sha256": "36ea0b2b93c0aec84bc0cc25ed5af83356871866aecf4a4b4d1a6a7e9e90ca28"
+  },
+  {
+    "file": "toolbar/note-duration-follows-clip.png",
+    "purpose": "Raster toolbar icon for note-duration-follows-clip",
+    "width": 124,
+    "height": 80,
+    "sha256": "7aef86d637b25572964d89478b5f7161dc637c299d97cb60034d2772cc368b20"
+  },
+  {
+    "file": "toolbar/note-eighth.png",
+    "purpose": "Raster toolbar icon for note-eighth",
+    "width": 52,
+    "height": 52,
+    "sha256": "926d0af73d667cca54f123678ff5ac0111c20e396eec8a828194b18e14498b26"
+  },
+  {
+    "file": "toolbar/note-eighth-triplet.png",
+    "purpose": "Raster toolbar icon for note-eighth-triplet",
+    "width": 52,
+    "height": 52,
+    "sha256": "bcdafb09e38c753553060506b2e95e1b1221ce82ef9825c4a51c958dbacef1d4"
+  },
+  {
+    "file": "toolbar/note-pitch.png",
+    "purpose": "Raster toolbar icon for note-pitch",
+    "width": 52,
+    "height": 52,
+    "sha256": "5a243e602912aa2d269a8ba6027babe178a368c6d8b8c873b29c36d5891b49b5"
+  },
+  {
+    "file": "toolbar/note-quarter.png",
+    "purpose": "Raster toolbar icon for note-quarter",
+    "width": 52,
+    "height": 52,
+    "sha256": "c6855efdff04a646cc4953b930c8468728a835ca050dae69682d88f66b596448"
+  },
+  {
+    "file": "toolbar/note-sixteenth.png",
+    "purpose": "Raster toolbar icon for note-sixteenth",
+    "width": 52,
+    "height": 52,
+    "sha256": "218ddbd58080a6d03e50cbb68a1954ca2da75c28329998f5ab4a0ff7db18de9c"
+  },
+  {
+    "file": "toolbar/note-thirtysecond.png",
+    "purpose": "Raster toolbar icon for note-thirtysecond",
+    "width": 52,
+    "height": 52,
+    "sha256": "de168e25483f641a350b3bfc5e468b4eec2ce47f67cc4d3f4fa5dd926994392c"
+  },
+  {
+    "file": "toolbar/online.png",
+    "purpose": "Raster toolbar icon for online",
+    "width": 132,
+    "height": 132,
+    "sha256": "a1811d0dd3f1c26c055e3d58cd5a9c8a5fdda1598b536d3c942be5d95d7469eb"
+  },
+  {
+    "file": "toolbar/open-mix-window.png",
+    "purpose": "Raster toolbar icon for open-mix-window",
+    "width": 124,
+    "height": 80,
+    "sha256": "a31b52b9f606d510e8b22628be07f90abf2a046177a6d591a4baf87b4cbf8a6d"
+  },
+  {
+    "file": "toolbar/playlists-follow-edit.png",
+    "purpose": "Raster toolbar icon for playlists-follow-edit",
+    "width": 124,
+    "height": 80,
+    "sha256": "fcd17c7d7df5ace28d78a2fadc13519e9ffe564dca2dd9d8a2881ac6360f1fe4"
+  },
+  {
+    "file": "toolbar/play-loop.png",
+    "purpose": "Raster toolbar icon for play-loop",
+    "width": 132,
+    "height": 132,
+    "sha256": "57cef3af013f41fc539d57a18ee092b2388a5b2fe5fd68e2775d18b7155a1f63"
+  },
+  {
+    "file": "toolbar/play.png",
+    "purpose": "Raster toolbar icon for play",
+    "width": 132,
+    "height": 132,
+    "sha256": "c7fa8cd357d859aa0b31f2f05f4cbf5af02b879615644e03237ab26723a9bb7a"
+  },
+  {
+    "file": "toolbar/record-destructive.png",
+    "purpose": "Raster toolbar icon for record-destructive",
+    "width": 132,
+    "height": 132,
+    "sha256": "eaa7b4b13690a12181c0b5e69591d4578fb2a2e2fd2966d0aa3379110a228adb"
+  },
+  {
+    "file": "toolbar/record-enable.png",
+    "purpose": "Raster toolbar icon for record-enable",
+    "width": 52,
+    "height": 52,
+    "sha256": "29a5ec853797c1a1f8c3d879ba24443e31ea1724ec297f8950b7da68115ed1d1"
+  },
+  {
+    "file": "toolbar/record-loop.png",
+    "purpose": "Raster toolbar icon for record-loop",
+    "width": 132,
+    "height": 132,
+    "sha256": "c4f2d4851ab1a4c500ec2d08bc7080863d14cf0f2ae24f737df8ede901a1a52c"
+  },
+  {
+    "file": "toolbar/record.png",
+    "purpose": "Raster toolbar icon for record",
+    "width": 132,
+    "height": 132,
+    "sha256": "f97ce3a8a823eb305447b1d00129f7237fe003f5bc08a07f0747267bdcf5ddc7"
+  },
+  {
+    "file": "toolbar/record-quickpunch.png",
+    "purpose": "Raster toolbar icon for record-quickpunch",
+    "width": 132,
+    "height": 132,
+    "sha256": "ddcb82d65d0675401790ac51bc2ffeb1c8abe0be7f85c1b228d42bc5a69387fa"
+  },
+  {
+    "file": "toolbar/return-to-zero.png",
+    "purpose": "Raster toolbar icon for return-to-zero",
+    "width": 132,
+    "height": 132,
+    "sha256": "a984fa8105d8c52d879d9dc891ac2b52fdd731d2b294b062b372570cc78810f3"
+  },
+  {
+    "file": "toolbar/rewind.png",
+    "purpose": "Raster toolbar icon for rewind",
+    "width": 132,
+    "height": 132,
+    "sha256": "7920e918bbd02b9c7a66cf11ca5bfcbab683bbbe4fc5510ce4820cf3c5867cdc"
+  },
+  {
+    "file": "toolbar/ruler-add.png",
+    "purpose": "Raster toolbar icon for ruler-add",
+    "width": 48,
+    "height": 48,
+    "sha256": "d3f3fb524e9cd531686b8d308f6024a0abaca46391a43a024dc336b1b6098b8b"
+  },
+  {
+    "file": "toolbar/ruler-marker.png",
+    "purpose": "Raster toolbar icon for ruler-marker",
+    "width": 48,
+    "height": 48,
+    "sha256": "f10c5355e2f41e0c30e484324849a39b80c4b799a428514fc5baa9c2555ac6f1"
+  },
+  {
+    "file": "toolbar/ruler-song-start.png",
+    "purpose": "Raster toolbar icon for ruler-song-start",
+    "width": 48,
+    "height": 48,
+    "sha256": "bcf66d934fb671483ce6e4bfe4d859076eed47ea714028f6ff59eb6bb7678e39"
+  },
+  {
+    "file": "toolbar/show-dot.png",
+    "purpose": "Raster toolbar icon for show-dot",
+    "width": 52,
+    "height": 52,
+    "sha256": "c93ec1a4a8a50c9b3ca49f063f5b3941bc2245f688f686d931ee696a6d33e3b6"
+  },
+  {
+    "file": "toolbar/show-editor.png",
+    "purpose": "Raster toolbar icon for show-editor",
+    "width": 60,
+    "height": 60,
+    "sha256": "fa3c6430fc6a1da95c6bea2f8e57b7db850c97c1be4d1ac199e5c5cf72349beb"
+  },
+  {
+    "file": "toolbar/show-lists.png",
+    "purpose": "Raster toolbar icon for show-lists",
+    "width": 60,
+    "height": 60,
+    "sha256": "0ca4fbd6922ddf2b94a6f68a760cf9a38e3960838db9628e1a98df3056ee711b"
+  },
+  {
+    "file": "toolbar/status-freeze.png",
+    "purpose": "Raster toolbar icon for status-freeze",
+    "width": 48,
+    "height": 48,
+    "sha256": "f0f0a058a8dcad7d8f740168e2de4312f8d730c4ed6c087bcd43356a560edc8f"
+  },
+  {
+    "file": "toolbar/status-mute.png",
+    "purpose": "Raster toolbar icon for status-mute",
+    "width": 48,
+    "height": 48,
+    "sha256": "73f9f594d343e64c9b266a0707cf7e9f8f442ff426bf9b5844c98209e87455b3"
+  },
+  {
+    "file": "toolbar/status-session-online.png",
+    "purpose": "Raster toolbar icon for status-session-online",
+    "width": 48,
+    "height": 48,
+    "sha256": "47a5eca335e74044820016c0847052d50dce3ec0243f83073caac0c816d54235"
+  },
+  {
+    "file": "toolbar/status-solo.png",
+    "purpose": "Raster toolbar icon for status-solo",
+    "width": 48,
+    "height": 48,
+    "sha256": "c21bb79733302d107d424f99bb534f4ae706cbeee6f5634b87e79affb7231525"
+  },
+  {
+    "file": "toolbar/status-task.png",
+    "purpose": "Raster toolbar icon for status-task",
+    "width": 48,
+    "height": 48,
+    "sha256": "5eb3b68aed4520a1bb365d8c8b38145e0c96a207d281c800f46e3714b9c1ab37"
+  },
+  {
+    "file": "toolbar/status-timeline-online.png",
+    "purpose": "Raster toolbar icon for status-timeline-online",
+    "width": 48,
+    "height": 48,
+    "sha256": "3c0e6acf61cb2dfbb47b843f013475955b22100f027b84c97b75067f29359b02"
+  },
+  {
+    "file": "toolbar/stop.png",
+    "purpose": "Raster toolbar icon for stop",
+    "width": 132,
+    "height": 132,
+    "sha256": "ce5fa2761a38c5b1037485250b5c7dacb085cb370b4ba0d3960f11af030d5fff"
+  },
+  {
+    "file": "toolbar/tab-to-transient.png",
+    "purpose": "Raster toolbar icon for tab-to-transient",
+    "width": 124,
+    "height": 80,
+    "sha256": "a8a6fb0abc3d5646e359992e58c478d64e45361af886d1b482a2f175f9d9f1da"
+  },
+  {
+    "file": "toolbar/timebase-samples.png",
+    "purpose": "Raster toolbar icon for timebase-samples",
+    "width": 52,
+    "height": 52,
+    "sha256": "a14b95a1c7ee793aa751f8923a3654763703c543daf287dd1a4516aa63fd2714"
+  },
+  {
+    "file": "toolbar/timebase-ticks.png",
+    "purpose": "Raster toolbar icon for timebase-ticks",
+    "width": 52,
+    "height": 52,
+    "sha256": "02e7976d6ebdd0d0d4925ad62fe19a1979786f88306b20f462853963ec375361"
+  },
+  {
+    "file": "toolbar/tool-grabber.png",
+    "purpose": "Raster toolbar icon for tool-grabber",
+    "width": 152,
+    "height": 132,
+    "sha256": "27572c6c6beda87d09f0e9cd8502ca73d7da5a71e70e9d48d6e85cc88dfb4029"
+  },
+  {
+    "file": "toolbar/tool-grabber-separation.png",
+    "purpose": "Raster toolbar icon for tool-grabber-separation",
+    "width": 152,
+    "height": 132,
+    "sha256": "56887f4bb37e3a12495541ae4c02c007de7c5e609a9b1d87a7a132177415c4c5"
+  },
+  {
+    "file": "toolbar/tool-pencil-line.png",
+    "purpose": "Raster toolbar icon for tool-pencil-line",
+    "width": 152,
+    "height": 132,
+    "sha256": "27fa448c646bb55d95f63abad985a4b277658145a65b2757dc8fca8c3fd43ab7"
+  },
+  {
+    "file": "toolbar/tool-pencil.png",
+    "purpose": "Raster toolbar icon for tool-pencil",
+    "width": 152,
+    "height": 132,
+    "sha256": "e67c567ac90cf028fb28bd53478eff40fe7280fcc6ccf76c764c866dea297e29"
+  },
+  {
+    "file": "toolbar/tool-scrubber.png",
+    "purpose": "Raster toolbar icon for tool-scrubber",
+    "width": 152,
+    "height": 132,
+    "sha256": "13af5ffab8953ed1919a0fb5bdf3e867b73fd96cbfe69b60e11ddba995ea7dd8"
+  },
+  {
+    "file": "toolbar/tool-selector.png",
+    "purpose": "Raster toolbar icon for tool-selector",
+    "width": 152,
+    "height": 132,
+    "sha256": "fdc52a8c061842f356ad3e48424eda2a1c828c250bdfdc21159cb76e4fa11b78"
+  },
+  {
+    "file": "toolbar/tool-trim-loop.png",
+    "purpose": "Raster toolbar icon for tool-trim-loop",
+    "width": 152,
+    "height": 132,
+    "sha256": "a3ddead49d63b7061707447e0020c03f66403547eaa04747abd92e0042f9e23c"
+  },
+  {
+    "file": "toolbar/tool-trim.png",
+    "purpose": "Raster toolbar icon for tool-trim",
+    "width": 152,
+    "height": 132,
+    "sha256": "9befd0080937c2d7d0a28614003e91b9c76f2e36d9cff0810ccfd25879cb196c"
+  },
+  {
+    "file": "toolbar/tool-trim-tce.png",
+    "purpose": "Raster toolbar icon for tool-trim-tce",
+    "width": 152,
+    "height": 132,
+    "sha256": "4fcc6b8849ade6361c4beade0bd4ed8aad8f279b9872b22e50078ed2d7cd765e"
+  },
+  {
+    "file": "toolbar/tool-zoom.png",
+    "purpose": "Raster toolbar icon for tool-zoom",
+    "width": 152,
+    "height": 132,
+    "sha256": "1241b1d9dd7a1bf64a972a96e9da5f1a7eea90dedb121d01fbbcdca7beb3df0c"
+  },
+  {
+    "file": "toolbar/track-audio.png",
+    "purpose": "Raster toolbar icon for track-audio",
+    "width": 52,
+    "height": 52,
+    "sha256": "6cb77d504d46c723b8e4a97550fed09fa9123ed12dd4faa7610a48905062906c"
+  },
+  {
+    "file": "toolbar/track-aux.png",
+    "purpose": "Raster toolbar icon for track-aux",
+    "width": 52,
+    "height": 52,
+    "sha256": "a67b4dd799eafd4686bdd2d492f96d9282840b594f2938f465c09611f8d7ef0a"
+  },
+  {
+    "file": "toolbar/track-folder.png",
+    "purpose": "Raster toolbar icon for track-folder",
+    "width": 52,
+    "height": 52,
+    "sha256": "9dfd3641c0e36c50e73552ad2f8de6b897e35b7425dea315e33181caece4cdcb"
+  },
+  {
+    "file": "toolbar/track-instrument.png",
+    "purpose": "Raster toolbar icon for track-instrument",
+    "width": 52,
+    "height": 52,
+    "sha256": "0d184ec5ca20dd0849b5b4c62acead502f458d3d7390b3d2831afb08f722b4d5"
+  },
+  {
+    "file": "toolbar/track-master.png",
+    "purpose": "Raster toolbar icon for track-master",
+    "width": 52,
+    "height": 52,
+    "sha256": "7b84167502b49d36e0cce0a39d68f40ace7109fa4f8277e334017f7273b11355"
+  },
+  {
+    "file": "toolbar/track-midi.png",
+    "purpose": "Raster toolbar icon for track-midi",
+    "width": 52,
+    "height": 52,
+    "sha256": "5ffbec3e3b2ace12762e948fa41c61ddadcb3915dc842c5f6c3c6c6e9c339c7f"
+  },
+  {
+    "file": "toolbar/track-routing-folder.png",
+    "purpose": "Raster toolbar icon for track-routing-folder",
+    "width": 52,
+    "height": 52,
+    "sha256": "155313e3f7578cbb7168941414af26b9fb8f37a207767f0ef97fe6c3967066d1"
+  },
+  {
+    "file": "toolbar/track-vca.png",
+    "purpose": "Raster toolbar icon for track-vca",
+    "width": 52,
+    "height": 52,
+    "sha256": "a4d63034de6c1ea761a885502f5aa5d4417bbec600a43c70bf990d19b0e1df67"
+  },
+  {
+    "file": "toolbar/track-video.png",
+    "purpose": "Raster toolbar icon for track-video",
+    "width": 52,
+    "height": 52,
+    "sha256": "d9afba8e11ec45e4567c86cace354c843650022f87b6082ac1da92ddd2e601b7"
+  },
+  {
+    "file": "toolbar/velocity-off.png",
+    "purpose": "Raster toolbar icon for velocity-off",
+    "width": 52,
+    "height": 52,
+    "sha256": "3bd157798f7bc4f277306753e647a3ce546648d020be2668df8e91798b6f0f82"
+  },
+  {
+    "file": "toolbar/velocity-on.png",
+    "purpose": "Raster toolbar icon for velocity-on",
+    "width": 52,
+    "height": 52,
+    "sha256": "6328ac57d1dc257e3537f5be809070e2491c7c0523000f9149c5dcc03326cb4a"
+  },
+  {
+    "file": "toolbar/view-selector.png",
+    "purpose": "Raster toolbar icon for view-selector",
+    "width": 60,
+    "height": 60,
+    "sha256": "9faf9b79cc33b7015bd6b884adf8306603a3ec3c173ba0780d5ea9d73a09f445"
+  },
+  {
+    "file": "toolbar/wait-for-note.png",
+    "purpose": "Raster toolbar icon for wait-for-note",
+    "width": 124,
+    "height": 80,
+    "sha256": "8c64950016442e6f10a46adc544c40f0ec1f88f4d88feb2e3eb7b5274de22a7e"
+  },
+  {
+    "file": "toolbar/zoom-audio.png",
+    "purpose": "Raster toolbar icon for zoom-audio",
+    "width": 124,
+    "height": 132,
+    "sha256": "a0e750accd375b4a0b7d4122300c0fbf93435c2a06d4604a80cafea583435e97"
+  },
+  {
+    "file": "toolbar/zoom-h-in.png",
+    "purpose": "Raster toolbar icon for zoom-h-in",
+    "width": 60,
+    "height": 60,
+    "sha256": "4b5145b490f1bd7f5a2af408d6ccc06c4765536263e7db62eaf470b7162c5879"
+  },
+  {
+    "file": "toolbar/zoom-h-out.png",
+    "purpose": "Raster toolbar icon for zoom-h-out",
+    "width": 60,
+    "height": 60,
+    "sha256": "6125a11fdf05e8f7cb621f20a97b759660b50788c696d11a2d3878c9b3623d8c"
+  },
+  {
+    "file": "toolbar/zoom-in-h.png",
+    "purpose": "Raster toolbar icon for zoom-in-h",
+    "width": 60,
+    "height": 132,
+    "sha256": "a4f27c90b130d99408288e2a46ebe8297a8cd7c5e04f64179ee712f96831add9"
+  },
+  {
+    "file": "toolbar/zoom-midi.png",
+    "purpose": "Raster toolbar icon for zoom-midi",
+    "width": 124,
+    "height": 132,
+    "sha256": "0f82a6c9fe22a3de78fa77b698c1a71f9ab424580f3091a0151caecc5f49cccc"
+  },
+  {
+    "file": "toolbar/zoom-out-h.png",
+    "purpose": "Raster toolbar icon for zoom-out-h",
+    "width": 60,
+    "height": 132,
+    "sha256": "092b0bdf8076d314add2304c2acaecdd91e4296668f4ce2873f9f8f6b62e91ef"
+  },
+  {
+    "file": "toolbar/zoom-toggle.png",
+    "purpose": "Raster toolbar icon for zoom-toggle",
+    "width": 124,
+    "height": 80,
+    "sha256": "b0ed06831cbc3ff6c63e8495798cd4f3d2a2e61732cdcc6beed22dc56e636a1d"
+  },
+  {
+    "file": "toolbar/zoom-v-in.png",
+    "purpose": "Raster toolbar icon for zoom-v-in",
+    "width": 60,
+    "height": 60,
+    "sha256": "81e9484e5c6c5ef30179fb59ab09ac97010f1660213de956139a9c60fbf087c6"
+  },
+  {
+    "file": "toolbar/zoom-v-out.png",
+    "purpose": "Raster toolbar icon for zoom-v-out",
+    "width": 60,
+    "height": 60,
+    "sha256": "aafbcf031903d5442203a08991e3eb02c55ce8f3cdcf09bc3fa7ccb0413e76a8"
   }
 ]

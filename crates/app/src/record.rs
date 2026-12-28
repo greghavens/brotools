@@ -48,7 +48,9 @@ struct Progress {
 struct Capture {
     queue: Producer<Frame>,
     state: Arc<Progress>,
+    /// Width of the device, and the two channels that fill a frame.
     channels: usize,
+    keep: [usize; 2],
 }
 impl Capture {
     fn push<T: SizedSample>(&mut self, data: &[T])
@@ -92,8 +94,8 @@ impl Capture {
         let mut peak = 0f32;
         for samples in data.chunks_exact(self.channels) {
             let pair = [
-                f32::from_sample(samples[0]),
-                f32::from_sample(samples[self.channels - 1]),
+                f32::from_sample(samples[self.keep[0]]),
+                f32::from_sample(samples[self.keep[1]]),
             ];
             if !pair[0].is_finite() || !pair[1].is_finite() || self.queue.push(pair).is_err() {
                 self.state.failed.store(true, Release);
@@ -305,27 +307,13 @@ impl Recording {
             });
         let default = device.default_input_config()?;
         let rate = hz.unwrap_or(default.sample_rate());
-        let config = device
-            .supported_input_configs()?
-            .filter(|c| (1..=2).contains(&c.channels()))
-            .filter_map(|c| c.try_with_sample_rate(rate))
-            .filter(|c| {
-                matches!(
-                    c.sample_format(),
-                    SampleFormat::F32 | SampleFormat::I16 | SampleFormat::I32
-                )
-            })
-            .filter(|c| audio_io::accepts(c, setup.block))
-            .max_by_key(|c| {
-                (
-                    c.channels() == default.channels(),
-                    audio_io::precision(c.sample_format()),
-                    c.channels(),
-                )
-            })
-            .ok_or("input needs mono/stereo at project rate and requested buffer size")?;
+        let config = device.supported_input_configs()?;
+        let natural = default.channels();
+        let chosen = audio_io::choose_input(config, rate, setup.block, setup.input_pick, natural);
+        let (config, pick) =
+            chosen.ok_or("input cannot record at the project rate and requested buffer size")?;
         let spec = hound::WavSpec {
-            channels: config.channels(),
+            channels: 1 + u16::from(pick.stereo),
             sample_rate: rate,
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
@@ -340,7 +328,8 @@ impl Recording {
         let capture = Capture {
             queue,
             state: state.clone(),
-            channels: spec.channels as usize,
+            channels: usize::from(config.channels()),
+            keep: [pick.first, pick.last()].map(usize::from),
         };
         let format = config.sample_format();
         let config = audio_io::stream_config(config, setup.block);
@@ -348,6 +337,7 @@ impl Recording {
             SampleFormat::F32 => input::<f32>(&device, config, capture)?,
             SampleFormat::I16 => input::<i16>(&device, config, capture)?,
             SampleFormat::I32 => input::<i32>(&device, config, capture)?,
+            SampleFormat::I24 => input::<cpal::I24>(&device, config, capture)?,
             _ => unreachable!(),
         };
         let temp = tempfile::Builder::new()
@@ -367,7 +357,7 @@ impl Recording {
                 result
             })?;
         let take = Self {
-            input_label: format!("{input_label} · {format:?}"),
+            input_label: format!("{input_label} · In {pick} · {format:?}"),
             stream: Some(stream),
             state,
             writer: Some(writer),
@@ -627,6 +617,7 @@ mod tests {
                 queue,
                 state: state.clone(),
                 channels: 2,
+                keep: [0, 1],
             };
             let input = (0..total)
                 .flat_map(|i| [i as f32 / 16., -(i as f32) / 16.])
@@ -720,6 +711,7 @@ mod tests {
             queue,
             state: state.clone(),
             channels: 2,
+            keep: [0, 1],
         };
         // Leave the consumer idle for the equivalent of 1.5 seconds at 48 kHz.
         for _ in 0..150 {
@@ -731,6 +723,33 @@ mod tests {
         assert_eq!(capacity(384000), 1_920_000);
     }
     #[test]
+    fn only_the_picked_inputs_of_a_wide_interface_are_recorded() {
+        for (keep, expected) in [
+            ([2, 3], [[2., 3.], [6., 7.]]),
+            ([1, 1], [[1., 1.], [5., 5.]]),
+        ] {
+            let (queue, mut reader) = RingBuffer::new(8);
+            let state = Arc::new(Progress {
+                limit: Some(2),
+                ..Default::default()
+            });
+            let mut capture = Capture {
+                queue,
+                state: state.clone(),
+                channels: 4,
+                keep,
+            };
+            let input = (0..12).map(|n| n as f32).collect::<Vec<_>>();
+            capture.push(&input);
+            assert_eq!([reader.pop().unwrap(), reader.pop().unwrap()], expected);
+            assert!(reader.pop().is_err() && !state.failed.load(Acquire));
+            assert_eq!(
+                f32::from_bits(state.peak.load(Relaxed) as u32),
+                expected[1][1]
+            );
+        }
+    }
+    #[test]
     fn paired_capture_and_overrun() -> Result<()> {
         let (queue, mut reader) = RingBuffer::new(2);
         let state = Arc::new(Progress::default());
@@ -738,6 +757,7 @@ mod tests {
             queue,
             state: state.clone(),
             channels: 2,
+            keep: [0, 1],
         };
         cap.push(&[16384i16, -8192, 0, 4096]);
         assert_eq!(state.frames.load(Relaxed), 2);

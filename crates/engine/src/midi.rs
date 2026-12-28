@@ -358,6 +358,16 @@ impl Score {
         Ok(u64::try_from(u128::from(tick) + delta)?)
     }
 
+    /// Every tempo as microseconds per quarter note, and where it begins.
+    pub fn tempos(&self) -> Vec<(u64, u32)> {
+        let Some(clock) = &self.clock else {
+            return vec![(0, 500_000)];
+        };
+        let all = clock.segments.iter();
+        all.filter_map(|s| Some((clock.frame(s.0).ok()?, s.2)))
+            .collect()
+    }
+
     pub fn tempo_at_tick(&self, tick: u64) -> u32 {
         self.clock.as_ref().map_or(500_000, |clock| {
             let i = clock.segments.partition_point(|s| s.0 <= tick);

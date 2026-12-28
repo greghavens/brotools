@@ -1,0 +1,6 @@
+schema = 1
+name = "Allen & Heath SQ"
+status = "unverified"
+note = "Needs the maker's MIDI control app on Mac or Windows, set to Mackie Control. It also offers HUI."
+protocol = "mackie_control"
+units = 1

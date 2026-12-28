@@ -1,0 +1,6 @@
+schema = 1
+name = "Softube Console 1 Fader"
+status = "unverified"
+note = "Newer models only, in Mackie Control mode. They also offer HUI."
+protocol = "mackie_control"
+units = 1

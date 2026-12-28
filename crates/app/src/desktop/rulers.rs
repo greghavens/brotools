@@ -1,0 +1,324 @@
+//! Musical and clock positions, and the rulers above the tracks.
+use super::*;
+use brotools_engine::midi::Score;
+
+/// Ticks in a quarter note on every counter, whatever the file uses.
+const TICKS: u64 = 960;
+/// Parts of a tick. The shortest beat is then whole at any resolution.
+const FINE: u128 = 128;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Units {
+    #[default]
+    Bars,
+    Minutes,
+    Samples,
+}
+impl Units {
+    pub const ALL: [(Self, &str); 3] = [
+        (Self::Bars, "Bars|Beats"),
+        (Self::Minutes, "Min:Secs"),
+        (Self::Samples, "Samples"),
+    ];
+}
+
+/// One time signature and the bar it begins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Meter {
+    tick: u64,
+    bar: u64,
+    pub beats: u8,
+    pub unit: u32,
+}
+/// Bars and beats of a session. Without a tempo map it counts 4/4 at 120.
+pub(super) struct Bars<'a> {
+    score: &'a Score,
+    rate: u32,
+    ppq: u64,
+    pub meters: Vec<Meter>,
+}
+impl<'a> Bars<'a> {
+    pub fn new(doc: &Session, score: &'a Score) -> Self {
+        let mut ppq = TICKS;
+        let mut found = std::collections::BTreeMap::from([(0, (4u8, 4u32))]);
+        for m in doc.tracks.iter().filter_map(|t| t.midi.as_ref()) {
+            ppq = u64::from(m.ppq);
+            for e in m.events.iter().filter(|e| e.meta == Some(0x58)) {
+                // Beyond this no such note exists.
+                found.insert(e.tick, (e.data[0], 1 << e.data[1].min(7)));
+            }
+        }
+        let mut meters: Vec<Meter> = Vec::new();
+        for (tick, (beats, unit)) in found {
+            let bar = meters.last().map_or(1, |m| {
+                // A signature inside a bar cuts that bar short.
+                m.bar + narrow((fine(tick) - fine(m.tick)).div_ceil(m.length(ppq)))
+            });
+            meters.push(Meter {
+                tick,
+                bar,
+                beats,
+                unit,
+            });
+        }
+        Self {
+            score,
+            rate: doc.sample_rate,
+            ppq,
+            meters,
+        }
+    }
+    fn tick(&self, frame: u64) -> u64 {
+        self.score.tick_at_frame(frame).unwrap_or_else(|_| {
+            let second = u128::from(self.rate.max(1));
+            let ticks = u128::from(frame) * u128::from(self.ppq) * 2;
+            u64::try_from((ticks + second / 2) / second).unwrap_or(u64::MAX)
+        })
+    }
+    pub fn frame(&self, tick: u64) -> u64 {
+        self.score.frame_at_tick(tick).unwrap_or_else(|_| {
+            let frames = u128::from(tick) * u128::from(self.rate) / (2 * u128::from(self.ppq));
+            u64::try_from(frames).unwrap_or(u64::MAX)
+        })
+    }
+    pub fn start(&self, meter: &Meter) -> u64 {
+        self.frame(meter.tick)
+    }
+    /// The signature in force at a bar.
+    fn meter(&self, bar: u64) -> &Meter {
+        &self.meters[self.meters.partition_point(|m| m.bar <= bar).max(1) - 1]
+    }
+    /// Where a bar begins, in parts of a tick.
+    fn edge(&self, bar: u64) -> u128 {
+        let m = self.meter(bar);
+        fine(m.tick) + u128::from(bar.saturating_sub(m.bar)) * m.length(self.ppq)
+    }
+    fn first(&self, bar: u64) -> u64 {
+        self.frame(narrow(self.edge(bar).div_ceil(FINE)))
+    }
+    /// The bar at a tick.
+    fn bar(&self, tick: u64) -> u64 {
+        let m = &self.meters[self.meters.partition_point(|m| m.tick <= tick).max(1) - 1];
+        m.bar + narrow((fine(tick) - fine(m.tick)) / m.length(self.ppq))
+    }
+    /// Whole beats and counter ticks in a distance under one signature.
+    fn beats(&self, m: &Meter, distance: u128) -> (u64, u64) {
+        let beat = m.beat(self.ppq);
+        let rest = distance % beat * u128::from(TICKS) / (u128::from(self.ppq) * FINE);
+        (narrow(distance / beat), narrow(rest))
+    }
+    fn place(&self, frame: u64) -> (u64, u64, u64) {
+        let tick = self.tick(frame);
+        let bar = self.bar(tick);
+        let (beat, rest) = self.beats(self.meter(bar), fine(tick) - self.edge(bar));
+        (bar, beat + 1, rest)
+    }
+    pub fn written(&self, frame: u64) -> String {
+        let (bar, beat, tick) = self.place(frame);
+        format!("{bar}|{beat}|{tick:03}")
+    }
+    /// Bars that fit into a length, then what is left. It has no first bar.
+    pub fn length(&self, from: u64, to: u64) -> String {
+        let (from, to) = (self.tick(from), self.tick(to));
+        let (first, last) = (self.bar(from), self.bar(to.max(from)));
+        let into = fine(from) - self.edge(first);
+        // The same place in a later bar, or the end of a shorter one.
+        let along = |bar| (self.edge(bar) + into).min(self.edge(bar + 1));
+        let reached = if last > first && along(last) > fine(to) {
+            last - 1
+        } else {
+            last
+        };
+        let left = fine(to).saturating_sub(along(reached));
+        // A shorter bar passes the rest on to the one behind it.
+        let bar = reached + u64::from(along(reached) == self.edge(reached + 1));
+        let (beats, ticks) = self.beats(self.meter(bar), left);
+        format!("{}|{beats}|{ticks:03}", reached - first)
+    }
+    /// Bars in view, thinned so their numbers never touch.
+    pub fn lines(&self, view: std::ops::Range<u64>, most: usize) -> Vec<(u64, u64)> {
+        let (first, last) = (self.place(view.start).0, self.place(view.end).0);
+        let count = last - first + 1;
+        let mut step = 1;
+        while count / step > most.max(1) as u64 {
+            step *= 2;
+        }
+        let from = (first - 1) / step * step + 1;
+        (from..=last)
+            .step_by(step as usize)
+            .map(|bar| (bar, self.first(bar)))
+            .collect()
+    }
+}
+impl Meter {
+    fn beat(&self, ppq: u64) -> u128 {
+        u128::from(ppq.max(1)) * 4 * FINE / u128::from(self.unit)
+    }
+    fn length(&self, ppq: u64) -> u128 {
+        self.beat(ppq) * u128::from(self.beats.max(1))
+    }
+}
+fn fine(tick: u64) -> u128 {
+    u128::from(tick) * FINE
+}
+fn narrow(n: u128) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+pub(super) fn minutes(frame: u64, rate: u32) -> String {
+    let ms = u128::from(frame) * 1000 / u128::from(rate.max(1));
+    format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+pub(super) fn show(units: Units, frame: u64, bars: &Bars) -> String {
+    match units {
+        Units::Bars => bars.written(frame),
+        Units::Minutes => minutes(frame, bars.rate),
+        Units::Samples => frame.to_string(),
+    }
+}
+pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> String {
+    match units {
+        Units::Bars => bars.length(from, to),
+        other => show(other, to - from, bars),
+    }
+}
+/// Round clock distances in view: whole seconds, or tenths when zoomed in.
+pub(super) fn seconds(view: std::ops::Range<u64>, rate: u32, most: usize) -> Vec<(u64, String)> {
+    let rate = u64::from(rate.max(1));
+    let span = view.end - view.start;
+    let steps = [
+        (1, 1000),
+        (1, 100),
+        (1, 10),
+        (1, 2),
+        (1, 1),
+        (2, 1),
+        (5, 1),
+        (10, 1),
+        (30, 1),
+        (60, 1),
+        (300, 1),
+        (600, 1),
+        (3600, 1),
+    ];
+    let fits = |(n, d): &(u64, u64)| span * d / (rate * n) <= most.max(1) as u64;
+    let (n, d) = steps.into_iter().find(fits).unwrap_or((36_000, 1));
+    let first = view.start * d / (rate * n);
+    let last = view.end * d / (rate * n);
+    (first..=last)
+        .map(|k| {
+            let at = k * n * rate / d;
+            let text = minutes(at + rate / 10_000, rate as u32);
+            let short = if d == 1 {
+                &text[..text.len() - 4]
+            } else {
+                &text
+            };
+            (at, short.to_owned())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brotools_engine::midi::Event;
+
+    fn session(signatures: &[(u64, u8, u8)]) -> Session {
+        let mut studio = Studio::default();
+        studio.add_midi(None).unwrap();
+        let mut doc = studio.doc.take().unwrap();
+        let m = doc.tracks[0].midi.as_mut().unwrap();
+        let events = std::sync::Arc::make_mut(&mut m.events);
+        let last = signatures.last().map_or(0, |s| s.0);
+        events.last_mut().unwrap().tick = last.max(100_000);
+        for &(tick, beats, power) in signatures {
+            let at = events.partition_point(|e| e.tick <= tick);
+            let at = at.min(events.len() - 1);
+            events.insert(
+                at,
+                Event {
+                    tick,
+                    status: 0xff,
+                    meta: Some(0x58),
+                    data: vec![beats, power, 24, 8],
+                },
+            );
+        }
+        doc
+    }
+    #[test]
+    fn counts_from_bar_one_at_a_hundred_and_twenty() {
+        let doc = session(&[]);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let second = u64::from(doc.sample_rate);
+        assert_eq!(bars.written(0), "1|1|000");
+        assert_eq!(bars.written(second / 2), "1|2|000");
+        assert_eq!(bars.written(second * 2), "2|1|000");
+        assert_eq!(bars.written(second / 4), "1|1|480");
+        assert_eq!(bars.length(0, second * 2), "1|0|000");
+    }
+    #[test]
+    fn the_same_without_any_tempo_map() {
+        let mut doc = session(&[]);
+        doc.tracks.clear();
+        let score = Score::default();
+        let bars = Bars::new(&doc, &score);
+        let second = u64::from(doc.sample_rate);
+        assert_eq!(bars.written(second * 5 / 2), "2|2|000");
+        assert_eq!(bars.first(3), second * 4);
+    }
+    #[test]
+    fn a_new_signature_starts_a_new_bar() {
+        let ppq = u64::from(session(&[]).tracks[0].midi.as_ref().unwrap().ppq);
+        // Two bars of 4/4, then 6/8, whose beat is an eighth.
+        let doc = session(&[(ppq * 8, 6, 3)]);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let at = |quarters: u64| bars.frame(quarters * ppq);
+        assert_eq!(bars.written(at(8)), "3|1|000");
+        assert_eq!(bars.written(at(9)), "3|3|000");
+        assert_eq!(bars.written(at(11)), "4|1|000");
+        assert_eq!(bars.first(4), at(11));
+    }
+    #[test]
+    fn lengths_follow_every_signature_they_cross() {
+        let ppq = u64::from(session(&[]).tracks[0].midi.as_ref().unwrap().ppq);
+        // A bar of 4/4, then 3/4, then 2/4 cutting the third bar short.
+        let doc = session(&[(ppq * 4, 3, 2), (ppq * 8, 2, 2)]);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let length = |a, b| bars.length(bars.frame(a * ppq), bars.frame(b * ppq));
+        assert_eq!(length(0, 7), "2|0|000");
+        assert_eq!(length(0, 8), "3|0|000");
+        assert_eq!(length(0, 11), "4|1|000");
+        assert_eq!(length(1, 5), "1|0|000");
+        assert_eq!(length(1, 4), "0|3|000");
+        assert_eq!(length(5, 5), "0|0|000");
+    }
+    #[test]
+    fn odd_resolutions_do_not_drift() {
+        let mut doc = session(&[(0, 6, 3)]);
+        let m = doc.tracks[0].midi.as_mut().unwrap();
+        m.ppq = 101;
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        assert_eq!(bars.first(101), bars.frame(303 * 100));
+        assert_eq!(bars.written(bars.frame(303 * 100)), "101|1|000");
+        assert_eq!(bars.written(bars.frame(303 * 100 + 202)), "101|5|000");
+    }
+    #[test]
+    fn lines_thin_out_and_stay_in_step() {
+        let doc = session(&[]);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let minute = u64::from(doc.sample_rate) * 60;
+        let lines = bars.lines(0..minute, 10);
+        assert!(lines.len() <= 11);
+        assert_eq!(lines[0], (1, 0));
+        assert_eq!((lines[1].0 - 1) % 4, 0);
+        let marks = seconds(0..minute, doc.sample_rate, 10);
+        assert_eq!(marks[1].1, "0:10");
+    }
+}

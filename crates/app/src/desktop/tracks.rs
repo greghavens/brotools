@@ -1,0 +1,780 @@
+//! What stands to the left of every track, and the lists at the window's sides.
+use super::*;
+use brotools_engine::{
+    Pan, Track,
+    plugins::{CATALOG, Insert, spec},
+};
+use skin::*;
+
+/// Which parts of the Edit window are open.
+pub(super) struct Show {
+    pub inserts: bool,
+    /// Inserts F-J and sends F-J have columns of their own.
+    pub more_inserts: bool,
+    pub sends: bool,
+    pub more_sends: bool,
+    pub io: bool,
+    pub color: bool,
+    pub grid: bool,
+    pub bars: bool,
+    pub minutes: bool,
+    pub samples: bool,
+    pub tempo: bool,
+    pub meter: bool,
+    pub markers: bool,
+    pub tracks: bool,
+    pub clips: bool,
+}
+impl Default for Show {
+    fn default() -> Self {
+        Self {
+            inserts: true,
+            more_inserts: false,
+            sends: true,
+            more_sends: false,
+            io: true,
+            color: true,
+            grid: true,
+            bars: true,
+            minutes: true,
+            samples: false,
+            tempo: true,
+            meter: true,
+            markers: true,
+            tracks: true,
+            clips: true,
+        }
+    }
+}
+pub(super) const RULER: f32 = 17.;
+const NAME: f32 = 142.;
+const RACK: f32 = 75.;
+const IO: f32 = 85.;
+/// Track heights from mini to jumbo.
+pub(super) const HEIGHTS: [(&str, f32); 7] = [
+    ("Mini", 23.),
+    ("Small", 43.),
+    ("Medium small", 61.),
+    ("Medium", 97.),
+    ("Large", 193.),
+    ("Jumbo", 385.),
+    ("Extreme", 577.),
+];
+pub(super) const MEDIUM: f32 = 97.;
+
+impl Show {
+    /// The columns between the name and the I/O, from left to right.
+    pub fn racks(&self) -> [(bool, &'static str); 4] {
+        [
+            (self.inserts, "INSERTS A-E"),
+            (self.more_inserts, "INSERTS F-J"),
+            (self.sends, "SENDS A-E"),
+            (self.more_sends, "SENDS F-J"),
+        ]
+    }
+    pub fn header(&self) -> f32 {
+        NAME + self.racks().iter().filter(|r| r.0).count() as f32 * RACK
+            + f32::from(u8::from(self.io)) * IO
+    }
+    pub fn rulers(&self) -> f32 {
+        let all = [
+            self.bars,
+            self.minutes,
+            self.samples,
+            self.tempo,
+            self.meter,
+            self.markers,
+        ];
+        // The first ruler names the columns, so one is always there.
+        all.iter().filter(|on| **on).count().max(1) as f32 * RULER
+    }
+}
+
+/// What a click on a track's controls asks for.
+pub(super) enum Ask {
+    /// A take command, given the track it is for.
+    Take(fn(usize) -> Action),
+    Mix(Box<Track>),
+    Solo(solo::Press),
+    MuteAll(bool),
+    Wire(mix::Wire),
+    Rack(usize),
+    Roll,
+    Curve,
+    Routes,
+    High(f32),
+    Every(f32),
+    Pick,
+}
+pub(super) struct Look<'a> {
+    pub show: &'a Show,
+    pub solo: bool,
+    pub safe: bool,
+    pub picked: bool,
+    pub color: C,
+    pub buses: &'a [String],
+    pub level: [f32; 2],
+    pub loops: bool,
+}
+
+/// A pop-up field with small text and a triangle.
+fn field(ui: &mut egui::Ui, at: Rect, id: &str, value: &str, lit: bool) -> egui::Response {
+    let press = ui.interact(at, ui.id().with(id), egui::Sense::click());
+    press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, id));
+    let face = if press.hovered() { FACE_OVER } else { FACE };
+    let p = ui.painter();
+    p.rect_filled(at, 2., face);
+    p.rect_stroke(at, 2., Stroke::new(1_f32, EDGE), egui::StrokeKind::Outside);
+    let ink = if lit { C::WHITE } else { LABEL };
+    fitted(ui, at.shrink2(vec2(4., 0.)), 10., ink, value);
+    press
+}
+/// Text cut to its place, never spilling into the next control.
+fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) {
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(value.into(), FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(at.width());
+    let p = ui.painter();
+    let galley = p.layout_job(job);
+    p.galley(
+        pos2(at.left(), at.center().y - galley.size().y / 2.),
+        galley,
+        color,
+    );
+}
+
+pub(super) fn art(track: &Track) -> &'static str {
+    if track.routing.auxiliary {
+        "track-aux"
+    } else if track.midi.is_some() {
+        "track-instrument"
+    } else {
+        "track-audio"
+    }
+}
+
+/// The controls of one track. Low tracks keep the ones that still fit.
+pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) -> Option<Ask> {
+    let mut ask = None;
+    let o = area.min;
+    let high = area.height();
+    let at =
+        |top: f32, left: f32, h: f32, w: f32| Rect::from_min_size(o + vec2(left, top), vec2(w, h));
+    let p = ui.painter();
+    p.rect_filled(area, 0., BAR);
+    let strip = at(0., 0., high, 13.);
+    let shade = if look.show.color { look.color } else { FACE };
+    p.rect_filled(strip, 0., shade.gamma_multiply(0.8));
+    let low = high < 40.;
+    let line = if low { 15. } else { 16. };
+    let place = at(
+        if low { 4. } else { 1. },
+        15.,
+        line,
+        if low { 59. } else { 98. },
+    );
+    let press = name(ui, place, track, look.picked);
+    if press.clicked() {
+        ask = Some(Ask::Pick);
+    }
+    let sizes = |ui: &mut egui::Ui, ask: &mut Option<Ask>| {
+        for (name, size) in HEIGHTS {
+            if ui.selectable_label(high == size, name).clicked() {
+                *ask = Some(match ui.input(|i| i.modifiers.alt) {
+                    true => Ask::Every(size),
+                    false => Ask::High(size),
+                });
+                ui.close();
+            }
+        }
+        ui.weak("Alt sets every track");
+    };
+    egui::Popup::context_menu(&press).show(|ui| {
+        sizes(ui, &mut ask);
+        if track.midi.is_some() && ui.button("Open in MIDI Editor").clicked() {
+            ask = Some(Ask::Roll);
+        }
+    });
+    let audio = !track.routing.auxiliary && track.midi.is_none();
+    let place = at(
+        if low { 4. } else { 1. },
+        if low { 74. } else { 113. },
+        line,
+        12.,
+    );
+    if audio {
+        let press = field(ui, place, "Playlists", "", false);
+        icons::mark(ui, place, "dropdown-small", LABEL);
+        egui::Popup::menu(&press).show(|ui| {
+            if ui.button("Duplicate as muted take").clicked() {
+                ask = Some(Ask::Take(Action::DuplicateTake));
+            }
+            if let Some(take) = track.take {
+                if ui.button("Play this take only").clicked() {
+                    ask = Some(Ask::Take(Action::ChooseTake));
+                }
+                let copy = egui::Button::new("Copy loop to main");
+                if take.lane != 0 && ui.add_enabled(look.loops, copy).clicked() {
+                    ask = Some(Ask::Take(Action::CompTake));
+                }
+            }
+        });
+    }
+    // Record, input, solo and mute, always in this order.
+    let (top, left, size, gap) = match low {
+        true => (3., 90., 15., 1.),
+        false => (19., 21., 20., 6.),
+    };
+    let button = |n: f32| at(top, left + n * (size + gap), size, size);
+    let none = Rect::NOTHING;
+    let places = match low {
+        true => [none, none, button(0.), button(1.)],
+        false => [0., 1., 2., 3.].map(button),
+    };
+    ask = switches(ui, places, track, (look.solo, look.safe)).or(ask);
+    if high >= 60. {
+        let (name, other) = match track.midi {
+            Some(_) => ("notes", Some("MIDI Editor")),
+            None if audio => ("waveform", None),
+            None => ("volume", None),
+        };
+        let place = at(40., 17., 17., 105.);
+        let press = field(ui, place, "Track View", name, true);
+        icons::mark(ui, at(40., 110., 17., 10.), "dropdown", LABEL);
+        egui::Popup::menu(&press).show(|ui| {
+            if let Some(other) = other
+                && ui.button(other).clicked()
+            {
+                ask = Some(Ask::Roll);
+            }
+            if ui.button("Volume automation").clicked() {
+                ask = Some(Ask::Curve);
+            }
+        });
+    }
+    if high >= 90. {
+        let place = at(58., 17., 17., 13.);
+        let ink = LABEL.gamma_multiply(0.45);
+        key(ui, place, Key::new("Freeze", "").enabled(false));
+        icons::mark(ui, place, "freeze", ink);
+        ask = automated(ui, at(58., 63., 17., 59.), track).or(ask);
+        let place = at(76., 17., 17., 13.);
+        let art = match track.midi {
+            Some(_) => "timebase-ticks",
+            None => "timebase-samples",
+        };
+        icons::mark(ui, place, art, LABEL);
+        icons::mark(ui, at(76., 34., 17., 13.), self::art(track), LABEL);
+    }
+    // Two thin bars at the right edge.
+    let meter = at(2., 128., high - 4., 12.);
+    ui.painter().rect_filled(meter, 0., WELL);
+    for (n, level) in look.level.into_iter().enumerate() {
+        let full = (1. + 20. * level.max(1e-6).log10() / 60.).clamp(0., 1.);
+        let left = meter.left() + 1. + n as f32 * 5.5;
+        let bar = Rect::from_min_max(
+            pos2(left, meter.bottom() - meter.height() * full),
+            pos2(left + 4.5, meter.bottom()),
+        );
+        let color = if level >= 1. { RED } else { NUMBER };
+        ui.painter().rect_filled(bar, 0., color);
+    }
+    let slots = (((high - 6.) / 18.) as usize).min(5);
+    let mut x = NAME;
+    for (column, (on, _)) in look.show.racks().into_iter().enumerate() {
+        if !on {
+            continue;
+        }
+        for n in 0..slots {
+            let place = at(4. + 18. * n as f32, x + 3., 17., 69.);
+            let slot = n + column % 2 * 5;
+            ask = match column {
+                0 | 1 => insert(ui, place, track, slot),
+                _ => send(ui, place, track, slot, look.buses),
+            }
+            .or(ask);
+        }
+        x += RACK;
+    }
+    if look.show.io {
+        if slots > 0 {
+            source(ui, at(4., x + 3., 17., 79.), track);
+        }
+        if slots > 1 {
+            ask = output(ui, at(22., x + 3., 17., 79.), track, look.buses).or(ask);
+        }
+        if slots > 3 {
+            ask = levels(ui, at(46., x + 4., 36., 77.), track).or(ask);
+        }
+    }
+    let p = ui.painter();
+    p.hline(area.x_range(), area.top() + 0.5, (1., C::from_gray(37)));
+    p.hline(area.x_range(), area.bottom() - 0.5, (1., RIM));
+    p.vline(area.right() - 1., area.y_range(), (1., EDGE));
+    ask
+}
+/// The track's name on its plate.
+pub(super) fn name(ui: &mut egui::Ui, place: Rect, track: &Track, picked: bool) -> egui::Response {
+    let press = ui.interact(place, ui.id().with("name"), egui::Sense::click());
+    press.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, picked, &track.name)
+    });
+    let (back, ink) = match picked {
+        true => (HEAD, C::BLACK),
+        false => (LIST, C::WHITE),
+    };
+    ui.painter().rect_filled(place, 2., back);
+    fitted(ui, place.shrink2(vec2(4., 0.)), 11., ink, &track.name);
+    press.on_hover_text(&track.name)
+}
+pub(super) fn automated(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
+    let on = !track.gain_points.is_empty();
+    let press = field(ui, place, "Automation", if on { "read" } else { "off" }, on);
+    let press = press.on_hover_text("Volume automation · click to edit");
+    press.clicked().then_some(Ask::Curve)
+}
+/// Record, input, solo and mute, in this order. Places may be left empty.
+pub(super) fn switches(
+    ui: &mut egui::Ui,
+    [record, input, solo_at, mute]: [Rect; 4],
+    track: &Track,
+    (soloed, safe): (bool, bool),
+) -> Option<Ask> {
+    let mut ask = None;
+    let label = |ui: &egui::Ui, at: Rect, ink: C, name: &str| {
+        text(ui, at.center(), Align2::CENTER_CENTER, 11., ink, name);
+    };
+    if record.is_positive() {
+        let audio = !track.routing.auxiliary && track.midi.is_none();
+        key(ui, record, Key::new("Record Enable", "").enabled(false));
+        let dim = if audio { 0.45 } else { 0.15 };
+        icons::mark(ui, record, "record-enable", RED.gamma_multiply(dim));
+        key(ui, input, Key::new("Input Monitor", "").enabled(false));
+        label(ui, input, LABEL.gamma_multiply(0.45), "I");
+    }
+    let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
+    let yellow = C::from_rgb(232, 196, 60);
+    let help = "Solo · Ctrl-click keeps the track audible, Alt-click solos all";
+    let press = key(ui, solo_at, Key::new("Solo", help).lit(soloed, yellow));
+    let ink = match (soloed, safe) {
+        (true, _) => C::BLACK,
+        // Safe tracks wear a faint button.
+        (_, true) => LABEL.gamma_multiply(0.4),
+        _ => LABEL,
+    };
+    label(ui, solo_at, ink, "S");
+    if press.clicked() {
+        ask = Some(Ask::Solo(match (command, alt) {
+            (true, _) => solo::Press::Safe,
+            (_, true) => solo::Press::Every,
+            _ => solo::Press::Toggle,
+        }));
+    }
+    let orange = C::from_rgb(226, 128, 38);
+    let press = key(ui, mute, Key::new("Mute", "Mute").lit(track.mute, orange));
+    label(ui, mute, if track.mute { C::BLACK } else { LABEL }, "M");
+    if press.clicked() && alt {
+        ask = Some(Ask::MuteAll(!track.mute));
+    } else if press.clicked() {
+        let mut next = track.clone();
+        next.mute = !next.mute;
+        ask = Some(Ask::Mix(Box::new(next)));
+    }
+    ask
+}
+/// A letter for each slot, as on the original's racks.
+pub(super) fn letter(n: usize) -> String {
+    match u8::try_from(n) {
+        Ok(n) if n < 26 => char::from(b'A' + n).to_string(),
+        _ => (n + 1).to_string(),
+    }
+}
+pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) -> Option<Ask> {
+    let mut ask = None;
+    let id = format!("Insert {}", letter(n));
+    let Some(now) = track.inserts.get(n) else {
+        let press = field(ui, place, &id, "", false);
+        // Chains have no gaps, so any free slot takes the next place.
+        egui::Popup::menu(&press).show(|ui| {
+            egui::ScrollArea::vertical()
+                .max_height(420.)
+                .show(ui, |ui| {
+                    for s in CATALOG {
+                        if ui.button(s.name).clicked() {
+                            ask = Some(Ask::Wire(mix::Wire::Insert(usize::MAX, s.id)));
+                        }
+                    }
+                });
+        });
+        return ask;
+    };
+    let lit = !now.bypass && spec(&now.plugin).is_some();
+    let title = Insert::title(now).to_string();
+    let press =
+        field(ui, place, &id, &title, lit).on_hover_text(format!("{title}\nCtrl-click to bypass"));
+    if press.clicked() {
+        ask = Some(match ui.input(|i| i.modifiers.command) {
+            true => {
+                let mut next = track.clone();
+                next.inserts[n].bypass = !now.bypass;
+                Ask::Mix(Box::new(next))
+            }
+            false => Ask::Rack(n),
+        });
+    }
+    ask
+}
+pub(super) fn send(
+    ui: &mut egui::Ui,
+    place: Rect,
+    track: &Track,
+    n: usize,
+    buses: &[String],
+) -> Option<Ask> {
+    let mut ask = None;
+    let id = format!("Send {}", letter(n));
+    let now = track.routing.sends.get(n);
+    let name = now.map_or("", |s| s.bus.as_str());
+    let press = field(ui, place, &id, name, now.is_some_and(|s| s.gain > 0.));
+    if let Some(now) = now {
+        return send_level(ui, press, n, now);
+    }
+    egui::Popup::menu(&press).show(|ui| {
+        for bus in buses.iter().filter(|b| **b != track.name) {
+            if ui.button(bus).clicked() {
+                ask = Some(Ask::Wire(mix::Wire::Send(usize::MAX, bus.clone())));
+            }
+        }
+        if ui.button("New auxiliary").clicked() {
+            ask = Some(Ask::Wire(mix::Wire::Bus(usize::MAX)));
+        }
+    });
+    ask
+}
+/// The level is applied once, on release or when a button is pressed.
+fn send_level(
+    ui: &egui::Ui,
+    press: egui::Response,
+    n: usize,
+    now: &brotools_engine::Send,
+) -> Option<Ask> {
+    let mut ask = None;
+    let kept = ui.id().with(("send draft", n));
+    let press = press.on_hover_text(format!("{} · {} dB", now.bus, mix::written(now.gain)));
+    egui::Popup::menu(&press)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let mut draft = ui
+                .data(|d| d.get_temp::<brotools_engine::Send>(kept))
+                .unwrap_or_else(|| now.clone());
+            ui.strong(&now.bus);
+            let mut at = mix::throw(draft.gain);
+            let level = ui.horizontal(|ui| {
+                let slider = egui::Slider::new(&mut at, 0.0..=1.).show_value(false);
+                let slider = ui.add(slider);
+                ui.monospace(format!("{} dB", mix::written(draft.gain)));
+                slider
+            });
+            let level = level.inner;
+            if level.changed() {
+                draft.gain = mix::gain_at(at);
+            }
+            if ui.button("0 dB").clicked() {
+                draft.gain = 1.;
+            }
+            ui.checkbox(&mut draft.pre_fader, "Pre-fader");
+            let held = level.dragged() || level.is_pointer_button_down_on();
+            if held || draft == *now {
+                ui.data_mut(|d| match held {
+                    true => d.insert_temp(kept, draft),
+                    false => d.remove::<brotools_engine::Send>(kept),
+                });
+            } else {
+                ui.data_mut(|d| d.remove::<brotools_engine::Send>(kept));
+                ask = Some(Ask::Wire(mix::Wire::Change(usize::MAX, n, draft)));
+            }
+            if ui.button("More…").clicked() {
+                ask = Some(Ask::Routes);
+                ui.close();
+            }
+            if ui.button("No send").clicked() {
+                ask = Some(Ask::Wire(mix::Wire::Unsend(usize::MAX, n)));
+                ui.close();
+            }
+        });
+    ask
+}
+/// Where the sound of a track comes from.
+pub(super) fn source(ui: &mut egui::Ui, place: Rect, track: &Track) {
+    let name = match (track.midi.is_some(), track.routing.auxiliary) {
+        (true, _) => "All",
+        (_, true) => track.name.as_str(),
+        _ => "no input",
+    };
+    ui.painter().rect_filled(place, 2., FACE);
+    fitted(ui, place.shrink2(vec2(4., 0.)), 10., LABEL, name);
+}
+pub(super) fn output(
+    ui: &mut egui::Ui,
+    place: Rect,
+    track: &Track,
+    buses: &[String],
+) -> Option<Ask> {
+    let mut ask = None;
+    let now = track.routing.output.as_deref().unwrap_or("Master");
+    let press = field(ui, place, "Output", now, true);
+    egui::Popup::menu(&press).show(|ui| {
+        let now = &track.routing.output;
+        let all = buses.iter().filter(|b| **b != track.name).map(Some);
+        for bus in std::iter::once(None).chain(all) {
+            let name = bus.map_or("Master", |b| b.as_str());
+            if ui.selectable_label(now.as_ref() == bus, name).clicked() && now.as_ref() != bus {
+                ask = Some(Ask::Wire(mix::Wire::Output(usize::MAX, bus.cloned())));
+            }
+        }
+    });
+    ask
+}
+/// Volume and pan as numbers. Drag them, or click to type.
+fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
+    let (mut gain, mut balance, mut pan) = (track.gain, track.balance, track.pan);
+    let row = |n: f32| {
+        Rect::from_min_size(
+            place.min + vec2(24., n * 18.),
+            vec2(place.width() - 24., 17.),
+        )
+    };
+    for (n, name) in ["vol", "pan"].into_iter().enumerate() {
+        let y = row(n as f32).center().y;
+        text(
+            ui,
+            pos2(place.left(), y),
+            Align2::LEFT_CENTER,
+            10.,
+            LABEL,
+            name,
+        );
+    }
+    ui.scope(|ui| {
+        numbers(ui);
+        ui.put(row(0.), mix::decibel_field(&mut gain))
+            .on_hover_text("Volume");
+        let mut split = Pan {
+            left: balance,
+            right: None,
+            center: 0.,
+        };
+        let sides = pan.as_mut().unwrap_or(&mut split);
+        let moving = !track.pan_points.is_empty();
+        let whole = row(1.);
+        let both = sides.right.is_some();
+        let half = vec2(whole.width() / if both { 2. } else { 1. }, 17.);
+        ui.add_enabled_ui(!moving, |ui| {
+            let left = Rect::from_min_size(whole.min, half);
+            ui.put(left, pan_field(&mut sides.left))
+                .on_hover_text("Pan");
+            if let Some(right) = &mut sides.right {
+                let place = left.translate(vec2(half.x, 0.));
+                ui.put(place, pan_field(right)).on_hover_text("Right pan");
+            }
+        });
+        if pan.is_none() {
+            balance = split.left;
+        }
+    });
+    ((gain, balance, pan) != (track.gain, track.balance, track.pan)).then(|| {
+        Ask::Mix(Box::new(Track {
+            gain,
+            balance,
+            pan,
+            ..track.clone()
+        }))
+    })
+}
+/// Green figures on black, small enough for the narrowest column.
+pub(super) fn numbers(ui: &mut egui::Ui) {
+    ui.spacing_mut().button_padding = vec2(2., 0.);
+    ui.spacing_mut().interact_size = vec2(20., 16.);
+    ui.style_mut().override_font_id = Some(FontId::proportional(10.));
+    ui.visuals_mut().override_text_color = Some(NUMBER);
+    ui.visuals_mut().widgets.inactive.weak_bg_fill = WELL;
+}
+/// From <100 through 0 to 100>.
+pub(super) fn pan_field(value: &mut f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(value)
+        .speed(0.01)
+        .range(-1.0..=1.0)
+        .clamp_existing_to_range(false)
+        .custom_formatter(|v, _| match (v * 100.).round() as i32 {
+            0 => "0".into(),
+            n if n < 0 => format!("‹{}", -n),
+            n => format!("{n}›"),
+        })
+        .custom_parser(|s| {
+            let left = s.contains(['‹', '<']);
+            let n = s.trim_matches(|c| "‹›<> ".contains(c)).parse::<f64>();
+            n.ok().map(|n| if left { -n.abs() } else { n } / 100.)
+        })
+}
+
+impl Studio {
+    /// The tracks of the session. A dot shows which are audible.
+    pub(super) fn track_list(&mut self, ui: &mut egui::Ui) {
+        list_head(ui, "TRACKS");
+        let Some(doc) = &self.doc else { return };
+        let mut pick = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                for (i, t) in doc.tracks.iter().enumerate() {
+                    let on = self.paste_target == Some(i);
+                    let (r, press) = row(ui, i, on);
+                    let dot = Rect::from_min_size(r.min, vec2(14., r.height()));
+                    let shown = if t.mute { "hide-dot" } else { "show-dot" };
+                    icons::mark(ui, dot, shown, LABEL);
+                    let bar = Rect::from_min_size(r.min + vec2(15., 2.), vec2(4., r.height() - 4.));
+                    ui.painter().rect_filled(bar, 0., color(doc, i));
+                    let icon = Rect::from_min_size(r.min + vec2(21., 0.), vec2(14., r.height()));
+                    icons::mark(ui, icon, art(t), LABEL);
+                    let name = Rect::from_min_max(r.min + vec2(38., 0.), r.max);
+                    fitted(ui, name, 11., C::WHITE, &t.name);
+                    press.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &t.name)
+                    });
+                    if press.clicked() {
+                        pick = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = pick {
+            self.pick(i);
+            self.reveal = pick;
+        }
+    }
+    /// Every recording the session uses. Click one to go to it.
+    pub(super) fn clip_list(&mut self, ui: &mut egui::Ui) {
+        list_head(ui, "CLIPS");
+        let Some(doc) = &self.doc else { return };
+        let mut go = None;
+        let mut names = std::collections::BTreeMap::new();
+        for (i, t) in doc.tracks.iter().enumerate() {
+            for (j, c) in t.clips.iter().enumerate() {
+                let right = c.right.as_ref().map(|r| &r.media);
+                let key = (title(c), &c.media, right);
+                names.entry(key).or_insert((i, j, c.start));
+            }
+        }
+        let names = names.into_iter().collect::<Vec<_>>();
+        // Recordings of the same name also show their folder.
+        let label = |n: usize| {
+            let (name, media, right) = &names[n].0;
+            let twin = |m: Option<usize>| {
+                let other = m.and_then(|m| names.get(m));
+                other.is_some_and(|o| o.0.0 == *name)
+            };
+            let twin = twin(n.checked_sub(1)) || twin(Some(n + 1));
+            let files = std::iter::once(*media).chain(*right);
+            let folders = files.filter_map(|m| m.parent());
+            let mut folders = folders
+                .map(|f| f.display().to_string())
+                .filter(|f| !f.is_empty())
+                .collect::<Vec<_>>();
+            folders.dedup();
+            match (twin && !folders.is_empty()).then(|| folders.join(" + ")) {
+                Some(folders) => format!("{name} ({folders})"),
+                None => name.clone(),
+            }
+        };
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, 16., names.len(), |ui, seen| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                for n in seen {
+                    let (i, j, start) = names[n].1;
+                    let name = &label(n);
+                    let on = self.selection == Some((i, j));
+                    let (r, press) = row(ui, n, on);
+                    let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
+                    icons::mark(ui, icon, "track-audio", color(doc, i));
+                    let place = Rect::from_min_max(r.min + vec2(20., 0.), r.max);
+                    fitted(ui, place, 11., C::WHITE, name);
+                    press.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
+                    });
+                    if press.clicked() {
+                        go = Some((i, j, start));
+                    }
+                }
+            });
+        if let Some((i, j, start)) = go {
+            self.pick_clip(i, j);
+            self.reveal = Some(i);
+            self.action(Action::Seek(start));
+        }
+    }
+}
+/// The name of a clip's recording, or of both when each side has its own.
+fn title(clip: &brotools_engine::Clip) -> String {
+    let stem = |p: &std::path::Path| {
+        let name = p.file_stem().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    let left = stem(&clip.media);
+    let Some(right) = clip.right.as_ref().map(|r| stem(&r.media)) else {
+        return left;
+    };
+    match (left.strip_suffix(".L"), right.strip_suffix(".R")) {
+        (Some(l), Some(r)) if l == r => format!("{l} (Stereo)"),
+        _ if left == right => left,
+        _ => format!("{left} + {right}"),
+    }
+}
+#[test]
+fn both_recordings_of_a_clip_name_it() {
+    let named = |left: &str, right: Option<&str>| {
+        let side = |r: &str| serde_json::json!({ "media": r });
+        let clip = serde_json::json!({"media": left, "right": right.map(side),
+            "start": 0, "offset": 0, "frames": 1, "gain": 1.});
+        title(&serde_json::from_value(clip).unwrap())
+    };
+    assert_eq!(named("a/Vox.L.wav", Some("a/Vox.R.wav")), "Vox (Stereo)");
+    assert_eq!(named("L.wav", Some("R1.wav")), "L + R1");
+    assert_eq!(named("Vox.L.wav", None), "Vox.L");
+}
+fn list_head(ui: &mut egui::Ui, name: &str) {
+    let size = vec2(ui.available_width(), 20.);
+    let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(r, 0., FACE);
+    text(
+        ui,
+        r.left_center() + vec2(5., 0.),
+        Align2::LEFT_CENTER,
+        10.,
+        HEAD,
+        name,
+    );
+}
+fn row(ui: &mut egui::Ui, n: usize, on: bool) -> (Rect, egui::Response) {
+    let size = vec2(ui.available_width(), 16.);
+    let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let press = ui.interact(r, ui.id().with(("row", n)), egui::Sense::click());
+    if on {
+        ui.painter().rect_filled(r, 0., PICKED);
+    }
+    (r, press)
+}
+/// Colours by kind of track, a little apart from their neighbours.
+pub(super) fn color(doc: &Session, i: usize) -> C {
+    const AUDIO: [C; 4] = [
+        C::from_rgb(91, 141, 196),
+        C::from_rgb(86, 160, 170),
+        C::from_rgb(112, 124, 200),
+        C::from_rgb(92, 168, 138),
+    ];
+    match doc.tracks.get(i).map(art) {
+        Some("track-aux") => C::from_rgb(110, 160, 84),
+        Some("track-instrument") => C::from_rgb(168, 112, 190),
+        _ => AUDIO[i % AUDIO.len()],
+    }
+}

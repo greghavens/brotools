@@ -163,7 +163,7 @@ impl Session {
     }
 }
 
-fn portion(clip: &Clip, range: Range<u64>) -> Result<Option<Clip>> {
+pub(crate) fn portion(clip: &Clip, range: Range<u64>) -> Result<Option<Clip>> {
     let start = clip.start.max(range.start);
     let end = clip
         .start
