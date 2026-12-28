@@ -497,6 +497,8 @@ struct Ramp {
 /// A fade of a playlist and the clips it was found to touch.
 struct Held {
     event: usize,
+    kind: FadeKind,
+    inactive: bool,
     clips: Vec<usize>,
     applied: bool,
 }
@@ -514,9 +516,9 @@ struct Placed {
 
 /// Place clips, then attach ramps to the edges they anchor to.
 fn lane(
+    origin: u64,
     place: usize,
-    channel: usize,
-    width: usize,
+    (channel, width): (usize, usize),
     clock: &Clock,
     sources: &mut Sources,
     warnings: &mut Warnings,
@@ -527,7 +529,7 @@ fn lane(
     let mut placed = Placed {
         list: place,
         channel,
-        origin: save::origin(Origin::Audio, place),
+        origin,
         events: vec![],
         starts: Vec::with_capacity(list.events.len()),
         ramps: vec![],
@@ -639,6 +641,8 @@ fn lane(
             .flatten();
         let mut held = Held {
             event,
+            kind: fade.kind,
+            inactive,
             clips: incoming.into_iter().chain(outgoing).collect(),
             applied: false,
         };
@@ -1145,9 +1149,9 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         for (channel, &index) in row.channels.iter().enumerate() {
             used.insert(index);
             let (clips, placed) = lane(
+                save::origin(Origin::Audio, origins.len()),
                 index,
-                channel,
-                width,
+                (channel, width),
                 &clock,
                 &mut sources,
                 &mut warnings,
