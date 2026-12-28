@@ -352,6 +352,51 @@ fn clock(frame: u64, hz: u32) -> String {
         ms % 1000
     )
 }
+/// A mono strip has one position. A stereo strip places each side.
+fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan) {
+    ui.horizontal(|ui| {
+        let mut dial = |at: &mut f32, name: &str| {
+            let mut value = (*at * 100.).round() as i32;
+            let shown = |n: f64, _: std::ops::RangeInclusive<usize>| match n as i32 {
+                0 => "C".into(),
+                n if n < 0 => format!("L{}", -n),
+                n => format!("R{n}"),
+            };
+            let read = |text: &str| {
+                let text = text.trim().to_ascii_lowercase();
+                match text.split_at_checked(1) {
+                    Some(("c", "")) => Some(0.),
+                    Some(("l", n)) => n.trim().parse::<f64>().ok().map(|n| -n),
+                    Some(("r", n)) => n.trim().parse().ok(),
+                    _ => text.parse().ok(),
+                }
+            };
+            ui.add(
+                egui::DragValue::new(&mut value)
+                    .range(-100..=100)
+                    .clamp_existing_to_range(false)
+                    .custom_formatter(shown)
+                    .custom_parser(read),
+            )
+            .on_hover_text(name)
+            .changed()
+            .then(|| *at = value as f32 / 100.);
+        };
+        dial(
+            &mut pan.left,
+            if pan.right.is_some() {
+                "Pan left side"
+            } else {
+                "Pan"
+            },
+        );
+        if let Some(right) = &mut pan.right {
+            dial(right, "Pan right side");
+        }
+        ui.label("Pan");
+    });
+}
+
 impl Studio {
     fn commit_pending_mix(&mut self) {
         if let Some(before) = self.mix_before.take()
@@ -1528,6 +1573,7 @@ impl Studio {
                     let t = &doc.tracks[i];
                     let mut gain = t.gain;
                     let mut bal = t.balance;
+                    let mut pan = t.pan;
                     let mut mute = t.mute;
                     controls.horizontal(|ui| {
                         ui.label(
@@ -1585,24 +1631,30 @@ impl Studio {
                             .on_hover_text(&t.name);
                     });
                     controls.add(
-                        egui::Slider::new(&mut gain, 0.0..=2.0)
+                        egui::Slider::new(&mut gain, 0.0..=4.0)
                             .text("Gain")
                             .clamping(egui::SliderClamping::Edits)
                             .fixed_decimals(2),
                     );
-                    controls.add(
-                        egui::Slider::new(&mut bal, -1.0..=1.0)
-                            .text("Pan")
-                            .clamping(egui::SliderClamping::Edits)
-                            .fixed_decimals(2),
-                    );
-                    if (gain, bal, mute) != (t.gain, t.balance, t.mute) {
+                    match &mut pan {
+                        Some(pan) => pan_dials(&mut controls, pan),
+                        None => {
+                            controls.add(
+                                egui::Slider::new(&mut bal, -1.0..=1.0)
+                                    .text("Pan")
+                                    .clamping(egui::SliderClamping::Edits)
+                                    .fixed_decimals(2),
+                            );
+                        }
+                    }
+                    if (gain, bal, pan, mute) != (t.gain, t.balance, t.pan, t.mute) {
                         if self.mix_before.is_none() && previous.is_none() {
                             previous = Some(doc.clone());
                         }
                         let track = &mut doc.tracks[i];
                         track.gain = gain;
                         track.balance = bal;
+                        track.pan = pan;
                         track.mute = mute;
                         self.recovery.changed();
                         mix_changed = true;
