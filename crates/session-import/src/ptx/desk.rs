@@ -242,6 +242,8 @@ struct Desk<'a> {
     direct: Vec<(Id, String)>,
     /// Strips that hand one channel of a wider path to a mono listener.
     picks: BTreeMap<(String, usize), String>,
+    /// Strips that pass one side on in place.
+    sides: BTreeMap<(Option<String>, usize), String>,
     picking: Vec<Track>,
     names: Names,
     /// Muted bus for strips that lead nowhere.
@@ -264,31 +266,67 @@ impl Desk<'_> {
         let mut real = self.mixer.paths.iter().filter(|(_, p)| p.hardware);
         real.any(|(other, _)| self.meet(id, other))
     }
-    /// Everything that hears this path. A master fader comes first.
+    /// Everything that hears this path. Master faders come ahead of the rest,
+    /// and each side of a wider path can have one of its own.
     fn follow(&mut self, path: &PathRef, past_master: bool) -> Vec<Target> {
-        let mut heard = Vec::new();
-        if !past_master {
-            let master = self.masters.iter().find(|m| self.meet(&m.0, &path.id));
-            heard.extend(master.cloned());
+        let mine = self.channels(&path.id).to_vec();
+        let owner = |channel: Option<&u16>| {
+            let mut masters = self.masters.iter().filter(|_| !past_master);
+            masters
+                .position(|(bus, _)| {
+                    *bus == path.id || channel.is_some_and(|c| self.channels(bus).contains(c))
+                })
+                .map(|n| self.masters[n].clone())
+        };
+        match mine[..] {
+            [left, right, ..] => {
+                let owners = [owner(Some(&left)), owner(Some(&right))];
+                if owners[0] == owners[1] {
+                    let [whole, _] = owners;
+                    return self.reach(path, &mine, whole, None);
+                }
+                let sides = owners.into_iter().enumerate();
+                let sides = sides.map(|(side, own)| self.reach(path, &mine, own, Some(side)));
+                sides.collect::<Vec<_>>().concat()
+            }
+            _ => {
+                let owner = owner(mine.first());
+                self.reach(path, &mine, owner, None)
+            }
         }
-        let covered = !heard.is_empty();
+    }
+    /// The listeners of a path, or of only one side of it.
+    fn reach(
+        &mut self,
+        path: &PathRef,
+        mine: &[u16],
+        master: Option<(Id, String)>,
+        only: Option<usize>,
+    ) -> Vec<Target> {
+        let covered = master.is_some();
+        let mut heard = Vec::from_iter(master);
         if !covered {
             let all = self.readers.iter().chain(&self.keys);
             heard.extend(all.filter(|r| self.meet(&r.0, &path.id)).cloned());
         }
-        let mono = self.channels(&path.id).len() == 1;
         let mut out = Vec::new();
         for (bus, name) in heard {
-            let (mine, theirs) = (self.channels(&path.id), self.channels(&bus));
+            let theirs = self.channels(&bus);
             let (name, fit) = match (mine, theirs) {
                 ([one], [left, _, ..]) if one == left => (name, Fit::Side(0)),
                 ([one], [_, right, ..]) if one == right => (name, Fit::Side(1)),
                 ([_], _) => (name, Fit::Mono),
                 ([_, _, ..], [one]) => {
                     let at = mine.iter().position(|c| c == one).unwrap_or(0) % 2;
+                    if only.is_some_and(|side| side != at) {
+                        continue;
+                    }
                     (self.pick(name, at), Fit::Same)
                 }
-                _ => (name, Fit::Same),
+                _ => match only {
+                    Some(side) => (self.isolate(Some(name), side), Fit::Same),
+                    None => (name, Fit::Same),
+                },
             };
             out.push(Target {
                 bus: Some(name),
@@ -298,12 +336,28 @@ impl Desk<'_> {
         if !covered && self.hardware(&path.id) {
             self.outputs.insert(path.name.clone());
             // A mono output has no place in the stereo master of its own.
+            let mono = mine.len() == 1;
             out.push(Target {
-                bus: None,
+                bus: only.map(|side| self.isolate(None, side)),
                 fit: if mono { Fit::Mono } else { Fit::Same },
             });
         }
         out
+    }
+    /// A bus that silences the other side on the way to `to`.
+    fn isolate(&mut self, to: Option<String>, side: usize) -> String {
+        if let Some(name) = self.sides.get(&(to.clone(), side)) {
+            return name.clone();
+        }
+        let label = ["left", "right"][side];
+        let goal = to.as_deref().unwrap_or("Output");
+        let mut bus = Track::auxiliary(self.names.claim(&format!("{goal} {label} only")));
+        bus.balance = [-1., 1.][side];
+        bus.routing.output = to.clone();
+        let name = bus.name.clone();
+        self.picking.push(bus);
+        self.sides.insert((to, side), name.clone());
+        name
     }
     /// A bus that passes one of its two channels on to both sides of `to`.
     fn pick(&mut self, to: String, side: usize) -> String {
@@ -311,19 +365,15 @@ impl Desk<'_> {
             return name.clone();
         }
         let label = ["left", "right"][side];
-        let mut last = Track::auxiliary(self.names.claim(&format!("{to} {label} in")));
-        let mut name = last.name.clone();
-        last.pan = Fit::Mono.pan(None, side == 0);
-        last.routing.output = Some(to.clone());
+        let mut bus = Track::auxiliary(self.names.claim(&format!("{to} {label} in")));
+        let mut name = bus.name.clone();
+        bus.pan = Fit::Mono.pan(None, side == 0);
+        bus.routing.output = Some(to.clone());
+        self.picking.push(bus);
         if side == 1 {
             // A panner without a right side reads the left, so silence that first.
-            let mut first = Track::auxiliary(self.names.claim(&format!("{to} {label} only")));
-            first.balance = 1.;
-            first.routing.output = Some(name);
-            name = first.name.clone();
-            self.picking.push(first);
+            name = self.isolate(Some(name), side);
         }
-        self.picking.push(last);
         self.picks.insert((to, side), name.clone());
         name
     }
@@ -537,6 +587,7 @@ pub(super) fn build(
         keys: vec![],
         direct: vec![],
         picks: BTreeMap::new(),
+        sides: BTreeMap::new(),
         picking: vec![],
         names,
         sink: None,
