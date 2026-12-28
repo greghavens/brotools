@@ -3,10 +3,10 @@ mod container;
 mod desk;
 mod document;
 mod mixer;
+mod save;
 mod settings;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
 mod tree;
 use brotools_engine::{
     Clip, FadeShape, Fades, Location, Result, Session, Take, Track, inspect_wav,
@@ -860,6 +860,8 @@ fn locations(doc: &Document, clock: &Clock, warnings: &mut Warnings) -> Vec<Loca
     out
 }
 
+use save::Homes;
+
 /// Read a session against its original recordings without writing anything.
 pub(super) fn open(
     input: &Path,
@@ -868,7 +870,11 @@ pub(super) fn open(
     project: &Path,
 ) -> Result<(Session, Vec<String>)> {
     let doc = Document::decode(&read(input)?)?;
-    let (mut session, _, warnings) = assemble(&doc, folder, chosen, Place::Keep(project))?;
+    let Assembled {
+        mut session,
+        warnings,
+        ..
+    } = assemble(&doc, folder, chosen, Place::Keep(project))?;
     // Nothing is staged here, so any failure comes from the user's recordings.
     session
         .bind_media(project)
@@ -876,10 +882,36 @@ pub(super) fn open(
     Ok((session, warnings.iter().map(describe).collect()))
 }
 
+/// The document `raw` with the edits in `now`, and any it could not take.
+pub(super) fn save(
+    raw: &[u8],
+    folder: &Path,
+    chosen: bool,
+    project: &Path,
+    now: &Session,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
+        let doc = Document::decode(raw)?;
+        let mut out = assemble(&doc, folder, chosen, Place::Keep(project))?;
+        out.session.bind_media(project)?;
+        Ok((doc, out))
+    };
+    let (doc, before) = read(raw)?;
+    let mixer = doc.mixer.as_ref().ok().and_then(Option::as_ref);
+    let bytes = save::rewrite(raw, mixer, &before.homes, &before.session, now)?;
+    let (_, after) = read(&bytes)?;
+    Ok((bytes, save::unwritten(now, &after.session)))
+}
+
 pub(super) fn import(input: &Path, folder: &Path, root: &Path) -> Result<Session> {
     let bytes = read(input)?;
     let doc = Document::decode(&bytes)?;
-    let (mut session, media, warnings) = assemble(&doc, folder, true, Place::Copy(root))?;
+    let Assembled {
+        mut session,
+        media,
+        warnings,
+        ..
+    } = assemble(&doc, folder, true, Place::Copy(root))?;
     session.bind_media(&root.join("Session.brotools"))?;
     File::create_new(root.join("Source.ptx"))?.write_all(&bytes)?;
     let report = json!({
@@ -904,7 +936,7 @@ fn strips(
     clock: &Clock,
     warnings: &mut Warnings,
     budget: &mut usize,
-) -> Result<Vec<Track>> {
+) -> Result<(Vec<Track>, Homes)> {
     use desk::Source;
     let plain = |sources: Vec<Source>| {
         sources.into_iter().flat_map(|s| match s {
@@ -913,7 +945,7 @@ fn strips(
         })
     };
     let refused = match &doc.mixer {
-        Ok(None) => return Ok(plain(audio).chain(plain(score)).collect()),
+        Ok(None) => return Ok((plain(audio).chain(plain(score)).collect(), vec![])),
         Ok(Some(mixer)) if desk::matches(mixer, doc) => {
             let count = |kind| mixer.strips.iter().filter(|s| s.kind == kind).count();
             // Rows past the visible tracks are playlists the session keeps aside.
@@ -942,13 +974,13 @@ fn strips(
             let plugins = &doc.plugins;
             let built = desk::build(mixer, plugins, &ordered, hidden, clock, warnings, budget);
             match built {
-                Ok(mut tracks) => {
+                Ok((mut tracks, homes)) => {
                     tracks.extend(aside);
-                    return Ok(tracks);
+                    return Ok((tracks, homes));
                 }
                 Err(e) => {
                     warnings.push(json!({"mixer_not_applied":e.to_string()}));
-                    return Ok(plain(ordered).chain(aside).collect());
+                    return Ok((plain(ordered).chain(aside).collect(), vec![]));
                 }
             }
         }
@@ -956,10 +988,15 @@ fn strips(
         Err(e) => e.as_str(),
     };
     warnings.push(json!({"mixer_not_applied":refused}));
-    Ok(plain(audio).chain(plain(score)).collect())
+    Ok((plain(audio).chain(plain(score)).collect(), vec![]))
 }
 
-type Assembled = (Session, BTreeMap<usize, PathBuf>, Vec<Value>);
+struct Assembled {
+    session: Session,
+    media: BTreeMap<usize, PathBuf>,
+    warnings: Vec<Value>,
+    homes: Homes,
+}
 fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result<Assembled> {
     let clock = Clock::new(doc.rate, &doc.tempos);
     let mut warnings = Warnings::default();
@@ -1084,7 +1121,8 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         let track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
         score.push(desk::Source::Midi(Box::new(track)));
     }
-    session.tracks = strips(doc, audio, score, &clock, &mut warnings, &mut budget)?;
+    let homes;
+    (session.tracks, homes) = strips(doc, audio, score, &clock, &mut warnings, &mut budget)?;
     let steady = matches!(doc.tempos.as_slice(), [] | [Tempo { bpm: 120., .. }]);
     if doc.midi_playlists.is_empty() && !steady {
         // Keep the grid on the session tempo when there is no MIDI to carry it.
@@ -1099,5 +1137,10 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     if let Some(samples) = tempo_drift(doc, &session, &clock) {
         warnings.push(json!({"midi_tempo_rounding_samples":samples}));
     }
-    Ok((session, sources.mapped, warnings.finish()))
+    Ok(Assembled {
+        session,
+        media: sources.mapped,
+        warnings: warnings.finish(),
+        homes,
+    })
 }
