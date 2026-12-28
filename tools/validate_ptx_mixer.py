@@ -179,7 +179,7 @@ class Desk:
                     p == path or channel in self.m.paths[p][0] for p in m["main"]["to"])), None)
 
             # Each side of a wider path can run through a master of its own.
-            owners = [owner(c) for c in mine[:2]]
+            owners = [owner(c) for c in mine[:2] or [None]]
             if len(owners) == 1 or owners[0] is owners[1]:
                 parts = [(owners[0], (1, 1))]
             else:
