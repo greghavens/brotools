@@ -138,6 +138,7 @@ impl MediaPool {
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
         let unique = history
             .media(current)
+            .map(|f| f.0)
             .collect::<std::collections::HashSet<_>>();
         let mut keep = std::collections::HashSet::new();
         for path in unique {
@@ -497,13 +498,17 @@ fn turn(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// Puts new contents in place of the known ones in one step. The previous file
-/// becomes a backup next to it, which is returned.
+/// Puts new contents in place of the known ones. The previous file becomes a
+/// backup next to it, which is returned.
 pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Result<PathBuf> {
     if path.symlink_metadata()?.is_symlink() {
         return Err("use Save As for symbolic links".into());
     }
-    let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
+    // Trading places with the file turns this one into the backup.
+    let mut temp = tempfile::Builder::new()
+        .prefix("brotools-backup-")
+        .suffix(suffix)
+        .tempfile_in(parent(path))?;
     temp.write_all(next)?;
     #[cfg(unix)]
     {
@@ -513,33 +518,127 @@ pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Res
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     temp.as_file().sync_all()?;
+    let temp = temp.into_temp_path();
     let _turn = turn(path)?;
     if std::fs::read(path)? != known {
         return Err("the file changed on disk, use Save As".into());
     }
+    match trade(&temp, path) {
+        Ok(()) => settle(temp, path, known, next),
+        // Not every system and disk can do that.
+        Err(_) => step_aside(temp, path, known, suffix),
+    }
+}
+/// Exchanges two files in one step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn trade(a: &Path, b: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn trade(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+const MEANWHILE: &str = "another program saved the file at the same time";
+/// `displaced` was the file until a moment ago. If that was not the known one,
+/// it goes back.
+fn settle(
+    displaced: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    next: &[u8],
+) -> Result<PathBuf> {
+    // From here on it is the only copy, so nothing may clean it up.
+    let displaced = displaced.keep()?;
+    if std::fs::read(&displaced)? == known {
+        return Ok(displaced);
+    }
+    trade(&displaced, path)?;
+    if std::fs::read(&displaced)? != next {
+        let place = displaced.display();
+        return Err(format!("{MEANWHILE}, one version is in {place}").into());
+    }
+    std::fs::remove_file(displaced)?;
+    Err(format!("{MEANWHILE}, use Save As").into())
+}
+/// Moves the file out of the way, then puts the new one there. Nothing is ever
+/// overwritten, but for a moment there is no file.
+fn step_aside(
+    next: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    suffix: &str,
+) -> Result<PathBuf> {
     let mut backup = tempfile::Builder::new();
-    backup.prefix("brotools-backup-").suffix(suffix);
-    // The file itself is kept where the disk allows it. Whatever another
-    // program still writes into it is then in the backup.
-    let saved = match backup.make_in(parent(path), |to| std::fs::hard_link(path, to)) {
-        Ok(link) => link.into_temp_path(),
-        Err(_) => {
-            let mut copy = backup.tempfile_in(parent(path))?;
-            copy.write_all(known)?;
-            copy.as_file().sync_all()?;
-            copy.into_temp_path()
-        }
+    let backup = backup.prefix("brotools-backup-").suffix(suffix);
+    let backup = backup.make_in(parent(path), |to| match to.symlink_metadata() {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(_) => std::fs::rename(path, to),
+    })?;
+    let backup = backup.into_temp_path().keep()?;
+    let refused = match std::fs::read(&backup) {
+        Ok(was) if was == known => match next.persist_noclobber(path) {
+            Ok(()) => return Ok(backup),
+            Err(e) => e.error.to_string(),
+        },
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => e.to_string(),
     };
-    if std::fs::read(path)? != known || std::fs::read(&saved)? != known {
-        return Err("the file changed during save".into());
+    // Back to its place, unless there is a newer file by now.
+    let back = tempfile::TempPath::try_from_path(&backup)?.persist_noclobber(path);
+    Err(match back {
+        Ok(()) => format!("{refused}, use Save As"),
+        Err(e) => {
+            let place = e.path.keep()?;
+            format!("{refused}, the previous version is in {}", place.display())
+        }
     }
-    let saved = saved.keep()?;
-    temp.persist(path)?;
-    if std::fs::read(&saved)? != known {
-        let place = saved.display();
-        return Err(format!("another program saved at the same time, see {place}").into());
+    .into())
+}
+
+#[cfg(test)]
+mod replacing {
+    use super::*;
+
+    fn files(dir: &Path) -> Vec<Vec<u8>> {
+        let all = std::fs::read_dir(dir).unwrap();
+        let mut all = all
+            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        all.sort();
+        all
     }
-    Ok(saved)
+    /// Both ways, with another program saving after the last look at the file.
+    #[test]
+    fn a_version_saved_in_the_last_moment_survives() {
+        for traded in [true, false] {
+            for (there, kept) in [(&b"known"[..], true), (b"theirs", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("Song.ptx");
+                std::fs::write(&path, there).unwrap();
+                let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                temp.write_all(b"next").unwrap();
+                let temp = temp.into_temp_path();
+                let done = if traded {
+                    if trade(&temp, &path).is_err() {
+                        continue;
+                    }
+                    settle(temp, &path, b"known", b"next")
+                } else {
+                    step_aside(temp, &path, b"known", ".ptx")
+                };
+                assert_eq!(done.is_ok(), kept);
+                let now = std::fs::read(&path).unwrap();
+                if kept {
+                    assert_eq!(now, b"next");
+                    assert_eq!(std::fs::read(done.unwrap()).unwrap(), b"known");
+                } else {
+                    assert_eq!(now, b"theirs");
+                    assert_eq!(files(dir.path()), [b"theirs"]);
+                }
+            }
+        }
+    }
 }
 
 /// One operation in the undo history.
@@ -561,10 +660,13 @@ pub struct History {
 }
 impl History {
     /// Every file the session or a step of its history plays.
-    pub fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
+    pub fn media<'a>(
+        &'a self,
+        current: &'a Session,
+    ) -> impl Iterator<Item = (&'a Path, Option<&'a str>)> {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
-            .flat_map(|session| assets::sources(session).map(|f| f.0))
+            .flat_map(assets::sources)
     }
 
     /// A missing take may still be required by the document or an undo step.
@@ -574,6 +676,7 @@ impl History {
             .join(take.file_name().ok_or("missing take name")?);
         for path in self
             .media(current)
+            .map(|f| f.0)
             .collect::<std::collections::HashSet<_>>()
         {
             let source = parent(project).join(path);
