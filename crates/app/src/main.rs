@@ -5,6 +5,7 @@ mod multitrack;
 mod notices;
 mod overdub;
 mod record;
+mod retime;
 use brotools_engine::{Mixer, Player, Result, Session};
 use cpal::{
     FromSample, SampleFormat, SizedSample,
@@ -426,6 +427,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
 ) -> Result<Playback> {
     let mixer = player.mixer();
     let inserts = player.controls();
+    let clock = tap.as_ref().map(|t| t.clock.clone());
     let mut renderer = Renderer::new(player, usize::from(config.channels), first, tap);
     let ctrl = renderer.ctrl.clone();
     let errors = ctrl.clone();
@@ -440,6 +442,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 .recoverable(error.kind(), errors.position.load(Relaxed))
             {
                 errors.failed.store(true, Relaxed);
+                if let Some(clock) = &clock {
+                    clock.lose(Instant::now());
+                }
             }
         },
         None,
