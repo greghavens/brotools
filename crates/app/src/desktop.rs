@@ -570,6 +570,8 @@ impl Studio {
         let kept = |d: &Session| edits::same_tracks(d, &doc);
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
             self.editing.forget();
+        } else if let Some(old) = &self.doc {
+            self.editing.follow(old, &doc);
         }
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
