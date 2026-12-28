@@ -11,6 +11,9 @@ mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
+mod folders;
+mod grouping;
+pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 pub mod midi;
@@ -29,8 +32,10 @@ mod stereo;
 pub use stereo::Side;
 mod takes;
 pub use takes::Take;
+mod tracks;
+pub use tracks::{Duplicate, Folder, Kind, TrackProps, Vca};
 mod trim;
-pub use trim::Trim;
+pub use trim::{Edge, Trim};
 mod wav;
 pub use editor::{History, MediaPool, Mixer, Step};
 use serde::{Deserialize, Serialize};
@@ -56,6 +61,8 @@ pub struct Session {
     pub version: u32,
     pub sample_rate: u32,
     pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Grouping::is_plain")]
+    pub grouping: Box<Grouping>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +121,8 @@ pub struct Track {
     pub pan_points: Arc<[PanPoint]>,
     pub mute: bool,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "TrackProps::is_plain")]
+    pub props: Box<TrackProps>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +236,7 @@ impl Session {
                     gain: 1.,
                     props: Default::default(),
                 }],
+                props: Default::default(),
             });
         }
         Ok(Self {
@@ -235,6 +245,7 @@ impl Session {
             minimum_frames: None,
             sample_rate: rate.ok_or("provide one or more WAV stems")?,
             tracks,
+            grouping: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -280,7 +291,8 @@ impl Session {
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
         let mut player = self.plan(path, pool, true)?;
         if player.graph.is_none() {
-            (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
+            (player.graph, _) =
+                routing::Graph::compile(&self.heard().tracks, true, self.sample_rate)?;
         }
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
@@ -292,6 +304,23 @@ impl Session {
         if self.version != 1 || self.sample_rate == 0 {
             return Err("invalid version or rate".into());
         }
+        self.check_tracks()?;
+        let heard = self.heard();
+        let player = heard.plan_heard(path, pool, audition)?;
+        // Inactive clips are still drawn, as far as their files can be found.
+        let files = assets::listed(self)?;
+        for (i, track) in self.tracks.iter().enumerate() {
+            if !self.is_active(i) {
+                for (media, _) in track.clips.iter().flat_map(Clip::files) {
+                    if let Ok(full) = parent(path).join(media).canonicalize() {
+                        let _ = pool.resolve(full, self.sample_rate, files[media].as_deref(), true);
+                    }
+                }
+            }
+        }
+        Ok(player)
+    }
+    fn plan_heard(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
         Location::validate(&self.locations)?;
         takes::validate(&self.tracks)?;
         let (graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
@@ -344,6 +373,7 @@ impl Session {
                     gain: 1.,
                     fades: None,
                     line: Default::default(),
+                    channel: None,
                 });
             }
             let layers = clips::Layers::new(&t.clips);
@@ -383,6 +413,7 @@ impl Session {
                         gain: if c.muted { 0. } else { c.gain },
                         fades: c.fades,
                         line: c.props.line.clone(),
+                        channel: c.props.channel.map(usize::from),
                     });
                 }
             }
@@ -422,6 +453,7 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
         || c.frames == 0
         || c.fades.is_some_and(|f| !f.valid(len))
         || !automation::valid(&c.props.line, MAX_CLIP_GAIN * 1.0001)
+        || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
         || c.offset.checked_add(c.frames).is_none_or(|n| n > len)
     {
         return Err(format!("invalid clip in {}", t.name).into());
@@ -493,6 +525,8 @@ struct Region {
     fades: Option<Fades>,
     /// Clip gain by frame of the recording.
     line: Arc<[GainPoint]>,
+    /// Plays this channel of the recording on both sides.
+    channel: Option<usize>,
 }
 pub struct Player {
     graph: Option<routing::Graph>,
@@ -775,6 +809,13 @@ impl Player {
             // live fader transitions only incur per-sample work when active.
             if r.fades.is_none() && r.line.is_empty() && points.is_empty() && !trim.active() {
                 let gains = trim.at(0).map(|g| r.gain * g);
+                if let Some(ch) = r.channel {
+                    for (o, (x, _)) in out[dst..dst + n].iter_mut().zip(sides) {
+                        o[0] += x[ch] * gains[0];
+                        o[1] += x[ch] * gains[1];
+                    }
+                    continue;
+                }
                 for (o, (l, r)) in out[dst..dst + n].iter_mut().zip(sides) {
                     o[0] += l[0] * gains[0];
                     o[1] += r[1] * gains[1];
@@ -782,12 +823,13 @@ impl Player {
                 continue;
             }
             let mut line = automation::Curve::new(&r.line, src as u64);
+            let [from_left, from_right] = r.channel.map_or([0, 1], |ch| [ch; 2]);
             for (index, (o, (left, right))) in out[dst..dst + n].iter_mut().zip(sides).enumerate() {
                 let level = curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
                 let level = level * line.sample();
                 let gains = trim.at(index + 1);
-                o[0] += left[0] * (r.gain * gains[0]) * level;
-                o[1] += right[1] * (r.gain * gains[1]) * level;
+                o[0] += left[from_left] * (r.gain * gains[0]) * level;
+                o[1] += right[from_right] * (r.gain * gains[1]) * level;
             }
         }
         if let Some(graph) = &mut self.graph
