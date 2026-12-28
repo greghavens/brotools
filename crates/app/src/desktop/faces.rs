@@ -17,6 +17,10 @@ const METER: f32 = 50.;
 /// Widths to try, until the controls stand no higher than this.
 const WIDTHS: [f32; 5] = [453., 560., 700., 850., 1000.];
 const HIGH: f32 = 400.;
+/// Wider ones, for faces that would not fit a screen otherwise. A face taller
+/// than the limit scrolls. With the header the limit fits a screen of 900 points.
+const WIDER: [f32; 3] = [1100., 1200., 1300.];
+pub(super) const TALLEST: f32 = 740.;
 /// The graph of an equalizer reaches this far up and down, in decibels.
 const REACH: f64 = 24.;
 /// The graph of a dynamics processor begins here.
@@ -203,6 +207,12 @@ impl Face {
                 break;
             }
             best = next;
+        }
+        for width in WIDER {
+            if best.1.1 <= TALLEST {
+                break;
+            }
+            best = (width, arrange(groups(s), width, top));
         }
         let (width, (panels, bottom)) = best;
         Self {
@@ -607,7 +617,8 @@ fn levels(ui: &egui::Ui, at: Rect, law: &Law, ink: C) {
 }
 /// The response of an equalizer, with a handle on every band.
 fn response(ui: &mut egui::Ui, at: Rect, s: &'static Spec, insert: &mut Insert, rate: u32) {
-    let (low, high) = (20f64, 20_000f64);
+    let rate = f64::from(rate);
+    let (low, high) = (20f64, curves::highest(rate).min(20_000.));
     let x = |hz: f64| at.left() + ((hz / low).ln() / (high / low).ln()) as f32 * at.width();
     let y = |db: f64| at.center().y - (db / REACH) as f32 * at.height() / 2.;
     let Some(bands) = curves::bands(s, insert) else {
@@ -626,6 +637,9 @@ fn response(ui: &mut egui::Ui, at: Rect, s: &'static Spec, insert: &mut Insert, 
         (5_000., "5k"),
         (10_000., "10k"),
     ] {
+        if hz >= high * 0.95 {
+            continue;
+        }
         p.vline(x(hz), at.y_range(), faint);
         let place = pos2(x(hz), at.bottom() - 6.);
         text(ui, place, Align2::CENTER_CENTER, 8., LABEL, name);
@@ -648,7 +662,6 @@ fn response(ui: &mut egui::Ui, at: Rect, s: &'static Spec, insert: &mut Insert, 
             );
         }
     }
-    let rate = f64::from(rate);
     let steps = (at.width() / 2.) as usize;
     let points = (0..=steps).map(|n| {
         let hz = low * (high / low).powf(n as f64 / steps as f64);
@@ -660,7 +673,7 @@ fn response(ui: &mut egui::Ui, at: Rect, s: &'static Spec, insert: &mut Insert, 
     let line = Stroke::new(2_f32, C::from_gray(225));
     p.add(egui::Shape::line(points.collect(), line));
     for (n, band) in bands.iter().enumerate().filter(|b| b.1.on) {
-        let (hz, db) = band.place();
+        let (hz, db) = band.place(rate);
         let db = if band.gain.is_some() { db } else { 0. };
         let center = pos2(x(hz), y(db));
         let place = Rect::from_center_size(center, vec2(16., 16.));
