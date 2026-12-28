@@ -2,7 +2,7 @@
 use super::{
     Frame, GainPoint, Mixer, Result, Track,
     automation::{Curve, Trim},
-    plugins::{Controls, MAX_TAIL, Pad, Rack},
+    plugins::{self, Controls, MAX_TAIL, Pad, Rack},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -94,6 +94,7 @@ fn add(input: &[Frame], output: &mut [Frame], gain: Frame, send: f32) {
 
 impl Graph {
     pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
+        plugins::preflight(tracks, rate)?;
         let mut key_count = 0;
         let (mut racks, mut wanted, mut controls) = (Vec::new(), Vec::new(), Vec::new());
         for (i, t) in tracks.iter().enumerate() {
@@ -102,7 +103,6 @@ impl Graph {
             wanted.extend(keys.into_iter().map(|(name, k, ahead)| (i, name, k, ahead)));
             controls.push(live);
         }
-        Rack::check_storage(&racks)?;
         let processed = controls.iter().flatten().any(Option::is_some);
         let controls = Controls::new(controls);
         let direct = !processed && tracks.iter().all(|t| t.routing.direct());
@@ -211,6 +211,24 @@ impl Graph {
             .map(|i| late[i])
             .max()
             .unwrap_or(0);
+        // A long chain can make every parallel path wait. Size that first.
+        let mut frames = 0f64;
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.auxiliary {
+                frames += arrive[i] as f64;
+            }
+            if !tracks[i].gain_points.is_empty() {
+                frames += late[i] as f64;
+            }
+            if node.master.is_some() {
+                frames += (latency - late[i]) as f64;
+            }
+            for edge in &node.edges {
+                let extra = edge.key.map_or(0, |k| ahead[k]);
+                frames += (arrive[edge.target] + extra - late[i]) as f64;
+            }
+        }
+        plugins::check_storage(frames * size_of::<Frame>() as f64)?;
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
             if !node.auxiliary {
                 node.entry = Pad::new(arrive[i]);
@@ -251,7 +269,11 @@ impl Graph {
             if self.nodes[i].master.is_some() {
                 longest = longest.max(here);
             }
-            for edge in self.nodes[i].edges.iter().filter(|e| e.key.is_none()) {
+            for edge in &self.nodes[i].edges {
+                // A detector only carries sound while someone listens to it.
+                if edge.key.is_some_and(|k| !self.racks[edge.target].hears(k)) {
+                    continue;
+                }
                 self.reach[edge.target] = self.reach[edge.target].max(here);
             }
         }
