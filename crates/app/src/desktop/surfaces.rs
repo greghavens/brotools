@@ -426,6 +426,7 @@ impl Studio {
             } => self.turn(id, |t| t.gain = mix::gain_at(position)),
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
+                self.surfaces.wide.remove(&track);
                 self.turn(track, |t| shift(t, ticks as f32 * 0.02));
             }
             Event::PanTo { track, at } => {
@@ -459,7 +460,6 @@ impl Studio {
     }
     /// The same edit as on the screen, for the track with this number.
     fn turn(&mut self, id: u64, change: impl FnOnce(&mut Track)) {
-        self.surfaces.wide.remove(&id);
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
@@ -505,7 +505,10 @@ impl Studio {
                 self.pick(i);
                 self.reveal = Some(i);
             }
-            StripKey::Pot => self.turn(id, |t| place(t, 0., 1.)),
+            StripKey::Pot => {
+                self.surfaces.wide.remove(&id);
+                self.turn(id, |t| place(t, 0., 1.));
+            }
             StripKey::Insert => {
                 let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
                 if used.is_some_and(|t| !t.inserts.is_empty()) {
@@ -1010,7 +1013,29 @@ mod tests {
             },
             true,
         );
-        // Nor does coming back to the same place another way.
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        // The fader and the buttons leave a pan move alone.
+        studio.heed(0, to(1.), true);
+        let on = Target::Track(track);
+        studio.heed(0, Event::Fader { on, position: 0.5 }, true);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Mute,
+            },
+            true,
+        );
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-1., 1.));
+        // Coming back to the same place another way keeps the new width.
         studio.heed(0, to(1.), true);
         for ticks in [-50, 50] {
             studio.heed(0, Event::Pan { track, ticks }, true);
