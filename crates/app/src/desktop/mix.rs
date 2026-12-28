@@ -906,7 +906,8 @@ mod tests {
         let before = studio.doc.clone();
         let modifiers = egui::Modifiers {
             alt: true,
-            ctrl: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
             command: true,
             ..Default::default()
         };
