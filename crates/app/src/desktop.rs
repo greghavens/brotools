@@ -845,6 +845,7 @@ impl Studio {
                     }
                 }
                 self.retiring = None;
+                self.editors.ringing.clear();
                 self.playback = Some(output(
                     p,
                     self.io.output.as_deref(),
@@ -920,6 +921,7 @@ impl Studio {
                     self.paste_target = upper;
                 }
                 self.clipboard = Some(audio);
+                self.editors.held = None;
                 self.status = if cut { "Cut range" } else { "Copied range" }.into();
             }
             Action::Copy(cut) => {
@@ -933,6 +935,7 @@ impl Studio {
                     self.paste_target = Some(i);
                 }
                 self.clipboard = Some(audio);
+                self.editors.held = None;
                 self.status = if cut { "Cut clip" } else { "Copied clip" }.into();
             }
             Action::Paste | Action::Duplicate => {
@@ -1803,7 +1806,9 @@ impl Studio {
                             x: &x,
                             frame: &frame,
                         };
-                        noted = strip.show(ui, &touch, &mut self.editors.edit, &mut notes_did);
+                        let editors = &mut self.editors;
+                        let (hand, on) = (&mut editors.edit, &mut editors.lane);
+                        noted = strip.show(ui, &touch, hand, &mut notes_did, on);
                     }
                     let place = |clip: &brotools_engine::Clip| {
                         let x1 = x(clip.start);
@@ -2219,6 +2224,11 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_collection(ctx);
         self.poll_scan(ctx);
+        self.editors.sweep();
+        if !self.editors.ringing.is_empty() {
+            // Nothing else wakes an idle window to close the output.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if self.recording.is_some() {
             self.poll_recovery(ctx);
         }
