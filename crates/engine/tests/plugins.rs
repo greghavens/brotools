@@ -852,11 +852,11 @@ fn read(path: &Path) -> Result<Vec<Frame>> {
 }
 
 #[test]
-fn equalizers_ring_out_after_the_last_clip() -> Result<()> {
+fn filters_ring_out_after_the_last_clip() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let bass = sine(40., 0.5).take(4_800).collect();
     let (path, mut doc) = session(dir.path(), vec![("T", bass)])?;
-    for insert in [
+    let inserts = [
         with("program", &[("low_boost", 10.), ("low_freq", 0.)]),
         with("eq7", &[("lf_gain", 12.), ("lf_freq", 20.)]),
         with(
@@ -865,8 +865,18 @@ fn equalizers_ring_out_after_the_last_clip() -> Result<()> {
         ),
         with("strip", &[("lf_gain", 12.), ("lf_freq", 20.)]),
         with("drive", &[]),
-    ] {
-        let name = insert.plugin.clone();
+        with("comp", &[("key_listen", 1.), ("key_lp", 100.)]),
+        with("gate", &[("key_listen", 1.), ("key_hp", 100.)]),
+        with("procomp", &[("key_listen", 1.), ("key_lp", 100.)]),
+        with(
+            "strip",
+            &[("comp_on", 1.), ("key_listen", 1.), ("key_lp", 100.)],
+        ),
+        with("deesser", &[("freq", 500.)]),
+        with("deesser", &[("freq", 500.), ("listen", 1.)]),
+    ];
+    for (n, insert) in inserts.into_iter().enumerate() {
+        let name = format!("{} {n}", insert.plugin);
         doc.tracks[0].inserts = vec![insert];
         doc.minimum_frames = None;
         let file = dir.path().join(format!("{name}.wav"));
