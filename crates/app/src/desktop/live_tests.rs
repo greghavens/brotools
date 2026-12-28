@@ -1,16 +1,19 @@
 //! Takes on a simulated interface in virtual time. No device is ever opened.
 use super::*;
 use brotools_engine::{Input, Pan};
-use multitrack::tests::{Rig, backing, duplex, signal};
+use listen::{Ear, Intake, Listen};
+use multitrack::tests::{Rig, backing, signal};
+use stage::Stage;
 use std::{cell::RefCell, rc::Rc};
 
 const RATE: u32 = 48000;
-type Ends = (multitrack::Capture, Renderer);
+/// Both callbacks.
+type Ends = (Option<Stage>, Option<Intake>);
 struct Desk {
     studio: Studio,
     ctx: egui::Context,
     rig: Rig,
-    ends: Option<Ends>,
+    ends: Rc<RefCell<Ends>>,
     /// What the backing track plays.
     music: Vec<[f32; 2]>,
     dir: tempfile::TempDir,
@@ -46,11 +49,27 @@ impl Desk {
         doc.save_new(&path)?;
         let mut studio = Studio::default();
         studio.run(Action::Open(path))?;
+        let ends = Rc::<RefCell<Ends>>::default();
+        let (stage, intake) = (ends.clone(), ends.clone());
+        let output = move |_: &hear::Route| {
+            let (out, new) = Out::prepare("one".into(), 4, 0);
+            stage.borrow_mut().0 = Some(new);
+            Ok(out)
+        };
+        let input = move |_: &hear::Want, list: &[Listen], way| {
+            let (ear, new) = Ear::prepare("one".into(), list, 4, way);
+            intake.borrow_mut().1 = Some(new);
+            Ok(ear)
+        };
+        studio.ears.ports = Some(hear::Ports {
+            output: Box::new(output),
+            input: Box::new(input),
+        });
         Ok(Self {
             studio,
             ctx: egui::Context::default(),
             rig: Rig::new(4, RATE, 256),
-            ends: None,
+            ends,
             music,
             dir,
         })
@@ -61,19 +80,8 @@ impl Desk {
         }
     }
     fn record(&mut self) -> Result<()> {
-        let ends = Rc::new(RefCell::new(None));
-        let kept = ends.clone();
         self.rig = Rig::new(4, RATE, 256);
-        let rig = &self.rig;
-        self.studio
-            .record_with(|(armed, also), player, start, passes| {
-                let (take, capture, renderer) = duplex(armed, also, rig, player, start, passes)?;
-                let ctrl = renderer.ctrl.clone();
-                *kept.borrow_mut() = Some((capture, renderer));
-                Ok((take, None, ctrl))
-            })?;
-        self.ends = ends.take();
-        Ok(())
+        self.studio.record()
     }
     fn poll(&mut self) {
         let studio = &mut self.studio;
@@ -84,8 +92,22 @@ impl Desk {
     /// Both callbacks, then a frame of the window.
     fn step(&mut self, blocks: usize) {
         for _ in 0..blocks {
-            let (capture, renderer) = self.ends.as_mut().unwrap();
-            self.rig.step(capture, Some(renderer));
+            let ends = self.ends.clone();
+            let mut ends = ends.borrow_mut();
+            let (stage, intake) = &mut *ends;
+            self.rig.turn(
+                |out, time, now| {
+                    if let Some(stage) = stage {
+                        stage.render(out, time, now);
+                    }
+                },
+                |data, now, late| {
+                    if let Some(intake) = intake {
+                        intake.push(data, now, late);
+                    }
+                },
+            );
+            drop(ends);
             self.poll();
         }
     }
@@ -316,8 +338,7 @@ fn a_lost_device_keeps_what_was_recorded() -> Result<()> {
     desk.record()?;
     desk.step(50);
     // The driver goes away with both of its callbacks.
-    let live = desk.studio.tape.live.as_ref().unwrap();
-    live.take.as_ref().unwrap().unplug();
+    desk.studio.ears.unplug();
     let since = Instant::now();
     while desk.studio.tape.live.is_some() {
         assert!(since.elapsed() < Duration::from_secs(20));
