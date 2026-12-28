@@ -135,14 +135,7 @@ impl Session {
         if name.is_empty() || name != track.name {
             return Err("type a track name".into());
         }
-        let used = |t: &Track| {
-            let sends = t.routing.sends.iter().map(|s| &s.bus);
-            let keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
-            let mut uses = t.routing.output.iter().chain(sends).chain(keys);
-            uses.any(|n| n == name)
-        };
-        let taken = self.tracks.iter().any(|t| t.name == name)
-            && (track.routing.auxiliary || self.tracks.iter().any(used));
+        let taken = self.tracks.iter().any(|t| t.name == name);
         if taken || track.routing.auxiliary && name.eq_ignore_ascii_case("master") {
             return Err(format!("the name {name} is taken").into());
         }
