@@ -72,10 +72,7 @@ impl Studio {
             Change::Structural(i, p, value) => list[i].set(p, value),
             Change::Reset(i) => list[i].params.clear(),
         }
-        // Keep the view where it was. A new session would reset it.
-        let solo = self.solo;
         self.refresh(next, self.path.clone(), self.pool.clone())?;
-        self.solo = solo;
         self.history.record(before);
         Ok(())
     }
