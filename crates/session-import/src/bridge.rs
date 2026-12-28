@@ -249,6 +249,7 @@ impl<'a> Sources<'a> {
                 frames,
                 gain: 1.,
                 fades: None,
+                right: None,
                 sha256: self.verified.get(media).cloned(),
             },
         })
