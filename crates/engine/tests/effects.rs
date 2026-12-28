@@ -688,6 +688,20 @@ fn crowded_notes_and_beats_are_bounded() -> Result<()> {
     let six = vec![with("notestack", &set); 6];
     let bench = Bench::notes(RATE, &[(0, 480, 60, 100)], &six)?;
     assert!(bench.play(1, 1).is_err());
+    // Notes that fall off the keyboard do not hide the ones that pile up.
+    let up = (1..=9).flat_map(|n| [(format!("note_{n}"), 1.), (format!("note_{n}_offset"), 1.)]);
+    let up = up.collect::<Vec<_>>();
+    let up = up
+        .iter()
+        .map(|(id, v)| (id.as_str(), *v))
+        .collect::<Vec<_>>();
+    let mut notes = vec![(0, 480, 60, 100); 57];
+    notes.extend((0..456).map(|n| (960 + 10 * n, 965 + 10 * n, 127, 100)));
+    let bench = Bench::notes(RATE, &notes, &[with("notestack", &up)])?;
+    assert!(bench.play(1, 1).is_err());
+    // 56 of them stay within the limit.
+    let bench = Bench::notes(RATE, &notes[1..], &[with("notestack", &up)])?;
+    bench.play(1, 1)?;
     let many = vec![(0, 480, 60, 100); 1100];
     let bench = Bench::notes(RATE, &many, &[Insert::new("solo")])?;
     assert!(bench.play(1, 1).is_err());
