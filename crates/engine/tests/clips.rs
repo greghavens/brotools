@@ -750,6 +750,17 @@ fn consolidating_prints_clips_only() -> Result<()> {
         .doc
         .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50, &reserved)?;
     assert!(files[0].ends_with("L-02.wav") && !away.exists());
+    let folder = b.dir.path().canonicalize()?;
+    let names = ["Straße-01.WAV", "ΟΔΟΣ.wav"].map(|name| folder.join(name));
+    let reserved = names.into_iter().collect::<brotools_engine::Reserved>();
+    for (name, taken) in [
+        ("STRAẞE-01.wav", true),
+        ("οδος.wav", true),
+        ("οδοσ.wav", true),
+        ("Strase-01.wav", false),
+    ] {
+        assert_eq!(reserved.contains(&folder.join(name)), taken, "{name}");
+    }
     let mut b = bench(48_000, &[(0, 0, 100)])?;
     b.doc.toggle_edit_lock(&at(&[0]))?;
     let first = b.doc.clone();
