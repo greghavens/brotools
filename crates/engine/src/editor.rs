@@ -518,7 +518,8 @@ struct Past {
 pub struct Reserved(HashSet<String>);
 impl Reserved {
     fn plain(path: &Path) -> String {
-        path.to_string_lossy().to_uppercase()
+        // Both ways, since some capitals only meet in the small letter.
+        path.to_string_lossy().to_lowercase().to_uppercase()
     }
     pub fn contains(&self, path: &Path) -> bool {
         self.0.contains(&Self::plain(path))
