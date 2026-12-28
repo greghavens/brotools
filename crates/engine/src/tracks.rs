@@ -278,10 +278,14 @@ impl Session {
 
     pub fn set_active(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {
         self.staged(|doc| {
+            let before = doc.clone();
             for i in doc.strips(tracks)? {
                 doc.tracks[i].props.inactive = !on;
             }
-            if on { doc.check_mix() } else { Ok(()) }
+            match on {
+                true => doc.check_mix(),
+                false => doc.check_less(&before),
+            }
         })
     }
     /// A folder takes its members along without marking them.
@@ -310,6 +314,7 @@ impl Session {
     /// of a VCA master keep the level it gave them.
     pub fn delete_tracks(&mut self, tracks: &BTreeSet<usize>, members: bool) -> Result<()> {
         self.staged(|doc| {
+            let before = doc.clone();
             let mut gone = doc.strips(tracks)?;
             if members {
                 for i in gone.clone() {
@@ -347,7 +352,7 @@ impl Session {
                 sha256.clone_from(&known[media]);
             }
             doc.arrange();
-            doc.check_mix()
+            doc.check_less(&before)
         })
     }
     /// Nothing that stays may still play into these.
@@ -433,7 +438,8 @@ impl Session {
         let events = events.flat_map(|m| m.events.iter());
         let signs = events.filter_map(|e| Some((e.meta?, e.tick, e.data.as_slice())));
         signs
-            .filter(|s| matches!(s.0, 0x51 | 0x58 | 0x59))
+            // Keys of any other length are not read.
+            .filter(|s| matches!(s.0, 0x51 | 0x58) || s.0 == 0x59 && s.2.len() == 2)
             .map(|(kind, tick, data)| ((kind, tick), data))
             .collect()
     }
