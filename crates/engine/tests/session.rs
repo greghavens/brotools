@@ -1,0 +1,1417 @@
+use brotools_engine::{Result, Session};
+use std::{fs, path::PathBuf};
+
+fn fixture() -> Result<(tempfile::TempDir, PathBuf, Session)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mix.json");
+    let wav = dir.path().join("tone.wav");
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for n in [0i16, 16384, -16384, 8192] {
+        writer.write_sample(n)?
+    }
+    writer.finalize()?;
+    let doc = Session::stems(&path, &[wav.clone(), wav])?;
+    Ok((dir, path, doc))
+}
+
+#[test]
+fn sample_accurate_edits_and_transport() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks[0].balance = -1.;
+    doc.tracks[1].balance = 1.;
+    doc.tracks[1].gain = 0.5;
+    let c = &mut doc.tracks[1].clips[0];
+    c.start = 2;
+    c.offset = 1;
+    c.frames = 2;
+    c.gain = 0.5;
+    doc.save_new(&path)?;
+    assert_eq!(doc, Session::load(&path)?);
+    let mut p = doc.prepare(&path)?;
+    let mut out = [[1.; 2]; 3];
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out, [[0., 0.], [0.5, 0.], [-0.5, 0.125]]);
+    p.pause();
+    p.render(&mut out);
+    assert_eq!(p.position(), 3);
+    assert_eq!(out, [[0.; 2]; 3]);
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out, [[0.25, -0.125], [0.; 2], [0.; 2]]);
+    p.seek(1);
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out[0], [0.5, 0.]);
+    p.stop();
+    assert_eq!(p.position(), 0);
+    Ok(())
+}
+
+#[test]
+fn portable_reload_and_non_destructive_outputs() -> Result<()> {
+    let (dir, path, doc) = fixture()?;
+    let wav = dir.path().join("tone.wav");
+    let before = fs::read(&wav)?;
+    doc.save_new(&path)?;
+    assert!(doc.save_new(&path).is_err());
+    assert!(doc.prepare(&path)?.bounce(&wav).is_err());
+    assert_eq!(before, fs::read(&wav)?);
+    let moved = tempfile::tempdir()?;
+    let target = moved.path().join("copy.json");
+    fs::copy(&path, &target)?;
+    fs::copy(&wav, moved.path().join("tone.wav"))?;
+    drop(dir);
+    let mix = moved.path().join("mix.wav");
+    Session::load(&target)?.prepare(&target)?.bounce(&mix)?;
+    let samples = hound::WavReader::open(mix)?
+        .samples::<f32>()
+        .collect::<hound::Result<Vec<_>>>()?;
+    assert_eq!(samples, [0., 0., 1., 1., -1., -1., 0.5, 0.5]);
+    let svg = moved.path().join("wave.svg");
+    doc.prepare(&target)?.waveform(&svg)?;
+    assert!(fs::read_to_string(svg)?.contains("M300 4.00V80.00"));
+    Ok(())
+}
+
+#[test]
+fn reject_losses_before_playback() -> Result<()> {
+    let (dir, path, mut doc) = fixture()?;
+    doc.sample_rate = 44100;
+    assert!(doc.prepare(&path).is_err());
+    doc.sample_rate = 48000;
+    doc.tracks[0].clips[0].offset = u64::MAX;
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks[0].clips[0].offset = 0;
+    doc.tracks[0].clips[0].start = u64::MAX;
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks[0].clips[0].start = 0;
+    fs::remove_file(dir.path().join("tone.wav"))?;
+    assert!(doc.prepare(&path).is_err());
+    for json in [
+        r#"{"version":2,"sample_rate":48000,"tracks":[]}"#,
+        r#"{"version":1,"sample_rate":48000,"tracks":[],"plugins":[]}"#,
+    ] {
+        fs::write(&path, json)?;
+        assert!(Session::load(&path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn block_partition_invariance() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks[0].mute = true;
+    doc.tracks[1].clips[0].start = 4094;
+    for size in [1, 16, 63, 128, 256, 1024, 4096] {
+        let mut p = doc.prepare(&path)?;
+        p.play();
+        let mut data = vec![[1.; 2]; 4100];
+        for block in data.chunks_mut(size) {
+            p.render(block)
+        }
+        assert!(data[..4095].iter().all(|x| *x == [0.; 2]));
+        assert_eq!(
+            data[4095..],
+            [[0.5; 2], [-0.5; 2], [0.25; 2], [0.; 2], [0.; 2]]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn padded_ieee_float_is_read_only_and_strict() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("padded.wav");
+    let project = dir.path().join("mix.json");
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend(76u32.to_le_bytes());
+    bytes.extend(b"WAVEJUNK");
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend(b"fmt ");
+    bytes.extend(40u32.to_le_bytes());
+    bytes.extend([3, 0, 1, 0]);
+    bytes.extend(48000u32.to_le_bytes());
+    bytes.extend(192000u32.to_le_bytes());
+    bytes.extend([4, 0, 32, 0]);
+    bytes.extend([0; 24]);
+    bytes.extend(b"data");
+    bytes.extend(8u32.to_le_bytes());
+    bytes.extend(1.25f32.to_le_bytes());
+    bytes.extend((-0.25f32).to_le_bytes());
+    fs::write(&wav, &bytes)?;
+    let doc = Session::stems(&project, std::slice::from_ref(&wav))?;
+    let mut p = doc.prepare(&project)?;
+    let mut buf = [[0.; 2]; 2];
+    p.play();
+    p.render(&mut buf);
+    assert_eq!(buf, [[1.25; 2], [-0.25; 2]]);
+    assert_eq!(fs::read(&wav)?, bytes);
+    bytes[67] = 1;
+    fs::write(&wav, bytes)?;
+    assert!(doc.prepare(&project).is_err());
+    Ok(())
+}
+
+#[test]
+fn split_rejoins_exactly_with_shared_media_and_history() -> Result<()> {
+    use brotools_engine::{History, MediaPool};
+    let (_dir, path, mut doc) = fixture()?;
+    let mut history = History::default();
+    let mut pool = MediaPool::default();
+    let mut player = doc.compile(&path, &mut pool)?;
+    let original = doc.clone();
+    let mut reference = [[0.; 2]; 4];
+    player.play();
+    player.render(&mut reference);
+    assert!(doc.split(0, 0, 0).is_err());
+    assert!(doc.split(0, 0, 4).is_err());
+    assert_eq!(doc, original);
+    history.record(doc.clone());
+    doc.split(0, 0, 2)?;
+    assert_eq!(doc.tracks[0].clips[1].offset, 2);
+    let mut split = doc.compile(&path, &mut pool)?;
+    split.play();
+    let mut result = [[0.; 2]; 4];
+    split.render(&mut result);
+    assert_eq!(reference, result);
+    assert_eq!(
+        pool.peaks(&path, doc.sample_rate, &doc.tracks[0].clips[1], 1)?,
+        [[-0.5, 0.25]]
+    );
+    assert!(history.undo(&mut doc));
+    assert_eq!(doc, original);
+    assert!(history.redo(&mut doc));
+    assert_eq!(doc.tracks[0].clips.len(), 2);
+    Ok(())
+}
+#[test]
+fn live_controls_apply_on_next_block() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    let mut player = doc.prepare(&path)?;
+    let mixer = player.mixer();
+    player.play();
+    player.seek(1);
+    let mut block = [[0.; 2]; 1];
+    player.render(&mut block);
+    assert_eq!(block, [[1.; 2]]);
+    doc.tracks[0].mute = true;
+    doc.tracks[1].gain = 0.5;
+    doc.tracks[1].balance = 1.;
+    for (i, t) in doc.tracks.iter().enumerate() {
+        mixer.set(i, t);
+    }
+    player.render(&mut block);
+    assert_eq!(block, [[0., -0.25]]);
+    Ok(())
+}
+#[test]
+fn revision_backup_and_save_as_preserve_sources() -> Result<()> {
+    use brotools_engine::MediaPool;
+    let (_dir, path, mut doc) = fixture()?;
+    let mut pool = MediaPool::default();
+    doc.save_new(&path)?;
+    let previous = doc.clone();
+    doc.split(1, 0, 2)?;
+    let backup = doc.save_revision(&path, &previous, &mut pool)?;
+    assert_eq!(Session::load(&backup)?, previous);
+    assert_eq!(Session::load(&path)?, doc);
+    assert!(previous.save_revision(&path, &previous, &mut pool).is_err());
+    assert_eq!(Session::load(&path)?, doc);
+    let moved = tempfile::tempdir()?;
+    let target = moved.path().join("elsewhere.json");
+    let rebased = doc.rebase(&path, &target)?;
+    rebased.save_new(&target)?;
+    assert_eq!(Session::load(&target)?.prepare(&target)?.end(), 4);
+    Ok(())
+}
+
+#[test]
+fn broadcast_reference_handles_padding_u64_and_missing_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("mix.json");
+    let wav = dir.path().join("print.wav");
+    let timestamp = 4_300_000_000u64;
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 96000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    writer.write_sample(4096i16)?;
+    writer.finalize()?;
+    assert!(Session::broadcast_stems(&project, std::slice::from_ref(&wav)).is_err());
+    let mut bytes = fs::read(&wav)?;
+    bytes.extend(b"JUNK");
+    bytes.extend(1u32.to_le_bytes());
+    bytes.extend([42, 0]);
+    bytes.extend(b"bext");
+    bytes.extend(602u32.to_le_bytes());
+    let mut bext = [0u8; 602];
+    bext[338..346].copy_from_slice(&timestamp.to_le_bytes());
+    bytes.extend(bext);
+    let size = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    fs::write(&wav, &bytes)?;
+    let doc = Session::broadcast_stems(&project, std::slice::from_ref(&wav))?;
+    let mut p = doc.prepare(&project)?;
+    assert_eq!(p.end(), timestamp + 1);
+    p.seek(timestamp - 1);
+    p.play();
+    let mut block = [[0.; 2]; 2];
+    p.render(&mut block);
+    assert_eq!(block, [[0.; 2], [0.125; 2]]);
+    bytes.pop();
+    fs::write(&wav, bytes)?;
+    assert!(Session::broadcast_stems(&project, &[wav]).is_err());
+    Ok(())
+}
+
+#[test]
+fn fades_survive_split_roundtrip_and_seek() -> Result<()> {
+    use brotools_engine::Fades;
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks[1].mute = true;
+    doc.tracks[0].clips[0].fades = Some(Fades {
+        in_shape: Default::default(),
+        out_shape: Default::default(),
+        first: 0,
+        end: 4,
+        fade_in: 3,
+        fade_out: 2,
+    });
+    doc.split(0, 0, 1)?;
+    doc.save_new(&path)?;
+    let mut player = Session::load(&path)?.prepare(&path)?;
+    let mut block = [[0.; 2]; 3];
+    player.seek(1);
+    player.play();
+    player.render(&mut block);
+    assert_eq!(block, [[0.25; 2], [-0.5; 2], [0.; 2]]);
+    Ok(())
+}
+
+#[test]
+fn seek_and_block_order_match_direct_mix_with_unsorted_edits() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    let template = doc.tracks[0].clips[0].clone();
+    doc.minimum_frames = Some(1024);
+    let mut reference = vec![[0f32; 2]; 1024];
+    for (track_index, track) in doc.tracks.iter_mut().enumerate() {
+        track.clips.clear();
+        for n in 0..501 {
+            let mut clip = template.clone();
+            clip.start = ((n * 137 + track_index * 3) % 307) as u64;
+            clip.gain = match n % 3 {
+                0 => 1e8,
+                1 => -1e8,
+                _ => 0.2,
+            };
+            for (i, x) in [0., 0.5, -0.5, 0.25].into_iter().enumerate() {
+                let frame = &mut reference[clip.start as usize + i];
+                for sample in frame {
+                    *sample += x * clip.gain;
+                }
+            }
+            track.clips.push(clip);
+        }
+    }
+    doc.save_new(&path)?;
+    let mut player = Session::load(&path)?.prepare(&path)?;
+    assert_eq!(player.end(), 1024);
+    for start in [128, 301, 1, 0, 901, 7, 1024] {
+        for size in [1, 16, 31, 64, 256, 4096] {
+            player.seek(start);
+            player.play();
+            let mut block = vec![[f32::NAN; 2]; size];
+            player.render(&mut block);
+            for (i, frame) in block.iter().enumerate() {
+                assert_eq!(
+                    *frame,
+                    reference
+                        .get(start as usize + i)
+                        .copied()
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_cached_media_blocks_new_plans_without_altering_existing_playback() -> Result<()> {
+    use brotools_engine::MediaPool;
+    let (dir, path, doc) = fixture()?;
+    let mut pool = MediaPool::default();
+    doc.save_new_cached(&path, &mut pool)?;
+    let mut current = doc.compile(&path, &mut pool)?;
+    let wav = dir.path().join("tone.wav");
+    let prior = fs::read(&path)?;
+    let bytes = fs::read(&wav)?;
+    fs::write(&wav, b"invalid replacement")?;
+    assert!(doc.compile(&path, &mut pool).is_err());
+    assert!(doc.save_revision(&path, &doc, &mut pool).is_err());
+    assert_eq!(fs::read(&path)?, prior);
+    current.play();
+    let mut out = [[0.; 2]; 2];
+    current.render(&mut out);
+    assert_eq!(out[1], [1.; 2]);
+    let mut replaced = bytes.clone();
+    *replaced.last_mut().unwrap() ^= 1;
+    fs::write(&wav, replaced)?;
+    let modified = fs::metadata(&wav)?.modified()? + std::time::Duration::from_secs(5);
+    fs::File::options()
+        .write(true)
+        .open(&wav)?
+        .set_modified(modified)?;
+    assert!(doc.compile(&path, &mut pool).is_err());
+    fs::write(&wav, bytes)?;
+    assert_eq!(doc.compile(&path, &mut pool)?.end(), 4);
+    Ok(())
+}
+
+#[test]
+fn recovery_copy_keeps_edits_when_audio_is_offline() -> Result<()> {
+    let (dir, path, mut doc) = fixture()?;
+    doc.save_new(&path)?;
+    let before = fs::read(&path)?;
+    let wav = dir.path().join("tone.wav");
+    let offline = dir.path().join("offline.wav");
+    fs::rename(&wav, &offline)?;
+    doc.split(0, 0, 2)?;
+    let other = tempfile::tempdir()?;
+    let copy = other.path().join("edits.brotools");
+    assert!(doc.save_new(&copy).is_err());
+    doc.save_recovery_copy(&path, &copy)?;
+    assert!(doc.save_recovery_copy(&path, &copy).is_err());
+    assert_eq!(before, fs::read(&path)?);
+    let recovered = Session::load(&copy)?;
+    assert_eq!(recovered.tracks[0].clips.len(), 2);
+    assert!(recovered.prepare(&copy).is_err());
+    fs::rename(&offline, &wav)?;
+    assert_eq!(recovered.prepare(&copy)?.end(), 4);
+    assert_eq!(recovered.rebase(&copy, &path)?, doc);
+    Ok(())
+}
+
+#[test]
+fn metadata_change_reuses_matching_samples_and_corruption_identifies_source() -> Result<()> {
+    let (dir, path, doc) = fixture()?;
+    let wav = dir.path().join("tone.wav");
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.save_new_cached(&path, &mut pool)?;
+    let mut bytes = fs::read(&wav)?;
+    bytes.extend_from_slice(b"JUNK\0\0\0\0");
+    let size = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    fs::write(&wav, &bytes)?;
+    doc.save_revision(&path, &doc, &mut pool)?;
+    fs::write(&wav, vec![0; bytes.len()])?;
+    let f = fs::File::options().write(true).open(&wav)?;
+    f.set_modified(f.metadata()?.modified()? + std::time::Duration::from_secs(5))?;
+    let err = doc.compile(&path, &mut pool).err().unwrap().to_string();
+    assert!(
+        err.contains("tone.wav") && err.contains("media changed on disk"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn removed_take_stays_reserved_only_while_reachable() -> Result<()> {
+    use brotools_engine::{History, MediaPool};
+    let (dir, path, doc) = fixture()?;
+    let mut pool = MediaPool::default();
+    doc.compile(&path, &mut pool)?;
+    let wav = dir.path().join("tone.wav");
+    let mut history = History::default();
+    history.record(doc.clone());
+    let mut empty = doc.clone();
+    empty.tracks.clear();
+    fs::remove_file(&wav)?;
+    assert!(history.verify_take_path(&path, &empty, &wav).is_err());
+    pool.retain_referenced(&path, &empty, &history);
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    writer.write_sample(123i16)?;
+    writer.finalize()?;
+    let next = Session::stems(&path, std::slice::from_ref(&wav))?;
+    assert!(next.compile(&path, &mut pool).is_err());
+    let history = History::default();
+    pool.retain_referenced(&path, &empty, &history);
+    assert_eq!(next.compile(&path, &mut pool)?.end(), 1);
+    Ok(())
+}
+
+#[test]
+fn gain_points_follow_the_session_on_split_seek_and_bounce() -> Result<()> {
+    use brotools_engine::GainPoint;
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks[0].balance = -1.;
+    doc.tracks[1].balance = 1.;
+    doc.tracks[0].gain_points = [
+        GainPoint {
+            frame: 1,
+            gain: 0.25,
+            step: false,
+        },
+        GainPoint {
+            frame: 3,
+            gain: 1.25,
+            step: false,
+        },
+    ]
+    .into();
+    doc.tracks[1].gain_points = [
+        GainPoint {
+            frame: 0,
+            gain: 2.,
+            step: true,
+        },
+        GainPoint {
+            frame: 2,
+            gain: 0.5,
+            step: true,
+        },
+    ]
+    .into();
+    let expected = [[0., 0.], [0.125, 1.], [-0.375, -0.25], [0.3125, 0.125]];
+    doc.split(0, 0, 2)?;
+    doc.save_new(&path)?;
+    let saved = Session::load(&path)?;
+    assert_eq!(saved, doc);
+    let mut p = saved.prepare(&path)?;
+    for i in [1, 3, 0, 2] {
+        p.seek(i);
+        p.play();
+        let mut block = [[1.; 2]; 1];
+        p.render(&mut block);
+        assert_eq!(block[0], expected[i as usize]);
+    }
+    let wav = path.with_extension("wav");
+    p.bounce(&wav)?;
+    let samples = hound::WavReader::open(wav)?
+        .into_samples::<f32>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(samples, expected.as_flattened());
+    Ok(())
+}
+
+#[test]
+fn invalid_gain_points_cannot_publish_a_session() -> Result<()> {
+    use brotools_engine::GainPoint;
+    let (_dir, path, mut doc) = fixture()?;
+    let a = GainPoint {
+        frame: 1,
+        gain: 1.,
+        step: false,
+    };
+    for b in [
+        a,
+        GainPoint { frame: 0, ..a },
+        GainPoint {
+            frame: 2,
+            gain: f32::NAN,
+            ..a
+        },
+        GainPoint {
+            frame: 2,
+            gain: 4.1,
+            ..a
+        },
+    ] {
+        doc.tracks[0].gain_points = [a, b].into();
+        assert!(doc.save_new(&path).is_err());
+        assert!(!path.exists());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn save_preserves_project_access_mode() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, path, mut doc) = fixture()?;
+    doc.save_new(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+    let previous = doc.clone();
+    doc.tracks[0].gain = 0.7;
+    doc.save_revision(&path, &previous, &mut Default::default())?;
+    assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o660);
+    Ok(())
+}
+
+#[test]
+fn loop_wraps_in_block_and_bounce_still_uses_the_whole_session() -> Result<()> {
+    let (_dir, path, doc) = fixture()?;
+    let mut p = doc.prepare(&path)?;
+    p.set_loop(Some(1..3))?;
+    assert!(p.set_loop(Some(2..2)).is_err());
+    assert!(p.set_loop(Some(1..5)).is_err());
+    p.seek(3);
+    p.play();
+    let mut out = [[0.; 2]; 7];
+    p.render(&mut out);
+    assert_eq!(
+        out,
+        [
+            [1.; 2], [-1.; 2], [1.; 2], [-1.; 2], [1.; 2], [-1.; 2], [1.; 2]
+        ]
+    );
+    assert_eq!(p.position(), 2);
+    p.pause();
+    p.render(&mut out);
+    assert_eq!(out, [[0.; 2]; 7]);
+    assert_eq!(p.position(), 2);
+    p.stop();
+    assert_eq!(p.position(), 0);
+    p.play();
+    assert_eq!(p.position(), 1);
+    let mix = path.with_extension("wav");
+    p.bounce(&mix)?;
+    assert_eq!(hound::WavReader::open(&mix)?.duration(), 4);
+    Ok(())
+}
+
+#[test]
+fn live_trim_is_per_track_continuous_across_wraps_and_block_sizes() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks.truncate(1);
+    let overlay = doc.tracks[0].clips[0].clone();
+    doc.tracks[0].clips.push(overlay);
+    let run = |size| -> Result<Vec<[f32; 2]>> {
+        let mut p = doc.prepare(&path)?;
+        p.set_loop(Some(1..2))?;
+        p.enable_monitoring();
+        let mut t = doc.tracks[0].clone();
+        t.mute = true;
+        p.mixer().set(0, &t);
+        p.play();
+        let mut out = vec![[0.; 2]; 480];
+        for block in out[..120].chunks_mut(size) {
+            p.render(block);
+        }
+        t.mute = false;
+        t.balance = 1.;
+        p.mixer().set(0, &t);
+        for block in out[120..].chunks_mut(size) {
+            p.render(block);
+        }
+        Ok(out)
+    };
+    let output = run(480)?;
+    assert_eq!(run(17)?, output);
+    assert_eq!(run(1)?, output);
+    assert_eq!(output[119], [0.5; 2]);
+    assert_eq!(output[239], [0.25, 0.75]);
+    assert_eq!(output[359], [0., 1.]);
+    assert!(output[359..].iter().all(|p| *p == [0., 1.]));
+    Ok(())
+}
+
+#[test]
+fn repeat_short_cycle_from_midpoint_keeps_audio_and_cursor_aligned() -> Result<()> {
+    let (_dir, path, doc) = fixture()?;
+    let mut p = doc.prepare(&path)?;
+    p.enable_monitoring();
+    p.set_loop(Some(1..4))?;
+    p.seek(3);
+    p.play();
+    let mut phase = 2usize;
+    for size in [1, 7, 17, 256, 4096] {
+        let mut block = vec![[0.; 2]; size];
+        p.render(&mut block);
+        for sample in block {
+            assert_eq!(sample, [[1.; 2], [-1.; 2], [0.5; 2]][phase]);
+            phase = (phase + 1) % 3;
+        }
+        assert_eq!(p.position(), 1 + phase as u64);
+    }
+    Ok(())
+}
+
+#[test]
+fn collect_deduplicates_files_preserves_edits_and_repairs_only_identical_media() -> Result<()> {
+    let (dir, path, mut doc) = fixture()?;
+    let root = dir.path();
+    fs::copy(root.join("tone.wav"), root.join("other.wav"))?;
+    doc.tracks[1].clips[0].media = "other.wav".into();
+    doc.split(0, 0, 2)?;
+    doc.tracks[0].clips[1].gain = 0.25;
+    let dest = root.join("collected");
+    let saved = doc.collect_media(&path, &dest, None)?;
+    assert_eq!(fs::read_dir(dest.join("Audio"))?.count(), 1);
+    assert!(doc.collect_media(&path, &dest, None).is_err());
+    let portable = Session::load(&saved)?;
+    let asset = dest.join(&portable.tracks[0].clips[0].media);
+    let backup = root.join("backup");
+    fs::create_dir(&backup)?;
+    fs::rename(&asset, backup.join("a renamed file.WAV"))?;
+    let original = fs::read(&saved)?;
+    let restored = portable.collect_media(&saved, &root.join("restored"), Some(&backup))?;
+    assert_eq!(fs::read(&saved)?, original);
+    assert!(!asset.exists());
+    let mut player = Session::load(&restored)?.prepare(&restored)?;
+    player.play();
+    let mut out = [[0.; 2]; 4];
+    player.render(&mut out);
+    assert_eq!(out, [[0.; 2], [1.; 2], [-0.625; 2], [0.3125; 2]]);
+    Ok(())
+}
+
+#[test]
+fn content_identity_catches_same_stamp_substitution_and_ambiguous_legacy_data() -> Result<()> {
+    let (dir, path, mut doc) = fixture()?;
+    let wav = dir.path().join("tone.wav");
+    let stamp = wav.metadata()?.modified()?;
+    let mut bytes = fs::read(&wav)?;
+    let legacy = doc.clone();
+    doc.bind_media(&path)?;
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.compile(&path, &mut pool)?;
+    bytes[44] ^= 1;
+    fs::write(&wav, &bytes)?;
+    fs::File::options()
+        .write(true)
+        .open(&wav)?
+        .set_modified(stamp)?;
+    assert!(doc.compile(&path, &mut pool).is_err());
+    let before = doc.clone();
+    assert!(doc.bind_media(&path).is_err());
+    assert_eq!(doc, before);
+    let dest = dir.path().join("failed");
+    assert!(doc.collect_media(&path, &dest, Some(dir.path())).is_err());
+    assert!(!dest.exists());
+    fs::rename(&wav, dir.path().join("missing.wav"))?;
+    assert!(
+        legacy
+            .collect_media(&path, &dest, Some(dir.path()))
+            .is_err()
+    );
+    assert!(!dest.exists());
+    Ok(())
+}
+
+#[test]
+fn legacy_and_verified_tracks_share_one_identity() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    doc.bind_media(&path)?;
+    doc.tracks[0].clips[0].sha256 = None;
+    for _ in 0..2 {
+        doc.prepare(&path)?;
+        doc.tracks.reverse();
+    }
+    doc.tracks[0].clips[0].sha256 = Some("0".repeat(64));
+    assert!(doc.prepare(&path).is_err());
+    assert!(doc.bind_media(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn nested_bus_sums_pre_and_post_sends_in_topological_order() -> Result<()> {
+    use brotools_engine::{GainPoint, Send, Track};
+    let (_dir, path, mut doc) = fixture()?;
+    let mut master = Track::auxiliary("Mix".into());
+    master.gain = 0.5;
+    let mut voices = Track::auxiliary("Voices".into());
+    voices.routing.output = Some("Mix".into());
+    voices.gain_points = vec![
+        GainPoint {
+            frame: 1,
+            gain: 1.,
+            step: true,
+        },
+        GainPoint {
+            frame: 2,
+            gain: 0.5,
+            step: true,
+        },
+    ]
+    .into();
+    let a = &mut doc.tracks[0];
+    a.balance = -1.;
+    a.gain = 0.5;
+    a.routing.output = Some("Voices".into());
+    a.routing.sends.push(Send {
+        bus: "Mix".into(),
+        gain: 0.5,
+        pre_fader: false,
+    });
+    let b = &mut doc.tracks[1];
+    b.gain = 0.;
+    b.routing.sends.push(Send {
+        bus: "Mix".into(),
+        gain: 0.25,
+        pre_fader: true,
+    });
+    doc.tracks.insert(0, voices);
+    doc.tracks.insert(0, master);
+    doc.save_new(&path)?;
+    assert_eq!(doc, Session::load(&path)?);
+    let mut p = doc.prepare(&path)?;
+    let mut out = [[0.; 2]; 4];
+    p.play();
+    p.render(&mut out);
+    assert_eq!(
+        out,
+        [
+            [0.; 2],
+            [0.25, 0.0625],
+            [-0.1875, -0.0625],
+            [0.09375, 0.03125]
+        ]
+    );
+    doc.tracks[3].mute = true;
+    p.mixer().set(3, &doc.tracks[3]);
+    p.seek(1);
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out[0], [0.1875, 0.]);
+    assert_eq!(out[1], [-0.125, 0.]);
+    Ok(())
+}
+
+#[test]
+fn graph_rejects_feedback_collisions_and_invalid_sends_before_publish() -> Result<()> {
+    use brotools_engine::{Send, Track};
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks.push(Track::auxiliary("A".into()));
+    doc.tracks.push(Track::auxiliary("B".into()));
+    doc.tracks[2].routing.output = Some("B".into());
+    doc.tracks[3].routing.sends.push(Send {
+        bus: "A".into(),
+        gain: 0.,
+        pre_fader: true,
+    });
+    assert!(doc.save_new(&path).is_err());
+    assert!(!path.exists());
+    doc.tracks[2].routing.output = None;
+    doc.prepare(&path)?;
+    doc.tracks[3].routing.sends[0].gain = f32::NAN;
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks[3].routing.sends.clear();
+    doc.tracks[3].name = "A".into();
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks[3].name = "Master".into();
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks.pop();
+    doc.tracks[0].routing.output = Some("B".into());
+    assert!(doc.prepare(&path).is_err());
+    doc.tracks[0].routing.output = None;
+    doc.tracks[0].routing.auxiliary = true;
+    assert!(doc.prepare(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn pre_send_monitor_mute_ramp_crosses_tiles_and_loop_boundaries() -> Result<()> {
+    use brotools_engine::{Send, Track};
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks.truncate(1);
+    doc.tracks.push(Track::auxiliary("Cue".into()));
+    doc.tracks[0].gain = 0.;
+    doc.tracks[0].routing.sends.push(Send {
+        bus: "Cue".into(),
+        gain: 1.,
+        pre_fader: true,
+    });
+    let mut p = doc.prepare(&path)?;
+    p.set_loop(Some(1..2))?;
+    p.enable_monitoring();
+    p.play();
+    doc.tracks[0].mute = true;
+    p.mixer().set(0, &doc.tracks[0]);
+    let mut out = [[0.; 2]; 600];
+    p.render(&mut out);
+    for (i, frame) in out.iter().enumerate() {
+        let x = 0.5 * (1. - (i + 1).min(240) as f32 / 240.);
+        assert_eq!(*frame, [x, x]);
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_audition_remains_pinned_but_export_and_save_recheck_disk() -> Result<()> {
+    let (dir, path, mut doc) = fixture()?;
+    let wav = dir.path().join("tone.wav");
+    doc.bind_media(&path)?;
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.audition(&path, &mut pool)?;
+    let clip = &doc.tracks[0].clips[0];
+    let tile = pool.peak_tile(&path, doc.sample_rate, clip, 8192)?;
+    let mut clone = pool.clone();
+    assert!(std::sync::Arc::ptr_eq(
+        &tile,
+        &clone.peak_tile(&path, doc.sample_rate, clip, 8192)?
+    ));
+    let mut shortened = clip.clone();
+    shortened.frames = 2;
+    assert_eq!(
+        clone
+            .peak_tile(&path, doc.sample_rate, &shortened, 8192)?
+            .len(),
+        2
+    );
+    let stamp = wav.metadata()?.modified()?;
+    let mut bytes = fs::read(&wav)?;
+    bytes[47] ^= 0x40;
+    fs::write(&wav, bytes)?;
+    fs::File::options()
+        .write(true)
+        .open(&wav)?
+        .set_modified(stamp)?;
+    let mut player = doc.audition(&path, &mut clone)?;
+    player.play();
+    let mut out = [[0.; 2]; 2];
+    player.render(&mut out);
+    assert_eq!(out[1], [1.; 2]);
+    assert!(doc.compile(&path, &mut clone).is_err());
+    assert!(doc.save_new_cached(&path, &mut clone).is_err());
+    assert!(!path.exists());
+    assert!(doc.prepare(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn consolidated_stems_and_range_bounce_reconstruct_the_master() -> Result<()> {
+    use brotools_engine::{GainPoint, Send, Track};
+    for routed in [false, true] {
+        let (dir, path, mut doc) = fixture()?;
+        doc.tracks[0].gain = 0.75;
+        doc.tracks[1].balance = -0.375;
+        for t in &mut doc.tracks {
+            t.clips[0].start = 127;
+            t.gain_points = vec![
+                GainPoint {
+                    frame: 126,
+                    gain: 0.3,
+                    step: false,
+                },
+                GainPoint {
+                    frame: 130,
+                    gain: 0.9,
+                    step: false,
+                },
+            ]
+            .into();
+        }
+        if routed {
+            let mut bus = Track::auxiliary("Returns".into());
+            bus.gain = 0.875;
+            bus.gain_points = doc.tracks[0].gain_points.clone();
+            doc.tracks[0].routing.output = Some("Returns".into());
+            doc.tracks[1].routing.sends.push(Send {
+                bus: "Returns".into(),
+                gain: 0.25,
+                pre_fader: true,
+            });
+            doc.tracks.insert(0, bus);
+        }
+        let root = dir.path();
+        let mix = root.join("mix.wav");
+        let reference = root.join("whole.wav");
+        let range = 2..131;
+        doc.prepare(&path)?.bounce_range(&mix, range.clone())?;
+        doc.prepare(&path)?.bounce(&reference)?;
+        let read = |p: &std::path::Path| -> Result<Vec<f32>> {
+            Ok(hound::WavReader::open(p)?
+                .samples::<f32>()
+                .collect::<std::result::Result<_, _>>()?)
+        };
+        assert_eq!(read(&mix)?, read(&reference)?[4..]);
+        let dest = root.join("prints");
+        let mut pool = Default::default();
+        assert!(
+            doc.print_stems(&path, &dest, Some(1..132), &mut pool)
+                .is_err()
+        );
+        assert!(!dest.exists());
+        let session = doc.print_stems(&path, &dest, Some(range), &mut pool)?;
+        assert!(doc.print_stems(&path, &dest, None, &mut pool).is_err());
+        let consolidated = Session::load(&session)?;
+        assert_eq!(consolidated.tracks.len(), 2);
+        assert!(consolidated.tracks.iter().all(|t| t.routing.direct()
+            && t.clips[0].start == 0
+            && t.clips[0].frames == 129
+            && t.clips[0].sha256.is_some()));
+        if routed {
+            assert_eq!(consolidated.tracks[1].name, "Returns");
+        }
+        fs::remove_file(root.join("tone.wav"))?;
+        let moved = root.join("moved");
+        fs::rename(dest, &moved)?;
+        let reconstructed = root.join("reconstructed.wav");
+        consolidated
+            .prepare(&moved.join("Stems.brotools"))?
+            .bounce(&reconstructed)?;
+        assert_eq!(fs::read(mix)?, fs::read(reconstructed)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn open_legacy_collection_rejects_changed_samples_with_same_stamp() -> Result<()> {
+    let (dir, path, doc) = fixture()?;
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.audition(&path, &mut pool)?;
+    let wav = dir.path().join("tone.wav");
+    let stamp = wav.metadata()?.modified()?;
+    let original = fs::read(&wav)?;
+    let mut changed = original.clone();
+    changed[47] ^= 0x40;
+    fs::write(&wav, changed)?;
+    fs::File::options()
+        .write(true)
+        .open(&wav)?
+        .set_modified(stamp)?;
+    let dest = dir.path().join("collected");
+    assert!(
+        doc.collect_with_pool(&path, &dest, None, Some(&pool))
+            .is_err()
+    );
+    assert!(!dest.exists());
+    fs::write(&wav, original)?;
+    let mut invalid = doc.clone();
+    invalid.tracks[0].clips[0].offset = 35;
+    assert!(
+        invalid
+            .collect_with_pool(&path, &dest, None, Some(&pool))
+            .is_err()
+    );
+    assert!(!dest.exists());
+    doc.collect_with_pool(&path, &dest, None, Some(&pool))?;
+    Ok(())
+}
+
+#[test]
+fn visible_peak_tiles_survive_many_splits_and_release_unused_data() -> Result<()> {
+    let (dir, path, doc) = fixture()?;
+    let wav = dir.path().join("tone.wav");
+    let mut writer = hound::WavWriter::create(
+        wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for value in 0..512i16 {
+        writer.write_sample(value)?;
+    }
+    writer.finalize()?;
+    let mut pool = brotools_engine::MediaPool::default();
+    doc.audition(&path, &mut pool)?;
+    let mut visible = vec![];
+    for i in 0..128 {
+        let mut c = doc.tracks[0].clips[0].clone();
+        c.offset = i * 4;
+        visible.push((c.clone(), pool.peak_tile(&path, 48000, &c, 8192)?));
+    }
+    for (c, a) in &visible {
+        assert!(std::sync::Arc::ptr_eq(
+            a,
+            &pool.peak_tile(&path, 48000, c, 8192)?
+        ));
+    }
+    let weak = std::sync::Arc::downgrade(&visible[0].1);
+    drop(visible);
+    assert!(weak.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
+fn crossfades_keep_source_anchors_and_power_through_splits() -> Result<()> {
+    use brotools_engine::FadeShape;
+    let (_dir, path, mut doc) = fixture()?;
+    let mut early = doc.tracks[0].clips[0].clone();
+    early.start = 10;
+    let mut late = early.clone();
+    late.start += 1;
+    doc.tracks.truncate(1);
+    doc.tracks[0].clips = vec![late, early];
+    assert_eq!(doc.tracks[0].crossfade(Some(12), FadeShape::EqualPower)?, 1);
+    let a = doc.tracks[0].clips[1].fades.unwrap();
+    let b = doc.tracks[0].clips[0].fades.unwrap();
+    for n in 0..3 {
+        assert!((a.level(n + 1).powi(2) + b.level(n).powi(2) - 1.).abs() < 1e-6);
+    }
+    assert_eq!(
+        [a.level(1), b.level(0), a.level(3), b.level(2)],
+        [1., 0., 0., 1.]
+    );
+    doc.split(0, 0, 12)?;
+    doc.save_new(&path)?;
+    let mut p = Session::load(&path)?.prepare(&path)?;
+    p.seek(11);
+    p.play();
+    let mut out = [[0.; 2]; 3];
+    p.render(&mut out);
+    assert_eq!(out, [[0.5; 2], [0.; 2], [-0.5; 2]]);
+    Ok(())
+}
+
+#[test]
+fn batch_fades_reject_ambiguous_overlaps_as_one_transaction() -> Result<()> {
+    use brotools_engine::FadeShape;
+    let (_dir, _path, mut doc) = fixture()?;
+    let t = &mut doc.tracks[0];
+    let orig = t.clips[0].clone();
+    t.clips = [4, 0, 2, 7]
+        .map(|start| {
+            let mut copy = orig.clone();
+            copy.start = start;
+            copy
+        })
+        .to_vec();
+    let before = t.clone();
+    assert!(t.crossfade(None, FadeShape::Linear).is_err());
+    assert_eq!(*t, before);
+    t.clips[3].start = 3;
+    let before = t.clone();
+    assert!(t.crossfade(None, FadeShape::EqualPower).is_err());
+    assert_eq!(*t, before);
+    t.clips.pop();
+    assert_eq!(t.crossfade(None, FadeShape::Linear)?, 2);
+    let center = t.clips[2].fades.unwrap();
+    assert_eq!(
+        [
+            center.level(0),
+            center.level(1),
+            center.level(2),
+            center.level(3)
+        ],
+        [0., 1., 1., 0.]
+    );
+    assert_eq!(t.clips[0].start, 4);
+    Ok(())
+}
+
+#[test]
+fn reapplying_a_fade_across_a_split_never_introduces_a_jump() -> Result<()> {
+    use brotools_engine::FadeShape;
+    for split in [0, 1] {
+        let (_dir, _path, mut doc) = fixture()?;
+        let track = &mut doc.tracks[0];
+        track.clips[0].frames = 100;
+        let mut late = track.clips[0].clone();
+        late.start = 60;
+        late.media = "second.wav".into();
+        track.clips.push(late);
+        track.crossfade(Some(70), FadeShape::EqualPower)?;
+        doc.split(0, split, 80)?;
+        let before = doc.clone();
+        let at = if split == 0 { 70 } else { 90 };
+        assert!(
+            doc.tracks[0]
+                .crossfade(Some(at), FadeShape::Linear)
+                .is_err()
+        );
+        assert_eq!(before, doc);
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_replacement_checks_final_envelopes_only() -> Result<()> {
+    use brotools_engine::FadeShape;
+    let (_dir, _path, mut doc) = fixture()?;
+    let t = &mut doc.tracks[0];
+    let model = t.clips[0].clone();
+    t.clips = [0, 6, 8]
+        .map(|start| {
+            let mut c = model.clone();
+            c.start = start;
+            c.frames = 8;
+            c
+        })
+        .to_vec();
+    t.crossfade(None, FadeShape::Linear)?;
+    t.clips[0].start = 2;
+    t.clips[2].start = 12;
+    let before = t.clone();
+    assert!(t.crossfade(Some(7), FadeShape::Linear).is_err());
+    assert_eq!(before, *t);
+    t.crossfade(None, FadeShape::Linear)?;
+    let f = t.clips[1].fades.unwrap();
+    assert_eq!((f.fade_in, f.fade_out), (4, 2));
+    Ok(())
+}
+
+#[test]
+fn inherited_ramps_at_opposite_edges_are_protected() -> Result<()> {
+    use brotools_engine::{FadeShape, Fades};
+    for incoming in [false, true] {
+        let (_dir, _path, mut doc) = fixture()?;
+        doc.tracks.truncate(1);
+        let a = &mut doc.tracks[0].clips[0];
+        a.frames = 100;
+        a.start = if incoming { 75 } else { 0 };
+        a.fades = Some(Fades {
+            first: 0,
+            end: 100,
+            fade_in: if incoming { 40 } else { 0 },
+            fade_out: if incoming { 0 } else { 40 },
+            in_shape: FadeShape::Linear,
+            out_shape: FadeShape::Linear,
+        });
+        let mut other = a.clone();
+        other.start = if incoming { 0 } else { 75 };
+        other.media = "other.wav".into();
+        other.fades = None;
+        doc.split(0, 0, if incoming { 105 } else { 70 })?;
+        doc.tracks[0].clips.push(other);
+        let before = doc.clone();
+        assert!(
+            doc.tracks[0]
+                .crossfade(Some(80), FadeShape::EqualPower)
+                .is_err()
+        );
+        assert_eq!(doc, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn short_routed_loops_match_individual_samples_during_live_ramps() -> Result<()> {
+    use brotools_engine::{GainPoint, Send, Track};
+    let (_dir, path, mut doc) = fixture()?;
+    doc.minimum_frames = Some(131);
+    doc.tracks[1].clips[0].start = 2;
+    doc.tracks[0].routing.output = Some("A".into());
+    doc.tracks[0].routing.sends.push(Send {
+        bus: "B".into(),
+        gain: 0.375,
+        pre_fader: true,
+    });
+    let mut a = Track::auxiliary("A".into());
+    a.routing.output = Some("B".into());
+    doc.tracks.push(a);
+    doc.tracks.push(Track::auxiliary("B".into()));
+    for t in &mut doc.tracks {
+        t.gain_points = vec![
+            GainPoint {
+                frame: 1,
+                gain: 0.25,
+                step: false,
+            },
+            GainPoint {
+                frame: 5,
+                gain: 0.9,
+                step: false,
+            },
+        ]
+        .into();
+    }
+    for length in [1, 2, 3, 4, 5, 7, 15, 31, 42, 63, 64, 65, 129] {
+        let mut bulk = doc.prepare(&path)?;
+        let mut reference = doc.prepare(&path)?;
+        for p in [&mut bulk, &mut reference] {
+            p.set_loop(Some(1..1 + length))?;
+            p.seek(1 + length / 2);
+            p.enable_monitoring();
+            p.play();
+        }
+        for (i, size) in [13, 16, 67, 129, 255, 4096].into_iter().enumerate() {
+            let mut src = doc.tracks[0].clone();
+            src.mute = i % 2 == 0;
+            let mut bus = doc.tracks[3].clone();
+            bus.balance = if i % 2 == 0 { -0.75 } else { 0.375 };
+            for player in [&bulk, &reference] {
+                let m = player.mixer();
+                m.set(0, &src);
+                m.set(3, &bus);
+            }
+            let mut expected = vec![[0.; 2]; size];
+            let mut actual = expected.clone();
+            for f in expected.chunks_mut(1) {
+                reference.render(f);
+            }
+            bulk.render(&mut actual);
+            assert_eq!(bulk.position(), reference.position());
+            assert_eq!(actual, expected, "period {length}, size {size}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_headers_report_every_issue_and_gate_the_two_placements() -> Result<()> {
+    use brotools_engine::WavBatch;
+    let (dir, project, _) = fixture()?;
+    let ordinary = dir.path().join("tone.wav");
+    let missing = dir.path().join("offline.wav");
+    let mut raw = fs::read(&ordinary)?;
+    // Odd JUNK between fmt and data. The padding byte is outside the declared length.
+    let offset = raw.windows(4).position(|w| w == b"data").unwrap();
+    raw.splice(offset..offset, *b"JUNK\x01\x00\x00\x00\x7f\x00");
+    raw.extend_from_slice(b"bext");
+    raw.extend(602u32.to_le_bytes());
+    let field = raw.len() + 338;
+    raw.extend([0; 602]);
+    let size = (raw.len() - 8) as u32;
+    raw[4..8].copy_from_slice(&size.to_le_bytes());
+    let valid = dir.path().join("valid.bwf");
+    fs::write(&valid, &raw)?;
+    let invalid = dir.path().join("invalid.wav");
+    raw[field..field + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&invalid, &raw)?;
+    let files = [valid.clone(), missing, ordinary.clone(), invalid.clone()];
+    let report = WavBatch::inspect(&files);
+    assert_eq!(report.files.len(), 4);
+    assert_eq!(report.files[0].spot_frame, Some(0));
+    assert!(report.files[1].audio_error.is_some());
+    assert!(
+        report.files[2]
+            .spot_error
+            .as_ref()
+            .unwrap()
+            .contains("missing BWF")
+    );
+    assert!(
+        report.files[3]
+            .spot_error
+            .as_ref()
+            .unwrap()
+            .contains("invalid time of day")
+    );
+    assert!(!report.compatible(None, false));
+    let report = WavBatch::inspect(&[valid.clone(), ordinary, invalid.clone()]);
+    assert!(report.compatible(Some(48000), false));
+    assert!(!report.compatible(None, true));
+    assert!(!report.compatible(Some(44100), false));
+    let timed = WavBatch::inspect(std::slice::from_ref(&valid));
+    assert!(timed.compatible(None, true));
+    assert!(!WavBatch::inspect(&[]).compatible(None, false));
+    assert!(Session::broadcast_stems(&project, &[valid.clone(), invalid.clone()]).is_err());
+    assert_eq!(fs::read(invalid)?, raw);
+    let mut session = Session::broadcast_stems(&project, &[valid])?.prepare(&project)?;
+    let mut output = [[0_f32; 2]; 4];
+    session.play();
+    session.render(&mut output);
+    assert_eq!(output, [[0.; 2], [0.5; 2], [-0.5; 2], [0.25; 2]]);
+    Ok(())
+}
+
+#[test]
+fn take_selection_comp_range_and_revision_keep_original_edits() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks.truncate(1);
+    doc.duplicate_take(0)?;
+    assert!(doc.tracks[1].mute);
+    let alt = &mut doc.tracks[1].clips[0];
+    alt.start = 1;
+    alt.frames = 3;
+    alt.gain = 0.5;
+    let before = doc.clone();
+    doc.comp_take(1, 1..3)?;
+    assert_eq!(doc.tracks[1], before.tracks[1]);
+    assert_eq!(
+        doc.tracks[0]
+            .clips
+            .iter()
+            .map(|c| (c.start, c.offset, c.frames))
+            .collect::<Vec<_>>(),
+        [(0, 0, 1), (1, 0, 2), (3, 3, 1)]
+    );
+    doc.save_new(&path)?;
+    let mut loaded = Session::load(&path)?;
+    assert_eq!(loaded, doc);
+    let mut out = [[0.; 2]; 4];
+    let mut player = loaded.prepare(&path)?;
+    player.play();
+    player.render(&mut out);
+    assert_eq!(out, [[0.; 2], [0.; 2], [0.25; 2], [0.25; 2]]);
+    loaded.select_take(1)?;
+    assert!(loaded.tracks[0].mute && !loaded.tracks[1].mute);
+    loaded.duplicate_take(1)?;
+    assert_eq!(loaded.tracks[2].take.unwrap().lane, 2);
+    assert!(loaded.tracks[2].mute);
+    let mut history = brotools_engine::History::default();
+    history.record(before.clone());
+    history.undo(&mut loaded);
+    assert_eq!(loaded, before);
+    history.redo(&mut loaded);
+    assert_eq!(loaded.tracks.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn stereo_comp_stages_both_sides_and_rejects_duplicate_members() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    for (index, track) in doc.tracks.iter_mut().enumerate() {
+        track.take = Some(brotools_engine::Take {
+            group: 1,
+            lane: 0,
+            side: (index + 1) as u8,
+        });
+        track.balance = if index == 0 { -1. } else { 1. };
+    }
+    doc.duplicate_take(1)?;
+    assert_eq!(doc.tracks.len(), 4);
+    doc.tracks[2].clips[0].gain = -1.;
+    doc.tracks[3].clips[0].gain = 0.5;
+    doc.tracks[3].clips[0].start = 3;
+    let before = doc.clone();
+    assert!(doc.comp_take(2, 1..3).is_err());
+    assert_eq!(doc, before);
+    doc.tracks[3].clips[0].start = 0;
+    doc.comp_take(3, 1..3)?;
+    let mut output = [[0.; 2]; 4];
+    let mut player = doc.prepare(&path)?;
+    player.play();
+    player.render(&mut output);
+    assert_eq!(output, [[0., 0.], [-0.5, 0.25], [0.5, -0.25], [0.25, 0.25]]);
+    doc.select_take(3)?;
+    assert_eq!(
+        doc.tracks.iter().map(|t| t.mute).collect::<Vec<_>>(),
+        [true, true, false, false]
+    );
+    doc.tracks[3].take = doc.tracks[2].take;
+    assert!(doc.prepare(&path).is_err());
+    assert!(doc.select_take(1).is_err());
+    Ok(())
+}
+
+#[test]
+fn shuffle_delete_respects_gaps_overlaps_and_source_positions() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    let track = &mut doc.tracks[0];
+    let mut early = track.clips[0].clone();
+    early.start = 9;
+    early.frames = 1;
+    let mut late = early.clone();
+    late.start = 15;
+    late.offset = 2;
+    track.clips[0].start = 10;
+    track.clips.extend([late.clone(), early.clone()]);
+    track.clips[1].start = 13;
+    let original = track.clone();
+    assert!(track.shuffle_delete(0).is_err());
+    assert_eq!(*track, original);
+    track.clips[1].start = 15;
+    track.shuffle_delete(0)?;
+    late.start = 11;
+    assert_eq!(track.clips, [late, early]);
+    doc.prepare(&path)?;
+    Ok(())
+}

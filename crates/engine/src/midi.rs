@@ -1,0 +1,729 @@
+//! Absolute-tick MIDI documents, sample clock, note pairing and native audition synth.
+use super::{Frame, Result, Session};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiTrack {
+    #[serde(default, skip_serializing_if = "Patch::unchanged")]
+    pub patch: Patch,
+    pub format: u16,
+    pub ppq: u16,
+    pub events: Arc<Vec<Event>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub tick: u64,
+    pub status: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<u8>,
+    pub data: Vec<u8>,
+}
+
+impl Event {
+    pub fn valid(&self) -> bool {
+        if self.data.len() > 0x0fff_ffff {
+            return false;
+        }
+        if self.status == 0xff {
+            return match self.meta {
+                Some(0x2f) => self.data.is_empty(),
+                Some(0x51) => self.data.len() == 3 && self.data != [0, 0, 0],
+                Some(0x58) => self.data.len() == 4 && self.data[0] != 0 && self.data[1] < 32,
+                Some(0..=127) => true,
+                _ => false,
+            };
+        }
+        if self.meta.is_some() {
+            return false;
+        }
+        match self.status {
+            0x80..=0xef => {
+                self.data.len()
+                    == if matches!(self.status >> 4, 12 | 13) {
+                        1
+                    } else {
+                        2
+                    }
+                    && self.data.iter().all(|v| *v < 128)
+            }
+            0xf0 | 0xf7 => true,
+            _ => false,
+        }
+    }
+    fn on(&self) -> bool {
+        self.status >> 4 == 9 && self.data[1] != 0
+    }
+    fn tempo(&self) -> u32 {
+        u32::from_be_bytes([0, self.data[0], self.data[1], self.data[2]])
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Note {
+    pub on: usize,
+    pub off: Option<usize>,
+    pub channel: u8,
+    pub key: u8,
+    pub velocity: u8,
+    pub start: u64,
+    pub stop: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Cue {
+    pub frame: u64,
+    pub tick: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Default)]
+pub struct Score {
+    clock: Option<Clock>,
+    pub notes: Vec<Vec<Note>>,
+    pub cues: Vec<Cue>,
+    pub end: u64,
+    pub unmatched: u64,
+    pub silent: u64,
+}
+
+#[derive(Clone)]
+struct Clock {
+    rate: u32,
+    ppq: u16,
+    // Tick, accumulated microseconds times PPQ, microseconds per quarter.
+    segments: Vec<(u64, u128, u32)>,
+}
+
+impl Clock {
+    fn new(doc: &Session) -> Result<Option<Self>> {
+        let mut division = None;
+        let mut count = 0;
+        let mut changes = BTreeMap::from([(0, 500_000)]);
+        for track in &doc.tracks {
+            let Some(m) = &track.midi else { continue };
+            m.patch.validate()?;
+            count += 1;
+            if m.format > 1
+                || !(1..=32767).contains(&m.ppq)
+                || *division.get_or_insert((m.format, m.ppq)) != (m.format, m.ppq)
+                || !track.clips.is_empty()
+            {
+                return Err("expected dedicated MIDI tracks with one metrical clock".into());
+            }
+            let mut previous = 0;
+            for (i, event) in m.events.iter().enumerate() {
+                if !event.valid()
+                    || event.tick < previous
+                    || event.tick - previous > 0x0fff_ffff
+                    || (event.meta == Some(0x2f)) != (i + 1 == m.events.len())
+                {
+                    return Err(format!("invalid MIDI event {} in {}", i + 1, track.name).into());
+                }
+                previous = event.tick;
+                if event.meta == Some(0x51) {
+                    changes.insert(event.tick, event.tempo());
+                }
+            }
+            if m.events.is_empty() {
+                return Err("MIDI track lacks end event".into());
+            }
+        }
+        let Some((format, ppq)) = division else {
+            return Ok(None);
+        };
+        if (format == 0 && count != 1) || count > 65535 {
+            return Err("invalid MIDI track count".into());
+        }
+        let (mut base, mut previous, mut tempo) = (0u128, 0, 500_000u32);
+        let mut segments = Vec::new();
+        for (tick, value) in changes {
+            base += u128::from(tick - previous) * u128::from(tempo);
+            segments.push((tick, base, value));
+            tempo = value;
+            previous = tick;
+        }
+        Ok(Some(Self {
+            rate: doc.sample_rate,
+            ppq,
+            segments,
+        }))
+    }
+    fn frame(&self, tick: u64) -> Result<u64> {
+        let index = self.segments.partition_point(|s| s.0 <= tick) - 1;
+        let (at, base, tempo) = self.segments[index];
+        let numerator = (base + u128::from(tick - at) * u128::from(tempo)) * u128::from(self.rate);
+        let denominator = u128::from(self.ppq) * 1_000_000;
+        Ok(u64::try_from((numerator + denominator / 2) / denominator)?)
+    }
+}
+
+/// A fixed musical subdivision of the session quarter note or an integer
+/// number of frames. These are control-side, sample-addressed operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Grid {
+    #[default]
+    Slip,
+    Samples(u32),
+    Quarter,
+    Eighth,
+    EighthTriplet,
+    Sixteenth,
+    ThirtySecond,
+}
+
+impl Score {
+    pub fn has_clock(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// Return the nearest absolute grid boundary. Round exact ties forward.
+    /// An absent MIDI clock uses 120 BPM. Integer arithmetic avoids cumulative
+    /// rounding at tempo changes, odd PPQs and long post-production timelines.
+    pub fn snap(&self, frame: u64, rate: u32, grid: Grid) -> u64 {
+        let parts = match grid {
+            Grid::Slip => return frame,
+            Grid::Samples(step) => {
+                let step = u64::from(step.max(1));
+                let before = frame / step * step;
+                return nearest(frame, before, before.checked_add(step));
+            }
+            Grid::Quarter => 1u128,
+            Grid::Eighth => 2,
+            Grid::EighthTriplet => 3,
+            Grid::Sixteenth => 4,
+            Grid::ThirtySecond => 8,
+        };
+        if rate == 0 {
+            return frame;
+        }
+        let rate = u128::from(rate);
+        let mut tempo = 500000u128;
+        let mut ppq = 1u128;
+        let mut tick = 0u128;
+        let mut base = 0u128;
+        if let Some(clock) = &self.clock {
+            ppq = u128::from(clock.ppq);
+            let elapsed = u128::from(frame) * ppq * 1_000_000;
+            let i = clock
+                .segments
+                .partition_point(|s| s.1 * rate <= elapsed)
+                .saturating_sub(1);
+            let (at, accumulated, value) = clock.segments[i];
+            tick = u128::from(at);
+            base = accumulated;
+            tempo = u128::from(value);
+        }
+        let elapsed = u128::from(frame) * ppq * 1_000_000;
+        let ticks = (elapsed.saturating_sub(base * rate) + tick * tempo * rate) * parts;
+        let prior = ticks / (tempo * ppq * rate);
+        let boundary = |unit: u128| -> Option<u64> {
+            let t = unit * ppq;
+            let mut origin = 0;
+            let mut at = 0;
+            let mut speed = 500000;
+            if let Some(clock) = &self.clock {
+                let i = clock
+                    .segments
+                    .partition_point(|s| u128::from(s.0) * parts <= t)
+                    .checked_sub(1)?;
+                let (first, accumulated, value) = clock.segments[i];
+                origin = accumulated;
+                at = u128::from(first);
+                speed = u128::from(value);
+            }
+            let denominator = ppq * 1_000_000 * parts;
+            let numerator = (origin * parts + (t - at * parts) * speed) * rate;
+            u64::try_from((numerator + denominator / 2) / denominator).ok()
+        };
+        nearest(frame, boundary(prior).unwrap_or(frame), boundary(prior + 1))
+    }
+}
+
+fn nearest(frame: u64, before: u64, after: Option<u64>) -> u64 {
+    match after {
+        Some(next) if frame.abs_diff(next) <= frame.abs_diff(before) => next,
+        _ => before,
+    }
+}
+
+impl Score {
+    pub fn compile(doc: &Session) -> Result<Self> {
+        let mut score = Self {
+            notes: vec![vec![]; doc.tracks.len()],
+            ..Self::default()
+        };
+        let Some(clock) = Clock::new(doc)? else {
+            return Ok(score);
+        };
+        for (index, track) in doc.tracks.iter().enumerate() {
+            let Some(m) = &track.midi else { continue };
+            let notes = &mut score.notes[index];
+            let mut active = BTreeMap::<(usize, u8), VecDeque<usize>>::new();
+            let mut held: [Vec<usize>; 16] = Default::default();
+            let mut pedal = [false; 16];
+            let end = clock.frame(m.events.last().ok_or("missing end of track")?.tick)?;
+            score.end = score.end.max(end);
+            for (i, event) in m.events.iter().enumerate() {
+                let frame = clock.frame(event.tick)?;
+                let channel = usize::from(event.status & 15);
+                match event.status >> 4 {
+                    9 if event.on() => {
+                        active
+                            .entry((channel, event.data[0]))
+                            .or_default()
+                            .push_back(notes.len());
+                        notes.push(Note {
+                            on: i,
+                            off: None,
+                            channel: channel as u8,
+                            key: event.data[0],
+                            velocity: event.data[1],
+                            start: frame,
+                            stop: end,
+                        });
+                    }
+                    8 | 9 => {
+                        let Some(n) = active
+                            .get_mut(&(channel, event.data[0]))
+                            .and_then(VecDeque::pop_front)
+                        else {
+                            score.unmatched += 1;
+                            continue;
+                        };
+                        notes[n].off = Some(i);
+                        if pedal[channel] {
+                            held[channel].push(n)
+                        } else {
+                            notes[n].stop = frame
+                        }
+                    }
+                    11 if event.data[0] == 64 => {
+                        pedal[channel] = event.data[1] >= 64;
+                        if !pedal[channel] {
+                            for n in held[channel].drain(..) {
+                                notes[n].stop = frame
+                            }
+                        }
+                    }
+                    15 if matches!(event.meta, Some(6 | 7)) => score.cues.push(Cue {
+                        frame,
+                        tick: event.tick,
+                        name: String::from_utf8_lossy(&event.data).into_owned(),
+                    }),
+                    _ => {}
+                }
+            }
+            score.unmatched += notes.iter().filter(|n| n.off.is_none()).count() as u64;
+            score.silent += notes.iter().filter(|n| n.start == n.stop).count() as u64;
+        }
+        score.clock = Some(clock);
+        score.cues.sort_by_key(|c| c.frame);
+        Ok(score)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteEdit {
+    pub channel: u8,
+    pub key: u8,
+    pub velocity: u8,
+    pub tick: u64,
+    pub length: u64,
+}
+
+impl Score {
+    /// Tick closest to a timeline sample, retaining tick-domain data in the document.
+    pub fn tick_at_frame(&self, frame: u64) -> Result<u64> {
+        let clock = self.clock.as_ref().ok_or("add a MIDI track first")?;
+        let rate = u128::from(clock.rate);
+        if rate == 0 {
+            return Err("invalid project rate".into());
+        }
+        let elapsed = u128::from(frame) * u128::from(clock.ppq) * 1_000_000;
+        let i = clock
+            .segments
+            .partition_point(|s| s.1 * rate <= elapsed)
+            .checked_sub(1)
+            .ok_or("missing tempo")?;
+        let (tick, base, tempo) = clock.segments[i];
+        let step = u128::from(tempo) * rate;
+        let delta = (elapsed - base * rate + step / 2) / step;
+        Ok(u64::try_from(u128::from(tick) + delta)?)
+    }
+
+    pub fn tempo_at_tick(&self, tick: u64) -> u32 {
+        self.clock.as_ref().map_or(500_000, |clock| {
+            let i = clock.segments.partition_point(|s| s.0 <= tick);
+            clock.segments[i - 1].2
+        })
+    }
+
+    pub fn frame_at_tick(&self, tick: u64) -> Result<u64> {
+        self.clock
+            .as_ref()
+            .ok_or("add a MIDI track first")?
+            .frame(tick)
+    }
+}
+
+impl Session {
+    /// Replace simultaneous tempo changes with one conductor event or delete
+    /// the changes at this tick. The original opaque payload order is stable.
+    pub fn set_tempo(&mut self, tick: u64, micros: Option<u32>) -> Result<()> {
+        let conductor = self
+            .tracks
+            .iter()
+            .position(|t| t.midi.is_some())
+            .ok_or("insert an instrument track before editing tempo")?;
+        if micros.is_some_and(|m| !(1..=0x00ff_ffff).contains(&m)) {
+            return Err("tempo must fit a positive 24-bit microsecond count".into());
+        }
+        let mut next = self.clone();
+        for (i, t) in next.tracks.iter_mut().enumerate() {
+            let Some(seq) = &mut t.midi else { continue };
+            let is_tempo = |e: &Event| e.tick == tick && e.meta == Some(0x51);
+            if !(seq.events.iter().any(is_tempo) || i == conductor && micros.is_some()) {
+                continue;
+            }
+            let events = Arc::make_mut(&mut seq.events);
+            events.retain(|e| !is_tempo(e));
+            if i == conductor
+                && let Some(value) = micros
+            {
+                let end = events.last_mut().ok_or("MIDI end event missing")?;
+                end.tick = end.tick.max(tick);
+                let pos = events.partition_point(|e| e.tick < tick);
+                events.insert(
+                    pos,
+                    Event {
+                        tick,
+                        status: 0xff,
+                        meta: Some(0x51),
+                        data: value.to_be_bytes()[1..].to_vec(),
+                    },
+                );
+            }
+        }
+        Score::compile(&next)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+impl MidiTrack {
+    pub fn empty(ppq: u16, name: &str) -> Self {
+        Self {
+            patch: Default::default(),
+            format: 1,
+            ppq,
+            events: Arc::new(vec![
+                Event {
+                    tick: 0,
+                    status: 255,
+                    meta: Some(3),
+                    data: name.as_bytes().to_vec(),
+                },
+                Event {
+                    tick: 0,
+                    status: 255,
+                    meta: Some(47),
+                    data: vec![],
+                },
+            ]),
+        }
+    }
+}
+
+impl Session {
+    /// Insert, replace or delete a physical note pair. Stable event IDs during
+    /// the edit prevent reordered equal-key overlaps from stealing note-offs.
+    pub fn edit_note(
+        &mut self,
+        track: usize,
+        on: Option<usize>,
+        replacement: Option<NoteEdit>,
+    ) -> Result<()> {
+        let score = Score::compile(self)?;
+        let notes = score.notes.get(track).ok_or("unknown track")?;
+        let midi = self.tracks[track].midi.as_ref().ok_or("not a MIDI track")?;
+        let events = &midi.events;
+        let end_id = events.len() - 1;
+        let mut end = events[end_id].clone();
+        let mut expected = notes
+            .iter()
+            .map(|n| (n.on, n.off))
+            .collect::<BTreeMap<_, _>>();
+        let (a, b) = if let Some(index) = on {
+            let off = expected
+                .remove(&index)
+                .flatten()
+                .ok_or("choose a matched MIDI note")?;
+            (index, off)
+        } else {
+            if replacement.is_none() {
+                return Err("choose a note to delete".into());
+            }
+            (events.len(), events.len() + 1)
+        };
+        let mut tagged = events[..end_id]
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(id, _)| *id != a && *id != b)
+            .collect::<Vec<_>>();
+        if let Some(edit) = replacement {
+            if edit.channel > 15
+                || edit.key > 127
+                || !(1..=127).contains(&edit.velocity)
+                || edit.length == 0
+            {
+                return Err("invalid channel, key, velocity or note duration".into());
+            }
+            let stop = edit.tick.checked_add(edit.length).ok_or("tick overflow")?;
+            let off_status = events.get(b).map_or(0x80, |e| e.status & 0xf0);
+            let off_velocity = events.get(b).map_or(0, |e| e.data[1]);
+            tagged.push((
+                a,
+                Event {
+                    tick: edit.tick,
+                    status: 0x90 | edit.channel,
+                    data: vec![edit.key, edit.velocity],
+                    meta: None,
+                },
+            ));
+            tagged.push((
+                b,
+                Event {
+                    tick: stop,
+                    status: off_status | edit.channel,
+                    data: vec![edit.key, off_velocity],
+                    meta: None,
+                },
+            ));
+            expected.insert(a, Some(b));
+            end.tick = end.tick.max(stop);
+        }
+        tagged.sort_unstable_by_key(|(id, e)| (e.tick, *id));
+        // At an abutting same-key boundary, release the previous note
+        // before retriggering. Move only edited events, leaving all other
+        // payloads in original order, including controller changes.
+        if let Some(edit) = replacement {
+            let same_key = |event: &Event| {
+                matches!(event.status >> 4, 8 | 9)
+                    && event.status & 15 == edit.channel
+                    && event.data[0] == edit.key
+            };
+            let off = tagged
+                .iter()
+                .position(|x| x.0 == b)
+                .ok_or("missing release")?;
+            let on = tagged
+                .iter()
+                .position(|x| x.0 == a)
+                .ok_or("missing attack")?;
+            let stop = tagged[off].1.tick;
+            if let Some(first) = tagged[..off]
+                .iter()
+                .position(|(_, e)| e.tick == stop && same_key(e) && e.on())
+            {
+                tagged[first..=off].rotate_right(1);
+            }
+            if let Some(last) = tagged
+                .iter()
+                .rposition(|(_, e)| e.tick == edit.tick && same_key(e) && !e.on())
+                && last > on
+            {
+                tagged[on..=last].rotate_left(1);
+            }
+        }
+        let (ids, mut ordered): (Vec<_>, Vec<_>) = tagged.into_iter().unzip();
+        ordered.push(end);
+        let mut next = self.clone();
+        next.tracks[track]
+            .midi
+            .as_mut()
+            .ok_or("missing MIDI track")?
+            .events = Arc::new(ordered);
+        let result = Score::compile(&next)?;
+        for n in &result.notes[track] {
+            if expected.get(&ids[n.on]) != Some(&n.off.map(|i| ids[i])) {
+                return Err("edit changes overlapping note pairing".into());
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+/// Track-local native instrument settings. Envelopes fit within the scored note
+/// so bounce length, source trims and repeat boundaries stay deterministic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wave {
+    #[default]
+    Sine,
+    Triangle,
+    Saw,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Patch {
+    pub wave: Wave,
+    pub attack_ms: u16,
+    pub decay_ms: u16,
+    pub sustain_percent: u8,
+    pub release_ms: u16,
+    pub tuning_cents: i16,
+}
+
+impl Default for Patch {
+    fn default() -> Self {
+        Self {
+            wave: Wave::Sine,
+            attack_ms: 2,
+            decay_ms: 0,
+            sustain_percent: 100,
+            release_ms: 8,
+            tuning_cents: 0,
+        }
+    }
+}
+impl Patch {
+    fn unchanged(&self) -> bool {
+        *self == Self::default()
+    }
+    fn validate(self) -> Result<()> {
+        if self.sustain_percent > 100 || self.tuning_cents.unsigned_abs() > 2400 {
+            return Err("instrument sustain or tuning outside supported range".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Voice {
+    step: u32,
+    level: f32,
+    duration: u64,
+    attack: u64,
+    decay: u64,
+    sustain: f32,
+    release: u64,
+    table: usize,
+}
+
+impl Voice {
+    fn envelope(&self, t: u64) -> f32 {
+        let attack = t.min(self.attack) as f32 / self.attack as f32;
+        let decay = if self.decay == 0 {
+            if t < self.attack { 1. } else { self.sustain }
+        } else {
+            let fraction = t.saturating_sub(self.attack).min(self.decay) as f32 / self.decay as f32;
+            1. + fraction * (self.sustain - 1.)
+        };
+        let release = (self.duration - t - 1).min(self.release) as f32 / self.release as f32;
+        attack * decay * release
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Instrument {
+    tables: Vec<Vec<f32>>,
+    lookup: BTreeMap<(u8, u8), usize>,
+}
+impl Instrument {
+    /// Select an upper harmonic bound beneath Nyquist. The finite set of
+    /// precomputed tables is shared by all tracks and voices in the plan.
+    pub fn voice(&mut self, note: &Note, rate: u32, patch: Patch) -> Voice {
+        let duration = note.stop - note.start;
+        let tune = f64::from(patch.tuning_cents) / 100.;
+        let hz = 440.0 * 2.0_f64.powf((f64::from(note.key) - 69. + tune) / 12.);
+        let step = (hz * 4294967296. / f64::from(rate)).round() as u32;
+        let mut harmonics = 1u8;
+        while patch.wave != Wave::Sine
+            && harmonics < 64
+            && u64::from(step) * u64::from(harmonics) * 2 < (1 << 31)
+        {
+            harmonics *= 2;
+        }
+        let table = *self
+            .lookup
+            .entry((patch.wave as u8, harmonics))
+            .or_insert_with(|| {
+                let index = self.tables.len();
+                self.tables.push(wavetable(patch.wave, harmonics));
+                index
+            });
+        let millis = |ms: u16| {
+            (u64::from(rate) * u64::from(ms) / 1000)
+                .min(duration / 2)
+                .max(1)
+        };
+        Voice {
+            table,
+            step,
+            duration,
+            level: if hz * 2. >= f64::from(rate) {
+                0.
+            } else {
+                f32::from(note.velocity) / 127. * 0.12
+            },
+            attack: millis(patch.attack_ms),
+            decay: u64::from(rate) * u64::from(patch.decay_ms) / 1000,
+            sustain: f32::from(patch.sustain_percent) / 100.,
+            release: millis(patch.release_ms),
+        }
+    }
+    pub fn mix(
+        &self,
+        v: &Voice,
+        elapsed: u64,
+        trim: super::automation::Trim,
+        mut curve: super::automation::Curve<'_>,
+        out: &mut [Frame],
+    ) {
+        let wave = &self.tables[v.table];
+        let mut phase = v.step.wrapping_mul(elapsed as u32);
+        for (i, pair) in out.iter_mut().enumerate() {
+            let t = elapsed + i as u64;
+            let value = wave[(phase >> 20) as usize] * v.level * v.envelope(t) * curve.sample();
+            let gains = trim.at(i + 1);
+            pair[0] += value * gains[0];
+            pair[1] += value * gains[1];
+            phase = phase.wrapping_add(v.step);
+        }
+    }
+}
+
+fn wavetable(shape: Wave, harmonics: u8) -> Vec<f32> {
+    let mut table = vec![0f32; 4096];
+    for partial in 1..=harmonics {
+        let k = f64::from(partial);
+        let coefficient = match shape {
+            Wave::Sine => 1.,
+            Wave::Saw => 1. / k,
+            Wave::Square if partial % 2 == 1 => 1. / k,
+            Wave::Triangle if partial % 2 == 1 => {
+                (if partial % 4 == 1 { 1. } else { -1. }) / (k * k)
+            }
+            _ => continue,
+        };
+        for (i, level) in table.iter_mut().enumerate() {
+            let phase = std::f64::consts::TAU * (i as f64) * k / 4096.;
+            *level += (phase.sin() * coefficient) as f32;
+        }
+    }
+    let peak = table.iter().fold(0f32, |n, s| n.max(s.abs()));
+    for level in &mut table {
+        *level /= peak;
+    }
+    table
+}

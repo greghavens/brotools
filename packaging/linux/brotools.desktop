@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Brotools
+Comment=Record and edit multitrack audio
+Exec=brotools studio %f
+Terminal=false
+Categories=AudioVideo;Audio;AudioVideoEditing;

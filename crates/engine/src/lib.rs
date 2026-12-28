@@ -1,0 +1,738 @@
+//! Control-side document preparation and deterministic stereo rendering.
+mod assets;
+pub use assets::file_sha256;
+mod automation;
+pub use automation::GainPoint;
+mod crossfade;
+pub use crossfade::FadeShape;
+mod editor;
+pub mod midi;
+mod routing;
+pub use routing::{Routing, Send};
+mod schedule;
+mod stems;
+mod takes;
+pub use takes::Take;
+mod wav;
+pub use editor::{History, MediaPool, Mixer};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+pub use wav::{WavBatch, WavInspection, inspect as inspect_wav};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Frame = [f32; 2];
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<Location>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_frames: Option<u64>,
+    pub version: u32,
+    pub sample_rate: u32,
+    pub tracks: Vec<Track>,
+}
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Location {
+    pub number: u32,
+    pub name: String,
+    pub start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comments: String,
+}
+
+impl Location {
+    pub fn validate(list: &[Self]) -> Result<()> {
+        let mut numbers = std::collections::BTreeSet::new();
+        for loc in list {
+            if loc.number == 0
+                || !numbers.insert(loc.number)
+                || loc.name.trim().is_empty()
+                || loc.end.is_some_and(|end| end <= loc.start)
+            {
+                return Err(format!("invalid or duplicate memory location {}", loc.number).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Track {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<Take>,
+    #[serde(default, skip_serializing_if = "Routing::direct")]
+    pub routing: Routing,
+    #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
+    pub gain_points: Arc<[GainPoint]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi: Option<midi::MidiTrack>,
+    pub name: String,
+    pub gain: f32,
+    pub balance: f32,
+    pub mute: bool,
+    pub clips: Vec<Clip>,
+}
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Clip {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub media: PathBuf,
+    pub start: u64,
+    pub offset: u64,
+    pub frames: u64,
+    pub gain: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fades: Option<Fades>,
+}
+
+/// Source-anchored ramps survive clip splits without moving the gain curve.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Fades {
+    #[serde(default, skip_serializing_if = "FadeShape::linear")]
+    pub in_shape: FadeShape,
+    #[serde(default, skip_serializing_if = "FadeShape::linear")]
+    pub out_shape: FadeShape,
+    pub first: u64,
+    pub end: u64,
+    pub fade_in: u64,
+    pub fade_out: u64,
+}
+impl Fades {
+    fn valid(self, frames: u64) -> bool {
+        self.end <= frames
+            && self.end > self.first
+            && self.fade_in.max(self.fade_out) <= self.end - self.first
+    }
+    pub fn level(self, frame: u64) -> f32 {
+        fn ramp(index: u64, length: u64) -> f32 {
+            if length == 0 || index >= length {
+                1.
+            } else {
+                index as f32 / length.saturating_sub(1).max(1) as f32
+            }
+        }
+        self.in_shape
+            .scale(ramp(frame.saturating_sub(self.first), self.fade_in))
+            * self.out_shape.scale(ramp(
+                self.end.saturating_sub(1).saturating_sub(frame),
+                self.fade_out,
+            ))
+    }
+}
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Publish completed outputs only. Refuse to replace any existing file.
+fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
+
+impl Session {
+    pub fn stems(project: &Path, paths: &[PathBuf]) -> Result<Self> {
+        let root = parent(project).canonicalize()?;
+        let mut tracks = Vec::new();
+        let mut rate = None;
+        for path in paths {
+            let full = path.canonicalize()?;
+            let reader = wav::open(&full)?;
+            let hz = reader.spec().sample_rate;
+            if *rate.get_or_insert(hz) != hz {
+                return Err("mixed sample rates".into());
+            }
+            tracks.push(Track {
+                take: None,
+                routing: Default::default(),
+                gain_points: Default::default(),
+                midi: None,
+                name: path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .ok_or("invalid track name")?
+                    .into(),
+                gain: 1.,
+                balance: 0.,
+                mute: false,
+                clips: vec![Clip {
+                    muted: false,
+                    sha256: None,
+                    media: portable_path(&full, &root),
+                    start: 0,
+                    offset: 0,
+                    frames: reader.duration().into(),
+                    fades: None,
+                    gain: 1.,
+                }],
+            });
+        }
+        Ok(Self {
+            version: 1,
+            locations: vec![],
+            minimum_frames: None,
+            sample_rate: rate.ok_or("provide one or more WAV stems")?,
+            tracks,
+        })
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        if path
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("ptx") || v.eq_ignore_ascii_case("ptf"))
+        {
+            return Err("Direct PTX/PTF import unavailable. Use Migrate with AAF audio or a UTF-8 session text export and WAV prints.".into());
+        }
+        let session: Self = serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
+        if session.version != 1 {
+            return Err("unsupported session version".into());
+        }
+        Ok(session)
+    }
+    pub fn save_new(&self, path: &Path) -> Result<()> {
+        self.save_new_cached(path, &mut MediaPool::default())
+    }
+    pub fn save_new_cached(&self, path: &Path, pool: &mut MediaPool) -> Result<()> {
+        self.compile(path, pool)?;
+        publish(path, |file| {
+            serde_json::to_writer_pretty(file, self)?;
+            Ok(())
+        })
+    }
+    pub fn prepare(&self, path: &Path) -> Result<Player> {
+        self.compile(path, &mut MediaPool::default())
+    }
+    /// Revalidate disk identities before publication, export or starting a new session.
+    pub fn compile(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
+        self.plan(path, pool, false)
+    }
+    /// Audition immutable verified audio during edits. Same-stamp external
+    /// replacements cannot enter this plan. Use compile() for fresh disk checks.
+    pub fn audition(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
+        self.plan(path, pool, true)
+    }
+    fn plan(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
+        if self.version != 1 || self.sample_rate == 0 {
+            return Err("invalid version or rate".into());
+        }
+        Location::validate(&self.locations)?;
+        takes::validate(&self.tracks)?;
+        let graph = routing::Graph::compile(&self.tracks, false)?;
+        let identities = assets::listed(self)?;
+        let mixer = Mixer::new(&self.tracks);
+        let mut regions = Vec::new();
+        // Resolve each logical path once per plan. Repeated edits share one
+        // snapshot even when a source changes during a later compile.
+        let mut resolved = HashMap::<&Path, Arc<Vec<Frame>>>::new();
+        let score = midi::Score::compile(self)?;
+        let mut instrument = midi::Instrument::default();
+        let mut end = self.minimum_frames.unwrap_or_default().max(score.end);
+        for (index, t) in self.tracks.iter().enumerate() {
+            if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
+                return Err("invalid mixer settings".into());
+            }
+            if !automation::valid(&t.gain_points) {
+                return Err(format!("invalid gain automation in {}", t.name).into());
+            }
+            for note in &score.notes[index] {
+                regions.push(Region {
+                    source: Source::Synth(instrument.voice(
+                        note,
+                        self.sample_rate,
+                        t.midi.as_ref().ok_or("instrument missing")?.patch,
+                    )),
+                    start: note.start,
+                    stop: note.stop,
+                    offset: 0,
+                    track: index,
+                    gain: 1.,
+                    fades: None,
+                });
+            }
+            for c in &t.clips {
+                let audio = if let Some(audio) = resolved.get(c.media.as_path()) {
+                    audio.clone()
+                } else {
+                    let source = parent(path).join(&c.media);
+                    let key = source
+                        .canonicalize()
+                        .map_err(|e| format!("{}: {e}", source.display()))?;
+                    let data = pool.resolve(
+                        key,
+                        self.sample_rate,
+                        identities[&c.media].as_deref(),
+                        audition,
+                    )?;
+                    resolved.insert(&c.media, data.clone());
+                    data
+                };
+                let stop = validate_region(t, c, audio.len() as u64)?;
+                end = end.max(stop);
+                regions.push(Region {
+                    source: Source::Audio(audio),
+                    start: c.start,
+                    stop,
+                    offset: c.offset,
+                    track: index,
+                    gain: if c.muted { 0. } else { c.gain },
+                    fades: c.fades,
+                });
+            }
+        }
+
+        Ok(Player {
+            graph,
+            monitor: None,
+            repeat: None,
+            curves: self.tracks.iter().map(|t| t.gain_points.clone()).collect(),
+            score,
+            instrument,
+            schedule: schedule::Schedule::compile(&regions),
+            mixer,
+            regions,
+            end,
+            pos: 0,
+            playing: false,
+            rate: self.sample_rate,
+        })
+    }
+}
+
+fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
+    let gain = t.gain * c.gain;
+    if !gain.is_finite()
+        || c.frames == 0
+        || c.fades.is_some_and(|f| !f.valid(len))
+        || c.offset.checked_add(c.frames).is_none_or(|n| n > len)
+    {
+        return Err(format!("invalid clip in {}", t.name).into());
+    }
+    Ok(c.start.checked_add(c.frames).ok_or("timeline overflow")?)
+}
+
+fn decode(path: &Path, hz: u32, identity: Option<&str>) -> Result<Vec<Frame>> {
+    let mut r = if let Some(expected) = identity {
+        // Decode the bytes we hashed. Never reopen by path between verification
+        // and decode. Only one additional source file is staged at a time.
+        let mut bytes = Vec::new();
+        if assets::transfer(path, &mut bytes)? != expected {
+            return Err(format!(
+                "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
+                path.display()
+            )
+            .into());
+        }
+        wav::stream(std::io::Cursor::new(bytes))?
+    } else {
+        wav::open(path)?
+    };
+    let s = r.spec();
+    if s.sample_rate != hz || !(1..=2).contains(&s.channels) {
+        return Err("expected matching-rate mono or stereo WAV".into());
+    }
+    let mut frames = Vec::new();
+    let mut push = |i: usize, x: f32| -> Result<()> {
+        if !x.is_finite() {
+            return Err("non-finite WAV sample".into());
+        }
+        if s.channels == 1 || i.is_multiple_of(2) {
+            frames.push([x, x])
+        } else {
+            frames[i / 2][1] = x
+        }
+        Ok(())
+    };
+    match s.sample_format {
+        hound::SampleFormat::Float => {
+            for (i, x) in r.samples::<f32>().enumerate() {
+                push(i, x?)?
+            }
+        }
+        hound::SampleFormat::Int => {
+            let scale = 2f32.powi(1 - i32::from(s.bits_per_sample));
+            for (i, x) in r.samples::<i32>().enumerate() {
+                push(i, x? as f32 * scale)?
+            }
+        }
+    }
+    Ok(frames)
+}
+
+enum Source {
+    Audio(Arc<Vec<Frame>>),
+    Synth(midi::Voice),
+}
+struct Region {
+    source: Source,
+    start: u64,
+    stop: u64,
+    offset: u64,
+    track: usize,
+    gain: f32,
+    fades: Option<Fades>,
+}
+pub struct Player {
+    graph: Option<routing::Graph>,
+    monitor: Option<Vec<[automation::Trim; 2]>>,
+    repeat: Option<std::ops::Range<u64>>,
+    curves: Vec<Arc<[GainPoint]>>,
+    score: midi::Score,
+    instrument: midi::Instrument,
+    mixer: Mixer,
+    regions: Vec<Region>,
+    schedule: schedule::Schedule,
+    end: u64,
+    pos: u64,
+    playing: bool,
+    rate: u32,
+}
+impl Player {
+    pub fn into_score(self) -> midi::Score {
+        self.score
+    }
+    pub fn mixer(&self) -> Mixer {
+        self.mixer.clone()
+    }
+    pub fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    pub fn position(&self) -> u64 {
+        self.pos
+    }
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+    /// Call on the control thread before handing the player to the device.
+    pub fn enable_monitoring(&mut self) {
+        self.monitor = Some(
+            (0..self.curves.len())
+                .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
+                .collect(),
+        );
+    }
+    pub fn set_loop(&mut self, range: Option<std::ops::Range<u64>>) -> Result<()> {
+        if range
+            .as_ref()
+            .is_some_and(|r| r.is_empty() || r.end > self.end)
+        {
+            return Err("loop must be a nonempty range inside the session".into());
+        }
+        self.repeat = range;
+        self.seek(self.pos);
+        Ok(())
+    }
+    pub fn play(&mut self) {
+        self.seek(self.pos);
+        self.playing = true
+    }
+    pub fn pause(&mut self) {
+        self.playing = false
+    }
+    pub fn stop(&mut self) {
+        self.pause();
+        self.pos = 0;
+    }
+    pub fn seek(&mut self, frame: u64) {
+        self.pos = match &self.repeat {
+            Some(range) if !range.contains(&frame) => range.start,
+            _ => frame.min(self.end),
+        }
+    }
+    /// Render into caller storage. Trailing frames and paused blocks are silent.
+    pub fn render(&mut self, out: &mut [Frame]) {
+        out.fill([0.; 2]);
+        if !self.playing {
+            return;
+        }
+        if let Some(trims) = &mut self.monitor {
+            for (i, trim) in trims.iter_mut().enumerate() {
+                for (t, level) in trim.iter_mut().zip(self.mixer.read(i)) {
+                    t.retarget(level, (self.rate / 200).max(1));
+                }
+            }
+        }
+        let mut ramping = self
+            .monitor
+            .as_ref()
+            .is_some_and(|trims| trims.iter().flatten().any(automation::Trim::active));
+        let mut offset = 0;
+        let boundary = self.repeat.as_ref().map_or(self.end, |r| r.end);
+        while offset < out.len() && self.pos < boundary {
+            // Each iteration consumes at least one frame.
+            let count = (boundary - self.pos).min((out.len() - offset) as u64) as usize;
+            let from = self.pos;
+            if self.graph.is_some() {
+                for (i, tile) in out[offset..offset + count]
+                    .chunks_mut(routing::TILE)
+                    .enumerate()
+                {
+                    self.render_span(tile, i * routing::TILE);
+                }
+            } else {
+                self.render_span(&mut out[offset..offset + count], 0);
+            }
+            offset += count;
+            let mut advanced = count;
+            if self.pos == boundary
+                && let Some(range) = &self.repeat
+            {
+                self.pos = range.start;
+                // A full stateless cycle with stable faders is periodic. Copy
+                // within this block instead of rescheduling very short loops.
+                if !ramping && from == range.start && offset < out.len() {
+                    let remaining = out.len() - offset;
+                    let base = offset - count;
+                    while offset < out.len() {
+                        let n = (offset - base).min(out.len() - offset);
+                        out.copy_within(base..base + n, offset);
+                        offset += n;
+                    }
+                    self.pos += (remaining % count) as u64;
+                } else if ramping
+                    && from == range.start
+                    && count <= routing::TILE / 2
+                    && let Some(graph) = &mut self.graph
+                {
+                    // Keep tile starts on a cycle boundary. The last tile
+                    // can end partway through the cycle. The fader clock
+                    // advances independently of the repeating source clock.
+                    let tile_len = (routing::TILE / count) * count;
+                    let remaining = out.len() - offset;
+                    for tile in out[offset..].chunks_mut(tile_len) {
+                        graph.repeat_sources(count, tile.len());
+                        graph.sum(
+                            tile,
+                            range.clone(),
+                            advanced,
+                            &self.mixer,
+                            self.monitor.as_deref(),
+                            &self.curves,
+                        );
+                        advanced += tile.len();
+                    }
+                    self.pos += (remaining % count) as u64;
+                    offset = out.len();
+                }
+            }
+            if ramping && let Some(trims) = &mut self.monitor {
+                ramping = false;
+                for trim in trims.iter_mut().flatten() {
+                    trim.advance(advanced);
+                    ramping |= trim.active();
+                }
+            }
+        }
+        if self.pos == self.end {
+            self.pause();
+        }
+    }
+    fn render_span(&mut self, master: &mut [Frame], tile_offset: usize) {
+        if let Some(graph) = &mut self.graph {
+            graph.clear(master.len());
+        }
+        let out = &mut *master;
+        let next = self.pos + out.len() as u64;
+        for r in self.schedule.candidates(&self.regions, self.pos, next) {
+            let first = r.start.max(self.pos);
+            let last = r.stop.min(next);
+            if first >= last {
+                continue;
+            }
+            let (out, mut trim, points): (&mut [Frame], _, &[GainPoint]) =
+                if let Some(graph) = &mut self.graph {
+                    if graph.direct_capture {
+                        (
+                            &mut graph.buffers[r.track],
+                            automation::Trim::fixed(self.mixer.read(r.track)[0]),
+                            &self.curves[r.track],
+                        )
+                    } else {
+                        (
+                            &mut graph.buffers[r.track],
+                            automation::Trim::fixed([1.; 2]),
+                            &[],
+                        )
+                    }
+                } else {
+                    let trim = self.monitor.as_ref().map_or_else(
+                        || automation::Trim::fixed(self.mixer.read(r.track)[0]),
+                        |trims| trims[r.track][0],
+                    );
+                    (&mut *out, trim, &self.curves[r.track])
+                };
+            let src = (r.offset + (first - r.start)) as usize;
+            let dst = (first - self.pos) as usize;
+            let n = (last - first) as usize;
+            trim.advance(dst);
+            let mut curve = automation::Curve::new(points, first);
+            let audio = match &r.source {
+                Source::Audio(audio) => audio,
+                Source::Synth(voice) => {
+                    self.instrument
+                        .mix(voice, src as u64, trim, curve, &mut out[dst..dst + n]);
+                    continue;
+                }
+            };
+            // Keep the common static path vectorizable. Curves, fades and
+            // live fader transitions only incur per-sample work when active.
+            if r.fades.is_none() && points.is_empty() && !trim.active() {
+                let gains = trim.at(0).map(|g| r.gain * g);
+                for (o, i) in out[dst..dst + n].iter_mut().zip(&audio[src..src + n]) {
+                    o[0] += i[0] * gains[0];
+                    o[1] += i[1] * gains[1];
+                }
+                continue;
+            }
+            for (index, (o, i)) in out[dst..dst + n]
+                .iter_mut()
+                .zip(&audio[src..src + n])
+                .enumerate()
+            {
+                let level = curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
+                let gains = trim.at(index + 1);
+                o[0] += i[0] * (r.gain * gains[0]) * level;
+                o[1] += i[1] * (r.gain * gains[1]) * level;
+            }
+        }
+        if let Some(graph) = &mut self.graph
+            && !graph.direct_capture
+        {
+            graph.sum(
+                master,
+                self.pos..next,
+                tile_offset,
+                &self.mixer,
+                self.monitor.as_deref(),
+                &self.curves,
+            );
+        }
+        self.pos = next;
+    }
+    fn blocks(self, consume: impl FnMut(u64, &[Frame]) -> Result<()>) -> Result<()> {
+        let end = self.end;
+        self.blocks_in(0..end, consume)
+    }
+    fn blocks_in(
+        mut self,
+        range: std::ops::Range<u64>,
+        mut consume: impl FnMut(u64, &[Frame]) -> Result<()>,
+    ) -> Result<()> {
+        self.monitor = None;
+        self.repeat = None;
+        self.seek(range.start);
+        self.play();
+        let mut buf = [[0.; 2]; 1024];
+        while self.pos < range.end {
+            let start = self.pos;
+            let len = (range.end - start).min(buf.len() as u64) as usize;
+            self.render(&mut buf[..len]);
+            consume(start, &buf[..(self.pos - start) as usize])?;
+        }
+        Ok(())
+    }
+    pub fn bounce(self, path: &Path) -> Result<()> {
+        let end = self.end;
+        self.bounce_range(path, 0..end)
+    }
+    pub fn bounce_range(self, path: &Path, range: std::ops::Range<u64>) -> Result<()> {
+        if range.start > range.end || range.end > self.end || (range.is_empty() && self.end != 0) {
+            return Err("range must be inside the session".into());
+        }
+        if range.end - range.start > (u32::MAX as u64 - 128) / 8 {
+            return Err("mix exceeds RIFF capacity".into());
+        }
+        publish(path, |file| {
+            let mut w = hound::WavWriter::new(
+                BufWriter::new(file),
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: self.rate,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )?;
+            self.blocks_in(range, |_, frames| {
+                for x in frames.iter().flatten() {
+                    if !x.is_finite() {
+                        return Err("mix overflow".into());
+                    }
+                    w.write_sample(*x)?
+                }
+                Ok(())
+            })?;
+            w.finalize()?;
+            Ok(())
+        })
+    }
+    pub fn waveform(self, path: &Path) -> Result<()> {
+        let mut peaks = [[[0f32; 2]; 1200]; 2];
+        let len = self.end.max(1);
+        self.blocks(|start, block| {
+            for (i, frame) in block.iter().enumerate() {
+                let col = (u128::from(start + i as u64) * 1200 / u128::from(len)) as usize;
+                for ch in 0..2 {
+                    let p = &mut peaks[ch][col];
+                    p[0] = p[0].min(frame[ch]);
+                    p[1] = p[1].max(frame[ch]);
+                }
+            }
+            Ok(())
+        })?;
+        publish(path, |file| {
+            let mut w = BufWriter::new(file);
+            writeln!(
+                w,
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320"><rect width="1200" height="320" fill="#101821"/>"##
+            )?;
+            for (ch, row) in peaks.iter().enumerate() {
+                let y = 80. + 160. * ch as f32;
+                writeln!(w, r##"<path stroke="#34505a" d="M0 {y}h1200"/>"##)?;
+                for (x, [lo, hi]) in row.iter().enumerate() {
+                    let color = if *lo < -1. || *hi > 1. {
+                        "#ff8060"
+                    } else {
+                        "#53dfc4"
+                    };
+                    writeln!(
+                        w,
+                        r#"<path stroke="{color}" d="M{x} {:.2}V{:.2}"/>"#,
+                        y - hi.min(1.) * 76.,
+                        y - lo.max(-1.) * 76.
+                    )?;
+                }
+            }
+            writeln!(w, "</svg>")?;
+            w.flush()?;
+            Ok(())
+        })
+    }
+}
+
+fn portable_path(full: &Path, root: &Path) -> PathBuf {
+    match full.strip_prefix(root) {
+        Ok(relative) if cfg!(windows) => {
+            PathBuf::from(relative.to_string_lossy().replace('\\', "/"))
+        }
+        Ok(relative) => relative.to_owned(),
+        Err(_) => full.to_owned(),
+    }
+}

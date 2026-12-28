@@ -1,0 +1,250 @@
+//! Media identity and source-preserving collection. Control thread only.
+use super::{Result, Session, parent};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+pub(super) fn transfer(path: &Path, mut to: impl Write) -> Result<String> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(format!("expected regular media: {}", path.display()).into());
+    }
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 128 * 1024];
+    let mut total = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hash.update(&buf[..n]);
+        to.write_all(&buf[..n])?;
+    }
+    let after = file.metadata()?;
+    if total != before.len() || total != after.len() || before.modified()? != after.modified()? {
+        return Err(format!("changed during read: {}", path.display()).into());
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finalize() {
+        use std::fmt::Write as _;
+        write!(hex, "{byte:02x}")?;
+    }
+    Ok(hex)
+}
+
+/// Whole-file identity used to associate a saved project with its transfer snapshot.
+pub fn file_sha256(path: &Path) -> Result<String> {
+    transfer(path, io::sink())
+}
+
+pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>> {
+    let mut files = BTreeMap::new();
+    for clip in doc.tracks.iter().flat_map(|t| &t.clips) {
+        if let Some(hash) = &clip.sha256
+            && (hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err(format!("invalid SHA-256 on {}", clip.media.display()).into());
+        }
+        let entry = files.entry(clip.media.clone()).or_insert(None);
+        if let Some(hash) = &clip.sha256 {
+            if entry.as_ref().is_some_and(|previous| previous != hash) {
+                return Err(format!("conflicting identities for {}", clip.media.display()).into());
+            }
+            *entry = Some(hash.clone());
+        }
+    }
+    Ok(files)
+}
+#[derive(Serialize)]
+struct Mapping {
+    original: PathBuf,
+    collected: PathBuf,
+    sha256: String,
+    relinked: bool,
+    previously_verified: bool,
+}
+
+fn index_folder(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let mut index = BTreeMap::new();
+    for item in fs::read_dir(folder)? {
+        let item = item?;
+        let path = item.path();
+        if item.file_type()?.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("bwf"))
+        {
+            let digest = transfer(&path, io::sink())?;
+            index.entry(digest).or_insert(path);
+        }
+    }
+    Ok(index)
+}
+
+impl Session {
+    /// Set identities only when the original assets are still available.
+    /// A pre-existing identity is never replaced, even for a matching name.
+    pub fn bind_media(&mut self, project: &Path) -> Result<()> {
+        let mut verified = BTreeMap::new();
+        for (media, expected) in listed(self)? {
+            let file = parent(project).join(&media);
+            let actual = transfer(&file, io::sink())?;
+            if expected.as_ref().is_some_and(|x| *x != actual) {
+                return Err(format!("media SHA-256 mismatch: {}", file.display()).into());
+            }
+            verified.insert(media, actual);
+        }
+        for clip in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            clip.sha256 = Some(verified[&clip.media].clone());
+        }
+        Ok(())
+    }
+
+    /// Copy the current edit with complete sources. Search only the explicitly
+    /// supplied directory and only for byte-identical copies of bound assets.
+    pub fn collect_media(
+        &self,
+        project: &Path,
+        destination: &Path,
+        search: Option<&Path>,
+    ) -> Result<PathBuf> {
+        self.collect_with_pool(project, destination, search, None)
+    }
+
+    /// For an open session, compare staged legacy audio to the exact samples
+    /// held by that window. Disk-only callers have no prior legacy identity.
+    pub fn collect_with_pool(
+        &self,
+        project: &Path,
+        destination: &Path,
+        search: Option<&Path>,
+        pool: Option<&super::MediaPool>,
+    ) -> Result<PathBuf> {
+        if destination.try_exists()? {
+            return Err("choose a new project folder".into());
+        }
+        let mut candidates = None;
+        let stage = tempfile::tempdir_in(parent(destination))?;
+        let root = stage.path();
+        fs::create_dir(root.join("Audio"))?;
+        let mut records = Vec::new();
+        let mut paths = BTreeMap::new();
+        let mut unique = BTreeMap::<String, PathBuf>::new();
+        for (media, expected) in listed(self)? {
+            let original = parent(project).join(&media);
+            let actual = transfer(&original, io::sink());
+            let missing = actual
+                .as_ref()
+                .map_or(true, |a| expected.as_ref().is_some_and(|h| h != a));
+            let (file, hash) = if missing {
+                let Some(hash) = expected.as_ref() else {
+                    return Err(format!(
+                        "{} is offline without a stored identity. Restore the original first.",
+                        media.display()
+                    )
+                    .into());
+                };
+                let Some(folder) = search else {
+                    return Err(format!(
+                        "{} is offline or changed. Relink using an exact copy.",
+                        media.display()
+                    )
+                    .into());
+                };
+                if candidates.is_none() {
+                    candidates = Some(index_folder(folder)?);
+                }
+                let file = candidates
+                    .as_ref()
+                    .and_then(|c| c.get(hash))
+                    .ok_or_else(|| format!("no exact match for {} ({hash})", media.display()))?;
+                (file.clone(), hash.clone())
+            } else {
+                (original, actual?)
+            };
+            let target = if let Some(existing) = unique.get(&hash) {
+                existing.clone()
+            } else {
+                let target = PathBuf::from(format!("Audio/{:06}.wav", unique.len() + 1));
+                let mut out = File::create_new(root.join(&target))?;
+                if transfer(&file, &mut out)? != hash {
+                    return Err(
+                        format!("source changed during collection: {}", file.display()).into(),
+                    );
+                }
+                out.sync_all()?;
+                unique.insert(hash.clone(), target.clone());
+                target
+            };
+            paths.insert(media.clone(), (target.clone(), hash.clone()));
+            records.push(Mapping {
+                original: media,
+                collected: target,
+                sha256: hash,
+                relinked: missing,
+                previously_verified: expected.is_some(),
+            });
+        }
+        let mut next = self.clone();
+        for clip in next.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            let (target, digest) = &paths[&clip.media];
+            clip.media = target.clone();
+            clip.sha256 = Some(digest.clone());
+        }
+        // Validate graph, automation, MIDI and session metadata without
+        // caching a second complete decoded copy of a large project.
+        let mut control = next.clone();
+        for track in &mut control.tracks {
+            if track.routing.auxiliary && !track.clips.is_empty() {
+                return Err("auxiliary contains clips".into());
+            }
+            track.clips.clear();
+        }
+        let native = root.join("Session.brotools");
+        control.prepare(&native)?;
+        let mut sizes = BTreeMap::new();
+        for (hash, target) in unique {
+            let audio = super::decode(&root.join(&target), next.sample_rate, Some(&hash))?;
+            if let Some(pool) = pool {
+                for record in records
+                    .iter()
+                    .filter(|r| !r.previously_verified && r.collected == target)
+                {
+                    pool.matches_source(
+                        &parent(project).join(&record.original),
+                        next.sample_rate,
+                        &audio,
+                    )?;
+                }
+            }
+            sizes.insert(target, audio.len() as u64);
+        }
+        for track in &next.tracks {
+            for clip in &track.clips {
+                super::validate_region(track, clip, sizes[&clip.media])?;
+            }
+        }
+        super::publish(&native, |f| {
+            serde_json::to_writer_pretty(f, &next)?;
+            Ok(())
+        })?;
+        let mut report = File::create_new(root.join("Media.json"))?;
+        serde_json::to_writer_pretty(&mut report, &records)?;
+        report.sync_all()?;
+        fs::create_dir(destination)?;
+        for name in ["Audio", "Media.json", "Session.brotools"] {
+            fs::rename(root.join(name), destination.join(name))?;
+        }
+        Ok(destination.join("Session.brotools"))
+    }
+}

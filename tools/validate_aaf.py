@@ -1,0 +1,241 @@
+"""Generate AAFs with an independent writer and verify a complete CLI round trip."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+from urllib.parse import quote
+import wave
+
+import aaf2
+from aaf2.ama import get_wave_fmt
+
+EXE = Path(__file__).resolve().parents[1] / "target/release" / (
+    "brotools.exe" if os.name == "nt" else "brotools"
+)
+NAME = "Voix é.wav"
+
+
+def source32(container, master, media, linked, channels, riff):
+    # pyaaf2's high-level WAV reader only admits 16- and 24-bit samples.
+    # Build the 32-bit fixture through the lower-level public object model.
+    mob = container.create.SourceMob("Original")
+    container.content.mobs.append(mob)
+    data, source = mob.create_essence(48000, "sound", offline=linked)
+    source.segment.length = 7
+    if not riff:
+        desc = container.create.PCMDescriptor()
+        for field, value in {
+            "SampleRate": 48000, "AudioSamplingRate": 48000,
+            "Channels": channels, "QuantizationBits": 32,
+            "BlockAlign": channels * 4, "AverageBPS": channels * 4 * 48000,
+        }.items():
+            desc[field].value = value
+        desc.length = 7
+        mob.descriptor = desc
+        if data is not None:
+            with wave.open(str(media), "rb") as wav:
+                data.open("w").write(wav.readframes(7))
+    else:
+        desc = container.create.WAVEDescriptor()
+        desc["SampleRate"].value = 48000
+        desc["Summary"].value = get_wave_fmt(str(media))
+        desc.length = 7
+        mob.descriptor = desc
+        if data is not None:
+            data.open("w").write(media.read_bytes())
+    slot = master.create_timeline_slot(48000)
+    slot.segment = mob.create_source_clip(source.slot_id, media_kind="sound", length=7)
+    return slot
+
+
+def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
+    media = root / NAME
+    with wave.open(str(media), "wb") as writer:
+        writer.setparams((channels, width, 48000, 0, "NONE", "NONE"))
+        writer.writeframes(b"".join(
+            ((1 if ch == 0 else -1) * value * (1 << (width * 8 - 5))).to_bytes(
+                width, "little", signed=True
+            )
+            for value in range(1, 8) for ch in range(channels)
+        ))
+    if width == 4 and riff:
+        samples = b"".join(struct.pack("<f", (1 if ch == 0 else -1) * value / 16)
+                           for value in range(1, 8) for ch in range(channels))
+        fmt = struct.pack("<HHIIHH", 3, channels, 48000, 192000 * channels, channels * 4, 32)
+        body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+        body += b"fact" + struct.pack("<II", 4, 7) + b"data" + struct.pack("<I", len(samples)) + samples
+        media.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+    source = root / "Session.AAF"
+    with aaf2.open(str(source), "w") as f:
+        comp = f.create.CompositionMob("Test")
+        f.content.mobs.append(comp)
+        master = f.create.MasterMob("Voice")
+        f.content.mobs.append(master)
+        if width == 4:
+            slot = source32(f, master, media, linked, channels, riff)
+        else:
+            slot = master.import_audio_essence(str(media), offline=linked)
+        if issue == "byte_rate":
+            slot.segment.mob.descriptor["AverageBPS"].value = 48001
+        if issue == "align":
+            slot.segment.mob.descriptor["BlockAlign"].value = 8
+        slot.segment.start = 1
+        slot.segment.length = 6
+        if riff and width != 4:
+            descriptor = f.create.WAVEDescriptor()
+            descriptor["SampleRate"].value = 48000
+            descriptor.length = 7
+            descriptor["Summary"].value = get_wave_fmt(str(media))
+            slot.segment.mob.descriptor = descriptor
+            if not linked:
+                stream = next(iter(f.content.essencedata)).open("w")
+                stream.write(media.read_bytes())
+        if linked:
+            locator = f.create.NetworkLocator()
+            locator["URLString"].value = "file:///Volumes/Audio/" + quote(NAME)
+            slot.segment.mob.descriptor["Locator"].append(locator)
+            backup = f.create.NetworkLocator()
+            backup["URLString"].value = "file:///Backup/" + quote(NAME)
+            slot.segment.mob.descriptor["Locator"].append(backup)
+
+        def clip(start, length):
+            return master.create_source_clip(slot_id=slot.slot_id, start=start, length=length)
+
+        track = comp.create_sound_slot(48000)
+        track.name = "Chœur"
+        track["PhysicalTrackNumber"].value = 2
+        sequence = track.segment
+        sequence.components.append(f.create.Filler("sound", 3))
+        event = clip(5 if issue == "range" else 1, 3)
+        if issue == "channels":
+            event["ChannelIDs"].value = [1]
+        if issue == "fade":
+            event["FadeInLength"].value = 2
+        sequence.components.append(event)
+        sequence.components.append(clip(0, 1))
+        sequence.components.append(f.create.Filler("sound", 2))
+        sequence.length = 8 if issue == "duration" else 9
+        picture = comp.create_picture_slot(24)
+        picture.name = "Video"
+        other = comp.create_sound_slot(44100 if issue == "rate" else 48000)
+        other.name = "Double"
+        if issue == "collision":
+            second = f.create.MasterMob("Ambiguous")
+            f.content.mobs.append(second)
+            duplicate = second.import_audio_essence(str(media), offline=True)
+            loc = f.create.NetworkLocator()
+            loc["URLString"].value = "file:///Other/" + quote(NAME)
+            duplicate.segment.mob.descriptor["Locator"].append(loc)
+            other.segment = second.create_source_clip(slot_id=duplicate.slot_id, start=0, length=4)
+        else:
+            other.segment = clip(0, 4)
+    return media, source
+
+
+def run(*args):
+    return subprocess.run([EXE, *args], capture_output=True, text=True, timeout=30)
+
+
+class RoundTrip(unittest.TestCase):
+    def test_exact_audio(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked, riff=True), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 2, 2, riff=True)
+            for channels in (1, 2):
+                with self.subTest(linked=linked, channels=channels, floating=True):
+                    with tempfile.TemporaryDirectory() as directory:
+                        self.verify(Path(directory), linked, channels, 4, riff=True)
+                for width in (2, 3, 4):
+                    with self.subTest(linked=linked, channels=channels, width=width):
+                        with tempfile.TemporaryDirectory() as directory:
+                            self.verify(Path(directory), linked, channels, width)
+
+    def verify(self, root, linked, channels, width, riff=False):
+        media, source = fixture(root, linked, channels, width, riff=riff)
+        original = source.read_bytes()
+        audio = media.read_bytes()
+        dest = root / "portable"
+        if not linked:
+            media.unlink()
+        result = run("migrate", source, dest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual((dest / "Source.aaf").read_bytes(), original)
+        if linked:
+            self.assertEqual(media.read_bytes(), audio)
+            media.unlink()
+        source.unlink()
+        project = dest / "Session.brotools"
+        doc = json.loads(project.read_bytes())
+        report = json.loads((dest / "Import.json").read_bytes())
+        self.assertEqual(report["timeline"], doc)
+        self.assertEqual(len(report["assets"]), 1)
+        self.assertIn("Video", str(report["warnings"]))
+        if channels == 1:
+            self.assertIn("Chœur (physical track 2)", str(report["warnings"]))
+            self.assertIn("split stereo", str(report["warnings"]))
+        self.assertEqual([t["name"] for t in doc["tracks"]], ["Chœur", "Double"])
+        self.assertEqual([(c["start"], c["offset"], c["frames"])
+                          for c in doc["tracks"][0]["clips"]], [(3, 2, 3), (6, 1, 1)])
+        output = root / "render.wav"
+        result = run("render", project, output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = output.read_bytes()
+        offset = data.index(b"data") + 8
+        samples = list(struct.iter_unpack("<ff", data[offset:]))
+        self.assertEqual(samples, [(v / 16, (v if channels == 1 else -v) / 16)
+                                   for v in [2, 3, 4, 8, 4, 5, 2, 0, 0]])
+
+    def test_invalid_edits_and_media(self):
+        for issue, message in [
+            ("align", "descriptor"), ("byte_rate", "descriptor"),
+            ("channels", "channel selection"), ("collision", "ambiguous original"),
+            ("range", "exceeds source slot"), ("duration", "duration mismatch"),
+            ("fade", "clip fades"), ("rate", "mixed AAF edit rates"),
+            ("missing", "missing or ambiguous"), ("truncated", "descriptor"),
+        ]:
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                media, source = fixture(root, True, issue=issue)
+                if issue == "missing":
+                    media.unlink()
+                if issue == "truncated":
+                    with wave.open(str(media), "wb") as w:
+                        w.setparams((1, 2, 48000, 0, "NONE", "NONE"))
+                        w.writeframes(bytes(8))
+                before = {p.name: p.read_bytes() for p in root.iterdir()}
+                result = run("migrate", source, root / "new")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+
+    def test_embedded_pcm32_invalid_descriptors(self):
+        for issue in ("align", "byte_rate"):
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                media, source = fixture(root, False, channels=1, width=4, issue=issue)
+                media.unlink()
+                before = source.read_bytes()
+                result = run("migrate", source, root / "new")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("descriptor", result.stderr)
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual(list(root.iterdir()), [source])
+
+    def test_existing_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, source = fixture(root, False)
+            dest = root / "existing"
+            dest.mkdir()
+            file = dest / "Session.brotools"
+            file.write_bytes(b"untouched")
+            self.assertNotEqual(run("migrate", source, dest).returncode, 0)
+            self.assertEqual(file.read_bytes(), b"untouched")
+
+
+if __name__ == "__main__":
+    unittest.main()

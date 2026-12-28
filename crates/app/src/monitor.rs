@@ -1,0 +1,56 @@
+//! Short transitions on explicit transport commands. Offline bounces bypass this.
+#[derive(Default)]
+pub(crate) struct Transition {
+    last: [f32; 2],
+    origin: [f32; 2],
+    length: usize,
+    remaining: usize,
+}
+
+impl Transition {
+    pub fn restart(&mut self, rate: u32) {
+        self.origin = self.last;
+        self.length = (rate / 200).max(1) as usize;
+        self.remaining = self.length;
+    }
+
+    pub fn finished(&self) -> bool {
+        self.remaining == 0
+    }
+
+    pub fn apply(&mut self, frames: &mut [[f32; 2]]) {
+        for sample in frames.iter_mut().take(self.remaining) {
+            self.remaining -= 1;
+            let fraction = self.remaining as f32 / self.length as f32;
+            for (v, origin) in sample.iter_mut().zip(self.origin) {
+                *v = origin * fraction + *v * (1. - fraction);
+            }
+        }
+        if let Some(last) = frames.last() {
+            self.last = last.map(|x| if x.is_finite() { x.clamp(-1., 1.) } else { 0. });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crossfade_preserves_progress_through_repeated_commands() {
+        let mut f = Transition::default();
+        f.apply(&mut [[1., -1.]]);
+        f.restart(48000);
+        let mut silence = [[0.; 2]; 120];
+        f.apply(&mut silence);
+        assert_eq!(silence[119], [0.5, -0.5]);
+        assert!(!f.finished());
+        f.restart(48000);
+        let mut next = [[-0.5, 0.5]; 260];
+        for part in next.chunks_mut(13) {
+            f.apply(part);
+        }
+        assert_eq!(next[119], [0., 0.]);
+        assert_eq!(next[239], [-0.5, 0.5]);
+        assert!(f.finished());
+    }
+}

@@ -1,0 +1,285 @@
+//! AAF audio assembly for a single composition at a common sample edit rate.
+mod media;
+mod storage;
+
+use brotools_engine::{Clip, Result, Session, Track};
+use media::Materializer;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
+use storage::{Container, Id, Object};
+
+struct Slot {
+    info: Object,
+    segment: Object,
+}
+impl Slot {
+    fn rate(&self) -> Result<u32> {
+        if self.info.kind != 0x3b || self.info.frames(0x4b02)? != 0 || !self.segment.audio()? {
+            return Err(format!(
+                "expected zero-origin audio timeline slot at {}",
+                self.info.path.display()
+            )
+            .into());
+        }
+        self.info.rate(0x4b01)
+    }
+}
+struct Mob {
+    info: Object,
+    slots: Vec<Slot>,
+    indices: BTreeMap<u32, usize>,
+}
+impl Mob {
+    fn read(file: &mut Container, info: Object) -> Result<Self> {
+        let mut slots = vec![];
+        let mut indices = BTreeMap::new();
+        for path in info.children(file, 0x4403)? {
+            let info = Object::read(file, path)?;
+            if indices.insert(info.number(0x4801)?, slots.len()).is_some() {
+                return Err("duplicate AAF slot ID".into());
+            }
+            let segment = info.child(file, 0x4803)?;
+            slots.push(Slot { info, segment });
+        }
+        Ok(Self {
+            info,
+            slots,
+            indices,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Catalog {
+    mobs: BTreeMap<Id, Mob>,
+    streams: BTreeMap<Id, PathBuf>,
+}
+impl Catalog {
+    fn read(file: &mut Container) -> Result<(Self, Mob)> {
+        let root = Object::read(file, PathBuf::from("/"))?;
+        let content = root.child(file, 2)?.child(file, 0x3b03)?;
+        let mut data = Self::default();
+        let mut composition = None;
+        for path in content.children(file, 0x1901)? {
+            let info = Object::read(file, path)?;
+            let id = info.id(0x4401)?;
+            if info.kind == 0x35 && composition.replace(id).is_some() {
+                return Err("multiple AAF compositions, export a single composition".into());
+            }
+            if data.mobs.insert(id, Mob::read(file, info)?).is_some() {
+                return Err("duplicate AAF mob ID".into());
+            }
+        }
+        if content.has(0x1902) {
+            for path in content.children(file, 0x1902)? {
+                let essence = Object::read(file, path)?;
+                if data
+                    .streams
+                    .insert(essence.id(0x2701)?, essence.essence_path()?)
+                    .is_some()
+                {
+                    return Err("duplicate essence ID".into());
+                }
+            }
+        }
+        let composition = data
+            .mobs
+            .remove(&composition.ok_or("missing AAF composition")?)
+            .ok_or("unknown composition")?;
+        Ok((data, composition))
+    }
+
+    // Master edits address the intermediate slot. File essence starts at zero,
+    // regardless of the physical tape history further up the source chain.
+    fn resolve(&self, clip: &Object, hz: u32, frames: u64) -> Result<(&Object, u64)> {
+        let mut reference = clip;
+        let mut offset = 0u64;
+        for level in 0..=1 {
+            if reference.kind != 0x11 {
+                return Err(format!(
+                    "unsupported AAF audio operation at {}",
+                    reference.path.display()
+                )
+                .into());
+            }
+            if reference.has(0x1103) || reference.has(0x1104) {
+                return Err("unsupported AAF channel selection".into());
+            }
+            if [0x1202, 0x1204]
+                .into_iter()
+                .any(|p| reference.has(p) && reference.frames(p).ok() != Some(0))
+            {
+                return Err("AAF clip fades require a rendered export".into());
+            }
+            if reference.has(0x1201) {
+                offset = offset
+                    .checked_add(reference.frames(0x1201)?)
+                    .ok_or("AAF source position overflow")?;
+            }
+            let mob = self
+                .mobs
+                .get(&reference.id(0x1101)?)
+                .ok_or("missing AAF source mob")?;
+            let slot = &mob.slots[*mob
+                .indices
+                .get(&reference.number(0x1102)?)
+                .ok_or("missing AAF source slot")?];
+            if slot.rate()? != hz {
+                return Err("AAF rate conversion required".into());
+            }
+            let available = slot.segment.frames(0x0202)?;
+            if offset.checked_add(frames).is_none_or(|end| end > available) {
+                return Err("AAF clip exceeds source slot".into());
+            }
+            match mob.info.kind {
+                0x37 => {
+                    if slot.segment.kind != 0x11
+                        || mob
+                            .slots
+                            .iter()
+                            .filter(|s| s.segment.audio().unwrap_or(true))
+                            .count()
+                            != 1
+                    {
+                        return Err("unsupported AAF file source or channel mapping".into());
+                    }
+                    return Ok((&mob.info, offset));
+                }
+                0x36 if level == 0 => reference = &slot.segment,
+                _ => return Err("unsupported nested AAF reference".into()),
+            }
+        }
+        Err("missing AAF file source".into())
+    }
+}
+
+pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> {
+    let source = root.join("Source.aaf");
+    let mut copy = File::create_new(&source)?;
+    io::copy(&mut File::open(info)?, &mut copy)?;
+    copy.sync_all()?;
+    drop(copy);
+    let mut file = cfb::open(&source)?;
+    let (catalog, composition) = Catalog::read(&mut file)?;
+    let mut files = Materializer {
+        root,
+        media,
+        assets: vec![],
+        origins: BTreeMap::new(),
+    };
+    let mut resolved = BTreeMap::new();
+    let mut tracks = vec![];
+    let mut warnings = vec![];
+    let mut rate = None;
+    let mut end = 0;
+    for slot in composition.slots {
+        let mut name = slot.info.name(0x4802)?;
+        if name.trim().is_empty() {
+            name = format!("Slot {}", slot.info.number(0x4801)?)
+        }
+        if !slot.segment.audio()? {
+            warnings.push(format!("Omitted non-audio slot {name}"));
+            continue;
+        }
+        let physical = slot
+            .info
+            .has(0x4804)
+            .then(|| slot.info.number(0x4804))
+            .transpose()?;
+        let mut has_mono = false;
+        let hz = slot.rate()?;
+        if *rate.get_or_insert(hz) != hz {
+            return Err("mixed AAF edit rates".into());
+        }
+        let mut track = Track {
+            take: None,
+            routing: Default::default(),
+            gain_points: Default::default(),
+            midi: None,
+            name,
+            gain: 1.,
+            balance: 0.,
+            mute: false,
+            clips: vec![],
+        };
+        let declared = slot.segment.frames(0x0202)?;
+        let parts = if slot.segment.kind == 0x0f {
+            slot.segment.children(&mut file, 0x1001)?
+        } else {
+            vec![slot.segment.path]
+        };
+        let mut start = 0u64;
+        for path in parts {
+            let part = Object::read(&mut file, path)?;
+            let frames = part.frames(0x0202)?;
+            if !part.audio()? {
+                return Err("non-audio component in AAF audio sequence".into());
+            }
+            if part.kind != 0x09 {
+                let (src, offset) = catalog.resolve(&part, hz, frames)?;
+                let id = src.id(0x4401)?;
+                let index = match resolved.get(&id) {
+                    Some(&index) => index,
+                    None => {
+                        let index = files.extract(&mut file, src, catalog.streams.get(&id), hz)?;
+                        resolved.insert(id, index);
+                        index
+                    }
+                };
+                let asset = &files.assets[index];
+                has_mono |= asset.channels == 1;
+                if frames == 0 || offset.checked_add(frames).is_none_or(|n| n > asset.frames) {
+                    return Err("AAF clip outside audio data".into());
+                }
+                track.clips.push(Clip {
+                    muted: false,
+                    sha256: None,
+                    media: asset.path.clone(),
+                    start,
+                    offset,
+                    frames,
+                    gain: 1.,
+                    fades: None,
+                });
+            }
+            start = start.checked_add(frames).ok_or("AAF timeline overflow")?;
+        }
+        if declared != start {
+            if declared != 0 {
+                return Err(format!("AAF sequence duration mismatch in {}", track.name).into());
+            }
+            warnings.push(format!(
+                "Used component lengths for zero-length sequence {}",
+                track.name
+            ));
+        }
+        if has_mono {
+            let detail = physical.map_or_else(String::new, |n| format!(" (physical track {n})"));
+            warnings.push(format!("{}{} contains mono audio centered in both outputs. Check split stereo pairs and pan before mixing.",track.name,detail));
+        }
+        end = end.max(start);
+        tracks.push(track);
+    }
+    if resolved.is_empty() {
+        return Err("no playable AAF audio events".into());
+    }
+    let mut session = Session {
+        version: 1,
+        sample_rate: rate.ok_or("no audio rate")?,
+        locations: vec![],
+        minimum_frames: Some(end),
+        tracks,
+    };
+    session.bind_media(&root.join("Session.brotools"))?;
+    let report = serde_json::json!({
+        "composition":composition.info.name(0x4402)?,
+        "limitations":"Audio assembly only. Unity mix. No automation, effects, plug-in state, routing, pan, timecode, markers or alternate takes applied. Original retained in Source.aaf.",
+        "warnings":warnings,"assets":files.assets,"timeline":session
+    });
+    serde_json::to_writer_pretty(File::create_new(root.join("Import.json"))?, &report)?;
+    Ok(session)
+}

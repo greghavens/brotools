@@ -1,0 +1,133 @@
+//! Crossfades use the existing source overlap. No recording moves or changes length.
+use super::{Clip, Fades, Result, Track};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FadeShape {
+    #[default]
+    Linear,
+    EqualPower,
+}
+impl FadeShape {
+    pub(super) fn linear(&self) -> bool {
+        *self == Self::Linear
+    }
+    pub(super) fn scale(self, x: f32) -> f32 {
+        match self {
+            Self::Linear => x,
+            Self::EqualPower => x.sqrt(),
+        }
+    }
+}
+
+fn edge(clip: &mut Clip, incoming: bool, length: u64, shape: FadeShape) -> Result<()> {
+    let first = clip.offset;
+    let end = first
+        .checked_add(clip.frames)
+        .ok_or("source range overflow")?;
+    let mut fade = clip.fades.unwrap_or(Fades {
+        first,
+        end,
+        fade_in: 0,
+        fade_out: 0,
+        in_shape: FadeShape::Linear,
+        out_shape: FadeShape::Linear,
+    });
+    // The opposite edge may lie inside the very ramp we would replace.
+    // Keep that envelope intact even if the other split half moved away.
+    if (incoming && fade.first.saturating_add(fade.fade_in) > end && fade.fade_in > 0)
+        || (!incoming && fade.end.saturating_sub(fade.fade_out) < first && fade.fade_out > 0)
+    {
+        return Err("cannot replace a ramp extending beyond the opposite split edge".into());
+    }
+    if incoming {
+        fade.first = first;
+        fade.fade_in = length;
+        fade.in_shape = shape;
+    } else {
+        fade.end = end;
+        fade.fade_out = length;
+        fade.out_shape = shape;
+    }
+    clip.fades = Some(fade);
+    Ok(())
+}
+
+impl Track {
+    /// Apply one overlap at a cursor, or all unambiguous overlaps in the
+    /// track. Stage both sides of every transition before committing any.
+    pub fn crossfade(&mut self, cursor: Option<u64>, shape: FadeShape) -> Result<usize> {
+        let mut spans = Vec::with_capacity(self.clips.len());
+        let mut starts = BTreeSet::new();
+        let mut ends = BTreeSet::new();
+        for (i, c) in self.clips.iter().enumerate() {
+            starts.insert((&c.media, c.offset, c.start));
+            ends.insert((
+                &c.media,
+                c.offset.checked_add(c.frames).ok_or("source overflow")?,
+                c.start.checked_add(c.frames).ok_or("timeline overflow")?,
+            ));
+            spans.push((
+                c.start,
+                c.start.checked_add(c.frames).ok_or("timeline overflow")?,
+                i,
+            ));
+        }
+        spans.sort_unstable();
+        let mut staged = self.clips.clone();
+        let mut touched = BTreeSet::new();
+        let mut count = 0;
+        let mut prior_end = 0;
+        for (index, pair) in spans.windows(2).enumerate() {
+            let [(start, end, left), (next, stop, right)] = *pair else {
+                unreachable!()
+            };
+            let blocked = prior_end > next;
+            prior_end = prior_end.max(end);
+            if next >= end || cursor.is_some_and(|p| p < next || p >= end) {
+                continue;
+            }
+            if start == next || stop <= end || end - next < 2 {
+                return Err("need staggered clips with at least two frames of overlap".into());
+            }
+            if blocked || spans.get(index + 2).is_some_and(|s| s.0 < end) {
+                return Err("three-way overlap requires manual fade editing".into());
+            }
+            let a = &self.clips[left];
+            let b = &self.clips[right];
+            if starts.contains(&(&a.media, a.offset + a.frames, end))
+                || ends.contains(&(&b.media, b.offset, next))
+            {
+                return Err(
+                    "overlap touches a continuous split. Edit the split envelopes manually".into(),
+                );
+            }
+            touched.extend([left, right]);
+            edge(&mut staged[left], false, end - next, shape)?;
+            edge(&mut staged[right], true, end - next, shape)?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err("no matching overlap on this track".into());
+        }
+        // Check the final envelopes. A later pair may have shortened a
+        // previously long ramp on the opposite edge of the middle clip.
+        for i in touched {
+            let f = staged[i].fades.ok_or("missing fade")?;
+            let space = f
+                .end
+                .checked_sub(f.first)
+                .ok_or("invalid source envelope")?;
+            if f.fade_in
+                .checked_add(f.fade_out)
+                .is_none_or(|sum| sum > space)
+            {
+                return Err("crossfade would overlap an outer ramp".into());
+            }
+        }
+        self.clips = staged;
+        Ok(count)
+    }
+}

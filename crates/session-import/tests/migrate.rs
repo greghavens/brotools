@@ -1,0 +1,153 @@
+use brotools_engine::{Result, Session};
+use brotools_session_import::migrate;
+use std::fs;
+
+const TEXT: &str = "SESSION NAME:\tSynthetic\nSAMPLE RATE:\t48000.000000\n# OF AUDIO TRACKS:\t2\n\nC L I P  L I S T I N G\nCLIP NAME\tFILE NAME\nPrint\tAudio.wav\n\nT R A C K  L I S T I N G\nTRACK NAME:\tDialog\nCHANNEL\tEVENT\tCLIP NAME\tSTART TIME\tEND TIME\tDURATION\tSTATE\n1\t1\tPrint\t3\t5\t2\tUnmuted\n\nTRACK NAME:\tAlt\nSTATE:\tMuted\nCHANNEL\tEVENT\tCLIP NAME\tSTART TIME\tEND TIME\tDURATION\n1\t1\tPrint\t0\t2\t2\n";
+
+fn fixture() -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("Audio.wav");
+    let mut w = hound::WavWriter::create(
+        wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    w.write_sample(8192i16)?;
+    w.write_sample(-8192i16)?;
+    w.finalize()?;
+    Ok(dir)
+}
+#[test]
+fn portable_project_keeps_the_export_and_track_order() -> Result<()> {
+    let input = fixture()?;
+    let output = tempfile::tempdir()?;
+    let info = input.path().join("edit.txt");
+    let folder = output.path().join("new");
+    fs::write(&info, TEXT)?;
+    let path = migrate(&info, input.path(), &folder)?;
+    assert!(migrate(&info, input.path(), &folder).is_err());
+    drop(input);
+    assert_eq!(fs::read_to_string(folder.join("Source.txt"))?, TEXT);
+    assert_eq!(fs::read_dir(folder.join("Audio"))?.count(), 1);
+    let doc = Session::load(&path)?;
+    assert_eq!(doc.tracks[0].name, "Dialog");
+    assert!(doc.tracks[1].mute);
+    let mut player = doc.prepare(&path)?;
+    player.play();
+    let mut frames = [[0.; 2]; 5];
+    player.render(&mut frames);
+    assert_eq!(frames, [[0.; 2], [0.; 2], [0.; 2], [0.25; 2], [-0.25; 2]]);
+    Ok(())
+}
+#[test]
+fn rejects_ambiguous_or_incomplete_migrations() -> Result<()> {
+    let dir = fixture()?;
+    let info = dir.path().join("edit.txt");
+    let dest = dir.path().join("new");
+    for text in [
+        TEXT.replace("Audio.wav", "Lost.wav"),
+        TEXT.replace("3\t5\t2", "3\t4\t1"),
+        TEXT.replace("3\t5\t2", "3\t8\t2"),
+        TEXT.replace("Unmuted", "Unknown"),
+        TEXT.replace("3\t5", "00:01:01:00\t5"),
+        TEXT.replace("48000", "44100"),
+    ] {
+        fs::write(&info, text)?;
+        assert!(migrate(&info, dir.path(), &dest).is_err());
+        assert!(!dest.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn marker_table_imports_sample_locations_and_reports_invalid_rows() -> Result<()> {
+    let dir = fixture()?;
+    let info = dir.path().join("edit.txt");
+    let heading =
+        "M A R K E R S  L I S T I N G\n#\tLOCATION\tTIME REFERENCE\tUNITS\tNAME\tCOMMENTS\n";
+    let table = format!(
+        "{heading}9\t3\t1|2\tTicks\tEntrée\tstart dialog\n10\t00:00:01:00\t2|1\tTicks\tTimecode\t\n9\t4\t2|2\tTicks\tDuplicate\t\n"
+    );
+    for (i, text) in [format!("{table}{TEXT}"), format!("{TEXT}{table}")]
+        .into_iter()
+        .enumerate()
+    {
+        fs::write(&info, &text)?;
+        let dest = dir.path().join(format!("new{i}"));
+        let path = migrate(&info, dir.path(), &dest)?;
+        let doc = Session::load(&path)?;
+        assert_eq!(doc.locations.len(), 1);
+        let loc = &doc.locations[0];
+        assert_eq!((loc.start, loc.number), (3, 9));
+        assert_eq!(loc.name, "Entrée");
+        assert_eq!(loc.comments, "start dialog");
+        let report = fs::read_to_string(dest.join("Import.json"))?;
+        assert_eq!(report.matches("marker retained in source only").count(), 2);
+        assert_eq!(fs::read_to_string(dest.join("Source.txt"))?, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn distinct_edl_origins_cannot_silently_resolve_to_one_file() -> Result<()> {
+    let dir = fixture()?;
+    let info = dir.path().join("edit.txt");
+    fs::write(
+        &info,
+        TEXT.replace("Print\tAudio.wav", "Print\tA/Audio.wav\nOther\tB/Audio.wav")
+            .replace("Print\t0\t2", "Other\t0\t2"),
+    )?;
+    let dest = dir.path().join("new");
+    assert!(migrate(&info, dir.path(), &dest).is_err());
+    assert!(!dest.exists());
+    Ok(())
+}
+
+#[test]
+fn trimmed_muted_events_and_static_gain_survive_restore() -> Result<()> {
+    let dir = fixture()?;
+    let info = dir.path().join("session.txt");
+    let text = "SAMPLE RATE:\t48000\nTRACK NAME:\tPickup\nCLIP NAME\tSTART TIME\tEND TIME\tDURATION\tSOURCE OFFSET (SAMPLES)\tSTATE\tCLIP GAIN\nAudio\t0\t1\t1\t0\tMuted\t-6.0 dB\nAudio\t1\t2\t1\t1\tUnmuted\t+6 dB\n";
+    fs::write(&info, text)?;
+    let dest = dir.path().join("migrated");
+    let path = migrate(&info, dir.path(), &dest)?;
+    let mut doc = Session::load(&path)?;
+    let mut out = [[0.; 2]; 2];
+    let mut player = doc.prepare(&path)?;
+    player.play();
+    player.render(&mut out);
+    assert_eq!(out[0], [0.; 2]);
+    assert!((out[1][0] + 0.49881557).abs() < 1e-6);
+    let (first, second) = (&doc.tracks[0].clips[0], &doc.tracks[0].clips[1]);
+    assert_eq!(first.media, second.media);
+    assert_eq!(first.sha256, second.sha256);
+    assert!(first.muted);
+    assert_eq!(second.offset, 1);
+    assert_eq!(fs::read_dir(dest.join("Audio"))?.count(), 1);
+    doc.tracks[0].clips[0].muted = false;
+    let mut player = doc.prepare(&path)?;
+    player.play();
+    player.render(&mut out);
+    assert!((out[0][1] - 0.1252968).abs() < 1e-6);
+    for (i, invalid) in [
+        text.replace("-6.0 dB", "NaN dB"),
+        text.replace("-6.0 dB", "-6.0"),
+        text.replace("SOURCE OFFSET (SAMPLES)", "SOURCE OFFSET\tSOURCE OFFSET"),
+        text.replace("\t1\tUnmuted", "\t2\tUnmuted"),
+        text.replace("\t1\tUnmuted", "\t18446744073709551615\tUnmuted"),
+        text.replace("STATE\tCLIP GAIN", "STATE\tCLIP STATE"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(&info, invalid)?;
+        let bad = dir.path().join(format!("bad{i}"));
+        assert!(migrate(&info, dir.path(), &bad).is_err());
+        assert!(!bad.exists());
+    }
+    Ok(())
+}

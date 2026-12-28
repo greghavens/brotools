@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Allowlist original sources and documentation. Never recursively package the workspace.
+set -euo pipefail
+mkdir -p target/dist
+python3 - <<'PY'
+from pathlib import Path
+from tarfile import open as tar_open
+files = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "LICENSE", ".gitignore",
+                                ".cargo/config.toml", ".github/workflows/ci.yml")]
+files += [p for p in Path(".").glob("*.md") if p.name not in {"HANDOFF.md","RESEARCH.md"}]
+for root, patterns in {"crates": ["Cargo.toml","*.rs"], "scripts":["*.sh"], "tools":["*.py"],
+                       "packaging":["*.plist","*.sh","*.desktop"]}.items():
+    for pattern in patterns:
+        files += list(Path(root).rglob(pattern))
+dest=Path("target/dist/brotools-source.tar.gz")
+with tar_open(dest,"w:gz") as bundle:
+    for path in sorted(files):
+        if path.is_symlink() or not path.is_file() or path.resolve()!=Path.cwd()/path:
+            raise ValueError(path)
+        bundle.add(path, arcname=str(Path("brotools")/path), recursive=False)
+print(f"{dest} includes {len(files)} files")
+PY

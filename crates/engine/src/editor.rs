@@ -1,0 +1,421 @@
+use super::*;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+/// One publication per stereo pair, no lock or pointer exchange.
+#[derive(Clone)]
+pub struct Mixer(Arc<[AtomicU64]>);
+impl Mixer {
+    pub(super) fn new(tracks: &[Track]) -> Self {
+        let m = Self((0..tracks.len()).map(|_| AtomicU64::new(0)).collect());
+        for (i, t) in tracks.iter().enumerate() {
+            m.set(i, t);
+        }
+        m
+    }
+    pub fn set(&self, i: usize, t: &Track) {
+        let Some(slot) = self.0.get(i) else { return };
+        // All-ones is outside the finite coefficient domain. Encode the mute
+        // gate and stereo pair together so a zero fader still feeds pre sends.
+        if t.mute || !t.gain.is_finite() || !(-1.0..=1.0).contains(&t.balance) {
+            slot.store(u64::MAX, Relaxed);
+            return;
+        }
+        let gain = t.gain;
+        let l = gain * (1. - t.balance.max(0.));
+        let r = gain * (1. + t.balance.min(0.));
+        slot.store(
+            (u64::from(l.to_bits()) << 32) | u64::from(r.to_bits()),
+            Relaxed,
+        );
+    }
+    pub(super) fn read(&self, i: usize) -> [Frame; 2] {
+        let pair = self.0[i].load(Relaxed);
+        if pair == u64::MAX {
+            return [[0.; 2]; 2];
+        }
+        [
+            [
+                f32::from_bits((pair >> 32) as u32),
+                f32::from_bits(pair as u32),
+            ],
+            [1.; 2],
+        ]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp {
+    bytes: u64,
+    modified: std::time::SystemTime,
+}
+impl Stamp {
+    fn read(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("not a regular file: {}", path.display()).into());
+        }
+        Ok(Self {
+            bytes: meta.len(),
+            modified: meta
+                .modified()
+                .map_err(|e| format!("{}: {e}", path.display()))?,
+        })
+    }
+}
+#[derive(Clone)]
+struct Cached {
+    digest: Option<String>,
+    tiles: HashMap<(u64, u64, usize), std::sync::Weak<Vec<Frame>>>,
+    stamp: Stamp,
+    audio: Arc<Vec<Frame>>,
+}
+#[derive(Default, Clone)]
+pub struct MediaPool {
+    files: HashMap<(PathBuf, u32), Cached>,
+}
+impl MediaPool {
+    /// Evict obsolete media before an import. Undoable edits keep their original
+    /// cache entries so a later undo cannot silently substitute a replacement.
+    pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
+        let unique = history
+            .media(current)
+            .collect::<std::collections::HashSet<_>>();
+        let mut keep = std::collections::HashSet::new();
+        for path in unique {
+            // If an offline volume hides the canonical path, keep all snapshots.
+            let Ok(full) = parent(project).join(path).canonicalize() else {
+                return;
+            };
+            keep.insert(full);
+        }
+        self.files.retain(|(path, _), _| keep.contains(path));
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        path: PathBuf,
+        hz: u32,
+        expected: Option<&str>,
+        audition: bool,
+    ) -> Result<Arc<Vec<Frame>>> {
+        use std::collections::hash_map::Entry;
+        let stamp = Stamp::read(&path)?;
+        match self.files.entry((path, hz)) {
+            Entry::Occupied(mut e) => {
+                let bound = expected.is_some() && expected == e.get().digest.as_deref();
+                if bound {
+                    if (!audition || stamp != e.get().stamp)
+                        && Some(file_sha256(&e.key().0)?) != e.get().digest
+                    {
+                        return Err(format!(
+                            "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
+                            e.key().0.display()
+                        )
+                        .into());
+                    }
+                    e.get_mut().stamp = stamp;
+                } else if expected.is_some() || stamp != e.get().stamp {
+                    // A restored original can have a new modification time. Check the
+                    // decoded frames before accepting the new stamp, never swap audio.
+                    let path = &e.key().0;
+                    let changed = |detail: String| {
+                        format!(
+                            "media changed on disk: {} ({detail}). Save a recovery copy before reopening.",
+                            path.display()
+                        )
+                    };
+                    let fresh =
+                        decode(path, hz, expected).map_err(|err| changed(err.to_string()))?;
+                    if fresh.as_slice() != e.get().audio.as_slice()
+                        || Stamp::read(path).map_err(|err| changed(err.to_string()))? != stamp
+                    {
+                        return Err(changed("different samples or unstable source".into()).into());
+                    }
+                    e.get_mut().stamp = stamp;
+                    e.get_mut().digest = expected.map(str::to_owned);
+                }
+                Ok(e.get().audio.clone())
+            }
+            Entry::Vacant(e) => {
+                let data = decode(&e.key().0, hz, expected)
+                    .map_err(|err| format!("{}: {err}", e.key().0.display()))?;
+                if stamp != Stamp::read(&e.key().0)? {
+                    return Err(
+                        format!("media changed during decode: {}", e.key().0.display()).into(),
+                    );
+                }
+                Ok(e.insert(Cached {
+                    digest: expected.map(str::to_owned),
+                    tiles: HashMap::new(),
+                    stamp,
+                    audio: Arc::new(data),
+                })
+                .audio
+                .clone())
+            }
+        }
+    }
+    pub(super) fn matches_source(&self, path: &Path, rate: u32, frames: &[Frame]) -> Result<()> {
+        let cached = self
+            .files
+            .get(&(path.canonicalize()?, rate))
+            .ok_or("source not present in open project cache")?;
+        if cached.audio.as_slice() != frames {
+            return Err(format!("media changed since opening: {}", path.display()).into());
+        }
+        Ok(())
+    }
+    /// The visible document owns the tiles. Weak references allow every
+    /// unchanged interval to be reused without retaining old waveform data.
+    pub fn peak_tile(
+        &mut self,
+        path: &Path,
+        hz: u32,
+        clip: &Clip,
+        bins: usize,
+    ) -> Result<Arc<Vec<Frame>>> {
+        let key = (parent(path).join(&clip.media).canonicalize()?, hz);
+        let range = (clip.offset, clip.frames, bins);
+        if let Some(tile) = self
+            .files
+            .get(&key)
+            .and_then(|entry| entry.tiles.get(&range))
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return Ok(tile);
+        }
+        let tile = Arc::new(self.peaks(path, hz, clip, bins)?);
+        if bins <= 8192 {
+            let entry = self.files.get_mut(&key).ok_or("unprepared media")?;
+            if entry.tiles.len() >= 64 && entry.tiles.len().is_power_of_two() {
+                entry.tiles.retain(|_, tile| tile.strong_count() > 0);
+            }
+            entry.tiles.insert(range, Arc::downgrade(&tile));
+        }
+        Ok(tile)
+    }
+    /// Return signed peaks across both channels, using only the visible source interval.
+    pub fn peaks(&self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Frame>> {
+        let key = (parent(path).join(&clip.media).canonicalize()?, hz);
+        let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
+        let end = clip
+            .offset
+            .checked_add(clip.frames)
+            .ok_or("source range overflow")?;
+        let samples = audio
+            .get(clip.offset as usize..end as usize)
+            .ok_or("invalid source range")?;
+        let n = bins.min(samples.len());
+        let mut peaks = Vec::with_capacity(n);
+        for i in 0..n {
+            let part = &samples[i * samples.len() / n..(i + 1) * samples.len() / n];
+            peaks.push(
+                part.iter()
+                    .flatten()
+                    .fold([0f32; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]),
+            );
+        }
+        Ok(peaks)
+    }
+}
+
+impl Session {
+    pub fn split(&mut self, track: usize, index: usize, at: u64) -> Result<()> {
+        let clips = &mut self.tracks.get_mut(track).ok_or("invalid track")?.clips;
+        let left = clips.get_mut(index).ok_or("invalid clip")?;
+        let delta = at
+            .checked_sub(left.start)
+            .filter(|&n| n > 0 && n < left.frames)
+            .ok_or("place the cursor inside the clip")?;
+        let mut right = left.clone();
+        right.start = at;
+        right.offset = right.offset.checked_add(delta).ok_or("offset overflow")?;
+        right.frames -= delta;
+        left.frames = delta;
+        clips.insert(index + 1, right);
+        Ok(())
+    }
+    pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
+        let root = parent(to).canonicalize()?;
+        let mut session = self.clone();
+        for clip in session.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            let full = parent(from).join(&clip.media).canonicalize()?;
+            clip.media = portable_path(&full, &root);
+        }
+        Ok(session)
+    }
+    /// Save the current edits even when the media drive is disconnected.
+    /// Never mark the open document clean or make an implicit media substitution.
+    pub fn save_recovery_copy(&self, from: &Path, to: &Path) -> Result<()> {
+        if !to
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("brotools"))
+            || std::path::absolute(from)? == std::path::absolute(to)?
+        {
+            return Err("choose a new .brotools recovery filename".into());
+        }
+        let root = std::path::absolute(parent(from))?;
+        let dest = std::path::absolute(parent(to))?;
+        let mut copy = self.clone();
+        if root != dest {
+            for c in copy.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+                if c.media.is_relative() {
+                    c.media = root.join(&c.media);
+                }
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(&copy)?;
+        if serde_json::from_slice::<Session>(&encoded)? != copy {
+            return Err("recovery document failed round-trip validation".into());
+        }
+        publish(to, |file| {
+            file.write_all(&encoded)?;
+            Ok(())
+        })
+    }
+
+    /// Only replace an existing versioned document matching the last known revision.
+    pub fn save_revision(
+        &self,
+        path: &Path,
+        previous: &Session,
+        pool: &mut MediaPool,
+    ) -> Result<PathBuf> {
+        if path.symlink_metadata()?.is_symlink() {
+            return Err("use Save As for symbolic links".into());
+        }
+        self.compile(path, pool)?;
+        let bytes = std::fs::read(path)?;
+        if &serde_json::from_slice::<Session>(&bytes)? != previous {
+            return Err("project changed on disk, use Save As".into());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), self)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        temp.as_file().sync_all()?;
+        let mut backup = tempfile::Builder::new()
+            .prefix("brotools-backup-")
+            .suffix(".json")
+            .tempfile_in(parent(path))?;
+        backup.write_all(&bytes)?;
+        backup.as_file().sync_all()?;
+        let (_, saved) = backup.keep()?;
+        if std::fs::read(path)? != bytes {
+            return Err("project changed during save".into());
+        }
+        temp.persist(path)?;
+        Ok(saved)
+    }
+}
+
+#[derive(Default)]
+pub struct History {
+    undo: VecDeque<Session>,
+    redo: Vec<Session>,
+}
+impl History {
+    fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
+        std::iter::once(current)
+            .chain(&self.undo)
+            .chain(&self.redo)
+            .flat_map(|session| &session.tracks)
+            .flat_map(|track| &track.clips)
+            .map(|clip| clip.media.as_path())
+    }
+
+    /// A missing take may still be required by the document or an undo step.
+    pub fn verify_take_path(&self, project: &Path, current: &Session, take: &Path) -> Result<()> {
+        let candidate = parent(take)
+            .canonicalize()?
+            .join(take.file_name().ok_or("missing take name")?);
+        for path in self
+            .media(current)
+            .collect::<std::collections::HashSet<_>>()
+        {
+            let source = parent(project).join(path);
+            if source.file_name() == candidate.file_name()
+                && parent(&source)
+                    .canonicalize()
+                    .is_ok_and(|folder| folder == parent(&candidate))
+            {
+                return Err("take name still referenced by this project or its history, choose another name".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, before: Session) {
+        if self.undo.len() >= 128 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(before);
+        self.redo.clear();
+    }
+    pub fn undo(&mut self, current: &mut Session) -> bool {
+        let Some(doc) = self.undo.pop_back() else {
+            return false;
+        };
+        self.redo.push(std::mem::replace(current, doc));
+        true
+    }
+    pub fn redo(&mut self, current: &mut Session) -> bool {
+        let Some(doc) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push_back(std::mem::replace(current, doc));
+        true
+    }
+}
+
+impl Session {
+    /// One track per file. Keep the absolute BWF reference to align separate imports.
+    pub fn broadcast_stems(project: &Path, paths: &[PathBuf]) -> Result<Self> {
+        let mut doc = Self::stems(project, paths)?;
+        for (track, path) in doc.tracks.iter_mut().zip(paths) {
+            track.clips[0].start = wav::spot_frame(path, doc.sample_rate)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(doc)
+    }
+}
+
+impl Track {
+    /// Remove one whole interval and ripple subsequent audio references left.
+    /// Refuse overlaps because removing shared time would cut a second region.
+    pub fn shuffle_delete(&mut self, index: usize) -> Result<()> {
+        let clip = self.clips.get(index).ok_or("choose an audio clip")?;
+        let start = clip.start;
+        let length = clip.frames;
+        let end = start
+            .checked_add(length)
+            .ok_or("shuffle interval overflow")?;
+        for (i, other) in self.clips.iter().enumerate() {
+            if i != index
+                && other.start < end
+                && other
+                    .start
+                    .checked_add(other.frames)
+                    .ok_or("shuffle event overflow")?
+                    > start
+            {
+                return Err("shuffle delete requires a clip without overlaps".into());
+            }
+        }
+        self.clips.remove(index);
+        for other in &mut self.clips {
+            if other.start >= end {
+                other.start -= length;
+            }
+        }
+        Ok(())
+    }
+}

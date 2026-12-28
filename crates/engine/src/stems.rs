@@ -1,0 +1,125 @@
+//! Consolidate the inputs of the stereo master without printing feeds twice.
+use super::*;
+use std::{fs, ops::Range};
+
+impl Session {
+    /// Offline only. Every WAV has a common origin and length. The caller
+    /// chooses a new destination so failed renders cannot replace user media.
+    pub fn print_stems(
+        &self,
+        project: &Path,
+        destination: &Path,
+        range: Option<Range<u64>>,
+        pool: &mut MediaPool,
+    ) -> Result<PathBuf> {
+        if destination.try_exists()? {
+            return Err("choose a new stem directory".into());
+        }
+        let mut player = self.compile(project, pool)?;
+        let range = range.unwrap_or(0..player.end());
+        if range.is_empty()
+            || range.end > player.end()
+            || range.end - range.start > (u32::MAX as u64 - 128) / 8
+        {
+            return Err("invalid stem range or exceeds RIFF capacity".into());
+        }
+        let direct = player.graph.is_none();
+        if direct {
+            player.graph = routing::Graph::compile(&self.tracks, true)?;
+        }
+        let inputs = player
+            .graph
+            .as_ref()
+            .ok_or("missing routing graph")?
+            .master_inputs()
+            .collect::<Vec<_>>();
+        if inputs.is_empty() {
+            return Err("no master inputs".into());
+        }
+        let stage = tempfile::tempdir_in(parent(destination))?;
+        let root = stage.path();
+        let audio = root.join("Audio");
+        fs::create_dir(&audio)?;
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: self.sample_rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut files = Vec::new();
+        let mut writers = Vec::new();
+        for i in 1..=inputs.len() {
+            let path = audio.join(format!("{i:06}.wav"));
+            writers.push(hound::WavWriter::new(
+                BufWriter::new(File::create_new(&path)?),
+                spec,
+            )?);
+            files.push(path);
+        }
+        let mut scratch = [[0.; 2]; routing::TILE];
+        player.seek(range.start);
+        player.play();
+        while player.position() < range.end {
+            let first = player.position();
+            let count = (range.end - first).min(routing::TILE as u64) as usize;
+            // Exactly one tile per call. The graph retains each strip's input
+            // sum until the next call. Deliberately ignore live monitor solo.
+            player.render(&mut scratch[..count]);
+            let graph = player.graph.as_ref().ok_or("missing stem graph")?;
+            for (writer, &index) in writers.iter_mut().zip(&inputs) {
+                let gain = player.mixer.read(index)[0];
+                let mut curve = automation::Curve::new(&player.curves[index], first);
+                for frame in &graph.buffers[index][..count] {
+                    let scale = curve.sample();
+                    for ch in 0..2 {
+                        let x = if direct {
+                            frame[ch]
+                        } else {
+                            frame[ch] * gain[ch] * scale
+                        };
+                        if !x.is_finite() {
+                            return Err(format!("stem overflow on track {}", index + 1).into());
+                        }
+                        writer.write_sample(x)?;
+                    }
+                }
+            }
+        }
+        for writer in writers {
+            writer.finalize()?;
+        }
+        drop(player);
+        for file in &files {
+            File::options().write(true).open(file)?.sync_all()?;
+        }
+        let path = root.join("Stems.brotools");
+        let mut result = Session::stems(&path, &files)?;
+        for (t, &index) in result.tracks.iter_mut().zip(&inputs) {
+            t.name.clone_from(&self.tracks[index].name);
+            if t.clips[0].frames != range.end - range.start {
+                return Err("short stem render".into());
+            }
+        }
+        result.bind_media(&path)?;
+        let mapping = serde_json::json!({
+            "schema":"brotools.stems/1","start_frame":range.start,"end_exclusive":range.end,
+            "source_track_indices":inputs,"sample_rate":self.sample_rate,
+            "scope":"Stereo master inputs, zero based indices in mix order. Faders, mute, sends and automation printed. Upstream feeds included in their returns."
+        });
+        publish(&root.join("Stems.json"), |f| {
+            serde_json::to_writer_pretty(f, &mapping)?;
+            Ok(())
+        })?;
+        // All sources above are freshly finalized stereo float files, with
+        // checked lengths and finite samples. Avoid decoding a second session.
+        publish(&path, |f| {
+            serde_json::to_writer_pretty(f, &result)?;
+            Ok(())
+        })?;
+        fs::create_dir(destination)?;
+        for name in ["Audio", "Stems.json", "Stems.brotools"] {
+            fs::rename(root.join(name), destination.join(name))?;
+        }
+        Ok(destination.join("Stems.brotools"))
+    }
+}

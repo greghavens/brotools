@@ -1,0 +1,237 @@
+//! Materialize AAF audio into a project-owned directory without following locator paths.
+use super::storage::{Container, Object};
+use brotools_engine::{Result, inspect_wav};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Serialize)]
+pub(super) struct Asset {
+    pub path: PathBuf,
+    pub frames: u64,
+    pub channels: u16,
+    pub bits: u16,
+    pub linked_name: Option<String>,
+    pub mob: String,
+    pub mob_id_le: [u8; 32],
+}
+
+fn linked(
+    file: &mut Container,
+    desc: &Object,
+    root: &Path,
+    origins: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<PathBuf> {
+    let mut names = BTreeMap::<String, BTreeSet<String>>::new();
+    for path in desc.children(file, 0x2f01)? {
+        let loc = Object::read(file, path)?;
+        if loc.kind != 0x32 {
+            continue;
+        }
+        let url = loc.name(0x4001)?;
+        let name = url.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = percent_encoding::percent_decode_str(name).decode_utf8()?;
+        if name.contains(['/', '\\', ':', '\0']) || !name.to_lowercase().ends_with(".wav") {
+            return Err("AAF locator must name a WAV file".into());
+        }
+        names.entry(name.to_lowercase()).or_default().insert(url);
+    }
+    let mut matches = Vec::new();
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        if item.file_type()?.is_file()
+            && let Some(name) = item.file_name().to_str()
+            && names.contains_key(&name.to_lowercase())
+        {
+            matches.push(item.path());
+        }
+    }
+    if matches.len() != 1 {
+        return Err(format!(
+            "missing or ambiguous linked WAV in {} for {names:?}",
+            root.display()
+        )
+        .into());
+    }
+    let selected = matches.remove(0);
+    let key = selected
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid WAV name")?
+        .to_lowercase();
+    let aliases = names.remove(&key).ok_or("missing AAF locator")?;
+    // All mobs resolving to this local file must share at least one origin.
+    let common = origins
+        .entry(key.clone())
+        .or_insert_with(|| aliases.clone());
+    common.retain(|url| aliases.contains(url));
+    if common.is_empty() {
+        return Err(format!("ambiguous original AAF locators for {key}").into());
+    }
+    Ok(selected)
+}
+
+// A WAVE descriptor stores the RIFF header and fmt chunk in its Summary.
+// The RIFF size may describe the full file, not the summary length.
+fn matches_summary(summary: &[u8], spec: hound::WavSpec) -> Result<bool> {
+    if summary.len() < 36 || &summary[..4] != b"RIFF" || &summary[8..16] != b"WAVEfmt " {
+        return Err("expected a RIFF fmt summary in the AAF WAVE descriptor".into());
+    }
+    let size = u32::from_le_bytes(summary[16..20].try_into()?) as usize;
+    if size < 16 || size > summary.len() - 20 {
+        return Err("invalid AAF WAVE format length".into());
+    }
+    let mut format = u16::from_le_bytes(summary[20..22].try_into()?);
+    if format == 0xfffe && size >= 40 {
+        format = u16::from_le_bytes(summary[44..46].try_into()?);
+    }
+    let expected = match spec.sample_format {
+        hound::SampleFormat::Int => 1,
+        hound::SampleFormat::Float => 3,
+    };
+    Ok(format == expected
+        && summary[22..24] == spec.channels.to_le_bytes()
+        && summary[24..28] == spec.sample_rate.to_le_bytes()
+        && summary[34..36] == spec.bits_per_sample.to_le_bytes())
+}
+
+struct Pcm {
+    channels: u16,
+    bits: u16,
+    block: u16,
+    byte_rate: u32,
+}
+
+fn pcm_format(desc: &Object, hz: u32) -> Result<Pcm> {
+    let channels = u16::try_from(desc.number(0x3d07)?)?;
+    let bits = u16::try_from(desc.number(0x3d01)?)?;
+    let block = u16::from_le_bytes(desc.field(0x3d0a)?.try_into()?);
+    let byte_rate = desc.number(0x3d09)?;
+    if !(1..=2).contains(&channels)
+        || !matches!(bits, 16 | 24 | 32)
+        || block != channels * (bits / 8)
+        || desc.rate(0x3d03)? != hz
+        || desc.has(0x3d06)
+        || hz.checked_mul(block.into()) != Some(byte_rate)
+    {
+        return Err("AAF PCM descriptor requires uncompressed 16/24/32-bit mono/stereo samples with matching block alignment and byte rate".into());
+    }
+    Ok(Pcm {
+        channels,
+        bits,
+        block,
+        byte_rate,
+    })
+}
+
+fn pcm_header(out: &mut File, desc: &Object, hz: u32, bytes: u64, pcm: &Pcm) -> Result<()> {
+    let Pcm {
+        channels,
+        bits,
+        block,
+        byte_rate,
+    } = *pcm;
+    if desc.frames(0x3002)?.checked_mul(u64::from(block)) != Some(bytes) {
+        return Err("embedded media length differs from the PCM descriptor".into());
+    }
+    let length = u32::try_from(bytes)?;
+    let riff = length
+        .checked_add(36 + length % 2)
+        .ok_or("embedded audio exceeds RIFF")?;
+    out.write_all(b"RIFF")?;
+    out.write_all(&riff.to_le_bytes())?;
+    out.write_all(b"WAVEfmt ")?;
+    out.write_all(&16u32.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&channels.to_le_bytes())?;
+    out.write_all(&hz.to_le_bytes())?;
+    out.write_all(&byte_rate.to_le_bytes())?;
+    out.write_all(&block.to_le_bytes())?;
+    out.write_all(&bits.to_le_bytes())?;
+    out.write_all(b"data")?;
+    out.write_all(&length.to_le_bytes())?;
+    Ok(())
+}
+
+pub(super) struct Materializer<'a> {
+    pub root: &'a Path,
+    pub media: &'a Path,
+    pub assets: Vec<Asset>,
+    pub origins: BTreeMap<String, BTreeSet<String>>,
+}
+impl Materializer<'_> {
+    pub fn extract(
+        &mut self,
+        file: &mut Container,
+        src: &Object,
+        stream: Option<&PathBuf>,
+        hz: u32,
+    ) -> Result<usize> {
+        let desc = src.child(file, 0x4701)?;
+        if !matches!(desc.kind, 0x48 | 0x2c) || desc.rate(0x3001)? != hz {
+            return Err(format!(
+                "unsupported AAF audio descriptor or rate in {}",
+                src.path.display()
+            )
+            .into());
+        }
+        let pcm = (desc.kind == 0x48)
+            .then(|| pcm_format(&desc, hz))
+            .transpose()?;
+        let index = self.assets.len();
+        let path = PathBuf::from(format!("Audio/{:06}.wav", index + 1));
+        let dest = self.root.join(&path);
+        let mut out = File::create_new(&dest)?;
+        let mut linked_name = None;
+        if let Some(path) = stream {
+            let mut input = file.open_stream(path)?;
+            let size = input.len();
+            if let Some(format) = &pcm {
+                pcm_header(&mut out, &desc, hz, size, format)?;
+            } else {
+                let mut prefix = [0; 4];
+                input.read_exact(&mut prefix)?;
+                if &prefix != b"RIFF" {
+                    return Err("embedded WAVE essence lacks RIFF header".into());
+                }
+                out.write_all(&prefix)?;
+            }
+            io::copy(&mut input, &mut out)?;
+            if desc.kind == 0x48 && size % 2 != 0 {
+                out.write_all(&[0])?;
+            }
+        } else {
+            let source = linked(file, &desc, self.media, &mut self.origins)?;
+            linked_name = source.file_name().map(|n| n.to_string_lossy().into_owned());
+            io::copy(&mut File::open(source)?, &mut out)?;
+        }
+        out.sync_all()?;
+        drop(out);
+        let (spec, frames) = inspect_wav(&dest)?;
+        if spec.sample_rate != hz
+            || frames != desc.frames(0x3002)?
+            || (desc.kind == 0x2c && !matches_summary(desc.field(0x3801)?, spec)?)
+            || pcm.is_some_and(|format| {
+                spec.sample_format != hound::SampleFormat::Int
+                    || spec.channels != format.channels
+                    || spec.bits_per_sample != format.bits
+            })
+        {
+            return Err(format!("AAF media does not match its descriptor: {linked_name:?}").into());
+        }
+        self.assets.push(Asset {
+            path,
+            frames,
+            channels: spec.channels,
+            bits: spec.bits_per_sample,
+            linked_name,
+            mob: src.name(0x4402)?,
+            mob_id_le: src.id(0x4401)?,
+        });
+        Ok(index)
+    }
+}
