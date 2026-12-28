@@ -88,6 +88,27 @@ class Source:
         return float((at + Fraction(tick-last, QUARTER) * 60 / bpm) * self.rate)
 
 
+    def anchor(self, raw):
+        """The sample a fade is attached to. Follows the importer's own double
+        precision steps, because ties and near ties decide which clip it finds."""
+        if not raw & MUSICAL:
+            return raw
+        tick, last = (raw & ~MUSICAL) - ORIGIN, (0, 0.0, 0.5)
+        chosen = None
+        for n, (start, bpm) in enumerate(self.tempo):
+            base, seconds, quarter = last if n else (0, 0.0, 60.0 / float(bpm))
+            if n:
+                seconds += float(start - base) / float(QUARTER) * quarter
+                base = start
+            last = (base, seconds, 60.0 / float(bpm))
+            if chosen is None or base <= tick:
+                chosen = last
+        base, seconds, quarter = chosen or last
+        frame = max((seconds + (float(tick) - float(base)) / float(QUARTER) * quarter) * float(self.rate), 0.0)
+        # Python rounds ties to even. Rust rounds them away from zero.
+        low = math.floor(frame)
+        return low + (frame - low >= 0.5)
+
     def names(self):
         a, _ = self.kids(self.top[0x1004], 0x103A)[0]
         at, out = a + 4, []
@@ -234,12 +255,13 @@ def main(source, folder, recordings):
             for row in s.kids(lists[channel], 0x1050):
                 core = s.kids(row, 0x104F)[0]
                 item = s.u32(core[0]+2)
-                where = s.frame(struct.unpack_from("<Q", s.d, core[0]+7)[0])
+                raw_at = struct.unpack_from("<Q", s.d, core[0]+7)[0]
+                where = s.frame(raw_at)
                 flags = s.d[core[1]:row[1]]
                 if flags[0] == 1 and flags[1] == 0:
                     count["inactive_fades"] += 1
                 elif flags[0] == 1:
-                    ramps.append((where, *fades[item]))
+                    ramps.append((s.anchor(raw_at), *fades[item]))
                 elif clips[item][1]:
                     events.append((where, clips[item], flags[1] == 0))
             assert len(events) == len(native["clips"]), "clip count"
@@ -282,16 +304,14 @@ def main(source, folder, recordings):
             def complete(kind, begins, ends):
                 return {1: begins and ends and len(begins | ends) > 1, 2: ends, 3: begins}[kind]
 
-            for where, kind, before, length in ramps:
-                # Every part of a fade has to agree on one rounded anchor.
-                options = [found(at, kind, before, length) for at in sorted(samples(where))]
-                begins, ends = next((o for o in options if complete(kind, *o)), options[-1])
+            for at, kind, before, length in ramps:
+                begins, ends = found(at, kind, before, length)
                 good = complete(kind, begins, ends)
                 if kind == 1:
-                    crossed.setdefault((where, before), set()).update([*begins.values(), *ends.values()])
+                    crossed.setdefault((at, before), set()).update([*begins.values(), *ends.values()])
                 reported = [w for w in refusals if (w["track"], w["channel"], w["fade"], w["length"])
                             == (s.text(lists[channel][0])[0], side, {1: "cross", 2: "out", 3: "in"}[kind], length)
-                            and abs(w["at"]-where) <= 0.5001]
+                            and w["at"] == at]
                 if reported:
                     refusals.remove(reported[0])
                     assert not begins and not ends, "refused fade partly applied"
