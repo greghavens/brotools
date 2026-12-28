@@ -1,0 +1,6 @@
+schema = 1
+name = "Digidesign 003"
+status = "unverified"
+note = "Choose the console's control port and leave MIDI mode off. On Linux take the one marked direct. On a Mac the desk hears us only while its audio is running."
+protocol = "digi003"
+units = 1
