@@ -46,6 +46,7 @@ impl Take {
         TrackTake {
             track: 0,
             path: self.path.clone(),
+            original: None,
             start: self.start,
             lead: 0,
             span: self.passes.map_or(u64::MAX, Passes::total),
