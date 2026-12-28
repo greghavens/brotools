@@ -330,10 +330,14 @@ impl Clock {
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let [input, output] = &mut *history;
         let window = 2 * u64::from(self.rate);
+        // Before the estimates, so that a loss seen here comes with all that
+        // was counted until then. A later one is left to the next view.
+        let lost = self.lost.load(Acquire);
         self.input.drain(input, window, || u64::MAX);
         self.output.drain(output, window, || self.played());
         read(View {
             clock: self,
+            lost,
             input,
             output,
         })
@@ -423,6 +427,8 @@ impl Clock {
 /// The clock and all that is known of both streams at one moment.
 struct View<'a> {
     clock: &'a Clock,
+    /// When the output failed, as far as the runs tell.
+    lost: u64,
     input: &'a [Run],
     output: &'a [Run],
 }
@@ -484,7 +490,7 @@ impl<'a> View<'a> {
     fn span(&self) -> u64 {
         let clock = self.clock;
         let mut heard = clock.moved.load(Acquire);
-        let lost = clock.lost.load(Acquire);
+        let lost = self.lost;
         if lost != u64::MAX {
             let period = 1e9 / f64::from(clock.rate);
             let run = self.heard(clock.planned.load(Relaxed));
@@ -1041,6 +1047,31 @@ mod tests {
         clock.lose(at(70));
         assert_eq!(clock.span(), 960);
         assert!(clock.cut(1440) && !clock.cut(960));
+    }
+    #[test]
+    fn a_loss_during_a_look_is_left_to_the_next() {
+        let clock = Clock::new(48000, 0, false);
+        clock.plan(30_240);
+        let at = |us| clock.base + Duration::from_micros(us);
+        let ahead = Duration::from_millis(10);
+        clock.captured(0, at(0), Duration::ZERO);
+        for n in 0..64 {
+            let late = if n < 32 { 1000 } else { 0 };
+            clock.playing(480, at(n * 10_000 + late), ahead);
+        }
+        let zero = clock.zero(30_720, at(640_000), nanos(ahead));
+        clock.output.note(30_720, zero);
+        clock.view(|v| {
+            // The block is counted and the output fails after the estimates
+            // were taken in.
+            clock.commit(30_720, 480);
+            clock.lose(at(640_500));
+            assert_eq!(v.span(), u64::MAX);
+        });
+        assert_eq!(clock.span(), 30_264);
+        let lead = clock.lead().unwrap() as u64;
+        assert_eq!(clock.captured_by(30_240), Some(30_240 + lead));
+        assert!(!clock.cut(30_240));
     }
     #[test]
     fn a_block_counts_with_its_timing_or_not_at_all() {
