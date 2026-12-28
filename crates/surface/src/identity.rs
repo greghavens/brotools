@@ -135,7 +135,7 @@ impl Identity {
                 self.bound.insert((*twin).clone(), id);
             }
             free[number - 1].clone()
-        } else if whole && missing == [name] && free.len() == 1 {
+        } else if whole && !first && missing == [name] && free.len() == 1 {
             free[0].clone()
         } else if !first && missing.len() > 1 {
             return Err(format!(
