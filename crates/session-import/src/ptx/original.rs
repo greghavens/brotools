@@ -1,5 +1,5 @@
 //! The Pro Tools file an open session came from, and goes back into.
-use super::{Before, Place, Sources, container, document::Document, local_audio, read};
+use super::{Before, Place, Sources, container, document::Document, exactly, local_audio, read};
 use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,6 +32,26 @@ struct Recording {
     from: PathBuf,
     to: PathBuf,
     sha256: String,
+}
+impl Recording {
+    fn foreign(&self) -> Box<dyn std::error::Error> {
+        let to = self.to.display();
+        format!("{to} is not the recording of this session").into()
+    }
+}
+/// Size, time of the last change and, where there is one, the number of a file.
+type Stamp = (u64, std::time::SystemTime, [i64; 4]);
+fn stamp(path: &Path) -> Result<Stamp> {
+    let about = fs::metadata(path)?;
+    #[cfg(unix)]
+    let number = {
+        use std::os::unix::fs::MetadataExt;
+        let id = [about.dev().cast_signed(), about.ino().cast_signed()];
+        [id[0], id[1], about.ctime(), about.ctime_nsec()]
+    };
+    #[cfg(not(unix))]
+    let number = [0; 4];
+    Ok((about.len(), about.modified()?, number))
 }
 /// A session after its file was written to another place.
 pub struct Moved {
@@ -132,22 +152,45 @@ impl Copies {
         Ok(())
     }
     /// Looks the recordings up the way opening the new file will. Each name has
-    /// to lead to the planned one. Returns where each file went.
-    pub(super) fn confirm(&self, home: &Path) -> Result<Copied> {
+    /// to lead to the planned one. Returns how the files look on disk.
+    fn look(&self, home: &Path) -> Result<Vec<Stamp>> {
         let there = local_audio(home)?;
-        let mut out = Copied::new();
-        for Recording { from, to, sha256 } in &self.files {
-            let name = to.file_name().unwrap_or_default().to_string_lossy();
-            let found = there.get(&name.to_lowercase());
-            if found.map(Vec::as_slice) != Some(std::slice::from_ref(to))
-                || file_sha256(to)? != *sha256
-            {
-                let to = to.display();
-                return Err(format!("{to} is not the recording of this session").into());
+        let look = |r: &Recording| {
+            let name = r.to.file_name().unwrap_or_default().to_string_lossy();
+            let all = there.get(&name.to_lowercase());
+            let found = exactly(all.map_or(&[][..], Vec::as_slice), &name);
+            if found != [&r.to] {
+                return Err(r.foreign());
             }
-            out.insert(from.clone(), (to.clone(), sha256.clone()));
+            stamp(&r.to)
+        };
+        self.files.iter().map(look).collect()
+    }
+    /// Fails if anything changed since these stamps were taken.
+    pub(super) fn unchanged(&self, home: &Path, stamps: &[Stamp]) -> Result<()> {
+        let now = self.look(home)?;
+        let mut pairs = self.files.iter().zip(now.iter().zip(stamps));
+        match pairs.find(|(_, (a, b))| a != b) {
+            Some((file, _)) => Err(file.foreign()),
+            None => Ok(()),
         }
-        Ok(out)
+    }
+    /// Checks the contents of every recording. The stamps are older than that,
+    /// so a change in between shows as well.
+    pub(super) fn confirm(&self, home: &Path) -> Result<Vec<Stamp>> {
+        let stamps = self.look(home)?;
+        for file in &self.files {
+            if file_sha256(&file.to)? != file.sha256 {
+                return Err(file.foreign());
+            }
+        }
+        self.unchanged(home, &stamps)?;
+        Ok(stamps)
+    }
+    /// Where each file goes.
+    fn places(&self) -> Copied {
+        let place = |r: &Recording| (r.from.clone(), (r.to.clone(), r.sha256.clone()));
+        self.files.iter().map(place).collect()
     }
 }
 
@@ -239,7 +282,8 @@ impl Original {
         let mut audio = self.audio.clone();
         if !self.stays(&home) {
             plan.carry_out(&home)?;
-            copies = plan.confirm(&home)?;
+            plan.look(&home)?;
+            copies = plan.places();
             away = Some((folder(&self.project).canonicalize()?, home.clone()));
             for session in [&mut session, &mut reopened, &mut parted] {
                 *session = session.rebase(&self.project, &project)?;
@@ -251,10 +295,17 @@ impl Original {
                 }
             }
             audio = None;
-            // Copying took a while, and so did this.
-            plan.confirm(&home)?;
         }
-        publish(path, |f| Ok(f.write_all(&bytes)?))?;
+        publish(path, |file| {
+            file.write_all(&bytes)?;
+            if away.is_some() {
+                // The file is ready before the last look at the recordings.
+                file.as_file().sync_all()?;
+                let stamps = plan.confirm(&home)?;
+                plan.unchanged(&home, &stamps)?;
+            }
+            Ok(())
+        })?;
         let original = Self {
             path: path.to_owned(),
             raw: self.raw.clone(),
@@ -314,16 +365,18 @@ impl Original {
             if heard.get(&from).is_some_and(|h| *h != sha256) {
                 return Err(format!("{} changed, save again", from.display()).into());
             }
-            let known = there.get(&media.name.to_lowercase());
-            let to = match known.map(Vec::as_slice) {
-                None => target.join(&media.name),
-                Some([one])
-                    if one.file_name() == Some(media.name.as_ref())
-                        && file_sha256(one)? == sha256 =>
-                {
-                    one.clone()
-                }
-                Some(_) => {
+            let all = there.get(&media.name.to_lowercase());
+            let all = all.map_or(&[][..], Vec::as_slice);
+            // Names that differ only in capitals can both be in the session.
+            let listed = |p: &PathBuf| {
+                let mut names = doc.media.iter().map(|m| &m.name);
+                names.any(|n| p.file_name() == Some(n.as_ref()))
+            };
+            let exact = exactly(all, &media.name);
+            let to = match exact.as_slice() {
+                [] if all.iter().all(listed) => target.join(&media.name),
+                [one] if file_sha256(one)? == sha256 => one.to_path_buf(),
+                _ => {
                     let name = &media.name;
                     return Err(format!("another {name} is in {}", home.display()).into());
                 }
