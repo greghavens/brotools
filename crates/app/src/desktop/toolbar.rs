@@ -183,7 +183,7 @@ impl Studio {
             self.cycle.recall(range.filter(|_| !on));
         }
     }
-    fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
+    pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
         let press = ui.interact(place, ui.id().with("counter units"), egui::Sense::click());
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Counter units")

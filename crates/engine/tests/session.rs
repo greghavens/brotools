@@ -2034,3 +2034,58 @@ fn sides_that_differ_stay_apart() -> Result<()> {
     assert_eq!([0, 1].map(|n| parted.tracks[n].balance), [-1., 1.]);
     Ok(())
 }
+#[test]
+fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
+    use brotools_engine::Track;
+    let base = Session {
+        version: 1,
+        locations: vec![],
+        minimum_frames: None,
+        sample_rate: 48_000,
+        tracks: vec![Track::auxiliary("Verb".into())],
+    };
+    let mut history = brotools_engine::History::default();
+    let mut doc = base.clone();
+    let mut states = vec![base];
+    let edits: [fn(&mut Session); 5] = [
+        |d| d.tracks[0].gain = 0.5,
+        |d| d.tracks[0].mute = true,
+        |d| d.tracks[0].name = "Hall".into(),
+        |d| d.tracks.push(Track::auxiliary("Delay".into())),
+        |d| {
+            d.tracks[0].gain = 1.;
+            d.tracks[1].balance = 1.;
+        },
+    ];
+    for edit in edits {
+        history.record(doc.clone());
+        edit(&mut doc);
+        states.push(doc.clone());
+    }
+    let names = |history: &brotools_engine::History, doc: &Session| {
+        let steps = history.steps(doc).into_iter();
+        steps.map(|s| s.name).collect::<Vec<_>>()
+    };
+    let wanted = [
+        "Volume · Verb",
+        "Mute · Verb",
+        "Rename Track · Hall",
+        "New Track",
+        "Several Changes",
+    ];
+    let times: Vec<_> = history.steps(&doc).iter().map(|s| s.at).collect();
+    for to in [2, 5, 0, 4, 1, 3] {
+        assert!(history.go(&mut doc, to));
+        assert_eq!((history.done(), &doc), (to, &states[to]));
+        assert_eq!(names(&history, &doc), wanted);
+        let now: Vec<_> = history.steps(&doc).iter().map(|s| s.at).collect();
+        assert_eq!(now, times);
+    }
+    assert!(!history.go(&mut doc, 3));
+    assert!(history.go(&mut doc, 99));
+    assert_eq!(history.done(), 5);
+    let seen = history.revision();
+    history.clear();
+    assert!(history.revision() != seen && names(&history, &doc).is_empty());
+    Ok(())
+}

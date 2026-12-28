@@ -3,6 +3,7 @@ mod automation;
 mod clipboard;
 mod cycle;
 mod devices;
+mod floats;
 mod icons;
 mod locations;
 mod media;
@@ -185,6 +186,7 @@ struct Studio {
     end: u64,
     selection: Option<(usize, usize)>,
     solo: solo::Solo,
+    floats: floats::Floats,
     zoom: f32,
     scroll: f32,
     peak: f32,
@@ -359,7 +361,10 @@ enum Action {
     DuplicateTake(usize),
     ChooseTake(usize),
     CompTake(usize),
-    Crossfade { batch: bool, linear: bool },
+    Crossfade {
+        batch: bool,
+        linear: bool,
+    },
     Delete,
     ToggleClipMute,
     Copy(bool),
@@ -367,6 +372,8 @@ enum Action {
     Duplicate,
     Move(usize, usize, u64),
     Seek(u64),
+    /// Undo or redo until this many operations are done.
+    Recall(usize),
     ClearRange,
     SeparateRange,
 }
@@ -479,6 +486,22 @@ impl Studio {
             // The strip changed its kind of pan. Prepare again on the next play.
             self.end_playback("Stopped to change the pan");
         }
+    }
+    fn travel(&mut self, done: usize) -> Result<()> {
+        let Some(mut doc) = self.doc.clone() else {
+            return Ok(());
+        };
+        let from = self.history.done();
+        if !self.history.go(&mut doc, done) {
+            return Ok(());
+        }
+        if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
+            self.history.go(&mut doc, from);
+            return Err(err);
+        }
+        let back = self.history.done() < from;
+        self.status = if back { "Undone" } else { "Redone" }.into();
+        Ok(())
     }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         self.commit_pending_mix();
@@ -809,28 +832,17 @@ impl Studio {
                 }
             }
             Action::Undo(redo) => {
-                let Some(mut doc) = self.doc.clone() else {
-                    return Ok(());
-                };
-                let changed = if redo {
-                    self.history.redo(&mut doc)
+                let done = self.history.done();
+                let to = if redo {
+                    Some(done + 1)
                 } else {
-                    self.history.undo(&mut doc)
+                    done.checked_sub(1)
                 };
-                if changed {
-                    if let Err(err) =
-                        self.refresh(doc.clone(), self.path.clone(), self.pool.clone())
-                    {
-                        if redo {
-                            self.history.undo(&mut doc);
-                        } else {
-                            self.history.redo(&mut doc);
-                        }
-                        return Err(err);
-                    }
-                    self.status = if redo { "Redone" } else { "Undone" }.into();
+                if let Some(to) = to {
+                    self.travel(to)?;
                 }
             }
+            Action::Recall(done) => self.travel(done)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
@@ -2235,6 +2247,7 @@ impl eframe::App for Studio {
                     stop |= ui.button("Stop and keep take   [Space]").clicked();
                 });
             });
+            self.floats(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
@@ -2285,6 +2298,8 @@ impl eframe::App for Studio {
         {
             self.action(Action::Play);
         }
+        // No dialog holds the session.
+        let mut free = false;
         if self.confirm_close {
             egui::Modal::new("discard".into()).show(ctx, |ui| {
                 if self.close_cleanup_failed {
@@ -2399,6 +2414,7 @@ impl eframe::App for Studio {
             } else if !files.is_empty() {
                 self.action(Action::Import(files, false));
             }
+            free = true;
             self.shortcuts(ctx);
             self.plugins_window(ctx);
         }
@@ -2439,6 +2455,7 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.poll_recovery(ctx);
+        self.floats(ctx, free);
     }
 }
 
