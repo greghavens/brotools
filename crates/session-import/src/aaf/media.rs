@@ -41,9 +41,14 @@ fn linked(
         names.entry(name.to_lowercase()).or_default().insert(url);
     }
     let mut matches = Vec::new();
-    for item in fs::read_dir(root)? {
-        let item = item?;
-        if item.file_type()?.is_file()
+    let listing = fs::read_dir(root)
+        .map_err(|e| crate::Trouble::Audio(format!("{}: {e}", root.display())))?;
+    for item in listing {
+        let item = item.map_err(|e| crate::source_error(root, e))?;
+        if item
+            .file_type()
+            .map_err(|e| crate::source_error(root, e))?
+            .is_file()
             && let Some(name) = item.file_name().to_str()
             && names.contains_key(&name.to_lowercase())
         {
@@ -51,10 +56,10 @@ fn linked(
         }
     }
     if matches.len() != 1 {
-        return Err(format!(
+        return Err(crate::Trouble::Audio(format!(
             "missing or ambiguous linked WAV in {} for {names:?}",
             root.display()
-        )
+        ))
         .into());
     }
     let selected = matches.remove(0);
@@ -207,7 +212,7 @@ impl Materializer<'_> {
         } else {
             let source = linked(file, &desc, self.media, &mut self.origins)?;
             linked_name = source.file_name().map(|n| n.to_string_lossy().into_owned());
-            io::copy(&mut File::open(source)?, &mut out)?;
+            crate::copy_recording(&source, &mut out)?;
         }
         out.sync_all()?;
         drop(out);
@@ -221,7 +226,12 @@ impl Materializer<'_> {
                     || spec.bits_per_sample != format.bits
             })
         {
-            return Err(format!("AAF media does not match its descriptor: {linked_name:?}").into());
+            let why = format!("AAF media does not match its descriptor: {linked_name:?}");
+            return Err(if linked_name.is_some() {
+                crate::Trouble::Audio(why).into()
+            } else {
+                why.into()
+            });
         }
         self.assets.push(Asset {
             path,
