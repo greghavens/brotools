@@ -10,7 +10,7 @@ pub fn perform(
     scales: &[(u64, u16)],
     room: &mut usize,
 ) -> Result<Vec<Note>> {
-    let given = notes.len();
+    let given = notes;
     let mut notes = notes.to_vec();
     for (place, insert) in inserts.iter().enumerate() {
         if insert.plays() {
@@ -36,7 +36,9 @@ pub fn perform(
         }
         *room -= notes.len().saturating_sub(before);
     }
-    if notes.len() > given && peak(&notes) > TOGETHER {
+    // Crowds that were there before stay as they are. Removed notes hide nothing.
+    let most = peak(&notes);
+    if most > TOGETHER && most > peak(given) {
         return Err("note effects sound too many notes at once".into());
     }
     Ok(notes)
