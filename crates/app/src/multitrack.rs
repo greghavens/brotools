@@ -805,6 +805,9 @@ impl Multitrack {
         let capacity = capacity(rate, width);
         let (sender, mut queue) = RingBuffer::new(capacity);
         let (clock, monitor) = duplex.unzip();
+        if let (Some(clock), Some(p)) = (&clock, passes) {
+            clock.plan(p.total());
+        }
         let shared = Arc::new(Shared::new(armed, rate, passes, clock));
         let capture = Capture::new(armed, channels, shared.clone(), sender, monitor);
         let spools = files.iter().map(|f| f.temp.path().to_owned()).collect();
