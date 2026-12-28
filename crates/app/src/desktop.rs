@@ -3,9 +3,11 @@ mod automation;
 mod clipboard;
 mod cycle;
 mod devices;
+mod icons;
 mod locations;
 mod media;
 mod notes;
+mod plugins;
 mod preflight;
 mod recovery;
 mod routes;
@@ -34,7 +36,8 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1250., 760.])
-            .with_min_inner_size([960., 540.]),
+            .with_min_inner_size([960., 540.])
+            .with_icon(icons::window().unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native(
@@ -61,6 +64,66 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
     .map_err(|e| e.to_string().into())
 }
 
+fn openable() -> Vec<&'static str> {
+    let mut all = vec!["brotools", "json", "mid", "midi", "wav", "bwf"];
+    all.extend(brotools_session_import::FOREIGN);
+    all
+}
+/// Ask only when the session cannot be opened faithfully without an answer.
+fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opened> {
+    use brotools_session_import::Trouble;
+    let mut choices = brotools_session_import::Choices::default();
+    loop {
+        let error = match brotools_session_import::open(path, &choices) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => error,
+        };
+        match error.downcast_ref::<Trouble>() {
+            Some(Trouble::Audio(why)) => {
+                // Title bars are short. Name the first problem, not all of them.
+                let why = why.chars().take(90).collect::<String>();
+                let folder = FileDialog::new()
+                    .set_directory(
+                        choices
+                            .audio
+                            .as_deref()
+                            .or(path.parent())
+                            .unwrap_or(std::path::Path::new(".")),
+                    )
+                    .set_title(format!("Where is the audio? {why}"))
+                    .pick_folder();
+                let Some(folder) = folder else {
+                    return Err(error);
+                };
+                choices.audio = Some(folder);
+            }
+            Some(Trouble::Takes(why)) => {
+                let answer = rfd::MessageDialog::new()
+                    .set_title("Alternate takes unavailable")
+                    .set_description(format!(
+                        "{why}\n\nOpen the main playlists only? Choose No to pick another audio folder."
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNoCancel)
+                    .show();
+                match answer {
+                    rfd::MessageDialogResult::Yes => choices.main_only = true,
+                    rfd::MessageDialogResult::No => {
+                        let Some(folder) = FileDialog::new()
+                            .set_title("Where is the audio?")
+                            .pick_folder()
+                        else {
+                            return Err(error);
+                        };
+                        choices.audio = Some(folder);
+                    }
+                    _ => return Err(error),
+                }
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
 type WaveTile = Arc<Vec<[f32; 2]>>;
 #[derive(Default)]
 struct Studio {
@@ -83,6 +146,10 @@ struct Studio {
     gain_editor: Option<automation::GainEditor>,
     doc: Option<Session>,
     saved: Option<Session>,
+    /// Opened from another format and never saved as a Brotools project.
+    unsaved: bool,
+    left_out: Vec<String>,
+    left_out_open: bool,
     path: PathBuf,
     history: History,
     pool: MediaPool,
@@ -107,6 +174,7 @@ struct Studio {
     drag: Option<(usize, usize, u64, f32)>,
     inspector: Option<ClipEdit>,
     mix_before: Option<Session>,
+    rack: Option<plugins::Rack>,
 }
 struct ClipEdit {
     original_bounds: (u64, u64),
@@ -381,19 +449,34 @@ impl Studio {
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
+                if ["wav", "bwf"]
+                    .iter()
+                    .any(|w| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(w)))
+                {
+                    return self.run(Action::Import(vec![p], false));
+                }
                 if self.dirty() {
                     return Err("save changes before opening another project".into());
                 }
-                if p.extension().is_some_and(|s| {
-                    ["aaf", "txt", "ptbridge", "ptx", "aif", "aiff", "aifc"]
-                        .iter()
-                        .any(|ext| s.eq_ignore_ascii_case(ext))
-                }) {
-                    return self.migrate_export(p, false, false);
-                }
                 let snapshot = recovery::is_snapshot(&p);
-                let doc = Session::load(&p)?;
-                self.refresh(doc, p, MediaPool::default())?;
+                let foreign = brotools_session_import::is_foreign(&p);
+                let mut unsaved = false;
+                let mut note = String::new();
+                let mut left_out = Vec::new();
+                if foreign {
+                    let opened = open_foreign(&p)?;
+                    unsaved = !opened.saved;
+                    note = opened.note;
+                    left_out = opened.left_out;
+                    self.refresh(opened.session, opened.project, MediaPool::default())?;
+                } else {
+                    let doc = Session::load(&p)?;
+                    self.refresh(doc, p.clone(), MediaPool::default())?;
+                }
+                self.unsaved = unsaved;
+                // Tempo rounding alone does not warrant an interruption.
+                self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
+                self.left_out = left_out;
                 self.clipboard = None;
                 self.cycle = cycle::Cycle::default();
                 self.cycle.resize(self.end);
@@ -408,11 +491,15 @@ impl Studio {
                 self.zoom = 1.;
                 self.scroll = 0.;
                 self.status = if snapshot {
-                    "Autosave opened · Save As to keep recovered edits"
+                    "Autosave opened · Save As to keep recovered edits".into()
+                } else if foreign {
+                    format!(
+                        "Opened {} · {note}",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    )
                 } else {
-                    "Project loaded"
-                }
-                .into();
+                    "Project loaded".into()
+                };
             }
             Action::Import(files, spot) => {
                 if files.is_empty() {
@@ -460,15 +547,26 @@ impl Studio {
             }
             Action::Save(copy) => {
                 let Some(doc) = &self.doc else { return Ok(()) };
-                if !copy && let Some(old) = &self.saved {
+                if !copy
+                    && !self.unsaved
+                    && let Some(old) = &self.saved
+                {
                     let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
                     self.status = format!("Saved · Previous version in {}", backup.display());
                 } else {
-                    let Some(mut path) = FileDialog::new()
-                        .add_filter("Brotools session", &["brotools", "json"])
-                        .set_file_name("Session.brotools")
-                        .save_file()
-                    else {
+                    let mut dialog =
+                        FileDialog::new().add_filter("Brotools session", &["brotools", "json"]);
+                    if self.unsaved
+                        && let (Some(folder), Some(name)) =
+                            (self.path.parent(), self.path.file_name())
+                    {
+                        dialog = dialog
+                            .set_directory(folder)
+                            .set_file_name(name.to_string_lossy());
+                    } else {
+                        dialog = dialog.set_file_name("Session.brotools");
+                    }
+                    let Some(mut path) = dialog.save_file() else {
                         return Ok(());
                     };
                     if path.extension().is_none() {
@@ -489,6 +587,7 @@ impl Studio {
                         "Saved new project · Undo history reset for new media paths".into();
                 }
                 self.saved = self.doc.clone();
+                self.unsaved = false;
                 self.recovery.clean();
             }
             Action::RecoveryCopy => {
@@ -912,78 +1011,9 @@ impl Studio {
         self.status = format!("Recorded {} {}", take.path.display(), take.notices);
         Ok(())
     }
-    fn migrate(&mut self, takes: bool, strict: bool) -> Result<()> {
-        if self.dirty() {
-            return Err("save changes before migrating another session".into());
-        }
-        let formats: &[&str] = if takes || strict {
-            &["ptx", "ptbridge"]
-        } else {
-            &[
-                "ptx", "ptbridge", "aaf", "txt", "mid", "midi", "aif", "aiff", "aifc",
-            ]
-        };
-        let Some(info) = FileDialog::new()
-            .set_title(if strict {
-                "Select a PTSL transfer with original recording hashes"
-            } else if takes {
-                "Import main playlists and muted alternate takes"
-            } else {
-                "Import a PTX with companion, PTSL snapshot, MIDI, AIFF, AAF or session text"
-            })
-            .add_filter("Audio session exports", formats)
-            .pick_file()
-        else {
-            return Ok(());
-        };
-        self.migrate_export(info, takes, strict)
-    }
-    fn migrate_export(&mut self, info: PathBuf, takes: bool, strict: bool) -> Result<()> {
-        let media =
-            if brotools_session_import::is_midi(&info) || brotools_session_import::is_aiff(&info) {
-                PathBuf::new()
-            } else {
-                let Some(media) = FileDialog::new()
-                    .set_directory(info.parent().unwrap_or_else(|| std::path::Path::new(".")))
-                    .set_title("Select WAV folder or AAF folder for embedded audio")
-                    .pick_folder()
-                else {
-                    return Ok(());
-                };
-                media
-            };
-        let Some(parent) = FileDialog::new()
-            .set_title("Choose destination parent for a new Brotools folder")
-            .pick_folder()
-        else {
-            return Ok(());
-        };
-        let destination = parent.join(format!(
-            "{} - Brotools",
-            info.file_stem().unwrap_or_default().to_string_lossy()
-        ));
-        let importer = if strict {
-            brotools_session_import::migrate_verified
-        } else {
-            brotools_session_import::migrate_with_options
-        };
-        let path = importer(&info, &media, &destination, takes)?;
-        self.run(Action::Open(path))?;
-        self.status = format!(
-            "Check import limitations · {}",
-            destination.join("Import.json").display()
-        );
-        Ok(())
-    }
     fn open(&mut self) {
         if let Some(p) = FileDialog::new()
-            .add_filter("Brotools session", &["brotools", "json"])
-            .add_filter(
-                "Audio session exports",
-                &[
-                    "ptx", "ptbridge", "aaf", "txt", "mid", "midi", "aif", "aiff", "aifc",
-                ],
-            )
+            .add_filter("Sessions", &openable())
             .pick_file()
         {
             self.action(Action::Open(p));
@@ -1006,27 +1036,25 @@ impl Studio {
         ui.horizontal(|ui| {
             ui.label(RichText::new("BROTOOLS").size(19.).strong().color(ACCENT));
             ui.separator();
-            if ui.button("Open").clicked() {
+            if ui.add(icons::button(ui, "open", "Open", None)).clicked() {
                 self.open();
             }
-            if ui
-                .button("Migrate")
-                .on_hover_text("PTX with companion, PTSL snapshot, MIDI, AIFF, AAF or session text")
-                .clicked()
-                && let Err(e) = self.migrate(false, false)
-            {
-                self.status = format!("Error · {e}");
-            }
             self.midi_menu(ui);
-            if ui.button("Audio I/O").clicked() {
+            if ui
+                .add(icons::button(ui, "audio-io", "Audio I/O", None))
+                .clicked()
+            {
                 self.setup_open = true;
                 self.io.scan();
             }
-            if ui.button("+  Import WAV").clicked() {
+            if ui
+                .add(icons::button(ui, "import", "Import WAV", None))
+                .clicked()
+            {
                 self.import(false);
             }
             if ui
-                .button("Spot BWF")
+                .add(icons::button(ui, "waveform", "Spot BWF", None))
                 .on_hover_text(
                     "Place complete files at their embedded time of day, including leading silence",
                 )
@@ -1036,21 +1064,27 @@ impl Studio {
             }
             self.media_menu(ui);
             if ui
-                .add_enabled(self.doc.is_some(), egui::Button::new("Routing"))
+                .add_enabled(
+                    self.doc.is_some(),
+                    icons::button(ui, "routing", "Routing", None),
+                )
                 .on_hover_text("R · Outputs, auxiliaries and sends")
                 .clicked()
             {
                 self.open_routes();
             }
             ui.add_enabled_ui(self.doc.is_some(), |ui| {
-                if ui.button("Save").clicked() {
+                if ui.add(icons::button(ui, "save", "Save", None)).clicked() {
                     self.action(Action::Save(false));
                 }
-                if ui.button("Save as").clicked() {
+                if ui
+                    .add(icons::button(ui, "save-as", "Save as", None))
+                    .clicked()
+                {
                     self.action(Action::Save(true));
                 }
                 if ui
-                    .button("Bounce WAV")
+                    .add(icons::button(ui, "bounce", "Bounce WAV", None))
                     .on_hover_text("Full mix · Solo is monitor only")
                     .clicked()
                 {
@@ -1067,15 +1101,28 @@ impl Studio {
                     .unwrap_or("Session")
             };
             ui.label(
-                RichText::new(format!("{}{}", name, if self.dirty() { "  *" } else { "" }))
-                    .strong(),
+                RichText::new(format!(
+                    "{name}{}{}",
+                    if self.unsaved {
+                        " · not saved yet"
+                    } else {
+                        ""
+                    },
+                    if self.dirty() { "  *" } else { "" }
+                ))
+                .strong(),
             );
         });
         ui.separator();
         ui.horizontal(|ui| {
             let playing = self.playback.is_some();
             if ui
-                .button(RichText::new("Record").color(C::LIGHT_RED))
+                .add(icons::button(
+                    ui,
+                    "record",
+                    RichText::new("Record").color(C::LIGHT_RED),
+                    Some(C::LIGHT_RED),
+                ))
                 .on_hover_text("Record a new take at cursor · selected input · playback stops")
                 .clicked()
                 && let Err(e) = self.begin_take(None)
@@ -1084,10 +1131,13 @@ impl Studio {
             }
             if ui
                 .add(
-                    egui::Button::new(
+                    icons::button(
+                        ui,
+                        if playing { "pause" } else { "play" },
                         RichText::new(if playing { "Pause" } else { "Play" })
                             .color(BG)
                             .strong(),
+                        Some(BG),
                     )
                     .fill(ACCENT)
                     .min_size(vec2(70., 32.)),
@@ -1097,7 +1147,11 @@ impl Studio {
             {
                 self.action(Action::Play);
             }
-            if ui.button("Stop").on_hover_text("Home").clicked() {
+            if ui
+                .add(icons::button(ui, "stop", "Stop", None))
+                .on_hover_text("Home")
+                .clicked()
+            {
                 self.action(Action::Stop);
             }
             self.cycle.controls(ui, self.end, self.cursor, playing);
@@ -1166,7 +1220,10 @@ impl Studio {
                 },
             );
             if ui
-                .add_enabled(self.doc.is_some(), egui::Button::new("Cues"))
+                .add_enabled(
+                    self.doc.is_some(),
+                    icons::button(ui, "marker", "Cues", None),
+                )
                 .on_hover_text("M · drop a marker   L · memory locations")
                 .clicked()
             {
@@ -1179,14 +1236,14 @@ impl Studio {
                     .color(ACCENT),
             );
             ui.separator();
-            if ui.button("Undo").clicked() {
+            if ui.add(icons::button(ui, "undo", "Undo", None)).clicked() {
                 self.action(Action::Undo(false));
             }
-            if ui.button("Redo").clicked() {
+            if ui.add(icons::button(ui, "redo", "Redo", None)).clicked() {
                 self.action(Action::Undo(true));
             }
             if ui
-                .button("Split")
+                .add(icons::button(ui, "split", "Split", None))
                 .on_hover_text("B · split at cursor")
                 .clicked()
             {
@@ -1249,9 +1306,11 @@ impl Studio {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Start a session").size(32.).strong());
                 ui.label(
-                    RichText::new("Drop WAV or MIDI files here, or open a saved session.")
-                        .size(16.)
-                        .color(DIM),
+                    RichText::new(
+                        "Drop WAV or MIDI files here, or open a Brotools or Pro Tools session.",
+                    )
+                    .size(16.)
+                    .color(DIM),
                 );
                 ui.add_space(12.);
                 if ui
@@ -1380,6 +1439,7 @@ impl Studio {
             action = Some(Action::Seek(pointer_frame(pos.x)));
         }
         let mut previous = None;
+        let mut rack = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1427,6 +1487,7 @@ impl Studio {
                     controls.set_clip_rect(header.intersect(ui.clip_rect()));
                     controls.spacing_mut().button_padding = vec2(6., 3.);
                     controls.spacing_mut().slider_width = 110.;
+                    controls.spacing_mut().item_spacing.y = 3.;
                     let t = &doc.tracks[i];
                     let mut gain = t.gain;
                     let mut bal = t.balance;
@@ -1530,6 +1591,13 @@ impl Studio {
                         {
                             self.gain_editor =
                                 Some(automation::GainEditor::new(i, &track.gain_points));
+                        }
+                        let label = match track.inserts.len() {
+                            0 => "Plug-ins".to_owned(),
+                            n => format!("Plug-ins {n}"),
+                        };
+                        if ui.button(label).on_hover_text("Track inserts").clicked() {
+                            rack = Some(i);
                         }
                     });
                     if let Some(m) = &track.midi {
@@ -1758,6 +1826,9 @@ impl Studio {
                     );
                 }
             });
+        if let Some(track) = rack {
+            self.open_rack(track);
+        }
         if let Some(before) = previous {
             self.mix_before = Some(before);
         }
@@ -1916,6 +1987,8 @@ impl eframe::App for Studio {
             });
         } else if self.scan.as_ref().is_some_and(|scan| !scan.dismissed) {
             self.scan_window(ctx);
+        } else if self.left_out_open {
+            self.left_out_window(ctx);
         } else if self.preflight.is_some() {
             self.preflight_window(ctx);
         } else if self.locations.is_some() {
@@ -1984,12 +2057,8 @@ impl eframe::App for Studio {
             });
             if files.len() == 1
                 && files[0].extension().is_some_and(|s| {
-                    [
-                        "json", "brotools", "ptx", "ptf", "ptbridge", "aaf", "txt", "mid", "midi",
-                        "aif", "aiff", "aifc",
-                    ]
-                    .iter()
-                    .any(|ext| s.eq_ignore_ascii_case(ext))
+                    s.eq_ignore_ascii_case("ptf")
+                        || openable().iter().any(|ext| s.eq_ignore_ascii_case(ext))
                 })
             {
                 self.action(Action::Open(files[0].clone()));
@@ -1997,6 +2066,7 @@ impl eframe::App for Studio {
                 self.action(Action::Import(files, false));
             }
             self.shortcuts(ctx);
+            self.plugins_window(ctx);
         }
         self.zoom = self.zoom.max(1.);
         egui::TopBottomPanel::top("transport")
