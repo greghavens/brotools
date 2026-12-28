@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Track,
-    automation::{Curve, Lane, Trim},
+    automation::{Curve, Lane, Lanes, Trim},
     pan::place,
     plugins::{self, Controls, MAX_TAIL, Pad, Plan, Rack},
 };
@@ -194,6 +194,7 @@ impl Graph {
         }
         let mut incoming = vec![0usize; tracks.len()];
         let mut nodes = Vec::with_capacity(tracks.len());
+        let mut lanes = Lanes::default();
         for t in tracks {
             let mut edges = Vec::new();
             let find = |name: &String| {
@@ -211,8 +212,8 @@ impl Graph {
                     gain: send.gain,
                     pre: send.pre_fader,
                     place: send.pan.map(Pan::spread),
-                    level: Lane::gain(&send.gain_points),
-                    path: Lane::pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
+                    level: lanes.gain(&send.gain_points)?,
+                    path: lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
                     ..Edge::new(find(&send.bus)?)
                 });
             }
@@ -224,7 +225,7 @@ impl Graph {
                 placed: t.pan.is_some(),
                 entry: Pad::new(0),
                 level: Pad::new(0),
-                path: Lane::pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?,
+                path: lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?,
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 edges,
             });
