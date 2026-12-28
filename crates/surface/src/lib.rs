@@ -19,7 +19,6 @@ mod model;
 mod osc;
 mod profile;
 mod surface;
-pub mod taper;
 mod udp;
 mod wire;
 
