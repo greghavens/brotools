@@ -152,15 +152,14 @@ impl Editor {
                     {
                         t.balance = 0.;
                         t.pan = own.then_some(WIDE);
+                        t.pan_points = Default::default();
                     }
                     if let Some(name) = possible().next()
                         && ui.button("+ Send").clicked()
                     {
                         t.routing.sends.push(BusSend {
                             bus: name.clone(),
-                            gain: 0.,
-                            pre_fader: false,
-                            pan: None,
+                            ..Default::default()
                         });
                     }
                     if t.routing.auxiliary && ui.button("Remove").clicked() {
@@ -196,9 +195,20 @@ impl Editor {
                             .changed()
                         {
                             send.pan = own.then_some(place);
+                            send.pan_points = Default::default();
                         }
                         if let Some(pan) = &mut send.pan {
-                            pan_dials(ui, pan);
+                            pan_dials(ui, pan, !send.pan_points.is_empty());
+                        }
+                        let moving = !send.gain_points.is_empty() || !send.pan_points.is_empty();
+                        if moving
+                            && ui
+                                .button("Clear moves")
+                                .on_hover_text("Removes the automation of this send")
+                                .clicked()
+                        {
+                            send.gain_points = Default::default();
+                            send.pan_points = Default::default();
                         }
                         if ui.button("Remove").clicked() {
                             drop_send = Some(index);
