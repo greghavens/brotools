@@ -171,6 +171,10 @@ impl Studio {
     }
 }
 impl Window {
+    /// The dialog for names is open.
+    pub fn asks(&self) -> bool {
+        self.draft.is_some()
+    }
     fn usable(&self) -> bool {
         self.ready && self.error.is_empty()
     }
