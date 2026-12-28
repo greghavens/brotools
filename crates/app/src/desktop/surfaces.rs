@@ -443,6 +443,9 @@ impl Studio {
                     StripKey::Solo if self.solo.has(i) != on => {
                         self.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
                     }
+                    StripKey::Arm if self.arm.has(i) != on => {
+                        self.arm(i, arm::Press::Record(arm::Reach::One));
+                    }
                     _ => {}
                 }
             }
@@ -515,7 +518,8 @@ impl Studio {
                     self.answer(i, tracks::Ask::Rack(0));
                 }
             }
-            StripKey::Arm | StripKey::Auto => {}
+            StripKey::Arm => self.arm(i, arm::Press::Record(arm::Reach::One)),
+            StripKey::Auto => {}
         }
     }
     fn button(&mut self, button: Button) {
@@ -573,7 +577,7 @@ impl Studio {
             self.action(action);
         }
     }
-    fn shown(&self) -> State {
+    pub(super) fn shown(&self) -> State {
         let mut state = State {
             assignment: "PN".into(),
             ..State::default()
@@ -640,7 +644,7 @@ impl Studio {
                     },
                     mute: t.mute,
                     solo: self.solo.has(i),
-                    arm: false,
+                    arm: self.arm.has(i),
                     select: picked == Some(i),
                     peak: bars.map(|level| 20. * level.log10()),
                     clip: meter.clipped,
