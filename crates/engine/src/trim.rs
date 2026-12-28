@@ -141,15 +141,17 @@ impl Session {
                 }
                 count += gone.len();
                 for &t in &lane {
-                    let clips = &mut doc.tracks[t].clips;
                     for (&a, rest) in &merges {
                         // Locks agree, or the clips would not mend.
-                        clips[a].editable()?;
+                        doc.tracks[t].clips[a].editable()?;
                         for &b in rest {
+                            let clips = &mut doc.tracks[t].clips;
                             clips[a].frames = clips[b].end() - clips[a].start;
-                            groups::rejoin(clips, a, b)?;
+                            let (home, next) = (clips[a].clone(), clips[b].clone());
+                            groups::rejoin(&mut doc.tracks, &home, &next)?;
                         }
                     }
+                    let clips = &mut doc.tracks[t].clips;
                     let mut c = 0;
                     clips.retain(|_| {
                         c += 1;
