@@ -1,6 +1,7 @@
 //! Control-side document preparation and deterministic stereo rendering.
 mod assets;
 pub use assets::file_sha256;
+pub mod audiosuite;
 mod automation;
 pub use automation::{GainPoint, PanPoint};
 mod crossfade;
