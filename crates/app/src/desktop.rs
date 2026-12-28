@@ -531,6 +531,7 @@ impl Studio {
             self.history.go(&mut doc, from);
             return Err(err);
         }
+        self.editing.lose();
         self.solo = solo;
         self.surfaces.ids = ids;
         self.surfaces.wide.clear();
@@ -541,6 +542,7 @@ impl Studio {
         Ok(())
     }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+        let steady = std::mem::take(&mut self.editing.steady);
         self.commit_pending_mix();
         // The plug-in window stays only while it still shows the same track.
         let name = |d: &Session, i: usize| Some((d.tracks.len(), d.tracks.get(i)?.name.clone()));
@@ -571,7 +573,7 @@ impl Studio {
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
             self.editing.forget();
         } else if let Some(old) = &self.doc {
-            self.editing.follow(old, &doc);
+            self.editing.follow(old, &doc, steady);
         }
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
@@ -1080,6 +1082,7 @@ impl Studio {
                     }
                 }
                 let previous = self.doc.clone().unwrap();
+                self.editing.steady = matches!(edit, Action::Edit(_));
                 self.refresh(next, self.path.clone(), self.pool.clone())?;
                 self.history.record(previous);
                 self.status = "Timeline edited · Source audio unchanged".into();
