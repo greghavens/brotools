@@ -3,6 +3,7 @@
 use super::{
     Clock, Placed,
     clips::{self, Heard},
+    desk::level,
     document,
     mixer::{Feed, Mixer, Strip},
     tree::{Document, Node},
@@ -63,10 +64,8 @@ fn tenths(gain: f32) -> Option<i32> {
     if gain == 0. {
         return Some(SILENT);
     }
-    // Single precision puts the loudest level a hair above itself.
-    let exact = 200. * f64::from(gain).log10();
-    let at = exact.round();
-    (at > f64::from(SILENT) && exact <= f64::from(LOUDEST) + 0.001).then_some(at as i32)
+    let at = (200. * f64::from(gain).log10()).round();
+    (at > f64::from(SILENT) && gain <= level(LOUDEST)).then_some(at as i32)
 }
 fn hundredths(at: f32) -> i32 {
     (at * 100.).round() as i32
