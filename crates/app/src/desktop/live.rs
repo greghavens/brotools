@@ -2,6 +2,7 @@
 //! rebuild the session until the take has its place in it.
 use super::*;
 use brotools_engine::{Clip, Track};
+use listen::Listen;
 use multitrack::{Armed, Gains, Inputs, Multitrack, TrackTake};
 use record::Passes;
 use std::{collections::BTreeSet, ops::Range};
@@ -22,6 +23,8 @@ struct Lane {
     /// Loudest samples of each column.
     loud: Vec<[f32; 2]>,
 }
+/// Opens the armed inputs and, next to them, those that are only heard.
+type Asked<'a> = (&'a [Armed], &'a [Listen]);
 /// Clips for one track, or why there are none.
 type Placed = (TrackTake, std::result::Result<Vec<Clip>, String>);
 type Written = (Vec<Placed>, Vec<(usize, String)>);
@@ -31,6 +34,8 @@ pub(super) struct Live {
     /// Must outlive the take, so nothing else may end it.
     ctrl: Arc<Control>,
     lanes: Vec<Lane>,
+    /// Tracks that are not recorded, but may be heard.
+    also: Vec<Listen>,
     pub start: u64,
     at: u64,
     rate: u32,
@@ -61,8 +66,10 @@ impl Live {
                 peaks[1] = peaks[0];
             }
             let gains = heard(track, lane.stereo, solo.hides(lane.track, track));
-            take.monitor(n, gains);
-            meters.feed(lane.track, [peaks, take.heard(n)]);
+            if let Some(levels) = take.levels() {
+                levels.set(n, gains);
+                meters.feed(lane.track, [peaks, levels.take(n)[1]]);
+            }
             let last = lane.loud.last().copied().unwrap_or_default();
             // A late frame leaves no hole in the picture.
             while (lane.loud.len() as u64) < column {
@@ -71,6 +78,23 @@ impl Live {
             match lane.loud.get_mut(column as usize) {
                 Some(kept) => *kept = [0, 1].map(|s| kept[s].max(peaks[s])),
                 None => lane.loud.push(peaks),
+            }
+        }
+    }
+    /// Tracks in Input Only hear their inputs, recorded or not.
+    fn hear(&self, meters: &mut mix::Meters, doc: &Session, solo: &solo::Solo, arm: &arm::Arm) {
+        let levels = self.take.as_ref().and_then(Multitrack::levels);
+        let Some(levels) = levels else { return };
+        for (n, listen) in (self.lanes.len()..).zip(&self.also) {
+            let Some(track) = doc.tracks.get(listen.track) else {
+                continue;
+            };
+            let on = arm.only().contains(&listen.track);
+            let gains = heard(track, hear::stereo(listen), solo.hides(listen.track, track));
+            levels.set(n, if on { gains } else { Gains::default() });
+            let peaks = levels.take(n);
+            if on {
+                meters.feed(listen.track, peaks);
             }
         }
     }
@@ -116,7 +140,7 @@ impl Live {
 
 /// The way from the inputs to the outputs behind the fader, as far as
 /// monitoring without the strip's plug-ins can follow it.
-fn heard(track: &Track, stereo: bool, hidden: bool) -> Gains {
+pub(super) fn heard(track: &Track, stereo: bool, hidden: bool) -> Gains {
     if track.mute || hidden || !track.gain.is_finite() {
         return Gains::default();
     }
@@ -242,7 +266,7 @@ impl Studio {
             self.io.block,
             self.io.output_pick,
         );
-        self.record_with(|armed, player, start, passes| {
+        self.record_with(|(armed, also), player, start, passes| {
             let setup = audio_io::Setup {
                 input: setup.0,
                 output: setup.1,
@@ -250,14 +274,14 @@ impl Studio {
                 output_pick: setup.3,
                 ..Default::default()
             };
-            let (take, playback) = Multitrack::overdub(armed, player, start, &setup, passes)?;
+            let (take, playback) = Multitrack::overdub(armed, also, player, start, &setup, passes)?;
             let ctrl = playback.ctrl.clone();
             Ok((take, Some(playback), ctrl))
         })
     }
     fn record_with(
         &mut self,
-        open: impl FnOnce(&[Armed], Player, u64, Option<Passes>) -> Result<Opened>,
+        open: impl FnOnce(Asked, Player, u64, Option<Passes>) -> Result<Opened>,
     ) -> Result<()> {
         self.tape.ready = false;
         if self.recording.is_some() || self.tape.live.is_some() {
@@ -282,8 +306,11 @@ impl Studio {
         let rest = backing(&doc, &tracks, start..end)?;
         self.end_playback("Stopped");
         self.retiring = None;
+        self.ears.close();
+        let mut also = hear::all(&doc);
+        also.retain(|l| !tracks.contains(&l.track));
         let player = self.player(&rest)?;
-        let (take, playback, ctrl) = open(&armed, player, start, passes)?;
+        let (take, playback, ctrl) = open((&armed, &also), player, start, passes)?;
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
             stereo: matches!(a.inputs, Inputs::Stereo(..)),
@@ -293,6 +320,7 @@ impl Studio {
             take: Some(take),
             ctrl,
             lanes: lanes.collect(),
+            also,
             start,
             at: start,
             rate: doc.sample_rate,
@@ -382,6 +410,7 @@ impl Studio {
         };
         ctx.request_repaint_after(Duration::from_millis(16));
         live.follow(&mut self.meters, doc, &self.solo);
+        live.hear(&mut self.meters, doc, &self.solo, &self.arm);
         self.cursor = live.at;
         if self.cursor >= self.end {
             // Room ahead of the take, so that the picture rarely changes scale.
@@ -465,11 +494,17 @@ impl Studio {
         }
         trouble.extend(lost.iter().map(|take| match take.recover() {
             Ok(path) => format!("Open {}", path.display()),
-            Err(e) => format!(
-                "{e}. Audio kept at {}, recorded from {}",
-                take.path.display(),
-                clock(take.start, take.rate)
-            ),
+            Err(e) => {
+                let at = take.placements(u64::MAX).first().copied();
+                let at = at.map_or(String::new(), |at| {
+                    let (from, to) = (at.offset, at.start);
+                    format!(
+                        ". Its frame {from} belongs at frame {to}, {}",
+                        clock(to, take.rate)
+                    )
+                });
+                format!("{e}. Audio kept at {}{at}", take.path.display())
+            }
         }));
         let mut notes = Vec::new();
         for take in &kept {
