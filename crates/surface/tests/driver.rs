@@ -173,3 +173,19 @@ fn one_lost_unit_leaves_the_others_working() {
     let wrong = Driver::new(Desk(vec![]), &profile("hui", 2), vec![Pair::default()]);
     assert!(wrong.is_err());
 }
+
+#[test]
+fn a_new_driver_gives_a_002_time_to_fall_asleep() {
+    let (devices, mut driver) = desk("digi002", 1);
+    let opened = |at: u64, driver: &mut Driver<Desk>| {
+        driver.poll(ms(at));
+        devices[0].lock().unwrap().opened
+    };
+    // An earlier one may have closed the port a moment ago.
+    assert_eq!(opened(60_000, &mut driver), 0);
+    assert_eq!(opened(69_999, &mut driver), 0);
+    assert_eq!(opened(70_000, &mut driver), 1);
+    driver.reconnect(0, ms(80_000));
+    assert_eq!(opened(89_999, &mut driver), 1);
+    assert_eq!(opened(90_000, &mut driver), 2);
+}
