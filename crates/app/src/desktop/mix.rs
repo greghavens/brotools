@@ -230,6 +230,7 @@ impl Studio {
             Ask::Pick => self.pick(i),
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
+            Ask::Another(slot) => self.rack.beside(i, slot),
             Ask::Routes => self.open_routes(),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {
