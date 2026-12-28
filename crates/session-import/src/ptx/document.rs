@@ -138,6 +138,12 @@ impl Document {
         if !(8_000..=768_000).contains(&rate) {
             return Err(format!("implausible session rate {rate}").into());
         }
+        // Inserts point into the plug-in table, so a damaged one costs the mixer
+        // and never the edits.
+        let (plugins, mixer) = match rows(&c, 0x1018, 0x1017, plugin) {
+            Ok(list) => (list, Mixer::decode(&c).map_err(|e| e.to_string())),
+            Err(e) => (vec![], Err(e.to_string())),
+        };
         let doc = Self {
             rate,
             media: media(&c)?,
@@ -150,8 +156,8 @@ impl Document {
             notes: notes(&c)?,
             tempos: tempos(&c)?,
             markers: markers(&c)?,
-            plugins: rows(&c, 0x1018, 0x1017, plugin)?,
-            mixer: Mixer::decode(&c).map_err(|e| e.to_string()),
+            plugins,
+            mixer,
         };
         doc.check()?;
         Ok(doc)
