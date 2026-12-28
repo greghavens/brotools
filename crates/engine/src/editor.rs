@@ -275,8 +275,10 @@ impl MediaPool {
 
 impl Session {
     pub fn split(&mut self, track: usize, index: usize, at: u64) -> Result<()> {
-        let clips = &mut self.tracks.get_mut(track).ok_or("invalid track")?.clips;
+        let track = self.tracks.get_mut(track).ok_or("invalid track")?;
+        let mut clips = track.clips.clone();
         let left = clips.get_mut(index).ok_or("invalid clip")?;
+        left.editable()?;
         let delta = at
             .checked_sub(left.start)
             .filter(|&n| n > 0 && n < left.frames)
@@ -287,6 +289,8 @@ impl Session {
         right.frames -= delta;
         left.frames = delta;
         clips.insert(index + 1, right);
+        groups::part_groups(&mut clips, at, true)?;
+        track.clips = clips;
         Ok(())
     }
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
@@ -442,8 +446,10 @@ impl Session {
 impl Track {
     /// Remove one whole interval and ripple subsequent audio references left.
     /// Refuse overlaps because removing shared time would cut a second region.
+    /// Locked clips and what follows them stay where they are.
     pub fn shuffle_delete(&mut self, index: usize) -> Result<()> {
         let clip = self.clips.get(index).ok_or("choose an audio clip")?;
+        clip.editable()?;
         let start = clip.start;
         let length = clip.frames;
         let end = start
@@ -461,12 +467,13 @@ impl Track {
                 return Err("shuffle delete requires a clip without overlaps".into());
             }
         }
-        self.clips.remove(index);
-        for other in &mut self.clips {
-            if other.start >= end {
-                other.start -= length;
-            }
+        let mut clips = self.clips.clone();
+        for at in [start, end] {
+            groups::part_groups(&mut clips, at, true)?;
         }
+        clips.remove(index);
+        ranges::shove(&mut clips, end, |start| Some(start - length))?;
+        self.clips = clips;
         Ok(())
     }
 }
