@@ -1,6 +1,6 @@
 schema = 1
 name = "Digidesign Command 8"
 status = "unverified"
-note = "Speaks the unit's own protocol over USB. Linux needs a kernel quirk before the unit's MIDI input appears."
+note = "Leave Standalone off. Choose the port marked direct for both directions. Linux has to allow access to the USB device, and Windows needs the WinUSB driver on it or the Digidesign driver's own port."
 protocol = "command8"
 units = 1
