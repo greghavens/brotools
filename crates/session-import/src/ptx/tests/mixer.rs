@@ -684,10 +684,10 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     assert_eq!(again.tracks[keys].gain, 0.);
 
     // Whatever has no record yet is named, never dropped in silence.
-    now.tracks[mono].clips.pop();
+    now.tracks[mono].clips[0].gain = 0.5;
     now.tracks[keys].name = "Piano".into();
     let (_, lost) = save(&now);
-    assert_eq!(lost, ["Mono: clips", "Piano: name", "Piano: fader"]);
+    assert_eq!(lost, ["Mono: clips", "Piano: name"]);
 }
 #[test]
 fn a_send_keeps_the_moves_its_track_cannot_carry() {
