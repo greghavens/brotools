@@ -179,10 +179,14 @@ impl Studio {
         self.status = format!("Created {}", folder.display());
         Ok(())
     }
-    fn revert(&mut self) -> Result<()> {
+    pub(super) fn revert(&mut self) -> Result<()> {
         self.commit_pending_mix();
-        let doc = Session::load(&self.path)?;
-        self.refresh(doc, self.path.clone(), MediaPool::default())?;
+        if self.original.is_some() {
+            self.reopen_pro_tools()?;
+        } else {
+            let doc = Session::load(&self.path)?;
+            self.refresh(doc, self.path.clone(), MediaPool::default())?;
+        }
         self.saved = self.doc.clone();
         self.history = History::default();
         self.clipboard = None;
