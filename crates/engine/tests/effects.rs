@@ -73,6 +73,22 @@ impl Bench {
         });
         Ok(bench)
     }
+    /// Adds an event ahead of the others at its tick.
+    fn event(&mut self, tick: u64, status: u8, meta: Option<u8>, data: &[u8]) {
+        let midi = self.doc.tracks[0].midi.as_mut().expect("notes");
+        let events = Arc::make_mut(&mut midi.events);
+        let at = events.partition_point(|e| e.tick < tick);
+        let data = data.into();
+        events.insert(
+            at,
+            Event {
+                tick,
+                status,
+                meta,
+                data,
+            },
+        );
+    }
     fn play(&self, frames: usize, block: usize) -> Result<Vec<Frame>> {
         let mut p = self.doc.prepare(&self.dir.path().join("mix.json"))?;
         let mut out = vec![[0.; 2]; frames];
@@ -637,5 +653,126 @@ fn every_rate_and_every_extreme_stays_finite() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn the_shifter_dies_away_at_every_setting() -> Result<()> {
+    for rate in [44_100, 48_000, 192_000] {
+        for mode in [0., 1., 2., 3.] {
+            for freq in [0.01, 30., 1000., 10_000.] {
+                let set = [("mode", mode), ("freq", freq), ("feedback", 100.)];
+                let quiet = click(0, rate as usize);
+                let bench = Bench::at(rate, &quiet, &[with("shifter", &set)])?;
+                let out = bench.play(rate as usize, 512)?;
+                let top = |part: &[Frame]| part.iter().flatten().fold(0f32, |a, x| a.max(x.abs()));
+                assert!(top(&out) < 2., "{mode} {freq} at {rate}");
+                let end = top(&out[out.len() * 3 / 4..]);
+                assert!(end < 0.02, "{mode} {freq} at {rate}: {end}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn crowded_notes_and_beats_are_bounded() -> Result<()> {
+    // Nine voices in each of ten effects would make billions of notes.
+    let ids = (1..=9).map(|n| format!("note_{n}")).collect::<Vec<_>>();
+    let set = ids.iter().map(|id| (id.as_str(), 1.)).collect::<Vec<_>>();
+    let mut chain = vec![with("notestack", &set); 9];
+    chain.push(Insert::new("solo"));
+    let bench = Bench::notes(RATE, &[(0, 480, 60, 100)], &chain)?;
+    assert!(bench.play(1, 1).is_err());
+    let many = vec![(0, 480, 60, 100); 1100];
+    let bench = Bench::notes(RATE, &many, &[Insert::new("solo")])?;
+    assert!(bench.play(1, 1).is_err());
+    // Beats shorter than a tick, and more than one in a frame.
+    let mut bench = Bench::notes(RATE, &[(0, 480, 60, 1)], &[Insert::new("click")])?;
+    bench.event(0, 0xff, Some(0x58), &[1, 31, 24, 8]);
+    bench.event(0, 0xff, Some(0x51), &[0, 0, 1]);
+    bench.play(4800, 512)?;
+    Ok(())
+}
+
+#[test]
+fn held_notes_come_back_after_a_jump() -> Result<()> {
+    let set = [("rotor", 0.), ("bar_1", 0.), ("bar_2", 0.)];
+    let mut bench = Bench::notes(RATE, &[(0, 1920, 69, 100)], &[with("organ", &set)])?;
+    let path = bench.dir.path().join("mix.json");
+    let mut p = bench.doc.prepare(&path)?;
+    let mut out = vec![[0.; 2]; 24_000];
+    p.seek(48_000);
+    p.play();
+    p.render(&mut out);
+    assert!(part(&out[4800..], 0, 440.) > -40.);
+    // Every pass of a loop inside the note sounds, at any block size.
+    let passes = |block: usize| -> Result<Vec<Frame>> {
+        let mut p = bench.doc.prepare(&path)?;
+        p.set_loop(Some(30_000..42_000))?;
+        p.seek(30_000);
+        p.play();
+        let mut out = vec![[0.; 2]; 48_000];
+        out.chunks_mut(block).for_each(|b| p.render(b));
+        Ok(out)
+    };
+    let out = passes(512)?;
+    assert_eq!(out, passes(77)?);
+    for pass in out.chunks(12_000) {
+        assert!(part(&pass[2000..], 0, 440.) > -40.);
+    }
+    // Bends reach the notes of their own channel, after a jump as well.
+    bench = Bench::notes(
+        RATE,
+        &[(0, 1920, 57, 100)],
+        &[with("layers", &[("a_sound", 8.)])],
+    )?;
+    bench.event(0, 0x91, None, &[69, 100]);
+    bench.event(1920, 0x81, None, &[69, 0]);
+    bench.event(10, 0xe1, None, &[127, 127]);
+    for from in [0, 48_000] {
+        let mut p = bench.doc.prepare(&path)?;
+        p.seek(from);
+        p.play();
+        let mut out = vec![[0.; 2]; 48_000];
+        p.render(&mut out);
+        let held = &out[24_000..];
+        let bent = 440. * 2f64.powf(2. / 12.);
+        assert!(part(held, 0, 220.) > part(held, 0, 246.94) + 20., "{from}");
+        assert!(part(held, 0, bent) > part(held, 0, 440.) + 5., "{from}");
+    }
+    Ok(())
+}
+
+#[test]
+fn releases_and_dry_paths_are_complete() -> Result<()> {
+    // Slow dampers outlast the short strings of this setting.
+    let set = [("room", 0.), ("length", 10.), ("release", 3000.)];
+    let bench = Bench::notes(RATE, &[(0, 48, 40, 127)], &[with("grand", &set)])?;
+    let path = bench.dir.path().join("mix.json");
+    let file = bench.dir.path().join("out.wav");
+    bench.doc.prepare(&path)?.bounce(&file)?;
+    let data = hound::WavReader::open(&file)?
+        .into_samples::<f32>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let top = |x: &[f32]| x.iter().fold(0f32, |a, x| a.max(x.abs()));
+    assert!(top(&data[data.len() - 200..]) < top(&data) * 1e-3);
+    let input = sine(440., 0.);
+    for character in [0., 100.] {
+        let set = [("character", character), ("mix", 0.), ("threshold", -12.)];
+        let bench = Bench::new(&input, with("limiter", &set))?;
+        let (late, out) = (bench.latency()?, bench.play(9600, 512)?);
+        for (f, x) in out[late..].iter().zip(&input) {
+            assert_eq!(f[0], *x);
+        }
+    }
+    let mut insert = with("space", &[("mix", 100.)]);
+    insert.impulse = Some(Impulse {
+        media: "none.wav".into(),
+        sha256: None,
+    });
+    let bench = Bench::new(&input, insert)?;
+    write(&bench.dir.path().join("none.wav"), RATE, &[0.; 4800])?;
+    assert!(bench.play(9600, 512)?.iter().all(|f| *f == [0.; 2]));
     Ok(())
 }
