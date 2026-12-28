@@ -40,6 +40,7 @@ impl Window {
         studio.run(Action::Open(path))?;
         // Never look for real devices.
         studio.io.defaults.input = 4;
+        studio.io.scanned = true;
         Ok(Self {
             ctx: egui::Context::default(),
             studio,
@@ -177,7 +178,7 @@ fn a_safe_track_cannot_be_armed() -> Result<()> {
         assert_eq!(w.armed(), [0, 1, 2]);
         w.press(record, 0, SAFE | Modifiers::ALT);
         assert!(w.armed().is_empty());
-        assert!((0..3).all(|i| w.studio.arm.lamp(i, 0).safe));
+        assert!((0..3).all(|i| w.studio.arm.lamp(i, None).safe));
     }
     Ok(())
 }
@@ -216,7 +217,7 @@ fn keys_reach_the_picked_track_and_the_armed_ones() -> Result<()> {
     w.key(Modifiers::SHIFT, egui::Key::R);
     w.key(Modifiers::SHIFT, egui::Key::I);
     assert_eq!(w.armed(), [1]);
-    let inputs = |w: &Window| [0, 1, 2].map(|i| w.studio.arm.lamp(i, 0).input);
+    let inputs = |w: &Window| [0, 1, 2].map(|i| w.studio.arm.lamp(i, None).input);
     assert_eq!(inputs(&w), [false, true, false]);
     w.press("Record Enable", 0, Modifiers::NONE);
     w.key(Modifiers::ALT, egui::Key::K);
@@ -234,7 +235,7 @@ fn lights_follow_their_tracks_through_edits_and_undo() -> Result<()> {
     w.press("Input Monitor", 2, Modifiers::NONE);
     w.press("Record Enable", 0, SAFE);
     let lit = |w: &Window| {
-        let lamp = |i| w.studio.arm.lamp(i, 0);
+        let lamp = |i| w.studio.arm.lamp(i, None);
         let find = |f: fn(Lamp) -> bool| (0..9).find(|&i| f(lamp(i)));
         [find(|l| l.safe), find(|l| l.on), find(|l| l.input)]
     };
@@ -263,5 +264,88 @@ fn a_control_surface_arms_the_same_tracks() -> Result<()> {
     let state = w.studio.shown();
     let arm = state.tracks.iter().map(|t| t.arm).collect::<Vec<_>>();
     assert_eq!(arm, [false, true, false, false]);
+    Ok(())
+}
+#[test]
+fn the_picked_track_decides_which_way_a_click_turns() -> Result<()> {
+    let picked = Modifiers::ALT | Modifiers::SHIFT;
+    for view in BOTH {
+        let mut w = Window::new(view)?;
+        w.press("Record Enable", 0, picked);
+        assert!(w.armed().is_empty());
+        w.press("Record Enable", 1, Modifiers::NONE);
+        w.studio.paste_target = Some(1);
+        w.press("Record Enable", 0, picked);
+        assert!(w.armed().is_empty());
+        w.press("Input Monitor", 1, Modifiers::NONE);
+        w.press("Input Monitor", 0, picked);
+        assert!(!w.studio.arm.lamp(1, None).input);
+        w.press("Record Enable", 0, SAFE);
+        w.press("Record Enable", 0, picked | SAFE);
+        assert!((0..2).all(|i| w.studio.arm.lamp(i, None).safe));
+    }
+    // Playback stops tracks from being armed, never from being put out.
+    let w = Window::new(mix::View::Edit)?;
+    let doc = w.studio.doc.unwrap();
+    let mut arm = Arm::default();
+    let one = Press::Record(Reach::Picked);
+    arm.press(&doc, 0, Some(1), one, true)?;
+    arm.press(&doc, 0, Some(1), one, false)?;
+    assert!(!arm.has(1));
+    assert!(arm.press(&doc, 0, Some(1), one, false).is_err());
+    Ok(())
+}
+#[test]
+fn keys_reach_the_track_of_the_picked_clip() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    (w.studio.selection, w.studio.paste_target) = (Some((1, 0)), None);
+    w.key(Modifiers::SHIFT, egui::Key::R);
+    assert_eq!(w.armed(), [1]);
+    Ok(())
+}
+#[test]
+fn lights_tell_tracks_of_one_name_apart_by_their_kind() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    doc.tracks.truncate(1);
+    doc.tracks.insert(0, Track::auxiliary("Kick".into()));
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc.clone(), path.clone(), pool.clone())?;
+    w.studio.arm(1, Press::Safe(Reach::One));
+    let mut fewer = doc.clone();
+    fewer.tracks.remove(0);
+    w.studio.refresh(fewer, path, pool)?;
+    w.studio.history.record(doc);
+    assert!(w.studio.arm.lamp(0, None).safe);
+    w.studio.run(Action::Undo(false))?;
+    assert!(w.studio.arm.lamp(1, None).safe && !w.studio.arm.lamp(0, None).safe);
+    Ok(())
+}
+#[test]
+fn a_mono_track_keeps_single_inputs_whatever_its_clips() -> Result<()> {
+    let w = Window::new(mix::View::Edit)?;
+    let mut track = w.studio.doc.unwrap().tracks.remove(0);
+    let clip = serde_json::json!({
+        "media": "a.wav", "right": {"media": "b.wav"},
+        "start": 0, "offset": 0, "frames": 1, "gain": 1.0
+    });
+    track.clips.push(serde_json::from_value(clip)?);
+    assert_eq!(stereo(&track), Some(false));
+    track.pan = None;
+    assert_eq!(stereo(&track), Some(true));
+    track.clips.clear();
+    assert_eq!(stereo(&track), None);
+    Ok(())
+}
+#[test]
+fn a_finished_scan_without_inputs_is_not_repeated() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    w.studio.io.defaults.input = 0;
+    w.press("Input", 0, Modifiers::NONE);
+    w.words();
+    assert!(w.studio.io.pending.is_none());
+    assert!(w.words().iter().any(|t| t.0 == "No inputs found"));
+    w.studio.io.scanned = false;
+    assert_eq!(w.studio.io.width(true), None);
     Ok(())
 }
