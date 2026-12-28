@@ -44,6 +44,8 @@ pub(super) struct Live {
     lanes: Vec<Lane>,
     /// Tracks that are not recorded, but may be heard.
     also: Vec<Listen>,
+    /// Those said to have an input the device lacks.
+    told: BTreeSet<usize>,
     pub start: u64,
     at: u64,
     rate: u32,
@@ -107,9 +109,17 @@ impl Live {
         }
     }
     /// Tracks in Input Only hear their inputs, recorded or not.
-    fn hear(&self, meters: &mut mix::Meters, doc: &Session, solo: &solo::Solo, arm: &arm::Arm) {
-        let levels = self.take.as_ref().and_then(Multitrack::levels);
-        let Some(levels) = levels else { return };
+    /// Returns one that newly turned out to lack its input.
+    fn hear(
+        &mut self,
+        meters: &mut mix::Meters,
+        doc: &Session,
+        solo: &solo::Solo,
+        arm: &arm::Arm,
+    ) -> Option<usize> {
+        let take = self.take.as_ref()?;
+        let levels = take.levels()?;
+        let mut lacks = None;
         for (n, listen) in (self.lanes.len()..).zip(&self.also) {
             let Some(track) = doc.tracks.get(listen.track) else {
                 continue;
@@ -120,8 +130,12 @@ impl Live {
             let peaks = levels.take(n);
             if on {
                 meters.feed(listen.track, peaks);
+                if !take.reaches(listen.inputs) && self.told.insert(listen.track) {
+                    lacks = Some(listen.track);
+                }
             }
         }
+        lacks
     }
     /// The growing clip on one lane.
     pub fn draw(&self, p: &egui::Painter, i: usize, lane: Rect, x: impl Fn(u64) -> f32) {
@@ -378,6 +392,13 @@ impl Studio {
         self.ears.close();
         let mut also = hear::all(&doc);
         also.retain(|l| !tracks.contains(&l.track));
+        for l in also
+            .iter_mut()
+            .filter(|l| self.arm.only().contains(&l.track))
+        {
+            let track = &doc.tracks[l.track];
+            l.gains = heard(track, hear::stereo(l), self.solo.hides(l.track, track));
+        }
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
         let (take, playback, ctrl) = open((&armed, &also), player, start, passes)?;
@@ -391,6 +412,7 @@ impl Studio {
             ctrl,
             lanes: lanes.collect(),
             also,
+            told: BTreeSet::new(),
             start,
             at: start,
             rate: doc.sample_rate,
@@ -484,7 +506,9 @@ impl Studio {
         };
         ctx.request_repaint_after(Duration::from_millis(16));
         live.follow(&mut self.meters, doc, &self.solo);
-        live.hear(&mut self.meters, doc, &self.solo, &self.arm);
+        if let Some(i) = live.hear(&mut self.meters, doc, &self.solo, &self.arm) {
+            self.status = hear::missing(&doc.tracks[i], &self.io);
+        }
         self.cursor = live.at;
         if self.cursor >= self.end {
             // Room ahead of the take, so that the picture rarely changes scale.
