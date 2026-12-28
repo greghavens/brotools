@@ -97,33 +97,44 @@ impl Studio {
         Ok(())
     }
 
+    pub(super) fn left_out_window(&mut self, ctx: &egui::Context) {
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Modal::new("left out".into()).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
+            ui.heading("Not everything came across");
+            ui.label("The original session is unchanged. These edits differ here.");
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.45)
+                .show_rows(ui, 18., self.left_out.len(), |ui, rows| {
+                    for line in &self.left_out[rows] {
+                        ui.add(egui::Label::new(line).truncate());
+                    }
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                close |= ui.button("Close").clicked();
+                if ui.button("Copy list").clicked() {
+                    ctx.copy_text(self.left_out.join("\n"));
+                }
+            });
+        });
+        if close {
+            self.left_out_open = false;
+        }
+    }
+
     pub(super) fn media_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Media", |ui| {
             if ui
-                .button("Migrate with alternate takes…")
-                .on_hover_text(
-                    "PTX with companion or PTSL snapshot · alternate playlists open muted",
+                .add_enabled(
+                    !self.left_out.is_empty(),
+                    egui::Button::new("What was left out…"),
                 )
                 .clicked()
             {
                 ui.close();
-                if let Err(error) = self.migrate(true, false) {
-                    self.status = format!("Error · {error}");
-                }
+                self.left_out_open = true;
             }
-            ui.menu_button("Require original audio hashes…", |ui| {
-                for (label, takes) in [
-                    ("Main playlists", false),
-                    ("Main and alternate takes", true),
-                ] {
-                    if ui.button(label).clicked() {
-                        ui.close();
-                        if let Err(error) = self.migrate(takes, true) {
-                            self.status = format!("Error · {error}");
-                        }
-                    }
-                }
-            });
             if ui.button("Recover autosave…").clicked() {
                 ui.close();
                 if let Err(e) = self.recover() {
