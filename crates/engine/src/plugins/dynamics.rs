@@ -1,7 +1,7 @@
 use super::{
     Frame, Process, TILE,
     eq::{Seven, Trim},
-    filter::{Cut, Line, Section, Shape, db, gain, pole, settle},
+    filter::{Cut, Line, Section, Shape, db, gain, narrow, pole, settle},
 };
 
 fn peak(f: Frame) -> f64 {
@@ -43,7 +43,7 @@ impl Key {
             if self.on[1] {
                 y = self.low.run(ch, y);
             }
-            *x = y as f32;
+            *x = narrow(y);
         }
         out
     }
@@ -116,11 +116,11 @@ impl Compressor {
             self.peak = rest(want.min(want + (self.peak - want) * self.release));
             self.held = rest(self.peak + (self.held - self.peak) * self.attack);
             log(i, self.held);
-            let g = (gain(self.held) * self.makeup) as f32;
+            let g = gain(self.held) * self.makeup;
             *f = if self.key.listen {
                 side
             } else {
-                f.map(|x| x * g)
+                f.map(|x| narrow(f64::from(x) * g))
             };
         }
     }
@@ -168,13 +168,17 @@ pub struct Gate {
     lines: [Line; 2],
     heard: [Line; 2],
 }
+/// Delay a gate adds so it can open before the sound arrives.
+pub fn look_ahead_frames(rate: f64, on: bool) -> usize {
+    if on {
+        (rate * 0.002).round() as usize
+    } else {
+        0
+    }
+}
 impl Gate {
     pub fn new(rate: f64, look_ahead: bool) -> Self {
-        let ahead = if look_ahead {
-            (rate * 0.002).round() as usize
-        } else {
-            0
-        };
+        let ahead = look_ahead_frames(rate, look_ahead);
         Self {
             rate,
             threshold: 0.,
@@ -233,11 +237,11 @@ impl Gate {
                 // The listened key takes the same delay, so its timing holds.
                 self.lines[ch].push(f[ch].into());
                 self.heard[ch].push(side[ch].into());
-                f[ch] = if self.key.listen {
+                f[ch] = narrow(if self.key.listen {
                     self.heard[ch].tap(self.ahead)
                 } else {
                     self.lines[ch].tap(self.ahead) * g
-                } as f32;
+                });
             }
         }
     }
@@ -347,13 +351,13 @@ impl Process for DeEsser {
             for ch in 0..2 {
                 let x = f64::from(f[ch]);
                 let (low, high) = (self.low.run(ch, x), self.high.run(ch, x));
-                f[ch] = if self.listen {
+                f[ch] = narrow(if self.listen {
                     bright[ch]
                 } else if self.high_only {
                     low - high * g
                 } else {
                     x * g
-                } as f32;
+                });
             }
         }
         most as f32
