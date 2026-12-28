@@ -10,8 +10,8 @@ use std::sync::atomic::{
 
 type Frame = [f32; 2];
 const ANCHORS: usize = 64;
-/// Stretches between gaps that are timed apart. The last one takes the rest.
-const RUNS: usize = 8;
+/// Stretches between gaps that are timed apart. Later ones share the last.
+const RUNS: usize = 64;
 /// Longer reported latencies are driver faults.
 const LATENCY: Duration = Duration::from_secs(2);
 
@@ -143,7 +143,12 @@ impl Anchors {
         if self.broken.swap(false, AcqRel) {
             self.recent.noted.store(0, Release);
             self.runs[run].settled.store(true, Release);
-            run = (run + 1).min(RUNS - 1);
+            if run + 1 < RUNS {
+                run += 1;
+            } else {
+                self.runs[run].count.store(0, Release);
+                self.runs[run].settled.store(false, Release);
+            }
         }
         self.runs[run].note(frame, nanos, window);
         self.current.store(run, Release);
@@ -256,8 +261,7 @@ impl Clock {
     /// The input and output runs that place the take.
     fn runs(&self) -> Option<(&Run, &Run)> {
         let delay = self.delay as i64;
-        let moved = self.moved.load(Acquire).saturating_sub(self.delay);
-        let total = self.planned.load(Relaxed).min(moved);
+        let total = self.planned.load(Relaxed).min(self.span());
         let total = i64::try_from(total).unwrap_or(i64::MAX);
         let slack = u64::from(self.rate / 20);
         let output = self
@@ -318,6 +322,11 @@ impl Clock {
             None => end.saturating_add(span / 500),
         };
         Some(end.max(last).saturating_add(u64::from(self.rate / 200)))
+    }
+    /// The output has been given the first `span` timeline frames. Until then
+    /// a gap could still delay them.
+    pub fn given(&self, span: u64) -> bool {
+        self.played.load(Relaxed) >= span.saturating_add(self.delay)
     }
     /// The input dropped audio after `frame` captured frames.
     pub fn missed_input(&self, frame: u64) {
@@ -651,16 +660,48 @@ mod tests {
         let at = |ms| clock.base + Duration::from_millis(ms);
         let mut late = 0;
         for n in 0..300 {
-            // Three dropouts of 20 ms before playback starts at 400 ms, and
+            // Eight dropouts of 20 ms before playback starts at 400 ms, and
             // one well inside the take.
-            if [3, 10, 20, 150].contains(&n) {
+            if n < 24 && n % 3 == 1 || n == 150 {
                 clock.missed_input(n * 480);
                 late += 20;
             }
             clock.captured(n * 480, at(n * 10 + late), Duration::ZERO);
             clock.playing(480, at(400 + n * 10), Duration::ZERO);
         }
-        assert_eq!(clock.lead(), Some((400 - 60) * 48));
+        assert_eq!(clock.lead(), Some((400 - 160) * 48));
+    }
+    #[test]
+    fn more_gaps_than_runs_still_follow_the_newest() {
+        let clock = Clock::new(48000, 0, false);
+        let at = |ms| clock.base + Duration::from_millis(ms);
+        let gaps = RUNS as u64 + 5;
+        for n in 0..200 {
+            if (1..=gaps).contains(&n) {
+                clock.missed_input(n * 480);
+            }
+            let late = 5 * n.min(gaps);
+            clock.captured(n * 480, at(n * 10 + late), Duration::ZERO);
+            clock.playing(480, at(1200 + n * 10), Duration::ZERO);
+        }
+        assert_eq!(clock.lead(), Some((1200 - 5 * gaps as i64) * 48));
+    }
+    #[test]
+    fn a_resumed_block_that_was_never_heard_moves_nothing() {
+        let clock = Clock::new(48000, 0, false);
+        let at = |ms| clock.base + Duration::from_millis(ms);
+        clock.plan(1921);
+        for n in 0..12 {
+            clock.captured(n * 480, at(n * 10), Duration::ZERO);
+        }
+        let ahead = Duration::from_millis(10);
+        (0..4).for_each(|n| clock.playing(480, at(n * 10), ahead));
+        clock.missed_output();
+        clock.playing(480, at(90), ahead);
+        assert_eq!(clock.lead(), Some(480 + 2400));
+        clock.lose(at(95));
+        assert_eq!((clock.span(), clock.lead()), (1920, Some(480)));
+        assert!(clock.cut(1921));
     }
     #[test]
     fn a_loss_before_the_first_resumed_block_is_heard_keeps_the_rest() {
