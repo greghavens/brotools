@@ -78,8 +78,23 @@ pub(super) struct Editing {
     /// The user allowed the edit under way to change locked clips.
     allow: bool,
     /// The selection as it is, and the one before it.
-    seen: Option<tools::Span>,
-    last: Option<tools::Span>,
+    seen: Option<Kept>,
+    last: Option<Kept>,
+    /// A range that an edit put around its clips. Any other one was drawn.
+    pub made: Option<tools::Span>,
+}
+/// A selection to come back to.
+#[derive(Clone)]
+struct Kept {
+    span: tools::Span,
+    /// The clip, when one was picked instead of a range.
+    clip: Option<((usize, usize), Clip)>,
+}
+impl Kept {
+    fn same(&self, other: &Self) -> bool {
+        let place = |k: &Self| k.clip.as_ref().map(|c| c.0);
+        self.span == other.span && place(self) == place(other)
+    }
 }
 impl Editing {
     /// Earlier selections mean nothing once the tracks are others.
@@ -120,6 +135,8 @@ struct Done {
     status: String,
     /// What is selected now, unless the old selection stays.
     range: Option<Range<u64>>,
+    /// A clip that was made and stands for them all.
+    clip: Option<(usize, usize)>,
     /// Audio written for this step.
     files: Vec<PathBuf>,
 }
@@ -128,6 +145,7 @@ impl From<&str> for Done {
         Self {
             status: status.into(),
             range: None,
+            clip: None,
             files: vec![],
         }
     }
@@ -230,6 +248,12 @@ fn follow(old: &Session, new: &Session, (t, c): (usize, usize)) -> Option<(usize
     let others = || before.iter().enumerate().filter(|(j, _)| *j != c);
     let unclear = others().any(|(_, o)| part(o) && !after.contains(o));
     let rows = after.iter().enumerate();
+    // Clips that are alike in everything can stand in for each other, unless
+    // the edit changed one of them.
+    let alike = |clips: &[Clip]| clips.iter().filter(|o| *o == was).count();
+    if alike(after) < alike(before) && alike(before) > 1 {
+        return None;
+    }
     let same = rows.clone().filter(|(_, o)| *o == was);
     let same = same.min_by_key(|(j, _)| j.abs_diff(c));
     let rest = || {
@@ -262,14 +286,6 @@ fn untouched(old: &Session, new: &Session, own: &Clips, span: &tools::Span) -> b
         })
     })
 }
-/// The first clip that an edit added to these tracks.
-fn added(old: &Session, new: &Session, tracks: &BTreeSet<usize>) -> Option<(usize, usize)> {
-    tracks.iter().find_map(|&t| {
-        let (old, new) = (old.tracks.get(t)?, new.tracks.get(t)?);
-        let fresh = |c: &Clip| !old.clips.contains(c);
-        Some((t, new.clips.iter().position(fresh)?))
-    })
-}
 /// Whether other clips play inside the range of the selected ones.
 fn strangers(doc: &Session, area: &Area) -> bool {
     area.tracks.iter().any(|&t| {
@@ -291,7 +307,7 @@ fn repeat_members(doc: &mut Session, area: &Area, times: u32) -> Result<Range<u6
     let first = *area.tracks.first().ok_or("select clips to repeat")?;
     let mut at = area.range.end;
     for _ in 0..times {
-        at = audio.replace(doc, first, at)?.range().end;
+        at = audio.replace(doc, first, at)?.0.range().end;
     }
     Ok(area.range.end..at)
 }
@@ -427,7 +443,16 @@ impl Studio {
             return Ok(());
         }
         let area = self.area().ok();
-        let ranged = self.ranged();
+        // One clip or group is selected again by any part of it.
+        let first = area
+            .as_ref()
+            .and_then(|a| Some((a.clips.first().copied()?, &a.clips)));
+        let first = first.filter(|(one, all)| {
+            let whole = before.whole_clips(&Clips::from([*one]));
+            whole.is_ok_and(|w| w == **all)
+        });
+        let first = self.selection.or(first.map(|f| f.0));
+        let drawn = self.drawn() && !matches!(command, Command::Snap(_) | Command::Quantize);
         let (span, selection) = (self.span.clone(), self.selection);
         let target = self.paste_target;
         if let Err(e) = self.refresh(next, self.path.clone(), pool) {
@@ -440,7 +465,6 @@ impl Studio {
         self.paste_target = target;
         // A range the user drew stays one. Clips can lie among others, which a
         // range around them would take in.
-        let drawn = ranged && !matches!(command, Command::Snap(_) | Command::Quantize);
         match (done.range, area) {
             (Some(range), Some(mut area)) => {
                 area.range = range;
@@ -449,10 +473,11 @@ impl Studio {
                 let mixed = |s: &tools::Span| untouched(&before, doc, &area.clips, s);
                 if !drawn && span.as_ref().is_some_and(mixed) {
                     self.selection = match command {
-                        Command::Repeat(_) => added(&before, doc, &area.tracks),
-                        _ => selection.and_then(|one| follow(&before, doc, one)),
+                        Command::Repeat(_) => done.clip,
+                        _ => first.and_then(|one| follow(&before, doc, one)),
                     };
                 } else {
+                    self.editing.made = span.clone().filter(|_| !drawn);
                     self.span = span;
                 }
             }
@@ -548,6 +573,7 @@ impl Studio {
                 Done {
                     status: format!("Consolidated into {} new files", files.len()),
                     range: Some(range),
+                    clip: None,
                     files,
                 }
             }
@@ -612,7 +638,13 @@ impl Studio {
                     }
                     false => repeat_members(doc, &area, *times)?,
                 };
+                // Copies are added behind the clips of their track.
+                let clip = area
+                    .clips
+                    .first()
+                    .map(|c| (c.0, doc.tracks[c.0].clips.len() - 1));
                 Done {
+                    clip,
                     range: Some(made),
                     ..format!("Repeated {times} times").as_str().into()
                 }
@@ -809,17 +841,36 @@ impl Studio {
         Ok(())
     }
 
+    /// Whether the selected range is one that the user chose.
+    fn drawn(&self) -> bool {
+        self.ranged() && self.span != self.editing.made
+    }
     /// Remember the selection that a new one takes the place of.
     pub(super) fn follow_selection(&mut self) {
         if self.drag.is_some() {
             return;
         }
-        let now = match &self.span {
-            Some(span) if !span.range().is_empty() => Some(span.clone()),
-            _ => self.selection.and(self.area().ok()).and_then(|a| a.span()),
+        let clip = || {
+            let (t, c) = self.selection?;
+            let clip = self.doc.as_ref()?.tracks.get(t)?.clips.get(c)?;
+            Some(Kept {
+                span: self.area().ok()?.span()?,
+                clip: Some(((t, c), clip.clone())),
+            })
         };
-        if now != self.editing.seen
-            && let Some(old) = std::mem::replace(&mut self.editing.seen, now)
+        let now = match &self.span {
+            Some(span) if !span.range().is_empty() => Some(Kept {
+                span: span.clone(),
+                clip: None,
+            }),
+            _ => clip(),
+        };
+        let same = match (&now, &self.editing.seen) {
+            (Some(a), Some(b)) => a.same(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if let Some(old) = std::mem::replace(&mut self.editing.seen, now)
+            && !same
         {
             self.editing.last = Some(old);
         }
@@ -829,8 +880,16 @@ impl Studio {
         let tracks = self.doc.as_ref().ok_or("open a session")?.tracks.len();
         if how == Select::Restore {
             let last = self.editing.last.clone();
-            let last = last.filter(|s| *s.tracks().end() < tracks);
-            return self.mark(last.ok_or("there is no earlier selection")?);
+            let last = last.filter(|k| *k.span.tracks().end() < tracks);
+            let Kept { span, clip } = last.ok_or("there is no earlier selection")?;
+            self.mark(span)?;
+            if let Some(((t, c), clip)) = clip {
+                let doc = self.doc.as_ref().ok_or("open a session")?;
+                if doc.tracks[t].clips.get(c) == Some(&clip) {
+                    self.pick_clip(t, c);
+                }
+            }
+            return Ok(());
         }
         let moves = matches!(
             how,
@@ -916,16 +975,17 @@ impl Studio {
     /// Copy the selection behind itself and select both.
     pub(super) fn duplicate_and_extend(&mut self) -> Result<()> {
         let old = self.doc.clone().ok_or("open a session")?;
-        let (from, ranged) = (self.area()?, self.ranged());
+        let (from, drawn) = (self.area()?, self.drawn());
         self.run(Action::Duplicate)?;
         let mut area = self.area()?;
         area.range.start = from.range.start;
         let span = area.span().ok_or("select a clip or a range first")?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        if !ranged && untouched(&old, doc, &from.clips, &span) {
+        if !drawn && untouched(&old, doc, &from.clips, &span) {
             self.status = "Duplicated · Other clips lie between, so the copy is selected".into();
             return Ok(());
         }
+        self.editing.made = Some(span.clone()).filter(|_| !drawn);
         self.span = Some(span);
         self.selection = None;
         Ok(())
