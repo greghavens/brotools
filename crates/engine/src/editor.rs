@@ -512,6 +512,23 @@ struct Past {
     state: Session,
     at: std::time::SystemTime,
 }
+/// File names that must not be given to new files. Spellings that differ only in
+/// capitals count as one, since many disks keep them as one file.
+#[derive(Default)]
+pub struct Reserved(HashSet<String>);
+impl Reserved {
+    fn plain(path: &Path) -> String {
+        path.to_string_lossy().to_uppercase()
+    }
+    pub fn contains(&self, path: &Path) -> bool {
+        self.0.contains(&Self::plain(path))
+    }
+}
+impl FromIterator<PathBuf> for Reserved {
+    fn from_iter<T: IntoIterator<Item = PathBuf>>(paths: T) -> Self {
+        Self(paths.into_iter().map(|path| Self::plain(&path)).collect())
+    }
+}
 #[derive(Default)]
 pub struct History {
     undo: VecDeque<Past>,
@@ -526,7 +543,7 @@ impl History {
     }
 
     /// Files the document or an undo step still refers to, present or not.
-    pub fn reserved(&self, project: &Path, current: &Session) -> HashSet<PathBuf> {
+    pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
         let paths = self.media(current).collect::<HashSet<_>>();
         let whole = |path: &Path| {
             let source = parent(project).join(path);
