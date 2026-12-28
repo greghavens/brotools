@@ -1,0 +1,281 @@
+//! Controllers described message by message, learning, and fixed faders.
+use brotools_surface::*;
+use std::time::Duration;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+fn state(faders: &[f32]) -> State {
+    let track = |(id, fader): (u64, &f32)| Track {
+        id,
+        fader: *fader,
+        pot: Pot::Pan(0.),
+        ..Track::default()
+    };
+    State {
+        tracks: (100..).zip(faders).map(track).collect(),
+        ..State::default()
+    }
+}
+fn profile(head: &str, controls: &str) -> Result<Profile, String> {
+    let start = "schema=1\nname=\"T\"\nprotocol=\"midi\"\nunits=1\nstrips=2\n";
+    Profile::parse(&format!("{start}{head}\ncontrols=[{controls}]"))
+}
+fn ready(head: &str, controls: &str, state: &State) -> Surface {
+    let mut s = Surface::new(&profile(head, controls).unwrap()).unwrap();
+    s.connect(0, ms(0));
+    s.show(state, ms(0));
+    s
+}
+const FIXED: &str = "touch=false\nmotor=false";
+const FADERS: &str = "{does={fader=1},kind=\"cc\",channel=1,number=7},{does={fader=2},kind=\"cc\",channel=2,number=7},{does={pan=1},kind=\"cc\",channel=1,number=10}";
+
+fn positions(s: &mut Surface) -> Vec<(u64, u8)> {
+    let position = |e| match e {
+        Event::Fader {
+            on: Target::Track(id),
+            position,
+        } => Some((id, (position * 127.).round() as u8)),
+        _ => None,
+    };
+    s.events().into_iter().filter_map(position).collect()
+}
+
+#[test]
+fn a_fixed_fader_waits_until_it_meets_the_value() {
+    let mut state = state(&[0.5, 0.]);
+    let mut s = ready(FIXED, FADERS, &state);
+    s.receive(0, &[0xb0, 7, 10, 7, 30], ms(1));
+    // Not even a hold is reported, or automation would start writing.
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
+    // It can jump over the value between two messages.
+    s.receive(0, &[0xb0, 7, 80, 7, 90], ms(2));
+    assert_eq!(positions(&mut s), [(100, 80), (100, 90)]);
+    // The session follows. Moving it elsewhere lets go of the fader.
+    state.tracks[0].fader = 90. / 127.;
+    s.show(&state, ms(3));
+    state.tracks[0].fader = 0.1;
+    s.show(&state, ms(600));
+    s.events();
+    s.receive(0, &[0xb0, 7, 91], ms(601));
+    assert_eq!(positions(&mut s), []);
+    s.receive(0, &[0xb0, 7, 13], ms(602));
+    assert_eq!(positions(&mut s), [(100, 13)]);
+}
+
+#[test]
+fn a_fixed_fader_waits_again_after_a_bank_move() {
+    let state = state(&[0.5, 0., 0.9, 0.]);
+    let mut s = ready(FIXED, FADERS, &state);
+    s.receive(0, &[0xb0, 7, 64], ms(1));
+    assert_eq!(positions(&mut s), [(100, 64)]);
+    s.view(2);
+    s.show(&state, ms(1000));
+    s.receive(0, &[0xb0, 7, 70], ms(1001));
+    assert_eq!(positions(&mut s), []);
+    s.receive(0, &[0xb0, 7, 120], ms(1002));
+    assert_eq!(positions(&mut s), [(102, 120)]);
+    // A pan knob waits in the same way, here from the center.
+    s.receive(0, &[0xb0, 10, 10, 10, 20], ms(1003));
+    assert_eq!(s.events(), []);
+    s.receive(0, &[0xb0, 10, 127], ms(1004));
+    assert_eq!(s.events(), [Event::PanTo { track: 102, at: 1. }]);
+}
+
+#[test]
+fn motors_without_touch_do_not_feed_back() {
+    let head = "touch=false";
+    let controls = "{does={fader=1},kind=\"cc14\",channel=1,number=1,feedback=true}";
+    let mut state = state(&[0., 0.]);
+    let mut s = ready(head, controls, &state);
+    s.receive(0, &[0xb0, 99, 1], ms(1));
+    s.events();
+    state.tracks[0].fader = 1.;
+    s.show(&state, ms(1000));
+    assert_eq!(s.output(0).split_off(6), [0xb0, 1, 0x7f, 0xb0, 0x21, 0x7f]);
+    // The unit reports the whole journey and then the end of it.
+    for (at, step) in [(1050, 20), (1100, 70), (1200, 127), (1900, 127)] {
+        s.receive(0, &[0xb0, 1, step, 0x21, 0x7f], ms(at));
+        assert_eq!(s.events(), [], "{at}");
+        s.show(&state, ms(at));
+        assert_eq!(s.output(0), [], "{at}");
+    }
+    // A hand is still noticed.
+    s.receive(0, &[0xb0, 1, 100, 0x21, 0], ms(1950));
+    assert_eq!(positions(&mut s), [(100, 100)]);
+}
+
+#[test]
+fn every_kind_of_message_is_understood() {
+    let controls = "\
+        {does=\"master\",kind=\"pitch\",channel=9},\
+        {does={touch=1},kind=\"note\",channel=1,number=1},\
+        {does={mute=2},kind=\"note\",channel=1,number=2,feedback=true},\
+        {does={solo=2},kind=\"cc\",channel=1,number=3,mode=\"latch\"},\
+        {does={turn=1},kind=\"cc\",channel=1,number=4,mode=\"offset\"},\
+        {does={turn=2},kind=\"cc\",channel=1,number=5,mode=\"sign_bit\"},\
+        {does=\"jog\",kind=\"cc\",channel=1,number=6,mode=\"twos_complement\"},\
+        {does={button=\"play\"},kind=\"cc\",channel=1,number=7,mode=\"latch\",feedback=true}";
+    let mut state = state(&[0., 0.]);
+    let mut s = ready("mmc=true", controls, &state);
+    s.receive(0, &[0x90, 1, 5, 0x80, 1, 5], ms(1));
+    let touch = |held| Event::Touch {
+        on: Target::Track(100),
+        held,
+    };
+    let up = Event::Link { unit: 0, up: true };
+    assert_eq!(s.events(), [up, touch(true), touch(false)]);
+    s.receive(0, &[0x90, 2, 1, 2, 0, 0xb0, 3, 127, 3, 0], ms(2));
+    let strip = |key| Event::Strip { track: 101, key };
+    let (mute, solo) = (strip(StripKey::Mute), strip(StripKey::Solo));
+    assert_eq!(s.events(), [mute, solo, solo]);
+    s.receive(0, &[0xb0, 4, 0x3e, 5, 0x43, 5, 3, 6, 0x7f, 6, 1], ms(3));
+    let pan = |track, ticks| Event::Pan { track, ticks };
+    let wheel = Wheel::Jog;
+    let jog = |ticks| Event::Jog { wheel, ticks };
+    let expected = [pan(100, -2), pan(101, -3), pan(101, 3), jog(-1), jog(1)];
+    assert_eq!(s.events(), expected);
+    let click = |button| [true, false].map(|down| Event::Button { button, down });
+    s.receive(0, &[0xb0, 7, 0], ms(4));
+    assert_eq!(s.events(), click(Button::Play));
+    // Machine Control record strobe, as the specification numbers it.
+    s.receive(0, &[0xf0, 0x7f, 0x7f, 6, 6, 0xf7], ms(4));
+    assert_eq!(s.events(), click(Button::Record));
+    s.receive(
+        0,
+        &[0xf0, 0x7f, 0x7f, 6, 0xf7, 0xf0, 0x7e, 0, 6, 1, 0xf7],
+        ms(4),
+    );
+    assert_eq!(s.events(), []);
+    s.receive(0, &[0xe8, 0x7f, 0x7f], ms(5));
+    assert_eq!(s.events(), [], "no touch, so the motor moved it");
+    s.show(&state, ms(6));
+    s.output(0);
+    state.tracks[1].mute = true;
+    state.lights.insert(Button::Play);
+    s.show(&state, ms(7));
+    assert_eq!(s.output(0), [0x90, 2, 0x7f, 0xb0, 7, 0x7f]);
+}
+
+#[test]
+fn learning_finds_the_control_that_was_moved() {
+    let mut learn = Learn::default();
+    let fader = Action::Fader(1);
+    assert_eq!(learn.finish(fader, Mode::Absolute), None);
+    // A touch note, then a fader in two halves, cut in the middle.
+    learn.feed(&[0x92, 60, 127, 0xb2, 3, 10, 35]);
+    learn.feed(&[1, 3, 11, 35, 2, 0x92, 60, 0]);
+    let found = learn.finish(fader, Mode::Absolute).unwrap();
+    assert_eq!(
+        (found.kind, found.channel, found.number),
+        (Kind::Cc14, 3, 3)
+    );
+    let found = learn.finish(Action::Mute(1), Mode::Absolute).unwrap();
+    assert_eq!(
+        (found.kind, found.channel, found.number),
+        (Kind::Note, 3, 60)
+    );
+    let mut learn = Learn::default();
+    learn.feed(&[0xe4, 0, 1, 0xe4, 0, 2]);
+    let pitch = learn.finish(fader, Mode::Absolute).unwrap();
+    assert_eq!((pitch.kind, pitch.channel), (Kind::Pitch, 5));
+
+    // A new lesson replaces both the old message and the old meaning.
+    let mut p = Profile::learned("Mine", 8);
+    p.teach(pitch);
+    p.teach(found);
+    p.teach(Control {
+        does: Action::Mute(2),
+        ..found
+    });
+    p.teach(Control {
+        channel: 6,
+        ..pitch
+    });
+    assert_eq!(p.controls.len(), 2);
+    assert_eq!(Profile::parse(&p.to_toml().unwrap()).unwrap(), p);
+    assert!(Surface::new(&p).is_ok());
+}
+
+#[test]
+fn contradictions_in_a_profile_are_named() {
+    for (controls, reason) in [
+        ("{does={fader=3},kind=\"cc\",channel=1}", "strip"),
+        ("{does={fader=0},kind=\"cc\",channel=1}", "strip"),
+        ("{does={fader=1},kind=\"cc\",channel=17}", "range"),
+        ("{does={fader=1},kind=\"cc\",channel=1,number=128}", "range"),
+        (
+            "{does={fader=1},kind=\"cc14\",channel=1,number=32}",
+            "14-bit",
+        ),
+        ("{does={turn=1},kind=\"cc\",channel=1}", "mode"),
+        (
+            "{does={fader=1},kind=\"cc\",channel=1,mode=\"latch\"}",
+            "mode",
+        ),
+        (
+            "{does={fader=1},kind=\"cc14\",channel=1},{does={pan=1},kind=\"cc\",channel=1,number=32}",
+            "another",
+        ),
+    ] {
+        let error = profile("", controls).unwrap_err();
+        assert!(error.contains(reason), "{controls}: {error}");
+    }
+    let hui = "schema=1\nname=\"T\"\nprotocol=\"hui\"\nunits=1\n";
+    for extra in ["strips=8", "mmc=true", "[osc]\nwrite=true"] {
+        assert!(Profile::parse(&format!("{hui}{extra}")).is_err(), "{extra}");
+    }
+    assert!(Profile::parse(&hui.replace("hui", "osc")).is_err());
+}
+
+#[test]
+fn the_003_follows_its_printed_map() {
+    let all = built_in();
+    let find = |name: &str| all.iter().find(|p| p.name.contains(name)).unwrap();
+    let mut s = Surface::new(find("003 in MIDI")).unwrap();
+    s.connect(0, ms(0));
+    s.show(&state(&[0.; 8]), ms(0));
+    // Channel 8: volume from the bottom, mute on 14 and solo on 15.
+    s.receive(0, &[0xb7, 7, 0, 7, 127, 14, 127, 15, 0], ms(1));
+    let on = Target::Track(107);
+    let fader = |position| Event::Fader { on, position };
+    let key = |key| Event::Strip { track: 107, key };
+    let expected = [
+        Event::Link { unit: 0, up: true },
+        Event::Touch { on, held: true },
+        fader(0.),
+        fader(1.),
+        key(StripKey::Mute),
+        key(StripKey::Solo),
+    ];
+    assert_eq!(s.events(), expected);
+    let s = Surface::new(find("Command 8 in stand-alone")).unwrap();
+    assert_eq!(s.strips(), 16);
+}
+
+#[test]
+fn every_mackie_and_hui_profile_drives_a_surface() {
+    // Avid S1, S3, Dock and Artist arrive here through Avid's own software.
+    let avid = |p: &&Profile| p.name.starts_with("Avid");
+    assert_eq!(built_in().iter().filter(avid).count(), 4);
+    for p in built_in() {
+        let (touch, fader): (&[u8], &[u8]) = match p.protocol {
+            Protocol::MackieControl => (&[0x90, 0x68, 0x7f], &[0xe0, 0x7f, 0x7f]),
+            Protocol::Hui => (
+                &[0x90, 0, 0x7f, 0xb0, 0x0f, 0, 0x2f, 0x40],
+                &[0xb0, 0, 0x7f, 0x20, 0x7f],
+            ),
+            _ => continue,
+        };
+        let mut s = Surface::new(&p).unwrap();
+        s.connect(0, ms(0));
+        s.show(&state(&[0.; 8]), ms(1000));
+        s.receive(0, touch, ms(2000));
+        s.receive(0, fader, ms(2001));
+        let on = Target::Track(100);
+        let position = 1.;
+        let events = s.events();
+        let moved = events.contains(&Event::Fader { on, position });
+        assert!(moved, "{}: {events:?}", p.name);
+    }
+}
