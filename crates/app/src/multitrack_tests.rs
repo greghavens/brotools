@@ -951,3 +951,43 @@ fn a_planned_take_that_came_up_short_is_partial() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let passes = Passes {
+        frames: 480_000,
+        count: 1,
+    };
+    // The input starts 100 ms late and runs 1000 ppm fast, so the whole pass
+    // takes fewer captured frames than it has.
+    for (gap, fate) in [(996, "not corrected"), (1000, "removed")] {
+        let armed = [Armed {
+            path: dir.path().join(format!("{gap}.wav")),
+            ..armed[0].clone()
+        }];
+        let clock = Arc::new(Clock::new(48000, 0, true));
+        let (sender, monitor) = overdub::monitor(48000);
+        let link = Some((clock.clone(), sender));
+        let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 0, Some(passes), link)?;
+        let mut tap = Tap {
+            clock: clock.clone(),
+            monitor,
+        };
+        let epoch = Instant::now() + Duration::from_secs(1);
+        for n in 0..1100 {
+            if n == gap {
+                clock.missed_output();
+            }
+            tap.begin(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+            let late = Duration::from_secs_f64(0.1 + (n * 480) as f64 / 48048.);
+            capture.push(&[0.25; 480], epoch + late, Duration::ZERO);
+            thread::sleep(Duration::from_micros(100));
+        }
+        assert!(take.reached_out() && take.frames() < 478_080);
+        let take = takes(take.finish()).remove(0);
+        assert!(take.notices.ends_with(fate), "{}", take.notices);
+    }
+    Ok(())
+}
