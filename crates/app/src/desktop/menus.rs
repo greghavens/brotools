@@ -86,7 +86,20 @@ impl Studio {
                     ui.checkbox(&mut self.show.io, "I/O");
                     ui.checkbox(&mut self.show.color, "Track Color");
                 });
-                later(ui, &["Mix Window Views", "Narrow Mix"]);
+                ui.menu_button("Mix Window Views", |ui| {
+                    let show = &mut self.mixer_show;
+                    ui.checkbox(&mut show.inserts, "Inserts A-E");
+                    ui.checkbox(&mut show.more_inserts, "Inserts F-J");
+                    ui.checkbox(&mut show.sends, "Sends A-E");
+                    ui.checkbox(&mut show.more_sends, "Sends F-J");
+                    ui.checkbox(&mut show.io, "I/O");
+                    ui.checkbox(&mut show.faders, "Meters and Faders");
+                });
+                let narrow = egui::Button::new("Narrow Mix").selected(self.mixer_show.narrow);
+                if ui.add(narrow.shortcut_text("Ctrl+Alt+M")).clicked() {
+                    ui.close();
+                    self.mixer_show.narrow ^= true;
+                }
                 ui.menu_button("Rulers", |ui| {
                     ui.checkbox(&mut self.show.bars, "Bars|Beats");
                     ui.checkbox(&mut self.show.minutes, "Min:Secs");
