@@ -200,6 +200,9 @@ fn output(player: Player, id: Option<&str>, block: Option<u32>) -> Result<Playba
     }
 }
 
+/// The desktop is in the middle of publishing a seek.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Contested;
 #[derive(Default)]
 struct Control {
     notices: Notices,
@@ -223,32 +226,45 @@ impl Control {
         self.seek_generation.fetch_add(1, SeqCst);
     }
     fn requested_seek(&self) -> Option<(u64, u64)> {
+        self.pending_seek().ok().flatten()
+    }
+    /// The seek not applied yet, or an error while one is being written.
+    fn pending_seek(&self) -> std::result::Result<Option<(u64, u64)>, Contested> {
         let generation = self.seek_generation.load(SeqCst);
-        if generation % 2 == 1 || generation == self.seek_applied.load(SeqCst) {
-            return None;
+        if generation == self.seek_applied.load(SeqCst) {
+            return Ok(None);
         }
         let target = self.seek_target.load(SeqCst);
-        (generation == self.seek_generation.load(SeqCst)).then_some((generation, target))
+        if generation % 2 == 1 || generation != self.seek_generation.load(SeqCst) {
+            return Err(Contested);
+        }
+        Ok(Some((generation, target)))
     }
-    /// Everything asked for since the last callback. Play or pause applies
-    /// ahead of the seek, so no audio runs between the two.
+    /// Everything asked for since the last callback. The command applies ahead
+    /// of the seek, so no audio runs between the two.
     fn take(&self) -> (u64, Option<(u64, u64)>) {
-        let seek = self.requested_seek();
-        let command = self.command.swap(0, SeqCst);
-        self.settle(command, seek)
+        self.collect(|| ())
     }
-    /// A command can follow a seek newer than the one read ahead of it.
-    fn settle(&self, command: u64, seek: Option<(u64, u64)>) -> (u64, Option<(u64, u64)>) {
-        if command == 0 {
-            return (0, seek);
+    /// `between` lets tests act as the desktop at the one point that matters.
+    fn collect(&self, mut between: impl FnMut()) -> (u64, Option<(u64, u64)>) {
+        let mut command = 0;
+        let mut seek = Ok(None);
+        // A seek read ahead of an empty command slot is newer than every command
+        // taken so far, and no command posted before it can be missing.
+        for _ in 0..4 {
+            seek = self.pending_seek();
+            between();
+            match self.command.swap(0, SeqCst) {
+                0 => break,
+                newer => command = newer,
+            }
         }
-        if self.seek_generation.load(SeqCst) % 2 == 1 {
-            // That seek is still being written. Keep the command for the next
-            // callback unless an even newer one has taken its place.
-            let _ = self.command.compare_exchange(0, command, SeqCst, SeqCst);
-            return (0, None);
+        if seek.is_err() && command == PLAY {
+            // Playing on would start at a place the desktop already left.
+            let _ = self.command.compare_exchange(0, PLAY, SeqCst, SeqCst);
+            command = 0;
         }
-        (command, self.requested_seek().or(seek))
+        (command, seek.unwrap_or(None))
     }
     fn cursor(&self) -> u64 {
         self.requested_seek()
@@ -483,15 +499,47 @@ mod tests {
         p.render(&mut [[0.; 2]; 64]);
         assert_eq!(p.position(), 100);
         assert_eq!(control.take().0, 0);
-        // A newer seek and Play arrive right after the callback read the first.
+        // Another seek and Play land right after the callback read the first.
         control.seek(200);
-        let first = control.requested_seek();
-        control.seek(300);
-        let (command, seek) = control.settle(PLAY, first);
+        let mut once = Some(());
+        let (command, seek) = control.collect(|| {
+            if once.take().is_some() {
+                control.seek(300);
+                control.command.store(PLAY, SeqCst);
+            }
+        });
         assert_eq!((command, seek.map(|s| s.1)), (PLAY, Some(300)));
-        // An unfinished seek holds the command back.
-        control.seek_generation.fetch_add(1, SeqCst);
-        assert_eq!(control.settle(PLAY, first), (0, None));
+        // Pause and a seek land after an empty read. Neither may be lost.
+        let control = Control::default();
+        let mut once = Some(());
+        let first = control.collect(|| {
+            if once.take().is_some() {
+                control.command.store(PAUSE, SeqCst);
+                control.seek(50);
+            }
+        });
+        assert_eq!((first.0, first.1.map(|s| s.1)), (PAUSE, Some(50)));
+        // A third seek starts while Play waits. Hold Play, but never Pause.
+        let control = Control::default();
+        control.seek(200);
+        control.command.store(PLAY, SeqCst);
+        let mut once = Some(());
+        let held = control.collect(|| {
+            if once.take().is_some() {
+                control.seek_generation.fetch_add(1, SeqCst);
+            }
+        });
+        assert_eq!(held, (0, None));
+        assert_eq!(control.command.load(SeqCst), PLAY);
+        control.command.store(PAUSE, SeqCst);
+        assert_eq!(control.take(), (PAUSE, None));
+        p.play();
+        playing = true;
+        transport_command(&mut p, &mut playing, PAUSE);
+        let before = p.position();
+        p.render(&mut [[0.; 2]; 64]);
+        assert_eq!(p.position(), before);
+        control.command.store(PLAY, SeqCst);
         control.seek_generation.fetch_add(1, SeqCst);
         assert_eq!(control.take().0, PLAY);
         Ok(())
