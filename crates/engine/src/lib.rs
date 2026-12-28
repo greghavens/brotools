@@ -7,6 +7,8 @@ mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
 pub mod midi;
+mod notes;
+pub use notes::{Controller, NoteChange};
 mod pan;
 pub mod plugins;
 mod ranges;
