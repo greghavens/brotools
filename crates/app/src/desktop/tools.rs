@@ -488,6 +488,38 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn a_range_that_starts_on_an_instrument_still_duplicates_and_pastes() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.add_midi(None)?;
+        let mut doc = window.studio.doc.clone().unwrap();
+        let midi = doc.tracks.pop().unwrap();
+        assert!(midi.midi.is_some());
+        doc.tracks.insert(0, midi);
+        let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+        window.studio.refresh(doc, path, pool)?;
+        let span = || {
+            let mut span = Span::new(0, 12_000);
+            span.extend(2, 24_000);
+            Some(span)
+        };
+        window.studio.span = span();
+        window.studio.run(Action::Duplicate)?;
+        assert!(
+            window
+                .clips(1)
+                .iter()
+                .any(|c| c.0 == 24_000 && c.2 == 12_000)
+        );
+        window.studio.run(Action::Undo(false))?;
+        let before = window.clips(1);
+        window.studio.span = span();
+        window.studio.run(Action::Copy(true))?;
+        window.studio.run(Action::Paste)?;
+        let total = |clips: &[(u64, u64, u64)]| clips.iter().map(|c| c.2).sum::<u64>();
+        assert_eq!(total(&window.clips(1)), total(&before));
+        Ok(())
+    }
+    #[test]
     fn a_selection_never_loops_past_the_end() -> Result<()> {
         let mut window = Window::new()?;
         window.studio.span = Some(Span::new(0, 40_000));
