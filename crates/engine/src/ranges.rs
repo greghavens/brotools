@@ -146,7 +146,7 @@ fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool, numbers: &mut Numbers) -> Re
         }
         *clips = parts;
     }
-    groups::part_groups(clips, at, loops, numbers)
+    groups::part_groups(clips, at, loops, numbers, None)
 }
 /// Where the first locked clip plays from this position on.
 pub(super) fn stop(clips: &[Clip], from: u64) -> u64 {
