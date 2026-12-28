@@ -21,6 +21,8 @@ const LATENCY: Duration = Duration::from_secs(2);
 /// Bits of a gap's number. Half of what they count exceeds the slots of any
 /// queue, so two numbers always tell which came first.
 const COUNT: u32 = 20;
+/// Set in the played count for good once the output has failed.
+const FAILED: u64 = 1 << 63;
 
 /// One stretch without gaps: its first estimates of when frame zero crossed the
 /// converter, which place a take, and its latest, which show how far the
@@ -195,11 +197,17 @@ impl Anchors {
             self.missed.store((frame << COUNT | number) << 1, Release);
         }
     }
-    /// One reader at a time, which `Clock::view` sees to.
-    fn drain(&self, runs: &mut Vec<Run>, window: u64) {
+    /// One reader at a time, which `Clock::view` sees to. Estimates from the
+    /// frame `end` gives on are left where they are.
+    fn drain(&self, runs: &mut Vec<Run>, window: u64, end: impl Fn() -> u64) {
         // In this order a gap is seen here, in its slot, or both.
         let missed = self.missed.load(Acquire);
-        let noted = self.noted.load(Acquire);
+        let mut noted = self.noted.load(Acquire);
+        let (read, end) = (self.read.load(Relaxed), end());
+        let frame = |n: usize| self.slots[n % self.slots.len()][0].load(Relaxed);
+        while noted > read && frame(noted - 1) >= end {
+            noted -= 1;
+        }
         self.take(runs, window, missed, noted);
     }
     fn take(&self, runs: &mut Vec<Run>, window: u64, missed: u64, noted: usize) {
@@ -251,13 +259,12 @@ pub struct Clock {
     output: Anchors,
     /// What came of both so far. No callback touches it.
     history: Mutex<[Vec<Run>; 2]>,
+    /// Frames of the output blocks that count, and `FAILED`.
     played: AtomicU64,
     /// Timeline frames the take is planned to cover.
     planned: AtomicU64,
     moved: AtomicU64,
     lost: AtomicU64,
-    /// `played` when the output failed. A block on its way then is left out.
-    held: AtomicU64,
 }
 /// Callbacks use only what is atomic here: `captured`, `playing`, the two that
 /// report a gap, `lose` and `moved`. The rest reads the history.
@@ -275,7 +282,6 @@ impl Clock {
             planned: AtomicU64::new(u64::MAX),
             moved: AtomicU64::new(u64::MAX),
             lost: AtomicU64::new(u64::MAX),
-            held: AtomicU64::new(u64::MAX),
         }
     }
     /// Frames to reserve beside a take of `total` for what is captured before
@@ -299,15 +305,23 @@ impl Clock {
     }
     /// The next `count` frames will be heard `latency` after `now`.
     fn playing(&self, count: usize, now: Instant, latency: Duration) {
+        let frame = self.played.load(Relaxed);
         // Nothing a failed device still asks for belongs to the take.
-        if self.lost() {
+        if frame & FAILED != 0 {
             return;
         }
-        let frame = self.played.load(Relaxed);
         self.output
             .note(frame, self.zero(frame, now, nanos(latency)));
-        // Whoever sees these frames also sees the timing noted for them.
-        self.played.store(frame + count as u64, Release);
+        self.commit(frame, count);
+    }
+    /// Counts a block along with the timing noted for it, unless the output
+    /// failed first.
+    fn commit(&self, frame: u64, count: usize) {
+        let next = frame + count as u64;
+        let _ = self.played.compare_exchange(frame, next, Release, Relaxed);
+    }
+    fn played(&self) -> u64 {
+        self.played.load(Acquire) & !FAILED
     }
     pub fn plan(&self, total: u64) {
         self.planned.store(total, Relaxed);
@@ -316,8 +330,8 @@ impl Clock {
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let [input, output] = &mut *history;
         let window = 2 * u64::from(self.rate);
-        self.input.drain(input, window);
-        self.output.drain(output, window);
+        self.input.drain(input, window, || u64::MAX);
+        self.output.drain(output, window, || self.played());
         read(View {
             clock: self,
             input,
@@ -359,7 +373,7 @@ impl Clock {
     /// The output has been given the first `span` timeline frames. Until then
     /// a gap could still delay them.
     pub fn given(&self, span: u64) -> bool {
-        self.played.load(Acquire) >= span.saturating_add(self.delay)
+        self.played() >= span.saturating_add(self.delay)
     }
     /// The input dropped audio after `frame` captured frames.
     pub fn missed_input(&self, frame: u64) {
@@ -369,7 +383,7 @@ impl Clock {
     /// that no longer proves anything was heard.
     pub fn missed_output(&self) {
         if !self.lost() {
-            self.output.miss(self.played.load(Relaxed));
+            self.output.miss(self.played());
         }
     }
     /// A gap lies in the first `heard` timeline frames, or among the captured
@@ -388,7 +402,7 @@ impl Clock {
     pub fn lose(&self, now: Instant) {
         // One error callback reports every failure, and the first one counts.
         if !self.lost() {
-            self.held.store(self.played.load(Acquire), Relaxed);
+            self.played.fetch_or(FAILED, AcqRel);
             self.lost.store(self.since(now) as u64, Release);
         }
     }
@@ -485,7 +499,7 @@ impl<'a> View<'a> {
                 let most = last.gap.max(sure);
                 ran.max(last.began.max(sure) as f64).min(most as f64)
             });
-            heard = heard.min(clock.held.load(Relaxed)).min(ran.round() as u64);
+            heard = heard.min(clock.played()).min(ran.round() as u64);
         }
         match heard {
             u64::MAX => heard,
@@ -509,7 +523,7 @@ impl Tap {
     }
     /// Call before `begin` when the transport leaves its straight run.
     pub fn moved(&self) {
-        let at = self.clock.played.load(Relaxed);
+        let at = self.clock.played();
         let _ = self
             .clock
             .moved
@@ -935,10 +949,10 @@ mod tests {
         anchors.miss(480);
         // The first reader comes while the callback is adding the next block.
         let next = anchors.fill(480, 0).unwrap();
-        anchors.drain(&mut runs, 96_000);
+        anchors.drain(&mut runs, 96_000, || u64::MAX);
         assert_eq!(gaps(&runs), [480]);
         anchors.noted.store(next, Release);
-        anchors.drain(&mut runs, 96_000);
+        anchors.drain(&mut runs, 96_000, || u64::MAX);
         assert_eq!(gaps(&runs), [480, u64::MAX]);
         // The callback resumes between the two looks of a reader, which then
         // sees the gap waiting, in its slot, or both.
@@ -952,16 +966,16 @@ mod tests {
             }
             anchors.take(&mut runs, 96_000, missed, noted);
             assert!(gaps(&runs).contains(&n));
-            anchors.drain(&mut runs, 96_000);
+            anchors.drain(&mut runs, 96_000, || u64::MAX);
             assert_eq!(runs.last().unwrap().gap, u64::MAX);
         }
         assert_eq!(gaps(&runs), [480, 960, 1440, u64::MAX]);
         // Of two gaps before the next block, the first one counts, once.
         anchors.miss(1920);
         anchors.miss(1930);
-        anchors.drain(&mut runs, 96_000);
+        anchors.drain(&mut runs, 96_000, || u64::MAX);
         anchors.note(1920, 0);
-        anchors.drain(&mut runs, 96_000);
+        anchors.drain(&mut runs, 96_000, || u64::MAX);
         assert_eq!(gaps(&runs), [480, 960, 1440, 1920, u64::MAX]);
     }
     #[test]
@@ -1016,26 +1030,65 @@ mod tests {
     }
     #[test]
     fn a_block_after_the_loss_was_never_heard() {
-        // The callback is not running at the loss, or is about to publish.
-        for in_flight in [false, true] {
+        let clock = Clock::new(48000, 0, false);
+        clock.plan(1440);
+        let at = |ms| clock.base + Duration::from_millis(ms);
+        let ahead = Duration::from_millis(10);
+        (0..2).for_each(|n| clock.playing(480, at(n * 10), ahead));
+        clock.lose(at(50));
+        clock.missed_output();
+        clock.playing(480, at(60), ahead);
+        clock.lose(at(70));
+        assert_eq!(clock.span(), 960);
+        assert!(clock.cut(1440) && !clock.cut(960));
+    }
+    #[test]
+    fn a_block_counts_with_its_timing_or_not_at_all() {
+        // The third block is noted before or after the loss, and counted
+        // before or after it. Someone may read at any moment.
+        for (noted, counted, early) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
             let clock = Clock::new(48000, 0, false);
-            clock.plan(1440);
-            let at = |ms| clock.base + Duration::from_millis(ms);
+            clock.plan(480);
+            let at = |us| clock.base + Duration::from_micros(us);
             let ahead = Duration::from_millis(10);
-            (0..2).for_each(|n| clock.playing(480, at(n * 10), ahead));
-            clock.lose(at(50));
-            if in_flight {
+            clock.captured(0, at(0), Duration::ZERO);
+            clock.playing(480, at(0), ahead);
+            clock.playing(480, at(11_000), ahead);
+            let note = || {
                 clock
                     .output
-                    .note(960, clock.zero(960, at(60), nanos(ahead)));
-                clock.played.store(1440, Release);
-            } else {
-                clock.missed_output();
-                clock.playing(480, at(60), ahead);
+                    .note(960, clock.zero(960, at(20_000), nanos(ahead)))
+            };
+            if noted {
+                note();
             }
-            clock.lose(at(70));
-            assert_eq!(clock.span(), 960);
-            assert!(clock.cut(1440) && !clock.cut(960));
+            if early {
+                clock.follow();
+            }
+            if counted {
+                clock.commit(960, 480);
+            }
+            clock.lose(at(20_500));
+            let known = |c: &Clock| (c.span(), c.lead(), c.cut(480));
+            let before = early.then(|| known(&clock));
+            if !noted {
+                note();
+            }
+            if !counted {
+                clock.commit(960, 480);
+            }
+            let wanted = match counted {
+                true => (504, Some(480), false),
+                false => (456, Some(528), true),
+            };
+            assert_eq!(known(&clock), wanted, "{noted} {counted} {early}");
+            assert!(before.is_none_or(|b| b == wanted));
         }
     }
     #[test]
@@ -1078,13 +1131,13 @@ mod tests {
                 let mut runs = vec![];
                 anchors.note(0, 0);
                 if early {
-                    anchors.drain(&mut runs, 96_000);
+                    anchors.drain(&mut runs, 96_000, || u64::MAX);
                 }
                 (0..reports).for_each(|n| anchors.miss(480 + n));
-                anchors.drain(&mut runs, 96_000);
+                anchors.drain(&mut runs, 96_000, || u64::MAX);
                 assert_eq!((runs.len(), runs[0].gap), (1, 480));
                 anchors.note(480 + reports, 0);
-                anchors.drain(&mut runs, 96_000);
+                anchors.drain(&mut runs, 96_000, || u64::MAX);
                 assert_eq!((runs.len(), runs[0].gap), (2, 480));
                 assert_eq!(runs[1].gap, u64::MAX);
             }
@@ -1102,7 +1155,7 @@ mod tests {
                 anchors.miss(n + 1);
             }
             anchors.note(from + 96_000, 0);
-            anchors.drain(&mut runs, 96_000);
+            anchors.drain(&mut runs, 96_000, || u64::MAX);
             let last = runs.last().unwrap();
             assert_eq!((last.last, last.gap), (from + 95_999, from + 96_000));
             runs.clear();
