@@ -482,8 +482,23 @@ impl Session {
     }
 }
 
-/// Puts new contents in place of the known ones in one step. The known ones go
-/// into a backup next to the file, which is returned.
+/// Held while a file is replaced. Every window of this computer that saves to
+/// the same file waits for the same lock, which lies outside the user's folder.
+fn turn(path: &Path) -> Result<std::fs::File> {
+    let place = parent(path).canonicalize()?;
+    let place = place.join(path.file_name().ok_or("missing file name")?);
+    let name = assets::sha256(place.as_os_str().as_encoded_bytes());
+    let lock = std::env::temp_dir().join(format!("brotools-{name}.lock"));
+    let mut options = std::fs::OpenOptions::new();
+    let file = options.create(true).truncate(false).write(true).open(&lock);
+    // Another user of this computer may have made it.
+    let file = file.or_else(|_| std::fs::File::open(&lock))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Puts new contents in place of the known ones in one step. The previous file
+/// becomes a backup next to it, which is returned.
 pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Result<PathBuf> {
     if path.symlink_metadata()?.is_symlink() {
         return Err("use Save As for symbolic links".into());
@@ -498,20 +513,32 @@ pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Res
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     temp.as_file().sync_all()?;
+    let _turn = turn(path)?;
     if std::fs::read(path)? != known {
         return Err("the file changed on disk, use Save As".into());
     }
-    let mut backup = tempfile::Builder::new()
-        .prefix("brotools-backup-")
-        .suffix(suffix)
-        .tempfile_in(parent(path))?;
-    backup.write_all(known)?;
-    backup.as_file().sync_all()?;
-    let (_, saved) = backup.keep()?;
-    if std::fs::read(path)? != known {
+    let mut backup = tempfile::Builder::new();
+    backup.prefix("brotools-backup-").suffix(suffix);
+    // The file itself is kept where the disk allows it. Whatever another
+    // program still writes into it is then in the backup.
+    let saved = match backup.make_in(parent(path), |to| std::fs::hard_link(path, to)) {
+        Ok(link) => link.into_temp_path(),
+        Err(_) => {
+            let mut copy = backup.tempfile_in(parent(path))?;
+            copy.write_all(known)?;
+            copy.as_file().sync_all()?;
+            copy.into_temp_path()
+        }
+    };
+    if std::fs::read(path)? != known || std::fs::read(&saved)? != known {
         return Err("the file changed during save".into());
     }
+    let saved = saved.keep()?;
     temp.persist(path)?;
+    if std::fs::read(&saved)? != known {
+        let place = saved.display();
+        return Err(format!("another program saved at the same time, see {place}").into());
+    }
     Ok(saved)
 }
 
@@ -533,7 +560,8 @@ pub struct History {
     revision: u64,
 }
 impl History {
-    fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
+    /// Every file the session or a step of its history plays.
+    pub fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
             .flat_map(|session| assets::sources(session).map(|f| f.0))
