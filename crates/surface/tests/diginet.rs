@@ -751,6 +751,7 @@ fn a_frame_that_lacks_a_command_ends_every_hold() {
         (2, &[0xb0, 0x40, 0x40, 0, 0x7f]),
         (1, &[0xb0, 0, 0x7f, 0x21, 0x70]),
         (1, &[0x10, 0x1c]),
+        (1, &[0xf0, 0x10, 0x1c]),
     ] {
         let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
         s.receive(0, &frame(0, 2, 0, 0, 1, &press), ms(2));
@@ -790,6 +791,11 @@ fn an_old_number_is_a_repetition_or_the_end_of_the_session() {
     let mut s = ready("Digidesign Control 24", &state).0;
     s.receive(0, &press(1, 0), ms(2));
     s.receive(0, &frame(0, 1, 0, 0, 1, &[0x90, 9, 0x40]), ms(3));
+    assert_eq!(s.events(), [solo, Event::Link { unit: 0, up: false }]);
+    let mut s = ready("Digidesign Control 24", &state).0;
+    for count in [1, 2] {
+        s.receive(0, &frame(0, 1, 0, 0, count, &[0x90, 7, 0x40]), ms(3));
+    }
     assert_eq!(s.events(), [solo, Event::Link { unit: 0, up: false }]);
     // Numbers may also run over the end.
     let mut s = ready("Digidesign Control 24", &state).0;
@@ -861,4 +867,28 @@ fn an_answer_with_anything_in_it_is_none() {
     state.tracks[0].solo = true;
     s.show(&state, ms(12));
     assert_eq!(s.output(0), []);
+}
+
+#[test]
+fn a_quick_new_touch_does_not_take_over_what_the_motor_did() {
+    let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
+    let top = [0xb0, 0, 0x7f, 0x20, 0x70];
+    let zero = [0xb0, 0, 0, 0x20, 0];
+    let bodies = [
+        &[0x90, 9, 0x40][..],
+        &top,
+        &[0x90, 9, 0],
+        &zero,
+        &[0x90, 9, 0x40],
+    ];
+    for (n, body) in (1..).zip(bodies) {
+        s.receive(0, &frame(0, n, 0, 0, 1, body), ms(10));
+    }
+    let on = ONE;
+    let position = 1.;
+    let events = [
+        Event::Touch { on, held: true },
+        Event::Fader { on, position },
+    ];
+    assert_eq!(s.events(), events);
 }
