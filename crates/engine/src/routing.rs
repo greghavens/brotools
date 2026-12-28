@@ -163,17 +163,28 @@ fn lay(input: &[Frame], output: &mut [Frame], spot: Option<[Frame; 2]>, gain: Fr
 impl Graph {
     pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
         let mut key_count = 0;
-        let plans = tracks
-            .iter()
-            .map(|t| Plan::new(&t.inserts, &t.name, rate, &mut key_count))
-            .collect::<Result<Vec<_>>>()?;
+        let asleep = crate::takes::asleep(tracks);
+        let plan = |(t, asleep): (&Track, &bool)| {
+            if *asleep {
+                // It only has to be sound, for when the lane is chosen.
+                Plan::new(&t.inserts, &t.name, rate, &mut 0)?;
+                return Ok(Plan::default());
+            }
+            Plan::new(&t.inserts, &t.name, rate, &mut key_count)
+        };
+        let plans = tracks.iter().zip(&asleep).map(plan);
+        let plans = plans.collect::<Result<Vec<_>>>()?;
         let processed = plans.iter().any(|p| p.active);
         let build = |arrive: &[usize]| {
             let mut keys = 0;
             let built = tracks
                 .iter()
                 .zip(arrive)
-                .map(|(t, &late)| Rack::build(&t.inserts, rate, &mut keys, late));
+                .zip(&asleep)
+                .map(|((t, &late), &asleep)| match asleep {
+                    true => (Rack::default(), vec![None; t.inserts.len()]),
+                    false => Rack::build(&t.inserts, rate, &mut keys, late),
+                });
             let (racks, live): (Vec<_>, Vec<_>) = built.unzip();
             (racks, Controls::new(live))
         };
