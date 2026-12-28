@@ -131,7 +131,10 @@ impl Desk {
         others: &[Desk],
         ctx: &egui::Context,
     ) -> Self {
-        let worker = match clash(&pairs, others) {
+        let network = built_in()
+            .iter()
+            .any(|p| p.name == profile && p.protocol == Protocol::Osc);
+        let worker = match clash(&pairs, others, network) {
             Some(e) => Err(e),
             None => connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string()),
         };
@@ -210,6 +213,14 @@ impl Panel {
     }
 }
 
+/// How far apart the sides of a strip were when its knob began to turn. Good
+/// only shortly after a move, and while the strip is where that move left it.
+pub(super) struct Wide {
+    apart: f32,
+    left_at: Option<brotools_engine::Pan>,
+    when: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Surfaces {
     desks: Vec<Desk>,
@@ -219,6 +230,7 @@ pub(super) struct Surfaces {
     held: Vec<(usize, Target)>,
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
+    pub(super) wide: std::collections::BTreeMap<u64, Wide>,
     /// The winding button that is down, and when it last moved the cursor.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
@@ -414,6 +426,7 @@ impl Studio {
             } => self.turn(id, |t| t.gain = mix::gain_at(position)),
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
+                self.surfaces.wide.remove(&track);
                 self.turn(track, |t| shift(t, ticks as f32 * 0.02));
             }
             Event::PanTo { track, at } => {
@@ -465,10 +478,21 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
-        let doc = self.mix_before.as_ref().or(self.doc.as_ref());
-        let pan = doc.and_then(|d| d.tracks.get(i)?.pan);
-        let apart = pan.and_then(|p| Some((p.right? - p.left) / 2.));
-        self.turn(id, |t| place(t, at, apart.unwrap_or(0.)));
+        let pan = |s: &Self| s.doc.as_ref().and_then(|d| d.tracks.get(i)?.pan);
+        let now = pan(self);
+        let last = self.surfaces.wide.get(&id);
+        let last = last.filter(|w| w.when.elapsed() < REST && w.left_at == now);
+        let apart = last.map(|w| w.apart).unwrap_or_else(|| {
+            let sides = now.and_then(|p| Some((p.right? - p.left) / 2.));
+            sides.unwrap_or(0.)
+        });
+        self.turn(id, |t| place(t, at, apart));
+        let wide = Wide {
+            apart,
+            left_at: pan(self),
+            when: Instant::now(),
+        };
+        self.surfaces.wide.insert(id, wide);
     }
     fn strip(&mut self, id: u64, key: StripKey) {
         let Some(i) = self.surfaces.track(id) else {
@@ -481,7 +505,10 @@ impl Studio {
                 self.pick(i);
                 self.reveal = Some(i);
             }
-            StripKey::Pot => self.turn(id, |t| place(t, 0., 1.)),
+            StripKey::Pot => {
+                self.surfaces.wide.remove(&id);
+                self.turn(id, |t| place(t, 0., 1.));
+            }
             StripKey::Insert => {
                 let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
                 if used.is_some_and(|t| !t.inserts.is_empty()) {
@@ -707,7 +734,7 @@ impl Studio {
                     ui.label("Bro Tools listens to this device only.");
                 }
                 let ready = |p: &Pair| !p.input.is_empty() && (network || !p.output.is_empty());
-                let clash = clash(&panel.pairs, &self.surfaces.desks);
+                let clash = clash(&panel.pairs, &self.surfaces.desks, network);
                 if let Some(e) = &clash {
                     ui.colored_label(C::LIGHT_RED, e);
                 }
@@ -784,12 +811,16 @@ fn place(track: &mut Track, at: f32, apart: f32) {
     }
 }
 /// The first port of a setup that is used twice, by itself or by another desk.
-fn clash(pairs: &[Pair], desks: &[Desk]) -> Option<String> {
+fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
     let all = pairs.iter().enumerate();
     all.clone().find_map(|(n, pair)| {
         let same = |p: &Pair| {
             let one = |a: &String, b: &String| !a.is_empty() && a == b;
-            if one(&p.input, &pair.input) {
+            // Port zero asks the system for a free one each time.
+            let any = |a: &String| {
+                network && a.parse().is_ok_and(|a: std::net::SocketAddr| a.port() == 0)
+            };
+            if one(&p.input, &pair.input) && !any(&p.input) {
                 return Some(&pair.input);
             }
             one(&p.output, &pair.output).then_some(&pair.output)
@@ -947,6 +978,115 @@ mod tests {
         // Back in the middle the strip is as wide as before the move.
         studio.heed(0, to(0.), true);
         assert_eq!(sides(&studio), (-1., 1.));
+        // An edit still open elsewhere does not bring back an older width.
+        studio.heed(0, Event::Pan { track, ticks: 10 }, true);
+        assert!(studio.mix_before.is_some());
+        studio.heed(0, to(0.), true);
+        let (left, right) = sides(&studio);
+        assert!((left + 0.9).abs() < 1e-6 && (right - 0.9).abs() < 1e-6);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        // Undo brings the old width back for good.
+        studio.commit_pending_mix();
+        let before = sides(&studio);
+        studio.heed(0, to(0.75), true);
+        studio.action(Action::Undo(false));
+        assert_eq!(sides(&studio), before);
+        studio.doc.as_mut().unwrap().tracks[1]
+            .pan
+            .as_mut()
+            .unwrap()
+            .left = 0.;
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-0.5, 0.5));
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        // The fader and the buttons leave a pan move alone.
+        studio.heed(0, to(1.), true);
+        let on = Target::Track(track);
+        studio.heed(0, Event::Fader { on, position: 0.5 }, true);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Mute,
+            },
+            true,
+        );
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-1., 1.));
+        // Coming back to the same place another way keeps the new width.
+        studio.heed(0, to(1.), true);
+        for ticks in [-50, 50] {
+            studio.heed(0, Event::Pan { track, ticks }, true);
+        }
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (0., 0.));
+        studio.commit_pending_mix();
+        studio.doc.as_mut().unwrap().tracks[1]
+            .pan
+            .as_mut()
+            .unwrap()
+            .right = Some(1.);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        studio.commit_pending_mix();
+        studio.heed(0, to(0.5), true);
+        for _ in 0..2 {
+            studio.action(Action::Undo(false));
+        }
+        assert_eq!(sides(&studio), (0., 1.));
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-0.5, 0.5));
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
+        // A strip rests by itself, whatever turns elsewhere.
+        studio.heed(0, to(0.5), true);
+        let wide = studio.surfaces.wide.get_mut(&track).unwrap();
+        wide.when = Instant::now().checked_sub(REST).unwrap();
+        studio.surfaces.turned = Some(Instant::now());
+        studio.heed(0, to(0.), true);
+        assert_eq!(sides(&studio), (-0.5, 0.5));
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
         // A later move starts from what the last one left.
         studio.heed(0, to(0.5), true);
         studio.commit_pending_mix();
@@ -999,20 +1139,28 @@ mod tests {
             output: output.into(),
         };
         let one = [pair("A in", "A out"), pair("B in", "B out")];
-        assert_eq!(clash(&one, &[]), None);
-        let said = clash(&[pair("A in", "A out"), pair("A in", "B out")], &[]);
+        assert_eq!(clash(&one, &[], false), None);
+        let said = clash(&[pair("A in", "A out"), pair("A in", "B out")], &[], false);
         assert_eq!(said.unwrap(), "A in is already used by unit 1");
-        let said = clash(&[pair("A in", "A out"), pair("B in", "A out")], &[]);
+        let said = clash(&[pair("A in", "A out"), pair("B in", "A out")], &[], false);
         assert_eq!(said.unwrap(), "A out is already used by unit 1");
+        let any = [
+            pair("0.0.0.0:0", "10.0.0.2:10023"),
+            pair("0.0.0.0:0", "10.0.0.3:10023"),
+        ];
+        assert_eq!(clash(&any, &[], true), None);
+        assert!(clash(&any, &[], false).is_some());
+        let fixed = [pair("0.0.0.0:9000", ""), pair("0.0.0.0:9000", "")];
+        assert!(clash(&fixed, &[], true).is_some());
         // Ports not chosen yet are no clash.
-        assert_eq!(clash(&[Pair::default(), Pair::default()], &[]), None);
+        assert_eq!(clash(&[Pair::default(), Pair::default()], &[], false), None);
         let desk = Desk {
             profile: "HUI".into(),
             main: 0,
             pairs: one.to_vec(),
             worker: Err("not started".into()),
         };
-        let said = clash(&[pair("C in", "B out")], &[desk]);
+        let said = clash(&[pair("C in", "B out")], &[desk], false);
         assert_eq!(said.unwrap(), "B out is already used by HUI");
     }
     #[test]
