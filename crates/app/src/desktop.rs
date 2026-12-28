@@ -6,6 +6,7 @@ mod devices;
 mod icons;
 mod locations;
 mod media;
+mod mix;
 mod notes;
 mod plugins;
 mod preflight;
@@ -125,7 +126,13 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
     }
 }
 
-type Prepared = (Option<std::ops::Range<u64>>, Option<String>, Option<u32>);
+/// Loop, device, buffer and channels.
+type Prepared = (
+    Option<std::ops::Range<u64>>,
+    Option<String>,
+    Option<u32>,
+    Option<audio_io::Pick>,
+);
 type WaveTile = Arc<Vec<[f32; 2]>>;
 #[derive(Default)]
 struct Studio {
@@ -140,6 +147,8 @@ struct Studio {
     score: brotools_engine::midi::Score,
     /// Grid value used by the Grid mode.
     grid: brotools_engine::midi::Grid,
+    view: mix::View,
+    meters: mix::Meters,
     mode: tools::Mode,
     tool: tools::Tool,
     span: Option<tools::Span>,
@@ -723,7 +732,8 @@ impl Studio {
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
-                let mut p = doc.audition(&self.path, &mut self.pool)?;
+                let mut p = doc.metered(&self.path, &mut self.pool)?;
+                self.meters.clear();
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
                 if let Some(s) = self.solo {
@@ -804,9 +814,25 @@ impl Studio {
                 }
                 self.refresh(next, self.path.clone(), self.pool.clone())?;
                 self.history.record(before);
-                self.span = Some(span);
+                // Closing the gap moved other audio to this place.
+                let closed = clear && self.mode == tools::Mode::Shuffle;
+                self.span = (!closed).then_some(span);
                 let done = if clear { "Cleared" } else { "Separated" };
                 self.status = format!("{done} the selected range");
+            }
+            Action::Copy(cut) if self.ranged() => {
+                let doc = self.doc.as_ref().ok_or("open a project")?;
+                let span = self.span.clone().ok_or("select a range first")?;
+                let range = span.range();
+                let audio = clipboard::Audio::range(doc, &span)?;
+                if cut {
+                    self.run(Action::ClearRange)?;
+                    self.span = None;
+                    self.cursor = range.start;
+                    self.paste_target = Some(*span.tracks().start());
+                }
+                self.clipboard = Some(audio);
+                self.status = if cut { "Cut range" } else { "Copied range" }.into();
             }
             Action::Copy(cut) => {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
@@ -824,6 +850,33 @@ impl Studio {
             Action::Paste | Action::Duplicate => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let mut next = before.clone();
+                let again = matches!(a, Action::Duplicate) && self.ranged();
+                let copied = match self.span.as_ref().filter(|_| again) {
+                    Some(span) => Some(clipboard::Audio::range(&before, span)?),
+                    None => None,
+                };
+                let held = match a {
+                    Action::Duplicate => copied.as_ref(),
+                    _ => self.clipboard.as_ref(),
+                };
+                if let Some(audio) = held.filter(|a| a.is_range()) {
+                    let (track, at) = match &self.span {
+                        Some(span) if again => (*span.tracks().start(), span.range().end),
+                        Some(span) => (*span.tracks().start(), span.range().start),
+                        None => {
+                            let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
+                            (chosen.ok_or("click the target lane first")?, self.cursor)
+                        }
+                    };
+                    let span = audio.replace(&mut next, track, at)?;
+                    self.refresh(next, self.path.clone(), self.pool.clone())?;
+                    self.history.record(before);
+                    self.cursor = span.range().start;
+                    self.paste_target = Some(track);
+                    self.span = Some(span);
+                    self.status = "Pasted range".into();
+                    return Ok(());
+                }
                 let chosen = if matches!(a, Action::Duplicate) {
                     let (i, j) = self.selection.ok_or("select a clip to duplicate")?;
                     let audio = clipboard::Audio::copy(&before, i, j)?;
@@ -919,7 +972,12 @@ impl Studio {
         Ok(())
     }
     fn setup(&self) -> Prepared {
-        (self.cycle.active(), self.io.output.clone(), self.io.block)
+        (
+            self.cycle.active(),
+            self.io.output.clone(),
+            self.io.block,
+            self.io.output_pick,
+        )
     }
     fn end_playback(&mut self, reason: &str) {
         self.paused = false;
@@ -933,6 +991,9 @@ impl Studio {
         }
     }
     fn poll_playback(&mut self, ctx: &egui::Context) {
+        let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
+        let mixer = self.playback.as_ref().map(|p| &p.mixer);
+        self.meters.listen(mixer, strips);
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
             self.peak = (self.peak * 0.90).max(f32::from_bits(p.ctrl.peak.swap(0, Relaxed) as u32));
@@ -963,6 +1024,12 @@ impl Studio {
             true => Action::SeparateRange,
             false => Action::Split,
         }
+    }
+    /// The part of the selection that lies inside the session.
+    fn loopable(&self) -> Option<std::ops::Range<u64>> {
+        let range = self.span.as_ref()?.range();
+        let range = range.start..range.end.min(self.end);
+        (!range.is_empty()).then_some(range)
     }
     fn ranged(&self) -> bool {
         self.span.as_ref().is_some_and(|s| !s.range().is_empty())
@@ -1394,6 +1461,8 @@ impl Studio {
     fn edit_bar(&mut self, ui: &mut egui::Ui) {
         use brotools_engine::midi::Grid;
         ui.horizontal_wrapped(|ui| {
+            self.view_switch(ui);
+            ui.separator();
             for (mode, name, help, _) in tools::Mode::ALL {
                 let pick = ui.selectable_label(self.mode == mode, name);
                 if pick.on_hover_text(help).clicked() {
@@ -1477,11 +1546,12 @@ impl Studio {
             }
             let playing = self.playback.is_some() && !self.paused;
             let button = egui::Button::new("Loop selection");
+            let range = self.loopable();
             if ui
-                .add_enabled(!playing && !range.is_empty(), button)
+                .add_enabled(!playing && range.is_some(), button)
                 .clicked()
             {
-                self.cycle.recall(Some(range));
+                self.cycle.recall(range);
             }
         });
     }
@@ -1642,6 +1712,7 @@ impl Studio {
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
             {
+                self.selection = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
                 self.drag = Some(tools::Drag::Select);
             }
@@ -2307,6 +2378,14 @@ impl eframe::App for Studio {
                 return;
             }
         }
+        // Taken in every state, or the key would enlarge the whole interface.
+        let switch = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Equals);
+        if ctx.input_mut(|i| i.consume_shortcut(&switch)) {
+            self.view = match self.view {
+                mix::View::Edit => mix::View::Mix,
+                mix::View::Mix => mix::View::Edit,
+            };
+        }
         self.poll_playback(ctx);
         if !self.confirm_close
             && (self.roll.is_some() || self.inspector.is_some() || self.gain_editor.is_some())
@@ -2437,7 +2516,10 @@ impl eframe::App for Studio {
             .frame(egui::Frame::new().fill(PANEL).inner_margin(14))
             .show(ctx, |ui| {
                 self.bar(ui);
-                self.edit_bar(ui);
+                match self.view {
+                    mix::View::Edit => self.edit_bar(ui),
+                    mix::View::Mix => self.mix_bar(ui),
+                }
             });
         egui::TopBottomPanel::bottom("status")
             .frame(egui::Frame::new().fill(PANEL).inner_margin(10))
@@ -2485,7 +2567,10 @@ impl eframe::App for Studio {
                     .on_hover_text(&self.status);
                 });
             });
-        egui::CentralPanel::default().show(ctx, |ui| self.timeline(ui));
+        egui::CentralPanel::default().show(ctx, |ui| match self.view {
+            mix::View::Edit => self.timeline(ui),
+            mix::View::Mix => self.mix_window(ui),
+        });
         self.poll_recovery(ctx);
     }
 }
