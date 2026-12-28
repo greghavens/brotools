@@ -46,24 +46,36 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 
 pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let mut files = BTreeMap::new();
-    for clip in doc.tracks.iter().flat_map(|t| &t.clips) {
-        if let Some(hash) = &clip.sha256
+    let clips = doc.tracks.iter().flat_map(|t| &t.clips);
+    let clips = clips.map(|c| (&c.media, &c.sha256));
+    let sounds = doc.tracks.iter().flat_map(|t| &t.inserts);
+    let sounds = sounds.filter_map(|i| i.impulse.as_ref());
+    for (media, sha256) in clips.chain(sounds.map(|i| (&i.media, &i.sha256))) {
+        if let Some(hash) = sha256
             && (hash.len() != 64
                 || !hash
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         {
-            return Err(format!("invalid SHA-256 on {}", clip.media.display()).into());
+            return Err(format!("invalid SHA-256 on {}", media.display()).into());
         }
-        let entry = files.entry(clip.media.clone()).or_insert(None);
-        if let Some(hash) = &clip.sha256 {
+        let entry = files.entry(media.clone()).or_insert(None);
+        if let Some(hash) = sha256 {
             if entry.as_ref().is_some_and(|previous| previous != hash) {
-                return Err(format!("conflicting identities for {}", clip.media.display()).into());
+                return Err(format!("conflicting identities for {}", media.display()).into());
             }
             *entry = Some(hash.clone());
         }
     }
     Ok(files)
+}
+/// Every media reference of a session with its identity.
+fn references(doc: &mut Session) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
+    doc.tracks.iter_mut().flat_map(|t| {
+        let clips = t.clips.iter_mut().map(|c| (&mut c.media, &mut c.sha256));
+        let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
+        clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
+    })
 }
 #[derive(Serialize)]
 struct Mapping {
@@ -104,8 +116,8 @@ impl Session {
             }
             verified.insert(media, actual);
         }
-        for clip in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            clip.sha256 = Some(verified[&clip.media].clone());
+        for (media, sha256) in references(self) {
+            *sha256 = Some(verified[media].clone());
         }
         Ok(())
     }
@@ -196,10 +208,10 @@ impl Session {
             });
         }
         let mut next = self.clone();
-        for clip in next.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            let (target, digest) = &paths[&clip.media];
-            clip.media = target.clone();
-            clip.sha256 = Some(digest.clone());
+        for (media, sha256) in references(&mut next) {
+            let (target, digest) = &paths[media];
+            *media = target.clone();
+            *sha256 = Some(digest.clone());
         }
         // Validate graph, automation, MIDI and session metadata without
         // caching a second complete decoded copy of a large project.
