@@ -34,6 +34,9 @@ pub struct ClipProps {
     /// Clip groups and loops around this clip, the outermost first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<ClipGroup>,
+    /// Red, green and blue, once one was chosen in place of the track's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
     /// What the last Ungroup took away, for Regroup.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ungrouped: Vec<ClipGroup>,
@@ -336,6 +339,14 @@ impl Session {
             self.tracks[t].clips[c].props.lock.time = on;
         }
         Ok(on)
+    }
+    /// Without a color clips look like their track. Locked ones may have one,
+    /// since it changes neither place nor sound.
+    pub fn color_clips(&mut self, clips: &Clips, color: Option<[u8; 3]>) -> Result<()> {
+        for (t, c) in self.whole_clips(clips)? {
+            self.tracks[t].clips[c].props.color = color;
+        }
+        Ok(())
     }
     /// Name clips, or the clip group they are in.
     pub fn rename_clips(&mut self, clips: &Clips, name: &str) -> Result<()> {
