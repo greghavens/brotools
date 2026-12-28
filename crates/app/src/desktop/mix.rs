@@ -129,6 +129,7 @@ impl Wire {
 
 impl Studio {
     pub(super) fn mix_window(&mut self, ui: &mut egui::Ui) {
+        let picked = self.chosen();
         let Some(doc) = &self.doc else {
             return self.timeline(ui);
         };
@@ -169,8 +170,8 @@ impl Studio {
                         color: tracks::color(doc, i),
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, track),
-                        arm: self.arm.lamp(i, self.io.channels(true)),
-                        picked: self.paste_target == Some(i),
+                        arm: self.arm.lamp(i, self.io.width(true)),
+                        picked: picked == Some(i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,
                         inserts,
