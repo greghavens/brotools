@@ -146,9 +146,10 @@ impl Command8 {
                 }
                 None
             }
-            Message::Cut => {
+            // The number alone does not say which bank it was.
+            Message::Cut(0x90, _) => {
                 self.held = [None; 2];
-                Some(Input::Release)
+                Some(Input::DoubtAll)
             }
             // Without its answer there is no end to a hold either.
             _ if !self.up => None,
