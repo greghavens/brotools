@@ -569,7 +569,7 @@ fn a_name_that_undo_still_needs_stays_free() -> Result<()> {
     let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, None, None)?;
     // The missing file of a cleared insert, and one that appears meanwhile.
     let folder = dir.path().canonicalize()?;
-    take.reserve([folder.join("Track 0 2.wav")].into());
+    take.reserve([folder.join("TRACK 0 2.wav")].into_iter().collect());
     push(&mut capture, &block(4, 0..10));
     std::fs::write(&armed[0].path, b"other")?;
     let takes = takes(take.finish());
@@ -854,7 +854,7 @@ fn one_failed_correction_leaves_every_track_as_captured() -> Result<()> {
         step: 1.0001,
     };
     let unwritten = Err("disk full".to_owned());
-    let none = HashSet::new();
+    let none = Reserved::default();
     let fixed = correct(&vec![unwritten, Ok(good.clone())], warp, &none).unwrap();
     assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.is_file());
     let before = std::fs::read_dir(dir.path())?.count();
