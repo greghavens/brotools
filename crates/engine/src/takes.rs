@@ -61,9 +61,13 @@ impl Session {
 
     /// Branch current clips without making another recording or copying samples.
     pub fn duplicate_take(&mut self, index: usize) -> Result<()> {
-        self.staged(|doc| doc.branch_take(index))
+        self.staged(|doc| doc.branch_take(index, None))
     }
-    fn branch_take(&mut self, index: usize) -> Result<()> {
+    /// The same with other clips. A split pair needs them for both sides.
+    pub fn add_take(&mut self, index: usize, clips: &[(usize, Vec<Clip>)]) -> Result<()> {
+        self.staged(|doc| doc.branch_take(index, Some(clips)))
+    }
+    fn branch_take(&mut self, index: usize, clips: Option<&[(usize, Vec<Clip>)]>) -> Result<()> {
         validate(&self.tracks)?;
         let source = self.tracks.get(index).ok_or("unknown source track")?;
         if source.routing.auxiliary || source.midi.is_some() {
@@ -95,11 +99,15 @@ impl Session {
         });
         self.tracks[index].take = Some(origin);
         let mut copies = Vec::<Track>::new();
-        for track in &self.tracks {
+        for (i, track) in self.tracks.iter().enumerate() {
             if let Some(take) = track.take
                 && (take.group, take.lane) == (group, origin.lane)
             {
                 let mut copy = track.clone();
+                if let Some(all) = clips {
+                    let own = all.iter().find(|(t, _)| *t == i);
+                    copy.clips = own.ok_or("a side of the take is missing")?.1.clone();
+                }
                 // Key inputs find their source by name, so no two may match.
                 let name = format!("{} · Take {lane}", track.name);
                 let taken = |n: &str| self.tracks.iter().chain(&copies).any(|t| t.name == n);
