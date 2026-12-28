@@ -112,7 +112,7 @@ fn defaults(e: &midi::Event) -> bool {
     e.tick == 0
         && match e.meta {
             Some(0x51) => e.data == [0x07, 0xa1, 0x20],
-            Some(0x58) => e.data[..2] == [4, 2],
+            Some(0x58) => e.data.starts_with(&[4, 2]),
             _ => false,
         }
 }
@@ -121,11 +121,12 @@ impl Session {
     /// The tracks as they play, in the same order: without what is inactive,
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
-    pub fn heard(&self) -> Cow<'_, Self> {
+    pub fn heard(&self) -> Result<Cow<'_, Self>> {
         if self.tracks.iter().all(|t| t.props.is_plain()) {
-            return Cow::Borrowed(self);
+            return Ok(Cow::Borrowed(self));
         }
         let mut out = self.clone();
+        let mut made = automation::Products::default();
         for (i, track) in out.tracks.iter_mut().enumerate() {
             if !self.is_active(i) {
                 track.mute = true;
@@ -139,18 +140,23 @@ impl Session {
             }
             track.mute |= self.is_muted(i);
             let masters = self.masters(i);
-            self.apply(track, &masters);
+            self.apply(track, &masters, &mut made)?;
         }
-        Cow::Owned(out)
+        Ok(Cow::Owned(out))
     }
     /// Multiply the faders and automation of these masters into a track.
-    pub(super) fn apply(&self, track: &mut Track, masters: &BTreeSet<usize>) {
+    pub(super) fn apply(
+        &self,
+        track: &mut Track,
+        masters: &BTreeSet<usize>,
+        made: &mut automation::Products,
+    ) -> Result<()> {
         if masters.is_empty() {
-            return;
+            return Ok(());
         }
         for master in masters.iter().map(|&m| &self.tracks[m]) {
             track.gain *= master.gain;
-            track.gain_points = automation::product(&track.gain_points, &master.gain_points);
+            track.gain_points = made.of(&track.gain_points, &master.gain_points)?;
         }
         // Points end where a fader does. The fader takes what is above.
         let peak = track.gain_points.iter().map(|p| p.gain).fold(0., f32::max);
@@ -163,6 +169,7 @@ impl Session {
             });
             track.gain_points = points.collect();
         }
+        Ok(())
     }
     /// Neither the track nor a folder around it was made inactive.
     pub fn is_active(&self, i: usize) -> bool {
@@ -176,12 +183,16 @@ impl Session {
             if self.tracks[i].mute {
                 return true;
             }
-            let folder = self.parent(i);
-            let folder = folder.filter(|&f| self.tracks[f].kind() == Kind::Folder);
-            let above = self.vcas(i).chain(folder);
-            open.extend(above.filter(|&n| seen.insert(n)));
+            open.extend(self.mutes(i).into_iter().filter(|&n| seen.insert(n)));
         }
         false
+    }
+    /// The masters and basic folders whose mute reaches this track. Routing
+    /// folders mute what plays through them, not what is in them.
+    pub(super) fn mutes(&self, i: usize) -> BTreeSet<usize> {
+        let folders = self.folder_chain(i).unwrap_or_default().into_iter();
+        let basic = folders.filter(|&f| self.tracks[f].kind() == Kind::Folder);
+        self.vcas(i).chain(basic).collect()
     }
 
     /// Everything a saved document has to keep about folders, groups and VCAs.
@@ -189,6 +200,11 @@ impl Session {
         self.grouping.validate()?;
         let mut folders = BTreeSet::new();
         for t in &self.tracks {
+            // Checked here, as inactive clips never reach the player.
+            let stray = |c: &Clip| c.props.channel.is_some_and(|n| n > 1 || c.right.is_some());
+            if t.clips.iter().any(stray) {
+                return Err(format!("invalid clip in {}", t.name).into());
+            }
             if let Some(f) = t.props.folder
                 && (f.id == 0 || !folders.insert(f.id))
             {
@@ -445,6 +461,7 @@ impl Session {
                 return Err("select a track first".into());
             }
             let home = doc.tracks[last].props.within;
+            let mut lanes = automation::Products::default();
             let mut names = doc.names();
             let count = doc.tracks.len();
             let mut anchors = Vec::new();
@@ -453,7 +470,7 @@ impl Session {
                 let near = if what.after_last { last } else { first };
                 let near = doc.sides(near).last().copied().unwrap_or(near);
                 for _ in 0..what.copies {
-                    let mut made = doc.copy_unit(unit, what, &mut names)?;
+                    let mut made = doc.copy_unit(unit, what, &mut names, &mut lanes)?;
                     for (track, &i) in made.iter_mut().zip(unit) {
                         let inside = doc.folder_chain(i).unwrap_or_default();
                         if what.after_last && !inside.iter().any(|f| unit.contains(f)) {
@@ -469,6 +486,8 @@ impl Session {
                 for m in doc.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
                     m.format = 1;
                 }
+                // Without the tempo changes a gap can get too long to write.
+                midi::Score::compile(doc)?;
             }
             let new = doc.weave(count, &anchors);
             doc.check_tracks()?;
@@ -480,6 +499,7 @@ impl Session {
         unit: &BTreeSet<usize>,
         what: &Duplicate,
         names: &mut BTreeSet<String>,
+        lanes: &mut automation::Products,
     ) -> Result<Vec<Track>> {
         let top = |m: Option<u32>| m.unwrap_or_default().checked_add(1);
         let takes = self.tracks.iter().filter_map(|t| t.take.map(|t| t.group));
@@ -493,10 +513,10 @@ impl Session {
             t.origin = None;
             t.name = copy_name(&t.name, names);
             renamed.insert(self.tracks[i].name.clone(), t.name.clone());
+            let silenced = !what.groups && self.vcas(i).any(|m| self.is_muted(m));
             if !what.groups {
-                let masters = self.masters(i);
-                t.mute |= masters.iter().any(|&m| self.tracks[m].mute);
-                self.apply(&mut t, &masters);
+                t.mute |= silenced;
+                self.apply(&mut t, &self.masters(i), lanes)?;
                 t.props.groups.clear();
             }
             if !what.automation {
@@ -528,8 +548,7 @@ impl Session {
                 let whole = what.alternates && whole.all(|(i, _)| unit.contains(&i));
                 if !whole && old.lane != 0 {
                     // An alternate take was silent only next to the others.
-                    let masters = self.masters(i);
-                    t.mute = !what.groups && masters.iter().any(|&m| self.tracks[m].mute);
+                    t.mute = silenced;
                 }
                 let group = *takes.entry(old.group).or_insert_with(|| {
                     take = take.saturating_add(1);
@@ -605,7 +624,9 @@ impl Session {
                     let [l, r] = pair;
                     [l?, r?]
                 } else {
-                    let mut wide = track.pan.is_some_and(|p| p.right.is_some());
+                    // A mono strip plays its left input alone, whatever the files hold.
+                    let mono = track.pan.is_some_and(|p| p.right.is_none());
+                    let mut wide = track.pan.is_some();
                     let mut files = BTreeMap::new();
                     for c in &track.clips {
                         wide |= c.right.is_some();
@@ -616,9 +637,18 @@ impl Session {
                             }
                         }
                     }
-                    wide |= files.values().any(|w| *w) && track.pan.is_none();
-                    if !wide || track.clips.iter().any(|c| c.props.channel.is_some()) {
+                    wide |= files.values().any(|w| *w);
+                    if mono || !wide || track.clips.iter().any(|c| c.props.channel.is_some()) {
                         return Err(format!("{} is already mono", track.name).into());
+                    }
+                    let sends = &track.routing.sends;
+                    if track.balance != 0. && sends.iter().any(|s| !s.pre_fader && s.pan.is_some())
+                    {
+                        return Err(format!(
+                            "{} has a send with its own pan, which the balance does not reach. Center the balance first.",
+                            track.name
+                        )
+                        .into());
                     }
                     one_sided(track, &files)
                 };
@@ -687,6 +717,11 @@ fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>) -> [Track; 2] {
         out.pan = Some(track.pan.map_or(hard, pick));
         out.pan_points = points(&track.pan_points);
         for send in &mut out.routing.sends {
+            // It never took the right side. Keep its slot.
+            if right && send.pan.is_some_and(|p| p.right.is_none()) {
+                send.gain = 0.;
+                send.gain_points = Default::default();
+            }
             send.pan_points = points(&send.pan_points);
             // Without a pan it leaves ahead of the pan of the track.
             let ahead = send.pre_fader.then_some(hard);
