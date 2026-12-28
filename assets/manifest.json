@@ -1,0 +1,1584 @@
+[
+  {
+    "file": "icons/play.svg",
+    "purpose": "Vector icon for play",
+    "width": 24,
+    "height": 24,
+    "sha256": "8ccc61bae2d821eba34e2d108e47f0867f496236c43b72bd9932ba213bd26399"
+  },
+  {
+    "file": "png/play.png",
+    "purpose": "Raster icon for play",
+    "width": 64,
+    "height": 64,
+    "sha256": "62665e743019f9c1bf35c92f04f7fb96474c7e0bc3345c69e69900b7e91252ca"
+  },
+  {
+    "file": "icons/pause.svg",
+    "purpose": "Vector icon for pause",
+    "width": 24,
+    "height": 24,
+    "sha256": "ea53b9d2ebbf3f192141f591dd9485e4f127deb3403f0eb61680d50590accdd1"
+  },
+  {
+    "file": "png/pause.png",
+    "purpose": "Raster icon for pause",
+    "width": 64,
+    "height": 64,
+    "sha256": "96ec02c25660ef6a63fce188234c27c9be5aac825dc8459ba29602fef48ff453"
+  },
+  {
+    "file": "icons/stop.svg",
+    "purpose": "Vector icon for stop",
+    "width": 24,
+    "height": 24,
+    "sha256": "b317c72f40ba0f4529107fcc6c040b52d46445d886e1261cbb4c91640fd11b58"
+  },
+  {
+    "file": "png/stop.png",
+    "purpose": "Raster icon for stop",
+    "width": 64,
+    "height": 64,
+    "sha256": "ecb3be41c3d1c9be39e78d805ea7acdd126f7dd3ff3132db867548c75138c0c6"
+  },
+  {
+    "file": "icons/record.svg",
+    "purpose": "Vector icon for record",
+    "width": 24,
+    "height": 24,
+    "sha256": "3b7350aff7c34c514317cb23c13c7159729b9e54b5844796d13a2c028a83048f"
+  },
+  {
+    "file": "png/record.png",
+    "purpose": "Raster icon for record",
+    "width": 64,
+    "height": 64,
+    "sha256": "6361a98c98bb39ccef6e187eb5a80ccf50c2f80b876812d8df07f467796bedf2"
+  },
+  {
+    "file": "icons/loop.svg",
+    "purpose": "Vector icon for loop",
+    "width": 24,
+    "height": 24,
+    "sha256": "3702495ed894345e6eb236cfe46c63a6a734ad31992ee030857b076190d5dd19"
+  },
+  {
+    "file": "png/loop.png",
+    "purpose": "Raster icon for loop",
+    "width": 64,
+    "height": 64,
+    "sha256": "be148d5a6e50ae5c71a2d07fc49bcc9430b4f1ad08c747cb5f9a517085930258"
+  },
+  {
+    "file": "icons/rewind.svg",
+    "purpose": "Vector icon for rewind",
+    "width": 24,
+    "height": 24,
+    "sha256": "8d453a39ceaa6bea604e8e0f5e6a4b9a9324af9e57e50d69bd42b9727a3646e0"
+  },
+  {
+    "file": "png/rewind.png",
+    "purpose": "Raster icon for rewind",
+    "width": 64,
+    "height": 64,
+    "sha256": "5c6bf11904e0e47ada1f0a31be933fe24c02428f824c886ddd0a484b5319a80b"
+  },
+  {
+    "file": "icons/forward.svg",
+    "purpose": "Vector icon for forward",
+    "width": 24,
+    "height": 24,
+    "sha256": "2a09534c977a12b279e2150858c1c4b0b15ff0710218f64549672c2b4eac9784"
+  },
+  {
+    "file": "png/forward.png",
+    "purpose": "Raster icon for forward",
+    "width": 64,
+    "height": 64,
+    "sha256": "3f6d1692330564fdd268b96d2c6f175998dec1c89a094d147030f2dafa28bdcf"
+  },
+  {
+    "file": "icons/to-start.svg",
+    "purpose": "Vector icon for to start",
+    "width": 24,
+    "height": 24,
+    "sha256": "582e62f7c6555bafb29d27159d80b29b8dd20be8e2fcde665a2ae50fe2370818"
+  },
+  {
+    "file": "png/to-start.png",
+    "purpose": "Raster icon for to start",
+    "width": 64,
+    "height": 64,
+    "sha256": "351de8c430d788e8a5a5055bfd15910dbaf7cfba15762ab96095e5d4ab90e8fb"
+  },
+  {
+    "file": "icons/to-end.svg",
+    "purpose": "Vector icon for to end",
+    "width": 24,
+    "height": 24,
+    "sha256": "052f456ccf25e4ffab24543a7d8e39c1bcdf4efc066adc0db7716bc8c12f5a98"
+  },
+  {
+    "file": "png/to-end.png",
+    "purpose": "Raster icon for to end",
+    "width": 64,
+    "height": 64,
+    "sha256": "8d5896f265440c93ca8d06a0ab9d039c14b413feade6f3d0dd5eee0b6ff12053"
+  },
+  {
+    "file": "icons/metronome.svg",
+    "purpose": "Vector icon for metronome",
+    "width": 24,
+    "height": 24,
+    "sha256": "608c6886e980e7b919a018cc7ee46e7b24f700216927370e7e17d00044df228b"
+  },
+  {
+    "file": "png/metronome.png",
+    "purpose": "Raster icon for metronome",
+    "width": 64,
+    "height": 64,
+    "sha256": "eadea36e985d5fce9f6bec7912bf68d1525997a8c28b1f341ec95eb7b82ba4c5"
+  },
+  {
+    "file": "icons/punch.svg",
+    "purpose": "Vector icon for punch",
+    "width": 24,
+    "height": 24,
+    "sha256": "a51a6b171efd47bf0ef50655e18dbd693dff5d1668c2ec66a5c61325053b63c4"
+  },
+  {
+    "file": "png/punch.png",
+    "purpose": "Raster icon for punch",
+    "width": 64,
+    "height": 64,
+    "sha256": "ad71f126cccae0920d46b5910c38c6cd28dcdfbf8f53ee4e7f90bf1464297fe8"
+  },
+  {
+    "file": "icons/open.svg",
+    "purpose": "Vector icon for open",
+    "width": 24,
+    "height": 24,
+    "sha256": "576a54b08275a755d8ecc91de2e58f029d8a5ceed759cada160e44e0db7156f0"
+  },
+  {
+    "file": "png/open.png",
+    "purpose": "Raster icon for open",
+    "width": 64,
+    "height": 64,
+    "sha256": "8c695523f9b224922b86ffcfc6f41ef3723737737f207624a6c473e571e378d9"
+  },
+  {
+    "file": "icons/save.svg",
+    "purpose": "Vector icon for save",
+    "width": 24,
+    "height": 24,
+    "sha256": "1706c0b9be259e39a3b48c155a047e9be985d009ed0a73452f02b6ba25869c3a"
+  },
+  {
+    "file": "png/save.png",
+    "purpose": "Raster icon for save",
+    "width": 64,
+    "height": 64,
+    "sha256": "58eef5f7c67c878d049e965d901a17c8da34f9ca5477fb7e0516ab8942572281"
+  },
+  {
+    "file": "icons/save-as.svg",
+    "purpose": "Vector icon for save as",
+    "width": 24,
+    "height": 24,
+    "sha256": "c3dbf6dadab80fdca9946fc7558d40e83251c3eb98f351173eb02c7bfe5348e5"
+  },
+  {
+    "file": "png/save-as.png",
+    "purpose": "Raster icon for save as",
+    "width": 64,
+    "height": 64,
+    "sha256": "e99d961bbc473f9f607bcb23954aa25d65844ac3f1c341adad20cdb44b6c57c7"
+  },
+  {
+    "file": "icons/import.svg",
+    "purpose": "Vector icon for import",
+    "width": 24,
+    "height": 24,
+    "sha256": "98f0bf52471c75b72c7118733d7941adfce91182f4863c118083633b0906b512"
+  },
+  {
+    "file": "png/import.png",
+    "purpose": "Raster icon for import",
+    "width": 64,
+    "height": 64,
+    "sha256": "31bab526b98567be2a1759ad1d09694b291ef840618221d03daf0045a9d19937"
+  },
+  {
+    "file": "icons/export.svg",
+    "purpose": "Vector icon for export",
+    "width": 24,
+    "height": 24,
+    "sha256": "8e0f10b3984e11ac7fbbe8d29a48e6a8cbfa69f186bd305cc97ff95c28a9a329"
+  },
+  {
+    "file": "png/export.png",
+    "purpose": "Raster icon for export",
+    "width": 64,
+    "height": 64,
+    "sha256": "34889eae8afd9048fbbdd49ed7a34d96360718bed5df6f47a3173d3ee9db9221"
+  },
+  {
+    "file": "icons/bounce.svg",
+    "purpose": "Vector icon for bounce",
+    "width": 24,
+    "height": 24,
+    "sha256": "673c5792467d5a087d671506b24b02a64cac295ea0c9c737a83b238cadce7767"
+  },
+  {
+    "file": "png/bounce.png",
+    "purpose": "Raster icon for bounce",
+    "width": 64,
+    "height": 64,
+    "sha256": "860ff6d88de03cf395236587efb536e2c327328e2f991548bbda7c40a1cd8b69"
+  },
+  {
+    "file": "icons/convert.svg",
+    "purpose": "Vector icon for convert",
+    "width": 24,
+    "height": 24,
+    "sha256": "1d45785596dd4430aab0398955c770400cd964a498f7a2f8083ee23804553d8c"
+  },
+  {
+    "file": "png/convert.png",
+    "purpose": "Raster icon for convert",
+    "width": 64,
+    "height": 64,
+    "sha256": "9ef78535fd55c5ea172bafb2229609b0d46deed0afc204cb450c886e471a878d"
+  },
+  {
+    "file": "icons/recover.svg",
+    "purpose": "Vector icon for recover",
+    "width": 24,
+    "height": 24,
+    "sha256": "4c85346fd334b290be074b4a3d3d9a2eb9857639591c9f639424edfb511a6610"
+  },
+  {
+    "file": "png/recover.png",
+    "purpose": "Raster icon for recover",
+    "width": 64,
+    "height": 64,
+    "sha256": "9e159a0841945101d1dd9c8d260250909730e126d6b22002cf3f56cfa14c674e"
+  },
+  {
+    "file": "icons/undo.svg",
+    "purpose": "Vector icon for undo",
+    "width": 24,
+    "height": 24,
+    "sha256": "f256a0fef41b4fb223be0b1799a7d799d7c96f29bb86e95c5a7851f1edb6dd85"
+  },
+  {
+    "file": "png/undo.png",
+    "purpose": "Raster icon for undo",
+    "width": 64,
+    "height": 64,
+    "sha256": "cfd81c8f2bc7f2b00bcfc7bc49a6e81714be2cd0808df7424a3fd39c4ee3b1ef"
+  },
+  {
+    "file": "icons/redo.svg",
+    "purpose": "Vector icon for redo",
+    "width": 24,
+    "height": 24,
+    "sha256": "5c7bddade787bcf9a0c71bf6cc4a2b2fa0b1d08fb4631e16147fe2acf11549cd"
+  },
+  {
+    "file": "png/redo.png",
+    "purpose": "Raster icon for redo",
+    "width": 64,
+    "height": 64,
+    "sha256": "981e0c8c26954cc38242ca5897a339fdfc9da0f8c8f1b9dd3047df5aed00a275"
+  },
+  {
+    "file": "icons/split.svg",
+    "purpose": "Vector icon for split",
+    "width": 24,
+    "height": 24,
+    "sha256": "d5dddb54fb9274d0c7152dde4197caa243a2dd16c889c490554ff886dff41d71"
+  },
+  {
+    "file": "png/split.png",
+    "purpose": "Raster icon for split",
+    "width": 64,
+    "height": 64,
+    "sha256": "67fb5c8d83af71a6c8dbe4afde3f01803ef529eb16a7eb8ba4b3c28c2e094f63"
+  },
+  {
+    "file": "icons/trim.svg",
+    "purpose": "Vector icon for trim",
+    "width": 24,
+    "height": 24,
+    "sha256": "d9c98c2715fde52bafd8ed122b7395dc9c38f070733eb067e6d44b47072cbbf9"
+  },
+  {
+    "file": "png/trim.png",
+    "purpose": "Raster icon for trim",
+    "width": 64,
+    "height": 64,
+    "sha256": "33d4663ec211d07eb70c9a95b4ad2d66bca8a5f48d3414c0d72c5f5ae1f4c21b"
+  },
+  {
+    "file": "icons/delete.svg",
+    "purpose": "Vector icon for delete",
+    "width": 24,
+    "height": 24,
+    "sha256": "7ffdeb3b8779e22de60bbfff532263c81a46e2ee84bc7877db629f1aae20979b"
+  },
+  {
+    "file": "png/delete.png",
+    "purpose": "Raster icon for delete",
+    "width": 64,
+    "height": 64,
+    "sha256": "33fbdc0a70bcec971db2c228b0f69f6f0f1a9c6b43db40db4f873e4de90877ba"
+  },
+  {
+    "file": "icons/duplicate.svg",
+    "purpose": "Vector icon for duplicate",
+    "width": 24,
+    "height": 24,
+    "sha256": "bb1e2482d940c05ad06f4fdb7db7f05fbfbec2fd68639ce23def5af507789628"
+  },
+  {
+    "file": "png/duplicate.png",
+    "purpose": "Raster icon for duplicate",
+    "width": 64,
+    "height": 64,
+    "sha256": "b9b032f2fc555a7b794bb737c8af7a82c05e228472d4bb00004599e181e2952a"
+  },
+  {
+    "file": "icons/copy.svg",
+    "purpose": "Vector icon for copy",
+    "width": 24,
+    "height": 24,
+    "sha256": "333fe0fb6dc26dd9fbc85b5004492e4ea6e51e616344b6396c1dd217bfca4a02"
+  },
+  {
+    "file": "png/copy.png",
+    "purpose": "Raster icon for copy",
+    "width": 64,
+    "height": 64,
+    "sha256": "57740e8a0d59078d04c8a64e304465921004773cadbe3a0e43bc68170168231c"
+  },
+  {
+    "file": "icons/cut.svg",
+    "purpose": "Vector icon for cut",
+    "width": 24,
+    "height": 24,
+    "sha256": "b7c34f98d6e42a70e8d2c9bed3b39a57566efff92ea039f48a25f7f877b26973"
+  },
+  {
+    "file": "png/cut.png",
+    "purpose": "Raster icon for cut",
+    "width": 64,
+    "height": 64,
+    "sha256": "ed28dfec4e1ac643234cd1a3fc5706afb36bbe6045d780cc70df6bb5ba3d4f83"
+  },
+  {
+    "file": "icons/paste.svg",
+    "purpose": "Vector icon for paste",
+    "width": 24,
+    "height": 24,
+    "sha256": "a07fb92cbf0fc81f1e5530764e7e8cf5fe2e4784cc6202c9960bd9e1594e498f"
+  },
+  {
+    "file": "png/paste.png",
+    "purpose": "Raster icon for paste",
+    "width": 64,
+    "height": 64,
+    "sha256": "a101fe4a68ec001220bcfc85f432beff8b1b54ad16cb147d4822c58be74937d1"
+  },
+  {
+    "file": "icons/fade.svg",
+    "purpose": "Vector icon for fade",
+    "width": 24,
+    "height": 24,
+    "sha256": "dc637470f2ee92631555247611ddc306a99887f36547e41667236a8569ba52a6"
+  },
+  {
+    "file": "png/fade.png",
+    "purpose": "Raster icon for fade",
+    "width": 64,
+    "height": 64,
+    "sha256": "a49a7d8d98484a9ef3a388ccf7a38b8c83774925073b54a29005da5854580adc"
+  },
+  {
+    "file": "icons/crossfade.svg",
+    "purpose": "Vector icon for crossfade",
+    "width": 24,
+    "height": 24,
+    "sha256": "32f0a98a2d95d37bec34ba2031df7d9b6dbd220254c2dbb98d77d7a41b044714"
+  },
+  {
+    "file": "png/crossfade.png",
+    "purpose": "Raster icon for crossfade",
+    "width": 64,
+    "height": 64,
+    "sha256": "87d7638c8aad3a14c9690b1dd10ea221af5eb5cab1583abedbeba68f0371931f"
+  },
+  {
+    "file": "icons/grid.svg",
+    "purpose": "Vector icon for grid",
+    "width": 24,
+    "height": 24,
+    "sha256": "1769b4e74f50219062abe8705d236d0998feb490feeff48e45034115cebc1a18"
+  },
+  {
+    "file": "png/grid.png",
+    "purpose": "Raster icon for grid",
+    "width": 64,
+    "height": 64,
+    "sha256": "0ab21c0d6c933fd17520e915d8b0d773aae4b89194f1dfddd12fb9254564c6c8"
+  },
+  {
+    "file": "icons/snap.svg",
+    "purpose": "Vector icon for snap",
+    "width": 24,
+    "height": 24,
+    "sha256": "a51f4d19f72ca45b8666e771515b5f422f475f7b7d5a6f28fbced6655eeb61c5"
+  },
+  {
+    "file": "png/snap.png",
+    "purpose": "Raster icon for snap",
+    "width": 64,
+    "height": 64,
+    "sha256": "a6619d68dd8e43e5d96d2acbd5fb55b1940a37d34349dbc64755e0ae72bad68d"
+  },
+  {
+    "file": "icons/zoom-in.svg",
+    "purpose": "Vector icon for zoom in",
+    "width": 24,
+    "height": 24,
+    "sha256": "6703726ba5981d9dae082e1aa0802cbd180f6f20f97e0c7ab961ce4f06531505"
+  },
+  {
+    "file": "png/zoom-in.png",
+    "purpose": "Raster icon for zoom in",
+    "width": 64,
+    "height": 64,
+    "sha256": "04bbf4d249e1392e32fe1feda156a0d68201611c0ffbfbcebede4f2bd597a7fc"
+  },
+  {
+    "file": "icons/zoom-out.svg",
+    "purpose": "Vector icon for zoom out",
+    "width": 24,
+    "height": 24,
+    "sha256": "df360b519d54eb5b93379bc45217bbcea7c43b4f152bb9c90e88c8750093958a"
+  },
+  {
+    "file": "png/zoom-out.png",
+    "purpose": "Raster icon for zoom out",
+    "width": 64,
+    "height": 64,
+    "sha256": "c1632b13d5fe8c019a2774323732bb2e557d0d08bb6cc437c8c4f0784deddcfa"
+  },
+  {
+    "file": "icons/zoom-fit.svg",
+    "purpose": "Vector icon for zoom fit",
+    "width": 24,
+    "height": 24,
+    "sha256": "3cde2c0734273f2f49fd56b621d08a92e181c6cafa56f24d8c06c0084791cf42"
+  },
+  {
+    "file": "png/zoom-fit.png",
+    "purpose": "Raster icon for zoom fit",
+    "width": 64,
+    "height": 64,
+    "sha256": "2418cb29c20f6aed08817be107f14b34ffae5907dca25997bd774607ee4582f9"
+  },
+  {
+    "file": "icons/cursor.svg",
+    "purpose": "Vector icon for cursor",
+    "width": 24,
+    "height": 24,
+    "sha256": "ca034f1006a18317dd23468a79013ab2e25a0a0790ac7f9ec5674f9c331a6376"
+  },
+  {
+    "file": "png/cursor.png",
+    "purpose": "Raster icon for cursor",
+    "width": 64,
+    "height": 64,
+    "sha256": "c4e617692a4f21fa0ea0df49476b1a23838f9951b01f20f064b035fceeba9400"
+  },
+  {
+    "file": "icons/track-audio.svg",
+    "purpose": "Vector icon for track audio",
+    "width": 24,
+    "height": 24,
+    "sha256": "b4da13481abca61df80028bb97d561ecd9e1b67547c2d6b36166b41657f02998"
+  },
+  {
+    "file": "png/track-audio.png",
+    "purpose": "Raster icon for track audio",
+    "width": 64,
+    "height": 64,
+    "sha256": "43942c317ca073d934f261bffb639946feced9629247cc4201a5b323f0612e26"
+  },
+  {
+    "file": "icons/track-midi.svg",
+    "purpose": "Vector icon for track midi",
+    "width": 24,
+    "height": 24,
+    "sha256": "d3a1602b7f6665e2bf2995ea7377e2ce7099a2d13fab0701b5dbd983a52d3d94"
+  },
+  {
+    "file": "png/track-midi.png",
+    "purpose": "Raster icon for track midi",
+    "width": 64,
+    "height": 64,
+    "sha256": "316e2a3eed0c5f1acc52d1825189bfbebc7dcd7f9c77edff2363f3271db9ba13"
+  },
+  {
+    "file": "icons/track-instrument.svg",
+    "purpose": "Vector icon for track instrument",
+    "width": 24,
+    "height": 24,
+    "sha256": "1b4373b5f068ded49cb75e478971ba4513856c67bd431679fbcba4c43ca8d5f0"
+  },
+  {
+    "file": "png/track-instrument.png",
+    "purpose": "Raster icon for track instrument",
+    "width": 64,
+    "height": 64,
+    "sha256": "6f8c024511a58a7e800a5f2d9f7ad6e278cb748c9b040f765b05b709fe809f2c"
+  },
+  {
+    "file": "icons/track-aux.svg",
+    "purpose": "Vector icon for track aux",
+    "width": 24,
+    "height": 24,
+    "sha256": "e8e8af3054c3df1eb80567ab02f5fbff91ca648c931a27b28a59ce599963cf2d"
+  },
+  {
+    "file": "png/track-aux.png",
+    "purpose": "Raster icon for track aux",
+    "width": 64,
+    "height": 64,
+    "sha256": "495c4c787ed2a69baacf1d28c3c325b1cc283579bc661773e781b4e6559a9d2e"
+  },
+  {
+    "file": "icons/track-master.svg",
+    "purpose": "Vector icon for track master",
+    "width": 24,
+    "height": 24,
+    "sha256": "17a8329292c5bd32cd26063dee94a3dccc8853883d726dfa7c28835231c66875"
+  },
+  {
+    "file": "png/track-master.png",
+    "purpose": "Raster icon for track master",
+    "width": 64,
+    "height": 64,
+    "sha256": "412b8cee31255c8602127630de14b8cb569c524623149d4de43d47f8370c8491"
+  },
+  {
+    "file": "icons/track-folder.svg",
+    "purpose": "Vector icon for track folder",
+    "width": 24,
+    "height": 24,
+    "sha256": "ce57da2e4371c00f17e9a976a26287828df798b74061e8869eb555c9563df354"
+  },
+  {
+    "file": "png/track-folder.png",
+    "purpose": "Raster icon for track folder",
+    "width": 64,
+    "height": 64,
+    "sha256": "01c56556cc048c4bb155210fa1e9a57e74bd68f690455598528afe5ca19dbdd7"
+  },
+  {
+    "file": "icons/track-video.svg",
+    "purpose": "Vector icon for track video",
+    "width": 24,
+    "height": 24,
+    "sha256": "f297c14ec2d84285cdddb7d9264a041c89bdec5682f1c3cae42a78ea333269ae"
+  },
+  {
+    "file": "png/track-video.png",
+    "purpose": "Raster icon for track video",
+    "width": 64,
+    "height": 64,
+    "sha256": "402bcd6999f0758c5049b265b97d7d229ca18f4278511c059dfaa653595688c6"
+  },
+  {
+    "file": "icons/track-add.svg",
+    "purpose": "Vector icon for track add",
+    "width": 24,
+    "height": 24,
+    "sha256": "74a8d3e3411388662586de344edbb03992cb4632471218913abb5f1a40189fbb"
+  },
+  {
+    "file": "png/track-add.png",
+    "purpose": "Raster icon for track add",
+    "width": 64,
+    "height": 64,
+    "sha256": "c084cf0f3a821c00150818ef3a4852560b6695de48099a6a731b46ecb5457aa8"
+  },
+  {
+    "file": "icons/mute.svg",
+    "purpose": "Vector icon for mute",
+    "width": 24,
+    "height": 24,
+    "sha256": "7c410555bb3b4edd7510ceb69b691a5762c11dfd9ba1937be4c493de57a9db25"
+  },
+  {
+    "file": "png/mute.png",
+    "purpose": "Raster icon for mute",
+    "width": 64,
+    "height": 64,
+    "sha256": "b68746012eb8e2f54edc858c1928d2ec676626d6a5977dc39b6ef7e194395c9d"
+  },
+  {
+    "file": "icons/solo.svg",
+    "purpose": "Vector icon for solo",
+    "width": 24,
+    "height": 24,
+    "sha256": "eae2caadd3ca354778a66af162b9397c5ed8ecc2a3729980145bf5de1b55be8c"
+  },
+  {
+    "file": "png/solo.png",
+    "purpose": "Raster icon for solo",
+    "width": 64,
+    "height": 64,
+    "sha256": "df9a2fcec450798e4f44802625f09c5d2343555761cf05de6d57b33f8c9d06e3"
+  },
+  {
+    "file": "icons/arm.svg",
+    "purpose": "Vector icon for arm",
+    "width": 24,
+    "height": 24,
+    "sha256": "cac75de31b032794c57c10131b790c8fd0bb572b664951d9bafafdddc8f04f6a"
+  },
+  {
+    "file": "png/arm.png",
+    "purpose": "Raster icon for arm",
+    "width": 64,
+    "height": 64,
+    "sha256": "727616cc83489c0e97d9126ec1366a1026dbacaf0a212fc247c8a1fb7e815eb2"
+  },
+  {
+    "file": "icons/input-monitor.svg",
+    "purpose": "Vector icon for input monitor",
+    "width": 24,
+    "height": 24,
+    "sha256": "aa1d7c0183b7c73968836818c3110c20023d39a2d09e601c19a54fa35a6c7b6d"
+  },
+  {
+    "file": "png/input-monitor.png",
+    "purpose": "Raster icon for input monitor",
+    "width": 64,
+    "height": 64,
+    "sha256": "3044dbc3d0771b73d944e60e5ca0474d24bc3df6eb1c531e73306f886c575f61"
+  },
+  {
+    "file": "icons/routing.svg",
+    "purpose": "Vector icon for routing",
+    "width": 24,
+    "height": 24,
+    "sha256": "30a4ce171b84c8ac61882306fc96c3d86ca386de4395693ab63b9c8c8e91aa83"
+  },
+  {
+    "file": "png/routing.png",
+    "purpose": "Raster icon for routing",
+    "width": 64,
+    "height": 64,
+    "sha256": "5625c86b399e7be60b0e896eada0e16e8dcaa872c379b22e4bf982fee5f3b599"
+  },
+  {
+    "file": "icons/send.svg",
+    "purpose": "Vector icon for send",
+    "width": 24,
+    "height": 24,
+    "sha256": "de2752a39a5a9b07ff2efe4f48b10f6a8f3ad550ad7629f7e14057cc3f79fe60"
+  },
+  {
+    "file": "png/send.png",
+    "purpose": "Raster icon for send",
+    "width": 64,
+    "height": 64,
+    "sha256": "22a7d62ae006dc2093a976b0fc417bf674574e4fee257237a50de1008ebd3f23"
+  },
+  {
+    "file": "icons/insert.svg",
+    "purpose": "Vector icon for insert",
+    "width": 24,
+    "height": 24,
+    "sha256": "9bc6e405e756c6cf06ea42a9dd73ca3224621925dde941011e3eca3d925241d8"
+  },
+  {
+    "file": "png/insert.png",
+    "purpose": "Raster icon for insert",
+    "width": 64,
+    "height": 64,
+    "sha256": "2bd439fc0fefc640c9d9658ef7c54edd7bbaa7b72f5ba65cd63c90fa4faa2a00"
+  },
+  {
+    "file": "icons/automation.svg",
+    "purpose": "Vector icon for automation",
+    "width": 24,
+    "height": 24,
+    "sha256": "8f6c07545269197460cfc2e6dc53620e9fbcd9e4553d704f20379158580718f9"
+  },
+  {
+    "file": "png/automation.png",
+    "purpose": "Raster icon for automation",
+    "width": 64,
+    "height": 64,
+    "sha256": "14984e57504a4e62a229c9c064722b44a82dc013dd7902020fbdddeacf9f5910"
+  },
+  {
+    "file": "icons/take.svg",
+    "purpose": "Vector icon for take",
+    "width": 24,
+    "height": 24,
+    "sha256": "d77d0df428066011a6daf2fb9119198f056ebd106c13db190c6845e6f39b1aaf"
+  },
+  {
+    "file": "png/take.png",
+    "purpose": "Raster icon for take",
+    "width": 64,
+    "height": 64,
+    "sha256": "fc484c87a75cc8354c22ec11e4191d88e5477fb331550814406906fa0bb4b870"
+  },
+  {
+    "file": "icons/playlist.svg",
+    "purpose": "Vector icon for playlist",
+    "width": 24,
+    "height": 24,
+    "sha256": "91a8ec8835f5bdf226bec2c5f10b7f988e4ebe1bf3474d4b09d4911bbb1fdc7a"
+  },
+  {
+    "file": "png/playlist.png",
+    "purpose": "Raster icon for playlist",
+    "width": 64,
+    "height": 64,
+    "sha256": "07b345e5f9516030da83706eb11175930b1f5e8164b3a4047e4084bebc11a15d"
+  },
+  {
+    "file": "icons/marker.svg",
+    "purpose": "Vector icon for marker",
+    "width": 24,
+    "height": 24,
+    "sha256": "c4972cc569007ad9b3d1c79550d5abc0c5d134685a40b871bf5090d0b094ca7c"
+  },
+  {
+    "file": "png/marker.png",
+    "purpose": "Raster icon for marker",
+    "width": 64,
+    "height": 64,
+    "sha256": "2007e8b2c0dfea312dfcc3fa5e5227c7c1c9a085e8e3ef7c8f0db06c69e2b4a1"
+  },
+  {
+    "file": "icons/tempo.svg",
+    "purpose": "Vector icon for tempo",
+    "width": 24,
+    "height": 24,
+    "sha256": "6ba529654b51f41f4ebf331fd38a3fabcd805578dd2908932bea9297550027b6"
+  },
+  {
+    "file": "png/tempo.png",
+    "purpose": "Raster icon for tempo",
+    "width": 64,
+    "height": 64,
+    "sha256": "fc26e7efa4b8df65a45c14eb5b6a2d8030afb2e525a86ae5d8404a5eff83cc1d"
+  },
+  {
+    "file": "icons/meter.svg",
+    "purpose": "Vector icon for meter",
+    "width": 24,
+    "height": 24,
+    "sha256": "861888ccdd043b4fa6142014f184ce8ef85146b9547d342201c81c2e55178e6a"
+  },
+  {
+    "file": "png/meter.png",
+    "purpose": "Raster icon for meter",
+    "width": 64,
+    "height": 64,
+    "sha256": "6a8560bb1816356ad07cded578c8c246774e4cd7a50b916396d36bc48be413c3"
+  },
+  {
+    "file": "icons/key-signature.svg",
+    "purpose": "Vector icon for key signature",
+    "width": 24,
+    "height": 24,
+    "sha256": "ac73c8a7a9c555fb6226212730813d35ebc7270309388445c405b6c25cd9a23c"
+  },
+  {
+    "file": "png/key-signature.png",
+    "purpose": "Raster icon for key signature",
+    "width": 64,
+    "height": 64,
+    "sha256": "ea5a617f247ff39372cb6f55b3d51829841dff502946b0ed430f1f4b62f30f8c"
+  },
+  {
+    "file": "icons/piano-roll.svg",
+    "purpose": "Vector icon for piano roll",
+    "width": 24,
+    "height": 24,
+    "sha256": "f4a60be78c0bc77c42558db6e880a34948a2c690e8fe81cd0646aea2b791468a"
+  },
+  {
+    "file": "png/piano-roll.png",
+    "purpose": "Raster icon for piano roll",
+    "width": 64,
+    "height": 64,
+    "sha256": "602c843a7eaf3b6c5e85485e3e7064b8179e8dbcd8ffa5f4408f1c15786b1243"
+  },
+  {
+    "file": "icons/mixer.svg",
+    "purpose": "Vector icon for mixer",
+    "width": 24,
+    "height": 24,
+    "sha256": "2837e5b9a6c9f8927569c7142dedeee4404f2ba6f2885b6bfbe8a323e9d4cfd5"
+  },
+  {
+    "file": "png/mixer.png",
+    "purpose": "Raster icon for mixer",
+    "width": 64,
+    "height": 64,
+    "sha256": "0b710aab6306c4bade00c6f744fd78ed47df3761ab49742698d5bda4a885fdf4"
+  },
+  {
+    "file": "icons/edit-window.svg",
+    "purpose": "Vector icon for edit window",
+    "width": 24,
+    "height": 24,
+    "sha256": "3d8ac4cdd8aff63d0deea18d269a031027eaa7af7b642825546004c752884ca5"
+  },
+  {
+    "file": "png/edit-window.png",
+    "purpose": "Raster icon for edit window",
+    "width": 64,
+    "height": 64,
+    "sha256": "a33b35df4dd15718bf458a4bb7c1b0e1543488fe3077455da0df53192de6cd2b"
+  },
+  {
+    "file": "icons/plugin.svg",
+    "purpose": "Vector icon for plugin",
+    "width": 24,
+    "height": 24,
+    "sha256": "092433635869992679de1824d4c1ae322f0a9bc17d7c0cc69fda65bb5de15a8c"
+  },
+  {
+    "file": "png/plugin.png",
+    "purpose": "Raster icon for plugin",
+    "width": 64,
+    "height": 64,
+    "sha256": "0a7d72b7eaba6ac618f8122857b61d35831a926cc54fa389222b5e07504ed32c"
+  },
+  {
+    "file": "icons/eq.svg",
+    "purpose": "Vector icon for eq",
+    "width": 24,
+    "height": 24,
+    "sha256": "b66857c617eeab869fc6c0e1c644dbb075f51da57299af529a652a2d6b0dd492"
+  },
+  {
+    "file": "png/eq.png",
+    "purpose": "Raster icon for eq",
+    "width": 64,
+    "height": 64,
+    "sha256": "2b2729c5ee74a463737b17c9624b2df2c3c7c23012a7a9a8af036d3c10886b89"
+  },
+  {
+    "file": "icons/compressor.svg",
+    "purpose": "Vector icon for compressor",
+    "width": 24,
+    "height": 24,
+    "sha256": "5c468b008e849da8f142eb3172df6f9fc641dc2dc9089854e6994bbe02c1b79c"
+  },
+  {
+    "file": "png/compressor.png",
+    "purpose": "Raster icon for compressor",
+    "width": 64,
+    "height": 64,
+    "sha256": "fde129b5feb354c9f5fb8b57302aa8394395d7777837919d80158efe25cfbdcb"
+  },
+  {
+    "file": "icons/limiter.svg",
+    "purpose": "Vector icon for limiter",
+    "width": 24,
+    "height": 24,
+    "sha256": "f917d6cc171be8e61d8b2b35191e3d757692596e4b6da8ed2584038992de2358"
+  },
+  {
+    "file": "png/limiter.png",
+    "purpose": "Raster icon for limiter",
+    "width": 64,
+    "height": 64,
+    "sha256": "528e1b52c9d53782df73541cfd521a0ea648765a01b5a20d493e490f41dc8b0a"
+  },
+  {
+    "file": "icons/gate.svg",
+    "purpose": "Vector icon for gate",
+    "width": 24,
+    "height": 24,
+    "sha256": "46866a328b9bfad9479cececc573c91425ae985cd0e74d9ebbfa186b13036c58"
+  },
+  {
+    "file": "png/gate.png",
+    "purpose": "Raster icon for gate",
+    "width": 64,
+    "height": 64,
+    "sha256": "d61f41b0d04fd51d6aed14bc77e979c2a0497872de9758f1524a6603a29bb09e"
+  },
+  {
+    "file": "icons/reverb.svg",
+    "purpose": "Vector icon for reverb",
+    "width": 24,
+    "height": 24,
+    "sha256": "e3cebd92f3fab200236c24a16a60341a38abe2a23e13fbd133d2155b133fdb6f"
+  },
+  {
+    "file": "png/reverb.png",
+    "purpose": "Raster icon for reverb",
+    "width": 64,
+    "height": 64,
+    "sha256": "b259c69bcb508fcf22f7c6a88a5cf9e44b55e33c574e77f6e4d126cc935541b5"
+  },
+  {
+    "file": "icons/delay.svg",
+    "purpose": "Vector icon for delay",
+    "width": 24,
+    "height": 24,
+    "sha256": "5259f194cc1fe9208dbc2700123b46a670d2153ed5bd17843a92d43e86815f8a"
+  },
+  {
+    "file": "png/delay.png",
+    "purpose": "Raster icon for delay",
+    "width": 64,
+    "height": 64,
+    "sha256": "d92480c212c3f0d257c84b1875df49399516b9955e5bf860d1b5121141d7d526"
+  },
+  {
+    "file": "icons/modulation.svg",
+    "purpose": "Vector icon for modulation",
+    "width": 24,
+    "height": 24,
+    "sha256": "efdab87846ce3369e9a517e4a4e386cbfc8980377b3da39f947898a744587fb1"
+  },
+  {
+    "file": "png/modulation.png",
+    "purpose": "Raster icon for modulation",
+    "width": 64,
+    "height": 64,
+    "sha256": "989f5caade63ea04bfb6ddaaae30a0d76545acbe1a515fba3fe6cebaf0c93db4"
+  },
+  {
+    "file": "icons/distortion.svg",
+    "purpose": "Vector icon for distortion",
+    "width": 24,
+    "height": 24,
+    "sha256": "bc02523b5e3d731275bb5227251271e7212f8bb8f06c6dd1114584741c7a410b"
+  },
+  {
+    "file": "png/distortion.png",
+    "purpose": "Raster icon for distortion",
+    "width": 64,
+    "height": 64,
+    "sha256": "fe09217ba8484e0abf22e077bf1b480c3184d4bac78369375becf801314218ac"
+  },
+  {
+    "file": "icons/pitch.svg",
+    "purpose": "Vector icon for pitch",
+    "width": 24,
+    "height": 24,
+    "sha256": "7f1bfc259ab759beb91b2cb211026c86e93844f7aa5c4c919f78c7b324d8cdf7"
+  },
+  {
+    "file": "png/pitch.png",
+    "purpose": "Raster icon for pitch",
+    "width": 64,
+    "height": 64,
+    "sha256": "c2e5ec4490a6b2b8907907ace690179de9ada65047b63c830c193b48315242c2"
+  },
+  {
+    "file": "icons/deesser.svg",
+    "purpose": "Vector icon for deesser",
+    "width": 24,
+    "height": 24,
+    "sha256": "07f8c42a0677944fd4fafcce5680c21446eb1fda205002cb2225b7ee3550b46c"
+  },
+  {
+    "file": "png/deesser.png",
+    "purpose": "Raster icon for deesser",
+    "width": 64,
+    "height": 64,
+    "sha256": "51745d2b190b50b63dae858eba993c5bc1f68fcfa965c8058eed1de17a793278"
+  },
+  {
+    "file": "icons/meter-tool.svg",
+    "purpose": "Vector icon for meter tool",
+    "width": 24,
+    "height": 24,
+    "sha256": "d37316c4de77687dba24079fb72a8cbb6ed77e8c85e6daffc83df22ed3df7a37"
+  },
+  {
+    "file": "png/meter-tool.png",
+    "purpose": "Raster icon for meter tool",
+    "width": 64,
+    "height": 64,
+    "sha256": "85359543fa553641ec25d7d632dfabeebe192c53a072c2dcbeab87469cf97a9a"
+  },
+  {
+    "file": "icons/generator.svg",
+    "purpose": "Vector icon for generator",
+    "width": 24,
+    "height": 24,
+    "sha256": "030031e979bacb7222cffd5c321d9a3c485bd1def6bf0cb95e3a8b04acc19706"
+  },
+  {
+    "file": "png/generator.png",
+    "purpose": "Raster icon for generator",
+    "width": 64,
+    "height": 64,
+    "sha256": "3fd0bf33e06195ca6fd1b6b1c6a40832400fcfaf338905e67212d023fd3fb61b"
+  },
+  {
+    "file": "icons/synth.svg",
+    "purpose": "Vector icon for synth",
+    "width": 24,
+    "height": 24,
+    "sha256": "00e6761b00dfa9345eae167b8bde0ceac3cad0dd090168a5a6e469aead94cf36"
+  },
+  {
+    "file": "png/synth.png",
+    "purpose": "Raster icon for synth",
+    "width": 64,
+    "height": 64,
+    "sha256": "8c70b96375cb75e213e6a0c39187de1f8952d635c3408570a62e98be3b492498"
+  },
+  {
+    "file": "icons/sampler.svg",
+    "purpose": "Vector icon for sampler",
+    "width": 24,
+    "height": 24,
+    "sha256": "06be4e2b58e90c5397ac00f1aac18a27ce07b00fea270eea4f7d7c8f2eeb762d"
+  },
+  {
+    "file": "png/sampler.png",
+    "purpose": "Raster icon for sampler",
+    "width": 64,
+    "height": 64,
+    "sha256": "42322f4efe6ffd6e0ce67438625c14ae41123ed5052789ac531eae30e9af2825"
+  },
+  {
+    "file": "icons/drum.svg",
+    "purpose": "Vector icon for drum",
+    "width": 24,
+    "height": 24,
+    "sha256": "c7024716cb961482c6a9c0a93b667adf0c4e41b344c0848b4d3f9f9879fe9279"
+  },
+  {
+    "file": "png/drum.png",
+    "purpose": "Raster icon for drum",
+    "width": 64,
+    "height": 64,
+    "sha256": "65bac5724016ec7deaedcbe57e2cd76194ca48aa7c3e10af131d570e65904f43"
+  },
+  {
+    "file": "icons/restoration.svg",
+    "purpose": "Vector icon for restoration",
+    "width": 24,
+    "height": 24,
+    "sha256": "5c83951b01741b896e5d8b9363ada259e8f043a261937a5f92da53ce480632f4"
+  },
+  {
+    "file": "png/restoration.png",
+    "purpose": "Raster icon for restoration",
+    "width": 64,
+    "height": 64,
+    "sha256": "da412e0ac73f43db6e0cc8864c9ea8d1c4525d08396ca904e85ebadf9cf2aaf2"
+  },
+  {
+    "file": "icons/spatial.svg",
+    "purpose": "Vector icon for spatial",
+    "width": 24,
+    "height": 24,
+    "sha256": "0e646b6fef118be386d173e5b83de7a944288d9b603cfe2e7fc7ebeab2cbb703"
+  },
+  {
+    "file": "png/spatial.png",
+    "purpose": "Raster icon for spatial",
+    "width": 64,
+    "height": 64,
+    "sha256": "00f7ed6c919badc39132fd172a04e8a2018f57977804a1e68cd34691239f70ba"
+  },
+  {
+    "file": "icons/settings.svg",
+    "purpose": "Vector icon for settings",
+    "width": 24,
+    "height": 24,
+    "sha256": "3a7d3cfc22b6c0153a629b65cb2e745a61d8b2e887f6b7b85a84d1bca0418980"
+  },
+  {
+    "file": "png/settings.png",
+    "purpose": "Raster icon for settings",
+    "width": 64,
+    "height": 64,
+    "sha256": "324d53555b0b8e6aeb602bf05473613218ef3c853c507adfc969371a1dcbce85"
+  },
+  {
+    "file": "icons/audio-io.svg",
+    "purpose": "Vector icon for audio io",
+    "width": 24,
+    "height": 24,
+    "sha256": "a49e574de90aafc9b58211fe72058f912b29cdcfa81f5396155adf457ff8cad4"
+  },
+  {
+    "file": "png/audio-io.png",
+    "purpose": "Raster icon for audio io",
+    "width": 64,
+    "height": 64,
+    "sha256": "2a44b8989fc6f72ef52d4f40d4ca77455f66f87cc2391a22f3d40c1e55b60a33"
+  },
+  {
+    "file": "icons/midi-device.svg",
+    "purpose": "Vector icon for midi device",
+    "width": 24,
+    "height": 24,
+    "sha256": "ebc0b870eece19dc3cd9eebd6ea42538d7d1cf7cc671485c950717b89577f3bd"
+  },
+  {
+    "file": "png/midi-device.png",
+    "purpose": "Raster icon for midi device",
+    "width": 64,
+    "height": 64,
+    "sha256": "88aa11302396c45a45d7d29173d88d46fe349ef2ad3aa266c47d8c12cefb1954"
+  },
+  {
+    "file": "icons/control-surface.svg",
+    "purpose": "Vector icon for control surface",
+    "width": 24,
+    "height": 24,
+    "sha256": "5a250ea477022585f2b48a25fefa7a33c7b18087392017a43a06a939186d219e"
+  },
+  {
+    "file": "png/control-surface.png",
+    "purpose": "Raster icon for control surface",
+    "width": 64,
+    "height": 64,
+    "sha256": "9ba980476f21a81026933170470d7cedc488a6e688004e2ff503c6a40f8c0e7f"
+  },
+  {
+    "file": "icons/script.svg",
+    "purpose": "Vector icon for script",
+    "width": 24,
+    "height": 24,
+    "sha256": "709712e54bc93b1c22923ab63182c6dc3c7ccfe28f348ab670d152a65563ced1"
+  },
+  {
+    "file": "png/script.png",
+    "purpose": "Raster icon for script",
+    "width": 64,
+    "height": 64,
+    "sha256": "43627cd7f27d5ac85314fbfc8faabf916e2e175ca6faa68887232663168d884c"
+  },
+  {
+    "file": "icons/search.svg",
+    "purpose": "Vector icon for search",
+    "width": 24,
+    "height": 24,
+    "sha256": "a0fb996f82f8b7da69f3d07f947c954d5a519fbc8f87222a2bf4c25121b270d8"
+  },
+  {
+    "file": "png/search.png",
+    "purpose": "Raster icon for search",
+    "width": 64,
+    "height": 64,
+    "sha256": "c5bc4826c56c7ea790ce49ee8ad2a5486d4cd0176c8cedb0e61c8b6aff3cf5d5"
+  },
+  {
+    "file": "icons/help.svg",
+    "purpose": "Vector icon for help",
+    "width": 24,
+    "height": 24,
+    "sha256": "062f3427e9f75b256b59f11c8a830561345959cd0ddddfe0c0a49940ba7be302"
+  },
+  {
+    "file": "png/help.png",
+    "purpose": "Raster icon for help",
+    "width": 64,
+    "height": 64,
+    "sha256": "2b257ae7b32e4d4105e970cce0c9d287051d76243e23cc4975e5413c5b5a8d4f"
+  },
+  {
+    "file": "icons/warning.svg",
+    "purpose": "Vector icon for warning",
+    "width": 24,
+    "height": 24,
+    "sha256": "119fd7424f19caca50a833ee294fe3bef727aa78fcaff5375d25c3ee92ea10fd"
+  },
+  {
+    "file": "png/warning.png",
+    "purpose": "Raster icon for warning",
+    "width": 64,
+    "height": 64,
+    "sha256": "007b1bb0173baeb4a20b7ab5196356c91c02fbeab8b6951261aeb5463a43fa62"
+  },
+  {
+    "file": "icons/error.svg",
+    "purpose": "Vector icon for error",
+    "width": 24,
+    "height": 24,
+    "sha256": "b0c81dd2071156530a074dde4b4f078ecabf95d0559c5839a2551d6e8f19eba1"
+  },
+  {
+    "file": "png/error.png",
+    "purpose": "Raster icon for error",
+    "width": 64,
+    "height": 64,
+    "sha256": "23b28c866e9f8ae77d7300675ea18a9ddc59f22035d34a495b04bededa8576f0"
+  },
+  {
+    "file": "icons/info.svg",
+    "purpose": "Vector icon for info",
+    "width": 24,
+    "height": 24,
+    "sha256": "68a1577e4ec5498157cfa585a4ed6706b4e5de15391fdb85d9ceb87fbece9675"
+  },
+  {
+    "file": "png/info.png",
+    "purpose": "Raster icon for info",
+    "width": 64,
+    "height": 64,
+    "sha256": "c3bd2fb1cf41111dc3fd2db8a7c8b77a8e1678e26c7d80d5c6d608b602d219f7"
+  },
+  {
+    "file": "icons/close.svg",
+    "purpose": "Vector icon for close",
+    "width": 24,
+    "height": 24,
+    "sha256": "bbb937c662ef56d211a2cf931df0b81b0817599e8476c242f0206c0ec4f8767c"
+  },
+  {
+    "file": "png/close.png",
+    "purpose": "Raster icon for close",
+    "width": 64,
+    "height": 64,
+    "sha256": "a34e7c326e5459bb139996de266a89ba528a8634364e0518859f35406d07d990"
+  },
+  {
+    "file": "icons/add.svg",
+    "purpose": "Vector icon for add",
+    "width": 24,
+    "height": 24,
+    "sha256": "3fd2ae46f89bbbcfc0da78ef06341511d1e7c58c49252ad0212a69d2e3f63163"
+  },
+  {
+    "file": "png/add.png",
+    "purpose": "Raster icon for add",
+    "width": 64,
+    "height": 64,
+    "sha256": "8865e3b5c4205e71f65bde8e0dcf49bbd159f25b24cb6ef1a9c7670569715b1b"
+  },
+  {
+    "file": "icons/remove.svg",
+    "purpose": "Vector icon for remove",
+    "width": 24,
+    "height": 24,
+    "sha256": "a60ffa7f899c23a68badf2961514b2142f8d293369b29b1e912490c6e6096a2a"
+  },
+  {
+    "file": "png/remove.png",
+    "purpose": "Raster icon for remove",
+    "width": 64,
+    "height": 64,
+    "sha256": "a6963c6ca22ea8ce35101ef06bba1dbe416483ae7c8cec5ff584c0dd7e99b655"
+  },
+  {
+    "file": "icons/visible.svg",
+    "purpose": "Vector icon for visible",
+    "width": 24,
+    "height": 24,
+    "sha256": "e6658fedb0a8fd685a4b70f86f53ebfcba4adafbc78a077e480dabbf68e19a58"
+  },
+  {
+    "file": "png/visible.png",
+    "purpose": "Raster icon for visible",
+    "width": 64,
+    "height": 64,
+    "sha256": "d6677ca8e691f41814bfd5920fefda3fac91dbe8795cebf12a7ccf7db9fac5a7"
+  },
+  {
+    "file": "icons/hidden.svg",
+    "purpose": "Vector icon for hidden",
+    "width": 24,
+    "height": 24,
+    "sha256": "d83fb76cfa87fd062b1706d9e5f861e9451bc8b33d8580ad6e681f20acb85726"
+  },
+  {
+    "file": "png/hidden.png",
+    "purpose": "Raster icon for hidden",
+    "width": 64,
+    "height": 64,
+    "sha256": "fa167675e5e2f4f90e99ab82f50f524835223d324443ca28b6dd52d5763c5624"
+  },
+  {
+    "file": "icons/lock.svg",
+    "purpose": "Vector icon for lock",
+    "width": 24,
+    "height": 24,
+    "sha256": "cb70b9a6a3e596fa799dd3e2655cc1e20daabc57b9e769c8012acac0e711164d"
+  },
+  {
+    "file": "png/lock.png",
+    "purpose": "Raster icon for lock",
+    "width": 64,
+    "height": 64,
+    "sha256": "e01f76678452a979a6b6ccb9c2ac98456ecf46fa53408b31cb1dc36c89705216"
+  },
+  {
+    "file": "icons/link.svg",
+    "purpose": "Vector icon for link",
+    "width": 24,
+    "height": 24,
+    "sha256": "a6fedccef130fa98eea0b2fb0967d06588b945dd294d27dddc77bb8dd5603eb3"
+  },
+  {
+    "file": "png/link.png",
+    "purpose": "Raster icon for link",
+    "width": 64,
+    "height": 64,
+    "sha256": "9ec040c49204c50647bfb9c938972f83fcd8f3a08ce480dd6339175b252189d7"
+  },
+  {
+    "file": "icons/folder.svg",
+    "purpose": "Vector icon for folder",
+    "width": 24,
+    "height": 24,
+    "sha256": "a2b0a082bc39b6f673fa0e9a0295a9bb8f1761bc0733678382054aaa3beb5dcd"
+  },
+  {
+    "file": "png/folder.png",
+    "purpose": "Raster icon for folder",
+    "width": 64,
+    "height": 64,
+    "sha256": "ad8fdea1c051e0c1d073795a6ec7b38228139a592237667bfeae3df7e9bd162a"
+  },
+  {
+    "file": "icons/file.svg",
+    "purpose": "Vector icon for file",
+    "width": 24,
+    "height": 24,
+    "sha256": "8732a7ba10067b5512a33e586770351403b557428e1a56054f2b21f314d31d61"
+  },
+  {
+    "file": "png/file.png",
+    "purpose": "Raster icon for file",
+    "width": 64,
+    "height": 64,
+    "sha256": "8079e225492b60b1978209f1bfd43a49dc0de042fd5e2fe0df9872b4333dba2e"
+  },
+  {
+    "file": "icons/waveform.svg",
+    "purpose": "Vector icon for waveform",
+    "width": 24,
+    "height": 24,
+    "sha256": "bbdbf9edc538807df3d14fd55e3a5b1da3dede135ef26120157e3de41387a653"
+  },
+  {
+    "file": "png/waveform.png",
+    "purpose": "Raster icon for waveform",
+    "width": 64,
+    "height": 64,
+    "sha256": "6e6084521f5fe10c638979f85c29897168c587d0c9c412dd84531afbf1a9515b"
+  },
+  {
+    "file": "icons/video.svg",
+    "purpose": "Vector icon for video",
+    "width": 24,
+    "height": 24,
+    "sha256": "160ea6704e809833af88a451605928d0c47f906d7aaaed6a534f2113021dd8ff"
+  },
+  {
+    "file": "png/video.png",
+    "purpose": "Raster icon for video",
+    "width": 64,
+    "height": 64,
+    "sha256": "aa7cc72b91a85440851f531433903e72e9871030508b224a45654435539dece0"
+  },
+  {
+    "file": "icons/collaborate.svg",
+    "purpose": "Vector icon for collaborate",
+    "width": 24,
+    "height": 24,
+    "sha256": "3d2148ad38205791dc1c1c546e1590dd44be89be68d34ed425231c0afbe6e21d"
+  },
+  {
+    "file": "png/collaborate.png",
+    "purpose": "Raster icon for collaborate",
+    "width": 64,
+    "height": 64,
+    "sha256": "d6e10c7018307aced85a022d8c7a095d24af62dacc55441a6558d509eaeb528a"
+  },
+  {
+    "file": "brand/brotools.svg",
+    "purpose": "Brotools app icon master",
+    "width": 256,
+    "height": 256,
+    "sha256": "c28e213b2a73f571d1c5966df991647f3e8eb3d91f15627a29a095c6b98a3928"
+  },
+  {
+    "file": "brand/brotools-16.png",
+    "purpose": "Brotools app icon",
+    "width": 16,
+    "height": 16,
+    "sha256": "91c43ff6d20ab94d279e95679b515299b266bcc4c1435dc6ff1717e2b1efeacd"
+  },
+  {
+    "file": "brand/brotools-32.png",
+    "purpose": "Brotools app icon",
+    "width": 32,
+    "height": 32,
+    "sha256": "d37794a5779f35eb72a9b67f6c5cc52d1dc6ecb47b7571f6239d148432379dd7"
+  },
+  {
+    "file": "brand/brotools-48.png",
+    "purpose": "Brotools app icon",
+    "width": 48,
+    "height": 48,
+    "sha256": "f498e0a0224efd2a7dd7fa427114d19c8d1bb48387c31812078c4698dbbbe7a5"
+  },
+  {
+    "file": "brand/brotools-64.png",
+    "purpose": "Brotools app icon",
+    "width": 64,
+    "height": 64,
+    "sha256": "d7771c680fcdc4a452d02fbbb80e0e68583df64b561838435154dc1de8ec3e70"
+  },
+  {
+    "file": "brand/brotools-128.png",
+    "purpose": "Brotools app icon",
+    "width": 128,
+    "height": 128,
+    "sha256": "dfe50ee101225ba4729eaf6f0406a92cb53bffaa2eedb4a108bd84383c86c8f3"
+  },
+  {
+    "file": "brand/brotools-256.png",
+    "purpose": "Brotools app icon",
+    "width": 256,
+    "height": 256,
+    "sha256": "be99e8def954f2c8b9063e786cc8e0d78aec237eb35a122ce8994c7815fd3568"
+  },
+  {
+    "file": "brand/brotools-512.png",
+    "purpose": "Brotools app icon",
+    "width": 512,
+    "height": 512,
+    "sha256": "bbaf270f5ea06c2b184c4a7142da09820c3738f973748b78d09207beca67d23f"
+  },
+  {
+    "file": "brand/brotools-1024.png",
+    "purpose": "Brotools app icon",
+    "width": 1024,
+    "height": 1024,
+    "sha256": "0ab3328d50b390aab91ee9f1010466263b8a157af414ed8ff89dcb1a626eb991"
+  },
+  {
+    "file": "brand/brotools.ico",
+    "purpose": "Multiresolution desktop icon",
+    "width": 256,
+    "height": 256,
+    "sha256": "d13785e0baa4f49c64dd90005af3ae7dedf0823ce23686f753c5ef352da0d4ec"
+  },
+  {
+    "file": "brand/splash.png",
+    "purpose": "Splash background with space for text",
+    "width": 1600,
+    "height": 900,
+    "sha256": "51303ec51c17ebd7f3985f89edd25f6b9cca66638938ae0ae28a6efb0d3c9478"
+  },
+  {
+    "file": "plugins/dynamics.png",
+    "purpose": "Dynamics plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "fd0bc4685237eaea393f98a711f30159a9e14471b6db4fdf3030e2ee3d6a9c68"
+  },
+  {
+    "file": "plugins/eq.png",
+    "purpose": "Eq plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "618ef1c6683a1d1e7432534c283a2d1e97f1824c331e8763ea6712a5536e40a3"
+  },
+  {
+    "file": "plugins/reverb.png",
+    "purpose": "Reverb plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "d4edbe117fe7cdc2fb07cea0af5e3a8acc27fec19a4a63b25420cfab1cdd9e2f"
+  },
+  {
+    "file": "plugins/delay.png",
+    "purpose": "Delay plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "55f47d75628f49fd0af980dc8e6141af20470fe90bf4eee4a5efbeb11033438d"
+  },
+  {
+    "file": "plugins/modulation.png",
+    "purpose": "Modulation plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "a8d05aa9699769b3fc8135075cb150342679c17a03eea4c057cdbe0012282509"
+  },
+  {
+    "file": "plugins/harmonic.png",
+    "purpose": "Harmonic plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "6e75a5f5bd15098d3972e1ed46aa8521701bd544e8ef937ebb0b13fdaaf2ac6d"
+  },
+  {
+    "file": "plugins/pitch.png",
+    "purpose": "Pitch plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "0a45b65120e2e4a4c1a99a6e513d0c95d98d9911f96a551cf3bb4070027c5f55"
+  },
+  {
+    "file": "plugins/utility.png",
+    "purpose": "Utility plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "e8192343b78342ce90ea55db8dea6e5014db352280b55de9dacc8b8a64414400"
+  },
+  {
+    "file": "plugins/instruments.png",
+    "purpose": "Instruments plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "1e6c1e7b0c27c1bf7b03c6b254d110d94a672d3d5bb76c175fe0a3480e065254"
+  },
+  {
+    "file": "plugins/spatial.png",
+    "purpose": "Spatial plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "a8315ea90c43e3b3bf77c2db864492bf25770661e9b0efd05264b736d1601f44"
+  },
+  {
+    "file": "plugins/restoration.png",
+    "purpose": "Restoration plugin header",
+    "width": 640,
+    "height": 200,
+    "sha256": "3e308c744920ddd5818c6276cff63ab7720108c7d3bd60ca675c1869d36e9a95"
+  },
+  {
+    "file": "contact.png",
+    "purpose": "Icon review at 48 and 16 pixels",
+    "width": 800,
+    "height": 1100,
+    "sha256": "6a124a20af5edad6e1211fbb1f19bf4ab3ab7d160f1c3ee48f1d4903fb8abd44"
+  },
+  {
+    "file": "PROVENANCE.md",
+    "purpose": "Production methods and originality statement",
+    "width": null,
+    "height": null,
+    "sha256": "066c2be17a0a5c997fd831471dafbf49c509e9dda9d30f57181bdef71ac18012"
+  }
+]
