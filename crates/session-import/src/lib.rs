@@ -532,6 +532,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
             mute: playlist.muted,
             gain: 1.,
             balance: 0.,
+            pan: None,
             clips: vec![],
         };
         for event in &playlist.events {
