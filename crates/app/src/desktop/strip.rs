@@ -18,12 +18,15 @@ pub(super) struct Window {
     /// The search under way. The next one waits for it.
     job: Option<(Key, thread::JoinHandle<Found>)>,
     error: String,
+    /// What was found fits the selection and the settings.
+    ready: bool,
 }
 type Found = std::result::Result<Vec<Silence>, String>;
-/// Tracks, range, revision and settings of a search.
+/// Tracks, range, picked clips, revision and settings of a search.
 type Key = (
     std::collections::BTreeSet<usize>,
     std::ops::Range<u64>,
+    brotools_engine::Clips,
     u64,
     [u32; 4],
 );
@@ -40,6 +43,7 @@ impl Default for Window {
             searched: None,
             job: None,
             error: String::new(),
+            ready: false,
         }
     }
 }
@@ -71,8 +75,8 @@ impl Studio {
         }
     }
     /// Search on a thread of its own, so that long recordings hold up nothing.
-    /// Returns whether what was found fits the selection and the settings.
-    fn search(&self, window: &mut Window, ctx: &egui::Context) -> bool {
+    fn search(&self, window: &mut Window, ctx: &egui::Context) {
+        window.ready = false;
         if window.job.as_ref().is_some_and(|j| j.1.is_finished())
             && let Some((key, job)) = window.job.take()
         {
@@ -82,35 +86,49 @@ impl Studio {
             window.found = found.unwrap_or_default();
             window.searched = Some(key);
         }
-        let key = self.area().ok().map(|a| {
-            let set = [
-                window.threshold.to_bits(),
-                window.least,
-                window.before,
-                window.after,
-            ];
-            (a.tracks, a.range, self.history.revision(), set)
-        });
+        let area = match self.area() {
+            Ok(area) => area,
+            Err(e) => {
+                window.found.clear();
+                window.searched = None;
+                window.error = e.to_string();
+                return;
+            }
+        };
+        // A range takes in all it covers, a picked group only its members.
+        let own = match self.ranged() {
+            true => Default::default(),
+            false => area.clips,
+        };
+        let set = [
+            window.threshold.to_bits(),
+            window.least,
+            window.before,
+            window.after,
+        ];
+        let key: Key = (area.tracks, area.range, own, self.history.revision(), set);
         // Outlines may trail a slider, but not the clips.
-        let place = |k: &Key| (k.0.clone(), k.1.clone(), k.2);
-        if key.as_ref().map(place) != window.searched.as_ref().map(place) {
+        let same = |k: &Key| (&k.0, &k.1, &k.2, k.3) == (&key.0, &key.1, &key.2, key.3);
+        if !window.searched.as_ref().is_some_and(same) {
             window.found.clear();
             window.error.clear();
             window.searched = None;
         }
-        let ready = key.is_some() && key == window.searched;
-        if !ready
+        window.ready = window.searched.as_ref() == Some(&key);
+        if !window.ready
             && window.job.is_none()
-            && let (Some(key), Some(doc)) = (key, self.doc.clone())
+            && let Some(doc) = self.doc.clone()
         {
             let quiet = self.quiet(window);
             let (path, mut pool) = (self.path.clone(), self.pool.clone());
-            let (tracks, range) = (key.0.clone(), key.1.clone());
+            let (tracks, range, own) = (key.0.clone(), key.1.clone(), key.2.clone());
             let job = thread::Builder::new()
                 .name("strip-silence".into())
                 .spawn(move || {
                     let found = doc.find_silence(&path, &mut pool, &tracks, &range, &quiet);
-                    found.map_err(|e| e.to_string())
+                    let mut found = found.map_err(|e| e.to_string())?;
+                    found.retain(|s| own.is_empty() || own.contains(&(s.tracks()[0], s.clip())));
+                    Ok(found)
                 });
             match job {
                 Ok(job) => window.job = Some((key, job)),
@@ -120,7 +138,6 @@ impl Studio {
         if window.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        ready
     }
     /// Returns whether its names dialog has the keyboard.
     pub(super) fn strip_window(&mut self, ctx: &egui::Context) -> bool {
@@ -140,11 +157,9 @@ impl Studio {
             });
         let naming = window.draft.is_some();
         window.names(ctx);
-        let ready = self.search(&mut window, ctx);
-        if act.is_some() && !ready {
-            self.status = "Still searching for silence. Try again in a moment.".into();
-        }
-        let act = act.filter(|_| ready && window.error.is_empty());
+        self.search(&mut window, ctx);
+        // A setting can have changed in this very frame.
+        let act = act.filter(|_| window.usable());
         let command = act.map(|how| window.command(how));
         if open {
             self.editing.strip = Some(window);
@@ -156,6 +171,14 @@ impl Studio {
     }
 }
 impl Window {
+    fn usable(&self) -> bool {
+        self.ready && self.error.is_empty()
+    }
+    /// Whether no search is under way.
+    #[cfg(test)]
+    pub fn idle(&self) -> bool {
+        self.job.is_none()
+    }
     /// Takes the silences that show now, without another search.
     pub fn command(&self, how: Strip) -> Command {
         Command::Strip(self.found.clone(), how, self.naming.clone())
@@ -245,8 +268,10 @@ impl Window {
         ] {
             let place = at(139., left, 17., wide);
             let press = key(ui, place, skin::Key::new(name, ""));
-            text(ui, place.center(), Align2::CENTER_CENTER, 11., HEAD, name);
-            if press.clicked() {
+            let on = how.is_none() || self.usable();
+            let color = if on { HEAD } else { HEAD.gamma_multiply(0.4) };
+            text(ui, place.center(), Align2::CENTER_CENTER, 11., color, name);
+            if press.clicked() && on {
                 match how {
                     Some(_) => act = how,
                     None => self.draft = Some(self.naming.clone().unwrap_or_else(no_name)),
