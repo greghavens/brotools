@@ -21,6 +21,20 @@ pub(super) enum Dialog {
     /// Milliseconds that each cut lies ahead of the grid.
     Grid(u32),
 }
+impl Dialog {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Locked(_) => "Bro Tools",
+            Self::Repeat(_) => "Repeat",
+            Self::Shift(_) => "Shift",
+            Self::Loop(l) if l.settings => "Loop Crossfade",
+            Self::Loop(_) => "Clip Looping",
+            Self::Unloop => "Remove or Flatten Clip Loops",
+            Self::Rename { .. } => "Name",
+            Self::Grid(_) => "Pre-Separate Amount",
+        }
+    }
+}
 pub(super) struct Shift {
     later: bool,
     frames: u64,
@@ -216,6 +230,12 @@ impl Studio {
         let frame = egui::Frame::popup(&ctx.style()).inner_margin(0);
         egui::Modal::new(id).frame(frame).show(ctx, |ui| {
             ui.spacing_mut().button_padding = vec2(4., 0.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.);
+                ui.label(RichText::new(dialog.title()).size(11.).color(HEAD));
+                ui.add_space(3.);
+            });
             match &mut dialog {
                 Dialog::Locked(_) => sized(ui, 92., 330., |ui| {
                     let place = at(ui, 14., 16., 17., 298.);
@@ -240,8 +260,6 @@ impl Studio {
                     ok |= press(ui, at(ui, 58., 97., 17., 78.), "OK", true);
                 }),
                 Dialog::Grid(ms) => sized(ui, 88., 187., |ui| {
-                    let place = at(ui, 4., 0., 14., 187.);
-                    label(ui, place, Align2::CENTER_CENTER, "Pre-Separate Amount");
                     let value = egui::DragValue::new(ms).range(0..=99);
                     let edit = ui.put(at(ui, 24., 24., 17., 69.), value);
                     first(ui, &edit);
@@ -256,8 +274,6 @@ impl Studio {
                     ok |= press(ui, at(ui, 232., 155., 17., 78.), "OK", true);
                 }),
                 Dialog::Loop(l) if l.settings => sized(ui, 120., 260., |ui| {
-                    let place = at(ui, 6., 0., 16., 260.);
-                    label(ui, place, Align2::CENTER_CENTER, "Loop Crossfade");
                     let place = at(ui, 32., 14., 17., 90.);
                     label(ui, place, Align2::LEFT_CENTER, "Length (msec)");
                     let value = egui::DragValue::new(&mut l.ms).range(1..=10_000);
