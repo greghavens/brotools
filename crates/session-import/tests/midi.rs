@@ -2,7 +2,7 @@ use brotools_engine::{
     History, Result, Session,
     midi::{NoteEdit, Score},
 };
-use brotools_session_import::{export_midi, migrate, read_midi};
+use brotools_session_import::{convert, export_midi, read_midi};
 use std::fs;
 
 fn file(events: &[u8]) -> Vec<u8> {
@@ -41,7 +41,7 @@ fn malformed_files_leave_originals_and_destination_untouched() -> Result<()> {
     }
     for data in cases {
         fs::write(&source, &data)?;
-        assert!(migrate(&source, root.path(), &target).is_err(), "{data:?}");
+        assert!(convert(&source, root.path(), &target).is_err(), "{data:?}");
         assert_eq!(fs::read(&source)?, data);
         assert!(!target.exists());
     }
