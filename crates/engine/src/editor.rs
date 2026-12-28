@@ -273,25 +273,52 @@ impl MediaPool {
     }
 }
 
+/// Cut one clip in two. Its groups are still to be parted.
+fn halve(clips: &mut Vec<Clip>, index: usize, at: u64) -> Result<()> {
+    let left = clips.get_mut(index).ok_or("invalid clip")?;
+    left.editable()?;
+    let delta = at
+        .checked_sub(left.start)
+        .filter(|&n| n > 0 && n < left.frames)
+        .ok_or("place the cursor inside the clip")?;
+    let mut right = left.clone();
+    right.start = at;
+    right.offset = right.offset.checked_add(delta).ok_or("offset overflow")?;
+    right.frames -= delta;
+    left.frames = delta;
+    clips.insert(index + 1, right);
+    Ok(())
+}
+
 impl Session {
     /// Cut these clips and their other sides at one position.
     pub fn separate_clips(&mut self, clips: &Clips, at: u64) -> Result<()> {
         let tracks = clips.iter().map(|c| c.0).collect();
         self.staged(|doc| {
             let mut found = false;
+            let mut numbers = groups::Numbers::new(doc);
             for lane in doc.lanes(&tracks)? {
                 let chosen = clips.iter().filter(|c| lane.contains(&c.0));
                 let chosen = chosen
                     .map(|c| c.1)
                     .collect::<std::collections::BTreeSet<_>>();
-                // From the back, as each cut adds a clip behind it.
-                for c in chosen.into_iter().rev() {
+                let mut cuts = Vec::new();
+                for c in chosen {
                     if doc.clip((lane[0], c))?.holds(at) {
-                        found = true;
-                        for &t in &lane {
-                            doc.split(t, c, at)?;
-                        }
+                        cuts.push(c);
                     }
+                }
+                if cuts.is_empty() {
+                    continue;
+                }
+                found = true;
+                for t in lane {
+                    let clips = &mut doc.tracks[t].clips;
+                    // From the back, as each cut adds a clip behind it.
+                    for &c in cuts.iter().rev() {
+                        halve(clips, c, at)?;
+                    }
+                    groups::part_groups(clips, at, true, &mut numbers)?;
                 }
             }
             if !found {
@@ -306,18 +333,7 @@ impl Session {
         let mut numbers = groups::Numbers::new(self);
         let other = self.linked([track]).into_iter().find(|t| *t != track);
         let mut clips = self.tracks.get(track).ok_or("invalid track")?.clips.clone();
-        let left = clips.get_mut(index).ok_or("invalid clip")?;
-        left.editable()?;
-        let delta = at
-            .checked_sub(left.start)
-            .filter(|&n| n > 0 && n < left.frames)
-            .ok_or("place the cursor inside the clip")?;
-        let mut right = left.clone();
-        right.start = at;
-        right.offset = right.offset.checked_add(delta).ok_or("offset overflow")?;
-        right.frames -= delta;
-        left.frames = delta;
-        clips.insert(index + 1, right);
+        halve(&mut clips, index, at)?;
         groups::part_groups(&mut clips, at, true, &mut numbers)?;
         if let Some(other) = other {
             groups::match_groups(&mut clips, &self.tracks[other].clips);
@@ -505,7 +521,7 @@ impl Track {
         groups::close_groups(&mut clips, &(start..end), |c| {
             c.start >= end && c.start < stop
         })?;
-        ranges::shove(&mut clips, end, |start| Some(start - length))?;
+        ranges::shove(&mut clips, end, stop, |start| Some(start - length))?;
         self.clips = clips;
         Ok(())
     }
