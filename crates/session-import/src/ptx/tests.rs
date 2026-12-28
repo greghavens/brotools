@@ -8,6 +8,7 @@ use super::{
 use brotools_engine::Session;
 use std::{fs, path::Path};
 
+mod check;
 mod mixer;
 
 const ORIGIN: u64 = 1_000_000_000_000;
@@ -272,7 +273,24 @@ fn converted(raw: &[u8], prepare: impl FnOnce(&Path)) -> brotools_engine::Result
     assert_eq!(fs::read(out.join("Source.ptx"))?, raw);
     let doc = Session::load(&project)?;
     doc.prepare(&project)?;
+    check::matches(raw, &out, &audio);
     Ok(doc)
+}
+
+/// Reads real sessions listed in a file, one "session|audio folder" a line:
+/// BROTOOLS_PTX_LIST=... cargo test --release -p brotools-session-import -- --ignored
+#[test]
+#[ignore = "needs sessions that cannot be shared"]
+fn listed_sessions_match_a_separate_reading() {
+    let list = std::env::var("BROTOOLS_PTX_LIST").expect("BROTOOLS_PTX_LIST names a file");
+    for line in fs::read_to_string(list).unwrap().lines() {
+        let (song, audio) = line.split_once('|').expect("session|audio folder");
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("New");
+        convert(Path::new(song), Path::new(audio), &out).unwrap();
+        let raw = fs::read(song).unwrap();
+        println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
+    }
 }
 
 #[test]
@@ -671,4 +689,50 @@ fn harmless_notices_cannot_hide_refusals() {
     }
     let last = w.finish().pop().unwrap();
     assert_eq!((&last["count"], &last["affected"]), (&1.into(), &10.into()));
+}
+
+#[test]
+fn the_separate_reading_notices_altered_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = document(&sample(), 7);
+    let song = dir.path().join("Song.ptx");
+    fs::write(&song, &raw).unwrap();
+    wav(&dir.path().join("Mono.wav"), 1, 96_000);
+    wav(&dir.path().join("Wide.wav"), 2, 48_000);
+    let out = dir.path().join("New");
+    convert(&song, dir.path(), &out).unwrap();
+    let counts = check::matches(&raw, &out, dir.path());
+    assert!(counts["clips"] > 0 && counts["fades"] > 0 && counts["notes"] > 0);
+    let altered = [
+        ("/tracks/0/clips/0/start", 7),
+        ("/tracks/0/clips/0/offset", 1001),
+        ("/tracks/0/clips/0/fades/fade_in", 479),
+        ("/tracks/3/midi/events/0/tick", 1),
+        ("/tracks/3/midi/events/1/data/2", 33),
+        ("/tracks/3/midi/events/2/tick", 128_002),
+        ("/tracks/3/midi/events/3/tick", 128_002),
+        ("/tracks/3/midi/events/3/data/1", 91),
+        ("/tracks/3/midi/events/4/tick", 191_998),
+        ("/locations/0/start", 9),
+        ("/sample_rate", 44_100),
+    ];
+    let altered = altered.map(|(path, value)| (path, value.into()));
+    all_noticed(&raw, dir.path(), &altered);
+}
+/// Changes one value at a time in the project under `New` in this folder.
+fn all_noticed(raw: &[u8], dir: &Path, altered: &[(&str, serde_json::Value)]) {
+    let out = dir.join("New");
+    let project = out.join("Session.brotools");
+    let good = fs::read(&project).unwrap();
+    for (path, value) in altered {
+        let mut bad: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        let place = bad.pointer_mut(path).unwrap_or_else(|| panic!("no {path}"));
+        assert_ne!(place, value, "{path}");
+        *place = value.clone();
+        fs::write(&project, bad.to_string()).unwrap();
+        let passed = std::panic::catch_unwind(|| check::matches(raw, &out, dir));
+        assert!(passed.is_err(), "{path} went unnoticed");
+    }
+    fs::write(&project, good).unwrap();
+    check::matches(raw, &out, dir);
 }
