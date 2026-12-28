@@ -716,6 +716,7 @@ pub static CATALOG: &[Spec] = &[
         replaces: &[("Digi", "Rvrb"), ("Digi", "SRvb")],
         storage: 4.,
         make: |rate, _| Box::new(space::Reverb::new(rate)),
+        names: &["AIR Reverb"],
         ..PLAIN
     },
     Spec {
@@ -744,6 +745,11 @@ pub static CATALOG: &[Spec] = &[
         replaces: &[("Avid", "mdl3")],
         storage: 10.1,
         make: |rate, _| Box::new(space::ModDelay::new(rate)),
+        names: &[
+            "Mod Delay II",
+            "AIR Dynamic Delay",
+            "moogerfooger Analog Delay",
+        ],
         ..PLAIN
     },
     Spec {
@@ -778,6 +784,7 @@ pub static CATALOG: &[Spec] = &[
         replaces: &[("Digi", "Flng")],
         storage: 0.09,
         make: |rate, _| Box::new(pedals::Flanger::new(rate)),
+        names: &["AIR Flanger"],
         ..PLAIN
     },
     Spec {
@@ -818,6 +825,7 @@ pub static CATALOG: &[Spec] = &[
         replaces: &[("Digi", "GJRC"), ("Digi", "BkOp")],
         storage: 0.01,
         make: |rate, _| Box::new(pedals::Drive::new(rate)),
+        names: &["AIR Distortion"],
         ..PLAIN
     },
     Spec {
@@ -835,6 +843,7 @@ pub static CATALOG: &[Spec] = &[
         replaces: &[("Digi", "LoFi")],
         storage: 0.01,
         make: |rate, _| Box::new(space::Crush::new(rate)),
+        names: &["AIR Lo-Fi"],
         ..PLAIN
     },
     Spec {
@@ -983,6 +992,7 @@ pub static CATALOG: &[Spec] = &[
         replaces: &[("Wzoo", "Chor")],
         storage: 0.13,
         make: |rate, _| Box::new(motion::Ensemble::new(rate)),
+        names: &["AIR Ensemble", "AIR Multi-Chorus"],
         ..PLAIN
     },
     Spec {
@@ -1094,6 +1104,7 @@ pub static CATALOG: &[Spec] = &[
         replaces: &[("Digi", "SciF")],
         storage: 0.06,
         make: |rate, _| Box::new(motion::Modular::new(rate)),
+        names: &["moogerfooger Ring Mod", "moogerfooger Ring Modulator"],
         ..PLAIN
     },
     Spec {
@@ -1126,7 +1137,11 @@ pub static CATALOG: &[Spec] = &[
             knob("spread", "Phase between the sides", 0., 180., 0., "deg"),
             knob("mix", "Mix", 0., 100., 100., "%"),
         ],
-        names: &["AIR Phaser", "Moogerfooger 12-Stage Phaser"],
+        names: &[
+            "AIR Phaser",
+            "moogerfooger 12-Stage Phaser",
+            "moogerfooger Phaser",
+        ],
         make: |rate, _| Box::new(motion::Phaser::new(rate)),
         ..PLAIN
     },
@@ -1435,7 +1450,7 @@ pub static CATALOG: &[Spec] = &[
             knob("output", "Output", -48., 12., 0., "dB"),
         ],
         replaces: &[("Digi", "clik")],
-        names: &["Click II", "Click"],
+        names: &["Click II", "Click", "TL Metro"],
         role: Role::Beats,
         make: |rate, _| Box::new(tools::Click::new(rate)),
         ..PLAIN
@@ -1468,6 +1483,7 @@ pub static CATALOG: &[Spec] = &[
         role: Role::Instrument,
         storage: 0.02,
         make: |rate, _| Box::new(synth::Layers::new(rate)),
+        names: &["SynthCell"],
         ..PLAIN
     },
     Spec {
@@ -1624,15 +1640,17 @@ pub fn spec(id: &str) -> Option<&'static Spec> {
     CATALOG.iter().find(|s| s.id == id)
 }
 /// Codes identify a product. Names vary between versions and languages, so they
-/// only decide for the maker's own plug-ins whose codes are not known.
+/// only decide for bundled plug-ins whose codes are not known.
 pub fn for_identity(identity: &Identity) -> Option<&'static Spec> {
     let code = |s: &&Spec| {
         s.replaces
             .iter()
             .any(|&(m, p)| m == identity.manufacturer && p == identity.product)
     };
-    let own = ["AVID", "Avid", "Digi"].contains(&identity.manufacturer.as_str());
-    let name = |s: &&Spec| own && s.names.contains(&identity.name.as_str());
+    let bundled = ["AVID", "Avid", "Digi", "Wzoo", "BFD ", "TrLn"];
+    let bundled = bundled.contains(&identity.manufacturer.as_str());
+    let same = |n: &&str| n.eq_ignore_ascii_case(&identity.name);
+    let name = |s: &&Spec| bundled && s.names.iter().any(same);
     CATALOG
         .iter()
         .find(code)
