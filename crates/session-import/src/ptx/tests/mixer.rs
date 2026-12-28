@@ -1,6 +1,6 @@
 //! Mixer tables written byte by byte, then opened like any session.
 use super::*;
-use brotools_engine::Track;
+use brotools_engine::{Pan, Track};
 
 const TAG: [u8; 4] = [0x2a, 0, 0, 0];
 
@@ -505,6 +505,80 @@ fn aux<'a>(name: &'a str, input: (&'a str, u8), feeds: Vec<Feed<'a>>) -> Strip<'
     Strip {
         input: Some(input),
         ..strip(0x261e, name, feeds)
+    }
+}
+/// Levels at the speakers when both sides of `name` hold these levels.
+fn speakers(doc: &Session, name: &str, at: [f32; 2]) -> [f32; 2] {
+    let track = find(doc, name);
+    if track.mute {
+        return [0.; 2];
+    }
+    let base = at.map(|x| x * track.gain);
+    let place = |pan: Option<Pan>| match pan {
+        Some(pan) => {
+            let one = |x: f32| match x {
+                -1. => [1., 0.],
+                1. => [0., 1.],
+                _ => [10f32.powf(pan.center / 20.); 2],
+            };
+            let (l, r) = (one(pan.left), pan.right.map_or([0.; 2], one));
+            [0, 1].map(|n| base[0] * l[n] + base[1] * r[n])
+        }
+        None => [
+            base[0] * (1. - track.balance.max(0.)),
+            base[1] * (1. + track.balance.min(0.)),
+        ],
+    };
+    let mut out = match &track.routing.output {
+        Some(bus) => speakers(doc, bus, place(track.pan)),
+        None => place(track.pan),
+    };
+    for send in &track.routing.sends {
+        assert!(!send.pre_fader);
+        let sent = place(send.pan.or(track.pan)).map(|x| x * send.gain);
+        let got = speakers(doc, &send.bus, sent);
+        out = [out[0] + got[0], out[1] + got[1]];
+    }
+    out
+}
+#[test]
+fn each_side_of_a_bus_runs_through_its_own_master() {
+    let half = |name, to, volume| Strip {
+        format: 0,
+        ..strip(
+            0x261d,
+            name,
+            vec![Feed {
+                to,
+                volume,
+                pans: &[],
+                ..PLAIN_FEED
+            }],
+        )
+    };
+    let left = half("Left", ("Band.L", 102), -60);
+    let right = half("Right", ("Band.R", 106), -200);
+    for (masters, want) in [
+        (vec![left.clone(), right.clone()], [0.5012, 0.1]),
+        (vec![right.clone(), left.clone()], [0.5012, 0.1]),
+        // Without a fader of its own, a side reaches its listener directly.
+        (vec![left], [0.5012, 1.]),
+        (vec![right], [1., 0.1]),
+        (vec![], [1., 1.]),
+    ] {
+        let feed = Feed {
+            to: ("Band", 101),
+            ..PLAIN_FEED
+        };
+        let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![feed]);
+        let band = aux("Return", ("Band", 101), vec![PLAIN_FEED]);
+        let strips = [&[mono, wide, keys, band][..], &masters].concat();
+        let (doc, _) = opened(&strips);
+        for at in [[1., 0.], [0., 1.]] {
+            let got = speakers(&doc, "Wide", at);
+            near(got[0], want[0] * at[0]);
+            near(got[1], want[1] * at[1]);
+        }
     }
 }
 /// What the strip after `name` hears when left and right of `name` hold these levels.
