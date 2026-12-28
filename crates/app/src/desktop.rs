@@ -15,6 +15,7 @@ mod recovery;
 mod routes;
 mod rulers;
 mod skin;
+mod solo;
 mod tempo;
 mod toolbar;
 mod tools;
@@ -183,7 +184,7 @@ struct Studio {
     cursor: u64,
     end: u64,
     selection: Option<(usize, usize)>,
-    solo: Option<usize>,
+    solo: solo::Solo,
     zoom: f32,
     scroll: f32,
     peak: f32,
@@ -449,6 +450,17 @@ impl Studio {
     fn dirty(&self) -> bool {
         self.doc != self.saved
     }
+    /// Choose the track that commands and pasted audio go to.
+    fn pick(&mut self, track: usize) {
+        self.span = None;
+        self.selection = self.selection.filter(|s| s.0 == track);
+        self.paste_target = Some(track);
+    }
+    /// Choose one clip in place of any selected time.
+    fn pick_clip(&mut self, track: usize, clip: usize) {
+        self.pick(track);
+        self.selection = Some((track, clip));
+    }
     fn action(&mut self, a: Action) {
         if let Err(e) = self.run(a) {
             self.status = format!("Error · {e}");
@@ -459,7 +471,7 @@ impl Studio {
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             for (i, t) in doc.tracks.iter().enumerate() {
                 let mut level = t.clone();
-                level.mute |= !t.routing.auxiliary && self.solo.is_some_and(|s| s != i);
+                level.mute |= self.solo.hides(i, t);
                 current &= play.mixer.set(i, &level);
             }
         }
@@ -497,6 +509,10 @@ impl Studio {
         }
         self.show.more_inserts |= doc.tracks.iter().any(|t| t.inserts.len() > 5);
         self.show.more_sends |= doc.tracks.iter().any(|t| t.routing.sends.len() > 5);
+        match &self.doc {
+            Some(old) if self.path == path => self.solo.follow(old, &doc),
+            _ => self.solo.reset(),
+        }
         self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
@@ -516,7 +532,6 @@ impl Studio {
         if !keep {
             self.rack = None;
         }
-        self.solo = None;
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -551,7 +566,6 @@ impl Studio {
                 self.status = status.into();
             }
             Action::Open(p) => {
-                self.meters.clear();
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
@@ -585,6 +599,7 @@ impl Studio {
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
                 self.left_out = left_out;
                 self.clipboard = None;
+                self.meters.clear();
                 self.cycle = cycle::Cycle::default();
                 self.cycle.resize(self.end);
                 self.playback_warning.clear();
@@ -758,14 +773,12 @@ impl Studio {
                 self.meters.clear();
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
-                if let Some(s) = self.solo {
-                    let m = p.mixer();
-                    for (i, t) in doc.tracks.iter().enumerate() {
-                        if i != s && !t.routing.auxiliary {
-                            let mut muted = t.clone();
-                            muted.mute = true;
-                            m.set(i, &muted);
-                        }
+                let m = p.mixer();
+                for (i, t) in doc.tracks.iter().enumerate() {
+                    if self.solo.hides(i, t) {
+                        let mut muted = t.clone();
+                        muted.mute = true;
+                        m.set(i, &muted);
                     }
                 }
                 self.retiring = None;
@@ -1362,11 +1375,17 @@ impl Studio {
         let left = r.left() + head;
         let x = |frame: u64| left + ((frame as f64 - start) * scale) as f32;
         let frame = |x: f32| (start + f64::from(x - left) / scale).round().max(0.) as u64;
-        let free = self.mode != tools::Mode::Grid || ui.input(|i| i.modifiers.shift);
-        let grid = match self.grid {
-            _ if free => brotools_engine::midi::Grid::Slip,
+        let chosen = match self.grid {
             brotools_engine::midi::Grid::Slip => brotools_engine::midi::Grid::Quarter,
             value => value,
+        };
+        let gridded = self.mode == tools::Mode::Grid;
+        // Holding Shift lets go of the grid but leaves it in view.
+        let held = gridded && !ui.input(|i| i.modifiers.shift);
+        let grid = if held {
+            chosen
+        } else {
+            brotools_engine::midi::Grid::Slip
         };
         let sample_rate = doc.sample_rate;
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
@@ -1375,11 +1394,11 @@ impl Studio {
         let mut open_tempo = false;
         let p = ui.painter();
         let mut divisions = Vec::new();
-        if grid != brotools_engine::midi::Grid::Slip && scale > 0. {
+        if gridded && self.show.grid && scale > 0. {
             let mut point = left;
             // Bound work by visible pixels even on long, heavily zoomed-out projects.
             while point <= r.right() && divisions.len() < 512 {
-                let tx = x(pointer_frame(point));
+                let tx = x(self.score.snap(frame(point), sample_rate, chosen));
                 if tx >= left
                     && tx <= r.right()
                     && divisions.last().is_none_or(|last| tx - last >= 7.)
@@ -1648,7 +1667,8 @@ impl Studio {
                     let header = Rect::from_min_max(row.min, pos2(left, row.bottom()));
                     let look = tracks::Look {
                         show: &self.show,
-                        solo: self.solo == Some(i),
+                        solo: self.solo.has(i),
+                        safe: self.solo.safe(i, &doc.tracks[i]),
                         picked: self.paste_target == Some(i),
                         color,
                         buses: &buses,
@@ -1701,6 +1721,8 @@ impl Studio {
                         let low = notes.iter().map(|n| n.key).min().unwrap_or(48);
                         let high = notes.iter().map(|n| n.key).max().unwrap_or(72);
                         let dy = ((row.height() - 12.) / f32::from(high - low + 1)).min(10.);
+                        let quiet = track.mute || self.solo.hides(i, track);
+                        let ink = if quiet { C::from_gray(119) } else { color };
                         for n in notes {
                             let box_ = Rect::from_min_max(
                                 pos2(
@@ -1726,7 +1748,7 @@ impl Studio {
                                 p.rect_filled(
                                     box_,
                                     1.,
-                                    color.gamma_multiply(0.4 + f32::from(n.velocity) / 210.),
+                                    ink.gamma_multiply(0.4 + f32::from(n.velocity) / 210.),
                                 );
                             }
                         }
@@ -1818,7 +1840,7 @@ impl Studio {
                         if !rect.is_positive() {
                             continue;
                         }
-                        let muted = clip.muted || track.mute || self.solo.is_some_and(|s| s != i);
+                        let muted = clip.muted || track.mute || self.solo.hides(i, track);
                         let ink = match (muted, selected) {
                             (true, _) => C::from_gray(119),
                             (_, true) => color,

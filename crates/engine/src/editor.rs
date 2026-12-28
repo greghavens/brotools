@@ -111,12 +111,18 @@ impl Stamp {
         })
     }
 }
-/// Offset, frames and bins, of one side or across both.
-type Tile = (u64, u64, usize, Option<usize>);
+/// Offset, frames and bins, of one side or across both, with the recording
+/// of the right side if that is another one.
+type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>);
+/// A tile, and the right side's samples it was made from.
+type Held = (
+    std::sync::Weak<Vec<Frame>>,
+    Option<std::sync::Weak<Vec<Frame>>>,
+);
 #[derive(Clone)]
 struct Cached {
     digest: Option<String>,
-    tiles: HashMap<Tile, std::sync::Weak<Vec<Frame>>>,
+    tiles: HashMap<Tile, Held>,
     stamp: Stamp,
     /// The file has two channels of its own.
     wide: bool,
@@ -228,6 +234,16 @@ impl MediaPool {
         clip: &Clip,
         bins: usize,
     ) -> Result<Arc<Vec<Frame>>> {
+        if let Some(right) = &clip.right {
+            let right = parent(path).join(&right.media).canonicalize()?;
+            let key = (parent(path).join(&clip.media).canonicalize()?, hz);
+            let range = (clip.offset, clip.frames, bins, None, Some(right));
+            if let Some(tile) = self.held(&key, &range) {
+                return Ok(tile);
+            }
+            let sides = self.peak_tiles(path, hz, clip, bins)?;
+            return self.hold(key, range, widest(&sides[0], &sides[1]));
+        }
         self.tile(path, hz, clip, &clip.media, bins, None)
     }
     /// One tile per side of the clip, so a mono clip has one and stereo two.
@@ -260,23 +276,42 @@ impl MediaPool {
         side: Option<usize>,
     ) -> Result<Arc<Vec<Frame>>> {
         let key = (parent(path).join(media).canonicalize()?, hz);
-        let range = (clip.offset, clip.frames, bins, side);
-        if let Some(tile) = self
-            .files
-            .get(&key)
-            .and_then(|entry| entry.tiles.get(&range))
-            .and_then(std::sync::Weak::upgrade)
-        {
+        let range = (clip.offset, clip.frames, bins, side, None);
+        if let Some(tile) = self.held(&key, &range) {
             return Ok(tile);
         }
         let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        let tile = Arc::new(peaks(audio, clip, bins, side)?);
-        if bins <= 8192 {
+        let tile = peaks(audio, clip, bins, side)?;
+        self.hold(key, range, tile)
+    }
+    fn held(&self, key: &(PathBuf, u32), range: &Tile) -> Option<Arc<Vec<Frame>>> {
+        let (tile, made) = self.files.get(key)?.tiles.get(range)?;
+        // The file on the right may have been replaced since.
+        let now = self.right(key.1, range);
+        let same = match (made, now) {
+            (Some(made), Some(now)) => made.upgrade().is_some_and(|m| Arc::ptr_eq(&m, now)),
+            (made, now) => made.is_none() && now.is_none(),
+        };
+        tile.upgrade().filter(|_| same)
+    }
+    fn right(&self, hz: u32, range: &Tile) -> Option<&Arc<Vec<Frame>>> {
+        let key = (range.4.clone()?, hz);
+        Some(&self.files.get(&key)?.audio)
+    }
+    fn hold(
+        &mut self,
+        key: (PathBuf, u32),
+        range: Tile,
+        tile: Vec<Frame>,
+    ) -> Result<Arc<Vec<Frame>>> {
+        let tile = Arc::new(tile);
+        if range.2 <= 8192 {
+            let right = self.right(key.1, &range).map(Arc::downgrade);
             let entry = self.files.get_mut(&key).ok_or("unprepared media")?;
             if entry.tiles.len() >= 64 && entry.tiles.len().is_power_of_two() {
-                entry.tiles.retain(|_, tile| tile.strong_count() > 0);
+                entry.tiles.retain(|_, held| held.0.strong_count() > 0);
             }
-            entry.tiles.insert(range, Arc::downgrade(&tile));
+            entry.tiles.insert(range, (Arc::downgrade(&tile), right));
         }
         Ok(tile)
     }
@@ -292,12 +327,26 @@ impl MediaPool {
             .collect::<Option<Vec<_>>>();
         all?.into_iter().min()
     }
-    /// Return signed peaks across both channels of the media, using only the visible source interval.
+    /// Return signed peaks across both sides, using only the visible source interval.
     pub fn peaks(&self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Frame>> {
-        let key = (parent(path).join(&clip.media).canonicalize()?, hz);
-        let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        peaks(audio, clip, bins, None)
+        let of = |media: &Path, side| {
+            let key = (parent(path).join(media).canonicalize()?, hz);
+            let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
+            peaks(audio, clip, bins, side)
+        };
+        match &clip.right {
+            Some(right) => Ok(widest(
+                &of(&clip.media, Some(0))?,
+                &of(&right.media, Some(1))?,
+            )),
+            None => of(&clip.media, None),
+        }
     }
+}
+fn widest(a: &[Frame], b: &[Frame]) -> Vec<Frame> {
+    let both = a.iter().zip(b);
+    both.map(|(a, b)| [a[0].min(b[0]), a[1].max(b[1])])
+        .collect()
 }
 fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Result<Vec<Frame>> {
     let end = clip

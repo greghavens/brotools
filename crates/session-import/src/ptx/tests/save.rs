@@ -179,6 +179,35 @@ fn clips_the_format_cannot_express_leave_their_track_alone() {
 }
 
 #[test]
+fn stereo_clips_on_a_mono_track_are_reported() {
+    let split = |clip: &mut Clip| {
+        clip.media = "Mono.wav".into();
+        clip.right = Some(brotools_engine::Side {
+            media: "Wide.wav".into(),
+            sha256: None,
+        });
+        clip.sha256 = None;
+    };
+    let edits: [fn(&mut Clip); 2] = [split, |_| {}];
+    for edit in edits {
+        let mut desk = Desk::new(&sample());
+        desk.now.join_sides();
+        assert!(!desk.now.tracks.iter().any(|t| t.name == "Wide · L"));
+        let mut clip = desk.track("Wide").clips[0].clone();
+        clip.start = 900_000;
+        edit(&mut clip);
+        desk.track("Mono").clips.push(clip);
+        // An edit elsewhere is still saved.
+        desk.track("Wide").clips[0].start += 10;
+        let (saved, lost) = desk.save();
+        assert_eq!(lost, ["Mono: clips"]);
+        let [a, b] = [&desk.raw, &saved].map(|raw| Document::decode(raw).unwrap());
+        assert_eq!(a.clips.len(), b.clips.len());
+        assert!(a.playlists[1].events[0].at != b.playlists[1].events[0].at);
+    }
+}
+
+#[test]
 fn tracks_are_recognized_after_renaming_removing_and_copying() {
     let mut desk = Desk::new(&sample());
     // The next track takes over both the place and the name of a removed one.
