@@ -76,7 +76,7 @@ impl Solo {
     }
     /// Where each track of one session went in the next. One block of tracks
     /// added or taken off anywhere is found by its unchanged neighbours.
-    /// Otherwise names have to tell.
+    /// Otherwise names have to tell, first those of all tracks in their order.
     pub fn places(before: &Session, after: &Session) -> Vec<Option<usize>> {
         // Adding an instrument changes the MIDI format, never the events.
         let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
@@ -92,6 +92,9 @@ impl Solo {
         let pairs = before.tracks.iter().rev().zip(after.tracks.iter().rev());
         let tail = pairs.take(fewest - head).take_while(|&p| alike(p)).count();
         let block = head + tail == fewest;
+        // Loop takes change a track and add lanes at the end in one step.
+        let named = |(a, b): (&Track, &Track)| a.name == b.name && kind(a) == kind(b);
+        let ends = before.tracks.iter().zip(&after.tracks).all(named);
         let place = |i: usize| {
             let track = before.tracks.get(i)?;
             let is = |t: &Track| t.name == track.name && kind(t) == kind(track);
@@ -108,6 +111,9 @@ impl Solo {
             }
             if block {
                 return (i >= old - tail).then(|| i + count - old);
+            }
+            if ends {
+                return (i < count).then_some(i);
             }
             one(before).and_then(|_| one(after))
         };
