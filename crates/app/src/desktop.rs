@@ -521,7 +521,9 @@ impl Studio {
         if self.history.done() == from {
             return Ok(());
         }
+        self.rack.plan = Some(plugins::Plan::Tracks(places.clone()));
         if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
+            self.rack.plan = None;
             self.history.go(&mut doc, from);
             return Err(err);
         }
@@ -562,7 +564,7 @@ impl Studio {
                 self.solo.follow(old, &doc);
                 let places = solo::Solo::places(old, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
-                self.rack.follow(&places);
+                self.rack.follow(&places, old, &doc);
             }
             _ => {
                 self.solo.reset();
