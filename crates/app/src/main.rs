@@ -174,28 +174,28 @@ fn devices() -> Result<()> {
     Ok(())
 }
 
-fn output(player: Player, id: Option<&str>, block: Option<u32>) -> Result<Playback> {
+fn output(
+    player: Player,
+    id: Option<&str>,
+    block: Option<u32>,
+    pick: Option<audio_io::Pick>,
+) -> Result<Playback> {
     let device = audio_io::resolve(id, false)?;
-    let config = device
-        .supported_output_configs()?
-        .filter(|c| c.channels() == 2)
-        .filter_map(|c| c.try_with_sample_rate(player.sample_rate()))
-        .filter(|c| {
-            matches!(
-                c.sample_format(),
-                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::I32
-            )
-        })
-        .filter(|c| audio_io::accepts(c, block))
-        .max_by_key(|c| audio_io::precision(c.sample_format()))
-        .ok_or("device needs stereo f32/i32/i16 at session rate and requested buffer size")?;
+    let configs = device.supported_output_configs()?;
+    let config = audio_io::choose_output(configs, player.sample_rate(), block, pick);
+    let config = config.ok_or_else(|| {
+        let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
+        format!("device cannot play at the session rate and requested buffer size{pair}")
+    })?;
+    let first = pick.map_or(0, |p| usize::from(p.first));
     let format = config.sample_format();
     let config = audio_io::stream_config(config, block);
     println!("{} {format:?} {config:?}", device.id()?);
     match format {
-        SampleFormat::F32 => stream::<f32>(player, device, config),
-        SampleFormat::I32 => stream::<i32>(player, device, config),
-        SampleFormat::I16 => stream::<i16>(player, device, config),
+        SampleFormat::F32 => stream::<f32>(player, device, config, first),
+        SampleFormat::I32 => stream::<i32>(player, device, config, first),
+        SampleFormat::I24 => stream::<cpal::I24>(player, device, config, first),
+        SampleFormat::I16 => stream::<i16>(player, device, config, first),
         _ => unreachable!(),
     }
 }
@@ -319,7 +319,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
     mut p: Player,
     device: cpal::Device,
     config: cpal::StreamConfig,
+    first: usize,
 ) -> Result<Playback> {
+    let channels = usize::from(config.channels);
     p.enable_monitoring();
     let mixer = p.mixer();
     let inserts = p.controls();
@@ -360,14 +362,11 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 rt.done.store(true, Relaxed)
             }
             let mut peak = 0f32;
-            for chunk in out.chunks_mut(2048) {
-                let frames = &mut scratch[..chunk.len() / 2];
+            for chunk in out.chunks_mut(scratch.len() * channels) {
+                let frames = &mut scratch[..chunk.len() / channels];
                 p.render(frames);
                 transition.apply(frames);
-                for (dst, x) in chunk.iter_mut().zip(frames.iter().flatten()) {
-                    peak = peak.max(x.abs());
-                    *dst = T::from_sample(if x.is_finite() { x.clamp(-1., 1.) } else { 0. });
-                }
+                peak = peak.max(audio_io::place(chunk, channels, first, frames));
             }
             rt.publish_position(p.position(), applied);
             rt.peak.fetch_max(u64::from(peak.to_bits()), Relaxed);
@@ -376,7 +375,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 && drain_until.is_none()
             {
                 drain_until = time.playback.checked_add(Duration::from_secs_f64(
-                    out.len() as f64 / (2. * p.sample_rate() as f64),
+                    out.len() as f64 / (channels as f64 * p.sample_rate() as f64),
                 ));
             }
         },
@@ -399,7 +398,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
     })
 }
 fn play(player: Player, id: Option<&String>) -> Result<()> {
-    let playback = output(player, id.map(String::as_str), None)?;
+    let playback = output(player, id.map(String::as_str), None, None)?;
     let ctrl = &playback.ctrl;
     println!("Commands are pause, play, seek FRAME, stop (rewind), quit");
     let input = ctrl.clone();

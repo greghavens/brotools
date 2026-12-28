@@ -1,0 +1,6 @@
+schema = 1
+name = "Digidesign surface through V-Control Pro"
+status = "unverified"
+note = "ProControl, Control 24, C24, D-Command, Command 8 or 003. Needs Neyrinck V-Control Pro on Mac or Windows, set to Mackie Control. It also offers HUI."
+protocol = "mackie_control"
+units = 1

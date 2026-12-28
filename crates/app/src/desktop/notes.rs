@@ -93,6 +93,7 @@ impl Studio {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                origin: None,
                 pan_points: Default::default(),
                 inserts: vec![],
                 midi: Some(MidiTrack::empty(current.unwrap_or(480), &name)),

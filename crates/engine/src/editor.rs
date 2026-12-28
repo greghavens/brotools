@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 /// One publication per stereo pair, no lock or pointer exchange.
@@ -14,6 +14,8 @@ struct Strip {
     level: AtomicU64,
     /// Where the left and right inputs go.
     places: [AtomicU64; 2],
+    /// Loudest samples since the last look, ahead of the fader and behind it.
+    peaks: [[AtomicU32; 2]; 2],
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
@@ -32,6 +34,7 @@ impl Mixer {
             placed: t.pan.is_some(),
             level: Default::default(),
             places: Default::default(),
+            peaks: Default::default(),
         };
         let m = Self(tracks.iter().map(strip).collect());
         for (i, t) in tracks.iter().enumerate() {
@@ -57,6 +60,22 @@ impl Mixer {
         };
         strip.level.store(level, Relaxed);
         true
+    }
+    /// Called while the device plays. Peaks are magnitudes, and the bits of
+    /// those sort like the numbers.
+    pub(super) fn meter(&self, i: usize, peaks: [Frame; 2]) {
+        for (kept, peak) in self.0[i].peaks.iter().flatten().zip(peaks.iter().flatten()) {
+            kept.fetch_max(peak.to_bits(), Relaxed);
+        }
+    }
+    /// The loudest samples of a strip since the last call, ahead of its fader
+    /// and behind it. Only a player made for metering reports any.
+    pub fn take_peaks(&self, i: usize) -> [Frame; 2] {
+        let Some(strip) = self.0.get(i) else {
+            return Default::default();
+        };
+        let take = |p: &AtomicU32| f32::from_bits(p.swap(0, Relaxed));
+        strip.peaks.each_ref().map(|p| p.each_ref().map(take))
     }
     /// Fader pair with balance, then the mute gate next to the plain fader, and
     /// the placement of the left and right inputs.
@@ -223,6 +242,11 @@ impl MediaPool {
             entry.tiles.insert(range, Arc::downgrade(&tile));
         }
         Ok(tile)
+    }
+    /// Length of the recording behind a clip, once it is loaded.
+    pub fn length(&self, project: &Path, hz: u32, clip: &Clip) -> Option<u64> {
+        let full = parent(project).join(&clip.media).canonicalize().ok()?;
+        Some(self.files.get(&(full, hz))?.audio.len() as u64)
     }
     /// Return signed peaks across both channels, using only the visible source interval.
     pub fn peaks(&self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Frame>> {

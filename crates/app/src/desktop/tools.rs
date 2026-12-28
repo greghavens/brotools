@@ -1,0 +1,512 @@
+//! What the mouse does in the timeline: the edit modes, the edit tools and
+//! the rules for each part of a clip. No drawing here.
+use super::*;
+use brotools_engine::{Clip, FadeShape, Fades};
+use egui::Pos2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Mode {
+    /// Deleting closes the gap behind it.
+    Shuffle,
+    #[default]
+    Slip,
+    /// Clicking a clip asks for its position.
+    Spot,
+    Grid,
+}
+impl Mode {
+    pub const ALL: [(Self, &str, &str, egui::Key); 4] = [
+        (
+            Self::Shuffle,
+            "Shuffle",
+            "F1 · Deleting closes the gap",
+            egui::Key::F1,
+        ),
+        (Self::Slip, "Slip", "F2 · Move clips freely", egui::Key::F2),
+        (
+            Self::Spot,
+            "Spot",
+            "F3 · Click a clip to type its position",
+            egui::Key::F3,
+        ),
+        (Self::Grid, "Grid", "F4 · Snap to the grid", egui::Key::F4),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Tool {
+    /// Picks the tool by where you point.
+    #[default]
+    Smart,
+    Zoom,
+    Trim,
+    Select,
+    Grab,
+}
+impl Tool {
+    pub const ALL: [(Self, &str, &str, egui::Key); 5] = [
+        (
+            Self::Zoom,
+            "Zoom",
+            "F5 · Click to zoom in, Alt-click to zoom out",
+            egui::Key::F5,
+        ),
+        (
+            Self::Trim,
+            "Trim",
+            "F6 · Drag the nearer end of a clip",
+            egui::Key::F6,
+        ),
+        (
+            Self::Select,
+            "Select",
+            "F7 · Drag across time and tracks",
+            egui::Key::F7,
+        ),
+        (
+            Self::Grab,
+            "Grab",
+            "F8 · Select and move clips",
+            egui::Key::F8,
+        ),
+        (
+            Self::Smart,
+            "Smart Tool",
+            "F9 · Top half selects, bottom half grabs, ends trim, top corners fade",
+            egui::Key::F9,
+        ),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Zone {
+    TrimStart,
+    TrimEnd,
+    FadeIn,
+    FadeOut,
+    Select,
+    Grab,
+    Zoom,
+}
+impl Zone {
+    pub fn cursor(self) -> egui::CursorIcon {
+        match self {
+            Self::TrimStart => egui::CursorIcon::ResizeEast,
+            Self::TrimEnd => egui::CursorIcon::ResizeWest,
+            Self::FadeIn => egui::CursorIcon::ResizeNwSe,
+            Self::FadeOut => egui::CursorIcon::ResizeNeSw,
+            Self::Select => egui::CursorIcon::Text,
+            Self::Grab => egui::CursorIcon::Grab,
+            Self::Zoom => egui::CursorIcon::ZoomIn,
+        }
+    }
+}
+/// What a tool does at a point of a clip, or beside any clip.
+pub(super) fn zone(tool: Tool, clip: Option<Rect>, at: Pos2) -> Zone {
+    match (tool, clip) {
+        (Tool::Zoom, _) => Zone::Zoom,
+        (Tool::Select, _) | (_, None) => Zone::Select,
+        (Tool::Grab, _) => Zone::Grab,
+        (Tool::Trim, Some(r)) if at.x < r.center().x => Zone::TrimStart,
+        (Tool::Trim, _) => Zone::TrimEnd,
+        (Tool::Smart, Some(r)) => {
+            // Short clips keep a middle that can still be grabbed.
+            let edge = (r.width() / 4.).min(9.);
+            let corner = at.y < r.top() + r.height() / 4.;
+            if at.x < r.left() + edge {
+                if corner {
+                    Zone::FadeIn
+                } else {
+                    Zone::TrimStart
+                }
+            } else if at.x > r.right() - edge {
+                if corner { Zone::FadeOut } else { Zone::TrimEnd }
+            } else if at.y < r.center().y {
+                Zone::Select
+            } else {
+                Zone::Grab
+            }
+        }
+    }
+}
+
+/// A clip with one end or fade dragged to a new place.
+/// `media` is the length of its recording, as far as it is known.
+pub(super) fn drag_edge(clip: &Clip, zone: Zone, to: u64, media: Option<u64>) -> Result<Clip> {
+    let end = clip.start + clip.frames;
+    let fades = clip.fades.unwrap_or(Fades {
+        in_shape: FadeShape::Linear,
+        out_shape: FadeShape::Linear,
+        first: clip.offset,
+        end: clip.offset + clip.frames,
+        fade_in: 0,
+        fade_out: 0,
+    });
+    let mut edit = ClipEdit {
+        original_bounds: (clip.offset, clip.frames),
+        clip: clip.clone(),
+        fade_in: fades.fade_in,
+        fade_out: fades.fade_out,
+    };
+    match zone {
+        Zone::TrimStart => {
+            // Neither before the recording, the session, nor past the end.
+            let first = clip.start.saturating_sub(clip.offset);
+            let start = to.clamp(first, end - 1);
+            edit.clip.start = start;
+            edit.clip.offset = clip.offset + start - clip.start;
+            edit.clip.frames = end - start;
+        }
+        Zone::TrimEnd => {
+            let most = media.map_or(u64::MAX, |m| m.saturating_sub(clip.offset));
+            let last = clip.start.saturating_add(most.max(clip.frames));
+            edit.clip.frames = to.clamp(clip.start + 1, last) - clip.start;
+        }
+        Zone::FadeIn => {
+            // The other ramp can lie behind a cut, wholly or in part.
+            let ramp = fades.end.saturating_sub(fades.fade_out);
+            let room = ramp.saturating_sub(clip.offset).min(clip.frames);
+            edit.fade_in = to.saturating_sub(clip.start).min(room);
+        }
+        Zone::FadeOut => {
+            let ramp = fades.first.saturating_add(fades.fade_in);
+            let room = (clip.offset + clip.frames)
+                .saturating_sub(ramp)
+                .min(clip.frames);
+            edit.fade_out = end.saturating_sub(to).min(room);
+        }
+        _ => return Ok(clip.clone()),
+    }
+    edit.finish()
+}
+
+/// Time selected across neighbouring tracks.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Span {
+    /// Where the drag began. The other end moves with the mouse.
+    anchor: (usize, u64),
+    head: (usize, u64),
+}
+impl Span {
+    pub fn new(track: usize, at: u64) -> Self {
+        Self {
+            anchor: (track, at),
+            head: (track, at),
+        }
+    }
+    pub fn extend(&mut self, track: usize, at: u64) {
+        self.head = (track, at);
+    }
+    pub fn range(&self) -> std::ops::Range<u64> {
+        self.anchor.1.min(self.head.1)..self.anchor.1.max(self.head.1)
+    }
+    pub fn tracks(&self) -> std::ops::RangeInclusive<usize> {
+        self.anchor.0.min(self.head.0)..=self.anchor.0.max(self.head.0)
+    }
+}
+
+/// A drag in progress.
+#[derive(Clone, Debug)]
+pub(super) enum Drag {
+    Move {
+        track: usize,
+        clip: usize,
+        /// Where the clip was, and where the mouse took hold of it.
+        from: u64,
+        hold: f32,
+    },
+    Edge {
+        track: usize,
+        clip: usize,
+        zone: Zone,
+    },
+    Select,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip() -> Clip {
+        Clip {
+            muted: false,
+            sha256: None,
+            media: "a.wav".into(),
+            start: 1_000,
+            offset: 300,
+            frames: 500,
+            gain: 1.,
+            fades: None,
+        }
+    }
+    #[test]
+    fn the_smart_tool_follows_the_part_of_the_clip() {
+        let r = Rect::from_min_size(pos2(100., 0.), vec2(200., 80.));
+        let at = |x, y| zone(Tool::Smart, Some(r), pos2(x, y));
+        assert_eq!(at(102., 5.), Zone::FadeIn);
+        assert_eq!(at(298., 5.), Zone::FadeOut);
+        assert_eq!(at(102., 60.), Zone::TrimStart);
+        assert_eq!(at(298., 30.), Zone::TrimEnd);
+        assert_eq!(at(200., 20.), Zone::Select);
+        assert_eq!(at(200., 60.), Zone::Grab);
+        assert_eq!(zone(Tool::Smart, None, pos2(0., 0.)), Zone::Select);
+        let small = Rect::from_min_size(pos2(0., 0.), vec2(4., 80.));
+        assert_eq!(zone(Tool::Smart, Some(small), pos2(2., 60.)), Zone::Grab);
+    }
+    #[test]
+    fn single_tools_do_one_thing_everywhere() {
+        let r = Rect::from_min_size(pos2(100., 0.), vec2(200., 80.));
+        for p in [pos2(101., 1.), pos2(200., 70.)] {
+            assert_eq!(zone(Tool::Select, Some(r), p), Zone::Select);
+            assert_eq!(zone(Tool::Grab, Some(r), p), Zone::Grab);
+            assert_eq!(zone(Tool::Zoom, Some(r), p), Zone::Zoom);
+        }
+        assert_eq!(zone(Tool::Trim, Some(r), pos2(190., 5.)), Zone::TrimStart);
+        assert_eq!(zone(Tool::Trim, Some(r), pos2(210., 5.)), Zone::TrimEnd);
+    }
+    #[test]
+    fn trims_stop_at_the_ends_of_the_recording() {
+        let edit = |zone, to| {
+            let c = drag_edge(&clip(), zone, to, Some(1_000)).unwrap();
+            (c.start, c.offset, c.frames)
+        };
+        assert_eq!(edit(Zone::TrimStart, 1_100), (1_100, 400, 400));
+        assert_eq!(edit(Zone::TrimStart, 0), (700, 0, 800));
+        assert_eq!(edit(Zone::TrimStart, 9_999), (1_499, 799, 1));
+        assert_eq!(edit(Zone::TrimEnd, 1_200), (1_000, 300, 200));
+        assert_eq!(edit(Zone::TrimEnd, 9_999), (1_000, 300, 700));
+        assert_eq!(edit(Zone::TrimEnd, 0), (1_000, 300, 1));
+    }
+    #[test]
+    fn dragged_fades_never_overlap() {
+        let one = drag_edge(&clip(), Zone::FadeIn, 1_200, None).unwrap();
+        let both = drag_edge(&one, Zone::FadeOut, 1_100, None).unwrap();
+        let fades = both.fades.unwrap();
+        assert_eq!((fades.fade_in, fades.fade_out), (200, 300));
+        // Dragging a fade back to its corner removes it.
+        let none = drag_edge(&one, Zone::FadeIn, 900, None).unwrap();
+        assert_eq!(none.fades, None);
+    }
+    #[test]
+    fn a_piece_of_a_faded_clip_takes_fades_of_its_own() {
+        // The middle of a clip whose ramps both lie outside of it.
+        let mut middle = clip();
+        middle.fades = Some(Fades {
+            in_shape: FadeShape::Linear,
+            out_shape: FadeShape::Linear,
+            first: 0,
+            end: 1_000,
+            fade_in: 200,
+            fade_out: 150,
+        });
+        let edit = |zone, to| drag_edge(&middle, zone, to, None).unwrap();
+        let one = edit(Zone::FadeIn, 1_020);
+        let level = |c: &Clip, at: u64| c.fades.unwrap().level(at);
+        assert!(level(&one, 300) < 0.1 && level(&one, 320) == 1.);
+        let two = edit(Zone::FadeOut, 1_480);
+        assert!(level(&two, 779) == 1. && level(&two, 799) < 0.1);
+        // A ramp that shows in part leaves the rest of the clip as room.
+        middle.fades.as_mut().unwrap().fade_out = 300;
+        let most = drag_edge(&middle, Zone::FadeIn, 9_999, None).unwrap();
+        assert_eq!(most.fades.unwrap().fade_in, 400);
+    }
+    #[test]
+    fn a_selection_can_be_dragged_either_way() {
+        let mut span = Span::new(3, 500);
+        span.extend(1, 200);
+        assert_eq!((span.range(), span.tracks()), (200..500, 1..=3));
+    }
+
+    /// A session with one second of audio on two tracks, drawn in a window.
+    struct Window {
+        ctx: egui::Context,
+        studio: Studio,
+        time: f64,
+        _dir: tempfile::TempDir,
+    }
+    impl Window {
+        const WIDTH: f32 = 1_200.;
+        fn new() -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let mut files = Vec::new();
+            for name in ["one.wav", "two.wav"] {
+                let file = dir.path().join(name);
+                let spec = hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 48_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                };
+                let mut wav = hound::WavWriter::create(&file, spec)?;
+                for _ in 0..48_000 {
+                    wav.write_sample(8_000i16)?;
+                }
+                wav.finalize()?;
+                files.push(file);
+            }
+            let path = dir.path().join("tools.brotools");
+            Session::stems(&path, &files)?.save_new(&path)?;
+            let mut studio = Studio::default();
+            studio.run(Action::Open(path))?;
+            let mut window = Self {
+                ctx: egui::Context::default(),
+                studio,
+                time: 0.,
+                _dir: dir,
+            };
+            window.frame(vec![]);
+            window.frame(vec![]);
+            Ok(window)
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(Self::WIDTH, 600.))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let studio = &mut self.studio;
+            let _ = self.ctx.run(input, |ctx| {
+                let frame = egui::Frame::NONE;
+                let panel = egui::CentralPanel::default().frame(frame);
+                panel.show(ctx, |ui| studio.timeline(ui));
+            });
+        }
+        /// Where a moment of a track is, `down` being a part of its height.
+        fn at(&self, second: f32, track: usize, down: f32) -> Pos2 {
+            let show = tracks::Show::default();
+            let head = show.header();
+            let width = Self::WIDTH - head - GUTTER;
+            let top = show.rulers() + track as f32 * tracks::MEDIUM;
+            pos2(
+                head + second * width,
+                top + 1. + down * (tracks::MEDIUM - 2.),
+            )
+        }
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            self.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+            self.frame(vec![button(to, false)]);
+            self.frame(vec![]);
+        }
+        fn clips(&self, track: usize) -> Vec<(u64, u64, u64)> {
+            let doc = self.studio.doc.as_ref().unwrap();
+            let clips = doc.tracks[track].clips.iter();
+            clips.map(|c| (c.start, c.offset, c.frames)).collect()
+        }
+    }
+    fn near(a: u64, b: u64) {
+        assert!(a.abs_diff(b) < 150, "{a} is not near {b}");
+    }
+
+    #[test]
+    fn dragging_the_ends_of_a_clip_trims_it() -> Result<()> {
+        let mut window = Window::new()?;
+        window.drag(window.at(0.998, 0, 0.7), window.at(0.75, 0, 0.7));
+        near(window.clips(0)[0].2, 36_000);
+        window.drag(window.at(0.002, 0, 0.7), window.at(0.25, 0, 0.7));
+        let (start, offset, frames) = window.clips(0)[0];
+        near(start, 12_000);
+        assert_eq!((start, start + frames), (offset, 36_000));
+        assert_eq!(window.clips(1), [(0, 0, 48_000)]);
+        Ok(())
+    }
+    #[test]
+    fn dragging_a_top_corner_fades() -> Result<()> {
+        let mut window = Window::new()?;
+        window.drag(window.at(0.002, 1, 0.1), window.at(0.25, 1, 0.1));
+        let doc = window.studio.doc.as_ref().unwrap();
+        near(doc.tracks[1].clips[0].fades.unwrap().fade_in, 12_000);
+        Ok(())
+    }
+    #[test]
+    fn a_range_across_tracks_is_cleared_and_restored() -> Result<()> {
+        let mut window = Window::new()?;
+        window.drag(window.at(0.25, 0, 0.2), window.at(0.5, 1, 0.2));
+        let range = window.studio.span.as_ref().unwrap().range();
+        near(range.start, 12_000);
+        near(range.end, 24_000);
+        window.studio.run(window.studio.separation())?;
+        assert_eq!((window.clips(0).len(), window.clips(1).len()), (3, 3));
+        window.studio.run(window.studio.deletion())?;
+        for track in 0..2 {
+            let clips = window.clips(track);
+            assert_eq!((clips.len(), clips[1].0), (2, range.end));
+        }
+        window.studio.run(Action::Undo(false))?;
+        window.studio.run(Action::Undo(false))?;
+        assert_eq!(window.clips(0), [(0, 0, 48_000)]);
+        // Shuffle closes the gap.
+        window.studio.mode = Mode::Shuffle;
+        window.drag(window.at(0.25, 0, 0.2), window.at(0.5, 0, 0.2));
+        window.studio.run(window.studio.deletion())?;
+        assert_eq!(window.clips(0)[1].0, window.clips(0)[0].2);
+        assert_eq!(window.clips(1).len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn a_range_is_cut_and_pasted_across_tracks() -> Result<()> {
+        let mut window = Window::new()?;
+        // A clip chosen earlier has no say once a range is selected.
+        window.studio.selection = Some((0, 0));
+        window.drag(window.at(0.25, 0, 0.2), window.at(0.5, 1, 0.2));
+        assert_eq!(window.studio.selection, None);
+        let range = window.studio.span.as_ref().unwrap().range();
+        let length = range.end - range.start;
+        window.studio.run(Action::Copy(true))?;
+        assert_eq!(window.clips(0).len(), 2);
+        assert_eq!(window.studio.cursor, range.start);
+        window.studio.run(Action::Paste)?;
+        for track in 0..2 {
+            let mut clips = window.clips(track);
+            clips.sort_unstable();
+            assert_eq!(clips[1], (range.start, range.start, length));
+        }
+        // It replaces what it lands on, and repeats right behind itself.
+        window.studio.run(Action::Duplicate)?;
+        let mut clips = window.clips(1);
+        clips.sort_unstable();
+        assert_eq!(clips[2], (range.end, range.start, length));
+        assert_eq!(clips[3].0, range.end + length);
+        // The lowest track has no room for two.
+        window.studio.span = None;
+        window.studio.paste_target = Some(1);
+        assert!(window.studio.run(Action::Paste).is_err());
+        for _ in 0..3 {
+            window.studio.run(Action::Undo(false))?;
+        }
+        assert_eq!(window.clips(0), [(0, 0, 48_000)]);
+        Ok(())
+    }
+    #[test]
+    fn a_selection_never_loops_past_the_end() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.span = Some(Span::new(0, 40_000));
+        window.studio.span.as_mut().unwrap().extend(1, 60_000);
+        assert_eq!(window.studio.loopable(), Some(40_000..48_000));
+        // Clearing the end shortens the session under the selection.
+        window.studio.run(Action::ClearRange)?;
+        assert_eq!(window.studio.end, 40_000);
+        assert_eq!(window.studio.loopable(), None);
+        Ok(())
+    }
+    #[test]
+    fn grabbing_moves_and_the_grid_snaps() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.mode = Mode::Grid;
+        window.studio.grid = brotools_engine::midi::Grid::Eighth;
+        window.drag(window.at(0.3, 0, 0.7), window.at(0.53, 0, 0.7));
+        // An eighth is a quarter of a second at 120 BPM.
+        assert_eq!(window.clips(0)[0].0, 12_000);
+        Ok(())
+    }
+}

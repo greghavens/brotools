@@ -1,51 +1,76 @@
 //! Writes edits back into the session they came from. Only the records of
 //! what changed are touched, and the result is read again before it counts.
 use super::{
-    mixer::Mixer,
-    tree::{Document, Node, Part},
+    Clock, Placed,
+    clips::{self, Heard},
+    desk::level,
+    document,
+    mixer::{Feed, Mixer, Strip},
+    tree::{Document, Node},
 };
-use brotools_engine::{Pan, Result, Session, Track};
-use std::collections::BTreeMap;
+use brotools_engine::{Clip, Pan, Result, Session, Track};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Which track shows each strip of the mixer.
-pub(super) type Homes = Vec<(usize, usize)>;
+/// What a track of ours is in the original document.
+#[derive(Clone, Copy)]
+pub(super) enum Origin {
+    Strip,
+    /// Numbered by channel of the track list. Tracks can share a playlist.
+    Audio,
+    Midi,
+    /// The inserts of a master fader.
+    Rack,
+}
+pub(super) fn origin(kind: Origin, place: usize) -> u64 {
+    place as u64 * 4 + kind as u64
+}
+/// Which track shows a strip of the mixer.
+pub(super) struct Home {
+    pub strip: usize,
+    pub origin: u64,
+    /// The track pans the way the strip does.
+    pub pans: bool,
+}
+pub(super) type Homes = Vec<Home>;
+
+pub(super) fn find(tracks: &[Track], origin: u64) -> Option<&Track> {
+    tracks.iter().find(|t| t.origin == Some(origin))
+}
+/// Tracks by what they were. Copies of one track cannot both be it.
+pub(super) struct Tracks<'a>(BTreeMap<u64, Option<&'a Track>>);
+impl<'a> Tracks<'a> {
+    pub fn of(session: &'a Session) -> Self {
+        let mut out = BTreeMap::new();
+        for track in &session.tracks {
+            if let Some(origin) = track.origin {
+                out.entry(origin)
+                    .and_modify(|t| *t = None)
+                    .or_insert(Some(track));
+            }
+        }
+        Self(out)
+    }
+    pub fn get(&self, origin: u64) -> Option<&'a Track> {
+        self.0.get(&origin).copied().flatten()
+    }
+}
 
 /// Faders move in tenths of a decibel and stop here.
 const SILENT: i32 = -1440;
 const LOUDEST: i32 = 120;
 
-fn tenths(gain: f32) -> i32 {
-    if gain <= 0. {
-        return SILENT;
+/// None for a level the original faders cannot reach.
+fn tenths(gain: f32) -> Option<i32> {
+    if gain == 0. {
+        return Some(SILENT);
     }
-    ((200. * f64::from(gain).log10()).round() as i32).clamp(SILENT, LOUDEST)
+    let at = (200. * f64::from(gain).log10()).round();
+    (at > f64::from(SILENT) && gain <= level(LOUDEST)).then_some(at as i32)
 }
 fn hundredths(at: f32) -> i32 {
     (at * 100.).round() as i32
 }
 
-impl Node {
-    fn child(&mut self, kind: u16) -> Result<&mut Self> {
-        let own = self.kind;
-        let mut found = self.nodes().filter(|n| n.kind == kind);
-        found
-            .next()
-            .ok_or_else(|| format!("session block {own:#x} lacks {kind:#x}").into())
-    }
-    fn nodes(&mut self) -> impl Iterator<Item = &mut Self> {
-        self.parts.iter_mut().filter_map(|p| match p {
-            Part::Node(n) => Some(n),
-            Part::Bytes(_) => None,
-        })
-    }
-    /// The bytes ahead of any child, long enough to hold `size`.
-    fn head(&mut self, size: usize) -> Result<&mut Vec<u8>> {
-        match self.parts.first_mut() {
-            Some(Part::Bytes(b)) if b.len() >= size => Ok(b),
-            _ => Err(format!("session block {:#x} is too short", self.kind).into()),
-        }
-    }
-}
 /// Rests a lane at one value. Lanes that move belong to automation.
 fn rest(lane: &mut Node, value: i32) -> Result<()> {
     let wrong = || "a resting control has an unknown layout";
@@ -87,16 +112,22 @@ struct Main {
     right: Option<i32>,
 }
 impl Main {
-    fn between(before: &Track, now: &Track) -> Self {
+    /// Moving controls stay as they are. Their points belong to automation.
+    fn between(before: &Track, now: &Track, strip: &Strip, feed: &Feed, pans: bool) -> Self {
         let side = |pan: Option<Pan>, right: bool| {
             let pan = pan?;
             let at = if right { pan.right? } else { pan.left };
-            Some(hundredths(at))
+            (at.abs() <= 1.).then(|| hundredths(at))
         };
-        let moved = |right| side(now.pan, right).filter(|p| Some(*p) != side(before.pan, right));
+        let pans = pans && !feed.lefts.moves() && !feed.rights.moves();
+        let moved =
+            |right| side(now.pan, right).filter(|p| pans && Some(*p) != side(before.pan, right));
+        let still = !feed.volumes.moves() && !feed.mutes.moves();
         Self {
-            volume: (before.gain != now.gain).then(|| tenths(now.gain)),
-            mute: (before.mute != now.mute).then_some(now.mute),
+            volume: tenths(now.gain).filter(|_| still && before.gain != now.gain),
+            // An inactive strip is silent whatever its mute says.
+            mute: (strip.active && !feed.mutes.moves() && before.mute != now.mute)
+                .then_some(now.mute),
             left: moved(false),
             right: moved(true),
         }
@@ -134,84 +165,154 @@ impl Main {
 /// was, so compare the result with `unwritten`.
 pub(super) fn rewrite(
     raw: &[u8],
-    mixer: Option<&Mixer>,
-    homes: &Homes,
+    doc: &document::Document,
+    clock: &Clock,
+    (homes, lanes): (&Homes, &[Placed]),
     before: &Session,
     now: &Session,
 ) -> Result<Vec<u8>> {
-    let mut doc = Document::read(raw)?;
+    let mut tree = Document::read(raw)?;
+    let tracks = Tracks::of(now);
+    if let Ok(Some(mixer)) = &doc.mixer {
+        faders(&mut tree, mixer, homes, before, &tracks)?;
+    }
+    clips::relay(&mut tree, doc, lanes, clock, before, &tracks)?;
+    tree.write()
+}
+fn faders(
+    tree: &mut Document,
+    mixer: &Mixer,
+    homes: &Homes,
+    before: &Session,
+    now: &Tracks,
+) -> Result<()> {
     let mut edits = BTreeMap::new();
-    for &(strip, track) in homes {
-        let (Some(a), Some(b)) = (before.tracks.get(track), now.tracks.get(track)) else {
+    for home in homes {
+        let old = find(&before.tracks, home.origin);
+        let (Some(a), Some(b)) = (old, now.get(home.origin)) else {
             continue;
         };
-        if a != b && a.name == b.name {
-            edits.insert(strip, Main::between(a, b));
+        let strip = mixer.strips.get(home.strip).ok_or("unknown strip")?;
+        if let Some(feed) = strip.main.as_ref().filter(|_| a != b) {
+            let edit = Main::between(a, b, strip, feed, home.pans);
+            edits.insert(home.strip, (edit, &strip.name));
         }
     }
-    if let Some(mixer) = mixer.filter(|_| !edits.is_empty()) {
-        let table = doc.tables.iter_mut().find(|t| t.kind == 0x2624);
-        let table = table.ok_or("the session has no mixer")?;
-        for (n, row) in table.nodes().enumerate() {
-            let Some(edit) = edits.get(&n) else { continue };
-            let strip = mixer.strips.get(n).ok_or("unknown strip")?;
-            let body = match row.kind {
-                0x2621 => row,
-                _ => row.child(0x261b)?,
-            };
-            let feed = body.child(0x260d)?;
-            edit.write(feed)
-                .map_err(|e| format!("{}: {e}", strip.name))?;
-        }
+    if edits.is_empty() {
+        return Ok(());
     }
-    doc.write()
+    for (n, row) in tree.table(0x2624)?.nodes().enumerate() {
+        let Some((edit, name)) = edits.get(&n) else {
+            continue;
+        };
+        let body = match row.kind {
+            0x2621 => row,
+            _ => row.child(0x261b)?,
+        };
+        let feed = body.child(0x260d)?;
+        edit.write(feed).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Clips by what they sound like, in the order they play.
+fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
+    let mut out = clips
+        .iter()
+        .map(|c| (c.start, c.offset, Heard::of(c), c))
+        .collect::<Vec<_>>();
+    out.sort_by_key(|c| (c.0, c.1));
+    out
+}
+fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+    // A file can be swapped for another recording under the same name.
+    let source = |a: &Clip, b: &Clip| {
+        let known = a.sha256.is_none() || a.sha256 == b.sha256;
+        a.media == b.media && known
+    };
+    a == b
+        || a.len() == b.len()
+            && heard(a)
+                .iter()
+                .zip(heard(b))
+                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
 }
 
 /// Edits that a reopened session does not show, one per line.
 pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<String> {
     let mut out = Vec::new();
+    if now.sample_rate != reopened.sample_rate {
+        out.push("Sample rate".into());
+    }
     if now.locations != reopened.locations {
         out.push("Markers".into());
     }
     if now.minimum_frames != reopened.minimum_frames {
         out.push("Session length".into());
     }
-    if now.tracks.len() != reopened.tracks.len() {
-        out.push("Added or removed tracks".into());
-        return out;
+    let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
+    let mut last = None;
+    let mut sorted = true;
+    for a in &now.tracks {
+        // Tracks made up on opening have a name and nothing else to go by.
+        let twin = left.iter().copied().find(|&n| {
+            let b = &reopened.tracks[n];
+            a.origin == b.origin && (a.origin.is_some() || a.name == b.name)
+        });
+        let Some(twin) = twin else {
+            out.push(format!("{}: new track", a.name));
+            continue;
+        };
+        left.remove(&twin);
+        sorted &= last.replace(twin).is_none_or(|l| l < twin);
+        differences(a, &reopened.tracks[twin], &mut out);
     }
-    for (a, b) in now.tracks.iter().zip(&reopened.tracks) {
-        let mut b = b.clone();
-        // The original format is coarser than ours. Half a step is no loss.
-        if tenths(a.gain) == tenths(b.gain) {
-            b.gain = a.gain;
-        }
-        if let (Some(x), Some(y)) = (a.pan, &mut b.pan) {
-            let same = |x: f32, y: f32| hundredths(x) == hundredths(y);
-            let both = match (x.right, y.right) {
-                (Some(p), Some(q)) => same(p, q),
-                (p, q) => p == q,
-            };
-            if same(x.left, y.left) && both && x.center == y.center {
-                *y = x;
-            }
-        }
-        for (what, same) in [
-            ("name", a.name == b.name),
-            ("fader", a.gain == b.gain),
-            ("mute", a.mute == b.mute),
-            ("pan", (a.pan, a.balance) == (b.pan, b.balance)),
-            ("volume automation", a.gain_points == b.gain_points),
-            ("pan automation", a.pan_points == b.pan_points),
-            ("clips", a.clips == b.clips && a.take == b.take),
-            ("notes", a.midi == b.midi),
-            ("output and sends", a.routing == b.routing),
-            ("plug-ins", a.inserts == b.inserts),
-        ] {
-            if !same {
-                out.push(format!("{}: {what}", a.name));
-            }
+    if !sorted {
+        out.push("Track order".into());
+    }
+    let masters = now.tracks.iter().filter_map(|t| t.origin);
+    let racks = masters
+        .filter(|o| o % 4 == Origin::Strip as u64)
+        .map(|o| origin(Origin::Rack, (o / 4) as usize))
+        .collect::<BTreeSet<_>>();
+    for track in left.into_iter().map(|n| &reopened.tracks[n]) {
+        // A master fader that left unity gets a second track for its inserts.
+        if !track.origin.is_some_and(|o| racks.contains(&o)) {
+            out.push(format!("{}: removed track", track.name));
         }
     }
     out
+}
+fn differences(a: &Track, b: &Track, out: &mut Vec<String>) {
+    let mut b = b.clone();
+    // The original format is coarser than ours. Half a step is no loss.
+    if tenths(a.gain).is_some_and(|g| tenths(b.gain) == Some(g)) {
+        b.gain = a.gain;
+    }
+    if let (Some(x), Some(y)) = (a.pan, &mut b.pan) {
+        let same = |x: f32, y: f32| x.abs() <= 1. && hundredths(x) == hundredths(y);
+        let both = match (x.right, y.right) {
+            (Some(p), Some(q)) => same(p, q),
+            (p, q) => p == q,
+        };
+        if same(x.left, y.left) && both && x.center == y.center {
+            *y = x;
+        }
+    }
+    for (what, same) in [
+        ("name", a.name == b.name),
+        ("fader", a.gain == b.gain),
+        ("mute", a.mute == b.mute),
+        ("pan", (a.pan, a.balance) == (b.pan, b.balance)),
+        ("volume automation", a.gain_points == b.gain_points),
+        ("pan automation", a.pan_points == b.pan_points),
+        ("clips", same_clips(&a.clips, &b.clips) && a.take == b.take),
+        ("notes", a.midi == b.midi),
+        ("output and sends", a.routing == b.routing),
+        ("plug-ins", a.inserts == b.inserts),
+    ] {
+        if !same {
+            out.push(format!("{}: {what}", a.name));
+        }
+    }
 }
