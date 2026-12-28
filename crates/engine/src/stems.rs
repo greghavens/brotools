@@ -16,16 +16,18 @@ impl Session {
             return Err("choose a new stem directory".into());
         }
         let mut player = self.compile(project, pool)?;
-        let range = range.unwrap_or(0..player.end());
+        // Whole sessions include plug-in tails. A chosen range stays exact.
+        let limit = player.end() + if range.is_none() { player.tail() } else { 0 };
+        let range = range.unwrap_or(0..limit);
         if range.is_empty()
-            || range.end > player.end()
+            || range.end > limit
             || range.end - range.start > (u32::MAX as u64 - 128) / 8
         {
             return Err("invalid stem range or exceeds RIFF capacity".into());
         }
         let direct = player.graph.is_none();
         if direct {
-            player.graph = routing::Graph::compile(&self.tracks, true)?;
+            (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
         }
         let inputs = player
             .graph
@@ -57,22 +59,43 @@ impl Session {
             files.push(path);
         }
         let mut scratch = [[0.; 2]; routing::TILE];
-        player.seek(range.start);
+        // Plug-in tails depend on earlier audio, so start from the beginning.
+        // Each stem then drops its own latency to stay on the common origin.
+        let processed = player.processed();
+        let late = {
+            let graph = player.graph.as_ref().ok_or("missing stem graph")?;
+            inputs
+                .iter()
+                .map(|&i| graph.late[i] as u64)
+                .collect::<Vec<_>>()
+        };
+        let last = range.end + late.iter().max().copied().unwrap_or(0);
+        let mut first = if processed { 0 } else { range.start };
+        player.seek(first);
         player.play();
-        while player.position() < range.end {
-            let first = player.position();
-            let count = (range.end - first).min(routing::TILE as u64) as usize;
+        while first < last {
+            let count = (last - first).min(routing::TILE as u64) as usize;
             // Exactly one tile per call. The graph retains each strip's input
             // sum until the next call. Deliberately ignore live monitor solo.
-            player.render(&mut scratch[..count]);
+            if processed {
+                player.step(&mut scratch[..count]);
+            } else {
+                player.render(&mut scratch[..count]);
+            }
             let graph = player.graph.as_ref().ok_or("missing stem graph")?;
-            for (writer, &index) in writers.iter_mut().zip(&inputs) {
+            for ((writer, &index), &late) in writers.iter_mut().zip(&inputs).zip(&late) {
+                let from = (range.start + late).max(first);
+                let to = (range.end + late).min(first + count as u64);
+                if from >= to {
+                    continue;
+                }
                 let gain = player.mixer.read(index)[0];
-                let mut curve = automation::Curve::new(&player.curves[index], first);
-                for frame in &graph.buffers[index][..count] {
+                let mut curve = automation::Curve::new(&player.curves[index], from - late);
+                let span = (from - first) as usize..(to - first) as usize;
+                for frame in &graph.buffers[index][span] {
                     let scale = curve.sample();
                     for ch in 0..2 {
-                        let x = if direct {
+                        let x = if direct && !processed {
                             frame[ch]
                         } else {
                             frame[ch] * gain[ch] * scale
@@ -84,6 +107,7 @@ impl Session {
                     }
                 }
             }
+            first += count as u64;
         }
         for writer in writers {
             writer.finalize()?;
