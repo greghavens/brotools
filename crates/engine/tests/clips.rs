@@ -882,6 +882,73 @@ fn one_side_brings_the_other_along() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_lock_on_one_side_holds_both() -> Result<()> {
+    let left = BTreeSet::from([0]);
+    let mut b = bench(48_000, &[(0, 0, 100), (200, 500, 100)])?;
+    b.doc.tracks[1].clips[1].props.lock.time = true;
+    let first = b.doc.clone();
+    b.doc.insert_silence(&left, 150..170, true)?;
+    assert_eq!(b.doc, first);
+    b.doc.clear_range(&left, 20..40, true)?;
+    assert_eq!(spans(&b.doc), [(0, 0, 20), (20, 40, 60), (200, 500, 100)]);
+    b.doc = first.clone();
+    b.doc.repeat_range(&left, 0..100, 1, true)?;
+    assert_eq!(
+        sorted(&b.doc),
+        [(0, 0, 100), (100, 0, 100), (200, 500, 100)]
+    );
+    b.doc = first.clone();
+    // The locked clip would have to move, or be cut and moved.
+    assert!(b.doc.insert_silence(&left, 150..260, true).is_err());
+    assert!(b.doc.insert_silence(&left, 250..260, true).is_err());
+    assert_eq!(b.doc, first);
+    Ok(())
+}
+#[test]
+fn groups_part_and_heal_on_all_their_tracks() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 80), (120, 500, 80)])?;
+    let all = b.doc.linked([0, 2]);
+    b.doc.group_clips(&all, 0..200, None)?;
+    let first = b.doc.clone();
+    // The cut falls in silence on the pair.
+    b.doc.separate_range(&all, 100..200)?;
+    let left = b.doc.whole_clips(&at(&[0]))?;
+    let right = b.doc.whole_clips(&at(&[1]))?;
+    assert_eq!((left.len(), right.len()), (3, 3));
+    b.doc.heal_separation(&all, 0..200)?;
+    assert_eq!(b.doc.whole_clips(&at(&[1]))?.len(), 5);
+    b.doc.nudge_clips(&at(&[0]), 10)?;
+    assert_eq!(spans(&b.doc), [(10, 0, 80), (130, 500, 80)]);
+
+    // Clips that overlap within the group part alike, on every track.
+    b.doc = first;
+    for t in [0, 1] {
+        b.doc.tracks[t].clips[1].start = 60;
+        b.doc.tracks[t].clips[1].props.groups[0].start += 60;
+        b.doc.tracks[t].clips[1].props.groups[1].start += 60;
+    }
+    let both = Clips::from([(0, 0), (0, 1), (2, 0)]);
+    b.doc.separate_clips(&both, 70)?;
+    let late = |c: &Clip| c.start >= 70 && c.start < 200;
+    let row = b.doc.tracks[0].clips.iter().position(late).unwrap();
+    let whole = b.doc.whole_clips(&at(&[row]))?;
+    assert_eq!(whole.len(), 5);
+    assert!(whole.iter().all(|&(t, c)| late(&b.doc.tracks[t].clips[c])));
+    Ok(())
+}
+#[test]
+fn unlooping_drops_only_what_is_left_of_a_crossfade() -> Result<()> {
+    let mut b = bench(48_000, &[(100, 30, 50)])?;
+    let pair = b.pair();
+    b.doc
+        .loop_clips(&at(&[0]), LoopTo::Count(2), Some((10, FadeShape::Linear)))?;
+    b.doc.repeat_range(&pair, 145..200, 1, false)?;
+    let copy = b.doc.tracks[0].clips.iter().position(|c| c.start == 200);
+    b.doc.unloop_clips(&at(&[copy.unwrap()]), Unloop::Remove)?;
+    assert!(spans(&b.doc).contains(&(205, 30, 50)));
+    Ok(())
+}
+#[test]
 fn locks_cover_names_and_the_silence_in_a_loop() -> Result<()> {
     let mut b = bench(48_000, &[(100, 0, 40), (160, 500, 40)])?;
     let pair = b.pair();
@@ -931,10 +998,12 @@ fn silence_found_in_a_locked_clip_can_be_allowed() -> Result<()> {
     assert!(refused.is::<Locked>());
     let mut other = b.doc.clone();
     other.tracks.truncate(1);
-    assert!(other.strip_silence(&found, Strip::Strip, None).is_err());
+    let refused = other.strip_silence(&found, Strip::Strip, None).unwrap_err();
+    assert!(!refused.is::<Locked>());
     b.doc
         .allow_locked(|d| d.strip_silence(&found, Strip::Strip, None))?;
-    assert_eq!(spans(&b.doc).len(), 1);
+    // The right side reaches the threshold ten frames ahead of the left.
+    assert_eq!(spans(&b.doc), [(489, 489, 511)]);
     assert!(b.doc.tracks[0].clips[0].props.lock.edit);
     Ok(())
 }
