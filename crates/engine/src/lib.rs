@@ -2,7 +2,7 @@
 mod assets;
 pub use assets::file_sha256;
 mod automation;
-pub use automation::GainPoint;
+pub use automation::{GainPoint, PanPoint};
 mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
@@ -90,6 +90,9 @@ pub struct Track {
     /// Places each side on its own, in place of the balance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<Pan>,
+    /// Moves the pan over time, in place of its positions.
+    #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
+    pub pan_points: Arc<[PanPoint]>,
     pub mute: bool,
     pub clips: Vec<Clip>,
 }
@@ -175,6 +178,7 @@ impl Session {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                pan_points: Default::default(),
                 inserts: vec![],
                 midi: None,
                 name: path
@@ -270,6 +274,16 @@ impl Session {
             let mut pans = t.pan.into_iter().chain(sends);
             if (t.pan.is_some() && t.balance != 0.) || !pans.all(Pan::valid) {
                 return Err(format!("invalid pan on {}", t.name).into());
+            }
+            let sends = &t.routing.sends;
+            let mut fine = sends.iter().map(|s| (&s.pan_points, s.pan));
+            if !automation::valid_pans(&t.pan_points, t.pan)
+                || !fine.all(|(points, pan)| automation::valid_pans(points, pan))
+            {
+                return Err(format!("invalid pan automation in {}", t.name).into());
+            }
+            if !sends.iter().all(|s| automation::valid(&s.gain_points)) {
+                return Err(format!("invalid send automation in {}", t.name).into());
             }
             if !automation::valid(&t.gain_points) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
