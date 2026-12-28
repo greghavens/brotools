@@ -164,6 +164,32 @@ fn repeats_and_resets_leave_nothing_down() {
 }
 
 #[test]
+fn two_controls_for_one_button_hold_it_together() {
+    let controls = "{does={button=\"play\"},kind=\"note\",channel=1,number=1},{does={button=\"play\"},kind=\"note\",channel=1,number=2}";
+    let mut s = ready("mmc=true", controls, &state(&[0., 0.]));
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    s.receive(0, &[0x90, 1, 9, 2, 9, 2, 0], ms(1));
+    // A Machine Control click changes nothing while a finger is on it.
+    s.receive(0, &[0xf0, 0x7f, 0x7f, 6, 2, 0xf7], ms(2));
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: true }, play(true)]);
+    s.receive(0, &[0x90, 1, 0], ms(3));
+    assert_eq!(s.events(), [play(false)]);
+}
+
+#[test]
+fn a_rounded_pan_echo_changes_nothing() {
+    let controls = "{does={pan=1},kind=\"cc\",channel=1,number=1,feedback=true}";
+    let state = state(&[0., 0.]);
+    let mut s = ready("", controls, &state);
+    assert_eq!(s.output(0), [0xb0, 1, 64]);
+    s.receive(0, &[0xb0, 1, 64], ms(1));
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
+    s.receive(0, &[0xb0, 1, 66], ms(2));
+    assert_eq!(s.events().len(), 1);
+}
+
+#[test]
 fn every_kind_of_message_is_understood() {
     let controls = "\
         {does=\"master\",kind=\"pitch\",channel=9},\
@@ -239,6 +265,13 @@ fn learning_finds_the_control_that_was_moved() {
         (found.kind, found.channel, found.number),
         (Kind::Note, 3, 60)
     );
+    // Only a message that suits the control is offered.
+    let latch = learn.finish(Action::Button(Button::Play), Mode::Latch);
+    assert_eq!(latch.unwrap().kind, Kind::Cc);
+    let mut learn = Learn::default();
+    learn.feed(&[0x90, 1, 1]);
+    assert_eq!(learn.finish(fader, Mode::Absolute), None);
+    assert_eq!(learn.finish(Action::Mute(1), Mode::Latch), None);
     let mut learn = Learn::default();
     learn.feed(&[0xe4, 0, 1, 0xe4, 0, 2]);
     let pitch = learn.finish(fader, Mode::Absolute).unwrap();
