@@ -264,11 +264,8 @@ impl Digi {
             Digi002 => CALM,
             _ => Duration::ZERO,
         };
-        let (tell, at) = self.grips[strip].touch(down, calm, now);
-        if tell || self.grips[strip].over(now) {
-            return Some(Input::Touch(strip, down));
-        }
-        at.map(|at| Input::Fader(strip, at))
+        let tell = self.grips[strip].touch(down, calm, now);
+        (tell || self.grips[strip].over(now)).then_some(Input::Touch(strip, down))
     }
     fn moved(&mut self, strip: usize, raw: u16, now: Duration) -> Option<Input> {
         let at = f32::from(raw) / 1023.;
