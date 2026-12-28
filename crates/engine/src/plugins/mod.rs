@@ -5,6 +5,7 @@ mod dynamics;
 mod eq;
 mod filter;
 mod space;
+mod vintage;
 use super::{Frame, Result, routing::TILE};
 pub use catalog::{CATALOG, Param, Spec, for_identity, spec};
 use serde::{Deserialize, Serialize};
