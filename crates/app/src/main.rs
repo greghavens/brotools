@@ -24,8 +24,8 @@ use std::{
 };
 
 const USAGE: &str = concat!(
-    "studio [PROJECT] | migrate [--require-hashes] PAIRED.ptx|SESSION.ptbridge|EXPORT.aaf|EDL.txt|SONG.mid|TAKE.aiff [MEDIA_DIR] NEW_DIR | devices | ",
-    "migrate-takes [--require-hashes] SESSION.ptbridge|PAIRED.ptx [MEDIA_DIR] NEW_DIR | inspect-wav WAV... | import-midi PROJECT SONG.mid RATE | export-midi PROJECT OUT.mid | import PROJECT WAV... | spot-bwf PROJECT WAV... | check PROJECT | ",
+    "studio [SESSION] | devices | ",
+    "inspect-wav WAV... | inspect-ptx SESSION.ptx | import-midi PROJECT SONG.mid RATE | export-midi PROJECT OUT.mid | import PROJECT WAV... | spot-bwf PROJECT WAV... | check PROJECT | ",
     "collect PROJECT NEW_DIR | relink PROJECT AUDIO_DIR NEW_DIR | ",
     "play PROJECT [DEVICE_ID] | render PROJECT OUT.wav [IN OUT] | print-stems PROJECT NEW_DIR [IN OUT] | waveform PROJECT OUT.svg"
 );
@@ -45,6 +45,12 @@ fn main() -> Result<()> {
             let paths = files.iter().map(PathBuf::from).collect::<Vec<_>>();
             let batch = brotools_engine::WavBatch::inspect(&paths);
             serde_json::to_writer_pretty(std::io::stdout().lock(), &batch)?;
+            println!();
+            Ok(())
+        }
+        [command, file] if command == "inspect-ptx" => {
+            let summary = brotools_session_import::inspect_ptx(Path::new(file))?;
+            serde_json::to_writer_pretty(std::io::stdout().lock(), &summary)?;
             println!();
             Ok(())
         }
@@ -92,43 +98,6 @@ fn main() -> Result<()> {
         [command, path, out] if command == "export-midi" => {
             brotools_session_import::export_midi(&Session::load(Path::new(path))?, Path::new(out))?;
             println!("Exported MIDI events only. Audio and mixer controls remain in the project.");
-            Ok(())
-        }
-        [command, args @ ..] if matches!(command.as_str(), "migrate" | "migrate-takes") => {
-            let strict = args.first().is_some_and(|arg| arg == "--require-hashes");
-            let [export, rest @ ..] = &args[usize::from(strict)..] else {
-                return Err(USAGE.into());
-            };
-            if !(1..=2).contains(&rest.len())
-                || export.starts_with("--")
-                || rest.iter().any(|value| value.starts_with("--"))
-            {
-                return Err(USAGE.into());
-            }
-            let folder = &rest[rest.len() - 1];
-            let media = if rest.len() == 2 {
-                Path::new(&rest[0])
-            } else {
-                Path::new(export)
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."))
-            };
-            let importer = if strict {
-                brotools_session_import::migrate_verified
-            } else {
-                brotools_session_import::migrate_with_options
-            };
-            let path = importer(
-                Path::new(export),
-                media,
-                Path::new(folder),
-                command == "migrate-takes",
-            )?;
-            println!(
-                "Created {}. See Import.json for losses and the retained source export.",
-                path.display()
-            );
             Ok(())
         }
         [command, path, files @ ..] if command == "import" || command == "spot-bwf" => {
@@ -279,6 +248,7 @@ struct Playback {
     _stream: cpal::Stream,
     ctrl: Arc<Control>,
     mixer: Mixer,
+    inserts: brotools_engine::plugins::Controls,
 }
 // A natural end pauses the renderer, while play intent survives until
 // the device drains. A seek can arrive during the transition itself.
@@ -312,6 +282,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
 ) -> Result<Playback> {
     p.enable_monitoring();
     let mixer = p.mixer();
+    let inserts = p.controls();
     let ctrl = Arc::new(Control::default());
     ctrl.position.store(p.position(), Relaxed);
     let rt = ctrl.clone();
@@ -359,7 +330,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
             }
             rt.publish_position(p.position(), applied);
             rt.peak.fetch_max(u64::from(peak.to_bits()), Relaxed);
-            if (retiring || (playing && p.position() == p.end()))
+            if (retiring || (playing && p.finished()))
                 && transition.finished()
                 && drain_until.is_none()
             {
@@ -383,6 +354,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
         _stream: stream,
         ctrl,
         mixer,
+        inserts,
     })
 }
 fn play(player: Player, id: Option<&String>) -> Result<()> {
