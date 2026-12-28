@@ -21,12 +21,31 @@ pub(super) fn valid(points: &[GainPoint], most: f32) -> bool {
         && points.windows(2).all(|w| w[0].frame < w[1].frame)
 }
 
-/// Two automation lanes multiplied. Where both move, the bend between their
-/// points is followed to within 0.0001 dB of unity.
-pub(super) fn product(a: &Arc<[GainPoint]>, b: &Arc<[GainPoint]>) -> Arc<[GainPoint]> {
-    if a.is_empty() || b.is_empty() {
-        return if a.is_empty() { b.clone() } else { a.clone() };
+type Points = Arc<[GainPoint]>;
+/// Multiplies the lanes of one edit or one mix, each two of them once.
+#[derive(Default)]
+pub(super) struct Products {
+    made: Vec<[Points; 3]>,
+    count: usize,
+}
+impl Products {
+    pub fn of(&mut self, a: &Points, b: &Points) -> Result<Points> {
+        if a.is_empty() || b.is_empty() {
+            return Ok(if a.is_empty() { b.clone() } else { a.clone() });
+        }
+        let same = |m: &&[Points; 3]| Arc::ptr_eq(&m[0], a) && Arc::ptr_eq(&m[1], b);
+        if let Some([.., out]) = self.made.iter().find(same) {
+            return Ok(out.clone());
+        }
+        let out = product(a, b, MAX_KNOTS - self.count)?;
+        self.count += out.len();
+        self.made.push([a.clone(), b.clone(), out.clone()]);
+        Ok(out)
     }
+}
+/// Where both lanes move, the bend between their points is followed to within
+/// 0.0001 dB of unity.
+fn product(a: &[GainPoint], b: &[GainPoint], most: usize) -> Result<Points> {
     let mut frames = a
         .iter()
         .chain(b.iter())
@@ -35,6 +54,8 @@ pub(super) fn product(a: &Arc<[GainPoint]>, b: &Arc<[GainPoint]>) -> Arc<[GainPo
     frames.sort_unstable();
     frames.dedup();
     let at = |frame| Curve::new(a, frame).sample() * Curve::new(b, frame).sample();
+    let full = "the mix holds too much automation";
+    let mut left = most.checked_sub(frames.len()).ok_or(full)?;
     let mut out = Vec::<GainPoint>::with_capacity(frames.len());
     let mut push = |frame, gain, step| match out.last_mut() {
         Some(last) if last.frame == frame => last.step = step,
@@ -53,7 +74,14 @@ pub(super) fn product(a: &Arc<[GainPoint]>, b: &Arc<[GainPoint]>) -> Arc<[GainPo
             continue;
         }
         let bend = (a1 - a0).abs() * (b1 - b0).abs();
-        let count = ((bend / 4e-5).sqrt().ceil() as u64).clamp(1, span);
+        // Points sit on whole frames, so the longest piece has to fit.
+        let piece = (span as f64 * (4e-5 / bend).sqrt()).clamp(1., span as f64);
+        let count = span.div_ceil(piece as u64);
+        // One more may hold the frame ahead of a jump.
+        left = usize::try_from(count)
+            .ok()
+            .and_then(|n| left.checked_sub(n))
+            .ok_or(full)?;
         let mix = |ahead: u64| {
             let t = ahead as f64 / span as f64;
             ((a0 + (a1 - a0) * t) * (b0 + (b1 - b0) * t)) as f32
@@ -67,7 +95,7 @@ pub(super) fn product(a: &Arc<[GainPoint]>, b: &Arc<[GainPoint]>) -> Arc<[GainPo
             push(to - 1, mix(span - 1), true);
         }
     }
-    out.into()
+    Ok(out.into())
 }
 /// Gain at `from`, and what it heads for at `to` with no point in between.
 fn reach(points: &[GainPoint], from: u64, to: u64) -> [f64; 2] {
@@ -377,5 +405,49 @@ impl Trim {
             self.from[0] * (1. - f) + self.to[0] * f,
             self.from[1] * (1. - f) + self.to[1] * f,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn line(points: &[(u64, f32)]) -> Points {
+        let point = |&(frame, gain): &(u64, f32)| GainPoint {
+            frame,
+            gain,
+            step: false,
+        };
+        points.iter().map(point).collect()
+    }
+    #[test]
+    fn products_stay_close_on_ramps_of_any_length() -> Result<()> {
+        for span in (1..400).chain([1_009, 48_000, 191_999]) {
+            for (from, to) in [(0., 1.), (1., 0.), (0.25, 4.)] {
+                let a = line(&[(7, from), (7 + span, to)]);
+                let out = Products::default().of(&a, &line(&[(7, from), (7 + span, to)]))?;
+                let mut curve = Curve::new(&out, 7);
+                for n in 0..=span {
+                    let at = f64::from(from) + f64::from(to - from) * n as f64 / span as f64;
+                    let far = (f64::from(curve.sample()) - at * at).abs();
+                    assert!(far < 1.15e-5, "frame {n} of {span}: {far}");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn products_are_made_once_and_within_a_limit() -> Result<()> {
+        let zigzag = |n: u64| {
+            let points = (0..n).map(|i| (i * 1_000, if i % 2 == 0 { 0. } else { 4. }));
+            line(&points.collect::<Vec<_>>())
+        };
+        let (a, b) = (zigzag(100), zigzag(100));
+        let mut made = Products::default();
+        let first = made.of(&a, &b)?;
+        let count = made.count;
+        assert!(Arc::ptr_eq(&first, &made.of(&a, &b)?));
+        assert_eq!(made.count, count);
+        assert!(made.of(&zigzag(6_400), &zigzag(6_400)).is_err());
+        Ok(())
     }
 }
