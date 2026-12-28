@@ -1745,9 +1745,47 @@ fn impossible_pan_moves_are_refused() -> Result<()> {
         &[(0, 1.5, Some(0.), false)],
         &[(0, 0., Some(f32::NAN), false)],
         &[(5, 0., Some(0.), false), (5, 1., Some(0.), false)],
+        &[(100, 0., Some(0.), false), (50, 1., Some(0.), false)],
     ] {
         doc.tracks[0].pan_points = moving(bad);
         assert!(doc.prepare(&path).is_err(), "{bad:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_sample_of_a_pan_move_sits_where_a_resting_pan_would() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = steady(dir.path())?;
+    let first = |doc: &Session, count: usize| -> Result<Vec<[f32; 2]>> {
+        let mut p = doc.prepare(&path)?;
+        p.play();
+        let mut out = vec![[0.; 2]; count];
+        p.render(&mut out);
+        Ok(out)
+    };
+    for center in [0., -1., -3., -6.] {
+        for (from, to) in [(-1f32, -0.99f32), (0.9, 1.), (-1., 1.)] {
+            let pan = |left| brotools_engine::Pan {
+                left,
+                right: None,
+                center,
+            };
+            doc.tracks[0].pan = Some(pan(0.));
+            doc.tracks[0].pan_points = moving(&[(0, from, None, false), (100, to, None, false)]);
+            let moved = first(&doc, 101)?;
+            doc.tracks[0].pan_points = Default::default();
+            for (n, got) in moved.iter().enumerate() {
+                let at = (from + (to - from) * n as f32 / 100.).clamp(-1., 1.);
+                doc.tracks[0].pan = Some(pan(at));
+                let want = first(&doc, 1)?[0];
+                let close = got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.004);
+                assert!(
+                    close,
+                    "{center} dB, {from} to {to}, sample {n}: {got:?} not {want:?}"
+                );
+            }
+        }
     }
     Ok(())
 }
