@@ -226,6 +226,40 @@ fn a_stereo_edit_is_saved_on_both_sides_or_neither() {
 }
 
 #[test]
+fn one_side_is_not_saved_without_the_other() {
+    // The right side is there twice, or gone.
+    let edits: [fn(&mut Desk); 2] = [
+        |d| {
+            let mut twin = d.track("Wide · R").clone();
+            (twin.name, twin.take) = ("Twin".into(), None);
+            d.now.tracks.push(twin);
+        },
+        |d| d.now.tracks.retain(|t| t.name != "Wide · R"),
+    ];
+    for edit in edits {
+        let mut desk = Desk::new(&sample());
+        desk.track("Wide · L").clips[0].start += 10;
+        edit(&mut desk);
+        let (saved, lost) = desk.save();
+        assert_eq!(saved, desk.raw);
+        assert!(lost.contains(&"Wide · L: clips".to_string()), "{lost:?}");
+    }
+    // Another track plays the list of the right side.
+    let mut blocks = sample();
+    let one = |clip| {
+        let row = [At(clip, MUSICAL | (ORIGIN + 2 * BEAT), PLAIN)];
+        playlist(0x1052, 0x1050, "Wide", &row)
+    };
+    blocks[3] = list(0x1054, &[one(2), one(3), one(2)]);
+    blocks[4] = list(0x1015, &[track("Wide", &[0, 1]), track("Also", &[2, 1])]);
+    let mut desk = Desk::new(&blocks);
+    desk.track("Wide · L").clips[0].start += 10;
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Wide · L: clips"]);
+}
+
+#[test]
 fn tracks_are_recognized_after_renaming_removing_and_copying() {
     let mut desk = Desk::new(&sample());
     // The next track takes over both the place and the name of a removed one.
