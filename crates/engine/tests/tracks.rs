@@ -971,6 +971,7 @@ fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
                 key: None,
                 compatibility: None,
                 original_state: None,
+                impulse: None,
             });
     }
     b.doc.set_param(0, 0, "trim", 6.)?;
@@ -980,9 +981,8 @@ fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
     assert!(b.doc.set_param(0, 0, "trim", 99.).is_err());
     assert_eq!(b.doc, before);
 
-    b.doc.tracks[2].routing.output = Some("Bus".into());
     assert!(b.doc.add_vca("Bus", 0).is_err());
-    b.doc.add_vca("Snare", 0)?;
+    assert!(b.doc.add_folder("Snare", 0, false).is_err());
     let folder = b.doc.add_folder("Folder", 0, false)?;
     let before = b.doc.clone();
     assert!(b.doc.open_folders(&set([folder, 99]), false).is_err());
@@ -1021,5 +1021,129 @@ fn midi_copies_and_removals_stay_writable() -> Result<()> {
     events.insert(0, event(0, 0xff, Some(0x58), &[]));
     // Damaged, but no reason to crash.
     assert!(b.doc.delete_tracks(&set([5]), false).is_err());
+    Ok(())
+}
+#[test]
+fn copies_inherit_only_the_mutes_and_levels_they_lose() -> Result<()> {
+    let alone = Duplicate {
+        groups: false,
+        ..Default::default()
+    };
+    let mut b = bench(48_000)?;
+    let vca = b.doc.add_vca("VCA", 5)?;
+    b.doc
+        .put_group(Group::new(1, "Kit"), &set([0]), Some(vca), false)?;
+    b.doc
+        .move_to_new_folder(&set([0, vca]), "Folder", false, false)?;
+    let (kick, vca) = (named(&b.doc, "Kick"), named(&b.doc, "VCA"));
+    let folder = named(&b.doc, "Folder");
+    b.doc.tracks[folder].mute = true;
+    let before = b.doc.clone();
+    let new = b.doc.duplicate_tracks(&set([kick]), &alone)?;
+    let new = *new.first().ok_or("no copy")?;
+    assert!(b.doc.is_muted(new) && !b.doc.tracks[new].mute);
+    // Muted by the master as well, it stays silent when the folder opens.
+    b.doc = before.clone();
+    b.doc.tracks[vca].mute = true;
+    let new = b.doc.duplicate_tracks(&set([kick]), &alone)?;
+    assert!(new.iter().all(|&i| b.doc.tracks[i].mute));
+    // Copied with its folder, it follows the copy of that.
+    b.doc = before.clone();
+    b.doc.duplicate_tracks(&set([folder]), &alone)?;
+    let copy = named(&b.doc, "Kick.dup1");
+    assert!(b.doc.is_muted(copy) && !b.doc.tracks[copy].mute);
+
+    // Levels without automation are the faders alone.
+    b.doc = before;
+    let loud = line(&[(0, 4., false)]);
+    b.doc.tracks[kick].gain_points = loud.clone();
+    b.doc.tracks[vca].gain_points = loud;
+    b.doc.tracks[vca].gain = 0.5;
+    let plain = Duplicate {
+        automation: false,
+        ..alone
+    };
+    b.doc.duplicate_tracks(&set([kick]), &plain)?;
+    let copy = &b.doc.tracks[named(&b.doc, "Kick.dup1")];
+    assert_eq!((copy.gain, copy.gain_points.len()), (0.5, 0));
+    Ok(())
+}
+#[test]
+fn automation_that_fits_still_fits_after_reopening() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let zigzag = |n: u64| {
+        let points = (0..n).map(|i| (i * 1_000, if i % 2 == 0 { 0. } else { 4. }, false));
+        line(&points.collect::<Vec<_>>())
+    };
+    let vca = b.doc.add_vca("VCA", 5)?;
+    b.doc.tracks[0].gain_points = zigzag(1_500);
+    b.doc.tracks[vca].gain_points = zigzag(1_500);
+    b.doc
+        .put_group(Group::new(1, "Kit"), &set([0]), Some(vca), false)?;
+    let what = Duplicate {
+        copies: 2,
+        ..Default::default()
+    };
+    b.doc.duplicate_tracks(&set([0]), &what)?;
+    b.doc.compile(&b.path, &mut b.pool)?;
+    again(&b.doc).compile(&b.path, &mut b.pool)?;
+
+    let mut b = bench(48_000)?;
+    let vca = b.doc.add_vca("VCA", 5)?;
+    b.doc.tracks[0].gain_points = zigzag(6_400);
+    b.doc.tracks[vca].gain_points = zigzag(6_400);
+    b.doc
+        .put_group(Group::new(1, "Kit"), &set([0]), None, false)?;
+    b.doc.compile(&b.path, &mut b.pool)?;
+    let before = b.doc.clone();
+    assert!(b.doc.assign_vca(vca, Some(1), false).is_err());
+    let group = Group::new(1, "Kit");
+    assert!(b.doc.put_group(group, &set([0]), Some(vca), false).is_err());
+    assert_eq!(b.doc, before);
+    // An inactive master may be there, but not come back.
+    b.doc.set_active(&set([vca]), false)?;
+    b.doc.assign_vca(vca, Some(1), false)?;
+    let before = b.doc.clone();
+    assert!(b.doc.set_active(&set([vca]), true).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
+fn copies_keep_the_sound_files_of_their_plug_ins() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let plugin = brotools_engine::plugins::CATALOG
+        .iter()
+        .find(|p| p.impulse)
+        .ok_or("no convolution")?;
+    let hash = brotools_engine::file_sha256(&b.path.with_file_name("S.wav"))?;
+    b.doc.tracks[0]
+        .inserts
+        .push(brotools_engine::plugins::Insert {
+            plugin: plugin.id.into(),
+            bypass: false,
+            params: Default::default(),
+            key: None,
+            compatibility: None,
+            original_state: None,
+            impulse: Some(brotools_engine::plugins::Impulse {
+                media: "S.wav".into(),
+                sha256: Some(hash),
+            }),
+        });
+    let sound = b.doc.tracks[0].inserts.clone();
+    b.doc.duplicate_tracks(&set([0]), &Duplicate::default())?;
+    assert_eq!(b.doc.tracks[named(&b.doc, "Kick.dup1")].inserts, sound);
+    b.doc.delete_tracks(&set([0]), false)?;
+    b.doc.compile(&b.path, &mut b.pool)?;
+    // Someone else's file under the same name is noticed on inactive tracks.
+    let copy = named(&b.doc, "Kick.dup1");
+    b.doc.tracks[copy].inserts[0]
+        .impulse
+        .as_mut()
+        .ok_or("no file")?
+        .sha256 = Some("0".repeat(64));
+    b.doc.set_active(&set([copy]), false)?;
+    let fresh = b.doc.compile(&b.path, &mut MediaPool::default());
+    assert!(fresh.is_err());
     Ok(())
 }
