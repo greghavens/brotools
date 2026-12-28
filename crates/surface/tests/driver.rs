@@ -189,3 +189,27 @@ fn a_new_driver_gives_a_002_time_to_fall_asleep() {
     assert_eq!(opened(89_999, &mut driver), 1);
     assert_eq!(opened(90_000, &mut driver), 2);
 }
+
+#[test]
+fn a_002_rests_after_a_failed_connection() {
+    let (devices, mut driver) = desk("digi002", 1);
+    driver.poll(ms(0));
+    devices[0].lock().unwrap().attached = false;
+    driver.poll(ms(10_000));
+    assert!(driver.error(0).is_some());
+    devices[0].lock().unwrap().attached = true;
+    // The attempt itself took three seconds.
+    for (at, opened) in [(13_000, 0), (22_999, 0), (23_000, 1)] {
+        driver.poll(ms(at));
+        assert_eq!(devices[0].lock().unwrap().opened, opened, "{at}");
+    }
+    // So did this one, and the desk wakes up from there.
+    let mut drawn = |at| {
+        driver.poll(ms(at));
+        driver.show(&state(), ms(at));
+        !devices[0].lock().unwrap().from_host.is_empty()
+    };
+    assert!(!drawn(26_000));
+    assert!(!drawn(30_999));
+    assert!(drawn(31_000));
+}
