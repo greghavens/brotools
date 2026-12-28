@@ -8,7 +8,8 @@ fn main() {
     println!("cargo:rerun-if-changed={ICON}");
     println!("cargo:rerun-if-env-changed=CPAL_ASIO_DIR");
     let target = |key: &str| env::var(key).unwrap_or_default();
-    // .cargo/config.toml keeps asio-sys from downloading one by itself.
+    // .cargo/config.toml keeps asio-sys from downloading one by itself, for
+    // builds started inside the repository.
     if target("CARGO_CFG_TARGET_OS") == "windows"
         && env::var_os("CARGO_FEATURE_ASIO").is_some()
         && !PathBuf::from(target("CPAL_ASIO_DIR")).is_dir()
