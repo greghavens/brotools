@@ -530,7 +530,13 @@ impl Studio {
         let playing = self.playback.is_some() && !self.paused;
         let action = match button {
             Button::Play if !playing => Action::Play,
-            Button::Stop if playing => Action::Play,
+            Button::Stop => {
+                self.tape.ready = false;
+                if !playing {
+                    return;
+                }
+                Action::Play
+            }
             Button::ToStart => Action::Seek(0),
             Button::ToEnd => Action::Seek(self.end),
             Button::Save => Action::Save(false),
@@ -1228,5 +1234,13 @@ mod tests {
             tablet.send_to(&osc("/strip/2/fader", 0.25), listen)?;
         }
         Ok(())
+    }
+    #[test]
+    fn stop_takes_back_a_pressed_record() {
+        let mut studio = studio();
+        studio.button(Button::Record);
+        assert!(studio.tape.ready);
+        studio.button(Button::Stop);
+        assert!(!studio.tape.ready && studio.playback.is_none());
     }
 }
