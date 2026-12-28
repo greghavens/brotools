@@ -46,12 +46,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 
 pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let mut files = BTreeMap::new();
-    let clips = doc.tracks.iter().flat_map(|t| &t.clips);
-    let clips = clips.flat_map(|c| c.files());
-    let sounds = doc.tracks.iter().flat_map(|t| &t.inserts);
-    let sounds = sounds.filter_map(|i| i.impulse.as_ref());
-    let sounds = sounds.map(|i| (i.media.as_path(), i.sha256.as_deref()));
-    for (media, identity) in clips.chain(sounds) {
+    for (media, identity) in sources(doc) {
         if let Some(hash) = identity
             && (hash.len() != 64
                 || !hash
@@ -71,7 +66,17 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
     Ok(files)
 }
 /// Every media reference of a session with its identity.
-fn references(doc: &mut Session) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
+pub(super) fn sources(doc: &Session) -> impl Iterator<Item = (&Path, Option<&str>)> {
+    doc.tracks.iter().flat_map(|t| {
+        let clips = t.clips.iter().flat_map(|c| c.files());
+        let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
+        clips.chain(sounds.map(|i| (i.media.as_path(), i.sha256.as_deref())))
+    })
+}
+/// The same, to change them.
+pub(super) fn references(
+    doc: &mut Session,
+) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
     doc.tracks.iter_mut().flat_map(|t| {
         let clips = t.clips.iter_mut().flat_map(|c| c.files_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
