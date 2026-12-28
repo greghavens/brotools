@@ -162,6 +162,9 @@ impl Studio {
             return Err("this name cannot be used for a file".into());
         }
         let folder = fresh.folder.join(name);
+        if recovery::is_snapshot(&folder.join(format!("{name}.brotools"))) {
+            return Err("names that end like this are kept for autosaves".into());
+        }
         std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let path = folder.join(format!("{name}.brotools"));
         let doc = Session {
@@ -193,8 +196,10 @@ impl Studio {
         let made = tracks(&before, rows);
         let count = made.len();
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
+        // Both sides of a linked pair stay together.
         let at = picked
-            .and_then(|i| before.linked([i]).last().copied())
+            .filter(|&i| i < before.tracks.len())
+            .map(|i| before.linked([i]).last().map_or(i, |&last| last.max(i)))
             .map_or(before.tracks.len(), |i| i + 1);
         let mut next = before.clone();
         if made.iter().any(|t| t.midi.is_some()) {
@@ -465,7 +470,7 @@ mod tests {
         assert_eq!(Session::load(&path)?.sample_rate, 96_000);
         assert!(!studio.dirty());
         assert!(studio.create(&fresh(&dir, "Friday Night")).is_err());
-        for bad in ["", "..", "a/b", "a\\b", "what?"] {
+        for bad in ["", "..", "a/b", "a\\b", "what?", "Friday.autosave"] {
             assert!(studio.create(&fresh(&dir, bad)).is_err(), "{bad}");
         }
         studio.add_tracks(&[Row::default()])?;
@@ -502,6 +507,10 @@ mod tests {
         assert!(doc.tracks[1].routing.auxiliary && doc.tracks[2].midi.is_some());
         assert_eq!(doc.tracks[0].pan.unwrap().right, None);
         assert_eq!(doc.tracks[3].pan.unwrap().right, Some(1.));
+        studio.pick(1);
+        studio.add_tracks(&[named(Kind::Instrument, 1, "Keys")])?;
+        assert_eq!(names(&studio)[..3], ["Audio 1", "Verb", "Keys"]);
+        studio.run(Action::Undo(false))?;
         studio.run(Action::Save(false))?;
         assert_eq!(Session::load(&studio.path)?, doc);
         studio.run(Action::Undo(false))?;
