@@ -327,6 +327,10 @@ impl Grip {
     pub fn stay(&mut self) -> Option<f32> {
         self.stay.take()
     }
+    /// A hold has begun and is not over yet.
+    pub fn held(&self) -> bool {
+        self.held
+    }
     /// The hand is known to be gone, though the hold is not over yet.
     pub fn left(&self) -> bool {
         self.ends.is_some()
