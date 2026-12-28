@@ -1,5 +1,5 @@
 //! Editable take lanes. All changes operate on native clip references.
-use super::{Clip, Result, Session, Track};
+use super::{Clip, Kind, Result, Session, Track};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
@@ -66,7 +66,7 @@ impl Session {
     fn branch_take(&mut self, index: usize) -> Result<()> {
         validate(&self.tracks)?;
         let source = self.tracks.get(index).ok_or("unknown source track")?;
-        if source.routing.auxiliary || source.midi.is_some() {
+        if source.kind() != Kind::Audio {
             return Err("choose an audio track".into());
         }
         let group = match source.take {
@@ -108,6 +108,7 @@ impl Session {
         }
         self.renew_groups(copies.iter_mut().flat_map(|t| &mut t.clips))?;
         self.tracks.extend(copies);
+        self.arrange();
         Ok(())
     }
 
