@@ -250,7 +250,16 @@ impl Studio {
                         self.view = view;
                     }
                 }
-                later(ui, &["MIDI Editor", "Score Editor"]);
+                let shown = !self.editors.open.is_empty();
+                let midi = self.midi_track();
+                let button = egui::Button::new("MIDI Editor").selected(shown);
+                if ui.add_enabled(midi.is_some(), button).clicked() {
+                    ui.close();
+                    if let Some(track) = midi {
+                        self.open_midi_editor(track);
+                    }
+                }
+                later(ui, &["Score Editor"]);
                 let transport = egui::Button::new("Transport");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
                     ui.close();
