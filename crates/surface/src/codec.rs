@@ -277,27 +277,47 @@ pub(crate) struct Grip {
     held: bool,
     /// Where the hand has taken it.
     at: Option<f32>,
+    /// The sensor feels nothing, and at this time the hold is over.
     ends: Option<Duration>,
+    /// A position from the time without contact. It counts if the hand turns
+    /// out to be there still.
+    gap: Option<f32>,
+    /// Where the motor has to stay, still to be sent.
+    stay: Option<f32>,
     /// Last use, to show the value for a while.
     used: Option<Duration>,
 }
 impl Grip {
-    /// Answers whether to report the touch, and where the motor has to stay.
+    /// Answers whether to report the touch, and a position that the hand has
+    /// moved it to meanwhile.
     pub fn touch(&mut self, down: bool, calm: Duration, now: Duration) -> (bool, Option<f32>) {
         self.used = Some(now);
         if down {
-            self.ends = None;
-            return (!std::mem::replace(&mut self.held, true), None);
+            (self.stay, self.ends) = (None, None);
+            let gap = self.gap.take();
+            self.at = gap.or(self.at);
+            return (!std::mem::replace(&mut self.held, true), gap);
         }
-        if !self.held {
-            return (true, None);
+        if self.held && self.ends.is_none() {
+            self.ends = Some(now + calm);
+            self.stay = self.at;
         }
-        self.ends.get_or_insert(now + calm);
-        (false, self.at.take())
+        (!self.held, None)
     }
-    pub fn moved(&mut self, at: f32, now: Duration) {
+    /// Answers whether to report the position.
+    pub fn moved(&mut self, at: f32, now: Duration) -> bool {
         self.used = Some(now);
+        if self.ends.is_some() {
+            self.gap = Some(at);
+            return false;
+        }
         self.at = self.held.then_some(at);
+        true
+    }
+    /// An order for the motor of a fader that was let go. Any new touch
+    /// cancels it.
+    pub fn stay(&mut self) -> Option<f32> {
+        self.stay.take()
     }
     /// The knob above it was turned.
     pub fn turned(&mut self, now: Duration) {
@@ -308,6 +328,7 @@ impl Grip {
         let over = self.ends.is_some_and(|t| now >= t);
         if over {
             (self.held, self.ends) = (false, None);
+            (self.at, self.gap) = (None, None);
         }
         over
     }
