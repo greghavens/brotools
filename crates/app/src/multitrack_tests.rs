@@ -18,7 +18,7 @@ fn arm(dir: &Path, inputs: &[Inputs]) -> Vec<Armed> {
         track: 100 + i,
         inputs: *inputs,
         path: dir.join(format!("Track {i}.wav")),
-        monitor: [0.; 2],
+        monitor: Default::default(),
     };
     inputs.iter().enumerate().map(arm).collect()
 }
@@ -320,7 +320,7 @@ fn monitoring_follows_each_track_and_reaches_only_the_picked_pair() -> Result<()
     let mut rig = Rig::new(8, 48000, 64);
     rig.first = 2;
     let mut armed = arm(dir.path(), &[Inputs::Mono(5), Inputs::Stereo(6, 7)]);
-    armed[0].monitor = [1., 0.5];
+    armed[0].monitor = [[1., 0.5], [0.; 2]];
     let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 100, None)?;
     for _ in 0..20 {
         rig.step(&mut capture, Some(&mut renderer));
@@ -336,8 +336,18 @@ fn monitoring_follows_each_track_and_reaches_only_the_picked_pair() -> Result<()
     };
     let out = rig.step(&mut capture, Some(&mut renderer));
     assert!(find(&out, [1., 0.5], [5, 5]));
-    take.monitor(0, [0.; 2]);
-    take.monitor(1, [1.; 2]);
+    let [left, right] = take.heard(0);
+    assert!(left > 0. && right == left / 2. && take.heard(1) == [0.; 2]);
+    take.monitor(0, Gains::default());
+    // Each side is panned to the other one.
+    take.monitor(1, [[0., 1.], [1., 0.]]);
+    for _ in 0..8 {
+        rig.step(&mut capture, Some(&mut renderer));
+    }
+    let out = rig.step(&mut capture, Some(&mut renderer));
+    assert!(find(&out, [1.; 2], [7, 6]));
+    take.heard(1);
+    take.monitor(1, [[1., 0.], [0., 1.]]);
     let mut last = vec![];
     for _ in 0..8 {
         last = rig.step(&mut capture, Some(&mut renderer));
@@ -348,7 +358,14 @@ fn monitoring_follows_each_track_and_reaches_only_the_picked_pair() -> Result<()
             .iter()
             .all(|f| f[2] != 0. && f[3] > f[2])
     );
-    take.monitor(1, [0.; 2]);
+    // Both on the left.
+    take.monitor(1, [[1., 0.]; 2]);
+    for _ in 0..8 {
+        last = rig.step(&mut capture, Some(&mut renderer));
+    }
+    let both = |f: &[f32; 8]| f[2] != 0. && f[3] == 0.;
+    assert!(last.as_chunks::<8>().0.iter().all(both));
+    take.monitor(1, Gains::default());
     for _ in 0..8 {
         last = rig.step(&mut capture, Some(&mut renderer));
     }
