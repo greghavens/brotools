@@ -16,7 +16,7 @@ mkdir -p "$stage"
 cp "target/$target/release/brotools.exe" "$stage/brotools.exe"
 cp "target/$target/release/studio.exe" "$stage/Bro Tools.exe"
 cp LICENSE "$stage/License.txt"
-scripts/notices.sh "$stage/Third-party licenses.txt" "$target"
+scripts/notices.sh "$stage" "$target"
 options=("/DVersion=$version" "/DNumeric=${version%%[-+]*}")
 if [ "$signed" = yes ]; then
   for file in "$stage/brotools.exe" "$stage/Bro Tools.exe"; do
