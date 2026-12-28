@@ -118,7 +118,7 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
     let bare = r.from.is_empty();
     match plugin.as_str() {
         "moddelay" => delay(&mut r, slot),
-        "verb" => reverb(&mut r, slot),
+        "verb" if bare => reverb(&mut r, slot),
         "lofi" => crush(&mut r, slot),
         "fet" => fet(&mut r, slot),
         "opto" => opto(&mut r, slot),
@@ -127,6 +127,29 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
         "strip" => channel_strip(&mut r),
         "eq7" => seven_band(&mut r),
         "eq1" => one_band(&mut r),
+        "verb" => studio_reverb(&mut r),
+        "chorus" => {
+            r.copy(&[
+                ("d_Mix", "mix", 100.),
+                ("l_Mode", "mode", 1.),
+                ("d_ChIn", "intensity", 1.),
+                ("d_VbDp", "depth", 1.),
+                ("d_VbRt", "rate", 1.),
+            ]);
+            r.expect("l_Sync", "Sync", 0.);
+        }
+        "flanger" => {
+            r.copy(&[
+                ("d_Mix", "mix", 100.),
+                ("d_Sped", "speed", 1.),
+                ("d_Dpth", "depth", 1.),
+                ("d_Fdbk", "feedback", 1.),
+                ("d_PDly", "pre_delay", 1.),
+            ]);
+            r.expect("l_Sync", "Sync", 0.);
+        }
+        "tapeecho" => tape_echo(&mut r),
+        "drive" => drive(&mut r),
         "procomp" => modern(&mut r),
         "comp" | "gate" => dynamics(&mut r, plugin == "gate"),
         _ => r.unread.push("all settings".into()),
@@ -209,11 +232,11 @@ fn dynamics(r: &mut Reader, gate: bool) {
         r.copy(&[("d_sldG", "knee", 1.), ("d_sldD", "gain", 1.)]);
     }
     if r.on("l_HiFE") {
-        r.copy(&[("d_HiFF", "key_lp", 1.)]);
+        key_filter(r, "d_HiFF", "key_lp");
         r.expect("l_HiRG", "High Filter Type", 1.);
     }
     if r.on("l_LoFE") {
-        r.copy(&[("d_LoFF", "key_hp", 1.)]);
+        key_filter(r, "d_LoFF", "key_hp");
         r.expect("l_LoRG", "Low Filter Type", 1.);
     }
     r.expect("l_Phse", "Phase Invert", 0.);
@@ -377,6 +400,14 @@ fn crush(r: &mut Reader, slot: &Slot) {
     }
 }
 
+/// The ends of our key filters switch them off, so an active one stays just inside.
+fn key_filter(r: &mut Reader, id: &str, control: &str) {
+    match r.get(id) {
+        Some(hz) => r.put(control, hz.clamp(20.01, 19_999.)),
+        None => r.unread.push(id.into()),
+    }
+}
+
 fn modern(r: &mut Reader) {
     r.copy(&[
         ("d_Input Trim", "input", 1.),
@@ -393,14 +424,57 @@ fn modern(r: &mut Reader) {
     ]);
     if r.on("l_Sc Filter In/Out") {
         match r.get("l_Sc Filter Type") {
-            Some(0.) => r.copy(&[("d_Sc Filter Frequency", "key_hp", 1.)]),
-            Some(1.) => r.copy(&[("d_Sc Filter Frequency", "key_lp", 1.)]),
+            Some(0.) => key_filter(r, "d_Sc Filter Frequency", "key_hp"),
+            Some(1.) => key_filter(r, "d_Sc Filter Frequency", "key_lp"),
             _ => r.unread.push("Sc Filter".into()),
         }
     }
     r.expect("l_Compression Solo", "Compression Solo", 0.);
     // Our detector follows peaks.
     r.expect("l_Sc Detector Type", "Sc Detector Type", 4.);
+}
+
+fn studio_reverb(r: &mut Reader) {
+    r.copy(&[
+        ("d_Dcay", "decay", 1.),
+        ("d_RMix", "mix", 10.),
+        ("d_PDly", "pre_delay", 1.),
+    ]);
+    r.put("gain", 0.);
+    // The rooms and the tone scale of this one are not known.
+    r.unread.extend(["Type".into(), "Tone".into()]);
+}
+
+fn tape_echo(r: &mut Reader) {
+    r.copy(&[
+        ("d_InpG", "input", 1.),
+        ("d_OutG", "output", 1.),
+        ("d_Vol ", "mix", 100. / 9.),
+        ("d_Sust", "feedback", 1.),
+        ("d_Rec ", "record", 1.),
+        ("d_Wow ", "wow", 100.),
+        ("d_Tilt", "tilt", 1.),
+        ("l_Hiss", "hiss", 1.),
+    ]);
+    let longer = if r.on("l_4X  ") { 4. } else { 1. };
+    r.copy(&[("d_EDly", "delay", 1000. * longer)]);
+    // The saved time already fits the tempo it was saved at.
+    r.expect("l_Sync", "Sync", 0.);
+}
+
+fn drive(r: &mut Reader) {
+    r.copy(&[
+        ("d_Driv", "drive", 1.),
+        ("d_Mix", "mix", 100.),
+        ("d_Tone", "tone", 1.),
+        ("d_Levl", "level", 1.),
+        ("d_InpG", "input", 1.),
+        ("d_OutG", "output", 1.),
+    ]);
+    let product = r.to.compatibility.as_ref().map(|c| c.product.as_str());
+    if product == Some("BkOp") {
+        r.put("voice", 1.);
+    }
 }
 
 /// Knob marks sit at even distances on the panel.
@@ -426,6 +500,11 @@ fn fet(r: &mut Reader, slot: &Slot) {
 }
 
 fn opto(r: &mut Reader, slot: &Slot) {
+    let product = r.to.compatibility.as_ref().map(|c| c.product.as_str());
+    let later = product == Some("LA3A");
+    if later {
+        r.put("speed", 1.);
+    }
     let at = positions(&slot.state, b"All ", 0);
     if at.len() < 4 {
         r.unread.push("all settings".into());
@@ -434,9 +513,7 @@ fn opto(r: &mut Reader, slot: &Slot) {
     r.put("gain", at[0] * 100.);
     r.put("reduction", at[1] * 100.);
     r.put("limit", at[3].round());
-    let product = r.to.compatibility.as_ref().map(|c| c.product.as_str());
-    if product == Some("LA3A") {
-        r.put("speed", 1.);
+    if later {
         // The resting place of this control is not known for the later model.
         r.unread.push("Sidechain Filter".into());
     } else {
@@ -633,5 +710,101 @@ mod tests {
         near(&comp, "dry", 25.);
         saved[14].1 = 3.;
         assert_eq!(apply(&slot(&saved), &mut comp), ["Sc Detector Type"]);
+    }
+    #[test]
+    fn pedals_keep_their_panels() {
+        let mut echo = Insert::new("tapeecho");
+        let mut saved = vec![
+            ("d_Vol ", 9.),
+            ("l_LIns", 1.),
+            ("d_InpG", 1.),
+            ("d_OutG", 0.5),
+            ("d_Sust", 4.86),
+            ("l_4X  ", 0.),
+            ("d_EDly", 0.375),
+            ("l_Sync", 0.),
+            ("d_Rec ", 3.),
+            ("d_Wow ", 0.0035),
+            ("d_Tilt", 7.),
+            ("l_Hiss", 0.),
+        ];
+        assert!(apply(&slot(&saved), &mut echo).is_empty());
+        near(&echo, "mix", 100.);
+        near(&echo, "output", 0.5);
+        near(&echo, "delay", 375.);
+        near(&echo, "wow", 0.35);
+        saved[5].1 = 1.;
+        saved[7].1 = 6.;
+        assert_eq!(apply(&slot(&saved), &mut echo), ["Sync"]);
+        near(&echo, "delay", 1500.);
+        let pedal = slot(&[
+            ("d_Driv", 1.68),
+            ("d_Mix", 1.),
+            ("d_Tone", 8.),
+            ("d_Levl", 6.85),
+            ("d_InpG", 1.),
+            ("d_OutG", 1.),
+        ]);
+        for (product, voice) in [("GJRC", 0.), ("BkOp", 1.)] {
+            let mut drive = Insert::standing_in(brotools_engine::plugins::Identity {
+                manufacturer: "Digi".into(),
+                product: product.into(),
+                ..Default::default()
+            });
+            assert!(apply(&pedal, &mut drive).is_empty());
+            near(&drive, "voice", voice);
+            near(&drive, "tone", 8.);
+        }
+        let mut flanger = Insert::new("flanger");
+        let saved = [
+            ("d_Mix", 1.),
+            ("d_Sped", 2.05),
+            ("d_Dpth", 8.9),
+            ("d_Fdbk", 24.5),
+            ("d_PDly", 2.4),
+            ("l_Sync", 0.),
+        ];
+        assert!(apply(&slot(&saved), &mut flanger).is_empty());
+        near(&flanger, "speed", 2.05);
+        near(&flanger, "feedback", 24.5);
+        let mut verb = Insert::new("verb");
+        let saved = [("d_Dcay", 2.25), ("d_RMix", 10.), ("d_PDly", 27.5)];
+        assert_eq!(apply(&slot(&saved), &mut verb), ["Type", "Tone"]);
+        near(&verb, "decay", 2.25);
+        near(&verb, "mix", 100.);
+        near(&verb, "pre_delay", 27.5);
+    }
+    #[test]
+    fn active_key_filters_never_land_on_their_off_positions() {
+        for (kind, hz, control, want) in [
+            (0., 20., "key_hp", 20.01),
+            (0., 5., "key_hp", 20.01),
+            (1., 20_000., "key_lp", 19_999.),
+            (1., 24_000., "key_lp", 19_999.),
+        ] {
+            let mut comp = Insert::new("procomp");
+            let saved = [
+                ("l_Sc Filter In/Out", 1.),
+                ("l_Sc Filter Type", kind),
+                ("d_Sc Filter Frequency", hz),
+            ];
+            apply(&slot(&saved), &mut comp);
+            near(&comp, control, want);
+            assert!(comp.params.contains_key(control), "{control} is off");
+        }
+    }
+    #[test]
+    fn a_leveler_without_a_state_still_gets_its_speed() {
+        let mut opto = Insert::standing_in(brotools_engine::plugins::Identity {
+            manufacturer: "BFD ".into(),
+            product: "LA3A".into(),
+            ..Default::default()
+        });
+        let empty = Slot {
+            state: vec![],
+            ..slot(&[])
+        };
+        assert_eq!(apply(&empty, &mut opto), ["all settings"]);
+        near(&opto, "speed", 1.);
     }
 }
