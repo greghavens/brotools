@@ -798,7 +798,16 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             assert_eq!(take.original, None);
             continue;
         }
-        assert!(take.notices.contains("drift removed"), "{}", take.notices);
+        if ppm > 2000. {
+            assert!(
+                take.notices
+                    .starts_with("input and output ran at different")
+            );
+            assert_eq!(take.original, None);
+            continue;
+        }
+        // What was put right is no cause for a message.
+        assert_eq!(take.notices, "");
         assert!(!take.partial && take.original.as_ref().unwrap().is_file());
         let channels = if take.track == 100 { 1 } else { 2 };
         let data = samples(&take.path);
@@ -810,7 +819,14 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
         }
         // Playback frame j was heard 10 ms after the epoch.
         let mut worst = 0f32;
-        for j in (1000..total - 100).step_by(997).chain([total - 1]) {
+        // The filter has nothing past the last frame of an open take, and
+        // spare audio after a planned one.
+        let last = if passes.is_some() {
+            total - 1
+        } else {
+            total - 33
+        };
+        for j in (1000..total - 100).step_by(997).chain([last]) {
             let at = (j as i64 + take.lead) as usize * channels;
             worst = worst.max((data[at] - tone(0.01 + j as f64 / 48000.)).abs());
         }
@@ -827,6 +843,10 @@ fn separate_converters_are_brought_back_together() -> Result<()> {
         count: 1,
     };
     drifted(200., None, None)?;
+    // As much as ordinary interfaces differ.
+    drifted(60., None, None)?;
+    // One of them runs at another rate than it says.
+    drifted(5000., None, None)?;
     drifted(200., Some(passes), None)?;
     drifted(-200., Some(passes), None)?;
     // A dropout counts only if the take needs what was lost.
@@ -971,7 +991,7 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
     };
     // The input starts 100 ms late and runs 1000 ppm fast, so the whole pass
     // takes fewer captured frames than it has.
-    for (gap, fate) in [(996, "not corrected"), (1000, "removed")] {
+    for (gap, counts) in [(996, true), (1000, false)] {
         let armed = [Armed {
             path: dir.path().join(format!("{gap}.wav")),
             ..armed[0].clone()
@@ -1000,7 +1020,8 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
         }
         assert!(take.reached_out() && take.frames() < 478_080);
         let take = takes(take.finish()).remove(0);
-        assert!(take.notices.ends_with(fate), "{}", take.notices);
+        assert_eq!(take.notices.ends_with("not corrected"), counts);
+        assert_eq!(take.original.is_none(), counts);
     }
     Ok(())
 }
