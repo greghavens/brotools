@@ -1,6 +1,6 @@
 # Reproducible checks
 
-Provision Rust and ALSA per README. Use the lockfile. Linux can run offline once Cargo caches the dependencies.
+Provision Rust and ALSA per docs/build.md. Use the lockfile. Linux can run offline once Cargo caches the dependencies.
 
 ```sh
 cargo fmt --check
@@ -117,7 +117,7 @@ The MIDI suite imports a generated 65-track file containing 32,768 notes, compar
 
 ## Transfer and relinking
 
-After a release build, install the pinned capture packages in README.md and run `python tools/validate_bridge.py`. Eighteen tests exercise the actual protobuf types and text export builder with synthetic application responses. The fixture PTX contains only known test bytes for file association. Cases cover capped pagination with and without totals, live timeline drift, filesystems without hard links, conflicting original paths, capture consistency, non-replacement, unavailable and mismatched companions, sample units, source bounds, fades, split channel rejection, metadata retention, mute and exact render after source removal. No licensed host was used.
+After `cargo build --release --locked --workspace --examples`, install the pinned capture packages in docs/open.md and run `python tools/validate_bridge.py`. Eighteen tests exercise the actual protobuf types and text export builder with synthetic application responses. The fixture PTX contains only known test bytes for file association. Cases cover capped pagination with and without totals, live timeline drift, filesystems without hard links, conflicting original paths, capture consistency, non-replacement, unavailable and mismatched companions, sample units, source bounds, fades, split channel rejection, metadata retention, mute and exact render after source removal. No licensed host was used.
 
 For the media recovery test use private copies. Collect the 73-track Unity.json session, compare every stored SHA-256 with an independent file hash, move one recording to an outside folder under a changed name, confirm validation fails, and relink from that folder. Move the recovered folder again and remove the temporary copies. Compare a fresh render with the original unity render, leaving the source archive and original audition session untouched.
 
@@ -161,6 +161,17 @@ AIFF migration checks use independently encoded integer and float samples. Exerc
 
 Bridge capture regression tests include a source with identical name, rate, channel count, duration and size but one changed sample byte. Verify failure, absence of a published destination, refusal of malformed and incomplete hash maps, and successful transfer after restoring the original. AIFF tests also exercise an odd three-frame signed mono recording at 44.1 kHz with a padded SSND.
 
-Strict bridge tests exercise both migrate and migrate-takes with --require-hashes, then ordinary compatibility mode with the same legacy transfer. Check that the two refusals leave the destination absent and that the compatibility report records the missing source hash table.
+Strict bridge tests exercise the converter harness with and without --takes under --require-hashes, then ordinary compatibility mode with the same legacy transfer. Check that the two refusals leave the destination absent and that the compatibility report records the missing source hash table.
 
-The reserved --require-hashes option is recognized immediately after the verb. Test misplaced and duplicate options with the process working directory isolated in a temporary folder. Strict alternate selection must fail with an absent file ID and succeed after both source identities are supplied.
+The reserved --require-hashes option is recognized before the positional arguments. Test misplaced and duplicate options with the process working directory isolated in a temporary folder. Strict alternate selection must fail with an absent file ID and succeed after both source identities are supplied.
+
+## PTX reader
+
+Generated documents run in `cargo test -p brotools-session-import`. With a private session, convert it with the developer harness and compare with the separate reader:
+
+```sh
+target/release/examples/convert Song.ptx "Audio Files" NewSession
+python3 tools/validate_ptx.py Song.ptx NewSession "Audio Files"
+```
+
+The validator checks clip placement, mutes, both halves of every crossfade, each note, marker positions and the content hash of every recording. It prints counts only. Use a new output folder for every run.
