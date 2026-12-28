@@ -23,6 +23,10 @@ impl Warp {
     pub fn plausible(&self) -> bool {
         (self.step - 1.).abs() < 0.002
     }
+    /// The first captured frame read for the frame at `lead`.
+    pub fn first(&self) -> i64 {
+        self.origin.floor() as i64 - (TAPS / 2 - 1) as i64
+    }
     /// Captured frames read for `span` frames after `lead`.
     pub fn needed(&self, span: u64) -> u64 {
         let last = self.origin + (span as f64 - 1.) * self.step;
