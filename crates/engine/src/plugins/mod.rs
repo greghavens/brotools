@@ -1,0 +1,410 @@
+//! Track inserts. Processors are original designs identified by a Brotools id.
+//! A compatibility identity records which Pro Tools plug-in an insert stands for.
+mod catalog;
+mod dynamics;
+mod eq;
+mod filter;
+mod space;
+use super::{Frame, Result, routing::TILE};
+pub use catalog::{CATALOG, Param, Spec, for_identity, spec};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
+};
+
+pub const MAX_INSERTS: usize = 10;
+
+/// The plug-in a foreign session asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub name: String,
+    pub manufacturer: String,
+    pub product: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variant: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bundle: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Insert {
+    /// Catalog id. Empty when nothing stands in for the original yet.
+    pub plugin: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
+    /// Only values that differ from the default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, f32>,
+    /// Track whose signal drives the detector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<Identity>,
+    /// Original settings, kept byte for byte in hexadecimal until understood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_state: Option<String>,
+}
+impl Insert {
+    pub fn new(plugin: &str) -> Self {
+        Self {
+            plugin: plugin.into(),
+            ..Self::default()
+        }
+    }
+    /// Resolve a foreign identity. Unknown ones stay in place and pass audio.
+    pub fn standing_in(identity: Identity) -> Self {
+        Self {
+            plugin: for_identity(&identity).map_or("", |s| s.id).into(),
+            compatibility: Some(identity),
+            ..Self::default()
+        }
+    }
+    pub fn title(&self) -> &str {
+        match (spec(&self.plugin), &self.compatibility) {
+            (Some(s), _) => s.name,
+            (None, Some(c)) => &c.name,
+            _ => &self.plugin,
+        }
+    }
+    pub fn value(&self, p: &Param) -> f32 {
+        self.params.get(p.id).copied().unwrap_or(p.default)
+    }
+    pub fn set(&mut self, p: &Param, value: f32) {
+        let value = p.tidy(value);
+        if value == p.default {
+            self.params.remove(p.id);
+        } else {
+            self.params.insert(p.id.into(), value);
+        }
+    }
+    pub(super) fn validate(&self, track: &str) -> Result<()> {
+        if self.plugin.is_empty() {
+            return if self.compatibility.is_some() {
+                Ok(())
+            } else {
+                Err(format!("unnamed insert on {track}").into())
+            };
+        }
+        let spec = spec(&self.plugin)
+            .ok_or_else(|| format!("unknown plug-in {} on {track}", self.plugin))?;
+        if self.key.is_some() && !spec.keyed {
+            return Err(format!("{} on {track} has no key input", spec.name).into());
+        }
+        for (id, value) in &self.params {
+            let p = spec
+                .params
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| format!("{} on {track} has no control {id}", spec.name))?;
+            if !(p.min..=p.max).contains(value) {
+                return Err(format!("{} {} out of range on {track}", spec.name, p.name).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Audio-thread side of one processor. No allocation, locks or I/O after new.
+pub(super) trait Process: Send {
+    /// Values in catalog order.
+    fn set(&mut self, params: &[f32]);
+    /// Returns the largest gain reduction in dB, zero or negative.
+    fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32;
+    fn reset(&mut self);
+    fn latency(&self) -> usize {
+        0
+    }
+    /// Seconds of sound after the input stops. May be infinite.
+    fn tail(&self) -> f64 {
+        0.
+    }
+}
+
+/// Lock-free controls shared with the interface.
+pub struct Live {
+    spec: &'static Spec,
+    bypass: AtomicBool,
+    values: Box<[AtomicU32]>,
+    reduction: AtomicU32,
+}
+impl Live {
+    fn new(insert: &Insert, spec: &'static Spec) -> Self {
+        Self {
+            spec,
+            bypass: AtomicBool::new(insert.bypass),
+            values: spec
+                .params
+                .iter()
+                .map(|p| AtomicU32::new(insert.value(p).to_bits()))
+                .collect(),
+            reduction: AtomicU32::new(0),
+        }
+    }
+    /// Publish new settings. Another plug-in's settings are ignored, and
+    /// controls that change latency wait until the session is prepared again.
+    pub fn update(&self, insert: &Insert) {
+        if insert.plugin != self.spec.id {
+            return;
+        }
+        self.bypass.store(insert.bypass, Relaxed);
+        for (slot, p) in self.values.iter().zip(self.spec.params) {
+            if p.structural {
+                continue;
+            }
+            let value = insert.value(p);
+            if value.is_finite() {
+                slot.store(value.clamp(p.min, p.max).to_bits(), Relaxed);
+            }
+        }
+    }
+    /// Largest gain reduction in dB since the last call.
+    pub fn take_reduction(&self) -> f32 {
+        f32::from_bits(self.reduction.swap(0, Relaxed))
+    }
+}
+/// Controls by track, then by insert. Unavailable inserts have none.
+pub type Controls = Arc<Vec<Vec<Option<Arc<Live>>>>>;
+
+/// Whole-sample delay for alignment.
+pub(super) struct Pad {
+    data: Vec<Frame>,
+    at: usize,
+    /// Entries written since the last reset, so clearing takes constant time.
+    valid: usize,
+}
+impl Pad {
+    pub fn new(frames: usize) -> Self {
+        Self {
+            data: vec![[0.; 2]; frames],
+            at: 0,
+            valid: 0,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+    #[inline]
+    pub fn step(&mut self, x: Frame) -> Frame {
+        if self.data.is_empty() {
+            return x;
+        }
+        let old = std::mem::replace(&mut self.data[self.at], x);
+        self.at += 1;
+        if self.at == self.data.len() {
+            self.at = 0;
+        }
+        if self.valid < self.data.len() {
+            self.valid += 1;
+            return [0.; 2];
+        }
+        old
+    }
+    pub fn reset(&mut self) {
+        self.valid = 0;
+    }
+}
+
+/// Frames between control updates, counted on the slot's own clock so block
+/// sizes and loop points cannot change how a control moves.
+const TICK: usize = 32;
+/// Working rates of the processors.
+const RATES: std::ops::RangeInclusive<u32> = 8_000..=768_000;
+/// Delay memory one session may prepare, in bytes.
+const MAX_STORAGE: f64 = 2e9;
+const TOO_LARGE: &str = "plug-in delays need more than 2 GB of memory";
+/// Longest tail rendered after the session ends, in seconds.
+pub(super) const MAX_TAIL: f64 = 30.;
+
+struct Slot {
+    process: Box<dyn Process>,
+    spec: &'static Spec,
+    live: Arc<Live>,
+    current: Vec<f32>,
+    /// Index into the graph's key buffers.
+    key: Option<usize>,
+    dry: Pad,
+    held: [Frame; TILE],
+    /// Zero is bypassed, one is processed. Moves over a few milliseconds.
+    blend: f32,
+    fade: f32,
+    /// Frames until the next control update.
+    clock: usize,
+}
+#[derive(Default)]
+pub(super) struct Rack {
+    slots: Vec<Slot>,
+    pub latency: usize,
+    /// Bytes of delay memory.
+    pub storage: f64,
+}
+impl Rack {
+    /// `keys` counts key buffers across the graph. The second result lists
+    /// (key track, buffer index, latency ahead of the insert).
+    #[allow(clippy::type_complexity)]
+    pub fn build(
+        inserts: &[Insert],
+        track: &str,
+        rate: u32,
+        keys: &mut usize,
+    ) -> Result<(Self, Vec<(String, usize, usize)>, Vec<Option<Arc<Live>>>)> {
+        if inserts.len() > MAX_INSERTS {
+            return Err(format!("more than {MAX_INSERTS} inserts on {track}").into());
+        }
+        let mut rack = Self::default();
+        let (mut wanted, mut controls) = (Vec::new(), Vec::new());
+        for insert in inserts {
+            insert.validate(track)?;
+            let Some(spec) = spec(&insert.plugin) else {
+                controls.push(None);
+                continue;
+            };
+            if !RATES.contains(&rate) {
+                return Err(format!("plug-ins do not run at {rate} Hz").into());
+            }
+            rack.storage += spec.storage * f64::from(rate) * 8.;
+            if rack.storage > MAX_STORAGE {
+                return Err(TOO_LARGE.into());
+            }
+            let values = spec
+                .params
+                .iter()
+                .map(|p| insert.value(p))
+                .collect::<Vec<_>>();
+            let mut process = (spec.make)(f64::from(rate), &values);
+            process.set(&values);
+            let key = insert.key.as_ref().map(|name| {
+                wanted.push((name.clone(), *keys, rack.latency));
+                *keys += 1;
+                *keys - 1
+            });
+            let live = Arc::new(Live::new(insert, spec));
+            controls.push(Some(live.clone()));
+            let late = process.latency();
+            rack.latency += late;
+            rack.slots.push(Slot {
+                process,
+                spec,
+                live,
+                current: values,
+                key,
+                dry: Pad::new(late),
+                held: [[0.; 2]; TILE],
+                blend: if insert.bypass { 0. } else { 1. },
+                fade: 1. / (rate as f32 * 0.005).max(1.),
+                clock: 0,
+            });
+        }
+        Ok((rack, wanted, controls))
+    }
+    pub fn run(&mut self, audio: &mut [Frame], keys: &[[Frame; TILE]]) {
+        for slot in &mut self.slots {
+            slot.run(audio, keys);
+        }
+    }
+    /// Return to a freshly prepared state at the current settings.
+    pub fn reset(&mut self) {
+        for slot in &mut self.slots {
+            slot.process.reset();
+            slot.dry.reset();
+            slot.clock = 0;
+            slot.steer(1.);
+            slot.blend = slot.target();
+        }
+    }
+    pub fn tail(&self) -> f64 {
+        let active = self.slots.iter().filter(|s| s.blend > 0.);
+        active.map(|s| s.process.tail()).sum()
+    }
+    pub fn check_storage(racks: &[Self]) -> Result<()> {
+        if racks.iter().map(|r| r.storage).sum::<f64>() > MAX_STORAGE {
+            return Err(TOO_LARGE.into());
+        }
+        Ok(())
+    }
+}
+impl Slot {
+    fn target(&self) -> f32 {
+        if self.live.bypass.load(Relaxed) {
+            0.
+        } else {
+            1.
+        }
+    }
+    /// Move the controls part of the way to their live values.
+    fn steer(&mut self, share: f32) {
+        let mut changed = false;
+        for ((now, want), p) in self
+            .current
+            .iter_mut()
+            .zip(&self.live.values)
+            .zip(self.spec.params)
+        {
+            let want = f32::from_bits(want.load(Relaxed));
+            if *now == want || p.structural {
+                continue;
+            }
+            changed = true;
+            // Glide continuous controls so a moving knob does not click.
+            let gap = want - *now;
+            *now = if p.choices.is_empty() && share < 1. && gap.abs() > (p.max - p.min) * 1e-4 {
+                *now + gap * share
+            } else {
+                want
+            };
+        }
+        if changed {
+            self.process.set(&self.current);
+        }
+    }
+    fn run(&mut self, mut audio: &mut [Frame], keys: &[[Frame; TILE]]) {
+        let mut from = 0;
+        while !audio.is_empty() {
+            if self.clock == 0 {
+                self.steer(0.2);
+                self.clock = TICK;
+            }
+            let count = self.clock.min(audio.len());
+            let (part, rest) = audio.split_at_mut(count);
+            self.part(part, self.key.map(|k| &keys[k][from..from + count]));
+            self.clock -= count;
+            from += count;
+            audio = rest;
+        }
+    }
+    fn part(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) {
+        let held = &mut self.held[..audio.len()];
+        for (h, x) in held.iter_mut().zip(audio.iter()) {
+            *h = self.dry.step(*x);
+        }
+        let reduction = self.process.run(audio, key);
+        if !audio.iter().flatten().all(|x| x.is_finite()) {
+            // Overflow must not lodge in this or any later recursive state.
+            self.process.reset();
+            audio.copy_from_slice(held);
+        }
+        let target = self.target();
+        if self.blend == target {
+            if target == 0. {
+                audio.copy_from_slice(&self.held[..audio.len()]);
+            }
+        } else {
+            for (x, dry) in audio.iter_mut().zip(self.held.iter()) {
+                self.blend += (target - self.blend).clamp(-self.fade, self.fade);
+                for ch in 0..2 {
+                    x[ch] = dry[ch] + (x[ch] - dry[ch]) * self.blend;
+                }
+            }
+        }
+        if target > 0. && reduction < 0. {
+            let _ = self.live.reduction.fetch_update(Relaxed, Relaxed, |old| {
+                (reduction < f32::from_bits(old)).then(|| reduction.to_bits())
+            });
+        }
+    }
+}
