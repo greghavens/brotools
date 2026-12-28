@@ -265,10 +265,10 @@ impl Session {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
             }
-            // A placement of its own, here or on a send, replaces the balance.
+            // A strip that places each side has no balance as well.
             let sends = t.routing.sends.iter().filter_map(|s| s.pan);
-            let mut pans = t.pan.into_iter().chain(sends).peekable();
-            if pans.peek().is_some() && (t.balance != 0. || !pans.all(Pan::valid)) {
+            let mut pans = t.pan.into_iter().chain(sends);
+            if (t.pan.is_some() && t.balance != 0.) || !pans.all(Pan::valid) {
                 return Err(format!("invalid pan on {}", t.name).into());
             }
             if !automation::valid(&t.gain_points) {
