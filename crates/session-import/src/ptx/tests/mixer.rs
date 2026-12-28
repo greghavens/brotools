@@ -3,6 +3,8 @@ use super::*;
 use brotools_engine::{Pan, Track};
 use serde_json::json;
 
+mod drawn;
+
 const TAG: [u8; 4] = [0x2a, 0, 0, 0];
 
 fn id(n: u8) -> [u8; 8] {
