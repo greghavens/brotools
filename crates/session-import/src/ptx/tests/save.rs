@@ -1,0 +1,251 @@
+//! Edits that go back into the session they were made in.
+use super::*;
+use brotools_engine::{Clip, FadeShape, Fades, Track};
+use std::path::PathBuf;
+
+struct Desk {
+    raw: Vec<u8>,
+    dir: tempfile::TempDir,
+    now: Session,
+}
+impl Desk {
+    fn new(blocks: &[Vec<u8>]) -> Self {
+        let raw = document(blocks, 0xc5);
+        let dir = tempfile::tempdir().unwrap();
+        wav(&dir.path().join("Mono.wav"), 1, 96_000);
+        wav(&dir.path().join("Wide.wav"), 2, 48_000);
+        let song = dir.path().join("Song.ptx");
+        fs::write(&song, &raw).unwrap();
+        let (now, _) = super::super::open(&song, dir.path(), true, &Self::at(&dir)).unwrap();
+        Self { raw, dir, now }
+    }
+    fn at(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("Song.brotools")
+    }
+    fn track(&mut self, name: &str) -> &mut Track {
+        let mut tracks = self.now.tracks.iter_mut();
+        tracks.find(|t| t.name == name).unwrap()
+    }
+    fn save(&self) -> (Vec<u8>, Vec<String>) {
+        let project = Self::at(&self.dir);
+        super::super::save(&self.raw, self.dir.path(), true, &project, &self.now).unwrap()
+    }
+    /// Saves everything, has the separate reading confirm it, and opens it.
+    fn kept(&self) -> Vec<u8> {
+        let (saved, lost) = self.save();
+        assert_eq!(lost, Vec::<String>::new());
+        let song = self.dir.path().join("Again.ptx");
+        fs::write(&song, &saved).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let folder = out.path().join("New");
+        convert(&song, self.dir.path(), &folder).unwrap();
+        check::matches(&saved, &folder, self.dir.path());
+        saved
+    }
+}
+fn faded(clip: &mut Clip, fade_in: u64, fade_out: u64) {
+    clip.fades = Some(Fades {
+        in_shape: FadeShape::Linear,
+        out_shape: FadeShape::Linear,
+        first: clip.offset,
+        end: clip.offset + clip.frames,
+        fade_in,
+        fade_out,
+    });
+}
+fn clips(raw: &[u8]) -> usize {
+    Document::decode(raw).unwrap().clips.len()
+}
+
+#[test]
+fn moved_clips_keep_their_records() {
+    let mut desk = Desk::new(&sample());
+    // A crossfade moves with both of its clips.
+    let joined = &mut desk.track("Mono").clips[..2];
+    joined.iter_mut().for_each(|c| c.start += 5);
+    // Musical tracks take the position that lands on the same sample.
+    for side in ["Wide · L", "Wide · R"] {
+        desk.track(side).clips[0].start = 72_001;
+    }
+    let saved = desk.kept();
+    assert_eq!(clips(&saved), clips(&desk.raw));
+    // Snapped to a beat, the beat itself is written.
+    for side in ["Wide · L", "Wide · R"] {
+        desk.track(side).clips[0].start = 72_000;
+    }
+    let doc = Document::decode(&desk.kept()).unwrap();
+    let at = doc.playlists[1].events[0].at;
+    let beat = super::super::document::Position::Ticks(3 * BEAT as i64);
+    assert_eq!(at, beat);
+}
+
+#[test]
+fn trims_splits_mutes_copies_and_deletions_are_saved() {
+    let mut desk = Desk::new(&sample());
+    let track = desk.track("Mono");
+    let last = track.clips.len() - 1;
+    let mut copy = track.clips[last].clone();
+    copy.start += 20_000;
+    let split = &mut track.clips[last];
+    split.muted = false;
+    split.frames = 4_000;
+    let mut rest = copy.clone();
+    rest.start = split.start + 4_000;
+    rest.offset += 4_000;
+    rest.frames -= 4_000;
+    track.clips.extend([rest, copy]);
+    let saved = desk.kept();
+    assert_eq!(clips(&saved), clips(&desk.raw) + 2);
+    // Names stay unique, and so do identities.
+    let doc = Document::decode(&saved).unwrap();
+    let names = doc.clips.iter().map(|c| &c.name).collect::<Vec<_>>();
+    assert!(names.contains(&&"b-01".to_string()) && names.contains(&&"b-02".to_string()));
+
+    desk.track("Mono").clips.clear();
+    desk.kept();
+}
+
+#[test]
+fn new_fades_and_crossfades_are_saved() {
+    let mut desk = Desk::new(&sample());
+    let track = desk.track("Mono");
+    let mut one = track.clips[0].clone();
+    (one.start, one.offset, one.frames) = (0, 0, 20_000);
+    let mut two = one.clone();
+    (two.start, two.offset) = (18_999, 40_000);
+    let mut three = one.clone();
+    (three.start, three.offset) = (50_000, 1_000);
+    faded(&mut one, 300, 1_001);
+    faded(&mut two, 1_001, 70);
+    track.clips = vec![three, two, one];
+    let saved = desk.kept();
+    let fades = Document::decode(&saved).unwrap().fades.len();
+    assert_eq!(fades, 3 + 4);
+
+    // Only the clips that were joined to a removed one change with it.
+    let track = desk.track("Mono");
+    track.clips.remove(1);
+    track.clips[1].fades = None;
+    desk.kept();
+}
+
+#[test]
+fn a_split_leaves_the_fades_at_the_outer_ends() {
+    let mut desk = Desk::new(&sample());
+    let track = desk.track("Mono");
+    track.clips.truncate(1);
+    let clip = &mut track.clips[0];
+    faded(clip, 480, 600);
+    let half = clip.frames / 2;
+    let mut rest = clip.clone();
+    clip.frames = half;
+    rest.start += half;
+    rest.offset += half;
+    rest.frames -= half;
+    track.clips.push(rest);
+    desk.kept();
+}
+
+#[test]
+fn clips_the_format_cannot_express_leave_their_track_alone() {
+    let edits: [fn(&mut Vec<Clip>); 5] = [
+        |c| c[0].gain = 0.5,
+        |c| c[0].fades.as_mut().unwrap().in_shape = FadeShape::EqualPower,
+        // Neither clip would be heard the way it sounds here.
+        |c| c[0].start = c[1].start + 100,
+        // Halfway into a ramp.
+        |c| {
+            c[0].start += 100;
+            c[0].offset += 100;
+            c[0].frames -= 100;
+        },
+        |c| c[0].media = "Elsewhere.wav".into(),
+    ];
+    for edit in edits {
+        let mut desk = Desk::new(&sample());
+        edit(&mut desk.track("Mono").clips);
+        desk.track("Wide · L").clips[0].start += 10;
+        desk.track("Wide · R").clips[0].start += 10;
+        let (saved, lost) = desk.save();
+        assert_eq!(lost, ["Mono: clips"]);
+        let (a, b) = (Document::decode(&desk.raw), Document::decode(&saved));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(
+            (a.clips.len(), a.fades.len()),
+            (b.clips.len(), b.fades.len())
+        );
+        assert!(a.playlists[1].events[0].at != b.playlists[1].events[0].at);
+    }
+}
+
+#[test]
+fn tracks_are_recognized_after_renaming_removing_and_copying() {
+    let mut desk = Desk::new(&sample());
+    // The next track takes over both the place and the name of a removed one.
+    desk.now.tracks.remove(0);
+    desk.now.tracks[0].name = "Mono".into();
+    desk.now.tracks[0].clips[0].start += 10;
+    let (_, lost) = desk.save();
+    assert!(lost.contains(&"Mono: name".to_string()), "{lost:?}");
+    assert!(
+        lost.contains(&"Mono: removed track".to_string()),
+        "{lost:?}"
+    );
+    // Both copies claim to be the original, so neither gets its place.
+    let mut desk = Desk::new(&sample());
+    let mut twin = desk.track("Mono").clone();
+    twin.name = "Twin".into();
+    twin.clips.clear();
+    desk.now.tracks.push(twin);
+    desk.track("Mono").clips.pop();
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Mono: clips", "Twin: new track"]);
+    // A new track does not hide what else is missing.
+    desk.now.sample_rate = 44_100;
+    let (_, lost) = desk.save();
+    assert_eq!(lost, ["Sample rate", "Mono: clips", "Twin: new track"]);
+}
+
+/// Moves a clip on every track of a real session, and cuts another in two.
+pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let doc = Document::decode(raw).unwrap();
+    let opened = super::super::assemble(&doc, audio, true, super::super::Place::Keep(&project));
+    let mut now = opened.unwrap().session;
+    now.bind_media(&project).unwrap();
+    let (mut moved, mut cut) = (0, 0);
+    for track in now.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
+        let end = track
+            .clips
+            .iter()
+            .map(|c| c.start + c.frames)
+            .max()
+            .unwrap();
+        let mut again = track.clips[0].clone();
+        again.fades = None;
+        again.start = end + 48_000;
+        track.clips.push(again.clone());
+        moved += 1;
+        if again.frames > 1_000 {
+            again.start = end + 96_000 + again.frames;
+            again.frames = 500;
+            again.offset += 250;
+            faded(&mut again, 100, 50);
+            track.clips.push(again);
+            cut += 1;
+        }
+    }
+    let (bytes, lost) = super::super::save(raw, audio, true, &project, &now).unwrap();
+    println!(
+        "{moved} clips copied, {cut} cut, {} differences",
+        lost.len()
+    );
+    lost.iter().take(12).for_each(|l| println!("  {l}"));
+    let out = tempfile::tempdir().unwrap();
+    let again = out.path().join("Again.ptx");
+    fs::write(&again, &bytes).unwrap();
+    let folder = out.path().join("New");
+    convert(&again, audio, &folder).unwrap();
+    check::matches(&bytes, &folder, audio);
+}
