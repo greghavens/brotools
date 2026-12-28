@@ -1,5 +1,5 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
-use crate::{Names, Pair, Port, Ports, identity::Identity, wire::messages};
+use crate::{Names, Pair, Port, Ports, identity::Identity, raw, usb, wire::messages};
 use midir::{
     Ignore, MidiIO, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput,
     MidiOutputConnection, MidiOutputPort,
@@ -16,7 +16,8 @@ const WAITING: usize = 2048;
 const REUSED: bool = cfg!(target_os = "linux");
 const CLIENT: &str = "Bro Tools surface";
 
-/// The MIDI ports of this computer.
+/// The MIDI ports of this computer, and those of Digidesign units that it can
+/// reach without a MIDI driver. These have the same name for both directions.
 #[derive(Default)]
 pub struct Midi {
     /// Inputs and outputs. Open ports keep watch on them.
@@ -66,19 +67,36 @@ fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> (Vec<(String, String)>
 
 impl Ports for Midi {
     fn expect(&mut self, pairs: &[Pair]) {
+        let system = |name: &&str| !direct(name);
         *lock(&self.known) = (
-            Identity::new(pairs.iter().map(|p| &*p.input), REUSED),
-            Identity::new(pairs.iter().map(|p| &*p.output), REUSED),
+            Identity::new(pairs.iter().map(|p| &*p.input).filter(system), REUSED),
+            Identity::new(pairs.iter().map(|p| &*p.output).filter(system), REUSED),
         );
     }
     fn names(&mut self) -> Result<Names, String> {
         let known = lock(&self.known);
-        Ok(Names {
+        let mut names = Names {
             inputs: known.0.names(&list(&input()?, MidiInputPort::id).0),
             outputs: known.1.names(&list(&output()?, MidiOutputPort::id).0),
-        })
+        };
+        for name in raw::names().into_iter().chain(usb::names()) {
+            names.inputs.push(name.clone());
+            names.outputs.push(name);
+        }
+        Ok(names)
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
+        if direct(&pair.input) || direct(&pair.output) {
+            if pair.input != pair.output {
+                return Err("a direct port is needed for both directions".into());
+            }
+            let open = if raw::owns(&pair.input) {
+                raw::open
+            } else {
+                usb::open
+            };
+            return open(&pair.input);
+        }
         let (from, to) = (input()?, output()?);
         let (sources, sinks) = (
             list(&from, MidiInputPort::id),
@@ -104,6 +122,10 @@ impl Ports for Midi {
             known: self.known.clone(),
         }))
     }
+}
+
+fn direct(name: &str) -> bool {
+    raw::owns(name) || usb::owns(name)
 }
 
 fn lock<T>(known: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -139,7 +161,9 @@ impl Port for Open {
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         for message in messages(bytes) {
-            self.output.send(message).map_err(|e| e.to_string())?;
+            for part in parts(message) {
+                self.output.send(&part).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -159,9 +183,40 @@ impl Port for Open {
     }
 }
 
+/// Only a Mac takes several notes or controllers behind one status byte.
+fn parts(message: &[u8]) -> Vec<Vec<u8>> {
+    match message {
+        [status @ 0x80..=0xbf, rest @ ..] if !cfg!(target_os = "macos") => {
+            let part = |data: &[u8]| [&[*status], data].concat();
+            rest.chunks(2).map(part).collect()
+        }
+        _ => vec![message.to_vec()],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn running_status_is_spelled_out_where_the_system_needs_it() {
+        let fader = [0xb0, 1, 2, 0x21, 3];
+        if cfg!(target_os = "macos") {
+            assert_eq!(parts(&fader), [fader]);
+        } else {
+            assert_eq!(parts(&fader), [[0xb0, 1, 2], [0xb0, 0x21, 3]]);
+        }
+        assert_eq!(parts(&[0xd0, 1]), [[0xd0, 1]]);
+        assert_eq!(parts(&[0xf0, 1, 2, 3, 0xf7]), [[0xf0, 1, 2, 3, 0xf7]]);
+    }
+    #[test]
+    fn direct_ports_serve_both_directions_or_none() {
+        let pair = Pair {
+            input: "Command|8 (direct USB 1-2)".into(),
+            output: "Command|8 MIDI 1".into(),
+        };
+        let error = Midi::default().open(&pair).err().unwrap();
+        assert!(error.contains("both directions"), "{error}");
+    }
     #[test]
     fn port_names_do_not_depend_on_the_order_of_plugging_in() {
         let name = stable("X-Touch:X-Touch MIDI 1 24:0");
