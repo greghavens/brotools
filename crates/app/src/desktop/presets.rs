@@ -29,21 +29,25 @@ const DEEPEST: usize = 4;
 /// Which file was read and what it held, to notice another in its place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Stamp {
-    /// Drive and number of the file, where the system tells.
     file: (u64, u64),
     made: Option<SystemTime>,
     changed: SystemTime,
     content: u64,
 }
+/// Drive and number of an open file.
+#[cfg(unix)]
+fn number(file: &fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let about = file.metadata()?;
+    Ok((about.dev(), about.ino()))
+}
+#[cfg(windows)]
+fn number(file: &fs::File) -> std::io::Result<(u64, u64)> {
+    let about = winapi_util::file::information(file)?;
+    Ok((about.volume_serial_number(), about.file_index()))
+}
 impl Stamp {
-    fn new(about: &fs::Metadata, bytes: &[u8]) -> Result<Self> {
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::MetadataExt;
-            (about.dev(), about.ino())
-        };
-        #[cfg(not(unix))]
-        let file = (0, 0);
+    fn new(file: (u64, u64), about: &fs::Metadata, bytes: &[u8]) -> Result<Self> {
         let mut hash = std::hash::DefaultHasher::new();
         bytes.hash(&mut hash);
         Ok(Self {
@@ -188,7 +192,7 @@ fn values(read: &Value) -> Option<Params> {
 pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
     let mut bytes = Vec::new();
     let file = fs::File::open(path)?;
-    let about = file.metadata()?;
+    let (about, number) = (file.metadata()?, number(&file)?);
     file.take(LARGEST + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > LARGEST {
         return Err("this is not a settings file".into());
@@ -212,7 +216,7 @@ pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
             .into(),
         folder: String::new(),
         home: None,
-        stamp: Some(Stamp::new(&about, &bytes)?),
+        stamp: Some(Stamp::new(number, &about, &bytes)?),
         params: tidy(s, &params)?,
         locked: all["locked"] == true,
     })
