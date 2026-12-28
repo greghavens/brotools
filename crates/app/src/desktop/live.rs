@@ -11,8 +11,16 @@ pub(super) const BUSY: &str = "stop recording first";
 /// The picture of a running take holds this many columns a second.
 const COLUMNS: u32 = 20;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Mode {
+    #[default]
+    Normal,
+    /// Pass after pass over the selection until stopped.
+    Loop,
+}
 #[derive(Default)]
 pub(super) struct Tape {
+    pub mode: Mode,
     /// The next Play records.
     pub ready: bool,
     pub live: Option<Live>,
@@ -42,6 +50,9 @@ pub(super) struct Live {
     /// Length of the session before the take.
     end: u64,
     stopping: Option<Instant>,
+    /// Nothing of the take is wanted.
+    cancelled: bool,
+    pass: u32,
     written: Option<thread::JoinHandle<Written>>,
 }
 impl Live {
@@ -52,10 +63,24 @@ impl Live {
             self.ctrl.command.store(PAUSE, SeqCst);
         }
     }
+    /// Stops and gives up the audio. Too late once the files are finished.
+    pub fn cancel(&mut self) {
+        if self.take.is_some() {
+            self.cancelled = true;
+            self.stop();
+        }
+    }
     /// Takes in what was captured since the last call.
     fn follow(&mut self, meters: &mut mix::Meters, doc: &Session, solo: &solo::Solo) {
         let Some(take) = &self.take else { return };
-        self.at = take.pass_position().0;
+        let (at, pass) = take.pass_position();
+        self.at = at;
+        let pass = pass.map_or(1, |p| p.0);
+        if pass != self.pass {
+            // Each pass draws over the last one.
+            self.pass = pass;
+            self.lanes.iter_mut().for_each(|l| l.loud.clear());
+        }
         let column = (self.at - self.start) * u64::from(COLUMNS) / u64::from(self.rate);
         for (n, lane) in self.lanes.iter_mut().enumerate() {
             let Some(track) = doc.tracks.get(lane.track) else {
@@ -198,6 +223,35 @@ fn whole(doc: &Session, new: &New) -> Vec<bool> {
     let whole = |(t, own): &(usize, Vec<Clip>)| doc.linked([*t]).into_iter().all(|i| has(i, own));
     new.iter().map(whole).collect()
 }
+/// Leave only the latest pass of `length` frames to be placed, and return the
+/// earlier ones. A last pass that ended before its middle is given up, unless
+/// it is all there is.
+fn split(new: &mut New, length: u64) -> Vec<Vec<(usize, Vec<Clip>)>> {
+    let mut earlier = Vec::new();
+    for (track, clips) in new {
+        if clips.len() > 1 && clips.last().is_some_and(|c| c.frames < length.div_ceil(2)) {
+            clips.pop();
+        }
+        let latest = clips.split_off(clips.len().saturating_sub(1));
+        for (n, clip) in std::mem::replace(clips, latest).into_iter().enumerate() {
+            earlier.resize_with(earlier.len().max(n + 1), Vec::new);
+            earlier[n].push((*track, vec![clip]));
+        }
+    }
+    earlier
+}
+/// Every earlier pass becomes an alternate of its track.
+fn shelve(doc: &mut Session, earlier: &[Vec<(usize, Vec<Clip>)>]) -> Result<()> {
+    for pass in earlier {
+        for (track, _) in pass {
+            // One call adds both sides of a pair.
+            if doc.linked([*track]).first() == Some(track) {
+                doc.add_take(*track, pass)?;
+            }
+        }
+    }
+    Ok(())
+}
 /// Put the new clips in, in place of what they cover.
 fn lay(doc: &mut Session, new: &New) -> Result<()> {
     let span = |c: &Clip| c.start..c.start.saturating_add(c.frames);
@@ -231,6 +285,11 @@ fn lay(doc: &mut Session, new: &New) -> Result<()> {
         doc.tracks[track].clips.push(clip);
     }
     Ok(())
+}
+/// The key that gives up a running take.
+pub(super) fn cancel_key(i: &mut egui::InputState) -> bool {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Period))
 }
 /// The keys that record at once, and stop a running take.
 pub(super) fn record_key(i: &mut egui::InputState) -> bool {
@@ -295,21 +354,32 @@ impl Studio {
         let range = self.span.as_ref().map(tools::Span::range);
         let range = range.filter(|r| !r.is_empty());
         let start = range.as_ref().map_or(self.cursor, |r| r.start);
-        let passes = range.map(|r| Passes {
-            frames: r.end - r.start,
-            count: 1,
-        });
+        let looped = self.tape.mode == Mode::Loop;
+        let second = u64::from(doc.sample_rate);
+        if looped && range.as_ref().is_none_or(|r| r.end - r.start < second) {
+            return Err("select at least one second to loop record".into());
+        }
         let armed = self.armed(&doc)?;
+        let wide = armed.iter().any(|a| matches!(a.inputs, Inputs::Stereo(..)));
+        let passes = range.clone().map(|r| match (looped, r.end - r.start) {
+            (true, frames) => Passes::endless(frames, 1 + u16::from(wide), 60 * second),
+            (false, frames) => Passes { frames, count: 1 },
+        });
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
         let end = passes.map_or(u64::MAX, |p| start + p.frames);
-        let rest = backing(&doc, &tracks, start..end)?;
+        let mut rest = backing(&doc, &tracks, start..end)?;
+        if looped {
+            // The loop may reach past the last clip.
+            rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
+        }
         self.end_playback("Stopped");
         self.retiring = None;
         self.ears.close();
         let mut also = hear::all(&doc);
         also.retain(|l| !tracks.contains(&l.track));
-        let player = self.player(&rest)?;
+        let mut player = self.player(&rest)?;
+        player.set_loop(range.filter(|_| looped))?;
         let (take, playback, ctrl) = open((&armed, &also), player, start, passes)?;
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
@@ -326,6 +396,8 @@ impl Studio {
             rate: doc.sample_rate,
             end: self.end,
             stopping: None,
+            cancelled: false,
+            pass: 1,
             written: None,
         });
         self.playback = playback;
@@ -392,7 +464,9 @@ impl Studio {
         let typing = ctx.wants_keyboard_input();
         let space =
             |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-        if ctx.input_mut(|i| record_key(i) || (!typing && space(i))) {
+        if ctx.input_mut(cancel_key) {
+            live.cancel();
+        } else if ctx.input_mut(|i| record_key(i) || (!typing && space(i))) {
             live.stop();
         }
     }
@@ -421,11 +495,17 @@ impl Studio {
             .take
             .as_ref()
             .is_some_and(|t| t.failed() || t.reached_out() || live.stopping.is_some_and(overdue));
+        let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
             live.stop();
             self.transport_status = "Finishing the take".into();
             let project = self.path.clone();
+            let cancelled = live.cancelled;
             live.written = Some(thread::spawn(move || {
+                if cancelled {
+                    let left = take.cancel().into_iter().map(|e| (0, e));
+                    return (vec![], left.collect());
+                }
                 let done = take.finish();
                 let place = |take: TrackTake| {
                     let clips = clips(&take, &project).map_err(|e| e.to_string());
@@ -436,11 +516,19 @@ impl Studio {
         }
         if live.written.as_ref().is_some_and(|w| w.is_finished()) {
             let live = self.tape.live.take();
+            let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
             if let Some(written) = live.and_then(|l| {
                 self.end = l.end;
                 l.written
             }) {
                 self.status = match written.join() {
+                    Ok((_, left)) if cancelled.is_some() => match left.is_empty() {
+                        true => "Recording canceled".into(),
+                        false => {
+                            let left = left.into_iter().map(|e| e.1).collect::<Vec<_>>();
+                            format!("Error · recording canceled · {}", left.join(" · "))
+                        }
+                    },
                     Ok(written) => self.place_live(written),
                     Err(_) => {
                         "Error · the take could not be finished. Its audio is in Audio Files".into()
@@ -448,7 +536,7 @@ impl Studio {
                 };
             }
             self.end_playback("Stopped");
-            self.cursor = self.cursor.min(self.end);
+            self.cursor = cancelled.unwrap_or(self.cursor).min(self.end);
         }
     }
     /// Says what became of the take. No audio is given up here.
@@ -481,7 +569,10 @@ impl Studio {
             if !new.is_empty() {
                 self.commit_pending_mix();
                 let mut next = before.clone();
+                let whole = kept.first().and_then(|t| t.passes).map_or(0, |p| p.frames);
+                let earlier = split(&mut new, whole);
                 let placed = lay(&mut next, &new)
+                    .and_then(|()| shelve(&mut next, &earlier))
                     .and_then(|()| self.refresh(next, self.path.clone(), self.pool.clone()));
                 match placed {
                     Ok(()) => self.history.record(before),
