@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy)]
 pub(super) enum Origin {
     Strip,
-    /// Numbered by playlist rather than by strip.
+    /// Numbered by channel of the track list. Tracks can share a playlist.
     Audio,
     Midi,
     /// The inserts of a master fader.
@@ -63,8 +63,10 @@ fn tenths(gain: f32) -> Option<i32> {
     if gain == 0. {
         return Some(SILENT);
     }
-    let at = (200. * f64::from(gain).log10()).round();
-    (at >= f64::from(SILENT) && at <= f64::from(LOUDEST)).then_some(at as i32)
+    // Single precision puts the loudest level a hair above itself.
+    let exact = 200. * f64::from(gain).log10();
+    let at = exact.round();
+    (at > f64::from(SILENT) && exact <= f64::from(LOUDEST) + 0.001).then_some(at as i32)
 }
 fn hundredths(at: f32) -> i32 {
     (at * 100.).round() as i32
@@ -224,12 +226,17 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out
 }
 fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+    // A file can be swapped for another recording under the same name.
+    let source = |a: &Clip, b: &Clip| {
+        let known = a.sha256.is_none() || a.sha256 == b.sha256;
+        a.media == b.media && known
+    };
     a == b
         || a.len() == b.len()
             && heard(a)
                 .iter()
                 .zip(heard(b))
-                .all(|(a, b)| a.3 == b.3 || a.3.media == b.3.media && a.2.is_some() && a.2 == b.2)
+                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
 }
 
 /// Edits that a reopened session does not show, one per line.
