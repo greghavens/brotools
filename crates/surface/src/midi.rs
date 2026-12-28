@@ -12,6 +12,8 @@ use std::sync::{
 
 /// Messages held between two polls. A unit cannot send this many in a second.
 const WAITING: usize = 2048;
+/// ALSA numbers its clients, and the next device gets a number that is free.
+const REUSED: bool = cfg!(target_os = "linux");
 const CLIENT: &str = "Bro Tools surface";
 
 /// The MIDI ports of this computer.
@@ -65,8 +67,8 @@ fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> (Vec<(String, String)>
 impl Ports for Midi {
     fn expect(&mut self, pairs: &[Pair]) {
         *lock(&self.known) = (
-            Identity::new(pairs.iter().map(|p| &*p.input)),
-            Identity::new(pairs.iter().map(|p| &*p.output)),
+            Identity::new(pairs.iter().map(|p| &*p.input), REUSED),
+            Identity::new(pairs.iter().map(|p| &*p.output), REUSED),
         );
     }
     fn names(&mut self) -> Result<Names, String> {
