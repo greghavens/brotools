@@ -375,9 +375,14 @@ mod tests {
         }
         /// Where a moment of a track is, `down` being a part of its height.
         fn at(&self, second: f32, track: usize, down: f32) -> Pos2 {
-            let width = Self::WIDTH - HEADER - 18.;
-            let top = 32. + 3. + track as f32 * (ROW + 3.);
-            pos2(HEADER + second * width, top + 3. + down * (ROW - 6.))
+            let show = tracks::Show::default();
+            let head = show.header();
+            let width = Self::WIDTH - head - GUTTER;
+            let top = show.rulers() + track as f32 * tracks::MEDIUM;
+            pos2(
+                head + second * width,
+                top + 1. + down * (tracks::MEDIUM - 2.),
+            )
         }
         fn drag(&mut self, from: Pos2, to: Pos2) {
             let button = |pos, pressed| egui::Event::PointerButton {
