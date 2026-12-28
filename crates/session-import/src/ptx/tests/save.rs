@@ -249,3 +249,110 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     convert(&again, audio, &folder).unwrap();
     check::matches(&bytes, &folder, audio);
 }
+
+#[test]
+fn tracks_that_share_a_playlist_stay_apart() {
+    let mut blocks = sample();
+    blocks[4] = list(0x1015, &[track("One", &[0]), track("Two", &[0])]);
+    let mut desk = Desk::new(&blocks);
+    assert_ne!(desk.now.tracks[0].origin, desk.now.tracks[1].origin);
+    // The playlist has two users, so an edit for one of them cannot go in.
+    desk.track("Two").clips.pop();
+    let (saved, lost) = desk.save();
+    assert_eq!((saved, lost), (desk.raw.clone(), vec!["Two: clips".into()]));
+    desk.now.tracks.remove(0);
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Two: clips", "One: removed track"]);
+}
+
+#[test]
+fn another_recording_under_the_same_name_is_noticed() {
+    let mut desk = Desk::new(&sample());
+    let path = desk.dir.path().join("Mono.wav");
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Mono: clips"]);
+    desk.track("Mono").clips[0].start += 7;
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Mono: clips"]);
+}
+
+#[test]
+fn a_session_without_a_fade_list_still_takes_the_other_edits() {
+    let mut blocks = sample();
+    blocks[3] = list(
+        0x1054,
+        &[
+            playlist(0x1052, 0x1050, "Mono", &[At(0, 0, PLAIN)]),
+            playlist(0x1052, 0x1050, "Wide", &[At(2, 0, PLAIN)]),
+            playlist(0x1052, 0x1050, "Wide", &[At(3, 0, PLAIN)]),
+        ],
+    );
+    blocks.remove(2);
+    let mut desk = Desk::new(&blocks);
+    faded(&mut desk.track("Mono").clips[0], 100, 100);
+    for side in ["Wide · L", "Wide · R"] {
+        desk.track(side).clips[0].start = 500;
+    }
+    let (saved, lost) = desk.save();
+    assert_eq!(lost, ["Mono: clips"]);
+    let doc = Document::decode(&saved).unwrap();
+    let at = doc.playlists[1].events[0].at;
+    assert_eq!(at, super::super::document::Position::Samples(500));
+}
+
+#[test]
+fn a_fade_without_a_clip_does_not_take_hold_of_a_moved_one() {
+    let mut blocks = sample();
+    blocks[3] = list(
+        0x1054,
+        &[
+            playlist(
+                0x1052,
+                0x1050,
+                "Mono",
+                &[At(0, 0, PLAIN), At(0, 48_000, FADE)],
+            ),
+            playlist(0x1052, 0x1050, "Wide", &[At(2, 0, PLAIN)]),
+            playlist(0x1052, 0x1050, "Wide", &[At(3, 0, PLAIN)]),
+        ],
+    );
+    let mut desk = Desk::new(&blocks);
+    assert!(desk.track("Mono").clips[0].fades.is_none());
+    for start in [48_000, 48_002] {
+        desk.track("Mono").clips[0].start = start;
+        let (saved, lost) = desk.save();
+        assert_eq!(saved, desk.raw);
+        assert_eq!(lost, ["Mono: clips"]);
+    }
+    desk.track("Mono").clips[0].start = 48_003;
+    let (saved, lost) = desk.save();
+    assert_ne!(saved, desk.raw);
+    assert_eq!(lost, Vec::<String>::new());
+}
+
+#[test]
+fn long_playlists_are_saved_quickly() {
+    const CLIPS: u32 = 60_000;
+    let events = (0..CLIPS)
+        .map(|n| At(n % 2, u64::from(n) * 30_000, PLAIN))
+        .collect::<Vec<_>>();
+    let mut blocks = sample();
+    blocks[3] = list(0x1054, &[playlist(0x1052, 0x1050, "Mono", &events)]);
+    blocks[4] = list(0x1015, &[track("Mono", &[0])]);
+    let mut desk = Desk::new(&blocks);
+    let began = std::time::Instant::now();
+    desk.track("Mono").clips.last_mut().unwrap().muted = true;
+    assert_eq!(desk.save().1, Vec::<String>::new());
+    // Shuffling the first clip moves all the others.
+    let track = desk.track("Mono");
+    track.clips.iter_mut().for_each(|c| c.start += 10);
+    assert_eq!(desk.save().1, Vec::<String>::new());
+    let spent = began.elapsed();
+    assert!(spent.as_secs() < 60, "{spent:?}");
+}
