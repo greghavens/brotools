@@ -295,6 +295,8 @@ fn listed_sessions_match_a_separate_reading() {
         assert!(rewritten(&raw) == raw, "{song} changed");
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
+        markers_survive_saving(Path::new(song), Path::new(audio), &raw);
+        names_survive_saving(Path::new(song), Path::new(audio), &raw);
         automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
         original::survives_in_place(Path::new(song), Path::new(audio), &raw);
@@ -362,6 +364,67 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     println!("{moved} strips saved, {} differences", lost.len());
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     assert_eq!(bytes.len(), raw.len());
+}
+/// Moves and renames every marker, and adds one.
+fn markers_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let (mut now, _) = super::open(raw, audio, true, &project).unwrap();
+    let Some(last) = now.locations.last().cloned() else {
+        return;
+    };
+    for place in &mut now.locations {
+        place.start += 12_345;
+        place.name.push('+');
+    }
+    now.locations.push(brotools_engine::Location {
+        number: 999,
+        start: last.start + 48_000,
+        ..last
+    });
+    let (bytes, lost) = saved(raw, audio, &project, &now);
+    println!("{} markers changed", now.locations.len());
+    assert_eq!(lost, Vec::<String>::new());
+    let out = tempfile::tempdir().unwrap();
+    let again = out.path().join("Again.ptx");
+    fs::write(&again, &bytes).unwrap();
+    let folder = out.path().join("New");
+    convert(&again, audio, &folder).unwrap();
+    check::matches(&bytes, &folder, audio);
+}
+/// Gives every track a new name, longer or shorter than the one it had.
+fn names_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let doc = Document::decode(raw).unwrap();
+    let opened = super::assemble(&doc, audio, true, super::Place::Keep(&project)).unwrap();
+    let mut now = opened.session;
+    now.bind_media(&project).unwrap();
+    now.join_sides();
+    let homes = opened.homes.iter().map(|h| h.origin).collect::<Vec<_>>();
+    let mut names = std::collections::HashMap::new();
+    for (n, t) in now.tracks.iter_mut().enumerate() {
+        if t.origin.is_some_and(|o| homes.contains(&o)) {
+            let new = format!("{n}{}", "é".repeat(n % 40));
+            names.insert(std::mem::replace(&mut t.name, new.clone()), new);
+        }
+    }
+    for t in &mut now.tracks {
+        let sends = t.routing.sends.iter_mut().map(|s| &mut s.bus);
+        let keys = t.inserts.iter_mut().filter_map(|i| i.key.as_mut());
+        for to in t.routing.output.iter_mut().chain(sends).chain(keys) {
+            if let Some(new) = names.get(to) {
+                to.clone_from(new);
+            }
+        }
+    }
+    let (bytes, lost) = saved(raw, audio, &project, &now);
+    println!("{} tracks renamed", names.len());
+    assert_eq!(lost, Vec::<String>::new());
+    let out = tempfile::tempdir().unwrap();
+    let again = out.path().join("Again.ptx");
+    fs::write(&again, &bytes).unwrap();
+    let folder = out.path().join("New");
+    convert(&again, audio, &folder).unwrap();
+    check::matches(&bytes, &folder, audio);
 }
 /// Draws on every strip that rests, and lowers one point of those that move.
 fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
