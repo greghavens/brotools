@@ -1,0 +1,721 @@
+//! Measured behavior of inserts through the public session API.
+use brotools_engine::{
+    Result, Session,
+    plugins::{CATALOG, Identity, Insert, for_identity, spec},
+};
+use std::{f64::consts::TAU, path::Path};
+
+type Frame = [f32; 2];
+const RATE: u32 = 48_000;
+
+fn wav(path: &Path, samples: impl Iterator<Item = f32>) -> Result<()> {
+    let mut w = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )?;
+    for x in samples {
+        w.write_sample(x)?;
+    }
+    w.finalize()?;
+    Ok(())
+}
+fn sine(hz: f32, level: f32) -> impl Iterator<Item = f32> {
+    (0..RATE).map(move |n| {
+        // Double precision, or phase rounding would hide steep filter slopes.
+        let phase = TAU * f64::from(hz) * f64::from(n) / f64::from(RATE);
+        level * phase.sin() as f32
+    })
+}
+/// Tracks named by file, plus the project path.
+fn session(dir: &Path, files: Vec<(&str, Vec<f32>)>) -> Result<(std::path::PathBuf, Session)> {
+    let project = dir.join("mix.json");
+    let mut paths = vec![];
+    for (name, data) in files {
+        let path = dir.join(format!("{name}.wav"));
+        wav(&path, data.into_iter())?;
+        paths.push(path);
+    }
+    let doc = Session::stems(&project, &paths)?;
+    Ok((project, doc))
+}
+fn with(plugin: &str, values: &[(&str, f32)]) -> Insert {
+    let spec = spec(plugin).unwrap();
+    let mut insert = Insert::new(plugin);
+    for (id, value) in values {
+        let p = spec.params.iter().find(|p| p.id == *id).unwrap();
+        insert.set(p, *value);
+        assert_eq!(insert.value(p), *value, "{plugin} {id} outside its range");
+    }
+    insert
+}
+fn play(doc: &Session, project: &Path, frames: usize, block: usize) -> Result<Vec<Frame>> {
+    let mut p = doc.prepare(project)?;
+    let mut out = vec![[0.; 2]; frames];
+    p.play();
+    for part in out.chunks_mut(block) {
+        p.render(part);
+    }
+    Ok(out)
+}
+/// Level of the second half in dB relative to a full-scale sine.
+fn level(out: &[Frame]) -> f32 {
+    let tail = &out[out.len() / 2..];
+    let power = tail.iter().map(|f| f[0] * f[0]).sum::<f32>() / tail.len() as f32;
+    10. * (power * 2.).max(1e-20).log10()
+}
+fn response(insert: Insert, hz: f32, input: f32) -> Result<f32> {
+    let dir = tempfile::tempdir()?;
+    let amp = 10f32.powf(input / 20.);
+    let (path, mut doc) = session(dir.path(), vec![("T", sine(hz, amp).collect())])?;
+    doc.tracks[0].inserts = vec![insert];
+    Ok(level(&play(&doc, &path, RATE as usize, 512)?))
+}
+#[track_caller]
+fn near(got: f32, want: f32, tolerance: f32) {
+    assert!((got - want).abs() <= tolerance, "{got} is not near {want}");
+}
+
+#[test]
+fn equalizer_and_trim_levels() -> Result<()> {
+    let peak = || with("eq1", &[("type", 4.), ("gain", 12.)]);
+    near(response(peak(), 1000., -20.)?, -8., 0.05);
+    near(response(peak(), 50., -20.)?, -20., 0.1);
+    let cut = with("eq1", &[("type", 0.), ("freq", 1000.), ("slope", 3.)]);
+    near(response(cut.clone(), 1000., -6.)?, -9.01, 0.1);
+    near(response(cut, 250., -6.)?, -54.2, 0.4);
+    for (slope, down) in [(0., 6.), (1., 12.), (2., 18.), (3., 24.)] {
+        let low = with("eq1", &[("type", 5.), ("freq", 100.), ("slope", slope)]);
+        let step = response(low.clone(), 800., 0.)? - response(low, 1600., 0.)?;
+        near(step, down, 0.4);
+    }
+    let shelf = with("eq7", &[("lf_gain", 6.), ("hf_gain", -6.)]);
+    near(response(shelf.clone(), 20., -20.)?, -14., 0.3);
+    near(response(shelf, 18_000., -20.)?, -26., 0.3);
+    near(
+        response(with("trim", &[("gain", -6.)]), 440., 0.)?,
+        -6.,
+        0.02,
+    );
+    // The narrow range stops at six decibels.
+    near(
+        response(with("trim", &[("gain", 12.)]), 440., -20.)?,
+        -14.,
+        0.02,
+    );
+    Ok(())
+}
+
+#[test]
+fn dynamics_follow_their_static_curves() -> Result<()> {
+    let slow = [("threshold", -24.), ("ratio", 4.), ("release", 4000.)];
+    near(response(with("comp", &slow), 1000., -4.)?, -19., 0.6);
+    near(response(with("comp", &slow), 1000., -30.)?, -30., 0.05);
+    let gate = [("threshold", -30.), ("ratio", 100.), ("range", -40.)];
+    near(response(with("gate", &gate), 1000., -50.)?, -90., 0.6);
+    near(response(with("gate", &gate), 1000., -10.)?, -10., 0.2);
+    let ess = [("freq", 4000.), ("range", -12.), ("high_only", 0.)];
+    near(response(with("deesser", &ess), 9000., -10.)?, -22., 1.5);
+    near(response(with("deesser", &ess), 300., -10.)?, -10., 0.1);
+    Ok(())
+}
+
+#[test]
+fn every_plugin_is_finite_block_independent_and_repeatable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut seed = 1u32;
+    let noise = (0..RATE / 2)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed as f32 / u32::MAX as f32 - 0.5) * 1.8
+        })
+        .collect();
+    let (path, mut doc) = session(dir.path(), vec![("T", noise)])?;
+    for spec in CATALOG {
+        for pick in [0., 0.5, 1.] {
+            let mut insert = Insert::new(spec.id);
+            for p in spec.params {
+                insert.set(p, p.min + (p.max - p.min) * pick);
+            }
+            doc.tracks[0].inserts = vec![insert];
+            let a = play(&doc, &path, 24_000, 512)?;
+            assert!(
+                a.iter().flatten().all(|x| x.is_finite()),
+                "{} {pick}",
+                spec.id
+            );
+            assert_eq!(a, play(&doc, &path, 24_000, 77)?, "{} {pick}", spec.id);
+            let mut p = doc.prepare(&path)?;
+            let mut again = vec![[0.; 2]; 24_000];
+            p.play();
+            p.render(&mut again);
+            p.seek(0);
+            p.play();
+            p.render(&mut again);
+            assert_eq!(a, again, "{} keeps state across a seek", spec.id);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_paths_stay_aligned_and_bounces_start_on_time() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let click = |at: usize| (0..9600).map(|n| f32::from(n == at)).collect::<Vec<_>>();
+    let (path, mut doc) = session(dir.path(), vec![("A", click(1000)), ("B", click(1000))])?;
+    let open = [("look_ahead", 1.), ("ratio", 1.)];
+    doc.tracks[0].inserts = vec![with("gate", &open)];
+    assert_eq!(doc.prepare(&path)?.latency(), 96);
+    let out = play(&doc, &path, 4096, 512)?;
+    let loud = |out: &[Frame]| {
+        let found = out.iter().enumerate().filter(|(_, f)| f[0].abs() > 1e-3);
+        found.map(|(n, _)| n).collect::<Vec<_>>()
+    };
+    assert_eq!(loud(&out), [1096]);
+    near(out[1096][0], 2., 1e-3);
+    // A bypassed insert keeps its delay, so toggling never shifts timing.
+    doc.tracks[0].inserts[0].bypass = true;
+    let out = play(&doc, &path, 4096, 512)?;
+    assert_eq!((loud(&out), out[1096][0]), (vec![1096], 2.));
+    let file = dir.path().join("out.wav");
+    doc.prepare(&path)?.bounce_range(&file, 500..1500)?;
+    let data = hound::WavReader::open(&file)?
+        .into_samples::<f32>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let frames = data.chunks(2).map(|f| [f[0], f[1]]).collect::<Vec<_>>();
+    assert_eq!((frames.len(), loud(&frames)), (1000, vec![500]));
+    Ok(())
+}
+
+#[test]
+fn key_input_drives_the_detector() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let kick = sine(60., 1.)
+        .enumerate()
+        .map(|(n, x)| if n < 24_000 { 0. } else { x })
+        .collect();
+    let (path, mut doc) = session(
+        dir.path(),
+        vec![("Bass", sine(1000., 0.1).collect()), ("Kick", kick)],
+    )?;
+    doc.tracks[1].gain = 0.;
+    let mut insert = with(
+        "comp",
+        &[("threshold", -30.), ("ratio", 100.), ("release", 1000.)],
+    );
+    insert.key = Some("Kick".into());
+    doc.tracks[0].inserts = vec![insert];
+    let out = play(&doc, &path, RATE as usize, 256)?;
+    near(level(&out[..24_000]), -20., 0.05);
+    near(level(&out[24_000..]), -49.7, 0.5);
+    doc.tracks[0].inserts[0].key = Some("Bass".into());
+    assert!(doc.prepare(&path).is_err(), "self-key must be refused");
+    doc.tracks[0].inserts[0].key = Some("Gone".into());
+    assert!(doc.prepare(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn reverb_decays_at_the_requested_time() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let click = (0..RATE * 3).map(|n| f32::from(n == 0)).collect();
+    let (path, mut doc) = session(dir.path(), vec![("T", click)])?;
+    let set = [("decay", 1.), ("hf_cut", 20_000.), ("algorithm", 2.)];
+    doc.tracks[0].inserts = vec![with("verb", &set)];
+    let out = play(&doc, &path, RATE as usize * 3, 512)?;
+    let energy = |from: usize| {
+        let part = &out[from..from + 4800];
+        10. * part.iter().map(|f| f[0] * f[0]).sum::<f32>().log10()
+    };
+    near(energy(12_000) - energy(36_000), 30., 3.);
+    Ok(())
+}
+
+#[test]
+fn delay_lands_on_its_sample() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let click = (0..RATE).map(|n| f32::from(n == 0)).collect();
+    let (path, mut doc) = session(dir.path(), vec![("T", click)])?;
+    let set = [("l_delay", 100.), ("l_mix", 100.), ("l_feedback", 50.)];
+    doc.tracks[0].inserts = vec![with("moddelay", &set)];
+    let out = play(&doc, &path, RATE as usize, 512)?;
+    for (n, want) in [(0, 0.), (4799, 0.), (4800, 1.), (9600, 0.5), (14_400, 0.25)] {
+        near(out[n][0], want, 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_controls_and_meters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", sine(1000., 0.5).collect())])?;
+    doc.tracks[0].inserts = vec![with("comp", &[("threshold", -30.)])];
+    let mut p = doc.prepare(&path)?;
+    let live = p.controls()[0][0].clone().unwrap();
+    let mut out = vec![[0.; 2]; 12_000];
+    p.play();
+    p.render(&mut out);
+    assert!(live.take_reduction() < -10.);
+    doc.tracks[0].inserts[0].bypass = true;
+    live.update(&doc.tracks[0].inserts[0]);
+    p.render(&mut out);
+    near(level(&out), -6.02, 0.05);
+    Ok(())
+}
+
+#[test]
+fn identities_resolve_and_unknown_plugins_survive() -> Result<()> {
+    let who = |name: &str, manufacturer: &str, product: &str| Identity {
+        name: name.into(),
+        manufacturer: manufacturer.into(),
+        product: product.into(),
+        ..Default::default()
+    };
+    // Every identity belongs to exactly one processor.
+    let mut seen = std::collections::BTreeSet::new();
+    for s in CATALOG {
+        for &(m, p) in s.replaces {
+            assert!(seen.insert((m, p)));
+            assert_eq!(for_identity(&who("any", m, p)).unwrap().id, s.id);
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", sine(1000., 0.5).collect())])?;
+    let plain = play(&doc, &path, 4800, 512)?;
+    let mut lost = Insert::standing_in(who("Mystery", "Nope", "none"));
+    lost.original_state = Some("00ff10".into());
+    assert_eq!((lost.title(), lost.plugin.as_str()), ("Mystery", ""));
+    doc.tracks[0].inserts = vec![lost];
+    doc.save_new(&path)?;
+    let back = Session::load(&path)?;
+    assert_eq!(back, doc);
+    assert_eq!(play(&back, &path, 4800, 512)?, plain);
+    doc.tracks[0].inserts = vec![Insert::new("nothing")];
+    assert!(doc.prepare(&path).is_err());
+    let mut bad = Insert::new("comp");
+    bad.params.insert("ratio".into(), f32::NAN);
+    doc.tracks[0].inserts = vec![bad];
+    assert!(doc.prepare(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_short_hit_opens_the_gate_through_its_hold() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Quiet bed with one loud sample. The bed must rise after the hit.
+    let bed = (0..48_000).map(|n| if n == 24_000 { 1. } else { 0.001 });
+    let (path, mut doc) = session(dir.path(), vec![("T", bed.collect())])?;
+    let set = [("threshold", -20.), ("ratio", 100.), ("range", -40.)];
+    doc.tracks[0].inserts = vec![with("gate", &set)];
+    let out = play(&doc, &path, 48_000, 512)?;
+    near(out[23_999][0], 0.00001, 2e-6);
+    near(out[24_000 + 2_000][0], 0.001, 2e-5);
+    assert!(out[47_999][0] < 0.00005);
+    Ok(())
+}
+
+fn click(at: usize, frames: usize) -> Vec<f32> {
+    (0..frames).map(|n| f32::from(n == at)).collect()
+}
+fn loud(out: &[Frame]) -> Vec<usize> {
+    let found = out.iter().enumerate().filter(|(_, f)| f[0].abs() > 1e-3);
+    found.map(|(n, _)| n).collect()
+}
+/// Passes audio untouched, 96 frames late at 48 kHz.
+fn late() -> Insert {
+    with("gate", &[("look_ahead", 1.), ("ratio", 1.)])
+}
+
+#[test]
+fn the_last_frame_and_every_echo_are_heard_live_and_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Shorter than the latency itself.
+    let (path, mut doc) = session(dir.path(), vec![("T", click(49, 50))])?;
+    doc.tracks[0].inserts = vec![late()];
+    let mut p = doc.prepare(&path)?;
+    let mut out = vec![[0.; 2]; 256];
+    p.play();
+    p.render(&mut out);
+    assert_eq!(loud(&out), [145]);
+    assert!(p.finished() && p.position() == 50);
+
+    let echo = [("l_delay", 100.), ("l_mix", 100.), ("l_feedback", 50.)];
+    doc.tracks[0].inserts = vec![with("moddelay", &echo), late()];
+    let out = play(&doc, &path, 60_000, 512)?;
+    assert_eq!(loud(&out)[..3], [4945, 9745, 14545]);
+    let file = dir.path().join("whole.wav");
+    doc.prepare(&path)?.bounce(&file)?;
+    let whole = hound::WavReader::open(&file)?
+        .into_samples::<f32>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let whole = whole.chunks(2).map(|f| [f[0], f[1]]).collect::<Vec<_>>();
+    assert_eq!(loud(&whole)[..3], [4849, 9649, 14449]);
+    // A chosen range keeps its exact length.
+    let file = dir.path().join("part.wav");
+    doc.prepare(&path)?.bounce_range(&file, 0..50)?;
+    assert_eq!(hound::WavReader::open(&file)?.duration(), 50);
+    let stems = doc.print_stems(
+        &path,
+        &dir.path().join("Stems"),
+        None,
+        &mut Default::default(),
+    )?;
+    let wav = stems.with_file_name("Audio").join("000001.wav");
+    let stem = hound::WavReader::open(wav)?
+        .into_samples::<f32>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let stem = stem.chunks(2).map(|f| [f[0], f[1]]).collect::<Vec<_>>();
+    assert_eq!(stem, whole);
+    Ok(())
+}
+
+#[test]
+fn a_late_key_holds_back_the_keyed_track() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let hit = || click(1000, 9600);
+    let files = vec![("Kick", hit()), ("Bass", hit()), ("Dry", hit())];
+    let (path, mut doc) = session(dir.path(), files)?;
+    doc.tracks[0].inserts = vec![late()];
+    let mut comp = with("comp", &[("ratio", 1.)]);
+    comp.key = Some("Kick".into());
+    doc.tracks[1].inserts = vec![comp];
+    let out = play(&doc, &path, 4096, 100)?;
+    assert_eq!((loud(&out), out[1096][0]), (vec![1096], 3.));
+    let stems = doc.print_stems(
+        &path,
+        &dir.path().join("Stems"),
+        Some(500..1500),
+        &mut Default::default(),
+    )?;
+    for n in 1..=3 {
+        let wav = stems.with_file_name("Audio").join(format!("{n:06}.wav"));
+        let data = hound::WavReader::open(wav)?
+            .into_samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!((data.len(), data[1000]), (2000, 1.), "stem {n}");
+    }
+    Ok(())
+}
+
+#[test]
+fn automation_follows_delayed_audio_around_loops() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ramp = (0..4000).map(|n| 0.1 + n as f32 / 8000.).collect();
+    let (path, mut doc) = session(dir.path(), vec![("T", ramp)])?;
+    let point = |frame, gain| brotools_engine::GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    doc.tracks[0].gain_points = vec![
+        point(0, 1.),
+        point(1103, 1.),
+        point(1104, 0.25),
+        point(4000, 0.5),
+    ]
+    .into();
+    // The second loop is shorter than the delay.
+    for range in [1000..1200, 1090..1130] {
+        let run = |doc: &Session| -> Result<Vec<Frame>> {
+            let mut p = doc.prepare(&path)?;
+            p.set_loop(Some(range.clone()))?;
+            let mut out = vec![[0.; 2]; 3000];
+            p.play();
+            for part in out.chunks_mut(170) {
+                p.render(part);
+            }
+            Ok(out)
+        };
+        let mut plain = doc.clone();
+        plain.tracks[0].inserts = vec![];
+        let want = run(&plain)?;
+        let mut delayed = doc.clone();
+        delayed.tracks[0].inserts = vec![late()];
+        let got = run(&delayed)?;
+        for (n, (a, b)) in want.iter().zip(&got[96..]).enumerate() {
+            assert!(
+                (a[0] - b[0]).abs() < 1e-6,
+                "{range:?} frame {n}: {a:?} {b:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sweeping_an_equalizer_never_builds_energy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut hit = click(0, 96_000);
+    hit[0] = 0.1;
+    let (path, mut doc) = session(dir.path(), vec![("T", hit)])?;
+    let low = with("eq1", &[("freq", 20.), ("q", 10.), ("gain", 18.)]);
+    let high = with("eq1", &[("freq", 20_000.), ("q", 10.), ("gain", 18.)]);
+    doc.tracks[0].inserts = vec![low.clone()];
+    let mut p = doc.prepare(&path)?;
+    let live = p.controls()[0][0].clone().unwrap();
+    let mut out = vec![[0.; 2]; 96_000];
+    p.play();
+    for (n, part) in out.chunks_mut(16).enumerate() {
+        live.update(if n % 50 == 0 { &high } else { &low });
+        p.render(part);
+    }
+    let top = out.iter().flatten().fold(0f32, |m, x| m.max(x.abs()));
+    assert!(top < 1., "peak {top}");
+    let rest = out[90_000..]
+        .iter()
+        .flatten()
+        .fold(0f32, |m, x| m.max(x.abs()));
+    assert!(rest < 1e-3, "residue {rest}");
+    Ok(())
+}
+
+#[test]
+fn live_handles_belong_to_one_plugin() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 48_000))])?;
+    let echo = [("l_delay", 10.), ("l_mix", 100.)];
+    doc.tracks[0].inserts = vec![with("moddelay", &echo)];
+    let want = play(&doc, &path, 48_000, 512)?;
+    let mut p = doc.prepare(&path)?;
+    p.controls()[0][0]
+        .clone()
+        .unwrap()
+        .update(&Insert::new("eq1"));
+    let mut out = vec![[0.; 2]; 48_000];
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out, want);
+    Ok(())
+}
+
+#[test]
+fn a_listened_key_keeps_the_reported_latency() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = vec![("A", click(1000, 9600)), ("B", click(1000, 9600))];
+    let (path, mut doc) = session(dir.path(), files)?;
+    let mut gate = with("gate", &[("look_ahead", 1.), ("key_listen", 1.)]);
+    doc.tracks[0].inserts = vec![gate.clone()];
+    assert_eq!(loud(&play(&doc, &path, 4096, 512)?), [1096]);
+    gate.key = Some("B".into());
+    doc.tracks[0].inserts = vec![gate];
+    assert_eq!(loud(&play(&doc, &path, 4096, 512)?), [1096]);
+    Ok(())
+}
+
+#[test]
+fn pausing_keeps_echoes_and_seeking_drops_them() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 48_000))])?;
+    let echo = [("l_delay", 100.), ("l_mix", 100.), ("l_feedback", 50.)];
+    doc.tracks[0].inserts = vec![with("moddelay", &echo), late()];
+    let want = play(&doc, &path, 40_000, 512)?;
+    assert!(loud(&want).len() >= 3);
+    let mut p = doc.prepare(&path)?;
+    let mut out = vec![[0.; 2]; 40_000];
+    p.play();
+    p.render(&mut out[..3000]);
+    p.pause();
+    p.render(&mut [[0.; 2]; 700]);
+    p.play();
+    p.render(&mut out[3000..]);
+    assert_eq!(out, want);
+    // The line holds an impulse when the seek arrives.
+    p.seek(10);
+    p.play();
+    p.render(&mut out);
+    assert!(loud(&out).is_empty());
+    p.seek(0);
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out, want);
+    Ok(())
+}
+
+#[test]
+fn a_muted_key_is_silent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = vec![
+        ("Bass", vec![0.; 4800]),
+        ("Kick", sine(200., 0.5).collect()),
+    ];
+    let (path, mut doc) = session(dir.path(), files)?;
+    let mut comp = with("comp", &[("key_listen", 1.)]);
+    comp.key = Some("Kick".into());
+    doc.tracks[0].inserts = vec![comp];
+    doc.tracks[1].gain = 0.;
+    assert!(!loud(&play(&doc, &path, 4000, 512)?).is_empty());
+    doc.tracks[1].mute = true;
+    assert!(loud(&play(&doc, &path, 4000, 512)?).is_empty());
+    Ok(())
+}
+
+#[test]
+fn moving_controls_ignore_block_and_loop_sizes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", vec![0.5; 9600])])?;
+    doc.tracks[0].inserts = vec![with("trim", &[("gain", 0.)])];
+    let run = |blocks: &[usize], range: Option<std::ops::Range<u64>>| -> Result<Vec<Frame>> {
+        let mut p = doc.prepare(&path)?;
+        p.set_loop(range)?;
+        let live = p.controls()[0][0].clone().unwrap();
+        let mut out = vec![[0.; 2]; 4096];
+        p.play();
+        p.render(&mut out[..1000]);
+        live.update(&with("trim", &[("gain", 6.)]));
+        let mut at = 1000;
+        for block in blocks.iter().cycle() {
+            let to = (at + block).min(out.len());
+            p.render(&mut out[at..to]);
+            at = to;
+            if at == out.len() {
+                break;
+            }
+        }
+        Ok(out)
+    };
+    let want = run(&[512], None)?;
+    near(want[4095][0], 0.9976, 1e-3);
+    assert_eq!(want, run(&[1], None)?);
+    assert_eq!(want, run(&[7, 300, 64], None)?);
+    assert_eq!(want, run(&[512], Some(0..50))?);
+    Ok(())
+}
+
+#[test]
+fn a_seek_settles_controls_and_bypass() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", vec![0.5; 9600])])?;
+    doc.tracks[0].inserts = vec![with("trim", &[("invert", 1.)])];
+    let mut p = doc.prepare(&path)?;
+    let live = p.controls()[0][0].clone().unwrap();
+    let mut out = [[0.; 2]; 1];
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out[0][0], -0.5);
+    let mut off = with("trim", &[("invert", 1.)]);
+    off.bypass = true;
+    live.update(&off);
+    p.render(&mut out);
+    assert!(out[0][0] < -0.4);
+    p.seek(0);
+    p.play();
+    p.render(&mut out);
+    assert_eq!(out[0][0], 0.5);
+    Ok(())
+}
+
+#[test]
+fn overflow_stays_inside_the_plugin_that_caused_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", vec![1.; 9600])])?;
+    let hot = with("strip", &[("trim", 36.), ("output", 12.), ("eq_on", 0.)]);
+    doc.tracks[0].inserts = vec![hot; 9];
+    doc.tracks[0].inserts[8].bypass = true;
+    let out = play(&doc, &path, 4096, 512)?;
+    assert!(out.iter().flatten().all(|x| x.is_finite()));
+    Ok(())
+}
+
+#[test]
+fn deesser_leaves_the_octave_below_alone() -> Result<()> {
+    for high_only in [0., 1.] {
+        let ess = [("freq", 4000.), ("high_only", high_only), ("range", -20.)];
+        near(response(with("deesser", &ess), 2000., -10.)?, -10., 0.1);
+        near(response(with("deesser", &ess), 200., -10.)?, -10., 0.1);
+        assert!(response(with("deesser", &ess), 9000., -10.)? < -20.);
+    }
+    let deep = [("freq", 2000.), ("high_only", 0.), ("range", -40.)];
+    near(response(with("deesser", &deep), 9000., 0.)?, -40., 1.);
+    let listen = [("freq", 4000.), ("listen", 1.)];
+    near(response(with("deesser", &listen), 4000., 0.)?, -3., 0.2);
+    near(response(with("deesser", &listen), 2000., 0.)?, -25., 1.);
+    Ok(())
+}
+
+#[test]
+fn shelves_reach_their_full_range() -> Result<()> {
+    let low = with("eq1", &[("type", 3.), ("gain", 18.), ("freq", 1000.)]);
+    near(response(low, 30., -30.)?, -12., 0.2);
+    let high = with("eq1", &[("type", 2.), ("gain", -18.), ("freq", 1000.)]);
+    near(response(high, 18_000., 0.)?, -18., 0.2);
+    let sharp = |q| {
+        with(
+            "eq1",
+            &[("type", 3.), ("gain", 12.), ("freq", 1000.), ("q", q)],
+        )
+    };
+    let change = response(sharp(10.), 700., -30.)? - response(sharp(2.), 700., -30.)?;
+    assert!(change.abs() > 3., "Q above two has no effect");
+    Ok(())
+}
+
+#[test]
+fn strip_meter_adds_only_simultaneous_reduction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // The expander works on the bed, the compressor on the loud part.
+    let bed = (0..4800)
+        .map(|n| if n < 2464 { 0.001 } else { 1. })
+        .collect();
+    let (path, mut doc) = session(dir.path(), vec![("T", bed)])?;
+    doc.tracks[0].inserts = vec![with(
+        "strip",
+        &[
+            ("gate_on", 1.),
+            ("comp_on", 1.),
+            ("gate_threshold", -40.),
+            ("gate_ratio", 100.),
+            ("gate_range", -20.),
+            ("gate_attack", 0.01),
+            ("gate_release", 5.),
+            ("comp_threshold", -20.),
+            ("comp_ratio", 100.),
+            ("comp_attack", 0.01),
+        ],
+    )];
+    let mut p = doc.prepare(&path)?;
+    let live = p.controls()[0][0].clone().unwrap();
+    p.play();
+    p.render(&mut vec![[0.; 2]; 2432]);
+    near(live.take_reduction(), -20., 0.1);
+    p.render(&mut [[0.; 2]; 128]);
+    near(live.take_reduction(), -20., 1.);
+    Ok(())
+}
+
+#[test]
+fn unusable_rates_and_timelines_are_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 100))])?;
+    doc.tracks[0].inserts = vec![with("moddelay", &[])];
+    for rate in [2, u32::MAX] {
+        doc.sample_rate = rate;
+        let error = doc.prepare(&path).err().unwrap().to_string();
+        assert!(error.contains("do not run at"), "{error}");
+    }
+    doc.sample_rate = RATE;
+    doc.minimum_frames = Some(u64::MAX);
+    assert!(
+        doc.prepare(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("overflow")
+    );
+    doc.minimum_frames = None;
+    let mut wide = doc.clone();
+    wide.tracks[0].inserts = vec![with("moddelay", &[]); 10];
+    wide.tracks = (0..60)
+        .map(|n| {
+            let mut t = wide.tracks[0].clone();
+            t.name = format!("T{n}");
+            t
+        })
+        .collect();
+    let error = wide.prepare(&path).err().unwrap().to_string();
+    assert!(error.contains("memory"), "{error}");
+    Ok(())
+}
