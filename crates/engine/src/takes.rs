@@ -61,6 +61,9 @@ impl Session {
 
     /// Branch current clips without making another recording or copying samples.
     pub fn duplicate_take(&mut self, index: usize) -> Result<()> {
+        self.staged(|doc| doc.branch_take(index))
+    }
+    fn branch_take(&mut self, index: usize) -> Result<()> {
         validate(&self.tracks)?;
         let source = self.tracks.get(index).ok_or("unknown source track")?;
         if source.routing.auxiliary || source.midi.is_some() {
