@@ -730,7 +730,12 @@ impl Studio {
                     }
                 }
                 self.retiring = None;
-                self.playback = Some(output(p, self.io.output.as_deref(), self.io.block)?);
+                self.playback = Some(output(
+                    p,
+                    self.io.output.as_deref(),
+                    self.io.block,
+                    self.io.output_pick,
+                )?);
                 self.paused = false;
                 self.prepared = self.setup();
                 self.transport_status = "Playing".into();
