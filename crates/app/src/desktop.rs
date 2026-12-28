@@ -6,6 +6,7 @@ mod cycle;
 mod devices;
 mod dialogs;
 mod floats;
+mod hear;
 mod icons;
 mod live;
 mod locations;
@@ -184,6 +185,7 @@ struct Studio {
     paused: bool,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
+    ears: hear::Ears,
     retiring: Option<(Playback, Instant)>,
     transport_status: String,
     playback_warning: String,
@@ -489,7 +491,7 @@ impl Studio {
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             for (i, t) in doc.tracks.iter().enumerate() {
                 let mut level = t.clone();
-                level.mute |= self.solo.hides(i, t);
+                level.mute |= self.silent(i, t);
                 current &= play.mixer.set(i, &level);
             }
         }
@@ -856,6 +858,8 @@ impl Studio {
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
                 self.retiring = None;
+                // A device may allow one output stream only.
+                self.ears.close();
                 self.playback = Some(output(
                     p,
                     self.io.output.as_deref(),
@@ -1084,13 +1088,17 @@ impl Studio {
             self.io.output_pick,
         )
     }
-    /// The session as the solo buttons leave it.
+    /// Whether a recording is kept from sounding by other than its own mute.
+    fn silent(&self, i: usize, t: &brotools_engine::Track) -> bool {
+        self.solo.hides(i, t) || self.arm.only().contains(&i)
+    }
+    /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let player = doc.metered(&self.path, &mut self.pool)?;
         self.meters.clear();
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {
-            if self.solo.hides(i, t) {
+            if self.silent(i, t) {
                 let mut muted = t.clone();
                 muted.mute = true;
                 m.set(i, &muted);
@@ -1116,7 +1124,7 @@ impl Studio {
     fn poll_playback(&mut self, ctx: &egui::Context) {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
-        self.meters.listen(mixer, strips);
+        self.meters.listen(mixer, strips, self.arm.only());
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
             self.peak = (self.peak * 0.90).max(f32::from_bits(p.ctrl.peak.swap(0, Relaxed) as u32));
@@ -1135,6 +1143,7 @@ impl Studio {
             self.peak = 0.;
         }
         self.poll_live(ctx);
+        self.poll_ears(ctx);
     }
     /// A selected range comes first, then the selected clip.
     fn deletion(&self) -> Action {
@@ -1336,6 +1345,7 @@ impl Studio {
             self.pool.retain_referenced(&self.path, doc, &self.history);
         }
         self.end_playback("Stopped");
+        self.ears.close();
         self.recording = Some(record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),
