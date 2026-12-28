@@ -5,6 +5,8 @@ pub(super) const WINDOW: C = C::from_rgb(25, 25, 25);
 pub(super) const BAR: C = C::from_rgb(49, 49, 49);
 pub(super) const FACE: C = C::from_rgb(75, 75, 75);
 pub(super) const FACE_OVER: C = C::from_rgb(95, 95, 95);
+/// The slightly darker ground behind a group of controls.
+pub(super) const SHADE: C = C::from_rgb(41, 41, 41);
 pub(super) const EDGE: C = C::from_rgb(28, 28, 28);
 pub(super) const RIM: C = C::from_rgb(96, 96, 96);
 pub(super) const WELL: C = C::BLACK;
