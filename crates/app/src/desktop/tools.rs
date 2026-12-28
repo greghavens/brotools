@@ -361,13 +361,20 @@ pub(super) mod tests {
             Ok(window)
         }
         pub fn frame(&mut self, events: Vec<egui::Event>) {
-            self.time += 0.4;
             let held = events.iter().find_map(|e| match e {
                 egui::Event::Key { modifiers, .. } => Some(*modifiers),
                 _ => None,
             });
+            self.run(events, held.unwrap_or_default());
+        }
+        /// Keys that went up again before the frame began.
+        pub fn quick(&mut self, events: Vec<egui::Event>) {
+            self.run(events, Default::default());
+        }
+        fn run(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+            self.time += 0.4;
             let input = egui::RawInput {
-                modifiers: held.unwrap_or_default(),
+                modifiers,
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(Self::WIDTH, 600.))),
                 time: Some(self.time),
                 events,
