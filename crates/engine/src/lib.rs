@@ -9,6 +9,7 @@ mod editor;
 pub mod midi;
 mod pan;
 pub mod plugins;
+mod ranges;
 pub use pan::Pan;
 mod routing;
 pub use routing::{Routing, Send};
