@@ -81,6 +81,8 @@ struct Feed<'a> {
     follows: bool,
     volumes: &'a [(u64, i32)],
     mutes: &'a [(u64, i32)],
+    /// Moves of the left panner.
+    drift: &'a [(u64, i32)],
 }
 const MAIN: (&str, u8) = ("Main", 100);
 const PLAIN_FEED: Feed = Feed {
@@ -92,6 +94,7 @@ const PLAIN_FEED: Feed = Feed {
     follows: false,
     volumes: &[(0, 0)],
     mutes: &[(0, 0)],
+    drift: &[],
 };
 impl Feed<'_> {
     fn bytes(&self) -> Vec<u8> {
@@ -108,7 +111,10 @@ impl Feed<'_> {
         body.extend(lane(0x260a, self.volumes, true));
         body.extend(lane(0x260a, self.mutes, false));
         for n in 0..2 {
-            let at = self.pans.get(n).map(|p| lane(0x260a, &[(0, *p)], false));
+            let at = self.pans.get(n).map(|p| match self.drift {
+                [_, ..] if n == 0 => lane(0x260a, self.drift, false),
+                _ => lane(0x260a, &[(0, *p)], false),
+            });
             body.extend(block(0x260c, 1, &at.unwrap_or_default()));
         }
         body.extend(to(Some(self.to)));
@@ -230,6 +236,7 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
             &[
                 plugin("Compressor/Limiter Dyn 3", b"Digidn3cmono"),
                 plugin("Mystery", b"Abcdmystmono"),
+                plugin("Black Op Distortion", b"DigiBkOpmono"),
             ],
         ),
         block(0x2519, 1, &names),
@@ -240,7 +247,12 @@ fn opened(strips: &[Strip]) -> (Session, Vec<serde_json::Value>) {
     opened_with(tables(strips))
 }
 fn opened_with(tables: Vec<Vec<u8>>) -> (Session, Vec<serde_json::Value>) {
-    let (_, dir) = converted(tables);
+    read_back(converted(tables, check::matches).1)
+}
+fn opened_without_mixer(tables: Vec<Vec<u8>>) -> (Session, Vec<serde_json::Value>) {
+    read_back(converted(tables, check::matches_without_mixer).1)
+}
+fn read_back(dir: tempfile::TempDir) -> (Session, Vec<serde_json::Value>) {
     let out = dir.path().join("New");
     let doc = Session::load(&out.join("Session.brotools")).unwrap();
     let report = fs::read(out.join("Import.json")).unwrap();
@@ -250,7 +262,8 @@ fn opened_with(tables: Vec<Vec<u8>>) -> (Session, Vec<serde_json::Value>) {
     };
     (doc, warnings)
 }
-fn converted(tables: Vec<Vec<u8>>) -> (Vec<u8>, tempfile::TempDir) {
+type Check = fn(&[u8], &Path, &Path) -> check::Counts;
+fn converted(tables: Vec<Vec<u8>>, compare: Check) -> (Vec<u8>, tempfile::TempDir) {
     let mut blocks = sample();
     blocks.extend(tables);
     let dir = tempfile::tempdir().unwrap();
@@ -263,7 +276,7 @@ fn converted(tables: Vec<Vec<u8>>) -> (Vec<u8>, tempfile::TempDir) {
     let project = convert(&song, dir.path(), &out).unwrap();
     let doc = Session::load(&project).unwrap();
     doc.prepare(&project).unwrap();
-    check::matches(&raw, &out, dir.path());
+    compare(&raw, &out, dir.path());
     (raw, dir)
 }
 
@@ -303,7 +316,7 @@ fn the_separate_reading_notices_an_altered_mixer() {
     band.input = Some(("Band", 101));
     let mut hall = strip(0x261e, "Hall", vec![PLAIN_FEED]);
     hall.input = Some(("Hall", 103));
-    let (raw, dir) = converted(tables(&[mono, band, wide, hall, keys]));
+    let (raw, dir) = converted(tables(&[mono, band, wide, hall, keys]), check::matches);
     let altered = [
         ("/tracks/0/gain", json!(0.6)),
         ("/tracks/0/pan/left", json!(0.4)),
@@ -550,11 +563,84 @@ fn playlists_without_a_strip_open_muted() {
     );
 }
 #[test]
+fn moving_pans_and_sends_follow_the_source() {
+    let [mono, wide, keys] = sources(
+        vec![
+            Feed {
+                pans: &[0],
+                // A ramp, a jump and a move that lasts two samples.
+                drift: &[
+                    (0, -100),
+                    (40_000, 50),
+                    (40_000, 0),
+                    (60_000, 0),
+                    (60_002, 100),
+                ],
+                ..PLAIN_FEED
+            },
+            Feed {
+                to: ("Hall", 103),
+                pans: &[0],
+                follows: true,
+                volume: -100,
+                volumes: &[(0, -100), (100, 0), (102, -60), (9_000, 60), (9_000, -1440)],
+                ..PLAIN_FEED
+            },
+            Feed {
+                to: ("Hall", 103),
+                pans: &[0],
+                post: false,
+                mutes: &[(0, 1), (24_000, 0)],
+                drift: &[(0, 100), (90_000, -100)],
+                ..PLAIN_FEED
+            },
+        ],
+        vec![Feed {
+            drift: &[(0, -100), (48_000, 100)],
+            ..PLAIN_FEED
+        }],
+    );
+    let mut hall = strip(0x261e, "Hall", vec![PLAIN_FEED]);
+    hall.input = Some(("Hall", 103));
+    let (raw, dir) = converted(tables(&[mono, wide, hall, keys]), check::matches);
+    let altered = [
+        ("/tracks/0/pan_points/1/left", json!(0.3)),
+        ("/tracks/0/routing/sends/0/gain_points/0/gain", json!(1.)),
+        ("/tracks/0/routing/sends/1/gain_points", json!([])),
+        ("/tracks/0/routing/sends/1/pan_points", json!([])),
+        ("/tracks/1/pan_points/1/right", json!(-1.)),
+    ];
+    all_noticed(&raw, dir.path(), &altered);
+}
+#[test]
+fn altered_keys_and_processors_are_noticed() {
+    let [mono, mut wide, keys] = sources(
+        vec![Feed {
+            to: ("Trigger", 105),
+            pans: &[],
+            ..PLAIN_FEED
+        }],
+        vec![PLAIN_FEED],
+    );
+    wide.inserts = vec![insert(0, Some(("Trigger", 105)), &[]), insert(2, None, &[])];
+    let (raw, dir) = converted(tables(&[mono, wide, keys]), check::matches);
+    let altered = [
+        ("/tracks/0/gain", json!(0.5)),
+        ("/tracks/0/routing/output", json!("Wide")),
+        ("/tracks/1/inserts/0/key", json!(null)),
+        ("/tracks/1/inserts/0/key", json!("Keys")),
+        ("/tracks/1/inserts/0/plugin", json!("gate")),
+        ("/tracks/1/inserts/1/plugin", json!("")),
+        ("/tracks/1/inserts/1/params", json!({})),
+    ];
+    all_noticed(&raw, dir.path(), &altered);
+}
+#[test]
 fn an_unreadable_mixer_still_opens_the_edits() {
     let tracks = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
     let mut wrong = tracks;
     wrong[0].name = "Other";
-    let (doc, warnings) = opened(&wrong);
+    let (doc, warnings) = opened_without_mixer(tables(&wrong));
     assert_eq!(doc.tracks.len(), 4);
     assert!(
         warnings
@@ -764,7 +850,7 @@ fn a_damaged_plugin_table_still_opens_the_edits() {
         0x1018,
         &[block(0x1017, 1, &[&[0][..], &text("Cut")].concat())],
     );
-    let (doc, warnings) = opened_with(tables);
+    let (doc, warnings) = opened_without_mixer(tables);
     assert_eq!(doc.tracks.len(), 4);
     assert!(
         warnings
