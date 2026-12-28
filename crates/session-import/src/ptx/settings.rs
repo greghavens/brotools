@@ -120,10 +120,14 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
         "moddelay" => delay(&mut r, slot),
         "verb" => reverb(&mut r, slot),
         "lofi" => crush(&mut r, slot),
+        "fet" => fet(&mut r, slot),
+        "opto" => opto(&mut r, slot),
+        "program" => program(&mut r, slot),
         _ if bare => r.unread.push("all settings".into()),
         "strip" => channel_strip(&mut r),
         "eq7" => seven_band(&mut r),
         "eq1" => one_band(&mut r),
+        "procomp" => modern(&mut r),
         "comp" | "gate" => dynamics(&mut r, plugin == "gate"),
         _ => r.unread.push("all settings".into()),
     }
@@ -373,6 +377,93 @@ fn crush(r: &mut Reader, slot: &Slot) {
     }
 }
 
+fn modern(r: &mut Reader) {
+    r.copy(&[
+        ("d_Input Trim", "input", 1.),
+        ("d_Output Level", "output", 1.),
+        ("d_Dry Mix", "dry", 1.),
+        ("d_Ratio", "ratio", 1.),
+        ("d_Knee", "knee", 1.),
+        ("d_Attack Time", "attack", 1000.),
+        ("d_Release Time", "release", 1000.),
+        ("d_Gain Makeup", "gain", 1.),
+        ("d_Threshold", "threshold", 1.),
+        ("d_Depth", "depth", -1.),
+        ("l_Sc Listen In/Out", "key_listen", 1.),
+    ]);
+    if r.on("l_Sc Filter In/Out") {
+        match r.get("l_Sc Filter Type") {
+            Some(0.) => r.copy(&[("d_Sc Filter Frequency", "key_hp", 1.)]),
+            Some(1.) => r.copy(&[("d_Sc Filter Frequency", "key_lp", 1.)]),
+            _ => r.unread.push("Sc Filter".into()),
+        }
+    }
+    r.expect("l_Compression Solo", "Compression Solo", 0.);
+    // Our detector follows peaks.
+    r.expect("l_Sc Detector Type", "Sc Detector Type", 4.);
+}
+
+/// Knob marks sit at even distances on the panel.
+fn mark(at: f64) -> f64 {
+    let marks = [-60., -48., -36., -30., -24., -18., -12., -6., 0.];
+    let place = at.clamp(0., 1.) * 8.;
+    let n = (place as usize).min(7);
+    marks[n] + (marks[n + 1] - marks[n]) * (place - n as f64)
+}
+
+fn fet(r: &mut Reader, slot: &Slot) {
+    let at = positions(&slot.state, b"All ", 0);
+    if at.len() < 5 {
+        r.unread.push("all settings".into());
+        return;
+    }
+    r.put("input", mark(at[0]));
+    r.put("output", mark(at[1]));
+    // Both times shorten as the knobs turn up.
+    r.put("attack", sweep(1. - at[2], 20., 800.));
+    r.put("release", sweep(1. - at[3], 50., 1_100.));
+    r.put("ratio", (at[4] * 4.).round());
+}
+
+fn opto(r: &mut Reader, slot: &Slot) {
+    let at = positions(&slot.state, b"All ", 0);
+    if at.len() < 4 {
+        r.unread.push("all settings".into());
+        return;
+    }
+    r.put("gain", at[0] * 100.);
+    r.put("reduction", at[1] * 100.);
+    r.put("limit", at[3].round());
+    let product = r.to.compatibility.as_ref().map(|c| c.product.as_str());
+    if product == Some("LA3A") {
+        r.put("speed", 1.);
+        // The resting place of this control is not known for the later model.
+        r.unread.push("Sidechain Filter".into());
+    } else {
+        r.put("emphasis", (1. - at[2]) * 100.);
+    }
+}
+
+fn program(r: &mut Reader, slot: &Slot) {
+    let at = positions(&slot.state, b"All ", 0);
+    if at.len() < 8 {
+        r.unread.push("all settings".into());
+        return;
+    }
+    for (n, control) in [
+        (0, "low_boost"),
+        (1, "low_cut"),
+        (2, "high_boost"),
+        (3, "high_cut"),
+        (5, "bandwidth"),
+    ] {
+        r.put(control, at[n] * 10.);
+    }
+    r.put("low_freq", (at[4] * 3.).round());
+    r.put("high_freq", (at[6] * 6.).round());
+    r.put("cut_freq", (at[7] * 2.).round());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +580,58 @@ mod tests {
         assert!(apply(&state(b"All ", 0, &at), &mut crush).is_empty());
         near(&crush, "bits", 16.);
         near(&crush, "distortion", 19.);
+        // Values one session stores both as positions and as named controls.
+        let mut fet = Insert::new("fet");
+        let at = [0.375, 0.625, 0., 1., 0.25, 1., 0.5];
+        assert!(apply(&state(b"All ", 0, &at), &mut fet).is_empty());
+        near(&fet, "input", -30.);
+        near(&fet, "output", -18.);
+        near(&fet, "attack", 800.);
+        near(&fet, "release", 50.);
+        near(&fet, "ratio", 1.);
+        let mut opto = Insert::new("opto");
+        let at = [0.502, 0.405, 1., 1., 0., 0.5];
+        assert!(apply(&state(b"All ", 0, &at), &mut opto).is_empty());
+        near(&opto, "gain", 50.2);
+        near(&opto, "reduction", 40.5);
+        near(&opto, "limit", 1.);
+        near(&opto, "emphasis", 0.);
+        let mut eq = Insert::new("program");
+        let at = [0.465, 0.047, 0.44, 0.115, 2. / 3., 0.517, 0.5, 0., 0.5];
+        assert!(apply(&state(b"All ", 0, &at), &mut eq).is_empty());
+        near(&eq, "low_boost", 4.65);
+        near(&eq, "high_cut", 1.15);
+        near(&eq, "low_freq", 2.);
+        near(&eq, "high_freq", 3.);
+        near(&eq, "bandwidth", 5.17);
+        near(&eq, "cut_freq", 0.);
+    }
+    #[test]
+    fn a_modern_compressor_keeps_its_depth_and_filter() {
+        let mut comp = Insert::new("procomp");
+        let mut saved = vec![
+            ("d_Input Trim", -3.),
+            ("d_Output Level", 2.),
+            ("d_Dry Mix", 25.),
+            ("d_Ratio", 3.),
+            ("d_Knee", 15.),
+            ("d_Attack Time", 0.0659),
+            ("d_Release Time", 0.1),
+            ("d_Gain Makeup", 1.),
+            ("d_Threshold", -13.6),
+            ("d_Depth", -36.1),
+            ("l_Sc Filter In/Out", 1.),
+            ("l_Sc Filter Type", 0.),
+            ("d_Sc Filter Frequency", 54.227),
+            ("l_Sc Listen In/Out", 0.),
+            ("l_Sc Detector Type", 4.),
+        ];
+        assert!(apply(&slot(&saved), &mut comp).is_empty());
+        near(&comp, "attack", 65.9);
+        near(&comp, "depth", 36.1);
+        near(&comp, "key_hp", 54.227);
+        near(&comp, "dry", 25.);
+        saved[14].1 = 3.;
+        assert_eq!(apply(&slot(&saved), &mut comp), ["Sc Detector Type"]);
     }
 }
