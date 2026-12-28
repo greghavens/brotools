@@ -836,3 +836,86 @@ fn strip_silence_needs_a_selection_and_spares_clips_between() -> Result<()> {
     assert!(strip.idle());
     Ok(())
 }
+/// A third track, and a group on the outer two. The middle one has `other`.
+fn sparse(frames: u64, other: (u64, u64)) -> Result<Window> {
+    let mut window = Window::new()?;
+    let mut doc = window.doc().clone();
+    let mut third = doc.tracks[0].clone();
+    third.name = "three".into();
+    doc.tracks.push(third);
+    (doc.tracks[1].clips[0].start, doc.tracks[1].clips[0].frames) = other;
+    doc.group_clips(&BTreeSet::from([0, 2]), 0..frames, None)?;
+    let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+    window.studio.refresh(doc, path, pool)?;
+    window.studio.selection = Some((0, 0));
+    window.frame(vec![]);
+    Ok(window)
+}
+#[test]
+fn splitting_one_of_two_equal_clips_does_not_select_the_other() -> Result<()> {
+    let mut window = Window::new()?;
+    let doc = window.studio.doc.as_mut().unwrap();
+    let twin = doc.tracks[0].clips[0].clone();
+    doc.tracks[0].clips.push(twin);
+    let doc = doc.clone();
+    let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+    window.studio.refresh(doc, path, pool)?;
+    window.studio.selection = Some((0, 1));
+    window.studio.cursor = 24_000;
+    window.command(Command::Split);
+    assert_eq!(window.clips(0).len(), 3);
+    assert_eq!(window.studio.selection, None);
+    Ok(())
+}
+#[test]
+fn a_repeated_group_is_selected_by_its_own_copy() -> Result<()> {
+    // The copy ends inside a clip whose rest stays behind it.
+    let mut window = sparse(12_000, (12_000, 12_000))?;
+    window.studio.action(Action::Duplicate);
+    assert!(!window.studio.ranged());
+    assert_eq!(window.studio.area()?.range, 12_000..24_000);
+    window.studio.action(Action::Delete);
+    let rest = [(0, 0, 12_000), (24_000, 24_000, 24_000)];
+    assert_eq!(
+        (window.sorted(0), window.sorted(2)),
+        (rest.into(), rest.into())
+    );
+    assert_eq!(window.clips(1), [(12_000, 0, 12_000)]);
+    Ok(())
+}
+#[test]
+fn a_range_that_an_edit_made_does_not_grow_over_others() -> Result<()> {
+    let mut window = sparse(12_000, (24_000, 12_000))?;
+    window.studio.action(Action::Duplicate);
+    assert_eq!(window.range(), 12_000..24_000);
+    window.command(Command::Loop(LoopTo::Count(2), None));
+    assert!(!window.studio.ranged());
+    assert_eq!(window.studio.area()?.range, 12_000..36_000);
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(1), [(24_000, 0, 12_000)]);
+    Ok(())
+}
+#[test]
+fn a_pasted_group_does_not_select_the_tracks_between() -> Result<()> {
+    let mut window = sparse(12_000, (24_000, 12_000))?;
+    window.studio.action(Action::Copy(false));
+    window.studio.selection = None;
+    window.studio.paste_target = Some(0);
+    window.studio.cursor = 24_000;
+    window.studio.action(Action::Paste);
+    assert!(!window.studio.ranged());
+    assert_eq!(window.studio.area()?.range, 24_000..36_000);
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(1), [(24_000, 0, 12_000)]);
+    Ok(())
+}
+#[test]
+fn a_picked_group_comes_back_as_a_group() -> Result<()> {
+    let mut window = sparse(12_000, (0, 12_000))?;
+    window.span(36_000..48_000, (1, 1));
+    window.studio.action(Action::Select(Select::Restore));
+    assert_eq!(window.studio.selection, Some((0, 0)));
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(1), [(0, 0, 12_000)]);
+    Ok(())
+}
