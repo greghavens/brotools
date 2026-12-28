@@ -197,12 +197,15 @@ impl Process for Opto {
 pub struct Program {
     rate: f64,
     bands: [Section; 4],
+    /// Seconds the active bands ring on.
+    ring: f64,
 }
 impl Program {
     pub fn new(rate: f64) -> Self {
         Self {
             rate,
             bands: Default::default(),
+            ring: 0.,
         }
     }
 }
@@ -220,6 +223,7 @@ impl Process for Program {
         let q = 2.5 * (0.4f64 / 2.5).powf(wide);
         // The boost feeds around the cut, so together they never cancel out.
         let dip = v(2) * -17.5 * (1. - 0.7 * v(1));
+        self.ring = 0.;
         for (band, shape, hz, q, db) in [
             (0, Shape::LowShelf, low * 2., 0.5, v(1) * 13.5),
             (1, Shape::LowShelf, low * 5., 0.5, dip),
@@ -227,6 +231,7 @@ impl Process for Program {
             (3, Shape::HighShelf, top, 0.5, v(6) * -16.),
         ] {
             self.bands[band].design(shape, hz, q, db, self.rate);
+            self.ring += self.bands[band].ring() / self.rate;
         }
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
@@ -241,6 +246,9 @@ impl Process for Program {
     fn reset(&mut self) {
         self.bands.iter_mut().for_each(Section::reset);
     }
+    fn tail(&self) -> f64 {
+        self.ring
+    }
 }
 
 /// Compressor with trims and a blend of the dry signal.
@@ -249,6 +257,7 @@ pub struct Modern {
     trim: f64,
     level: f64,
     dry: f64,
+    listen: bool,
     held: [Frame; TILE],
 }
 impl Modern {
@@ -258,6 +267,7 @@ impl Modern {
             trim: 1.,
             level: 1.,
             dry: 0.,
+            listen: false,
             held: [[0.; 2]; TILE],
         }
     }
@@ -268,6 +278,7 @@ impl Process for Modern {
         self.trim = gain(p[0].into());
         self.level = gain(p[1].into());
         self.dry = f64::from(p[2]) / 100.;
+        self.listen = p[12] > 0.5;
         self.comp.set(&p[3..13]);
     }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
@@ -277,6 +288,10 @@ impl Process for Modern {
             *held = *f;
         }
         let most = self.comp.run(audio, key);
+        if self.listen {
+            // Only the detector is on show, so nothing is blended in.
+            return most;
+        }
         for (dry, f) in self.held[..count].iter().zip(audio) {
             for ch in 0..2 {
                 let mix = f64::from(f[ch]) * (1. - self.dry) + f64::from(dry[ch]) * self.dry;
