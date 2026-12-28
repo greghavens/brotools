@@ -352,7 +352,7 @@ fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
         .map(|(i, t)| (i, t.name.clone()))
         .collect()
 }
-fn buttons(ui: &mut egui::Ui, name: &str, ok: &mut bool, done: &mut bool) {
+pub(super) fn buttons(ui: &mut egui::Ui, name: &str, ok: &mut bool, done: &mut bool) {
     ui.separator();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let size = vec2(78., 17.);
