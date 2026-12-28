@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="31" height="33" viewBox="0 0 31 33">
+<g transform="translate(15.5 16.5)" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt">
+<g transform="translate(8 -10) rotate(-90)"><path d="M-9 0H-3.25"/><path fill="#FFFFFF" stroke="none" fill-rule="evenodd" d="M0 0L-3.5 -3.5V3.5Z"/></g><g transform="translate(8 10) rotate(90)"><path d="M-9 0H-3.25"/><path fill="#FFFFFF" stroke="none" fill-rule="evenodd" d="M0 0L-3.5 -3.5V3.5Z"/></g><g transform="translate(-4 0) rotate(0)"><path d="M-6.25 -1V1M-3.75 -4V4M-1.25 -8V8M1.25 -3V3M3.75 -6V6M6.25 -2V2"/></g>
+</g>
+</svg>
