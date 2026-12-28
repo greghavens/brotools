@@ -345,7 +345,9 @@ impl Sources<'_> {
                 target
             }
             Place::Keep(project) => {
-                let file = from.canonicalize()?;
+                let file = from
+                    .canonicalize()
+                    .map_err(|e| super::source_error(&from, e))?;
                 let home = project.parent().unwrap_or(Path::new("")).canonicalize();
                 home.ok()
                     .and_then(|home| file.strip_prefix(home).ok().map(Path::to_owned))

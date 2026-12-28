@@ -118,6 +118,12 @@ def samples(x):
     return {low} if x-low < 0.5-1e-6 else {low+1} if x-low > 0.5+1e-6 else {low, low+1}
 
 
+def nearest(edges, where):
+    """The one clip a fade anchors to: closest edge, then earliest, then first."""
+    near = [(abs(e-at), e, n) for at in samples(where) for n, e in enumerate(edges) if abs(e-at) <= 2]
+    return min(near)[2] if near else None
+
+
 def total(report, key):
     """Edits of one kind, including any the report counts without listing."""
     return sum(w.get(key, 0) + (w.get("affected", 0) if w.get("unlisted") == key else 0) for w in report["warnings"])
@@ -250,7 +256,10 @@ def main(source, folder, recordings):
                 count["muted"] += muted
             for where, kind, before, length in ramps:
                 begins, ends = set(), set()
-                for n, ((start, (_, frames, *_), _), c) in enumerate(zip(events, native["clips"])):
+                # Edges as placed, before any crossfade moved them.
+                opening = nearest([c["start"] + h for c, (h, _) in zip(native["clips"], edits)], where)
+                closing = nearest([c["start"] + c["frames"] - t for c, (_, t) in zip(native["clips"], edits)], where)
+                for n, c in enumerate(native["clips"]):
                     f = c.get("fades") or {}
                     # The envelope must sit where the source document puts it.
                     # Playback anchors ramps to source frames, so use those.
@@ -259,12 +268,12 @@ def main(source, folder, recordings):
                     first = where - before
                     # A crossfade half counts only on its exact sample.
                     spots = samples(where)
-                    if kind in (1, 3) and abs(start-where) <= 2.5 and f.get("fade_in") == length \
+                    if kind in (1, 3) and n == opening and f.get("fade_in") == length \
                             and (left + before in spots if kind == 1 else abs(left-first) <= 2.5):
                         begins.add(n)
                         if kind == 1:
                             crossed.setdefault((where, before), set()).add(left)
-                    if kind in (1, 2) and abs(start+frames-where) <= 2.5 and f.get("fade_out") == length \
+                    if kind in (1, 2) and n == closing and f.get("fade_out") == length \
                             and (right - length + before in spots if kind == 1 else abs(right-first-length) <= 2.5):
                         ends.add(n)
                         if kind == 1:
