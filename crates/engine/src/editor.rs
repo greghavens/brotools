@@ -4,10 +4,16 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-/// One publication per stereo pair, no lock or pointer exchange. Each strip has
-/// its fader pair and where its left and right inputs go.
+/// One publication per stereo pair, no lock or pointer exchange.
 #[derive(Clone)]
-pub struct Mixer(Arc<[[AtomicU64; 3]]>);
+pub struct Mixer(Arc<[Strip]>);
+struct Strip {
+    /// Prepared with a pan of its own. The graph is built for one or the other.
+    placed: bool,
+    /// Fader with the balance, where the left and right inputs go, and the
+    /// mute gate next to the fader alone.
+    pairs: [AtomicU64; 4],
+}
 fn pack(pair: Frame) -> u64 {
     (u64::from(pair[0].to_bits()) << 32) | u64::from(pair[1].to_bits())
 }
@@ -19,16 +25,23 @@ fn unpack(pair: u64) -> Frame {
 }
 impl Mixer {
     pub(super) fn new(tracks: &[Track]) -> Self {
-        let m = Self((0..tracks.len()).map(|_| Default::default()).collect());
+        let strip = |t: &Track| Strip {
+            placed: t.pan.is_some(),
+            pairs: Default::default(),
+        };
+        let m = Self(tracks.iter().map(strip).collect());
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
         }
         m
     }
-    pub fn set(&self, i: usize, t: &Track) {
-        let Some([slot, places @ ..]) = self.0.get(i) else {
-            return;
+    /// Returns false and changes nothing when the strip gained or lost a pan of
+    /// its own. The session then has to be prepared again.
+    pub fn set(&self, i: usize, t: &Track) -> bool {
+        let Some(strip) = self.0.get(i).filter(|s| s.placed == t.pan.is_some()) else {
+            return false;
         };
+        let [slot, places @ .., level] = &strip.pairs;
         let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
         for (place, pair) in places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
@@ -37,21 +50,27 @@ impl Mixer {
         // gate and stereo pair together so a zero fader still feeds pre sends.
         if t.mute || !t.gain.is_finite() || !(-1.0..=1.0).contains(&t.balance) {
             slot.store(u64::MAX, Relaxed);
-            return;
+            level.store(pack([0.; 2]), Relaxed);
+            return true;
         }
         let gain = t.gain;
         let l = gain * (1. - t.balance.max(0.));
         let r = gain * (1. + t.balance.min(0.));
         slot.store(pack([l, r]), Relaxed);
+        level.store(pack([1., gain]), Relaxed);
+        true
     }
-    /// Fader pair, mute gate, and the placement of the left and right inputs.
+    /// Fader pair with balance, then the mute gate next to the plain fader, and
+    /// the placement of the left and right inputs.
     pub(super) fn read(&self, i: usize) -> [Frame; 4] {
-        let [pair, left, right] = self.0[i].each_ref().map(|slot| slot.load(Relaxed));
-        let (left, right) = (unpack(left), unpack(right));
-        if pair == u64::MAX {
-            return [[0.; 2], [0.; 2], left, right];
-        }
-        [unpack(pair), [1.; 2], left, right]
+        let pairs = self.0[i].pairs.each_ref().map(|slot| slot.load(Relaxed));
+        let [pair, left, right, level] = pairs;
+        let fader = if pair == u64::MAX {
+            [0.; 2]
+        } else {
+            unpack(pair)
+        };
+        [fader, unpack(level), unpack(left), unpack(right)]
     }
 }
 
