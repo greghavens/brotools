@@ -1,0 +1,6 @@
+schema = 1
+name = "Digidesign ProControl"
+status = "unverified"
+note = "Works with simulated ports only. It waits for a decision about US patent 7,733,858."
+protocol = "pro_control"
+units = 1
