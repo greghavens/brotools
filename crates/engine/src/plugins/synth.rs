@@ -321,7 +321,7 @@ impl Process for Layers {
         self.level = gain(v(5));
         self.range = v(6);
         self.longest = 0.;
-        for (part, p) in self.parts.iter_mut().zip(p[SHARED..].chunks_exact(PART)) {
+        for (part, p) in self.parts.iter_mut().zip(p[SHARED..].as_chunks::<PART>().0) {
             let mut tone = TONES[(p[1] as usize).min(TONES.len() - 1)];
             tone.attack *= stretch(0);
             tone.decay *= stretch(1);
@@ -763,7 +763,7 @@ impl Process for Kit {
     // level, then per pad: sound, level, tuning, length %, pan
     fn set(&mut self, p: &[f32]) {
         self.level = gain(p[0].into());
-        for (pad, p) in self.pads.iter_mut().zip(p[1..].chunks_exact(PAD)) {
+        for (pad, p) in self.pads.iter_mut().zip(p[1..].as_chunks::<PAD>().0) {
             pad.sound = (p[0] as usize).min(DRUMS.len());
             pad.level = gain(p[1].into());
             pad.pitch = (f64::from(p[2]) / 12.).exp2();
