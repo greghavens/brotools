@@ -15,6 +15,8 @@ pub(crate) struct Identity {
     /// Name and identifier of identical units that nobody set up. They never
     /// replace a lost one, also when they were gone for a while.
     spare: Vec<(String, String)>,
+    /// Most units of a name that were there at once.
+    crowd: BTreeMap<String, usize>,
 }
 
 /// The system's name and the number from 1.
@@ -31,6 +33,7 @@ impl Identity {
             expected: expected.map(str::to_owned).collect(),
             bound: BTreeMap::new(),
             spare: vec![],
+            crowd: BTreeMap::new(),
         }
     }
     fn owner(&self, id: &str) -> Option<&str> {
@@ -64,6 +67,11 @@ impl Identity {
             let new = (base.clone(), id.clone());
             if settled && self.owner(id).is_none() && !self.spare.contains(&new) {
                 self.spare.push(new);
+            }
+            if settled {
+                let here = listed.iter().filter(|(b, _)| b == base).count();
+                let most = self.crowd.entry(base.clone()).or_default();
+                *most = here.max(*most);
             }
         }
     }
@@ -99,9 +107,9 @@ impl Identity {
         // Those that still have no port, or have lost it.
         let missing = |n: &String| self.bound.get(n).and_then(known).is_none();
         let missing: Vec<_> = twins.iter().filter(|(_, n)| missing(n)).collect();
-        let strayed = self.spare.iter().filter(|(b, _)| b == base);
-        let strayed = strayed.filter(|(_, id)| known(id).is_none()).count();
-        let id = if free.len() == present.len() && free.len() >= highest {
+        // While one of them is away, the one that came may be a spare.
+        let whole = present.len() >= self.crowd.get(base).copied().unwrap_or(0);
+        let id = if whole && free.len() == present.len() && free.len() >= highest {
             // Nobody has one, so the numbers count the list as they did when
             // the names were chosen.
             for (number, twin) in &twins {
@@ -109,7 +117,7 @@ impl Identity {
                 self.bound.insert((*twin).clone(), id);
             }
             free[number - 1].clone()
-        } else if self.bound.contains_key(name) && strayed == 0 && missing.len() == free.len() {
+        } else if whole && self.bound.contains_key(name) && missing.len() == free.len() {
             let rank = missing.iter().position(|(_, n)| *n == name);
             free[rank.ok_or_else(|| format!("{name} was not expected"))?].clone()
         } else {
@@ -186,6 +194,9 @@ mod tests {
         i.observe(&all);
         all.remove(0);
         assert!(i.find("Desk", &all).unwrap_err().contains("not connected"));
+        // All gone, and two of the three back.
+        let part = listed(&[("Desk", "60:0"), ("Desk", "61:0")]);
+        assert!(i.find("Desk", &part).is_err() && i.find("Desk #2", &part).is_err());
         // The same at the start.
         let mut i = Identity::new(["Desk", "Desk #2"].into_iter());
         assert!(i.find("Desk", &one).is_err());
