@@ -60,7 +60,8 @@ pub struct Profile {
     #[serde(default)]
     pub main: u8,
     /// Whether the faders feel a hand. Without this a fader counts as held
-    /// while it moves.
+    /// while it moves, and one with a motor only when it moves away from where
+    /// it was sent.
     #[serde(default = "yes")]
     pub touch: bool,
     /// Whether the faders move by themselves. Without this a fader changes
