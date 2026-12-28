@@ -1,6 +1,7 @@
 //! Mixer tables written byte by byte, then opened like any session.
 use super::*;
 use brotools_engine::{Pan, Track};
+use serde_json::json;
 
 const TAG: [u8; 4] = [0x2a, 0, 0, 0];
 
@@ -239,23 +240,84 @@ fn opened(strips: &[Strip]) -> (Session, Vec<serde_json::Value>) {
     opened_with(tables(strips))
 }
 fn opened_with(tables: Vec<Vec<u8>>) -> (Session, Vec<serde_json::Value>) {
-    let mut blocks = sample();
-    blocks.extend(tables);
-    let dir = tempfile::tempdir().unwrap();
-    let song = dir.path().join("Song.ptx");
-    fs::write(&song, document(&blocks, 9)).unwrap();
-    wav(&dir.path().join("Mono.wav"), 1, 96_000);
-    wav(&dir.path().join("Wide.wav"), 2, 48_000);
+    let (_, dir) = converted(tables);
     let out = dir.path().join("New");
-    let project = convert(&song, dir.path(), &out).unwrap();
-    let doc = Session::load(&project).unwrap();
-    doc.prepare(&project).unwrap();
+    let doc = Session::load(&out.join("Session.brotools")).unwrap();
     let report = fs::read(out.join("Import.json")).unwrap();
     let mut report: serde_json::Value = serde_json::from_slice(&report).unwrap();
     let serde_json::Value::Array(warnings) = report["warnings"].take() else {
         panic!("no warnings list")
     };
     (doc, warnings)
+}
+fn converted(tables: Vec<Vec<u8>>) -> (Vec<u8>, tempfile::TempDir) {
+    let mut blocks = sample();
+    blocks.extend(tables);
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.ptx");
+    let raw = document(&blocks, 9);
+    fs::write(&song, &raw).unwrap();
+    wav(&dir.path().join("Mono.wav"), 1, 96_000);
+    wav(&dir.path().join("Wide.wav"), 2, 48_000);
+    let out = dir.path().join("New");
+    let project = convert(&song, dir.path(), &out).unwrap();
+    let doc = Session::load(&project).unwrap();
+    doc.prepare(&project).unwrap();
+    check::matches(&raw, &out, dir.path());
+    (raw, dir)
+}
+
+#[test]
+fn the_separate_reading_notices_an_altered_mixer() {
+    let [mut mono, wide, keys] = sources(
+        vec![
+            Feed {
+                to: ("Band", 101),
+                volume: -60,
+                pans: &[50],
+                ..PLAIN_FEED
+            },
+            Feed {
+                to: ("Hall", 103),
+                volume: -200,
+                pans: &[0],
+                follows: true,
+                ..PLAIN_FEED
+            },
+        ],
+        vec![Feed {
+            to: ("Band", 101),
+            volumes: &[(0, 0), (48_000, -60)],
+            ..PLAIN_FEED
+        }],
+    );
+    mono.inserts = vec![
+        insert(1, None, &[]),
+        insert(0, None, &[("MasterBypassID", 1)]),
+    ];
+    let quieter = Feed {
+        volume: -30,
+        ..PLAIN_FEED
+    };
+    let mut band = strip(0x261e, "Band", vec![quieter]);
+    band.input = Some(("Band", 101));
+    let mut hall = strip(0x261e, "Hall", vec![PLAIN_FEED]);
+    hall.input = Some(("Hall", 103));
+    let (raw, dir) = converted(tables(&[mono, band, wide, hall, keys]));
+    let altered = [
+        ("/tracks/0/gain", json!(0.6)),
+        ("/tracks/0/pan/left", json!(0.4)),
+        ("/tracks/0/mute", json!(true)),
+        ("/tracks/0/routing/output", json!("Hall")),
+        ("/tracks/0/routing/sends/0/gain", json!(0.2)),
+        ("/tracks/0/routing/sends/0/pre_fader", json!(true)),
+        ("/tracks/0/inserts", json!([])),
+        ("/tracks/0/inserts/1/bypass", json!(false)),
+        ("/tracks/1/gain", json!(0.9)),
+        ("/tracks/2/gain_points/1/gain", json!(0.9)),
+        ("/tracks/3/routing/output", json!("Hall")),
+    ];
+    all_noticed(&raw, dir.path(), &altered);
 }
 fn sources<'a>(mono: Vec<Feed<'a>>, wide: Vec<Feed<'a>>) -> [Strip<'a>; 3] {
     [
