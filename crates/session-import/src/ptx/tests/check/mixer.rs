@@ -613,6 +613,69 @@ const STANDS_IN: [(&str, &str, &str); 46] = [
     ("AVID", "PtCt", "pitchcontrol"),
     ("AVID", "VlCr", "velocitycontrol"),
 ];
+/// Bundled plug-ins known by name alone, also listed a second time.
+const NAMED: [(&str, &[&str]); 24] = [
+    ("flanger", &["AIR Flanger"]),
+    ("verb", &["AIR Reverb"]),
+    ("lofi", &["AIR Lo-Fi"]),
+    ("drive", &["AIR Distortion"]),
+    ("ensemble", &["AIR Ensemble", "AIR Multi-Chorus"]),
+    (
+        "moddelay",
+        &[
+            "Mod Delay II",
+            "AIR Dynamic Delay",
+            "moogerfooger Analog Delay",
+        ],
+    ),
+    (
+        "modular",
+        &["moogerfooger Ring Mod", "moogerfooger Ring Modulator"],
+    ),
+    ("layers", &["SynthCell"]),
+    ("amp", &["Eleven", "Eleven Lite", "Eleven Free"]),
+    ("rectifier", &["Recti-Fi"]),
+    (
+        "phaser",
+        &[
+            "AIR Phaser",
+            "moogerfooger 12-Stage Phaser",
+            "moogerfooger Phaser",
+        ],
+    ),
+    ("rotor", &["Voce Spin"]),
+    ("expander", &["Pro Expander"]),
+    ("limiter", &["Pro Limiter", "Maxim"]),
+    ("bus", &["Impact"]),
+    ("multiband", &["Pro Multiband Dynamics"]),
+    ("hall", &["Reverb One", "ReVibe", "ReVibe II"]),
+    ("space", &["Space"]),
+    (
+        "adjuster",
+        &[
+            "Time Adjuster",
+            "TimeAdjuster",
+            "Time Adjuster Short",
+            "Time Adjuster Medium",
+            "Time Adjuster Long",
+        ],
+    ),
+    ("signal", &["Signal Generator"]),
+    ("dither", &["Dither", "POW-r Dither", "POWr Dither"]),
+    ("fold", &["Down Mixer", "Avid Down Mixer"]),
+    ("pitch", &["Pitch II", "Pitch"]),
+    ("click", &["Click II", "Click", "TL Metro"]),
+];
+/// Codes decide first, then names of the makers behind the bundle.
+fn expected(name: &str, maker: &str, product: &str) -> &'static str {
+    if let Some(own) = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product)) {
+        return own.2;
+    }
+    let bundled = ["AVID", "Avid", "Digi", "Wzoo", "BFD ", "TrLn"].contains(&maker);
+    let same = |n: &&str| n.to_lowercase() == name.to_lowercase();
+    let named = NAMED.iter().find(|(_, names)| names.iter().any(same));
+    named.filter(|_| bundled).map_or("", |n| n.0)
+}
 /// A number or switch in a saved plug-in state, found by its name alone.
 fn saved(state: &str, id: &str) -> Option<f64> {
     let byte = |n: usize| u8::from_str_radix(&state[n..n + 2], 16).unwrap();
@@ -632,19 +695,19 @@ fn native(insert: &Value, wired: bool) {
     let identity = &insert["compatibility"];
     let product = identity["product"].as_str().unwrap();
     let maker = identity["manufacturer"].as_str().unwrap();
-    let own = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product));
-    let plugin = own.map_or("", |p| p.2);
+    let name = identity["name"].as_str().unwrap_or_default();
+    let plugin = expected(name, maker, product);
     assert_eq!(insert["plugin"], plugin, "processor for {product}");
     let keyed = matches!(
         plugin,
-        "strip" | "comp" | "procomp" | "gate" | "autopan" | "bus"
+        "strip" | "comp" | "procomp" | "gate" | "autopan" | "bus" | "expander"
     );
     let heard = insert["key"].is_string();
     assert_eq!(heard, keyed && wired, "key input of {product}");
     let set = |id: &str| insert["params"][id].as_f64();
-    match product {
-        "BkOp" => assert_eq!(set("voice"), Some(1.), "voice of {product}"),
-        "LA3A" => assert_eq!(set("speed"), Some(1.), "speed of {product}"),
+    match (plugin, maker, product) {
+        ("drive", "Digi", "BkOp") => assert_eq!(set("voice"), Some(1.), "voice of {product}"),
+        ("opto", "BFD ", "LA3A") => assert_eq!(set("speed"), Some(1.), "speed of {product}"),
         _ => {}
     }
     let state = insert["original_state"].as_str().unwrap_or_default();
@@ -922,6 +985,39 @@ mod tests {
     }
     fn fader(inserts: Value) -> Value {
         json!({"name":"Top","inserts":inserts,"routing":{"output":"Top inserts"}})
+    }
+    #[test]
+    fn names_and_codes_lead_to_the_same_processor_twice() {
+        use brotools_engine::plugins::{Identity, Insert};
+        let plugin = |name: &str, maker: &str, product: &str| {
+            Insert::standing_in(Identity {
+                name: name.into(),
+                manufacturer: maker.into(),
+                product: product.into(),
+                ..Default::default()
+            })
+            .plugin
+        };
+        let mut cases = vec![
+            ("cLiCk iI", "Digi", "????"),
+            ("Click", "Digi", "LA3A"),
+            ("Click", "BFD ", "LA3A"),
+            ("Click", "Else", "????"),
+            ("Mystery", "Digi", "????"),
+        ];
+        cases.extend(STANDS_IN.iter().map(|p| ("any", p.0, p.1)));
+        let names = NAMED.iter().flat_map(|n| n.1);
+        cases.extend(names.map(|n| (*n, "Wzoo", "????")));
+        for (name, maker, product) in cases {
+            let want = expected(name, maker, product);
+            assert_eq!(
+                plugin(name, maker, product),
+                want,
+                "{name} {maker} {product}"
+            );
+        }
+        assert_eq!(plugin("cLiCk iI", "Digi", "????"), "click");
+        assert_eq!(plugin("Click", "BFD ", "LA3A"), "opto");
     }
     #[test]
     fn a_moved_or_inactive_master_needs_its_inserts_behind_it() {
