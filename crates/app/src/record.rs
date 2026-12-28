@@ -106,7 +106,6 @@ impl Recording {
             track: 0,
             inputs: pick.into(),
             path: path.clone(),
-            monitor: Default::default(),
         };
         let inner = Multitrack::on(&device, &[armed], rate, start, setup.block, passes)?;
         Ok(Self {
