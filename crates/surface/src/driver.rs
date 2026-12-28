@@ -53,6 +53,11 @@ struct Line {
     port: Option<Box<dyn Port>>,
     /// When to look at the system again.
     next: Duration,
+    /// Time to wait from the next poll on. Opening a port can take a while,
+    /// so nothing is measured from before it.
+    wait: Option<Duration>,
+    /// The surface does not know of the port yet.
+    joins: bool,
     answered: Duration,
     error: Option<String>,
 }
@@ -63,8 +68,6 @@ pub struct Driver<P> {
     surface: Surface,
     lines: Vec<Line>,
     reopen: bool,
-    /// Not polled yet. An earlier driver may just have closed the ports.
-    fresh: bool,
     /// Time a unit needs between two connections.
     pause: Duration,
 }
@@ -90,6 +93,9 @@ impl<P: Ports> Driver<P> {
             pair,
             port: None,
             next: Duration::ZERO,
+            // An earlier driver may just have closed the ports.
+            wait: Some(pause),
+            joins: false,
             answered: Duration::ZERO,
             error: None,
         };
@@ -98,7 +104,6 @@ impl<P: Ports> Driver<P> {
             surface,
             lines: pairs.into_iter().map(line).collect(),
             pause,
-            fresh: true,
             // Only these answer all the time, so only there is silence a sign.
             reopen: matches!(
                 profile.protocol,
@@ -120,28 +125,37 @@ impl<P: Ports> Driver<P> {
 
     /// Opens missing ports and collects what the units have done.
     pub fn poll(&mut self, now: Duration) -> Vec<Event> {
-        if std::mem::take(&mut self.fresh) {
-            for line in &mut self.lines {
-                line.next = now + self.pause;
-            }
-        }
         for unit in 0..self.lines.len() {
             let line = &mut self.lines[unit];
+            if let Some(wait) = line.wait.take() {
+                line.next = now + wait;
+            }
             if line.port.is_none() && now >= line.next {
-                // Half of it may have been open for a moment.
-                line.next = now + RETRY.max(self.pause);
                 line.answered = now;
                 match self.ports.open(&line.pair) {
                     Ok(port) => {
                         line.port = Some(port);
                         line.next = now + CHECK;
                         line.error = None;
-                        self.surface.connect(unit, now);
+                        line.joins = true;
                     }
-                    Err(e) => line.error = Some(e),
+                    Err(e) => {
+                        line.error = Some(e);
+                        line.next = now + RETRY;
+                        // Half of it may have been open for a moment.
+                        if !self.pause.is_zero() {
+                            line.wait = Some(self.pause);
+                        }
+                    }
+                }
+                if !self.pause.is_zero() {
+                    continue;
                 }
             }
             let line = &mut self.lines[unit];
+            if std::mem::take(&mut line.joins) {
+                self.surface.connect(unit, now);
+            }
             let Some(port) = &mut line.port else { continue };
             let mut bytes = vec![];
             let mut state = port.read(&mut bytes);
@@ -180,6 +194,7 @@ impl<P: Ports> Driver<P> {
     fn lose(&mut self, unit: usize, next: Duration, error: Option<String>) {
         let line = &mut self.lines[unit];
         line.port = None;
+        line.joins = false;
         line.next = next + self.pause;
         line.error = error;
         self.surface.disconnect(unit);
