@@ -7,6 +7,7 @@ mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
 pub mod midi;
+pub mod plugins;
 mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
@@ -76,6 +77,9 @@ pub struct Track {
     pub routing: Routing,
     #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub gain_points: Arc<[GainPoint]>,
+    /// Processed in order ahead of the fader and every send.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inserts: Vec<plugins::Insert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midi: Option<midi::MidiTrack>,
     pub name: String,
@@ -166,6 +170,7 @@ impl Session {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                inserts: vec![],
                 midi: None,
                 name: path
                     .file_stem()
@@ -196,11 +201,15 @@ impl Session {
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
-        if path
-            .extension()
-            .is_some_and(|v| v.eq_ignore_ascii_case("ptx") || v.eq_ignore_ascii_case("ptf"))
-        {
-            return Err("Direct PTX/PTF import unavailable. Use Migrate with AAF audio or a UTF-8 session text export and WAV prints.".into());
+        let is = |ext: &str| {
+            path.extension()
+                .is_some_and(|v| v.eq_ignore_ascii_case(ext))
+        };
+        if is("ptf") {
+            return Err("PTF sessions cannot be read yet. Save a .ptx copy or export AAF.".into());
+        }
+        if is("ptx") {
+            return Err("This is not a Brotools project. Open it from the app.".into());
         }
         let session: Self = serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
         if session.version != 1 {
@@ -236,7 +245,7 @@ impl Session {
         }
         Location::validate(&self.locations)?;
         takes::validate(&self.tracks)?;
-        let graph = routing::Graph::compile(&self.tracks, false)?;
+        let (graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
         let identities = assets::listed(self)?;
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
@@ -299,8 +308,16 @@ impl Session {
             }
         }
 
+        // Rendering runs past the end by the latency and the longest tail.
+        if graph.as_ref().is_some_and(|g| {
+            let extra = g.latency as u64 + (f64::from(self.sample_rate) * plugins::MAX_TAIL) as u64;
+            g.processed && end.checked_add(extra).is_none()
+        }) {
+            return Err("timeline overflow".into());
+        }
         Ok(Player {
             graph,
+            controls,
             monitor: None,
             repeat: None,
             curves: self.tracks.iter().map(|t| t.gain_points.clone()).collect(),
@@ -313,6 +330,8 @@ impl Session {
             pos: 0,
             playing: false,
             rate: self.sample_rate,
+            fed: false,
+            drained: 0,
         })
     }
 }
@@ -392,6 +411,7 @@ struct Region {
 }
 pub struct Player {
     graph: Option<routing::Graph>,
+    controls: plugins::Controls,
     monitor: Option<Vec<[automation::Trim; 2]>>,
     repeat: Option<std::ops::Range<u64>>,
     curves: Vec<Arc<[GainPoint]>>,
@@ -404,6 +424,10 @@ pub struct Player {
     pos: u64,
     playing: bool,
     rate: u32,
+    /// Audio has entered the plug-ins since they were last silenced.
+    fed: bool,
+    /// Frames rendered past the end to let plug-ins finish.
+    drained: u64,
 }
 impl Player {
     pub fn into_score(self) -> midi::Score {
@@ -411,6 +435,45 @@ impl Player {
     }
     pub fn mixer(&self) -> Mixer {
         self.mixer.clone()
+    }
+    /// Live plug-in controls, safe to use while the device plays.
+    pub fn controls(&self) -> plugins::Controls {
+        self.controls.clone()
+    }
+    /// Frames by which plug-ins delay the output.
+    pub fn latency(&self) -> usize {
+        self.graph.as_ref().map_or(0, |g| g.latency)
+    }
+    fn processed(&self) -> bool {
+        self.graph.as_ref().is_some_and(|g| g.processed)
+    }
+    /// Frames after the end in which delays and reverbs still sound.
+    pub fn tail(&mut self) -> u64 {
+        let rate = f64::from(self.rate);
+        let graph = self.graph.as_mut().filter(|g| g.processed);
+        graph.map_or(0, |g| (g.tail() * rate).ceil() as u64)
+    }
+    /// Playback reached the end and every plug-in has finished sounding.
+    pub fn finished(&self) -> bool {
+        self.pos == self.end && !self.playing
+    }
+    fn silence(&mut self) {
+        self.fed = false;
+        self.drained = 0;
+        if let Some(graph) = &mut self.graph {
+            graph.reset();
+        }
+    }
+    fn locate(&self, frame: u64) -> u64 {
+        match &self.repeat {
+            Some(range) if !range.contains(&frame) => range.start,
+            _ => frame.min(self.end),
+        }
+    }
+    /// Offline rendering of at most one tile, past the session end if needed.
+    fn step(&mut self, out: &mut [Frame]) {
+        out.fill([0.; 2]);
+        self.render_span(out, 0);
     }
     pub fn sample_rate(&self) -> u32 {
         self.rate
@@ -440,8 +503,12 @@ impl Player {
         self.seek(self.pos);
         Ok(())
     }
+    /// Continue from the current position. Echoes in flight carry on.
     pub fn play(&mut self) {
-        self.seek(self.pos);
+        let at = self.locate(self.pos);
+        if at != self.pos {
+            self.seek(at);
+        }
         self.playing = true
     }
     pub fn pause(&mut self) {
@@ -450,12 +517,11 @@ impl Player {
     pub fn stop(&mut self) {
         self.pause();
         self.pos = 0;
+        self.silence();
     }
     pub fn seek(&mut self, frame: u64) {
-        self.pos = match &self.repeat {
-            Some(range) if !range.contains(&frame) => range.start,
-            _ => frame.min(self.end),
-        }
+        self.pos = self.locate(frame);
+        self.silence();
     }
     /// Render into caller storage. Trailing frames and paused blocks are silent.
     pub fn render(&mut self, out: &mut [Frame]) {
@@ -474,6 +540,7 @@ impl Player {
             .monitor
             .as_ref()
             .is_some_and(|trims| trims.iter().flatten().any(automation::Trim::active));
+        let processed = self.processed();
         let mut offset = 0;
         let boundary = self.repeat.as_ref().map_or(self.end, |r| r.end);
         while offset < out.len() && self.pos < boundary {
@@ -498,7 +565,7 @@ impl Player {
                 self.pos = range.start;
                 // A full stateless cycle with stable faders is periodic. Copy
                 // within this block instead of rescheduling very short loops.
-                if !ramping && from == range.start && offset < out.len() {
+                if !processed && !ramping && from == range.start && offset < out.len() {
                     let remaining = out.len() - offset;
                     let base = offset - count;
                     while offset < out.len() {
@@ -507,7 +574,8 @@ impl Player {
                         offset += n;
                     }
                     self.pos += (remaining % count) as u64;
-                } else if ramping
+                } else if !processed
+                    && ramping
                     && from == range.start
                     && count <= routing::TILE / 2
                     && let Some(graph) = &mut self.graph
@@ -541,12 +609,37 @@ impl Player {
                 }
             }
         }
-        if self.pos == self.end {
+        if self.pos == self.end && self.repeat.is_none() {
+            self.drain(&mut out[offset..]);
+        }
+    }
+    /// Let latency and tails sound after the last source, then stop.
+    fn drain(&mut self, out: &mut [Frame]) {
+        let total = if self.fed {
+            self.latency() as u64 + self.tail()
+        } else {
+            0
+        };
+        for tile in out.chunks_mut(routing::TILE) {
+            let count = total.saturating_sub(self.drained).min(tile.len() as u64);
+            if count == 0 {
+                break;
+            }
+            self.pos = self.end + self.drained;
+            self.render_span(&mut tile[..count as usize], 0);
+            self.pos = self.end;
+            self.drained += count;
+            for trim in self.monitor.iter_mut().flatten().flatten() {
+                trim.advance(count as usize);
+            }
+        }
+        if self.drained >= total {
             self.pause();
         }
     }
     fn render_span(&mut self, master: &mut [Frame], tile_offset: usize) {
         if let Some(graph) = &mut self.graph {
+            self.fed |= graph.processed;
             graph.clear(master.len());
         }
         let out = &mut *master;
@@ -638,6 +731,28 @@ impl Player {
     ) -> Result<()> {
         self.monitor = None;
         self.repeat = None;
+        if self.processed() {
+            // Tails and envelopes depend on everything before the range, and
+            // the output trails the timeline by the plug-in latency.
+            self.seek(0);
+            let late = self.latency() as u64;
+            let mut buf = [[0.; 2]; routing::TILE];
+            let mut at = 0;
+            while at < range.end + late {
+                let from = if at < range.start + late {
+                    range.start + late
+                } else {
+                    range.end + late
+                };
+                let len = (from - at).min(buf.len() as u64) as usize;
+                self.step(&mut buf[..len]);
+                if at >= range.start + late {
+                    consume(at - late, &buf[..len])?;
+                }
+                at += len as u64;
+            }
+            return Ok(());
+        }
         self.seek(range.start);
         self.play();
         let mut buf = [[0.; 2]; 1024];
@@ -649,14 +764,19 @@ impl Player {
         }
         Ok(())
     }
-    pub fn bounce(self, path: &Path) -> Result<()> {
-        let end = self.end;
-        self.bounce_range(path, 0..end)
+    /// The whole session, including delay and reverb tails after its end.
+    pub fn bounce(mut self, path: &Path) -> Result<()> {
+        let end = self.end + self.tail();
+        self.write(path, 0..end)
     }
+    /// Exactly the chosen frames.
     pub fn bounce_range(self, path: &Path, range: std::ops::Range<u64>) -> Result<()> {
         if range.start > range.end || range.end > self.end || (range.is_empty() && self.end != 0) {
             return Err("range must be inside the session".into());
         }
+        self.write(path, range)
+    }
+    fn write(self, path: &Path, range: std::ops::Range<u64>) -> Result<()> {
         if range.end - range.start > (u32::MAX as u64 - 128) / 8 {
             return Err("mix exceeds RIFF capacity".into());
         }
