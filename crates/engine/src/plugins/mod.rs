@@ -3,12 +3,24 @@
 mod catalog;
 mod dynamics;
 mod eq;
+mod feed;
 mod filter;
+mod harmonic;
+mod impulse;
+mod level;
+mod motion;
+mod notes;
 mod pedals;
+mod room;
 mod space;
+mod synth;
+mod tools;
 mod vintage;
 use super::{Frame, Result, routing::TILE};
-pub use catalog::{CATALOG, Param, Spec, for_identity, spec};
+pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
+use feed::Feed;
+pub(super) use feed::{Act, Cues, beats, cues};
+pub(super) use notes::{ROOM, perform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -33,6 +45,14 @@ pub struct Identity {
     pub bundle: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Impulse {
+    pub media: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Insert {
@@ -46,6 +66,9 @@ pub struct Insert {
     /// Track whose signal drives the detector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Sound file a convolution plays through, relative to the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impulse: Option<Impulse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<Identity>,
     /// Original settings, kept byte for byte in hexadecimal until understood.
@@ -55,8 +78,10 @@ pub struct Insert {
 impl Insert {
     /// Frames of delay this insert adds, known without building it.
     fn latency(&self, spec: &Spec, rate: u32) -> usize {
-        let ahead = spec.params.iter().find(|p| p.id == "look_ahead");
-        dynamics::look_ahead_frames(f64::from(rate), ahead.is_some_and(|p| self.value(p) > 0.5))
+        (spec.late)(f64::from(rate), &self.values(spec))
+    }
+    fn values(&self, spec: &Spec) -> Vec<f32> {
+        spec.params.iter().map(|p| self.value(p)).collect()
     }
     pub fn new(plugin: &str) -> Self {
         Self {
@@ -71,6 +96,16 @@ impl Insert {
             compatibility: Some(identity),
             ..Self::default()
         }
+    }
+    pub fn role(&self) -> Option<Role> {
+        spec(&self.plugin).map(|s| s.role)
+    }
+    /// Sounds the notes of its track, even while bypassed.
+    pub(super) fn plays(&self) -> bool {
+        self.role() == Some(Role::Instrument)
+    }
+    pub(super) fn convolves(&self) -> bool {
+        spec(&self.plugin).is_some_and(|s| s.impulse)
     }
     pub fn title(&self) -> &str {
         match (spec(&self.plugin), &self.compatibility) {
@@ -103,6 +138,9 @@ impl Insert {
         if self.key.is_some() && !spec.keyed {
             return Err(format!("{} on {track} has no key input", spec.name).into());
         }
+        if self.impulse.is_some() && !spec.impulse {
+            return Err(format!("{} on {track} takes no sound file", spec.name).into());
+        }
         for (id, value) in &self.params {
             let p = spec
                 .params
@@ -129,10 +167,30 @@ pub(super) trait Process: Send {
     fn latency(&self) -> usize {
         0
     }
+    /// Something the session plays: a note, a bend or a beat.
+    fn cue(&mut self, _: Act) {}
+    /// Whether notes that began before a jump sound again behind it.
+    fn sustains(&self) -> bool {
+        true
+    }
+    /// Playback jumped. Let go of every note.
+    fn hush(&mut self) {}
+    /// Take a sound file, ahead of playback.
+    fn load(&mut self, _: &[Frame]) {}
     /// Seconds of sound after the input stops. May be infinite.
     fn tail(&self) -> f64 {
         0.
     }
+}
+
+/// Leaves audio alone.
+struct Idle;
+impl Process for Idle {
+    fn set(&mut self, _: &[f32]) {}
+    fn run(&mut self, _: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        0.
+    }
+    fn reset(&mut self) {}
 }
 
 /// Lock-free controls shared with the interface.
@@ -185,6 +243,8 @@ pub(super) struct Plan {
     pub keys: Vec<(String, usize, usize)>,
     /// Whether any insert is available.
     pub active: bool,
+    /// Whether any insert follows notes or beats.
+    pub fed: bool,
     /// Bytes of delay memory.
     pub bytes: f64,
 }
@@ -200,6 +260,9 @@ impl Plan {
             let Some(spec) = spec(&insert.plugin) else {
                 continue;
             };
+            if spec.role == Role::Notes {
+                continue;
+            }
             if !RATES.contains(&rate) {
                 return Err(format!("plug-ins do not run at {rate} Hz").into());
             }
@@ -210,6 +273,7 @@ impl Plan {
             let late = insert.latency(spec, rate);
             plan.latency += late;
             plan.active = true;
+            plan.fed |= spec.role != Role::Audio;
             plan.bytes += spec.storage * f64::from(rate) * size_of::<f64>() as f64;
             plan.bytes += late as f64 * size_of::<Frame>() as f64;
         }
@@ -279,6 +343,7 @@ struct Slot {
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
+    feed: Option<Box<Feed>>,
     dry: Pad,
     held: [Frame; TILE],
     /// Zero is bypassed, one is processed. Moves over a few milliseconds.
@@ -293,23 +358,23 @@ pub(super) struct Rack {
 }
 impl Rack {
     /// Build what `Plan::new` accepted. Key buffers count up in the same order.
+    /// `late` is how far the strip's audio trails the timeline.
     pub fn build(
         inserts: &[Insert],
         rate: u32,
         keys: &mut usize,
+        mut late: usize,
     ) -> (Self, Vec<Option<Arc<Live>>>) {
         let mut rack = Self::default();
         let mut controls = Vec::new();
         for insert in inserts {
-            let Some(spec) = spec(&insert.plugin) else {
+            // Notes are changed before playback, so nothing here runs.
+            let heard = spec(&insert.plugin).filter(|s| s.role != Role::Notes);
+            let Some(spec) = heard else {
                 controls.push(None);
                 continue;
             };
-            let values = spec
-                .params
-                .iter()
-                .map(|p| insert.value(p))
-                .collect::<Vec<_>>();
+            let values = insert.values(spec);
             let mut process = (spec.make)(f64::from(rate), &values);
             process.set(&values);
             let key = insert.key.as_ref().map(|_| {
@@ -318,26 +383,49 @@ impl Rack {
             });
             let live = Arc::new(Live::new(insert, spec));
             controls.push(Some(live.clone()));
-            let late = process.latency();
-            debug_assert_eq!(late, insert.latency(spec, rate));
+            let own = process.latency();
+            debug_assert_eq!(own, insert.latency(spec, rate));
             rack.slots.push(Slot {
                 process,
                 spec,
                 live,
                 current: values,
                 key,
-                dry: Pad::new(late),
+                feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
+                dry: Pad::new(own),
                 held: [[0.; 2]; TILE],
                 blend: if insert.bypass { 0. } else { 1. },
                 fade: 1. / (rate as f32 * 0.005).max(1.),
                 clock: 0,
             });
+            late += own;
         }
         (rack, controls)
     }
-    pub fn run(&mut self, audio: &mut [Frame], keys: &[[Frame; TILE]]) {
+    /// Hand over what the session plays.
+    pub fn attach(&mut self, notes: &Cues, beats: &Cues) {
         for slot in &mut self.slots {
-            slot.run(audio, keys);
+            let cues = match slot.spec.role {
+                Role::Beats => beats,
+                _ => notes,
+            };
+            if let Some(feed) = &mut slot.feed {
+                feed.cues = cues.clone();
+            }
+        }
+    }
+    /// Hand over the sound files, in the order of the inserts using them.
+    pub fn load(&mut self, mut files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
+        for slot in self.slots.iter_mut().filter(|s| s.spec.impulse) {
+            if let Some(file) = files.next().flatten() {
+                slot.process.load(&file);
+            }
+        }
+    }
+    /// `from` is the session frame of the first sample.
+    pub fn run(&mut self, audio: &mut [Frame], keys: &[[Frame; TILE]], from: u64) {
+        for slot in &mut self.slots {
+            slot.run(audio, keys, from);
         }
     }
     /// Return to a freshly prepared state at the current settings.
@@ -345,6 +433,9 @@ impl Rack {
         for slot in &mut self.slots {
             slot.process.reset();
             slot.dry.reset();
+            if let Some(feed) = &mut slot.feed {
+                feed.reset();
+            }
             slot.clock = 0;
             slot.steer(1.);
             slot.blend = slot.target();
@@ -404,14 +495,21 @@ impl Slot {
             self.process.set(&self.current);
         }
     }
-    fn run(&mut self, mut audio: &mut [Frame], keys: &[[Frame; TILE]]) {
+    fn run(&mut self, mut audio: &mut [Frame], keys: &[[Frame; TILE]], frame: u64) {
         let mut from = 0;
+        if let Some(feed) = &mut self.feed {
+            feed.enter(frame, audio.len());
+        }
         while !audio.is_empty() {
             if self.clock == 0 {
                 self.steer(0.2);
                 self.clock = TICK;
             }
-            let count = self.clock.min(audio.len());
+            let mut count = self.clock.min(audio.len());
+            if let Some(feed) = &mut self.feed {
+                feed.play(from, &mut *self.process);
+                count = count.min(feed.quiet(from, count));
+            }
             let (part, rest) = audio.split_at_mut(count);
             self.part(part, self.key.map(|k| &keys[k][from..from + count]));
             self.clock -= count;

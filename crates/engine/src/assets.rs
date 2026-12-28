@@ -46,8 +46,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 
 pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let mut files = BTreeMap::new();
-    let clips = doc.tracks.iter().flat_map(|t| &t.clips);
-    for (media, identity) in clips.flat_map(|c| c.files()) {
+    for (media, identity) in sources(doc) {
         if let Some(hash) = identity
             && (hash.len() != 64
                 || !hash
@@ -65,6 +64,24 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
         }
     }
     Ok(files)
+}
+/// Every media reference of a session with its identity.
+pub(super) fn sources(doc: &Session) -> impl Iterator<Item = (&Path, Option<&str>)> {
+    doc.tracks.iter().flat_map(|t| {
+        let clips = t.clips.iter().flat_map(|c| c.files());
+        let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
+        clips.chain(sounds.map(|i| (i.media.as_path(), i.sha256.as_deref())))
+    })
+}
+/// The same, to change them.
+pub(super) fn references(
+    doc: &mut Session,
+) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
+    doc.tracks.iter_mut().flat_map(|t| {
+        let clips = t.clips.iter_mut().flat_map(|c| c.files_mut());
+        let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
+        clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
+    })
 }
 #[derive(Serialize)]
 struct Mapping {
@@ -105,9 +122,8 @@ impl Session {
             }
             verified.insert(media, actual);
         }
-        let clips = self.tracks.iter_mut().flat_map(|t| &mut t.clips);
-        for (media, identity) in clips.flat_map(|c| c.files_mut()) {
-            *identity = Some(verified[media].clone());
+        for (media, sha256) in references(self) {
+            *sha256 = Some(verified[media].clone());
         }
         Ok(())
     }
@@ -198,11 +214,10 @@ impl Session {
             });
         }
         let mut next = self.clone();
-        let clips = next.tracks.iter_mut().flat_map(|t| &mut t.clips);
-        for (media, identity) in clips.flat_map(|c| c.files_mut()) {
+        for (media, sha256) in references(&mut next) {
             let (target, digest) = &paths[media];
             *media = target.clone();
-            *identity = Some(digest.clone());
+            *sha256 = Some(digest.clone());
         }
         // Validate graph, automation, MIDI and session metadata without
         // caching a second complete decoded copy of a large project.
