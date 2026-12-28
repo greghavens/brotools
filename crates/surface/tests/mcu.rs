@@ -427,6 +427,45 @@ fn a_reset_lets_go_and_redraws() {
 }
 
 #[test]
+fn a_cut_message_never_drives_a_fader_that_may_be_held() {
+    let mut state = tracks(2);
+    let mut s = ready("units=1", &state);
+    let touch = |held| Event::Touch { on: ONE, held };
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    s.receive(0, &[0x90, 0x68, 0x7f], ms(1));
+    // A cut fader message ends nothing, a cut button only itself.
+    s.receive(
+        0,
+        &[0xe0, 0x10, 0x90, 0x5e, 0x7f, 0x90, 0x5e, 0x90, 0x5b],
+        ms(2),
+    );
+    assert_eq!(s.events(), [touch(true), play(true), play(false)]);
+    // This may have been the release. The session's move waits all the same.
+    s.receive(0, &[0x90, 0x68, 0xb0], ms(3));
+    assert_eq!(s.events(), [touch(false)]);
+    state.tracks[0].fader = 1.;
+    s.show(&state, ms(4));
+    assert_eq!(s.output(0), []);
+    // It was not: the hand moves on, and then lets go.
+    s.receive(0, &[0xe0, 0, 0], ms(5));
+    let position = 0.;
+    assert_eq!(
+        s.events(),
+        [touch(true), Event::Fader { on: ONE, position }]
+    );
+    s.receive(0, &[0x90, 0x68, 0], ms(6));
+    assert_eq!(s.events(), [touch(false)]);
+    s.show(&state, ms(6));
+    assert_eq!(s.output(0), [0xe0, 0x7f, 0x7f]);
+    // Doubt also ends with a release that arrives.
+    s.receive(0, &[0x90, 0x68, 0x7f, 0x90, 0x90, 0x68, 0], ms(7));
+    assert_eq!(s.events(), [touch(true), touch(false)]);
+    s.show(&state, ms(8));
+    assert_eq!(s.output(0), [0xe0, 0x7f, 0x7f]);
+}
+
+#[test]
 fn remapped_buttons_act_and_light_as_their_new_selves() {
     let mut state = tracks(20);
     state.lights.insert(Button::Loop);
