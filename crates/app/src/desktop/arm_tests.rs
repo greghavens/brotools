@@ -349,3 +349,50 @@ fn a_finished_scan_without_inputs_is_not_repeated() -> Result<()> {
     assert_eq!(w.studio.io.width(true), None);
     Ok(())
 }
+#[test]
+fn only_an_unknown_device_is_looked_for() -> Result<()> {
+    let track = Window::new(mix::View::Edit)?
+        .studio
+        .doc
+        .unwrap()
+        .tracks
+        .remove(0);
+    for (width, looks) in [(None, true), (Some(0), false), (Some(4), false)] {
+        let ctx = egui::Context::default();
+        let place = Rect::from_min_size(Pos2::ZERO, vec2(80., 20.));
+        let mut asked = None;
+        for pressed in [None, Some(true), Some(false)] {
+            let pos = place.center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let events = [Event::PointerMoved(pos)]
+                .into_iter()
+                .chain(pressed.map(button));
+            let input = RawInput {
+                events: events.collect(),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    asked = source(ui, place, &track, width).or(asked.take());
+                });
+            });
+        }
+        assert_eq!(matches!(asked, Some(Choice::Scan)), looks, "{width:?}");
+    }
+    Ok(())
+}
+#[test]
+fn a_picked_track_that_cannot_record_asks_nothing_during_playback() -> Result<()> {
+    let w = Window::new(mix::View::Edit)?;
+    let doc = w.studio.doc.as_ref().unwrap();
+    let mut arm = Arm::default();
+    // The fourth track is an effect return.
+    arm.press(doc, 0, Some(3), Press::Record(Reach::Picked), false)?;
+    assert!(!arm.has(0) && !arm.has(3));
+    Ok(())
+}
