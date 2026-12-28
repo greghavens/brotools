@@ -53,4 +53,9 @@ actual=$(gh api "repos/$GH_REPO/releases/$id" \
   --jq '.assets[] | "\(.name) \(.state) \(.size) \(.digest)"' | sort)
 test "$actual" = "$expected" || { printf 'Expected:\n%s\nUploaded:\n%s\n' "$expected" "$actual" >&2; exit 1; }
 check_tag
-gh api -X PATCH "repos/$GH_REPO/releases/$id" -f body="$notes" -F draft=false --jq .html_url
+gh api -X PATCH "repos/$GH_REPO/releases/$id" -f body="$notes" -F draft=false --jq .html_url || {
+  # A lost reply does not mean a failed request. Let it settle, then see.
+  sleep "${SETTLE_DELAY:-60}"
+  test "$(gh api "repos/$GH_REPO/releases/$id" --jq .draft)" = false
+  echo "The release is published. Only the reply was lost."
+}
