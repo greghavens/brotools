@@ -5,7 +5,7 @@ use midir::{
     MidiOutputConnection, MidiOutputPort,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
 };
@@ -17,8 +17,8 @@ const CLIENT: &str = "Bro Tools surface";
 /// The MIDI ports of this computer.
 #[derive(Default)]
 pub struct Midi {
-    inputs: Identity,
-    outputs: Identity,
+    /// Inputs and outputs. Open ports keep watch on them.
+    known: Arc<Mutex<(Identity, Identity)>>,
 }
 
 fn input() -> Result<MidiInput, String> {
@@ -64,13 +64,16 @@ fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> (Vec<(String, String)>
 
 impl Ports for Midi {
     fn expect(&mut self, pairs: &[Pair]) {
-        self.inputs = Identity::new(pairs.iter().map(|p| &*p.input));
-        self.outputs = Identity::new(pairs.iter().map(|p| &*p.output));
+        *lock(&self.known) = (
+            Identity::new(pairs.iter().map(|p| &*p.input)),
+            Identity::new(pairs.iter().map(|p| &*p.output)),
+        );
     }
     fn names(&mut self) -> Result<Names, String> {
+        let known = lock(&self.known);
         Ok(Names {
-            inputs: self.inputs.names(&list(&input()?, MidiInputPort::id).0),
-            outputs: self.outputs.names(&list(&output()?, MidiOutputPort::id).0),
+            inputs: known.0.names(&list(&input()?, MidiInputPort::id).0),
+            outputs: known.1.names(&list(&output()?, MidiOutputPort::id).0),
         })
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
@@ -79,8 +82,9 @@ impl Ports for Midi {
             list(&from, MidiInputPort::id),
             list(&to, MidiOutputPort::id),
         );
-        let source = &sources.1[self.inputs.find(&pair.input, &sources.0)?];
-        let sink = &sinks.1[self.outputs.find(&pair.output, &sinks.0)?];
+        let mut known = lock(&self.known);
+        let source = &sources.1[known.0.find(&pair.input, &sources.0)?];
+        let sink = &sinks.1[known.1.find(&pair.output, &sinks.0)?];
         let ids = (source.id(), sink.id());
         let (sender, received) = sync_channel(WAITING);
         let full = Arc::new(AtomicBool::new(false));
@@ -95,8 +99,13 @@ impl Ports for Midi {
             received,
             full,
             ids,
+            known: self.known.clone(),
         }))
     }
+}
+
+fn lock<T>(known: &Mutex<T>) -> MutexGuard<'_, T> {
+    known.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 type Gate = (SyncSender<Vec<u8>>, Arc<AtomicBool>);
@@ -113,6 +122,7 @@ struct Open {
     received: Receiver<Vec<u8>>,
     full: Arc<AtomicBool>,
     ids: (String, String),
+    known: Arc<Mutex<(Identity, Identity)>>,
 }
 impl Port for Open {
     fn read(&mut self, into: &mut Vec<u8>) -> Result<(), String> {
@@ -133,8 +143,13 @@ impl Port for Open {
     }
     fn check(&mut self) -> Result<(), String> {
         // midir reports no removals, so ask for the same port again.
-        let gone = input()?.find_port_by_id(&self.ids.0).is_none()
-            || output()?.find_port_by_id(&self.ids.1).is_none();
+        let sources = list(&input()?, MidiInputPort::id).0;
+        let sinks = list(&output()?, MidiOutputPort::id).0;
+        let mut known = lock(&self.known);
+        known.0.observe(&sources);
+        known.1.observe(&sinks);
+        let gone = !sources.iter().any(|(_, id)| *id == self.ids.0)
+            || !sinks.iter().any(|(_, id)| *id == self.ids.1);
         if gone {
             return Err("the unit was disconnected".into());
         }
