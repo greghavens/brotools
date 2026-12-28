@@ -745,7 +745,7 @@ fn a_take_that_missed_a_whole_pass_can_be_recovered() -> Result<()> {
 }
 
 /// Input and output on converters that differ by `ppm`.
-fn drifted(ppm: f64, passes: Option<Passes>) -> Result<()> {
+fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Stereo(0, 1)]);
     let clock = Arc::new(Clock::new(48000, 0, true));
@@ -764,6 +764,9 @@ fn drifted(ppm: f64, passes: Option<Passes>) -> Result<()> {
     let mut out = vec![0.; 960];
     let zero = StreamInstant::ZERO;
     for n in 0..1200 {
+        if gap == Some(n) {
+            take.shared.fault(ErrorKind::Xrun);
+        }
         let from = f64::from(n) * 480.;
         let data = (0..480)
             .flat_map(|i| [tone((from + f64::from(i)) / real); 2])
@@ -781,6 +784,11 @@ fn drifted(ppm: f64, passes: Option<Passes>) -> Result<()> {
     assert_eq!(take.reached_out(), passes.is_some());
     let takes = takes(take.finish());
     for take in &takes {
+        if gap.is_some_and(|n| n < 1000) {
+            assert!(take.notices.contains("not corrected"), "{}", take.notices);
+            assert_eq!(take.original, None);
+            continue;
+        }
         assert!(take.notices.contains("drift removed"), "{}", take.notices);
         assert!(!take.partial && take.original.as_ref().unwrap().is_file());
         let channels = if take.track == 100 { 1 } else { 2 };
@@ -809,9 +817,12 @@ fn separate_converters_are_brought_back_together() -> Result<()> {
         frames: 480_000,
         count: 1,
     };
-    drifted(200., None)?;
-    drifted(200., Some(passes))?;
-    drifted(-200., Some(passes))
+    drifted(200., None, None)?;
+    drifted(200., Some(passes), None)?;
+    drifted(-200., Some(passes), None)?;
+    // A dropout counts only if the take needs what was lost.
+    drifted(200., Some(passes), Some(700))?;
+    drifted(200., Some(passes), Some(1100))
 }
 
 #[test]
