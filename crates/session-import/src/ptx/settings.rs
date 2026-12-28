@@ -1,12 +1,19 @@
 //! Saved plug-in controls, translated into the controls of our own processors.
 use super::mixer::Slot;
 use brotools_engine::plugins::{Insert, spec};
-use std::collections::BTreeMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 type Values = BTreeMap<String, f64>;
 
 /// Every chunk of a saved state by its code.
 fn chunks(state: &[u8]) -> BTreeMap<&[u8], &[u8]> {
+    split(state).0
+}
+/// The chunks, and whatever follows the last whole one.
+fn split(state: &[u8]) -> (BTreeMap<&[u8], &[u8]>, &[u8]) {
     let mut out = BTreeMap::new();
     // Chunks follow a version and a size.
     let mut rest = state.get(8..).unwrap_or_default();
@@ -19,16 +26,17 @@ fn chunks(state: &[u8]) -> BTreeMap<&[u8], &[u8]> {
         out.insert(&head[20..24], body);
         rest = &tail[body.len()..];
     }
-    out
+    (out, rest)
 }
 /// Named controls: an identifier padded to four bytes, then a big-endian double
-/// for `d_` or integer for `l_`.
-fn named(state: &[u8]) -> Values {
-    let mut out = Values::new();
-    if let Some(body) = chunks(state).get(&b"elck"[..]) {
-        controls(body, &mut out);
-    }
-    out
+/// for `d_` or integer for `l_`. Also tells whether all of them could be read.
+fn named(state: &[u8]) -> (Vec<(String, f64)>, bool) {
+    let mut out = vec![];
+    let (chunks, after) = split(state);
+    let rest = chunks.get(&b"elck"[..]).map(|b| controls(b, &mut out));
+    // One word that starts with a zero closes the list.
+    let whole = rest.is_none_or(|r| r.is_empty() || (r.len() == 4 && r[0] == 0));
+    (out, whole && after.is_empty())
 }
 /// Older plug-ins store positions alone, from the lowest integer to the highest.
 fn positions(state: &[u8], code: &[u8], skip: usize) -> Vec<f64> {
@@ -43,41 +51,75 @@ fn sweep(at: f64, low: f64, high: f64) -> f64 {
     low * (high / low).powf(at)
 }
 
-fn controls(mut body: &[u8], out: &mut Values) {
+fn controls<'a>(mut body: &'a [u8], out: &mut Vec<(String, f64)>) -> &'a [u8] {
     body = body.strip_prefix(&[1; 4]).unwrap_or(body);
     while let Some(end) = body.iter().position(|&b| b == 0) {
         let id = String::from_utf8_lossy(&body[..end]).into_owned();
         let Some(value) = body.get((end / 4 + 1) * 4..) else {
-            return;
+            return body;
         };
         if id.starts_with("d_")
             && let Some((v, rest)) = value.split_first_chunk::<8>()
         {
-            out.insert(id, f64::from_be_bytes(*v));
+            out.push((id, f64::from_be_bytes(*v)));
             body = rest;
         } else if id.starts_with("l_")
             && let Some((v, rest)) = value.split_first_chunk::<4>()
         {
-            out.insert(id, i32::from_be_bytes(*v).into());
+            out.push((id, i32::from_be_bytes(*v).into()));
             body = rest;
         } else {
-            return;
+            return body;
         }
     }
+    body
 }
 
 /// Collects translated controls and names the ones without a counterpart.
 struct Reader<'a> {
     from: Values,
+    /// Names something asked for.
+    seen: RefCell<BTreeSet<String>>,
+    /// Values of plug-ins that leave the names out, in the order of their controls.
+    row: Vec<f64>,
     to: &'a mut Insert,
     unread: Vec<String>,
 }
 impl Reader<'_> {
     fn get(&self, id: &str) -> Option<f64> {
+        self.seen.borrow_mut().insert(id.into());
         self.from.get(id).copied().filter(|v| v.is_finite())
     }
-    fn on(&self, id: &str) -> bool {
-        self.get(id).is_some_and(|v| v != 0.)
+    /// Leaves out what only concerns the window or a part that is off.
+    fn skip(&self, ids: &[&str]) {
+        let ids = ids.iter().map(|&id| id.to_owned());
+        self.seen.borrow_mut().extend(ids);
+    }
+    /// Reports a switch that is missing.
+    fn switch(&mut self, id: &str) -> Option<bool> {
+        let on = self.get(id).map(|v| v != 0.);
+        let name = id[2..].trim_end();
+        if on.is_none() && !self.unread.iter().any(|u| u == name) {
+            self.unread.push(name.into());
+        }
+        on
+    }
+    fn on(&mut self, id: &str) -> bool {
+        self.switch(id) == Some(true)
+    }
+    /// Turns a control on if all of these are. Without them it keeps its default.
+    fn both(&mut self, ids: [&str; 2], control: &str) -> Option<bool> {
+        let on = self.all(ids)?;
+        self.put(control, f64::from(u8::from(on)));
+        Some(on)
+    }
+    /// Whether all of these are on, if the saved state tells.
+    fn all(&mut self, ids: [&str; 2]) -> Option<bool> {
+        match ids.map(|id| self.switch(id)) {
+            [Some(false), _] | [_, Some(false)] => Some(false),
+            [Some(true), Some(true)] => Some(true),
+            _ => None,
+        }
     }
     fn put(&mut self, control: &str, value: f64) {
         let known = spec(&self.to.plugin)
@@ -86,7 +128,10 @@ impl Reader<'_> {
         self.to.set(known, value as f32);
         // Ratios run up to a limiter, which ours reaches at its own maximum.
         let kept = f64::from(self.to.value(known));
-        if (kept - value).abs() > 0.01 * value.abs().max(1.) && !control.ends_with("ratio") {
+        let limits = ["ratio", "comp_ratio", "gate_ratio"].contains(&control)
+            && known.unit == ":1"
+            && value >= f64::from(known.max);
+        if (kept - value).abs() > 0.01 * value.abs().max(1.) && !limits {
             self.unread.push(known.name.into());
         }
     }
@@ -97,6 +142,24 @@ impl Reader<'_> {
                 None => self.unread.push((*id).into()),
             }
         }
+    }
+    /// Copies values without names, scaled from their place in the row.
+    fn line(&mut self, places: &[(usize, &str, f64, f64)]) {
+        for &(n, control, low, high) in places {
+            match self.row.get(n).copied().filter(|v| v.is_finite()) {
+                Some(v) => self.put(control, low + v * (high - low)),
+                None => self.unread.push(control.into()),
+            }
+        }
+    }
+    /// Report a value without a name when it is away from this one.
+    fn expect_at(&mut self, n: usize, name: &str, value: f64) {
+        if self.row.get(n).is_some_and(|v| (v - value).abs() > 1e-6) {
+            self.unread.push(name.into());
+        }
+    }
+    fn tell(&mut self, names: &[&str]) {
+        self.unread.extend(names.iter().map(|&n| n.into()));
     }
     /// Report a control we do not act on when it is away from this value.
     fn expect(&mut self, id: &str, name: &str, value: f64) {
@@ -109,17 +172,22 @@ impl Reader<'_> {
 /// Fills in the controls and returns the names of those that were not applied.
 pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
     let plugin = to.plugin.clone();
-    let from = named(&slot.state);
+    let (from, whole) = named(&slot.state);
+    let row = from.iter().filter(|v| v.0 == "d_").map(|v| v.1).collect();
     let mut r = Reader {
-        from,
+        from: from.into_iter().collect(),
+        seen: RefCell::default(),
+        row,
         to,
         unread: vec![],
     };
     let bare = r.from.is_empty();
     // One of our processors can cover several models, whatever else is known.
-    match r.to.compatibility.as_ref().map(|c| c.product.as_str()) {
-        Some("BkOp") => r.put("voice", 1.),
-        Some("LA3A") => r.put("speed", 1.),
+    let who = r.to.compatibility.as_ref();
+    let who = who.map(|c| (c.manufacturer.as_str(), c.product.as_str()));
+    match (plugin.as_str(), who) {
+        ("drive", Some(("Digi", "BkOp"))) => r.put("voice", 1.),
+        ("opto", Some(("BFD ", "LA3A"))) => r.put("speed", 1.),
         _ => {}
     }
     match plugin.as_str() {
@@ -129,6 +197,9 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
         "fet" => fet(&mut r, slot),
         "opto" => opto(&mut r, slot),
         "program" => program(&mut r, slot),
+        "hall" => hall(&mut r, slot),
+        "modular" => modular(&mut r, slot),
+        "ladder" if bare => ladder(&mut r, slot),
         _ if bare => r.unread.push("all settings".into()),
         "strip" => channel_strip(&mut r),
         "eq7" => seven_band(&mut r),
@@ -157,13 +228,46 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
         "tapeecho" => tape_echo(&mut r),
         "drive" => drive(&mut r),
         "procomp" => modern(&mut r),
+        "tape" => tape(&mut r),
+        "amp" => amp(&mut r),
+        "bus" => bus(&mut r),
+        "autopan" => auto_pan(&mut r),
+        "grand" if r.row.len() == 8 => {
+            r.line(&[(3, "room", 0., 100.), (5, "dynamics", 0., 100.)]);
+            r.tell(&["Level", "Model", "Room Type"]);
+            r.expect_at(4, "Tuning", 0.);
+            r.expect_at(6, "Eco Mode", 0.);
+            r.expect_at(7, "Max Polyphony", 1.);
+        }
+        "layers" => layers(&mut r, slot),
+        "organ" if r.row.len() >= 32 => organ(&mut r),
+        "notestack" => note_stack(&mut r),
+        "pitchcontrol" => pitch_control(&mut r),
+        "velocitycontrol" => velocity_control(&mut r),
         "comp" | "gate" => dynamics(&mut r, plugin == "gate"),
         _ => r.unread.push("all settings".into()),
+    }
+    // A state that was not read at all is already reported whole.
+    if !whole && !r.unread.iter().any(|u| u == "all settings") {
+        r.tell(&["unrecognized data"]);
+    }
+    if !r.unread.iter().any(|u| u == "all settings") {
+        // Whatever nobody asked for was not applied either.
+        let seen = r.seen.take();
+        let left = r
+            .from
+            .keys()
+            .filter(|id| *id != "d_" && !seen.contains(*id));
+        let left = left.map(|id| id[2..].trim_end().to_owned());
+        r.unread.extend(left);
     }
     r.unread
 }
 
 fn seven_band(r: &mut Reader) {
+    for id in ["l_hak1", "l_hak2", "l_hak3"] {
+        r.expect(id, &id[2..], 0.);
+    }
     r.copy(&[
         ("d_inpt", "input", 1.),
         ("d_outp", "output", 1.),
@@ -204,12 +308,14 @@ fn seven_band(r: &mut Reader) {
         ("l_lfrg", "lf_type"),
         ("l_hfrg", "hf_type"),
     ] {
-        let other = r.get(id) == Some(0.);
-        r.put(control, if other { 1. } else { 0. });
+        if let Some(usual) = r.switch(id) {
+            r.put(control, if usual { 0. } else { 1. });
+        }
     }
 }
 
 fn one_band(r: &mut Reader) {
+    r.expect("l_hak1", "hak1", 0.);
     r.copy(&[
         ("l_type", "type", 1.),
         ("d_ctrf", "freq", 1.),
@@ -237,13 +343,22 @@ fn dynamics(r: &mut Reader, gate: bool) {
     } else {
         r.copy(&[("d_sldG", "knee", 1.), ("d_sldD", "gain", 1.)]);
     }
-    if r.on("l_HiFE") {
-        key_filter(r, "d_HiFF", "key_lp");
-        r.expect("l_HiRG", "High Filter Type", 1.);
+    // Without its switch a filter stays off, and what belongs to it is reported.
+    match r.switch("l_HiFE") {
+        Some(true) => {
+            key_filter(r, "d_HiFF", "key_lp");
+            r.expect("l_HiRG", "High Filter Type", 1.);
+        }
+        Some(false) => r.skip(&["d_HiFF", "l_HiRG"]),
+        None => {}
     }
-    if r.on("l_LoFE") {
-        key_filter(r, "d_LoFF", "key_hp");
-        r.expect("l_LoRG", "Low Filter Type", 1.);
+    match r.switch("l_LoFE") {
+        Some(true) => {
+            key_filter(r, "d_LoFF", "key_hp");
+            r.expect("l_LoRG", "Low Filter Type", 1.);
+        }
+        Some(false) => r.skip(&["d_LoFF", "l_LoRG"]),
+        None => {}
     }
     r.expect("l_Phse", "Phase Invert", 0.);
     r.expect("l_sldE", "Side Chain", 0.);
@@ -278,13 +393,14 @@ fn channel_strip(r: &mut Reader) {
     if r.on("l_Fader Volume On/Off") {
         r.copy(&[("d_Fader Volume", "output", 1.)]);
     }
-    let dynamics = r.on("l_Dynamics On/Off");
-    let compress = dynamics && r.on("l_Cmp In/Out");
-    r.put("comp_on", f64::from(u8::from(compress)));
+    r.both(["l_Dynamics On/Off", "l_Cmp In/Out"], "comp_on");
     // A ratio of one leaves the audio alone, so its other controls do not matter.
-    let expand = dynamics && r.on("l_Exp In/Out") && r.get("d_Exp Ratio").is_some_and(|n| n > 1.);
-    r.put("gate_on", f64::from(u8::from(expand)));
-    if expand {
+    let mut expand = r.both(["l_Dynamics On/Off", "l_Exp In/Out"], "gate_on");
+    if expand == Some(true) && r.get("d_Exp Ratio").is_some_and(|n| n <= 1.) {
+        expand = Some(false);
+        r.put("gate_on", 0.);
+    }
+    if expand == Some(true) {
         r.copy(&[
             ("d_Exp Ratio", "gate_ratio", 1.),
             ("d_Exp Knee", "gate_knee", 1.),
@@ -295,41 +411,89 @@ fn channel_strip(r: &mut Reader) {
             ("d_Exp Depth", "gate_range", 1.),
         ]);
         r.expect("d_Exp Hysteresis", "Exp Hysteresis", 0.);
+    } else if expand == Some(false) {
+        r.skip(&[
+            "d_Exp Ratio",
+            "d_Exp Knee",
+            "d_Exp Attack Time",
+            "d_Exp Release Time",
+            "d_Exp Hold Time",
+            "d_Exp Threshold",
+            "d_Exp Depth",
+            "d_Exp Hysteresis",
+        ]);
     }
-    let equalize = r.on("l_EQ On/Off");
     for (id, control) in [
         ("l_EQ Low In/Out", "lf_on"),
         ("l_EQ Low-Mid In/Out", "lmf_on"),
         ("l_EQ High-Mid In/Out", "hmf_on"),
         ("l_EQ High In/Out", "hf_on"),
     ] {
-        let on = equalize && r.on(id);
-        r.put(control, f64::from(u8::from(on)));
+        r.both(["l_EQ On/Off", id], control);
     }
     r.put("mf_on", 0.);
-    if r.on("l_Filters On/Off") {
-        let mut used = [false; 2];
-        for n in ["1", "2"] {
-            if !r.on(&format!("l_Filter {n} In/Out")) {
-                continue;
-            }
-            // High pass and low pass. Band pass and notch have no counterpart.
-            let side = match r.get(&format!("l_Filter {n} Type")) {
-                Some(0.) => 0,
-                Some(1.) => 1,
-                _ => 2,
-            };
-            if side == 2 || std::mem::replace(&mut used[side], true) {
-                r.unread.push(format!("Filter {n}"));
-                continue;
-            }
-            let name = ["hp", "lp"][side];
-            let steep = r.on(&format!("l_Filter {n} Slope 12/24dB"));
-            r.put(&format!("{name}_on"), 1.);
-            r.put(&format!("{name}_slope"), if steep { 3. } else { 1. });
-            let freq = r.get(&format!("d_Filter {n} Frequency")).unwrap_or(1_000.);
-            r.put(&format!("{name}_freq"), freq);
+    let filters = ["1", "2"].map(|n| r.all(["l_Filters On/Off", &format!("l_Filter {n} In/Out")]));
+    for (n, on) in ["1", "2"].into_iter().zip(filters) {
+        if on == Some(false) {
+            r.skip(&[
+                &format!("d_Filter {n} Frequency"),
+                &format!("l_Filter {n} Slope 12/24dB"),
+                &format!("l_Filter {n} Type"),
+                &format!("d_Filter {n} Q"),
+            ]);
         }
+    }
+    for part in [
+        "EQ Low",
+        "EQ Low-Mid",
+        "EQ High-Mid",
+        "EQ High",
+        "Filter 1",
+        "Filter 2",
+        "Sc",
+    ] {
+        let name = format!("{part} Listen In/Out");
+        r.expect(&format!("l_{name}"), &name, 0.);
+    }
+    r.skip(&[
+        "l_Meters Tab",
+        "l_Order Tab",
+        "l_EQ Tab",
+        "l_EQ Range",
+        "l_EQ Reveal",
+        "l_Dynamics Tab",
+        "l_Dynamics Range",
+        "l_Dynamics Reveal",
+    ]);
+    if r.switch("l_Sc Filter In/Out") == Some(false) {
+        r.skip(&["l_Sc Filter Type"]);
+    }
+    let mut used = [false; 2];
+    for (n, on) in ["1", "2"].into_iter().zip(filters) {
+        if on != Some(true) {
+            continue;
+        }
+        // High pass and low pass. Band pass and notch have no counterpart.
+        let side = match r.get(&format!("l_Filter {n} Type")) {
+            Some(0.) => 0,
+            Some(1.) => 1,
+            _ => 2,
+        };
+        if side != 2 {
+            // These two have no width.
+            r.skip(&[&format!("d_Filter {n} Q")]);
+        }
+        if side == 2 || std::mem::replace(&mut used[side], true) {
+            r.unread.push(format!("Filter {n}"));
+            continue;
+        }
+        let name = ["hp", "lp"][side];
+        r.put(&format!("{name}_on"), 1.);
+        if let Some(steep) = r.switch(&format!("l_Filter {n} Slope 12/24dB")) {
+            r.put(&format!("{name}_slope"), if steep { 3. } else { 1. });
+        }
+        let freq = format!("d_Filter {n} Frequency");
+        r.copy(&[(&freq, &format!("{name}_freq"), 1.)]);
     }
     r.expect("l_Process Order", "Process Order", 0.);
     r.expect("l_Fader Volume Pre/Post", "Fader Volume Pre/Post", 0.);
@@ -434,13 +598,16 @@ fn modern(r: &mut Reader) {
         ("d_Depth", "depth", -1.),
         ("l_Sc Listen In/Out", "key_listen", 1.),
     ]);
-    if r.on("l_Sc Filter In/Out") {
-        match r.get("l_Sc Filter Type") {
+    match r.switch("l_Sc Filter In/Out") {
+        Some(true) => match r.get("l_Sc Filter Type") {
             Some(0.) => key_filter(r, "d_Sc Filter Frequency", "key_hp"),
             Some(1.) => key_filter(r, "d_Sc Filter Frequency", "key_lp"),
             _ => r.unread.push("Sc Filter".into()),
-        }
+        },
+        Some(false) => r.skip(&["l_Sc Filter Type", "d_Sc Filter Frequency", "d_Sc Filter Q"]),
+        None => {}
     }
+    r.skip(&["l_Meters Tab"]);
     r.expect("l_Compression Solo", "Compression Solo", 0.);
     // Our detector follows peaks.
     r.expect("l_Sc Detector Type", "Sc Detector Type", 4.);
@@ -468,8 +635,11 @@ fn tape_echo(r: &mut Reader) {
         ("d_Tilt", "tilt", 1.),
         ("l_Hiss", "hiss", 1.),
     ]);
-    let longer = if r.on("l_4X  ") { 4. } else { 1. };
-    r.copy(&[("d_EDly", "delay", 1000. * longer)]);
+    // Without it the length of the delay is not known.
+    if let Some(longer) = r.switch("l_4X  ") {
+        let scale = if longer { 4000. } else { 1000. };
+        r.copy(&[("d_EDly", "delay", scale)]);
+    }
     // The saved time already fits the tempo it was saved at.
     r.expect("l_Sync", "Sync", 0.);
 }
@@ -546,6 +716,362 @@ fn program(r: &mut Reader, slot: &Slot) {
     r.put("cut_freq", (at[7] * 2.).round());
 }
 
+/// The order was found by comparing the state with the named controls that some
+/// sessions store next to it. Times are in seconds, sizes in meters.
+fn hall(r: &mut Reader, slot: &Slot) {
+    let product = r.to.compatibility.as_ref().map(|c| c.product.as_str());
+    let chunks = chunks(&slot.state);
+    let body = chunks.get(&b"All "[..]).copied().unwrap_or_default();
+    // Another product of this family orders its state in a way we do not know.
+    if product != Some("rvb1") || body.len() < 88 * 4 {
+        r.tell(&["all settings"]);
+        return;
+    }
+    let word = |n: usize| {
+        body[n * 4..]
+            .first_chunk()
+            .map_or(0, |b| i32::from_be_bytes(*b))
+    };
+    let real = |n: usize| {
+        body[n * 4..]
+            .first_chunk()
+            .map_or(0., |b| f64::from_be_bytes(*b))
+    };
+    let mut places = vec![
+        (6, "mix".to_string(), 100.),
+        (8, "width".into(), 100.),
+        (10, "level".into(), 100.),
+        (12, "time".into(), 1.),
+        (14, "attack".into(), 100.),
+        (16, "spread".into(), 100.),
+        (18, "size".into(), 1.),
+        (20, "diffusion".into(), 100.),
+        (22, "pre_delay".into(), 1000.),
+        (24, "hf_cut".into(), 1.),
+        (26, "damping".into(), 1.),
+        (29, "er_level".into(), 100.),
+        (31, "er_spread".into(), 100.),
+        (33, "er_delay".into(), 1000.),
+        (36, "ratio".into(), 1.),
+        (38, "threshold".into(), 1.),
+        (40, "chorus".into(), 100.),
+        (42, "chorus_rate".into(), 1.),
+        (44, "eq_low".into(), 1.),
+        (46, "eq_high".into(), 1.),
+        (48, "low_gain".into(), 1.),
+        (50, "mid_gain".into(), 1.),
+        (52, "high_gain".into(), 1.),
+        (54, "color_low".into(), 1.),
+        (56, "color_high".into(), 1.),
+        (58, "low_decay".into(), 1.),
+        (60, "mid_decay".into(), 1.),
+        (62, "high_decay".into(), 1.),
+    ];
+    for n in 0..6 {
+        places.push((64 + n * 2, format!("er_{}_level", n + 1), 1.));
+        places.push((76 + n * 2, format!("er_{}_time", n + 1), 1000.));
+    }
+    for (n, control, scale) in places {
+        if real(n).is_finite() {
+            r.put(&control, real(n) * scale);
+        } else {
+            r.unread.push(control);
+        }
+    }
+    r.put("er_on", f64::from(u8::from(word(35) != 0)));
+    if word(5) != 0 {
+        r.tell(&["100% Wet Mix"]);
+    }
+}
+
+/// Named controls of one session confirm the order.
+fn modular(r: &mut Reader, slot: &Slot) {
+    let at = positions(&slot.state, b"All ", 0);
+    if at.len() < 7 {
+        r.tell(&["all settings"]);
+        return;
+    }
+    r.put("input", (at[0] - 1.) * 12.);
+    r.put("effect", (at[1] * 3.).round());
+    r.put("amount", at[3] * 100.);
+    r.put("modulation", (at[4] * 3.).round());
+    r.put("depth", at[5] * 100.);
+    // The scales of these two are not known.
+    r.tell(&["Effect Frequency", "Mod Rate/Slew/Thresh"]);
+}
+
+/// One session names the first position. The top leaves the filter open.
+fn ladder(r: &mut Reader, slot: &Slot) {
+    match positions(&slot.state, b"All ", 0).first() {
+        Some(&at)
+            if r.to
+                .compatibility
+                .as_ref()
+                .is_some_and(|c| c.product == "LOWP") =>
+        {
+            // Only the top of this scale is certain. Sessions name it 1.0 and
+            // store the word below the highest.
+            if at >= 1. - 0.5f64.powi(31) {
+                r.put("cutoff", 20_000.);
+            } else {
+                r.tell(&["Filter Cutoff"]);
+            }
+            r.tell(&["Resonance", "Envelope", "Drive", "Mix", "Slope", "Response"]);
+        }
+        _ => r.tell(&["all settings"]),
+    }
+}
+
+/// Only the noise control reaches this far down. Nothing tells the others apart.
+fn tape(r: &mut Reader) {
+    r.skip(&[
+        "d_sld1", "l_sld2", "d_sld4", "d_sld5", "l_sld6", "l_sld7", "l_sld8",
+    ]);
+    r.copy(&[("d_sld3", "noise", 1.)]);
+    r.tell(&[
+        "Drive",
+        "Output",
+        "Bias",
+        "Speed",
+        "Machine",
+        "Formula",
+        "Cal Adjust",
+    ]);
+}
+
+/// Named controls of three sessions confirm the order and the scales.
+fn amp(r: &mut Reader) {
+    for (id, control) in [("d_sld1", "input"), ("d_sld2", "output")] {
+        match r.get(id).filter(|v| *v >= 0.) {
+            Some(v) => r.put(control, (20. * v.log10()).max(-60.)),
+            None => r.unread.push(control.into()),
+        }
+    }
+    r.copy(&[
+        ("d_sld3", "gate", 1.),
+        ("d_sld4", "gate_release", 1000.),
+        ("d_sld7", "gain1", 1.),
+        ("d_sld8", "gain2", 1.),
+        ("d_sld9", "master", 1.),
+        ("d_sldA", "treble", 1.),
+        ("d_sldB", "middle", 1.),
+        ("d_sldC", "bass", 1.),
+        ("d_sldD", "presence", 1.),
+        ("l_sldE", "bright", 1.),
+        ("d_sldF", "tremolo", 1.),
+        ("d_sldG", "tremolo_rate", 1.),
+        ("d_sldN", "breakup", 1.),
+    ]);
+    for (id, control) in [("l_sld5", "amp_on"), ("l_sldJ", "cab_on")] {
+        // These say what is left out.
+        match r.get(id) {
+            Some(v) => r.put(control, f64::from(u8::from(v == 0.))),
+            None => r.unread.push(control.into()),
+        }
+    }
+    // The models behind these numbers are not known.
+    r.skip(&["l_sld6", "l_sldK", "l_sldL"]);
+    r.tell(&["Amp Type", "Cab Type", "Mic Type"]);
+    r.expect("l_sldM", "Mic Axis", 0.);
+    r.expect("d_sldO", "Frequency", 1.);
+    r.expect("l_sldP", "sldP", 1.);
+}
+
+/// The letters mean the same as in the other compressor of this maker.
+fn bus(r: &mut Reader) {
+    r.copy(&[
+        ("d_sldC", "threshold", 1.),
+        ("d_sld1", "attack", 1000.),
+        ("l_sld2", "ratio", 1.),
+        ("d_sld3", "release", 1000.),
+        ("d_sldD", "makeup", 1.),
+    ]);
+    r.expect("l_sldE", "sldE", 0.);
+    r.expect("l_sldF", "sldF", 0.);
+}
+
+fn auto_pan(r: &mut Reader) {
+    r.copy(&[
+        ("d_outg", "output", 1.),
+        ("d_wdth", "width", 1.),
+        ("d_temp", "tempo", 1.),
+        ("l_ones", "single", 1.),
+        ("l_etrg", "trigger", 1.),
+        ("d_thrs", "threshold", 1.),
+        ("d_attk", "attack", 1.),
+        ("d_rels", "release", 1.),
+    ]);
+    r.skip(&["l_vers"]);
+    // Selectors are only certain where they rest.
+    r.expect("l_mods", "Mod Source", 0.);
+    r.expect("l_dirn", "Direction", 0.);
+    r.expect("l_wave", "Waveform", 0.);
+    r.expect("l_dura", "Duration", 4.);
+    r.expect("l_mtrg", "MIDI Trigger", 0.);
+    r.expect("l_mbck", "MIDI Beat Clock", 0.);
+    r.expect("l_ukey", "Key Input", 0.);
+    r.expect("d_offs", "Offset", 50.);
+    r.expect("d_angl", "Angle", 0.);
+    r.expect("d_posi", "Position", 100.);
+    r.expect("d_sprd", "Spread", 75.);
+}
+
+/// Sounds are not ours to play, so the nearest of our own takes the place of the
+/// one the saved description names.
+fn layers(r: &mut Reader, slot: &Slot) {
+    let chunks = chunks(&slot.state);
+    let body = chunks.get(&[0; 4][..]).copied().unwrap_or_default();
+    let about = if r.row.len() >= 107 {
+        // The knobs around zero, then twenty-five controls for each part.
+        r.line(&[
+            (0, "attack", -100., 100.),
+            (1, "decay", -100., 100.),
+            (2, "release", -100., 100.),
+            (3, "cutoff", -100., 100.),
+            (4, "envelope", -100., 100.),
+            (14, "a_pan", -100., 100.),
+            (15, "a_on", 0., 1.),
+            (20, "a_low", 0., 127.),
+            (21, "a_high", 0., 127.),
+        ]);
+        let up = (r.row[18] * 72.).round() - 36.;
+        r.put("a_transpose", up);
+        r.expect_at(5, "Fine Tune", 0.5);
+        r.expect_at(19, "Part A Fine Tune", 0.5);
+        r.expect_at(28, "Part A Arp On", 0.);
+        r.tell(&[
+            "Master Level",
+            "Part A Level",
+            "Part A Edit",
+            "Part B, C and D",
+            "Effects",
+        ]);
+        let text = body.get(618..).unwrap_or_default();
+        text.split(|&b| b == 0).next().unwrap_or_default()
+    } else {
+        r.tell(&["all settings"]);
+        let key = b"\"blob\":\"";
+        let at = body.windows(key.len()).position(|w| w == key);
+        let text = at.map_or(&[][..], |at| &body[at + key.len()..]);
+        text.split(|&b| b == b'"').next().unwrap_or_default()
+    };
+    let about = String::from_utf8_lossy(about).to_lowercase();
+    // The last word counts, as in "strings pad".
+    let sounds = [
+        ("pad", 0.),
+        ("string", 1.),
+        ("brass", 2.),
+        ("lead", 3.),
+        ("bass", 4.),
+        ("pluck", 5.),
+        ("dulcimer", 5.),
+        ("guitar", 5.),
+        ("piano", 6.),
+        ("vibraphone", 7.),
+        ("celeste", 7.),
+        ("bell", 7.),
+        ("organ", 8.),
+    ];
+    let first = about.split('.').next().unwrap_or_default();
+    let found = sounds.iter().filter_map(|s| Some((first.rfind(s.0)?, s.1)));
+    if let Some((_, sound)) = found.max_by_key(|f| f.0) {
+        r.put("a_sound", sound);
+    }
+    r.tell(&["Sound"]);
+}
+
+/// Named controls of one session confirm the order.
+fn organ(r: &mut Reader) {
+    for n in 0..9 {
+        let bar = (r.row[3 + n] * 8.).round();
+        r.put(&format!("bar_{}", n + 1), bar);
+    }
+    r.line(&[
+        (13, "percussion", 0., 1.),
+        (17, "key_click", 0., 100.),
+        (28, "balance", -100., 100.),
+        (29, "spread", 0., 100.),
+    ]);
+    if r.row[13] > 0.5 {
+        r.tell(&["Perc. Level", "Perc. Decay", "Perc. Harm."]);
+    }
+    r.tell(&[
+        "Scanner",
+        "Tonewheels",
+        "Ext. Level",
+        "Drive",
+        "Character",
+        "High Cut",
+        "Crossover",
+        "Speed",
+    ]);
+    r.expect_at(2, "Organ Input", 0.5);
+    r.expect_at(25, "Slow Rate", 0.5);
+    r.expect_at(26, "Fast Rate", 0.5);
+    r.expect_at(30, "Output", 0.5);
+    r.expect_at(31, "Acc / Dec", 0.5);
+}
+
+fn note_stack(r: &mut Reader) {
+    for n in 1..=9 {
+        let id = |what: &str| format!("l_Note_Control_{n}_{what}");
+        r.copy(&[
+            (&id("Enabled"), &format!("note_{n}"), 1.),
+            (&id("NoteOffset"), &format!("note_{n}_offset"), 1.),
+            (&id("Velocity"), &format!("note_{n}_velocity"), 1.),
+            (&id("Probability"), &format!("note_{n}_chance"), 1.),
+        ]);
+        let active = r.switch(&id("Active"));
+        if active.is_some_and(|on| r.get(&id("Enabled")) != Some(f64::from(u8::from(on)))) {
+            r.unread.push(format!("Note {n} Active"));
+        }
+    }
+}
+
+fn pitch_control(r: &mut Reader) {
+    r.copy(&[
+        ("l_SelByPitch_ID", "key_on", 1.),
+        ("l_SelByPitch_Filter_ID", "key_side", 1.),
+        ("l_SelByPitch_RangeMin_ID", "key_low", 1.),
+        ("l_SelByPitch_RangeMax_ID", "key_high", 1.),
+        ("l_SelByVel_ID", "vel_on", 1.),
+        ("l_SelByVel_Filter_ID", "vel_side", 1.),
+        ("l_SelByVel_RangeMin_ID", "vel_low", 1.),
+        ("l_SelByVel_RangeMax_ID", "vel_high", 1.),
+        ("l_PitchTrans_Type_ID", "mode", 1.),
+        ("l_PitchTrans_ByOctaves_ID", "octaves", 1.),
+        ("l_PitchTrans_BySemitones_ID", "semitones", 1.),
+        ("l_PitchTrans_ByRangeMin_ID", "from", 1.),
+        ("l_PitchTrans_ByRangeMax_ID", "to", 1.),
+        ("l_PitchTrans_AllNotesToPitch_ID", "all", 1.),
+        ("l_PitchTrans_InKeyScaleSteps_ID", "steps", 1.),
+    ]);
+}
+
+fn velocity_control(r: &mut Reader) {
+    r.copy(&[
+        ("l_VelSelByPitch_ID", "key_on", 1.),
+        ("l_VelSelByPitch_Filter_ID", "key_side", 1.),
+        ("l_VelSelByPitch_RangeMin_ID", "key_low", 1.),
+        ("l_VelSelByPitch_RangeMax_ID", "key_high", 1.),
+        ("l_VelSelByVel_ID", "vel_on", 1.),
+        ("l_VelSelByVel_Filter_ID", "vel_side", 1.),
+        ("l_VelSelByVel_RangeMin_ID", "vel_low", 1.),
+        ("l_VelSelByVel_RangeMax_ID", "vel_high", 1.),
+        ("l_VelCtrl_Type_ID", "mode", 1.),
+        ("l_VelCtrl_SetAllTo_ID", "set", 1.),
+        ("l_VelCtrl_Add_ID", "add", 1.),
+        ("l_VelCtrl_Subtract_ID", "subtract", 1.),
+        ("d_VelCtrl_ScaleBy_ID", "scale", 100.),
+        ("l_VelCtrl_EnableLimit_ID", "limit", 1.),
+        ("l_VelCtrl_LimitMin_ID", "limit_low", 1.),
+        ("l_VelCtrl_LimitMax_ID", "limit_high", 1.),
+        ("l_VelCtrl_EnableRandomize_ID", "randomize", 1.),
+        ("d_VelCtrl_Randomize_ID", "amount", 100.),
+    ]);
+    r.expect("l_VelCtrl_ApplyNoteType_ID", "Apply to", 0.);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +1121,7 @@ mod tests {
             ("d_sldC", -30.),
             ("l_LoFE", 0.),
             ("d_LoFF", 200.),
+            ("l_HiFE", 0.),
         ]);
         assert!(apply(&saved, &mut comp).is_empty());
         for (id, want) in [
@@ -733,14 +1260,14 @@ mod tests {
             ("d_Tilt", 7.),
             ("l_Hiss", 0.),
         ];
-        assert!(apply(&slot(&saved), &mut echo).is_empty());
+        assert_eq!(apply(&slot(&saved), &mut echo), ["LIns"]);
         near(&echo, "mix", 100.);
         near(&echo, "output", 0.5);
         near(&echo, "delay", 375.);
         near(&echo, "wow", 0.35);
         saved[5].1 = 1.;
         saved[7].1 = 6.;
-        assert_eq!(apply(&slot(&saved), &mut echo), ["Sync"]);
+        assert_eq!(apply(&slot(&saved), &mut echo), ["Sync", "LIns"]);
         near(&echo, "delay", 1500.);
         let pedal = slot(&[
             ("d_Driv", 1.68),
@@ -799,6 +1326,390 @@ mod tests {
             near(&comp, control, want);
             assert!(comp.params.contains_key(control), "{control} is off");
         }
+    }
+    fn state_of(chunks: &[(&[u8; 4], Vec<u8>)]) -> Slot {
+        let mut out = vec![0; 8];
+        for (code, body) in chunks {
+            out.extend((body.len() as u32 + 52).to_be_bytes());
+            out.extend([0; 16]);
+            out.extend(*code);
+            out.extend([0; 32]);
+            out.extend(body);
+        }
+        Slot {
+            state: out,
+            ..slot(&[])
+        }
+    }
+    fn positions_of(at: &[f64]) -> Vec<u8> {
+        let word = |v: f64| ((v * 2. - 1.) * 2f64.powi(31)).clamp(-(2f64.powi(31)), 2147483647.);
+        at.iter()
+            .flat_map(|v| (word(*v) as i32).to_be_bytes())
+            .collect()
+    }
+    fn unnamed(values: &[f64]) -> Vec<u8> {
+        let one = |v: &f64| [&b"d_\0\0"[..], &v.to_be_bytes()].concat();
+        [vec![1; 4], values.iter().flat_map(one).collect()].concat()
+    }
+    fn stand_in(maker: &str, product: &str) -> Insert {
+        Insert::standing_in(brotools_engine::plugins::Identity {
+            manufacturer: maker.into(),
+            product: product.into(),
+            ..Default::default()
+        })
+    }
+    fn told(unread: &[String], name: &str) -> bool {
+        unread.iter().any(|u| u == name)
+    }
+    #[test]
+    fn a_hall_reads_seconds_meters_and_reflections() {
+        let mut body = vec![0; 95 * 4];
+        let mut real = |n: usize, v: f64| body[n * 4..n * 4 + 8].copy_from_slice(&v.to_be_bytes());
+        for (n, v) in [
+            (6, 0.5),
+            (8, 1.),
+            (10, 1.),
+            (12, 2.5),
+            (14, 0.4),
+            (16, 0.7),
+            (18, 30.),
+            (20, 0.8),
+            (22, 0.025),
+            (24, 3000.),
+            (26, 4000.),
+            (29, 0.6),
+            (31, 1.),
+            (36, 1.),
+            (38, -12.),
+            (42, 1.),
+            (44, 400.),
+            (46, 3000.),
+            (52, -6.),
+            (54, 400.),
+            (56, 3000.),
+            (58, 1.5),
+            (60, 1.),
+            (62, 1.),
+            (64, -3.),
+            (86, 0.45),
+        ] {
+            real(n, v);
+        }
+        body[35 * 4 + 3] = 1;
+        let mut insert = stand_in("Digi", "rvb1");
+        let saved = state_of(&[(b"All ", body.clone())]);
+        assert_eq!(apply(&saved, &mut insert), Vec::<String>::new());
+        for (id, want) in [
+            ("mix", 50.),
+            ("time", 2.5),
+            ("size", 30.),
+            ("pre_delay", 25.),
+            ("hf_cut", 3000.),
+            ("damping", 4000.),
+            ("er_on", 1.),
+            ("er_1_level", -3.),
+            ("er_6_time", 450.),
+            ("high_gain", -6.),
+            ("low_decay", 1.5),
+        ] {
+            near(&insert, id, want);
+        }
+        // The other hall keeps its state in an order nobody has shown.
+        let mut other = stand_in("Digi", "svrb");
+        assert_eq!(apply(&saved, &mut other), ["all settings"]);
+        assert!(other.params.is_empty());
+        body.truncate(300);
+        let mut short = stand_in("Digi", "rvb1");
+        assert_eq!(
+            apply(&state_of(&[(b"All ", body)]), &mut short),
+            ["all settings"]
+        );
+    }
+    #[test]
+    fn effects_tell_what_they_cannot_read() {
+        let at = positions_of(&[1., 2. / 3., 0.4, 0.25, 1., 0.2, 0.35]);
+        let mut insert = stand_in("Digi", "SciF");
+        let unread = apply(&state_of(&[(b"All ", at)]), &mut insert);
+        assert_eq!(unread, ["Effect Frequency", "Mod Rate/Slew/Thresh"]);
+        near(&insert, "effect", 2.);
+        near(&insert, "modulation", 3.);
+        near(&insert, "amount", 25.);
+        near(&insert, "depth", 20.);
+        let mut insert = stand_in("BFD ", "LOWP");
+        let unread = apply(
+            &state_of(&[(b"All ", positions_of(&[1., 0.]))]),
+            &mut insert,
+        );
+        near(&insert, "cutoff", 20_000.);
+        assert!(told(&unread, "Resonance") && !told(&unread, "Filter Cutoff"));
+        let saved = slot(&[("d_sld1", 6.), ("d_sld3", -60.), ("d_sld4", 3.)]);
+        let mut insert = stand_in("Digi", "TpSt");
+        let unread = apply(&saved, &mut insert);
+        near(&insert, "noise", -60.);
+        near(&insert, "drive", 0.);
+        assert!(told(&unread, "Drive") && !told(&unread, "Noise"));
+        // Numbers without names or proof of their order stay unread.
+        for (maker, product) in [("BFD ", "PSA1"), ("Wzoo", "Chor"), ("Wzoo", "FrqS")] {
+            let mut insert = stand_in(maker, product);
+            let saved = state_of(&[(b"elck", unnamed(&[0.1; 8])), (b"All ", vec![9; 32])]);
+            assert_eq!(apply(&saved, &mut insert), ["all settings"], "{product}");
+            assert!(insert.params.is_empty());
+        }
+    }
+    #[test]
+    fn an_amplifier_reads_gains_as_factors() {
+        let mut saved = vec![
+            ("d_sld1", 0.5),
+            ("d_sld2", 1.),
+            ("d_sld3", -40.),
+            ("d_sld4", 0.25),
+            ("l_sld5", 0.),
+            ("d_sld7", 4.),
+            ("d_sld8", 6.),
+            ("d_sld9", 5.),
+            ("d_sldA", 7.),
+            ("d_sldB", 3.),
+            ("d_sldC", 2.),
+            ("d_sldD", 8.),
+            ("l_sldE", 1.),
+            ("l_sld6", 7.),
+            ("d_sldF", 0.),
+            ("d_sldG", 5.),
+            ("l_sldJ", 1.),
+            ("l_sldK", 4.),
+            ("l_sldP", 1.),
+            ("l_sldL", 0.),
+            ("l_sldM", 0.),
+            ("d_sldN", 2.),
+            ("d_sldO", 1.),
+        ];
+        let mut insert = stand_in("Digi", "Elmk");
+        let names = ["Amp Type", "Cab Type", "Mic Type"];
+        assert_eq!(apply(&slot(&saved), &mut insert), names);
+        for (id, want) in [
+            ("input", -6.0206),
+            ("output", 0.),
+            ("gate", -40.),
+            ("gate_release", 250.),
+            ("treble", 7.),
+            ("middle", 3.),
+            ("bass", 2.),
+            ("bright", 1.),
+            ("amp_on", 1.),
+            ("cab_on", 0.),
+        ] {
+            near(&insert, id, want);
+        }
+        saved[20].1 = 1.;
+        assert!(told(&apply(&slot(&saved), &mut insert), "Mic Axis"));
+        let saved = [
+            ("d_sldC", -18.),
+            ("d_sld1", 0.01),
+            ("l_sld2", 2.),
+            ("d_sld3", 0.05),
+            ("d_sldD", 3.),
+            ("l_sldE", 0.),
+            ("l_sldF", 0.),
+        ];
+        let mut insert = stand_in("Digi", "mpct");
+        assert!(apply(&slot(&saved), &mut insert).is_empty());
+        near(&insert, "threshold", -18.);
+        near(&insert, "attack", 10.);
+        near(&insert, "ratio", 2.);
+        near(&insert, "makeup", 3.);
+    }
+    #[test]
+    fn instruments_take_the_nearest_sound_and_say_so() {
+        let mut row = vec![0.5; 148];
+        (row[15], row[18], row[20], row[21], row[28]) = (1., 48. / 72., 0., 1., 0.);
+        for (about, sound) in [
+            (&b"Wide Strings Pad. More bass"[..], 0.),
+            (b"Round Bass.", 4.),
+            (b"Nothing we know.", 0.),
+        ] {
+            let mut text = vec![0; 618];
+            text.extend(about);
+            text.extend([0; 40]);
+            let mut insert = stand_in("Wzoo", "WSL1");
+            let saved = state_of(&[(b"elck", unnamed(&row)), (&[0; 4], text)]);
+            let unread = apply(&saved, &mut insert);
+            assert!(told(&unread, "Sound") && told(&unread, "Part A Level"));
+            near(&insert, "a_sound", sound);
+            near(&insert, "a_transpose", 12.);
+            near(&insert, "a_high", 127.);
+            near(&insert, "attack", 0.);
+        }
+        let mut insert = stand_in("AVID", "AVPC");
+        let text = b"{\"dependencies\":{\"blob\":\"Tiny_Pluck.blob\"}}".to_vec();
+        let unread = apply(&state_of(&[(&[0; 4], text)]), &mut insert);
+        assert!(told(&unread, "all settings"));
+        let mut row = vec![0.; 32];
+        (row[3], row[6], row[11], row[17]) = (1., 0.375, 0.5, 0.75);
+        (row[2], row[25], row[26], row[28], row[29]) = (0.5, 0.5, 0.5, 0.75, 0.3);
+        (row[30], row[31]) = (0.5, 0.5);
+        let mut insert = stand_in("Wzoo", "DB33");
+        let unread = apply(&state_of(&[(b"elck", unnamed(&row))]), &mut insert);
+        assert!(told(&unread, "Drive") && !told(&unread, "Output"));
+        for (id, want) in [
+            ("bar_1", 8.),
+            ("bar_4", 3.),
+            ("bar_9", 4.),
+            ("balance", 50.),
+        ] {
+            near(&insert, id, want);
+        }
+    }
+    #[test]
+    fn note_effects_read_every_control() {
+        let mut names = vec![];
+        for n in 1..=9 {
+            let on = f64::from(u8::from(n < 3));
+            for (what, value) in [
+                ("NoteOffset", if n == 2 { -12. } else { 0. }),
+                ("Enabled", on),
+                ("Active", on),
+                ("Velocity", 50.),
+                ("Probability", 75.),
+            ] {
+                names.push((format!("l_Note_Control_{n}_{what}"), value));
+            }
+        }
+        let saved = names
+            .iter()
+            .map(|(n, v)| (n.as_str(), *v))
+            .collect::<Vec<_>>();
+        let mut insert = stand_in("AVID", "NtSt");
+        assert!(apply(&slot(&saved), &mut insert).is_empty());
+        for (id, want) in [
+            ("note_2", 1.),
+            ("note_3", 0.),
+            ("note_2_offset", -12.),
+            ("note_2_velocity", 50.),
+            ("note_2_chance", 75.),
+        ] {
+            near(&insert, id, want);
+        }
+    }
+    #[test]
+    fn whatever_is_left_over_is_reported() {
+        let mut saved = vec![
+            ("d_sldC", -18.),
+            ("d_sld1", 0.01),
+            ("l_sld2", 1.),
+            ("d_sld3", 0.05),
+            ("d_sldD", 0.),
+            ("d_Novel", 3.),
+        ];
+        let mut insert = stand_in("Digi", "mpct");
+        assert_eq!(apply(&slot(&saved), &mut insert), ["Novel"]);
+        // A selector beyond ours is no limiter.
+        saved.pop();
+        saved[2].1 = 9.;
+        assert_eq!(apply(&slot(&saved), &mut insert), ["Ratio"]);
+        // A record of an unknown kind stops the reading.
+        saved[2].1 = 1.;
+        let records = &state(&saved)[8 + 56..];
+        let odd = [records, b"x_New\0\0\0\0\0\0\x01"].concat();
+        let unread = apply(&state_of(&[(b"elck", odd)]), &mut insert);
+        assert_eq!(unread, ["unrecognized data"]);
+        let closed = [records, &[0, 0, 6, 80]].concat();
+        assert!(apply(&state_of(&[(b"elck", closed)]), &mut insert).is_empty());
+        // Missing switches keep our defaults.
+        let saved = [("l_Note_Control_1_NoteOffset", 3.)];
+        let mut stack = stand_in("AVID", "NtSt");
+        let unread = apply(&slot(&saved), &mut stack);
+        near(&stack, "note_1", 1.);
+        assert!(told(&unread, "l_Note_Control_1_Enabled"));
+        assert!(told(&unread, "Note_Control_1_Active"));
+        let mut amp = stand_in("Digi", "Elmk");
+        assert!(told(&apply(&slot(&[("d_sld1", 1.)]), &mut amp), "amp_on"));
+        near(&amp, "amp_on", 1.);
+        // A name decides here, so the code of another maker's model must not.
+        let mut click = Insert::standing_in(brotools_engine::plugins::Identity {
+            name: "Click".into(),
+            manufacturer: "Digi".into(),
+            product: "LA3A".into(),
+            ..Default::default()
+        });
+        assert_eq!(click.plugin, "click");
+        assert_eq!(apply(&slot(&[]), &mut click), ["all settings"]);
+        let mut ladder = stand_in("BFD ", "LOWP");
+        for word in [0, 0x7fff_fffdi32] {
+            let below = state_of(&[(b"All ", word.to_be_bytes().to_vec())]);
+            assert!(told(&apply(&below, &mut ladder), "Filter Cutoff"));
+            assert!(ladder.params.is_empty());
+        }
+        for word in [0x7fff_fffei32, i32::MAX] {
+            let top = state_of(&[(b"All ", word.to_be_bytes().to_vec())]);
+            assert!(!told(&apply(&top, &mut ladder), "Filter Cutoff"));
+            near(&ladder, "cutoff", 20_000.);
+        }
+        // A damaged end does not hide behind a whole beginning.
+        let mut insert = stand_in("Digi", "mpct");
+        let saved = [
+            ("d_sldC", -18.),
+            ("d_sld1", 0.01),
+            ("l_sld2", 1.),
+            ("d_sld3", 0.05),
+            ("d_sldD", 0.),
+        ];
+        let whole = state(&saved);
+        let mut body = [0; 57];
+        body[3] = 200;
+        for (more, told) in [(0, false), (20, true), (57, true)] {
+            let torn = Slot {
+                state: [&whole[..], &body[..more]].concat(),
+                ..slot(&[])
+            };
+            let unread = apply(&torn, &mut insert);
+            assert_eq!(!unread.is_empty(), told, "{more} bytes more: {unread:?}");
+        }
+        // Equalizer bands stay on when nothing says otherwise.
+        let mut strip = stand_in("AVID", "ChSt");
+        let unread = apply(&slot(&[("d_EQ Low Gain", 3.)]), &mut strip);
+        assert!(told(&unread, "EQ On/Off") && told(&unread, "EQ Low In/Out"));
+        for on in ["lf_on", "comp_on", "gate_on"] {
+            assert!(!strip.params.contains_key(on), "{on}");
+        }
+        let mut echo = Insert::new("tapeecho");
+        let unread = apply(&slot(&[("d_EDly", 0.5)]), &mut echo);
+        assert!(told(&unread, "4X") && !echo.params.contains_key("delay"));
+        assert!(told(&unread, "EDly"));
+        // Shapes and filters whose switches are missing are named, never chosen.
+        let mut eq = Insert::new("eq7");
+        let unread = apply(&slot(&[("l_in 2", 1.), ("d_gai2", 6.)]), &mut eq);
+        for id in ["hprg", "lprg", "lfrg", "hfrg"] {
+            assert!(told(&unread, id), "{id}");
+        }
+        assert!(!eq.params.contains_key("lf_type"));
+        let mut eq = Insert::new("eq7");
+        let unread = apply(&slot(&[("l_lfrg", 0.)]), &mut eq);
+        assert!(!told(&unread, "lfrg"));
+        near(&eq, "lf_type", 1.);
+        let mut strip = stand_in("AVID", "ChSt");
+        let loose = [("d_Filter 1 Frequency", 80.), ("d_Filter 1 Q", 2.)];
+        let unread = apply(&slot(&loose), &mut strip);
+        assert!(told(&unread, "Filter 1 Q"));
+        for id in ["Filters On/Off", "Filter 1 In/Out", "Filter 2 In/Out"] {
+            assert!(told(&unread, id), "{id}");
+        }
+        assert!(told(&unread, "Filter 1 Frequency"));
+        let half = [
+            ("l_Filters On/Off", 1.),
+            ("l_Filter 1 In/Out", 1.),
+            ("l_Filter 1 Type", 0.),
+            ("d_Filter 1 Q", 2.),
+            ("l_Filter 2 In/Out", 0.),
+            ("d_Filter 2 Q", 2.),
+        ];
+        let unread = apply(&slot(&half), &mut strip);
+        assert!(!told(&unread, "Filter 1 Q") && !told(&unread, "Filter 2 Q"));
+        near(&strip, "hp_on", 1.);
+        assert!(told(&unread, "d_Filter 1 Frequency") && told(&unread, "Filter 1 Slope 12/24dB"));
+        assert!(!strip.params.contains_key("hp_freq"));
+        let mut comp = Insert::new("comp");
+        let unread = apply(&slot(&[("d_HiFF", 900.)]), &mut comp);
+        assert!(told(&unread, "HiFE") && told(&unread, "HiFF"));
     }
     #[test]
     fn models_without_a_state_still_get_their_character() {

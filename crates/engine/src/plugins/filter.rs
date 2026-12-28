@@ -20,6 +20,8 @@ pub enum Shape {
     High,
     Notch,
     Peak,
+    /// Turns phase alone.
+    All,
     LowShelf,
     HighShelf,
 }
@@ -49,6 +51,7 @@ impl Section {
             Shape::Low => [0., 0., 1.],
             Shape::High => [1., -k, -1.],
             Shape::Notch => [1., -k, 0.],
+            Shape::All => [1., -2. * k, 0.],
             Shape::Peak => {
                 k /= a;
                 [1., k * (a * a - 1.), 0.]

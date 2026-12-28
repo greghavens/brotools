@@ -5,18 +5,34 @@ use super::{
 };
 use std::f64::consts::{LN_2, TAU};
 
+/// The area below the curve. This form also holds for large inputs.
+fn area(x: f64) -> f64 {
+    x.abs() + (-2. * x.abs()).exp().ln_1p() - LN_2
+}
 /// Soft clipping averaged between samples, which keeps new overtones from
 /// folding back into the audible range.
 #[derive(Clone, Copy, Default)]
-struct Soft {
+pub(super) struct Soft {
     last: f64,
     area: f64,
 }
 impl Soft {
+    /// At rest on this value, so a leaning curve starts without a step.
+    pub fn at(x: f64) -> Self {
+        Self {
+            last: x,
+            area: area(x),
+        }
+    }
+    /// Lean from one resting value to another.
+    pub fn lean(&mut self, from: f64, to: f64) {
+        if from != to {
+            *self = Self::at(self.last - from + to);
+        }
+    }
     #[inline]
-    fn run(&mut self, x: f64) -> f64 {
-        // The area below the curve. This form also holds for large inputs.
-        let area = x.abs() + (-2. * x.abs()).exp().ln_1p() - LN_2;
+    pub fn run(&mut self, x: f64) -> f64 {
+        let area = area(x);
         let step = x - self.last;
         let y = if step.abs() < 1e-5 {
             ((x + self.last) / 2.).tanh()
@@ -27,11 +43,11 @@ impl Soft {
         y
     }
 }
-fn swing(phase: f64) -> f64 {
+pub(super) fn swing(phase: f64) -> f64 {
     0.5 - 0.5 * (TAU * phase).cos()
 }
 /// Seconds until repeats of this length and level are sixty decibels down.
-fn fade(seconds: f64, feedback: f64) -> f64 {
+pub(super) fn fade(seconds: f64, feedback: f64) -> f64 {
     match feedback.abs() {
         0. => seconds,
         f if f >= 1. => f64::INFINITY,

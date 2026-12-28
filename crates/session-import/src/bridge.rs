@@ -251,6 +251,7 @@ impl<'a> Sources<'a> {
                 fades: None,
                 right: None,
                 sha256: self.verified.get(media).cloned(),
+                props: Default::default(),
             },
         })
     }

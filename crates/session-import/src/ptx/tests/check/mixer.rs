@@ -565,7 +565,7 @@ fn rack(track: &Value) -> Vec<Plugin> {
     read.collect()
 }
 /// Products with a processor of ours, listed here a second time on purpose.
-const STANDS_IN: [(&str, &str, &str); 22] = [
+const STANDS_IN: [(&str, &str, &str); 46] = [
     ("AVID", "ChSt", "strip"),
     ("Digi", "47e3", "eq7"),
     ("Digi", "1be3", "eq1"),
@@ -588,7 +588,94 @@ const STANDS_IN: [(&str, &str, &str); 22] = [
     ("Digi", "BkOp", "drive"),
     ("Digi", "LoFi", "lofi"),
     ("Digi", "Trim", "trim"),
+    ("Digi", "TpSt", "tape"),
+    ("BFD ", "PSA1", "preamp"),
+    ("Digi", "Elmk", "amp"),
+    ("Digi", "pcok", "warmth"),
+    ("Wzoo", "Chor", "ensemble"),
+    ("Wzoo", "FrqS", "shifter"),
+    ("Wzoo", "Wdth", "width"),
+    ("TrLn", "APan", "autopan"),
+    ("Digi", "SciF", "modular"),
+    ("BFD ", "LOWP", "ladder"),
+    ("Wzoo", "VFlt", "ladder"),
+    ("Digi", "mpct", "bus"),
+    ("Digi", "rvb1", "hall"),
+    ("Digi", "svrb", "hall"),
+    ("Digi", "clik", "click"),
+    ("Wzoo", "MiGr", "grand"),
+    ("Wzoo", "WSL1", "layers"),
+    ("AVID", "AVPC", "layers"),
+    ("Wzoo", "Vacu", "solo"),
+    ("Avid", "GVCL", "drums"),
+    ("Wzoo", "DB33", "organ"),
+    ("AVID", "NtSt", "notestack"),
+    ("AVID", "PtCt", "pitchcontrol"),
+    ("AVID", "VlCr", "velocitycontrol"),
 ];
+/// Bundled plug-ins known by name alone, also listed a second time.
+const NAMED: [(&str, &[&str]); 24] = [
+    ("flanger", &["AIR Flanger"]),
+    ("verb", &["AIR Reverb"]),
+    ("lofi", &["AIR Lo-Fi"]),
+    ("drive", &["AIR Distortion"]),
+    ("ensemble", &["AIR Ensemble", "AIR Multi-Chorus"]),
+    (
+        "moddelay",
+        &[
+            "Mod Delay II",
+            "AIR Dynamic Delay",
+            "moogerfooger Analog Delay",
+        ],
+    ),
+    (
+        "modular",
+        &["moogerfooger Ring Mod", "moogerfooger Ring Modulator"],
+    ),
+    ("layers", &["SynthCell"]),
+    ("amp", &["Eleven", "Eleven Lite", "Eleven Free"]),
+    ("rectifier", &["Recti-Fi"]),
+    (
+        "phaser",
+        &[
+            "AIR Phaser",
+            "moogerfooger 12-Stage Phaser",
+            "moogerfooger Phaser",
+        ],
+    ),
+    ("rotor", &["Voce Spin"]),
+    ("expander", &["Pro Expander"]),
+    ("limiter", &["Pro Limiter", "Maxim"]),
+    ("bus", &["Impact"]),
+    ("multiband", &["Pro Multiband Dynamics"]),
+    ("hall", &["Reverb One", "ReVibe", "ReVibe II"]),
+    ("space", &["Space"]),
+    (
+        "adjuster",
+        &[
+            "Time Adjuster",
+            "TimeAdjuster",
+            "Time Adjuster Short",
+            "Time Adjuster Medium",
+            "Time Adjuster Long",
+        ],
+    ),
+    ("signal", &["Signal Generator"]),
+    ("dither", &["Dither", "POW-r Dither", "POWr Dither"]),
+    ("fold", &["Down Mixer", "Avid Down Mixer"]),
+    ("pitch", &["Pitch II", "Pitch"]),
+    ("click", &["Click II", "Click", "TL Metro"]),
+];
+/// Codes decide first, then names of the makers behind the bundle.
+fn expected(name: &str, maker: &str, product: &str) -> &'static str {
+    if let Some(own) = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product)) {
+        return own.2;
+    }
+    let bundled = ["AVID", "Avid", "Digi", "Wzoo", "BFD ", "TrLn"].contains(&maker);
+    let same = |n: &&str| n.eq_ignore_ascii_case(name);
+    let named = NAMED.iter().find(|(_, names)| names.iter().any(same));
+    named.filter(|_| bundled).map_or("", |n| n.0)
+}
 /// A number or switch in a saved plug-in state, found by its name alone.
 fn saved(state: &str, id: &str) -> Option<f64> {
     let byte = |n: usize| u8::from_str_radix(&state[n..n + 2], 16).unwrap();
@@ -608,26 +695,69 @@ fn native(insert: &Value, wired: bool) {
     let identity = &insert["compatibility"];
     let product = identity["product"].as_str().unwrap();
     let maker = identity["manufacturer"].as_str().unwrap();
-    let own = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product));
-    let plugin = own.map_or("", |p| p.2);
+    let name = identity["name"].as_str().unwrap_or_default();
+    let plugin = expected(name, maker, product);
     assert_eq!(insert["plugin"], plugin, "processor for {product}");
-    let keyed = matches!(plugin, "strip" | "comp" | "procomp" | "gate");
+    let keyed = matches!(
+        plugin,
+        "strip" | "comp" | "procomp" | "gate" | "autopan" | "bus" | "expander"
+    );
     let heard = insert["key"].is_string();
     assert_eq!(heard, keyed && wired, "key input of {product}");
     let set = |id: &str| insert["params"][id].as_f64();
-    match product {
-        "BkOp" => assert_eq!(set("voice"), Some(1.), "voice of {product}"),
-        "LA3A" => assert_eq!(set("speed"), Some(1.), "speed of {product}"),
+    match (plugin, maker, product) {
+        ("drive", "Digi", "BkOp") => assert_eq!(set("voice"), Some(1.), "voice of {product}"),
+        ("opto", "BFD ", "LA3A") => assert_eq!(set("speed"), Some(1.), "speed of {product}"),
         _ => {}
     }
     let state = insert["original_state"].as_str().unwrap_or_default();
+    // Controls that mean the same on both sides, up to their unit.
+    let same: &[(&str, &str, f64)] = match (plugin, maker, product) {
+        ("bus", "Digi", "mpct") => &[
+            ("d_sldC", "threshold", 1.),
+            ("d_sld1", "attack", 1000.),
+            ("d_sld3", "release", 1000.),
+            ("d_sldD", "makeup", 1.),
+        ],
+        ("tape", "Digi", "TpSt") => &[("d_sld3", "noise", 1.)],
+        ("amp", "Digi", "Elmk") => &[
+            ("d_sld4", "gate_release", 1000.),
+            ("d_sld7", "gain1", 1.),
+            ("d_sldA", "treble", 1.),
+            ("d_sldC", "bass", 1.),
+        ],
+        ("autopan", "TrLn", "APan") => &[("d_temp", "tempo", 1.), ("d_wdth", "width", 1.)],
+        ("notestack", "AVID", "NtSt") => &[
+            ("l_Note_Control_2_NoteOffset", "note_2_offset", 1.),
+            ("l_Note_Control_4_Enabled", "note_4", 1.),
+            ("l_Note_Control_9_Enabled", "note_9", 1.),
+        ],
+        ("pitchcontrol", "AVID", "PtCt") => &[("l_PitchTrans_Type_ID", "mode", 1.)],
+        ("velocitycontrol", "AVID", "VlCr") => &[
+            ("l_VelCtrl_Type_ID", "mode", 1.),
+            ("l_VelSelByPitch_RangeMin_ID", "key_low", 1.),
+            ("d_VelCtrl_Randomize_ID", "amount", 100.),
+        ],
+        _ => &[],
+    };
+    for &(id, control, scale) in same {
+        let want = saved(state, id).map(|v| v * scale);
+        let want = want.unwrap_or_else(|| panic!("{product} has no {id}"));
+        // A control at rest is left out.
+        let rest = brotools_engine::plugins::spec(plugin)
+            .and_then(|s| s.params.iter().find(|p| p.id == control))
+            .map(|p| f64::from(p.default));
+        let got = set(control).or(rest).unwrap_or(f64::NAN);
+        let close = (got - want).abs() <= 0.001 * want.abs().max(1.);
+        assert!(close, "{control} of {product}: {got} is not {want}");
+    }
     // One switch and frequency for each side, or one for both and a type.
-    let filters: &[(_, _, _, Option<f64>)] = match product {
-        "dn3c" | "dn3e" => &[
+    let filters: &[(_, _, _, Option<f64>)] = match (plugin, maker, product) {
+        ("comp", "Digi", "dn3c") | ("gate", "Digi", "dn3e") => &[
             ("l_HiFE", "d_HiFF", "key_lp", None),
             ("l_LoFE", "d_LoFF", "key_hp", None),
         ],
-        "PrCm" => &[
+        ("procomp", "AVID", "PrCm") => &[
             (
                 "l_Sc Filter In/Out",
                 "d_Sc Filter Frequency",
@@ -855,6 +985,52 @@ mod tests {
     }
     fn fader(inserts: Value) -> Value {
         json!({"name":"Top","inserts":inserts,"routing":{"output":"Top inserts"}})
+    }
+    #[test]
+    fn names_and_codes_lead_to_the_same_processor_twice() {
+        use brotools_engine::plugins::{Identity, Insert};
+        let plugin = |name: &str, maker: &str, product: &str| {
+            Insert::standing_in(Identity {
+                name: name.into(),
+                manufacturer: maker.into(),
+                product: product.into(),
+                ..Default::default()
+            })
+            .plugin
+        };
+        let mut cases = vec![
+            ("cLiCk iI", "Digi", "????"),
+            ("Click", "Digi", "LA3A"),
+            ("Click", "BFD ", "LA3A"),
+            ("Click", "Else", "????"),
+            ("Mystery", "Digi", "????"),
+            // The engine folds the case of plain letters alone.
+            ("Clic\u{212a}", "Digi", "????"),
+        ];
+        cases.extend(STANDS_IN.iter().map(|p| ("any", p.0, p.1)));
+        let names = NAMED.iter().flat_map(|n| n.1);
+        cases.extend(names.map(|n| (*n, "Wzoo", "????")));
+        for (name, maker, product) in cases {
+            let want = expected(name, maker, product);
+            assert_eq!(
+                plugin(name, maker, product),
+                want,
+                "{name} {maker} {product}"
+            );
+        }
+        assert_eq!(plugin("cLiCk iI", "Digi", "????"), "click");
+        assert_eq!(plugin("Click", "BFD ", "LA3A"), "opto");
+        assert_eq!(plugin("Clic\u{212a}", "Digi", "????"), "");
+        // Another maker's codes bring none of our expectations along.
+        for product in [
+            "mpct", "TpSt", "Elmk", "APan", "NtSt", "PtCt", "VlCr", "dn3c", "PrCm",
+        ] {
+            let identity = json!({"name":"Click","manufacturer":"Wzoo","product":product});
+            native(
+                &json!({"plugin":"click","params":{},"compatibility":identity}),
+                false,
+            );
+        }
     }
     #[test]
     fn a_moved_or_inactive_master_needs_its_inserts_behind_it() {
