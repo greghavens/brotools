@@ -111,8 +111,9 @@ impl Stamp {
         })
     }
 }
-/// Offset, frames and bins, of one side or across both.
-type Tile = (u64, u64, usize, Option<usize>);
+/// Offset, frames and bins, of one side or across both, with the recording
+/// of the right side if that is another one.
+type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>);
 #[derive(Clone)]
 struct Cached {
     digest: Option<String>,
@@ -228,9 +229,15 @@ impl MediaPool {
         clip: &Clip,
         bins: usize,
     ) -> Result<Arc<Vec<Frame>>> {
-        if clip.right.is_some() {
+        if let Some(right) = &clip.right {
+            let right = parent(path).join(&right.media).canonicalize()?;
+            let key = (parent(path).join(&clip.media).canonicalize()?, hz);
+            let range = (clip.offset, clip.frames, bins, None, Some(right));
+            if let Some(tile) = self.held(&key, &range) {
+                return Ok(tile);
+            }
             let sides = self.peak_tiles(path, hz, clip, bins)?;
-            return Ok(Arc::new(widest(&sides[0], &sides[1])));
+            return self.hold(key, range, widest(&sides[0], &sides[1]));
         }
         self.tile(path, hz, clip, &clip.media, bins, None)
     }
@@ -264,18 +271,25 @@ impl MediaPool {
         side: Option<usize>,
     ) -> Result<Arc<Vec<Frame>>> {
         let key = (parent(path).join(media).canonicalize()?, hz);
-        let range = (clip.offset, clip.frames, bins, side);
-        if let Some(tile) = self
-            .files
-            .get(&key)
-            .and_then(|entry| entry.tiles.get(&range))
-            .and_then(std::sync::Weak::upgrade)
-        {
+        let range = (clip.offset, clip.frames, bins, side, None);
+        if let Some(tile) = self.held(&key, &range) {
             return Ok(tile);
         }
         let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        let tile = Arc::new(peaks(audio, clip, bins, side)?);
-        if bins <= 8192 {
+        let tile = peaks(audio, clip, bins, side)?;
+        self.hold(key, range, tile)
+    }
+    fn held(&self, key: &(PathBuf, u32), range: &Tile) -> Option<Arc<Vec<Frame>>> {
+        self.files.get(key)?.tiles.get(range)?.upgrade()
+    }
+    fn hold(
+        &mut self,
+        key: (PathBuf, u32),
+        range: Tile,
+        tile: Vec<Frame>,
+    ) -> Result<Arc<Vec<Frame>>> {
+        let tile = Arc::new(tile);
+        if range.2 <= 8192 {
             let entry = self.files.get_mut(&key).ok_or("unprepared media")?;
             if entry.tiles.len() >= 64 && entry.tiles.len().is_power_of_two() {
                 entry.tiles.retain(|_, tile| tile.strong_count() > 0);
