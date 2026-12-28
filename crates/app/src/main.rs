@@ -1,5 +1,6 @@
 mod audio_io;
 mod desktop;
+mod listen;
 mod monitor;
 mod multitrack;
 mod notices;
@@ -183,7 +184,7 @@ fn output(
     pick: Option<audio_io::Pick>,
 ) -> Result<Playback> {
     let playback = open_output(player, &audio_io::resolve(id, false)?, block, pick, None)?;
-    playback._stream.play()?;
+    playback.start()?;
     Ok(playback)
 }
 
@@ -300,10 +301,21 @@ const PLAY: u64 = u64::MAX;
 const PAUSE: u64 = PLAY - 1;
 const STOP: u64 = PLAY - 2;
 struct Playback {
-    _stream: cpal::Stream,
+    /// None without a device, in tests.
+    stream: Option<cpal::Stream>,
+    /// Lets inputs be heard. A take brings a way of its own.
+    plug: overdub::Plug,
     ctrl: Arc<Control>,
     mixer: Mixer,
     inserts: brotools_engine::plugins::Controls,
+}
+impl Playback {
+    fn start(&self) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            stream.play()?;
+        }
+        Ok(())
+    }
 }
 // A natural end pauses the renderer, while play intent survives until
 // the device drains. A seek can arrive during the transition itself.
@@ -335,6 +347,7 @@ struct Renderer {
     player: Player,
     ctrl: Arc<Control>,
     tap: Option<overdub::Tap>,
+    socket: overdub::Socket,
     channels: usize,
     /// First of the picked outputs.
     first: usize,
@@ -345,7 +358,13 @@ struct Renderer {
     playing: bool,
 }
 impl Renderer {
-    fn new(mut player: Player, channels: usize, first: usize, tap: Option<overdub::Tap>) -> Self {
+    fn new(
+        mut player: Player,
+        channels: usize,
+        first: usize,
+        tap: Option<overdub::Tap>,
+        socket: overdub::Socket,
+    ) -> Self {
         player.enable_monitoring();
         let ctrl = Arc::new(Control::default());
         ctrl.position.store(player.position(), Relaxed);
@@ -354,6 +373,7 @@ impl Renderer {
             player,
             ctrl,
             tap,
+            socket,
             channels,
             first,
             scratch: [[0.; 2]; 1024],
@@ -391,6 +411,7 @@ impl Renderer {
             let latency = time.playback.duration_since(time.callback);
             tap.begin(count, now, latency);
         }
+        self.socket.begin(count);
         if commands != [0; 2] {
             self.transition.restart(self.player.sample_rate());
             self.drain_until = None;
@@ -409,6 +430,7 @@ impl Renderer {
             if let Some(tap) = &mut self.tap {
                 tap.monitor.mix(frames);
             }
+            self.socket.mix(frames);
             peak = peak.max(audio_io::place(chunk, self.channels, self.first, frames));
         }
         rt.publish_position(self.player.position(), applied);
@@ -432,7 +454,8 @@ fn stream<T: SizedSample + FromSample<f32>>(
     let mixer = player.mixer();
     let inserts = player.controls();
     let clock = tap.as_ref().map(|t| t.clock.clone());
-    let mut renderer = Renderer::new(player, usize::from(config.channels), first, tap);
+    let (plug, socket) = overdub::socket();
+    let mut renderer = Renderer::new(player, usize::from(config.channels), first, tap, socket);
     let ctrl = renderer.ctrl.clone();
     let errors = ctrl.clone();
     let stream = device.build_output_stream(
@@ -459,7 +482,8 @@ fn stream<T: SizedSample + FromSample<f32>>(
         None,
     )?;
     Ok(Playback {
-        _stream: stream,
+        stream: Some(stream),
+        plug,
         ctrl,
         mixer,
         inserts,
