@@ -116,24 +116,28 @@ fn run<P: Ports>(
 /// A surface the user has set up, kept for the next start.
 struct Desk {
     profile: String,
+    /// The unit from the left with the transport.
+    main: u8,
     pairs: Vec<Pair>,
     worker: std::result::Result<Worker, String>,
 }
 impl Desk {
-    fn new(profile: String, pairs: Vec<Pair>, ctx: &egui::Context) -> Self {
-        let worker = connect(&profile, &pairs, ctx).map_err(|e| e.to_string());
+    fn new(profile: String, main: u8, pairs: Vec<Pair>, ctx: &egui::Context) -> Self {
+        let worker = connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string());
         Self {
             profile,
+            main,
             pairs,
             worker,
         }
     }
 }
-fn connect(name: &str, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
-    let profile = built_in()
+fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
+    let mut profile = built_in()
         .into_iter()
         .find(|p| p.name == name)
         .ok_or("this surface is no longer known")?;
+    (profile.main, profile.units) = (main, u8::try_from(pairs.len())?);
     let (pairs, ctx) = (pairs.to_vec(), ctx.clone());
     if profile.protocol != Protocol::Osc {
         return Worker::start(Midi::default(), &profile, pairs, ctx);
@@ -153,6 +157,7 @@ fn connect(name: &str, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
 struct Panel {
     profiles: Vec<Profile>,
     picked: usize,
+    main: u8,
     pairs: Vec<Pair>,
     names: Names,
     error: String,
@@ -162,6 +167,7 @@ impl Panel {
         let mut panel = Self {
             profiles: built_in(),
             picked: 0,
+            main: 0,
             pairs: vec![],
             names: Names::default(),
             error: String::new(),
@@ -188,6 +194,7 @@ impl Panel {
             },
             _ => Pair::default(),
         };
+        self.main = profile.main;
         self.pairs = vec![fresh; usize::from(profile.units)];
     }
 }
@@ -249,7 +256,7 @@ impl Surfaces {
         let read = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
         self.desks = understood(&read)
             .into_iter()
-            .map(|(profile, pairs)| Desk::new(profile, pairs, ctx))
+            .map(|(profile, main, pairs)| Desk::new(profile, main, pairs, ctx))
             .collect();
     }
     fn save(&self) -> Result<()> {
@@ -266,12 +273,12 @@ impl Surfaces {
         let pair = |p: &Pair| json!([p.input, p.output]);
         let desk = |d: &Desk| {
             let pairs: Vec<_> = d.pairs.iter().map(pair).collect();
-            json!({"profile": d.profile, "ports": pairs})
+            json!({"profile": d.profile, "main": d.main, "ports": pairs})
         };
         self.desks.iter().map(desk).collect()
     }
 }
-fn understood(file: &Value) -> Vec<(String, Vec<Pair>)> {
+fn understood(file: &Value) -> Vec<(String, u8, Vec<Pair>)> {
     let word = |v: &Value| v.as_str().map(str::to_owned);
     let pair = |v: &Value| {
         Some(Pair {
@@ -281,7 +288,8 @@ fn understood(file: &Value) -> Vec<(String, Vec<Pair>)> {
     };
     let desk = |v: &Value| {
         let pairs = v["ports"].as_array()?.iter().map(pair);
-        Some((word(&v["profile"])?, pairs.collect::<Option<_>>()?))
+        let main = v["main"].as_u64().unwrap_or(0).try_into().ok()?;
+        Some((word(&v["profile"])?, main, pairs.collect::<Option<_>>()?))
     };
     let all = file.as_array().into_iter().flatten();
     all.filter_map(desk).take(MOST).collect()
@@ -641,6 +649,19 @@ impl Studio {
                 if let Some(note) = profile.map(|p| &p.note).filter(|n| !n.is_empty()) {
                     ui.label(note);
                 }
+                if !network {
+                    ui.horizontal(|ui| {
+                        let mut units = panel.pairs.len();
+                        ui.label("Units");
+                        ui.add(egui::DragValue::new(&mut units).range(1..=16));
+                        panel.pairs.resize(units, Pair::default());
+                        panel.main = panel.main.min(units as u8 - 1);
+                        let mut main = panel.main + 1;
+                        ui.label("Transport on unit");
+                        ui.add(egui::DragValue::new(&mut main).range(1..=units as u8));
+                        panel.main = main - 1;
+                    });
+                }
                 for (n, pair) in panel.pairs.iter_mut().enumerate() {
                     ui.push_id(n, |ui| {
                         ui.horizontal(|ui| {
@@ -686,7 +707,7 @@ impl Studio {
             self.surfaces.winding = None;
         }
         if add && let Some(profile) = panel.profiles.get(panel.picked) {
-            let desk = Desk::new(profile.name.clone(), panel.pairs.clone(), ctx);
+            let desk = Desk::new(profile.name.clone(), panel.main, panel.pairs.clone(), ctx);
             self.surfaces.desks.push(desk);
             panel.fit();
         }
@@ -845,11 +866,12 @@ mod tests {
         let mut surfaces = Surfaces::default();
         surfaces.desks.push(Desk {
             profile: "HUI".into(),
+            main: 2,
             pairs: pairs.clone(),
             worker: Err("not started".into()),
         });
         let read = understood(&surfaces.written());
-        assert_eq!(read, [("HUI".to_owned(), pairs)]);
+        assert_eq!(read, [("HUI".to_owned(), 2, pairs)]);
         assert!(understood(&json!({"profile": 1})).is_empty());
         assert!(understood(&json!([{"profile": "HUI", "ports": [["one"]]}])).is_empty());
     }
@@ -865,7 +887,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut studio = studio();
-        let desk = Desk::new("OSC tablet".into(), vec![pair], &ctx);
+        let desk = Desk::new("OSC tablet".into(), 0, vec![pair], &ctx);
         assert!(desk.worker.is_ok());
         studio.surfaces.desks.push(desk);
         let osc = |address: &str, value: f32| {
