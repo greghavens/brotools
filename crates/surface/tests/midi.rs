@@ -178,7 +178,7 @@ fn two_controls_for_one_button_hold_it_together() {
 }
 
 #[test]
-fn a_cut_message_lets_go_of_everything() {
+fn a_cut_message_lets_go_of_what_it_may_have_ended() {
     let controls = "{does={button=\"play\"},kind=\"note\",channel=1,number=1},{does={button=\"play\"},kind=\"note\",channel=1,number=2},{does={touch=1},kind=\"note\",channel=1,number=3},{does={fader=1},kind=\"cc\",channel=1,number=1,feedback=true}";
     let mut s = ready("", controls, &state(&[0., 0.]));
     let button = Button::Play;
@@ -187,9 +187,11 @@ fn a_cut_message_lets_go_of_everything() {
     let touch = |held| Event::Touch { on, held };
     s.receive(0, &[0x90, 1, 9, 2, 9, 3, 9], ms(1));
     s.events();
-    // The release of note 1 loses its end.
+    // The release of note 1 loses its end, or everything but its status.
     s.receive(0, &[0x80, 1, 0x80, 2, 0], ms(2));
-    assert_eq!(s.events(), [touch(false), play(false)]);
+    assert_eq!(s.events(), [play(false)], "the touch is another matter");
+    s.receive(0, &[0x90, 1, 9, 2, 9, 0x80, 0x80, 2, 0], ms(2));
+    assert_eq!(s.events(), [play(true), play(false), touch(false)]);
     s.receive(0, &[0x90, 2, 9, 2, 0], ms(3));
     assert_eq!(s.events(), [play(true), play(false)]);
 }
@@ -351,6 +353,10 @@ fn learning_finds_the_control_that_was_moved() {
 #[test]
 fn contradictions_in_a_profile_are_named() {
     for (controls, reason) in [
+        (
+            "{does={pan=1},kind=\"cc\",channel=1,feedback=true},{does={pan=1},kind=\"pitch\",channel=1,feedback=true}",
+            "already sent",
+        ),
         ("{does={fader=3},kind=\"cc\",channel=1}", "strip"),
         ("{does={fader=0},kind=\"cc\",channel=1}", "strip"),
         ("{does={fader=1},kind=\"cc\",channel=17}", "range"),
