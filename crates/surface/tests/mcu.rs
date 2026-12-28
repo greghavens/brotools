@@ -466,6 +466,29 @@ fn a_cut_message_never_drives_a_fader_that_may_be_held() {
 }
 
 #[test]
+fn doubt_does_not_carry_a_hand_to_another_track() {
+    let state = tracks(16);
+    // The bank moves before the cut, or after it.
+    for early in [true, false] {
+        let mut s = ready("units=1", &state);
+        s.receive(0, &[0x90, 0x68, 0x7f], ms(1));
+        if early {
+            s.view(8);
+        }
+        s.receive(0, &[0x90, 0x68, 0xb0], ms(2));
+        s.view(8);
+        s.events();
+        s.receive(0, &[0xe0, 0, 0x20], ms(3));
+        assert_eq!(s.events(), []);
+        s.show(&state, ms(3));
+        assert!(!has(&s.output(0), &[0xe0, 0, 0]));
+        s.receive(0, &[0x90, 0x68, 0x7f], ms(4));
+        let on = Target::Track(108);
+        assert_eq!(s.events(), [Event::Touch { on, held: true }]);
+    }
+}
+
+#[test]
 fn remapped_buttons_act_and_light_as_their_new_selves() {
     let mut state = tracks(20);
     state.lights.insert(Button::Loop);
