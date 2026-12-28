@@ -251,6 +251,8 @@ type Command = (Option<u8>, Vec<u8>);
 struct Flight {
     kind: u8,
     commands: Vec<Command>,
+    /// It has to go out, for the first time or again.
+    due: bool,
     /// The port has it. Until then no answer can be meant for it.
     left: bool,
     counter: u32,
@@ -289,8 +291,11 @@ pub(crate) struct DigiNet {
     queue: VecDeque<Command>,
     /// When data was last sent. Acknowledgments do not keep a desk awake.
     spoke: Duration,
-    /// Numbers of the last frames that were carried out.
+    /// Numbers of the last frames that were carried out, and the highest.
     done: VecDeque<u32>,
+    newest: Option<u32>,
+    /// A number from before the highest that was not a repetition.
+    stale: Option<u32>,
     nudge: bool,
     held: [Option<Button>; 2],
     grips: [Grip; MOST_STRIPS],
@@ -342,6 +347,8 @@ impl DigiNet {
             queue: VecDeque::new(),
             spoke: Duration::ZERO,
             done: VecDeque::new(),
+            newest: None,
+            stale: None,
             nudge: false,
             held: [None; 2],
             grips: [Grip::default(); MOST_STRIPS],
@@ -367,19 +374,18 @@ impl DigiNet {
         utility.chain(COMMON).chain(own.iter().copied())
     }
 
-    fn send(&mut self, kind: u8, commands: Vec<Command>, now: Duration, out: &mut Vec<u8>) {
+    fn send(&mut self, kind: u8, commands: Vec<Command>, now: Duration) {
         self.counter = self.counter.wrapping_add(commands.len() as u32);
         self.spoke = now;
-        let flight = Flight {
+        self.flight = Some(Flight {
             kind,
             commands,
+            due: true,
             left: false,
             counter: self.counter,
             at: now,
             retry: 0,
-        };
-        out.extend(flight.frame());
-        self.flight = Some(flight);
+        });
     }
     fn answers(&self, counter: u32) -> bool {
         let flight = self.flight.as_ref();
@@ -393,13 +399,13 @@ impl DigiNet {
         }
     }
     /// Sends what waits, one frame at a time.
-    fn pump(&mut self, now: Duration, out: &mut Vec<u8>) {
+    fn pump(&mut self, now: Duration) {
         if self.flight.is_some() {
             return;
         }
         match self.link {
             Link::Off => return,
-            Link::Waking => return self.send(WAKE, vec![], now, out),
+            Link::Waking => return self.send(WAKE, vec![], now),
             Link::Up => {}
         }
         // Released faders first: 24 orders always fit.
@@ -417,7 +423,7 @@ impl DigiNet {
             commands.extend(self.queue.pop_front());
         }
         if !commands.is_empty() {
-            self.send(DATA, commands, now, out);
+            self.send(DATA, commands, now);
         }
     }
     /// Takes back every order for a fader that a hand is now on. If its frame
@@ -464,20 +470,41 @@ impl DigiNet {
                 let number = word(4);
                 io.bytes.extend(frame(ACK, self.counter, number, 0, 0, &[]));
                 // It repeats what it thinks was lost.
-                let behind = |newest: &u32| (number.wrapping_sub(*newest) as i32) < 0;
-                let late = header[12..14] != [0, 0] && self.done.back().is_some_and(behind);
-                if late || self.done.contains(&number) {
+                if self.done.contains(&number) {
                     return;
                 }
+                let after = |old: u32| number.wrapping_sub(old) as i32 > 0;
+                if self.newest.is_some_and(|n| !after(n)) {
+                    // Two new ones in a row mean that it counts from the start
+                    // again. One can be a straggler.
+                    let first = header[12..14] == [0, 0];
+                    if !first || !self.stale.is_some_and(after) {
+                        self.stale = first.then_some(number);
+                        return;
+                    }
+                    self.done.clear();
+                    self.message(Message::Cut(0, None), now, io);
+                }
+                (self.newest, self.stale) = (Some(number), None);
                 if self.done.len() == REMEMBERED {
                     self.done.pop_front();
                 }
                 self.done.push_back(number);
                 self.high = None;
                 let mut parser = Parser::default();
+                let mut commands = 0;
                 // No command goes on in the next frame.
                 for b in body.iter().chain(&[0xf7]) {
-                    parser.feed(*b, &mut |m| self.message(m, now, io));
+                    parser.feed(*b, &mut |m| {
+                        // Both halves of a position are one.
+                        let low = matches!(m, Message::Short(0xb0, 0x20..=0x3f, _));
+                        commands += u8::from(!(low && self.high.is_some()));
+                        self.message(m, now, io);
+                    });
+                }
+                // What is missing may have been a release.
+                if body.first().is_some_and(|b| *b >= 0x80) && commands < header[15] {
+                    self.message(Message::Cut(0, None), now, io);
                 }
             }
             _ => {}
@@ -677,15 +704,21 @@ impl Codec for DigiNet {
         inbox.drain(..at);
         self.inbox = inbox;
     }
-    fn taken(&mut self) {
-        if let Some(flight) = &mut self.flight {
-            flight.left = true;
+    /// Only here does a frame become bytes. So a touch, an answer or another
+    /// desk can stop it until then.
+    fn leave(&mut self, out: &mut Vec<u8>) {
+        if let Some(flight) = self.flight.as_mut().filter(|f| f.due) {
+            out.extend(flight.frame());
+            (flight.due, flight.left) = (false, true);
         }
+    }
+    fn returns(&self) -> bool {
+        true
     }
     fn tick(&mut self, now: Duration, io: &mut Io) {
         self.expire(now, io);
         if let Some(f) = &mut self.flight {
-            if !f.left || now.saturating_sub(f.at) < AGAIN {
+            if f.due || now.saturating_sub(f.at) < AGAIN {
                 return;
             }
             if f.retry == TRIES {
@@ -693,22 +726,22 @@ impl Codec for DigiNet {
             }
             f.retry += 1;
             f.at = now;
-            io.bytes.extend(f.frame());
+            f.due = true;
             return;
         }
         // With nothing waiting, `draw` follows and fills the frame.
         if self.link != Link::Up || !self.queue.is_empty() {
-            self.pump(now, &mut io.bytes);
+            self.pump(now);
         }
         let quiet = now.saturating_sub(self.spoke) >= KEEP_ALIVE;
         if self.link == Link::Up && self.flight.is_none() && quiet {
-            self.send(DATA, vec![(None, vec![0])], now, &mut io.bytes);
+            self.send(DATA, vec![(None, vec![0])], now);
         }
     }
     fn ready(&self) -> bool {
         self.link == Link::Up && self.flight.is_none() && self.queue.is_empty()
     }
-    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
+    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, _out: &mut Vec<u8>) {
         let mut queue = std::mem::take(&mut self.queue);
         let mut put = |slot, bytes: &[u8]| {
             let mut one = vec![];
@@ -732,6 +765,6 @@ impl Codec for DigiNet {
         }
         self.counter(face.counter, &mut put);
         self.queue = queue;
-        self.pump(now, out);
+        self.pump(now);
     }
 }
