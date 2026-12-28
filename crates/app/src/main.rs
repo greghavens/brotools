@@ -150,8 +150,7 @@ fn main() -> Result<()> {
 fn devices() -> Result<()> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
-    let (devices, _) = audio_io::enumerate()?;
-    for dev in devices {
+    for dev in audio_io::enumerate()?.endpoints {
         if let Err(e) = writeln!(out, "{}  {}", dev.id, dev.name) {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 return Ok(());
@@ -172,36 +171,41 @@ fn devices() -> Result<()> {
     Ok(())
 }
 
-fn output(player: Player, id: Option<&str>, block: Option<u32>) -> Result<Playback> {
-    let playback = open_output(player, &audio_io::resolve(id, false)?, block, None)?;
+fn output(
+    player: Player,
+    id: Option<&str>,
+    block: Option<u32>,
+    pick: Option<audio_io::Pick>,
+) -> Result<Playback> {
+    let playback = open_output(player, &audio_io::resolve(id, false)?, block, pick, None)?;
     playback._stream.play()?;
     Ok(playback)
 }
 
-/// Build the stream without starting it. The mix uses the first two channels.
+/// Build the stream without starting it.
 fn open_output(
     player: Player,
     device: &cpal::Device,
     block: Option<u32>,
+    pick: Option<audio_io::Pick>,
     tap: Option<overdub::Tap>,
 ) -> Result<Playback> {
-    let config = audio_io::pick(
-        device.supported_output_configs()?,
-        2,
-        2,
-        player.sample_rate(),
-        block,
-    )
-    .ok_or("device needs two outputs at session rate and requested buffer size")?;
+    let configs = device.supported_output_configs()?;
+    let config = audio_io::choose_output(configs, player.sample_rate(), block, pick);
+    let config = config.ok_or_else(|| {
+        let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
+        format!("device cannot play at the session rate and requested buffer size{pair}")
+    })?;
+    let first = pick.map_or(0, |p| usize::from(p.first));
     let format = config.sample_format();
     let config = audio_io::stream_config(config, block);
     println!("{} {format:?} {config:?}", device.id()?);
     match format {
-        SampleFormat::F32 => stream::<f32>(player, device, config, tap),
-        SampleFormat::F64 => stream::<f64>(player, device, config, tap),
-        SampleFormat::I32 => stream::<i32>(player, device, config, tap),
-        SampleFormat::I24 => stream::<cpal::I24>(player, device, config, tap),
-        SampleFormat::I16 => stream::<i16>(player, device, config, tap),
+        SampleFormat::F32 => stream::<f32>(player, device, config, first, tap),
+        SampleFormat::F64 => stream::<f64>(player, device, config, first, tap),
+        SampleFormat::I32 => stream::<i32>(player, device, config, first, tap),
+        SampleFormat::I24 => stream::<cpal::I24>(player, device, config, first, tap),
+        SampleFormat::I16 => stream::<i16>(player, device, config, first, tap),
         _ => unreachable!(),
     }
 }
@@ -327,6 +331,8 @@ struct Renderer {
     ctrl: Arc<Control>,
     tap: Option<overdub::Tap>,
     channels: usize,
+    /// First of the picked outputs.
+    first: usize,
     scratch: [[f32; 2]; 1024],
     drain_until: Option<cpal::StreamInstant>,
     transition: monitor::Transition,
@@ -334,7 +340,7 @@ struct Renderer {
     playing: bool,
 }
 impl Renderer {
-    fn new(mut player: Player, channels: usize, tap: Option<overdub::Tap>) -> Self {
+    fn new(mut player: Player, channels: usize, first: usize, tap: Option<overdub::Tap>) -> Self {
         player.enable_monitoring();
         let ctrl = Arc::new(Control::default());
         ctrl.position.store(player.position(), Relaxed);
@@ -344,6 +350,7 @@ impl Renderer {
             ctrl,
             tap,
             channels,
+            first,
             scratch: [[0.; 2]; 1024],
             drain_until: None,
             transition: monitor::Transition::default(),
@@ -397,12 +404,7 @@ impl Renderer {
             if let Some(tap) = &mut self.tap {
                 tap.monitor.mix(frames);
             }
-            for (dst, frame) in chunk.chunks_exact_mut(self.channels).zip(frames) {
-                for (x, dst) in frame.iter().chain(std::iter::repeat(&0.)).zip(dst) {
-                    peak = peak.max(x.abs());
-                    *dst = T::from_sample(if x.is_finite() { x.clamp(-1., 1.) } else { 0. });
-                }
-            }
+            peak = peak.max(audio_io::place(chunk, self.channels, self.first, frames));
         }
         rt.publish_position(self.player.position(), applied);
         rt.peak.fetch_max(u64::from(peak.to_bits()), Relaxed);
@@ -419,11 +421,12 @@ fn stream<T: SizedSample + FromSample<f32>>(
     player: Player,
     device: &cpal::Device,
     config: cpal::StreamConfig,
+    first: usize,
     tap: Option<overdub::Tap>,
 ) -> Result<Playback> {
     let mixer = player.mixer();
     let inserts = player.controls();
-    let mut renderer = Renderer::new(player, usize::from(config.channels), tap);
+    let mut renderer = Renderer::new(player, usize::from(config.channels), first, tap);
     let ctrl = renderer.ctrl.clone();
     let errors = ctrl.clone();
     let stream = device.build_output_stream(
@@ -449,7 +452,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
     })
 }
 fn play(player: Player, id: Option<&String>) -> Result<()> {
-    let playback = output(player, id.map(String::as_str), None)?;
+    let playback = output(player, id.map(String::as_str), None, None)?;
     let ctrl = &playback.ctrl;
     println!("Commands are pause, play, seek FRAME, stop (rewind), quit");
     let input = ctrl.clone();

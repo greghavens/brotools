@@ -199,6 +199,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
+            origin: None,
             pan_points: Default::default(),
             inserts: vec![],
             midi: None,

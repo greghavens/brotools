@@ -9,6 +9,7 @@ mod editor;
 pub mod midi;
 mod pan;
 pub mod plugins;
+mod ranges;
 pub use pan::Pan;
 mod routing;
 pub use routing::{Routing, Send};
@@ -73,6 +74,10 @@ impl Location {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
+    /// What this track is in the file it was opened from. It outlives renaming
+    /// and reordering, so that edits find their way back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take: Option<Take>,
     #[serde(default, skip_serializing_if = "Routing::direct")]
@@ -178,6 +183,7 @@ impl Session {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                origin: None,
                 pan_points: Default::default(),
                 inserts: vec![],
                 midi: None,
@@ -248,6 +254,18 @@ impl Session {
     /// replacements cannot enter this plan. Use compile() for fresh disk checks.
     pub fn audition(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
         self.plan(path, pool, true)
+    }
+    /// As `audition`, for a player whose strips report their levels.
+    pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
+        let mut player = self.plan(path, pool, true)?;
+        if player.graph.is_none() {
+            (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
+        }
+        if let Some(graph) = &mut player.graph {
+            graph.direct_capture = false;
+            graph.metered = true;
+        }
+        Ok(player)
     }
     fn plan(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
         if self.version != 1 || self.sample_rate == 0 {

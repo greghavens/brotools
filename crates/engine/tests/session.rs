@@ -1789,3 +1789,41 @@ fn every_sample_of_a_pan_move_sits_where_a_resting_pan_would() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn strips_report_their_levels_on_both_sides_of_the_fader() -> Result<()> {
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks[0].gain = 0.5;
+    doc.tracks[0].balance = 1.;
+    doc.tracks[1].mute = true;
+    let mut pool = brotools_engine::MediaPool::default();
+    let mut plain = doc.audition(&path, &mut pool)?;
+    let mut p = doc.metered(&path, &mut pool)?;
+    let mixer = p.mixer();
+    p.enable_monitoring();
+    let (mut a, mut b) = ([[0.; 2]; 4], [[0.; 2]; 4]);
+    for (player, out) in [(&mut plain, &mut a), (&mut p, &mut b)] {
+        player.play();
+        player.render(out);
+    }
+    assert_eq!(a, b, "metering leaves the sound alone");
+    assert_eq!(mixer.take_peaks(0), [[0.5, 0.5], [0., 0.25]]);
+    // A muted strip still shows what arrives at its fader.
+    assert_eq!(mixer.take_peaks(1), [[0.5, 0.5], [0., 0.]]);
+    assert_eq!(mixer.take_peaks(0), [[0.; 2]; 2], "a look starts afresh");
+    assert_eq!(mixer.take_peaks(9), [[0.; 2]; 2]);
+    // Automation counts behind the fader only.
+    doc.tracks[0].gain_points = [brotools_engine::GainPoint {
+        frame: 0,
+        gain: 0.5,
+        step: false,
+    }]
+    .into();
+    let mut p = doc.metered(&path, &mut pool)?;
+    p.play();
+    p.render(&mut b);
+    assert_eq!(p.mixer().take_peaks(0), [[0.5, 0.5], [0., 0.125]]);
+    // Players for everything else stay quiet.
+    assert_eq!(plain.mixer().take_peaks(0), [[0.; 2]; 2]);
+    Ok(())
+}

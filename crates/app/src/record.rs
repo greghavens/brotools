@@ -1,6 +1,6 @@
 //! One take from the first inputs of the chosen device, as the editor uses it.
 use super::*;
-use multitrack::{Armed, Inputs, Multitrack, TrackTake};
+use multitrack::{Armed, Multitrack, TrackTake};
 
 /// One continuous recording, cut into a fixed number of equal timeline passes.
 #[derive(Clone, Copy, Debug)]
@@ -81,21 +81,23 @@ impl Recording {
         let device = audio_io::resolve(setup.input.as_deref(), true)?;
         let default = device.default_input_config()?;
         let rate = hz.unwrap_or(default.sample_rate());
-        let stereo = default.channels() >= 2
-            && audio_io::pick(device.supported_input_configs()?, 2, 2, rate, setup.block).is_some();
+        let (_, pick) = audio_io::choose_input(
+            device.supported_input_configs()?,
+            rate,
+            setup.block,
+            setup.input_pick,
+            default.channels(),
+        )
+        .ok_or("input cannot record at the project rate and requested buffer size")?;
         let armed = Armed {
             track: 0,
-            inputs: if stereo {
-                Inputs::Stereo(0, 1)
-            } else {
-                Inputs::Mono(0)
-            },
+            inputs: pick.into(),
             path: path.clone(),
             monitor: [0.; 2],
         };
         let inner = Multitrack::on(&device, &[armed], rate, start, setup.block, passes)?;
         Ok(Self {
-            input_label: inner.input_label.clone(),
+            input_label: format!("{} · In {pick}", inner.input_label),
             start,
             rate,
             path,

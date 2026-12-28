@@ -42,6 +42,8 @@ fn push(capture: &mut Capture, data: &[f32]) {
 /// An interface whose first two outputs are cabled to its first two inputs.
 struct Rig {
     channels: usize,
+    /// Picked output, cabled with its neighbour.
+    first: usize,
     rate: u32,
     block: usize,
     /// Converter and driver delays in frames.
@@ -54,6 +56,7 @@ impl Rig {
     fn new(channels: usize, rate: u32, block: usize) -> Self {
         Self {
             channels,
+            first: 0,
             rate,
             block,
             late: [37, 211],
@@ -78,7 +81,8 @@ impl Rig {
         }
         self.cable.resize(from + self.late[1], [0.; 2]);
         let heard = out.chunks_exact(self.channels);
-        self.cable.extend(heard.map(|f| [f[0], f[1]]));
+        self.cable
+            .extend(heard.map(|f| [f[self.first], f[self.first + 1]]));
         let mut data = block(self.channels, from..to);
         let frames = data.chunks_exact_mut(self.channels);
         for (frame, cable) in frames.zip(&self.cable[from..to]) {
@@ -130,7 +134,12 @@ fn duplex(
     let link = Some((clock.clone(), sender));
     let (mut take, capture) =
         Multitrack::prepare(armed, rig.channels, rig.rate, start, passes, link)?;
-    let renderer = Renderer::new(player, rig.channels, Some(Tap { clock, monitor }));
+    let renderer = Renderer::new(
+        player,
+        rig.channels,
+        rig.first,
+        Some(Tap { clock, monitor }),
+    );
     take.playback = Some(renderer.ctrl.clone());
     Ok((take, capture, renderer))
 }
@@ -202,10 +211,12 @@ fn every_driver_format_becomes_float() -> Result<()> {
 
 #[test]
 fn an_overdub_of_the_session_itself_lands_on_the_same_samples() -> Result<()> {
-    for (rate, size) in RATES.into_iter().zip([64, 256, 128, 480, 1024, 32]) {
+    let shapes = [(64, 0), (256, 2), (128, 16), (480, 5), (1024, 0), (32, 8)];
+    for (rate, (size, first)) in RATES.into_iter().zip(shapes) {
         let dir = tempfile::tempdir()?;
         let (audio, player) = backing(dir.path(), rate, 40000)?;
         let mut rig = Rig::new(18, rate, size);
+        rig.first = first;
         let armed = arm(dir.path(), &[Inputs::Mono(9), Inputs::Stereo(0, 1)]);
         let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 5000, None)?;
         // Capture runs before playback starts.
@@ -293,11 +304,12 @@ fn a_seek_ends_the_take_where_the_timeline_broke() -> Result<()> {
 }
 
 #[test]
-fn monitoring_follows_each_track_and_reaches_only_the_main_pair() -> Result<()> {
+fn monitoring_follows_each_track_and_reaches_only_the_picked_pair() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (_, mut player) = backing(dir.path(), 48000, 100)?;
     player.seek(100);
     let mut rig = Rig::new(8, 48000, 64);
+    rig.first = 2;
     let mut armed = arm(dir.path(), &[Inputs::Mono(5), Inputs::Stereo(6, 7)]);
     armed[0].monitor = [1., 0.5];
     let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 100, None)?;
@@ -309,7 +321,7 @@ fn monitoring_follows_each_track_and_reaches_only_the_main_pair() -> Result<()> 
         (0..4096).any(|from| {
             out.as_chunks::<8>().0.iter().enumerate().all(|(n, f)| {
                 let wanted = [0, 1].map(|s| signal(inputs[s], from + n) * scale[s]);
-                f[..2] == wanted && f[2..] == [0.; 6]
+                f[2..4] == wanted && f[..2] == [0.; 2] && f[4..] == [0.; 4]
             })
         })
     };
@@ -325,7 +337,7 @@ fn monitoring_follows_each_track_and_reaches_only_the_main_pair() -> Result<()> 
         last.as_chunks::<8>()
             .0
             .iter()
-            .all(|f| f[0] != 0. && f[1] > f[0])
+            .all(|f| f[2] != 0. && f[3] > f[2])
     );
     take.monitor(1, [0.; 2]);
     for _ in 0..8 {
@@ -558,4 +570,11 @@ fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     assert!(error.contains(&*kept.to_string_lossy()) && kept.is_file());
     check(written[1].as_ref().unwrap(), Inputs::Mono(1), 0..9000);
     Ok(())
+}
+
+#[test]
+fn a_picked_input_becomes_one_track() {
+    let pick = |first, stereo| Inputs::from(audio_io::Pick { first, stereo });
+    assert_eq!(pick(7, false), Inputs::Mono(7));
+    assert_eq!(pick(2, true), Inputs::Stereo(2, 3));
 }

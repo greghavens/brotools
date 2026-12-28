@@ -3,7 +3,7 @@ use super::{
     Clock, Position, Warnings,
     document::{Document, PluginRef},
     mixer::{Feed, Id, Kind, Lane, Mixer, PathRef, Slot, Strip},
-    save::Homes,
+    save::{Home, Homes, Origin, origin},
     settings, spend,
 };
 use brotools_engine::{
@@ -97,7 +97,7 @@ impl Names {
     }
 }
 
-fn level(tenths: i32) -> f32 {
+pub(super) fn level(tenths: i32) -> f32 {
     between(tenths, tenths, 0.)
 }
 /// The level part of the way along a ramp that is straight in decibels.
@@ -541,6 +541,7 @@ impl Desk<'_> {
     }
 
     /// Fader, pan, outputs and sends. Inserts are left to the caller.
+    /// Says whether the track pans the way its strip did.
     fn fill(
         &mut self,
         track: &mut Track,
@@ -548,7 +549,7 @@ impl Desk<'_> {
         clock: &Clock,
         warnings: &mut Warnings,
         budget: &mut usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let main = strip.main.as_ref().ok_or("strip has no main output")?;
         track.balance = 0.;
         track.pan = pan(main);
@@ -645,7 +646,7 @@ impl Desk<'_> {
         if !silent.is_empty() {
             warnings.push(json!({"track":strip.name,"sends_without_listener":silent}));
         }
-        Ok(())
+        Ok(carried)
     }
 }
 /// The mixer rows have to list the same tracks as the edits, in the same order.
@@ -739,18 +740,24 @@ pub(super) fn build(
     let mut out = Vec::new();
     let mut homes = Homes::new();
     for (place, strip, source, bus) in rows {
-        homes.push((place, out.len()));
         let mut track = match source {
             Some(Source::Midi(track)) => (**track).clone(),
             Some(Source::Audio(lanes)) if lanes.len() == 1 => lanes[0].clone(),
             _ => Track::auxiliary(bus.clone().unwrap_or_default()),
         };
         let inserts = desk.rack(strip, warnings)?;
-        desk.fill(&mut track, strip, clock, warnings, budget)?;
+        let pans = desk.fill(&mut track, strip, clock, warnings, budget)?;
+        let own = track.origin.get_or_insert(origin(Origin::Strip, place));
+        homes.push(Home {
+            strip: place,
+            origin: *own,
+            pans,
+        });
         let moved = track.gain != 1. || track.mute || !track.gain_points.is_empty();
         if strip.kind == Kind::Master && !inserts.is_empty() && moved {
             // Master fader inserts sit behind the fader, ours ahead of it.
             let mut rack = Track::auxiliary(desk.names.claim(&format!("{} inserts", track.name)));
+            rack.origin = Some(origin(Origin::Rack, place));
             rack.inserts = inserts;
             rack.routing.output = track.routing.output.replace(rack.name.clone());
             rack.routing.sends = std::mem::take(&mut track.routing.sends);

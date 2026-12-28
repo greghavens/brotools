@@ -1,0 +1,482 @@
+//! The strip above the tracks: edit modes, zoom, tools, counters, grid and
+//! transport. Every part has a fixed place, so hands learn where it is.
+use super::*;
+use brotools_engine::midi::Grid;
+use rulers::{Bars, Units};
+use skin::*;
+
+pub(super) const HIGH: f32 = 84.;
+const BLUE: C = C::from_rgb(47, 121, 163);
+const GREEN: C = C::from_rgb(63, 150, 82);
+const AMBER: C = C::from_rgb(196, 128, 40);
+
+const GRIDS: [(Grid, &str, &str); 5] = [
+    (Grid::Quarter, "1/4 note", "note-quarter"),
+    (Grid::Eighth, "1/8 note", "note-eighth"),
+    (Grid::EighthTriplet, "1/8 triplet", "note-eighth-triplet"),
+    (Grid::Sixteenth, "1/16 note", "note-sixteenth"),
+    (Grid::ThirtySecond, "1/32 note", "note-thirtysecond"),
+];
+
+/// One group of controls. They wrap to a second line in a narrow window.
+#[derive(Clone, Copy)]
+enum Part {
+    Modes,
+    Zoom,
+    Tools,
+    Counters,
+    Grid,
+    Transport,
+}
+const PARTS: [(Part, f32); 6] = [
+    (Part::Modes, 130.),
+    (Part::Zoom, 60.),
+    (Part::Tools, 245.),
+    (Part::Counters, 334.),
+    (Part::Grid, 166.),
+    (Part::Transport, 326.),
+];
+
+/// A place inside a group: top, left, height, width.
+fn at(o: egui::Pos2, top: f32, left: f32, high: f32, wide: f32) -> Rect {
+    Rect::from_min_size(o + vec2(left, top), vec2(wide, high))
+}
+
+impl Studio {
+    pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let wide = ui.available_width();
+        let mut places = Vec::new();
+        let (mut x, mut y) = (0., 0.);
+        for (part, w) in PARTS {
+            if x > 0. && x + w > wide {
+                (x, y) = (0., y + HIGH);
+            }
+            places.push((part, vec2(x, y), w));
+            x += w;
+        }
+        let (area, _) = ui.allocate_exact_size(vec2(wide, y + HIGH), egui::Sense::hover());
+        ui.painter().rect_filled(area, 0., BAR);
+        for (part, offset, w) in places {
+            let o = area.min + offset;
+            match part {
+                Part::Modes => self.modes(ui, o),
+                Part::Zoom => self.zooms(ui, o),
+                Part::Tools => self.tools(ui, o),
+                Part::Counters => self.counters(ui, o),
+                Part::Grid => self.grids(ui, o),
+                Part::Transport => self.transport(ui, o),
+            }
+            divider(ui, o.x + w - 2., o.y + 4.0..=o.y + HIGH - 4.);
+        }
+    }
+    fn modes(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        use tools::Mode;
+        well(ui, at(o, 17., 7., 50., 114.));
+        for (mode, name, top, left, color) in [
+            (Mode::Shuffle, "SHUFFLE", 21., 11., C::from_rgb(178, 52, 48)),
+            (Mode::Spot, "SPOT", 21., 65., AMBER),
+            (Mode::Slip, "SLIP", 43., 11., GREEN),
+            (Mode::Grid, "GRID", 43., 65., BLUE),
+        ] {
+            let place = at(o, top, left, 20., 52.);
+            let help = Mode::ALL.iter().find(|m| m.0 == mode).map_or("", |m| m.2);
+            let on = self.mode == mode;
+            let press = key(ui, place, Key::new(name, help).lit(on, color));
+            let ink = if on { C::WHITE } else { LABEL };
+            text(ui, place.center(), Align2::CENTER_CENTER, 10., ink, name);
+            if press.clicked() {
+                self.mode = mode;
+            }
+        }
+    }
+    fn zooms(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        for (left, name, help, factor) in [
+            (6., "zoom-out-h", "Zoom out", 0.5),
+            (30., "zoom-in-h", "Zoom in", 2.),
+        ] {
+            let place = at(o, 13., left, 33., 22.);
+            let press = key(ui, place, Key::new(help, help));
+            icons::mark(ui, place, name, LABEL);
+            if press.clicked() {
+                self.magnify(self.cursor, factor);
+            }
+        }
+        let place = at(o, 50., 6., 20., 46.);
+        let press = key(ui, place, Key::new("Fit", "Show the whole session · Alt+A"));
+        text(ui, place.center(), Align2::CENTER_CENTER, 10., LABEL, "all");
+        if press.clicked() {
+            (self.zoom, self.scroll) = (1., 0.);
+        }
+    }
+    /// Zooms and keeps this moment in the middle of the window.
+    pub(super) fn magnify(&mut self, center: u64, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(1., 65_536.);
+        let visible = self.end.max(1) as f64 / f64::from(self.zoom);
+        let hidden = self.end as f64 - visible;
+        let first = center as f64 - visible / 2.;
+        self.scroll = match hidden > 0. {
+            true => (first / hidden).clamp(0., 1.) as f32,
+            false => 0.,
+        };
+    }
+    fn tools(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        use tools::Tool;
+        let help = |t: Tool| Tool::ALL.iter().find(|e| e.0 == t).map_or("", |e| e.2);
+        let smart = self.tool == Tool::Smart;
+        // The Smart Tool is the frame around the three tools it combines.
+        let frame = at(o, 6., 46., 41., 122.);
+        let press = key(
+            ui,
+            frame,
+            Key::new("Smart Tool", help(Tool::Smart)).lit(smart, BLUE),
+        );
+        if press.clicked() {
+            self.tool = Tool::Smart;
+        }
+        for (tool, name, art, left) in [
+            (Tool::Zoom, "Zoom", "tool-zoom", 6.),
+            (Tool::Trim, "Trim", "tool-trim", 50.),
+            (Tool::Select, "Select", "tool-selector", 88.),
+            (Tool::Grab, "Grab", "tool-grabber", 126.),
+        ] {
+            let place = at(o, 13., left, 33., 38.);
+            let on = self.tool == tool || smart && tool != Tool::Zoom;
+            let press = key(ui, place, Key::new(name, help(tool)).lit(on, BLUE));
+            icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+            if press.clicked() {
+                self.tool = tool;
+            }
+        }
+        for (art, name, left) in [
+            ("tool-scrubber", "Scrubber", 168.),
+            ("tool-pencil", "Pencil", 206.),
+        ] {
+            let place = at(o, 13., left + 2., 33., 34.);
+            key(ui, place, Key::new(name, name).enabled(false));
+            icons::mark(ui, place, art, LABEL.gamma_multiply(0.4));
+        }
+        let place = at(o, 55., 6., 20., 31.);
+        let on = self.view == mix::View::Mix;
+        let press = key(
+            ui,
+            place,
+            Key::new("Mix Window", "Mix window · Ctrl+=").lit(on, BLUE),
+        );
+        icons::mark(ui, place, "open-mix-window", LABEL);
+        if press.clicked() {
+            self.view = if on { mix::View::Edit } else { mix::View::Mix };
+        }
+        let place = at(o, 55., 42., 20., 31.);
+        let range = self.loopable();
+        let idle = self.playback.is_none() || self.paused;
+        let on = self.cycle.enabled;
+        let press = key(
+            ui,
+            place,
+            Key::new("Loop Playback", "Loop the selection during playback")
+                .lit(on, BLUE)
+                .enabled(idle && (on || range.is_some())),
+        );
+        icons::mark(ui, place, "play-loop", LABEL);
+        if press.clicked() {
+            self.cycle.recall(range.filter(|_| !on));
+        }
+    }
+    fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
+        let press = ui.interact(place, ui.id().with("counter units"), egui::Sense::click());
+        press.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Counter units")
+        });
+        icons::mark(ui, place, "dropdown", LABEL);
+        egui::Popup::menu(&press).show(|ui| {
+            for (value, name) in Units::ALL {
+                if ui.selectable_label(*units == value, name).clicked() {
+                    *units = value;
+                }
+            }
+        });
+    }
+    fn counters(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        well(ui, at(o, 7., 8., 72., 316.));
+        Self::unit_menu(ui, at(o, 13., 166., 24., 13.), &mut self.units);
+        let empty = blank();
+        let doc = self.doc.as_ref().unwrap_or(&empty);
+        let bars = Bars::new(doc, &self.score);
+        let read = |frame| rulers::show(self.units, frame, &bars);
+        text(
+            ui,
+            o + vec2(162., 25.),
+            Align2::RIGHT_CENTER,
+            20.,
+            NUMBER,
+            &read(self.cursor),
+        );
+        let range = self
+            .span
+            .as_ref()
+            .map_or(self.cursor..self.cursor, tools::Span::range);
+        let length = rulers::show_length(self.units, range.start, range.end, &bars);
+        for (n, (name, value)) in [
+            ("Start", read(range.start)),
+            ("End", read(range.end)),
+            ("Length", length),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 14. + 12. * n as f32;
+            text(
+                ui,
+                o + vec2(227., y),
+                Align2::RIGHT_CENTER,
+                9.,
+                C::WHITE,
+                name,
+            );
+            text(
+                ui,
+                o + vec2(314., y),
+                Align2::RIGHT_CENTER,
+                11.,
+                NUMBER,
+                &value,
+            );
+        }
+        ui.painter().hline(
+            o.x + 14.0..=o.x + 318.,
+            o.y + 53.,
+            Stroke::new(1_f32, C::from_gray(50)),
+        );
+        let y = 66.;
+        text(
+            ui,
+            o + vec2(17., y),
+            Align2::LEFT_CENTER,
+            9.,
+            C::WHITE,
+            "Cursor",
+        );
+        let hover = self.hover.map(read).unwrap_or_default();
+        text(
+            ui,
+            o + vec2(134., y),
+            Align2::RIGHT_CENTER,
+            10.,
+            NUMBER,
+            &hover,
+        );
+        let muted = self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.tracks.iter().any(|t| t.mute));
+        for (left, art, on, color) in [
+            (282., "status-solo", self.solo.is_some(), AMBER),
+            (300., "status-mute", muted, AMBER),
+        ] {
+            let ink = if on { color } else { C::from_gray(60) };
+            icons::mark(ui, at(o, 60., left, 12., 12.), art, ink);
+        }
+    }
+    fn grids(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        well(ui, at(o, 17., 8., 50., 149.));
+        let place = at(o, 26., 14., 14., 36.);
+        let press = key(
+            ui,
+            place,
+            Key::new("Show Grid", "Show grid lines").lit(self.show.grid, NUMBER_DIM),
+        );
+        let ink = if self.show.grid { C::WHITE } else { LABEL };
+        text(ui, place.center(), Align2::CENTER_CENTER, 9., ink, "Grid");
+        if press.clicked() {
+            self.show.grid = !self.show.grid;
+        }
+        let known = GRIDS.iter().find(|g| g.0 == self.grid);
+        let (name, art) = match (known, self.grid) {
+            (Some(g), _) => (g.1.to_owned(), g.2),
+            (None, Grid::Samples(n)) => (format!("{n} samples"), "timebase-samples"),
+            _ => (GRIDS[0].1.to_owned(), GRIDS[0].2),
+        };
+        let place = at(o, 26., 54., 14., 98.);
+        let press = ui.interact(place, ui.id().with("grid value"), egui::Sense::click());
+        press.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Grid value")
+        });
+        icons::mark(ui, at(o, 26., 54., 14., 14.), art, NUMBER);
+        text(
+            ui,
+            pos2(place.right() - 13., place.center().y),
+            Align2::RIGHT_CENTER,
+            11.,
+            NUMBER,
+            &name,
+        );
+        icons::mark(ui, at(o, 26., 142., 14., 9.), "dropdown", LABEL);
+        let press = press.on_hover_text("Grid value · Hold Shift to move freely in Grid mode");
+        egui::Popup::menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                for (value, name, _) in GRIDS {
+                    if ui.selectable_label(self.grid == value, name).clicked() {
+                        self.grid = value;
+                        ui.close();
+                    }
+                }
+                let mut step = match self.grid {
+                    Grid::Samples(n) => n,
+                    _ => 100,
+                };
+                ui.horizontal(|ui| {
+                    let on = matches!(self.grid, Grid::Samples(_));
+                    let pick = ui.selectable_label(on, "Samples").clicked();
+                    let value = egui::DragValue::new(&mut step).range(1..=u32::MAX);
+                    if ui.add(value).changed() || pick {
+                        self.grid = Grid::Samples(step);
+                    }
+                });
+            });
+    }
+    fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        well(ui, at(o, 7., 10., 45., 300.));
+        let empty = blank();
+        let doc = self.doc.as_ref().unwrap_or(&empty);
+        let bars = Bars::new(doc, &self.score);
+        let read = |frame| rulers::show(self.units, frame, &bars);
+        for (n, name) in ["Pre-roll", "Post-roll", "Fade-in"].into_iter().enumerate() {
+            let y = 16. + 13. * n as f32;
+            text(
+                ui,
+                o + vec2(80., y),
+                Align2::RIGHT_CENTER,
+                9.,
+                NUMBER_DIM,
+                name,
+            );
+            text(
+                ui,
+                o + vec2(152., y),
+                Align2::RIGHT_CENTER,
+                11.,
+                NUMBER_DIM,
+                &read(0),
+            );
+        }
+        let range = self.cycle.active().unwrap_or(self.cursor..self.cursor);
+        let length = rulers::show_length(self.units, range.start, range.end, &bars);
+        for (n, (name, value)) in [
+            ("Start", read(range.start)),
+            ("End", read(range.end)),
+            ("Length", length),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 16. + 13. * n as f32;
+            text(
+                ui,
+                o + vec2(204., y),
+                Align2::RIGHT_CENTER,
+                9.,
+                C::WHITE,
+                name,
+            );
+            text(
+                ui,
+                o + vec2(302., y),
+                Align2::RIGHT_CENTER,
+                11.,
+                NUMBER,
+                &value,
+            );
+        }
+        let open = self.doc.is_some();
+        let playing = self.playback.is_some() && !self.paused;
+        let second = u64::from(doc.sample_rate.max(1));
+        let mut act = None;
+        for (left, name, art, help, action) in [
+            (
+                51.,
+                "Return to Zero",
+                "return-to-zero",
+                "Return to zero · Enter",
+                Some(Action::Seek(0)),
+            ),
+            (86., "Rewind", "rewind", "Rewind · hold to keep going", None),
+            (
+                121.,
+                "Fast Forward",
+                "fast-forward",
+                "Fast forward · hold to keep going",
+                None,
+            ),
+            (
+                156.,
+                "Go to End",
+                "go-to-end",
+                "Go to end · Ctrl+Enter",
+                Some(Action::Seek(self.end)),
+            ),
+        ] {
+            let place = at(o, 58., left, 20., 31.);
+            let press = key(ui, place, Key::new(name, help).enabled(open));
+            icons::mark(ui, place, art, LABEL);
+            match action {
+                Some(action) if press.clicked() => act = Some(action),
+                None if press.is_pointer_button_down_on() => {
+                    // Ten times the normal speed for as long as it is held.
+                    let step = ui.input(|i| f64::from(i.stable_dt.min(0.1))) * 10.;
+                    let step = (step * second as f64) as u64;
+                    act = Some(Action::Seek(match name {
+                        "Rewind" => self.cursor.saturating_sub(step),
+                        _ => self.cursor + step,
+                    }));
+                    ui.ctx().request_repaint();
+                }
+                _ => {}
+            }
+        }
+        let place = at(o, 58., 10., 20., 31.);
+        key(
+            ui,
+            place,
+            Key::new("Online", "Follow external timecode").enabled(false),
+        );
+        icons::mark(ui, place, "online", LABEL.gamma_multiply(0.4));
+        let place = at(o, 58., 197., 20., 31.);
+        let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
+        icons::mark(ui, place, "stop", LABEL);
+        if press.clicked() && playing {
+            act = Some(Action::Play);
+        }
+        let place = at(o, 58., 232., 20., 31.);
+        let art = match self.cycle.enabled {
+            true => "play-loop",
+            false => "play",
+        };
+        let press = key(
+            ui,
+            place,
+            Key::new("Play", "Play · Space")
+                .lit(playing, GREEN)
+                .enabled(open),
+        );
+        icons::mark(ui, place, art, if playing { C::WHITE } else { NUMBER });
+        if press.clicked() && !playing {
+            act = Some(Action::Play);
+        }
+        let place = at(o, 58., 267., 20., 31.);
+        let press = key(
+            ui,
+            place,
+            Key::new("Record", "Record a new take at the cursor"),
+        );
+        icons::mark(ui, place, "record", RED);
+        if press.clicked()
+            && let Err(e) = self.begin_take(None)
+        {
+            self.status = format!("Error · {e}");
+        }
+        if let Some(action) = act {
+            self.action(action);
+        }
+    }
+}

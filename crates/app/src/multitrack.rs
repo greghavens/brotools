@@ -29,6 +29,16 @@ impl Inputs {
     }
 }
 
+impl From<audio_io::Pick> for Inputs {
+    fn from(pick: audio_io::Pick) -> Self {
+        if pick.stereo {
+            Self::Stereo(pick.first, pick.last())
+        } else {
+            Self::Mono(pick.first)
+        }
+    }
+}
+
 /// One armed track.
 #[derive(Clone, Debug)]
 pub struct Armed {
@@ -603,7 +613,13 @@ impl Multitrack {
         let (sender, monitor) = overdub::monitor(rate);
         let duplex = Some((clock.clone(), sender));
         let mut take = Self::open(&input, armed, rate, start, block, passes, duplex)?;
-        let playback = open_output(player, &output, block, Some(Tap { clock, monitor }))?;
+        let playback = open_output(
+            player,
+            &output,
+            block,
+            setup.output_pick,
+            Some(Tap { clock, monitor }),
+        )?;
         take.playback = Some(playback.ctrl.clone());
         take.begin()?;
         // Capture must already be running when the first note is heard.
@@ -630,11 +646,15 @@ impl Multitrack {
         duplex: Option<(Arc<Clock>, MonitorIn)>,
     ) -> Result<Self> {
         let highest = armed.iter().flat_map(|a| a.inputs.list()).max();
-        let least = highest.unwrap_or(0).saturating_add(1);
+        let reach = audio_io::Pick {
+            first: highest.unwrap_or(0),
+            stereo: false,
+        };
         let native = device.default_input_config()?.channels();
         let configs = device.supported_input_configs()?;
-        let config = audio_io::pick(configs, least, native, rate, block).ok_or_else(|| {
-            format!("input needs {least} channels at {rate} Hz and requested buffer size")
+        let chosen = audio_io::choose_input(configs, rate, block, Some(reach), native);
+        let (config, _) = chosen.ok_or_else(|| {
+            format!("device cannot record input {reach} at {rate} Hz and requested buffer size")
         })?;
         let name = device.description().map(|d| d.name().to_owned());
         let format = config.sample_format();

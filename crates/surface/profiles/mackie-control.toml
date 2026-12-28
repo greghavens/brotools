@@ -1,0 +1,6 @@
+schema = 1
+name = "Mackie Control"
+status = "unverified"
+note = "Any unit in Mackie Control mode. Set units to the number of units, and main to the position of the one with the transport."
+protocol = "mackie_control"
+units = 1

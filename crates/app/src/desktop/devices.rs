@@ -20,10 +20,14 @@ impl Studio {
                 ui.label(&io.status);
             });
             ui.label("Changes take effect on the next stream.");
-            for (label, selection, input) in [
-                ("Input", &mut io.input, true),
-                ("Output", &mut io.output, false),
-            ] {
+            for (label, input) in [("Input", true), ("Output", false)] {
+                let channels = io.channels(input);
+                let (selection, pick) = if input {
+                    (&mut io.input, &mut io.input_pick)
+                } else {
+                    (&mut io.output, &mut io.output_pick)
+                };
+                let before = selection.clone();
                 ui.label(label);
                 let text = selection.as_deref().unwrap_or("System default");
                 egui::ComboBox::from_id_salt(label)
@@ -42,6 +46,23 @@ impl Studio {
                             }
                         }
                     });
+                // Another device has other channels.
+                if *selection != before {
+                    *pick = None;
+                }
+                if channels > 1 {
+                    let name = |p: &audio_io::Pick| format!("{label} {p}");
+                    let text = pick.as_ref().map_or("First channels".into(), name);
+                    egui::ComboBox::from_id_salt((label, "channels"))
+                        .width(190.)
+                        .selected_text(text)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(pick, None, "First channels");
+                            for one in audio_io::Pick::all(channels, input) {
+                                ui.selectable_value(pick, Some(one), name(&one));
+                            }
+                        });
+                }
             }
             ui.label("Requested buffer · frames");
             let block = io
@@ -82,6 +103,10 @@ mod tests {
             name: "Interface".into(),
             input: true,
             output: true,
+            width: audio_io::Width {
+                input: 18,
+                output: 20,
+            },
         });
         // Drive the rendered labels, independent of font and display scaling.
         let mut frame = |events| {
@@ -117,6 +142,10 @@ mod tests {
             click("System default");
             click("Interface · test:device");
         }
+        for one in ["Input 3–4", "Output 5–6"] {
+            click("First channels");
+            click(one);
+        }
         click("Driver default");
         click("128");
         click("Done");
@@ -124,5 +153,7 @@ mod tests {
         assert_eq!(studio.io.input.as_deref(), Some("test:device"));
         assert_eq!(studio.io.output.as_deref(), Some("test:device"));
         assert_eq!(studio.io.block, Some(128));
+        let picks = [studio.io.input_pick, studio.io.output_pick];
+        assert_eq!(picks.map(|p| p.unwrap().to_string()), ["3–4", "5–6"]);
     }
 }

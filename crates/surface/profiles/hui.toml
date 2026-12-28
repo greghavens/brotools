@@ -1,0 +1,6 @@
+schema = 1
+name = "HUI"
+status = "unverified"
+note = "Any unit in HUI mode. Set units to the number of units."
+protocol = "hui"
+units = 1
