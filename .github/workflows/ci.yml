@@ -20,6 +20,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
+      # Everything above builds without the ASIO SDK. Windows adds it here.
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/asio-sdk.sh "$RUNNER_TEMP/asio" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --locked --features brotools/asio -- -D warnings
+      - if: runner.os == 'Windows'
+        run: cargo test --workspace --locked --features brotools/asio
+      - if: runner.os == 'Windows'
+        run: cargo build --release --locked --features brotools/asio
       - run: cargo build --release --locked -p brotools-session-import --example convert
       - uses: actions/setup-python@v5
         with:

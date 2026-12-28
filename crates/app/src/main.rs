@@ -1,8 +1,11 @@
 mod audio_io;
 mod desktop;
 mod monitor;
+mod multitrack;
 mod notices;
+mod overdub;
 mod record;
+mod retime;
 use brotools_engine::{Mixer, Player, Result, Session};
 use cpal::{
     FromSample, SampleFormat, SizedSample,
@@ -152,20 +155,15 @@ fn main() -> Result<()> {
 fn devices() -> Result<()> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
-    let host = cpal::default_host();
-    for dev in host.devices()? {
-        let Ok(id) = dev.id() else { continue };
-        let description = dev
-            .description()
-            .map(|d| d.name().to_owned())
-            .unwrap_or_else(|_| "(unnamed)".into());
-        if let Err(e) = writeln!(out, "{id}  {description}") {
+    for dev in audio_io::enumerate()?.endpoints {
+        if let Err(e) = writeln!(out, "{}  {}", dev.id, dev.name) {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 return Ok(());
             }
             return Err(e.into());
         }
     }
+    let host = cpal::default_host();
     let defaults = [
         ("input", host.default_input_device()),
         ("output", host.default_output_device()),
@@ -184,7 +182,19 @@ fn output(
     block: Option<u32>,
     pick: Option<audio_io::Pick>,
 ) -> Result<Playback> {
-    let device = audio_io::resolve(id, false)?;
+    let playback = open_output(player, &audio_io::resolve(id, false)?, block, pick, None)?;
+    playback._stream.play()?;
+    Ok(playback)
+}
+
+/// Build the stream without starting it.
+fn open_output(
+    player: Player,
+    device: &cpal::Device,
+    block: Option<u32>,
+    pick: Option<audio_io::Pick>,
+    tap: Option<overdub::Tap>,
+) -> Result<Playback> {
     let configs = device.supported_output_configs()?;
     let config = audio_io::choose_output(configs, player.sample_rate(), block, pick);
     let config = config.ok_or_else(|| {
@@ -196,10 +206,11 @@ fn output(
     let config = audio_io::stream_config(config, block);
     println!("{} {format:?} {config:?}", device.id()?);
     match format {
-        SampleFormat::F32 => stream::<f32>(player, device, config, first),
-        SampleFormat::I32 => stream::<i32>(player, device, config, first),
-        SampleFormat::I24 => stream::<cpal::I24>(player, device, config, first),
-        SampleFormat::I16 => stream::<i16>(player, device, config, first),
+        SampleFormat::F32 => stream::<f32>(player, device, config, first, tap),
+        SampleFormat::F64 => stream::<f64>(player, device, config, first, tap),
+        SampleFormat::I32 => stream::<i32>(player, device, config, first, tap),
+        SampleFormat::I24 => stream::<cpal::I24>(player, device, config, first, tap),
+        SampleFormat::I16 => stream::<i16>(player, device, config, first, tap),
         _ => unreachable!(),
     }
 }
@@ -319,81 +330,134 @@ fn transport_command(p: &mut Player, playing: &mut bool, cmd: u64) {
         }
     }
 }
+/// Everything the output callback owns.
+struct Renderer {
+    player: Player,
+    ctrl: Arc<Control>,
+    tap: Option<overdub::Tap>,
+    channels: usize,
+    /// First of the picked outputs.
+    first: usize,
+    scratch: [[f32; 2]; 1024],
+    drain_until: Option<cpal::StreamInstant>,
+    transition: monitor::Transition,
+    retiring: bool,
+    playing: bool,
+}
+impl Renderer {
+    fn new(mut player: Player, channels: usize, first: usize, tap: Option<overdub::Tap>) -> Self {
+        player.enable_monitoring();
+        let ctrl = Arc::new(Control::default());
+        ctrl.position.store(player.position(), Relaxed);
+        player.play();
+        Self {
+            player,
+            ctrl,
+            tap,
+            channels,
+            first,
+            scratch: [[0.; 2]; 1024],
+            drain_until: None,
+            transition: monitor::Transition::default(),
+            retiring: false,
+            playing: true,
+        }
+    }
+    fn render<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        out: &mut [T],
+        time: cpal::OutputStreamTimestamp,
+        now: Instant,
+    ) {
+        let rt = &self.ctrl;
+        rt.heartbeat.fetch_add(1, Relaxed);
+        let mut applied = None;
+        let commands = if !self.retiring && rt.retire.load(Relaxed) {
+            self.retiring = true;
+            [STOP, 0]
+        } else if self.retiring || rt.done.load(Relaxed) {
+            [0; 2]
+        } else {
+            let (command, seek) = rt.take();
+            applied = seek.map(|s| s.0);
+            [command, seek.map_or(0, |s| s.1 + 1)]
+        };
+        let count = out.len() / self.channels;
+        if let Some(tap) = &mut self.tap {
+            // Playing on is the only command that leaves a take in place.
+            if commands != [0; 2] && !(commands == [PLAY, 0] && self.playing) {
+                tap.moved();
+            }
+            let latency = time.playback.duration_since(time.callback);
+            tap.begin(count, now, latency);
+        }
+        if commands != [0; 2] {
+            self.transition.restart(self.player.sample_rate());
+            self.drain_until = None;
+        }
+        for command in commands {
+            transport_command(&mut self.player, &mut self.playing, command);
+        }
+        if self.drain_until.is_some_and(|end| time.callback >= end) {
+            rt.done.store(true, Relaxed)
+        }
+        let mut peak = 0f32;
+        for chunk in out.chunks_mut(1024 * self.channels) {
+            let frames = &mut self.scratch[..chunk.len() / self.channels];
+            self.player.render(frames);
+            self.transition.apply(frames);
+            if let Some(tap) = &mut self.tap {
+                tap.monitor.mix(frames);
+            }
+            peak = peak.max(audio_io::place(chunk, self.channels, self.first, frames));
+        }
+        rt.publish_position(self.player.position(), applied);
+        rt.peak.fetch_max(u64::from(peak.to_bits()), Relaxed);
+        // An overdub may run past the last clip, so only retiring ends it.
+        let ended = self.tap.is_none() && self.playing && self.player.finished();
+        if (self.retiring || ended) && self.transition.finished() && self.drain_until.is_none() {
+            self.drain_until = time.playback.checked_add(Duration::from_secs_f64(
+                count as f64 / f64::from(self.player.sample_rate()),
+            ));
+        }
+    }
+}
 fn stream<T: SizedSample + FromSample<f32>>(
-    mut p: Player,
-    device: cpal::Device,
+    player: Player,
+    device: &cpal::Device,
     config: cpal::StreamConfig,
     first: usize,
+    tap: Option<overdub::Tap>,
 ) -> Result<Playback> {
-    let channels = usize::from(config.channels);
-    p.enable_monitoring();
-    let mixer = p.mixer();
-    let inserts = p.controls();
-    let ctrl = Arc::new(Control::default());
-    ctrl.position.store(p.position(), Relaxed);
-    let rt = ctrl.clone();
+    let mixer = player.mixer();
+    let inserts = player.controls();
+    let clock = tap.as_ref().map(|t| t.clock.clone());
+    let mut renderer = Renderer::new(player, usize::from(config.channels), first, tap);
+    let ctrl = renderer.ctrl.clone();
     let errors = ctrl.clone();
-    p.play();
-    let mut scratch = [[0.; 2]; 1024];
-    let mut drain_until = None;
-    let mut transition = monitor::Transition::default();
-    let mut retiring = false;
-    let mut playing = true;
     let stream = device.build_output_stream(
         config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
-            rt.heartbeat.fetch_add(1, Relaxed);
-            let mut applied = None;
-            let commands = if !retiring && rt.retire.load(Relaxed) {
-                retiring = true;
-                [STOP, 0]
-            } else if retiring || rt.done.load(Relaxed) {
-                [0; 2]
-            } else {
-                let (command, seek) = rt.take();
-                applied = seek.map(|s| s.0);
-                [command, seek.map_or(0, |s| s.1 + 1)]
-            };
-            if commands != [0; 2] {
-                transition.restart(p.sample_rate());
-                drain_until = None;
-            }
-            for command in commands {
-                transport_command(&mut p, &mut playing, command);
-            }
-            let time = info.timestamp();
-            if drain_until.is_some_and(|end| time.callback >= end) {
-                rt.done.store(true, Relaxed)
-            }
-            let mut peak = 0f32;
-            for chunk in out.chunks_mut(scratch.len() * channels) {
-                let frames = &mut scratch[..chunk.len() / channels];
-                p.render(frames);
-                transition.apply(frames);
-                peak = peak.max(audio_io::place(chunk, channels, first, frames));
-            }
-            rt.publish_position(p.position(), applied);
-            rt.peak.fetch_max(u64::from(peak.to_bits()), Relaxed);
-            if (retiring || (playing && p.finished()))
-                && transition.finished()
-                && drain_until.is_none()
-            {
-                drain_until = time.playback.checked_add(Duration::from_secs_f64(
-                    out.len() as f64 / (channels as f64 * p.sample_rate() as f64),
-                ));
-            }
+            renderer.render(out, info.timestamp(), Instant::now())
         },
         move |error| {
+            if let Some(clock) = &clock
+                && error.kind() == cpal::ErrorKind::Xrun
+            {
+                clock.missed_output();
+            }
             if !errors
                 .notices
                 .recoverable(error.kind(), errors.position.load(Relaxed))
             {
                 errors.failed.store(true, Relaxed);
+                if let Some(clock) = &clock {
+                    clock.lose(Instant::now());
+                }
             }
         },
         None,
     )?;
-    stream.play()?;
     Ok(Playback {
         _stream: stream,
         ctrl,

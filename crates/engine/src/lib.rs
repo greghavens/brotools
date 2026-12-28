@@ -37,7 +37,7 @@ pub use tracks::{Duplicate, Folder, Kind, TrackProps, Vca};
 mod trim;
 pub use trim::{Edge, Trim};
 mod wav;
-pub use editor::{History, MediaPool, Mixer, Step};
+pub use editor::{History, MediaPool, Mixer, Reserved, Step};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},

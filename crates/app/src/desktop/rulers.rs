@@ -68,7 +68,10 @@ impl<'a> Bars<'a> {
             meters,
         }
     }
-    fn tick(&self, frame: u64) -> u64 {
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+    pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
             let second = u128::from(self.rate.max(1));
             let ticks = u128::from(frame) * u128::from(self.ppq) * 2;

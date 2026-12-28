@@ -1,0 +1,581 @@
+//! Dialogs that commands of the Edit and Clip menus open.
+use super::*;
+use brotools_engine::{Clips, FadeShape, LoopTo, Unloop};
+use edits::Command;
+use egui::Key;
+use rulers::{Bars, Units};
+use skin::*;
+
+pub(super) enum Dialog {
+    /// An action that needs leave to change locked clips.
+    Locked(Box<edits::Waiting>),
+    Repeat(u32),
+    Shift(Shift),
+    Loop(Loop),
+    Unloop,
+    /// Names one clip after the other.
+    Rename {
+        left: Vec<((usize, usize), String)>,
+        named: Vec<((usize, usize), String)>,
+    },
+    /// Milliseconds that each cut lies ahead of the grid.
+    Grid(u32),
+}
+impl Dialog {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Locked(_) => "Bro Tools",
+            Self::Repeat(_) => "Repeat",
+            Self::Shift(_) => "Shift",
+            Self::Loop(l) if l.settings => "Loop Crossfade",
+            Self::Loop(_) => "Clip Looping",
+            Self::Unloop => "Remove or Flatten Clip Loops",
+            Self::Rename { .. } => "Name",
+            Self::Grid(_) => "Pre-Separate Amount",
+        }
+    }
+}
+pub(super) struct Shift {
+    later: bool,
+    frames: u64,
+    /// Lengths are counted from here, as bars differ in length.
+    from: u64,
+    /// The field with the keyboard, and what was typed so far.
+    typed: Option<(Units, String)>,
+}
+pub(super) struct Loop {
+    how: How,
+    count: u32,
+    length: String,
+    from: u64,
+    units: Units,
+    fade: bool,
+    /// The crossfade settings are open.
+    settings: bool,
+    ms: u32,
+    shape: FadeShape,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Count,
+    Length,
+    Next,
+}
+
+/// Reads a length as the counter writes it. Bars are counted from `from` on,
+/// or up to it when the length goes backwards.
+fn read_length(units: Units, text: &str, from: u64, later: bool, bars: &Bars) -> Option<u64> {
+    let text = text.trim();
+    let rate = u128::from(bars.rate());
+    let parts = |s: &str| {
+        let all = s.split('|').map(|p| p.trim().parse::<u64>().ok());
+        all.collect::<Option<Vec<_>>>()
+    };
+    match units {
+        Units::Samples => text.parse().ok(),
+        Units::Minutes => {
+            let (minutes, seconds) = text.rsplit_once(':').unwrap_or(("0", text));
+            let (seconds, rest) = seconds.split_once('.').unwrap_or((seconds, ""));
+            let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+            if !digits(rest) {
+                return None;
+            }
+            let ms = format!("{rest:0<3}").get(..3)?.parse::<u128>().ok()?;
+            let seconds = seconds.trim().parse::<u32>().ok()?;
+            let whole = u128::from(minutes.trim().parse::<u32>().ok()?) * 60 + u128::from(seconds);
+            // The first frame that is shown like this again.
+            u64::try_from(((whole * 1_000 + ms) * rate).div_ceil(1_000)).ok()
+        }
+        Units::Bars => {
+            let mut want = parts(text)?;
+            if want.len() > 3 {
+                return None;
+            }
+            want.resize(3, 0);
+            let reached = |by: u64| {
+                let written = match later {
+                    true => bars.length(from, from + by),
+                    false => bars.length(from - by, from),
+                };
+                parts(&written).is_some_and(|w| w >= want)
+            };
+            // No session is a hundred hours long.
+            let most = u64::from(bars.rate()) * 360_000;
+            let (mut low, mut high) = (0, if later { most } else { from.min(most) });
+            if !reached(high) {
+                return None;
+            }
+            while low < high {
+                let middle = low + (high - low) / 2;
+                match reached(middle) {
+                    true => high = middle,
+                    false => low = middle + 1,
+                }
+            }
+            // Whole ticks, not the first frame that rounds to them.
+            let exact = |at| bars.frame(bars.tick(at));
+            Some(match later {
+                true => exact(from + low).saturating_sub(exact(from)),
+                false => exact(from).saturating_sub(exact(from - low)),
+            })
+        }
+    }
+}
+
+/// A place in a dialog, as top, left, height and width.
+fn at(ui: &egui::Ui, top: f32, left: f32, high: f32, wide: f32) -> Rect {
+    Rect::from_min_size(ui.max_rect().min + vec2(left, top), vec2(wide, high))
+}
+fn sized(ui: &mut egui::Ui, high: f32, wide: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let (r, _) = ui.allocate_exact_size(vec2(wide, high), egui::Sense::hover());
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r), add);
+}
+fn label(ui: &egui::Ui, place: Rect, align: Align2, name: &str) {
+    let x = match align.x() {
+        egui::Align::Min => place.left(),
+        egui::Align::Center => place.center().x,
+        egui::Align::Max => place.right(),
+    };
+    text(ui, pos2(x, place.center().y), align, 11., HEAD, name);
+}
+/// The button on the right is the one that Enter presses.
+fn press(ui: &mut egui::Ui, place: Rect, name: &str, main: bool) -> bool {
+    let face = if main { PICKED } else { FACE };
+    let button = egui::Button::new(RichText::new(name).size(11.)).fill(face);
+    ui.put(place, button).clicked()
+}
+
+impl Studio {
+    fn open_edit(&mut self, dialog: Dialog) {
+        match self.area() {
+            Ok(_) => self.editing.dialog = Some(dialog),
+            Err(e) => self.status = format!("Error · {e}"),
+        }
+    }
+    pub(super) fn ask_repeat(&mut self) {
+        self.open_edit(Dialog::Repeat(1));
+    }
+    pub(super) fn ask_shift(&mut self) {
+        let from = self.area().map_or(0, |a| a.range.start);
+        self.open_edit(Dialog::Shift(Shift {
+            later: true,
+            frames: 0,
+            from,
+            typed: None,
+        }));
+    }
+    pub(super) fn ask_loop(&mut self) {
+        let units = self.units;
+        let from = self.area().map_or(0, |a| a.range.start);
+        self.open_edit(Dialog::Loop(Loop {
+            how: How::Count,
+            count: 2,
+            length: String::new(),
+            from,
+            units,
+            fade: false,
+            settings: false,
+            ms: 10,
+            shape: FadeShape::EqualPower,
+        }));
+    }
+    pub(super) fn ask_unloop(&mut self) {
+        self.open_edit(Dialog::Unloop);
+    }
+    pub(super) fn ask_grid(&mut self) {
+        self.open_edit(Dialog::Grid(0));
+    }
+    /// One name for every selected clip or clip group, in order.
+    pub(super) fn ask_names(&mut self) {
+        let list = || -> Result<Vec<_>> {
+            let area = self.area()?;
+            let doc = self.doc.as_ref().ok_or("open a session")?;
+            let (mut left, mut seen) = (Vec::new(), Clips::new());
+            for one in area.clips {
+                if seen.contains(&one) {
+                    continue;
+                }
+                seen.extend(doc.whole_clips(&Clips::from([one]))?);
+                let clip = &doc.tracks[one.0].clips[one.1];
+                left.push((one, clip_view::name(clip)));
+            }
+            if left.is_empty() {
+                return Err("select one or more whole clips first".into());
+            }
+            left.reverse();
+            Ok(left)
+        };
+        match list() {
+            Ok(left) => {
+                self.editing.dialog = Some(Dialog::Rename {
+                    left,
+                    named: vec![],
+                });
+            }
+            Err(e) => self.status = format!("Error · {e}"),
+        }
+    }
+
+    /// Names were typed that no clip has yet, or an edit waits for leave.
+    pub(super) fn renaming(&self) -> bool {
+        if matches!(self.editing.dialog, Some(Dialog::Locked(_))) {
+            return true;
+        }
+        let Some(Dialog::Rename { left, named }) = &self.editing.dialog else {
+            return false;
+        };
+        let clip = |at: &(usize, usize)| self.doc.as_ref()?.tracks.get(at.0)?.clips.get(at.1);
+        let new = |(at, name): &((usize, usize), String)| {
+            clip(at).is_some_and(|clip| clip_view::name(clip) != *name)
+        };
+        left.iter().chain(named).any(new)
+    }
+
+    pub(super) fn edit_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.editing.dialog.take() else {
+            return;
+        };
+        let mut done = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut ok = ctx.input(|i| i.key_pressed(Key::Enter));
+        let mut flatten = false;
+        let empty = blank();
+        let doc = self.doc.as_ref().unwrap_or(&empty);
+        let bars = Bars::new(doc, &self.score);
+        let id = egui::Id::new("edit dialog").with(std::mem::discriminant(&dialog));
+        let frame = egui::Frame::popup(&ctx.style()).inner_margin(0);
+        egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+            ui.spacing_mut().button_padding = vec2(4., 0.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.);
+                ui.label(RichText::new(dialog.title()).size(11.).color(HEAD));
+                ui.add_space(3.);
+            });
+            match &mut dialog {
+                Dialog::Locked(_) => sized(ui, 92., 330., |ui| {
+                    let place = at(ui, 14., 16., 17., 298.);
+                    label(
+                        ui,
+                        place,
+                        Align2::LEFT_CENTER,
+                        "Some of these clips are edit locked.",
+                    );
+                    let place = at(ui, 32., 16., 17., 298.);
+                    label(ui, place, Align2::LEFT_CENTER, "Allow this edit anyway?");
+                    done |= press(ui, at(ui, 63., 152., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 63., 237., 17., 78.), "Allow", true);
+                }),
+                Dialog::Repeat(times) => sized(ui, 87., 188., |ui| {
+                    let place = at(ui, 17., 16., 18., 100.);
+                    label(ui, place, Align2::LEFT_CENTER, "Number of Repeats:");
+                    let value = egui::DragValue::new(times).range(1..=999);
+                    let edit = ui.put(at(ui, 18., 123., 17., 44.), value);
+                    first(ui, &edit);
+                    done |= press(ui, at(ui, 58., 13., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 58., 97., 17., 78.), "OK", true);
+                }),
+                Dialog::Grid(ms) => sized(ui, 88., 187., |ui| {
+                    let value = egui::DragValue::new(ms).range(0..=99);
+                    let edit = ui.put(at(ui, 24., 24., 17., 69.), value);
+                    first(ui, &edit);
+                    let place = at(ui, 24., 97., 18., 40.);
+                    label(ui, place, Align2::LEFT_CENTER, "msec");
+                    done |= press(ui, at(ui, 59., 12., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 59., 97., 17., 78.), "OK", true);
+                }),
+                Dialog::Shift(shift) => sized(ui, 261., 245., |ui| {
+                    shift_fields(ui, shift, &bars);
+                    done |= press(ui, at(ui, 232., 70., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 232., 155., 17., 78.), "OK", true);
+                }),
+                Dialog::Loop(l) if l.settings => sized(ui, 120., 260., |ui| {
+                    let place = at(ui, 32., 14., 17., 90.);
+                    label(ui, place, Align2::LEFT_CENTER, "Length (msec)");
+                    let value = egui::DragValue::new(&mut l.ms).range(1..=10_000);
+                    ui.put(at(ui, 32., 110., 17., 134.), value);
+                    let place = at(ui, 56., 14., 17., 90.);
+                    label(ui, place, Align2::LEFT_CENTER, "Link");
+                    for (left, shape, name) in [
+                        (110., FadeShape::EqualPower, "Equal Power"),
+                        (196., FadeShape::Linear, "Linear"),
+                    ] {
+                        let name = RichText::new(name).size(11.);
+                        let radio = egui::RadioButton::new(l.shape == shape, name);
+                        let wide = if left > 150. { 60. } else { 86. };
+                        if ui.put(at(ui, 56., left, 17., wide), radio).clicked() {
+                            l.shape = shape;
+                        }
+                    }
+                    if press(ui, at(ui, 92., 168., 17., 78.), "OK", true) || ok || done {
+                        l.settings = false;
+                    }
+                    (ok, done) = (false, false);
+                }),
+                Dialog::Loop(l) => sized(ui, 157., 319., |ui| {
+                    for (top, wide, how, name) in [
+                        (18., 125., How::Count, "Number of Loops"),
+                        (40., 125., How::Length, "Loop Length"),
+                        (
+                            63.,
+                            283.,
+                            How::Next,
+                            "Loop Until End of Session or Next Clip",
+                        ),
+                    ] {
+                        let name = RichText::new(name).size(11.);
+                        let place = at(ui, top, 19., 18., wide);
+                        let radio = egui::RadioButton::new(l.how == how, name);
+                        if ui.scope(|ui| left(ui, place, radio)).inner.clicked() {
+                            l.how = how;
+                        }
+                    }
+                    let value = egui::DragValue::new(&mut l.count).range(1..=5_000);
+                    let edit = ui.put(at(ui, 19., 150., 17., 150.), value);
+                    if edit.changed() || edit.gained_focus() {
+                        l.how = How::Count;
+                    }
+                    let hint = rulers::show_length(l.units, 0, 0, &bars);
+                    let value = egui::TextEdit::singleline(&mut l.length)
+                        .text_color(NUMBER)
+                        .font(FontId::proportional(11.))
+                        .hint_text(hint);
+                    let edit = ui.put(at(ui, 41., 150., 17., 150.), value);
+                    if edit.changed() || edit.gained_focus() {
+                        l.how = How::Length;
+                    }
+                    let name = RichText::new("Enable Crossfade").size(11.);
+                    let place = at(ui, 86., 18., 18., 125.);
+                    left(ui, place, egui::Checkbox::new(&mut l.fade, name));
+                    let button = egui::Button::new(RichText::new("Settings…").size(11.));
+                    let place = at(ui, 86., 150., 17., 150.);
+                    let button = ui.add_enabled_ui(l.fade, |ui| ui.put(place, button));
+                    if button.inner.clicked() {
+                        l.settings = true;
+                    }
+                    done |= press(ui, at(ui, 128., 144., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 128., 229., 17., 78.), "OK", true);
+                }),
+                Dialog::Unloop => sized(ui, 106., 346., |ui| {
+                    let place = at(ui, 14., 16., 17., 316.);
+                    label(
+                        ui,
+                        place,
+                        Align2::LEFT_CENTER,
+                        "Remove all loops but the first, or flatten",
+                    );
+                    let place = at(ui, 32., 16., 17., 316.);
+                    label(ui, place, Align2::LEFT_CENTER, "them into single clips?");
+                    done |= press(ui, at(ui, 74., 16., 20., 90.), "Cancel", false);
+                    flatten = press(ui, at(ui, 75., 144., 20., 90.), "Flatten", false);
+                    ok |= press(ui, at(ui, 70., 242., 28., 98.), "Remove", true);
+                }),
+                Dialog::Rename { left: rest, .. } => sized(ui, 154., 316., |ui| {
+                    if let Some(((track, clip), name)) = rest.last_mut() {
+                        rename_fields(ui, name, (*track, *clip));
+                    }
+                    done |= press(ui, at(ui, 126., 140., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 126., 225., 17., 78.), "OK", true);
+                }),
+            }
+        });
+        if done {
+            return;
+        }
+        if flatten {
+            self.action(Action::Command(Command::Unloop(Unloop::Flatten)));
+            return;
+        }
+        if !ok {
+            self.editing.dialog = Some(dialog);
+            return;
+        }
+        let command = match dialog {
+            Dialog::Locked(edit) => return self.allow(*edit),
+            Dialog::Repeat(times) => Command::Repeat(times),
+            Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
+            Dialog::Unloop => Command::Unloop(Unloop::Remove),
+            Dialog::Shift(mut shift) => {
+                if let Err(e) = shift.settle(&bars) {
+                    self.status = format!("Error · {e}");
+                    self.editing.dialog = Some(Dialog::Shift(shift));
+                    return;
+                }
+                let by = i64::try_from(shift.frames).unwrap_or(i64::MAX);
+                Command::Shift(if shift.later { by } else { -by })
+            }
+            Dialog::Loop(l) => {
+                let to = match l.how {
+                    How::Count => LoopTo::Count(l.count),
+                    How::Next => LoopTo::Next,
+                    How::Length => match read_length(l.units, &l.length, l.from, true, &bars) {
+                        Some(frames) => LoopTo::Length(frames),
+                        None => {
+                            self.status =
+                                "Error · type the loop length as the counter shows it".into();
+                            self.editing.dialog = Some(Dialog::Loop(l));
+                            return;
+                        }
+                    },
+                };
+                Command::Loop(to, l.fade.then(|| (self.frames_of(l.ms), l.shape)))
+            }
+            Dialog::Rename {
+                mut left,
+                mut named,
+            } => {
+                named.extend(left.pop());
+                if named.last().is_some_and(|n| n.1.trim().is_empty()) {
+                    self.status = "Error · type a name for the clip".into();
+                    left.extend(named.pop());
+                    self.editing.dialog = Some(Dialog::Rename { left, named });
+                    return;
+                }
+                if !left.is_empty() {
+                    self.editing.dialog = Some(Dialog::Rename { left, named });
+                    return;
+                }
+                Command::Rename(named)
+            }
+        };
+        self.action(Action::Command(command));
+    }
+}
+/// Give the keyboard to the first field of a dialog that just opened.
+fn first(ui: &egui::Ui, edit: &egui::Response) {
+    if ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(Key::Enter)) {
+        edit.request_focus();
+    }
+}
+/// A widget at the left of its place rather than in the middle.
+fn left(ui: &mut egui::Ui, place: Rect, widget: impl egui::Widget) -> egui::Response {
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let part = egui::UiBuilder::new().max_rect(place).layout(layout);
+    ui.scope_builder(part, |ui| ui.add(widget)).inner
+}
+fn rename_fields(ui: &mut egui::Ui, name: &mut String, clip: (usize, usize)) {
+    let place = at(ui, 19., 19., 17., 183.);
+    label(ui, place, Align2::LEFT_CENTER, "Name the clip:");
+    let edit = egui::TextEdit::singleline(name)
+        .id_salt(clip)
+        .font(FontId::proportional(11.));
+    let edit = ui.put(at(ui, 39., 20., 17., 276.), edit);
+    first(ui, &edit);
+    for (top, on, name) in [
+        (64., true, "Name clip only"),
+        (83., false, "Name clip and disk file"),
+    ] {
+        let place = at(ui, top, 20., 18., 248.);
+        let radio = egui::RadioButton::new(on, RichText::new(name).size(11.));
+        // Recordings keep their names on disk.
+        ui.add_enabled_ui(on, |ui| left(ui, place, radio));
+    }
+}
+impl Shift {
+    /// Takes over what was typed last.
+    fn settle(&mut self, bars: &Bars) -> Result<()> {
+        let Some((units, typed)) = &self.typed else {
+            return Ok(());
+        };
+        let read = read_length(*units, typed, self.from, self.later, bars);
+        self.frames = read.ok_or("type the amount as the counter shows it")?;
+        self.typed = None;
+        Ok(())
+    }
+    fn written(&self, units: Units, bars: &Bars) -> String {
+        let (from, by) = (self.from, self.frames);
+        match self.later {
+            true => rulers::show_length(units, from, from.saturating_add(by), bars),
+            false => rulers::show_length(units, from.saturating_sub(by), from, bars),
+        }
+    }
+}
+fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
+    let place = at(ui, 28., 0., 16., 45.);
+    label(ui, place, Align2::RIGHT_CENTER, "Shift");
+    for (top, later, name) in [(18., false, "Earlier"), (39., true, "Later")] {
+        let radio = egui::RadioButton::new(shift.later == later, RichText::new(name).size(11.));
+        let place = at(ui, top, 50., 17., 66.);
+        if left(ui, place, radio).clicked() {
+            // A bar may have another length on the other side.
+            let _ = shift.settle(bars);
+            shift.later = later;
+        }
+    }
+    let place = at(ui, 28., 118., 16., 39.);
+    label(ui, place, Align2::LEFT_CENTER, "By:");
+    for (top, units, name) in [
+        (68., Some(Units::Bars), "Bars|Beats"),
+        (92., Some(Units::Minutes), "Min:Secs"),
+        (116., None, "Timecode"),
+        (140., None, "Feet+Frames"),
+        (164., Some(Units::Samples), "Samples"),
+    ] {
+        let place = at(ui, top, 7., 20., 118.);
+        label(ui, place, Align2::RIGHT_CENTER, name);
+        let place = at(ui, top, 130., 17., 96.);
+        let Some(units) = units else {
+            well(ui, place);
+            continue;
+        };
+        let held = shift.typed.as_ref().filter(|t| t.0 == units);
+        let mut text = held.map_or_else(|| shift.written(units, bars), |t| t.1.clone());
+        let readable =
+            held.is_none() || read_length(units, &text, shift.from, shift.later, bars).is_some();
+        let edit = egui::TextEdit::singleline(&mut text)
+            .id_salt(name)
+            .text_color(if readable { NUMBER } else { RED })
+            .font(FontId::proportional(11.));
+        let edit = ui.put(place, edit);
+        if units == Units::Bars {
+            first(ui, &edit);
+        }
+        if edit.changed() {
+            if let Some(frames) = read_length(units, &text, shift.from, shift.later, bars) {
+                shift.frames = frames;
+            }
+            shift.typed = Some((units, text));
+        } else if edit.lost_focus() {
+            // What cannot be read stays, and OK says so.
+            let _ = shift.settle(bars);
+        }
+    }
+    let name = RichText::new("Use Subframes").size(11.);
+    let place = at(ui, 193., 17., 17., 132.);
+    let mut off = false;
+    ui.add_enabled_ui(false, |ui| {
+        left(ui, place, egui::Checkbox::new(&mut off, name));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lengths_are_read_as_they_are_written() {
+        let (doc, score) = (blank(), Default::default());
+        let bars = Bars::new(&doc, &score);
+        for frames in [0, 25, 24_000, 96_000, 123_456] {
+            for (units, _) in Units::ALL {
+                for later in [true, false] {
+                    let from = 960_000;
+                    let (a, b) = match later {
+                        true => (from, from + frames),
+                        false => (from - frames, from),
+                    };
+                    let text = rulers::show_length(units, a, b, &bars);
+                    let read = read_length(units, &text, from, later, &bars).unwrap();
+                    // A tick is 25 frames, and a millisecond 48.
+                    assert!(read.abs_diff(frames) < 50, "{text}: {read} for {frames}");
+                }
+            }
+        }
+        let read = |units, text| read_length(units, text, 0, true, &bars);
+        assert_eq!(read(Units::Bars, "1"), Some(96_000));
+        assert_eq!(read(Units::Minutes, "1:00.5"), Some(60 * 48_000 + 24_000));
+        assert_eq!(read(Units::Minutes, "2"), Some(96_000));
+        for bad in ["", "x", "1:x", "1.é", "1|2|3|4"] {
+            assert_eq!(read(Units::Minutes, bad), None, "{bad}");
+        }
+        assert_eq!(read_length(Units::Bars, "1", 10, false, &bars), None);
+    }
+}

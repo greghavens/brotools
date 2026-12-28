@@ -2,3 +2,5 @@
 # Cargo leaves an existing user PKG_CONFIG_PATH intact.
 [env]
 PKG_CONFIG_PATH = { value = ".local/alsa", relative = true, force = false }
+# asio-sys downloads an SDK when this is unset. Name one that must exist instead.
+CPAL_ASIO_DIR = { value = ".local/asio-sdk", relative = true, force = false }

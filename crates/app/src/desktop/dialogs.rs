@@ -150,6 +150,7 @@ impl Studio {
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
         self.selection = None;
+        self.editing.made = None;
         self.span = Some(span);
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
@@ -187,6 +188,7 @@ impl Studio {
         self.saved = self.doc.clone();
         self.history = History::default();
         self.clipboard = None;
+        self.editing = Default::default();
         self.recovery.clean();
         self.status = "Reverted to the saved session".into();
         Ok(())
@@ -353,7 +355,7 @@ fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
         .map(|(i, t)| (i, t.name.clone()))
         .collect()
 }
-fn buttons(ui: &mut egui::Ui, name: &str, ok: &mut bool, done: &mut bool) {
+pub(super) fn buttons(ui: &mut egui::Ui, name: &str, ok: &mut bool, done: &mut bool) {
     ui.separator();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let size = vec2(78., 17.);
