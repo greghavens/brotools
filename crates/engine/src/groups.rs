@@ -93,6 +93,9 @@ impl ClipGroup {
     }
 }
 impl Clip {
+    pub(super) fn group_keys(&self) -> impl Iterator<Item = Key> {
+        self.props.groups.iter().map(|g| g.key(self))
+    }
     pub(super) fn outer(&self) -> Option<Key> {
         self.props.groups.first().map(|g| g.key(self))
     }
@@ -168,15 +171,19 @@ impl Numbers {
 }
 
 /// Part clip groups at a place where every clip has been cut. Loops turn into
-/// single clips there if asked to, and go on behind it otherwise.
+/// single clips there if asked to, and go on behind it otherwise. `only` limits
+/// this to some groups.
 pub(super) fn part_groups(
     clips: &mut [Clip],
     at: u64,
     loops: bool,
     numbers: &mut Numbers,
+    only: Option<&BTreeSet<Key>>,
 ) -> Result<()> {
     let edge = i128::from(at);
-    let across = |g: &ClipGroup, c: &Clip| g.begin(c) < edge && edge < g.stop(c);
+    let across = |g: &ClipGroup, c: &Clip| {
+        g.begin(c) < edge && edge < g.stop(c) && only.is_none_or(|keys| keys.contains(&g.key(c)))
+    };
     let mut open = BTreeSet::new();
     for clip in clips.iter().filter(|_| loops) {
         let groups = clip.props.groups.iter();
@@ -264,28 +271,57 @@ pub(super) fn rejoins(a: &Clip, b: &Clip) -> bool {
             x.pass == y.pass && (same || cut)
         })
 }
-/// Close the cuts that part the groups of clip `home` from those of `next`, for
-/// their members on every track.
-pub(super) fn rejoin(tracks: &mut [Track], home: &Clip, next: &Clip) -> Result<()> {
-    for (x, y) in home.props.groups.iter().zip(&next.props.groups) {
-        let parts = [x.key(home), y.key(next)];
-        if parts[0] == parts[1] {
-            continue;
+/// Close the cuts between these neighbours for every member of their groups, on
+/// all tracks.
+pub(super) fn rejoin(tracks: &mut [Track], seams: &[(Clip, Clip)]) -> Result<()> {
+    // Parts that become one group, each with the group it was cut from.
+    let mut wholes = Vec::<BTreeMap<(Key, i128), Option<u32>>>::new();
+    for (a, b) in seams {
+        for (x, y) in a.props.groups.iter().zip(&b.props.groups) {
+            let (left, right) = ((x.key(a), x.stop(a)), (y.key(b), y.stop(b)));
+            if left == right {
+                continue;
+            }
+            let mut whole = BTreeMap::from([(left, x.cut_from), (right, y.cut_from)]);
+            wholes.retain_mut(|other| {
+                let apart = !other.contains_key(&left) && !other.contains_key(&right);
+                if !apart {
+                    whole.append(other);
+                }
+                apart
+            });
+            wholes.push(whole);
         }
-        let (start, end) = (x.begin(home), y.stop(next));
+    }
+    for whole in wholes {
+        let first = whole.iter().min_by_key(|(part, _)| part.0.1);
+        let last = whole.keys().map(|part| part.1).max();
+        let Some(((&((id, start), _), &from), end)) = first.zip(last) else {
+            continue;
+        };
+        let keys = whole.keys().map(|part| part.0).collect::<BTreeSet<_>>();
+        let edges = whole.keys().flat_map(|part| [part.0.1, part.1]);
+        let edges = edges.collect::<BTreeSet<_>>();
         for clip in tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            let mut own = clip.props.groups.iter();
-            if !own.any(|g| parts.contains(&g.key(clip))) {
+            // A member that was never cut spans the whole already.
+            let part = |g: &ClipGroup, c: &Clip| {
+                keys.contains(&g.key(c)) && (g.begin(c) > start || g.stop(c) < end)
+            };
+            if !clip.props.groups.iter().any(|g| part(g, clip)) {
                 continue;
             }
             clip.editable()?;
             let mut groups = std::mem::take(&mut clip.props.groups);
-            for group in &mut groups {
-                if parts.contains(&group.key(clip)) {
-                    group.id = x.id;
-                    group.cut_from = x.cut_from.filter(|root| *root != x.id);
-                    group.place(clip, start, end)?;
+            for group in groups.iter_mut().filter(|g| part(g, clip)) {
+                if !edges.contains(&group.begin(clip)) || !edges.contains(&group.stop(clip)) {
+                    return Err(
+                        "the clip group is cut elsewhere on another track. Heal that cut first."
+                            .into(),
+                    );
                 }
+                group.id = id;
+                group.cut_from = from.filter(|root| *root != id);
+                group.place(clip, start, end)?;
             }
             clip.props.groups = groups;
         }
