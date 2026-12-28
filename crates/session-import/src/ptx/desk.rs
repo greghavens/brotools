@@ -94,10 +94,15 @@ impl Names {
 }
 
 fn level(tenths: i32) -> f32 {
-    if tenths <= SILENT {
+    between(tenths, tenths, 0.)
+}
+/// The level part of the way along a ramp that is straight in decibels.
+fn between(from: i32, to: i32, part: f64) -> f32 {
+    let tenths = f64::from(from) + f64::from(to - from) * part;
+    if tenths <= f64::from(SILENT) {
         0.
     } else {
-        10f32.powf(tenths as f32 / 200.).min(4.)
+        10f64.powf(tenths / 200.).min(4.) as f32
     }
 }
 fn frame(at: Position, clock: &Clock) -> Result<u64> {
@@ -116,11 +121,13 @@ fn curve(
     budget: &mut usize,
     fader: i32,
 ) -> Result<Vec<GainPoint>> {
-    let mut line = Vec::<(u64, i32)>::new();
+    let mut line = Vec::<(u64, f32)>::new();
+    let mut from = 0;
     for &(at, v) in &volumes.points {
         let at = frame(at, clock)?;
-        let Some(&(before, from)) = line.last() else {
-            line.push((at, v));
+        let Some(&(before, held)) = line.last() else {
+            line.push((at, level(v)));
+            from = v;
             continue;
         };
         if at < before {
@@ -130,9 +137,10 @@ fn curve(
             // A jump. Keep the old value up to the sample ahead of it.
             line.pop();
             if at > 0 && line.last().is_none_or(|p| p.0 < at - 1) {
-                line.push((at - 1, from));
+                line.push((at - 1, held));
             }
-            line.push((at, v));
+            line.push((at, level(v)));
+            from = v;
             continue;
         }
         // Ramps are straight in decibels and the engine's are straight in level.
@@ -140,26 +148,24 @@ fn curve(
         let pieces = u64::from((v - from).unsigned_abs().div_ceil(RAMP.unsigned_abs())).min(span);
         spend(budget, usize::try_from(pieces.max(1))?)?;
         for n in 1..pieces {
-            let part = |whole: i64| whole * n as i64 / pieces as i64;
             let place = before + (u128::from(span) * u128::from(n) / u128::from(pieces)) as u64;
-            line.push((place, from + part(i64::from(v - from)) as i32));
+            // Measured from the rounded place, which matters on short ramps.
+            let part = (place - before) as f64 / span as f64;
+            line.push((place, between(from, v, part)));
         }
-        line.push((at, v));
+        line.push((at, level(v)));
+        from = v;
     }
-    let point = |frame, tenths, step| GainPoint {
-        frame,
-        gain: level(tenths),
-        step,
-    };
+    let point = |frame, gain, step| GainPoint { frame, gain, step };
     let value = |at: u64| {
         let after = line.partition_point(|p| p.0 <= at);
         match (after.checked_sub(1).map(|n| line[n]), line.get(after)) {
             (Some((a, x)), Some(&(b, y))) => {
                 let part = (at - a) as f32 / (b - a) as f32;
-                level(x) + (level(y) - level(x)) * part
+                x + (y - x) * part
             }
-            (Some((_, x)), None) => level(x),
-            (None, Some(&(_, y))) => level(y),
+            (Some((_, x)), None) => x,
+            (None, Some(&(_, y))) => y,
             (None, None) => level(fader),
         }
     };
@@ -182,7 +188,7 @@ fn curve(
     for (n, &(from, muted)) in gates.iter().enumerate() {
         let until = gates.get(n + 1).map_or(u64::MAX, |g| g.0);
         if muted {
-            out.push(point(from, SILENT, true));
+            out.push(point(from, 0., true));
             continue;
         }
         spend(budget, 2)?;
