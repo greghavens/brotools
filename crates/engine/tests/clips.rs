@@ -743,8 +743,9 @@ fn consolidating_prints_clips_only() -> Result<()> {
     // A name that undo still needs stays free, although its file is away.
     let mut b = bench(48_000, &[(0, 0, 100)])?;
     let pair = b.pair();
-    let away = b.dir.path().canonicalize()?.join("L-01.wav");
-    let reserved = [away.clone()].into();
+    // Other capitals are the same file on many disks.
+    let away = b.dir.path().canonicalize()?.join("l-01.WAV");
+    let reserved = [away.clone()].into_iter().collect();
     let files = b
         .doc
         .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50, &reserved)?;
