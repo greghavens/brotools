@@ -1533,6 +1533,28 @@ fn strips_and_sends_place_each_side_on_their_own() -> Result<()> {
     assert!(out[150][0] < 0.75 && out[150][0] > 0.5);
     near(out[590], [0.5, 0.5]);
 
+    // The graph is built for a pan or a balance, and says so on a change.
+    moved.pan = None;
+    assert!(!mixer.set(0, &moved));
+    p.seek(0);
+    p.play();
+    p.render(&mut out);
+    near(out[590], [0.5, 0.5]);
+
+    // A send with its own pan ignores the balance, before and after the fader,
+    // on the constant path and on the automated one.
+    let mut bent = doc.clone();
+    bent.tracks[0].pan = None;
+    bent.tracks[0].balance = 1.;
+    for (pre_fader, level) in [(false, 0.25), (true, 0.5)] {
+        bent.tracks[0].routing.sends[0].pre_fader = pre_fader;
+        bent.tracks[0].routing.sends[0].pan = pan(-1., None);
+        for points in [vec![], vec![flat(0), flat(500)]] {
+            bent.tracks[0].gain_points = points.into();
+            near(play(&bent)?[9], [level, 0.125]);
+        }
+    }
+
     doc.tracks[0].balance = 0.5;
     assert!(doc.prepare(&path).is_err());
     doc.tracks[0].balance = 0.;
