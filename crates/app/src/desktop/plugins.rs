@@ -61,28 +61,40 @@ impl Trail {
 fn goes_on(began: Option<u64>, now: u64) -> bool {
     began.is_some_and(|n| now == n + 1)
 }
-fn alike(a: &Insert, b: &Insert) -> bool {
-    (&a.plugin, &a.compatibility, &a.params) == (&b.plugin, &b.compatibility, &b.params)
-}
-/// Where one operation took the inserts of a chain, and which kept their
-/// settings.
+/// Where one operation took the inserts of a chain, and which are surely the
+/// same with everything they had.
 fn moved(old: &[Insert], new: &[Insert]) -> Chain {
+    let grows = new.len() > old.len();
+    let (few, many) = if grows { (old, new) } else { (new, old) };
+    if few.len() + 1 == many.len() {
+        let pairs = few.iter().zip(many);
+        let head = pairs.take_while(|(a, b)| a == b).count();
+        let pairs = few.iter().rev().zip(many.iter().rev());
+        let first = few.len() - pairs.take_while(|(a, b)| a == b).count();
+        // One of these came or went. If they are several, they are all equal.
+        if first <= head {
+            let place = |i: usize| match grows {
+                true if i < first => Some((i, true)),
+                true => Some((i + usize::from(i >= head), i >= head)),
+                false if i < first => Some((i, true)),
+                false if i > head => Some((i - 1, true)),
+                false => (i < head).then_some((i, false)),
+            };
+            return (0..old.len()).map(place).collect();
+        }
+    }
     let mut free = vec![true; new.len()];
     let mut map = vec![None; old.len()];
     let rules: [&dyn Fn(usize, usize) -> bool; 3] = [
         &|i, n| i == n && old[i] == new[n],
         &|i, n| old[i] == new[n],
+        // Another setting, or a fresh one of the same kind.
         &|i, n| i == n && !old[i].plugin.is_empty() && old[i].plugin == new[n].plugin,
     ];
-    // With one more or less, nothing tells equal ones apart.
-    let twins = |i: usize| {
-        old.len() != new.len() && old.iter().filter(|o| **o == old[i]).count() > 1
-            || old.len() != new.len() && new.iter().filter(|o| **o == old[i]).count() > 1
-    };
     for rule in rules {
         for (i, to) in map.iter_mut().enumerate().filter(|m| m.1.is_none()) {
             if let Some(n) = (0..new.len()).find(|&n| free[n] && rule(i, n)) {
-                *to = Some((n, alike(&old[i], &new[n]) && !twins(i)));
+                *to = Some((n, old[i] == new[n]));
                 free[n] = false;
             }
         }
@@ -320,15 +332,19 @@ impl Studio {
         Ok(())
     }
     /// Change the chain and return the session before, which is not recorded.
-    /// Two equal inserts that trade places change nothing.
+    /// Two equal inserts that trade places change nothing, and neither does a
+    /// fresh one in place of another.
     fn reshape(&mut self, track: usize, change: Change) -> Result<Option<Session>> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
         let list = &mut next.tracks[track].inserts;
-        if let Change::Swap(a, b) = change
-            && list[a] == list[b]
-        {
+        let idle = match &change {
+            Change::Swap(a, b) => list[*a] == list[*b],
+            Change::Replace(i, id) => list[*i] == self.rack.shelf.fresh(id),
+            _ => false,
+        };
+        if idle {
             return Ok(None);
         }
         let mut trail = Trail::new(&before);
@@ -1672,6 +1688,62 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn one_more_or_less_keeps_the_others() {
+        let make = |ids: &str| {
+            let all = ids.chars().map(|c| Insert::new(&c.to_string()));
+            all.collect::<Vec<_>>()
+        };
+        let went = |a: &str, b: &str| {
+            let all = moved(&make(a), &make(b)).into_iter();
+            all.map(|m| match m {
+                Some((n, true)) => n.to_string(),
+                Some((n, false)) => format!("{n}?"),
+                None => "-".into(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        assert_eq!(went("aab", "aa"), "0 1 -");
+        assert_eq!(went("aa", "aab"), "0 1");
+        assert_eq!(went("aab", "ab"), "0? - 1");
+        assert_eq!(went("ab", "aab"), "0? 2");
+        assert_eq!(went("abc", "bc"), "- 0 1");
+        assert_eq!(went("bc", "abc"), "1 2");
+        assert_eq!(went("abca", "baca"), "1 0 2 3");
+        assert_eq!(went("", "a"), "");
+        assert_eq!(went("a", ""), "-");
+        assert_eq!(went("ab", "ac"), "0 -");
+    }
+    #[test]
+    fn a_fresh_one_of_the_same_kind_leaves_nothing_to_the_old_one() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let app = &mut desk.studio;
+        app.change_chain(0, Change::Key(0, Some("Drums".into())))?;
+        app.change_chain(0, Change::Replace(0, "comp"))?;
+        let s = spec("comp").unwrap();
+        let kept = app.rack.shelf.save_as(s, "Plain", &Params::new(), None)?;
+        app.rack.shelf.came_from((0, 0), Shelf::start("comp", kept));
+        app.rack.open[0].browser = Some(Browser {
+            folder: None,
+            step: true,
+            seconds: 5.,
+            since: 0.,
+        });
+        app.run(Action::Undo(false))?;
+        assert_eq!(desk.insert().key.as_deref(), Some("Drums"));
+        let insert = desk.insert().clone();
+        let app = &mut desk.studio;
+        assert!(
+            app.rack
+                .shelf
+                .origin((0, 0), &insert, None)
+                .file()
+                .is_none()
+        );
+        assert!(!app.rack.open[0].browser.as_ref().unwrap().step);
+        Ok(())
+    }
+    #[test]
     fn undo_tells_equal_processors_apart() -> Result<()> {
         let mut desk = Desk::new(&["comp", "comp", "gate"])?;
         let app = &mut desk.studio;
@@ -1703,6 +1775,7 @@ mod tests {
         app.change_chain(0, Change::Swap(0, 1))?;
         assert_eq!((places(app), app.history.done()), (vec![0, 1], done));
         // Undo elsewhere leaves them alone, and undo here stops the timer.
+        app.rack.open[1].browser.as_mut().unwrap().step = true;
         app.change_chain(1, Change::Add("gate"))?;
         app.run(Action::Undo(false))?;
         let steps = |app: &Studio| app.rack.open[1].browser.as_ref().map(|b| b.step);
