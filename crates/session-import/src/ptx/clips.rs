@@ -2,14 +2,14 @@
 //! Clips nobody touched keep their own records. A track that asks for
 //! something the format or this writer cannot say stays as it was.
 use super::{
-    Clock, Placed,
+    Clock, Placed, TOUCH,
     document::{Document, Fade, FadeKind, Position},
     save::{Tracks, find},
     tree::{self, Node, Part},
 };
 use brotools_engine::{Clip, FadeShape, Result, Session};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
@@ -73,13 +73,21 @@ struct Event {
     row: Row,
 }
 
+type Span = (usize, u32, u64, u64);
+
 /// Records added so far, behind those the session came with.
 struct Book<'a> {
     doc: &'a Document,
     clips: Vec<Node>,
     /// Media, channel, offset and length of every clip record.
-    spans: Vec<(usize, u32, u64, u64)>,
+    spans: Vec<Span>,
+    /// The added record for a span. Copies that were cut alike share one.
+    known: HashMap<Span, usize>,
+    /// The first clip record of every recording and channel.
+    first: BTreeMap<(usize, u32), usize>,
     names: BTreeSet<String>,
+    /// How far the numbering of each name got.
+    numbers: HashMap<String, u32>,
     fades: Vec<Node>,
     fade_rows: usize,
     clip_rows: Vec<Node>,
@@ -92,32 +100,45 @@ impl Book<'_> {
         if self.spans[base] == wanted {
             return Some(base);
         }
-        // Copies that were cut alike share one record.
-        let known = self.spans.iter().rposition(|s| *s == wanted);
-        if let Some(known) = known.filter(|&n| n >= self.clip_rows.len()) {
+        if let Some(&known) = self.known.get(&wanted) {
             return Some(known);
         }
+        let name = self.name(base)?;
         let old = match base.checked_sub(self.clip_rows.len()) {
             None => &self.clip_rows[base],
             Some(n) => &self.clips[n],
         };
-        let name = self.name(base)?;
         let row = cut(old, &name, offset, frames)?;
         self.names.insert(name);
         self.clips.push(row);
+        self.known.insert(wanted, self.spans.len());
         self.spans.push(wanted);
         Some(self.spans.len() - 1)
     }
-    fn name(&self, base: usize) -> Option<String> {
+    fn name(&mut self, base: usize) -> Option<String> {
         let old = &self.doc.clips.get(base)?.name;
         // Both sides of a stereo clip share a name up to the side.
         let (stem, side) = match old.rsplit_once('.') {
             Some((stem, side @ ("L" | "R"))) => (stem, format!(".{side}")),
             _ => (old.as_str(), String::new()),
         };
-        (1..10_000)
-            .map(|n| format!("{stem}-{n:02}{side}"))
-            .find(|n| !self.names.contains(n))
+        let last = self.numbers.entry(old.clone()).or_default();
+        loop {
+            *last = last.checked_add(1)?;
+            let name = format!("{stem}-{last:02}{side}");
+            if !self.names.contains(&name) {
+                return Some(name);
+            }
+        }
+    }
+    /// Forgets the records added after these counts.
+    fn rewind(&mut self, (clips, fades): (usize, usize)) {
+        self.clips.truncate(clips);
+        self.fades.truncate(fades);
+        let end = self.clip_rows.len() + clips;
+        for span in self.spans.drain(end..) {
+            self.known.remove(&span);
+        }
     }
     fn fade(&mut self, kind: FadeKind, before: u64, length: u64) -> usize {
         self.fades.push(fade(kind, before, length));
@@ -241,6 +262,11 @@ fn conform(node: &mut Node, old: (u64, u64), new: (u64, u64)) -> Option<()> {
     Some(())
 }
 
+/// Start and number of the clips that show the same part of a recording.
+type Alike<'a> = HashMap<(&'a Path, u64, u64), Vec<(u64, usize)>>;
+/// Recordings by path, with what is known to be in them.
+type Media<'a> = BTreeMap<&'a Path, (usize, Option<&'a str>)>;
+
 /// Where the clips of a lane came from.
 struct Lane<'a> {
     placed: &'a Placed,
@@ -251,36 +277,72 @@ impl Lane<'_> {
     /// Which clip of `now` still is which clip of `before`. A clip stays only
     /// together with every fade that touches it.
     fn kept(&self) -> Option<Vec<Option<usize>>> {
-        let mut free = vec![true; self.now.len()];
-        let mut kept = Vec::with_capacity(self.before.len());
-        for clip in self.before {
-            let same = (0..self.now.len()).find(|&n| free[n] && self.now[n] == *clip);
-            same.into_iter().for_each(|n| free[n] = false);
-            kept.push(same);
+        // Every field shows in this form, so equal text is an equal clip.
+        let whole = |c: &Clip| format!("{c:?}");
+        let mut free = HashMap::<_, VecDeque<usize>>::new();
+        for (n, clip) in self.now.iter().enumerate() {
+            free.entry(whole(clip)).or_default().push_back(n);
         }
-        loop {
-            let mut settled = true;
-            for held in &self.placed.ramps {
-                let gone = held.clips.iter().filter(|&&c| kept[c].is_none()).count();
-                if gone == 0 {
-                    continue;
-                }
+        let mut kept = self
+            .before
+            .iter()
+            .map(|c| free.get_mut(&whole(c))?.pop_front())
+            .collect::<Vec<_>>();
+        let mut touching = vec![vec![]; kept.len()];
+        for held in &self.placed.ramps {
+            held.clips.iter().for_each(|&c| touching[c].push(held));
+        }
+        let mut gone = (0..kept.len())
+            .filter(|&c| kept[c].is_none())
+            .collect::<Vec<_>>();
+        while let Some(clip) = gone.pop() {
+            for held in &touching[clip] {
                 // It was reported when the session opened. Do not lose it now.
                 if !held.applied {
                     return None;
                 }
-                if gone < held.clips.len() {
-                    held.clips.iter().for_each(|&c| kept[c] = None);
-                    settled = false;
+                for &c in &held.clips {
+                    if kept[c].take().is_some() {
+                        gone.push(c);
+                    }
                 }
             }
-            if settled {
-                return Some(kept);
-            }
         }
+        Some(kept)
     }
-    /// The clip a new one was most likely cut from.
-    fn parent(&self, clip: &Clip) -> Option<usize> {
+    /// Whether a fade that stays would find one of these new edges on reading.
+    fn caught(&self, dropped: &BTreeSet<usize>, new: &[(u64, u64)]) -> bool {
+        let sorted = |edge: fn(&(u64, u64)) -> u64| {
+            let mut all = new.iter().map(edge).collect::<Vec<_>>();
+            all.sort_unstable();
+            all
+        };
+        let (starts, ends) = (sorted(|e| e.0), sorted(|e| e.1));
+        let near = |edges: &[u64], at: u64| {
+            let next = edges.partition_point(|&e| e < at.saturating_sub(TOUCH));
+            edges.get(next).is_some_and(|&e| e <= at + TOUCH)
+        };
+        let mut ramps = self.placed.ramps.iter();
+        ramps.any(|held| {
+            let at = self.placed.starts[held.event];
+            !held.inactive
+                && !dropped.contains(&held.event)
+                && (held.kind != FadeKind::Out && near(&starts, at)
+                    || held.kind != FadeKind::In && near(&ends, at))
+        })
+    }
+    /// The clip a new one was most likely cut from. Clips that show the same
+    /// part are looked up, as moving a whole playlist asks for all of them.
+    fn parent(&self, clip: &Clip, alike: &Alike) -> Option<usize> {
+        let part = (clip.media.as_path(), clip.offset, clip.frames);
+        if let Some(places) = alike.get(&part) {
+            let next = places.partition_point(|p| p.0 < clip.start);
+            let near = &places[next.saturating_sub(1)..(next + 1).min(places.len())];
+            return near
+                .iter()
+                .min_by_key(|p| p.0.abs_diff(clip.start))
+                .map(|p| p.1);
+        }
         let same = |c: &(usize, &Clip)| c.1.media == clip.media;
         let shared = |c: &Clip| {
             let end = (c.offset + c.frames).min(clip.offset + clip.frames);
@@ -293,8 +355,22 @@ impl Lane<'_> {
     }
 
     /// The events of the changed playlist, in order.
-    fn events(&self, book: &mut Book, media: &BTreeMap<&Path, usize>) -> Option<Vec<Event>> {
+    fn events(&self, book: &mut Book, media: &Media) -> Option<Vec<Event>> {
+        // The same path can hold another recording by now.
+        let swapped = |c: &Clip| {
+            let found = media.get(c.media.as_path()).and_then(|m| m.1);
+            c.sha256.is_some() && found.is_some() && c.sha256.as_deref() != found
+        };
+        if self.now.iter().any(swapped) {
+            return None;
+        }
         let kept = self.kept()?;
+        let mut alike = Alike::new();
+        for (n, c) in self.before.iter().enumerate() {
+            let part = (c.media.as_path(), c.offset, c.frames);
+            alike.entry(part).or_default().push((c.start, n));
+        }
+        alike.values_mut().for_each(|p| p.sort_unstable());
         let list = &book.doc.playlists[self.placed.list];
         let stays = kept.iter().flatten().copied().collect::<BTreeSet<_>>();
         let mut dropped = BTreeSet::new();
@@ -317,6 +393,10 @@ impl Lane<'_> {
         let mut order = (0..self.now.len()).collect::<Vec<_>>();
         order.sort_by_key(|&n| self.now[n].start);
         let fresh = |n: usize| !stays.contains(&n);
+        let mut splices = HashMap::new();
+        for f in old.iter().filter(|f| f.kind == FadeKind::Cross) {
+            splices.entry(f.length).or_insert(f.before);
+        }
         // An overlap hides one clip unless a crossfade spans exactly it.
         let mut cross = BTreeMap::new();
         let mut reach = 0;
@@ -335,8 +415,7 @@ impl Lane<'_> {
                     if !(joined && fresh(n) && fresh(p) && stop <= end) {
                         return None;
                     }
-                    let twin = |f: &&Fade| f.kind == FadeKind::Cross && f.length == shared;
-                    let before = old.iter().find(twin).map_or(shared / 2, |f| f.before);
+                    let before = splices.get(&shared).copied().unwrap_or(shared / 2);
                     cross.insert(n, (before, shared));
                     cross.insert(p | NEXT, (before, shared));
                 }
@@ -347,6 +426,7 @@ impl Lane<'_> {
         }
 
         let mut out = Vec::new();
+        let mut edges = Vec::new();
         for (n, &at) in self.placed.starts.iter().enumerate() {
             if !dropped.contains(&n) {
                 let row = Row::Kept(n);
@@ -355,16 +435,17 @@ impl Lane<'_> {
         }
         for &n in order.iter().filter(|&&n| fresh(n)) {
             let clip = Heard::of(&self.now[n])?;
-            let parent = self.parent(&self.now[n]);
+            let parent = self.parent(&self.now[n], &alike);
             let look = parent.map(|p| self.placed.events[p]);
             let base = match look {
                 Some(event) => list.events[event].index,
                 None => {
-                    let media = *media.get(self.now[n].media.as_path())?;
-                    let wide = book.doc.media[media].channels > 1;
-                    let side = |c: u32| !wide || c as usize == self.placed.channel;
-                    let mut spans = book.spans.iter();
-                    spans.position(|s| s.0 == media && side(s.1))?
+                    let media = media.get(self.now[n].media.as_path())?.0;
+                    let side = match book.doc.media[media].channels > 1 {
+                        true => u32::try_from(self.placed.channel).ok()?,
+                        false => 0,
+                    };
+                    *book.first.get(&(media, side))?
                 }
             };
             let (mut start, mut offset) = (clip.start, clip.offset);
@@ -391,9 +472,13 @@ impl Lane<'_> {
                 let row = Row::Fade(book.fade(FadeKind::Out, clip.fade_out, clip.fade_out));
                 out.push(Event { at: end, row });
             }
+            edges.push((start, end));
             let record = book.clip(base, offset, end - start)?;
             let row = Row::Clip(record, look, clip.muted);
             out.push(Event { at: start, row });
+        }
+        if self.caught(&dropped, &edges) {
+            return None;
         }
         // Fades sit ahead of the clip they share a position with.
         out.sort_by_key(|e| {
@@ -456,8 +541,14 @@ pub(super) fn relay(
         });
         nodes.collect()
     };
+    let mut users = BTreeMap::<_, usize>::new();
+    for placed in lanes {
+        *users.entry(placed.list).or_default() += 1;
+    }
     let changed = lanes
         .iter()
+        // An edit to one track would show on every track that shares the list.
+        .filter(|placed| users[&placed.list] == 1)
         .filter_map(|placed| {
             let old = find(&before.tracks, placed.origin)?;
             let new = now.get(placed.origin)?;
@@ -478,7 +569,8 @@ pub(super) fn relay(
         };
         for (clip, &event) in track.clips.iter().zip(&placed.events) {
             let index = doc.playlists[placed.list].events[event].index;
-            media.insert(clip.media.as_path(), doc.clips[index].media);
+            let known = (doc.clips[index].media, clip.sha256.as_deref());
+            media.insert(clip.media.as_path(), known);
         }
     }
     let clip_rows = rows(tree, 0x262a, 0x2629);
@@ -486,6 +578,11 @@ pub(super) fn relay(
     if (clip_rows.len(), fade_rows) != (doc.clips.len(), doc.fades.len()) {
         return Err("the session's clip list has an unknown layout".into());
     }
+    let mut first = BTreeMap::new();
+    for (n, c) in doc.clips.iter().enumerate() {
+        first.entry((c.media, c.channel)).or_insert(n);
+    }
+    let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
     let mut book = Book {
         doc,
         clips: vec![],
@@ -494,6 +591,9 @@ pub(super) fn relay(
             .iter()
             .map(|c| (c.media, c.channel, c.offset, c.frames))
             .collect(),
+        known: HashMap::new(),
+        first,
+        numbers: HashMap::new(),
         names: doc.clips.iter().map(|c| c.name.clone()).collect(),
         fades: vec![],
         fade_rows,
@@ -508,6 +608,10 @@ pub(super) fn relay(
         let mark = (book.clips.len(), book.fades.len());
         let written = || -> Option<Vec<Node>> {
             let events = lane.events(&mut book, &media)?;
+            // Sessions without any fades may lack the list for them.
+            if !fadeable && book.fades.len() > mark.1 {
+                return None;
+            }
             let table = tree.tables.iter().find(|t| t.kind == 0x1054)?;
             let list = table.of(0x1052).nth(lane.placed.list)?;
             let old = list.of(0x1050).collect::<Vec<_>>();
@@ -535,9 +639,7 @@ pub(super) fn relay(
         }();
         let Some(rows) = written else {
             // Nothing refers to what this track added, so take it back.
-            book.clips.truncate(mark.0);
-            book.fades.truncate(mark.1);
-            book.spans.truncate(book.clip_rows.len() + mark.0);
+            book.rewind(mark);
             continue;
         };
         let table = tree.table(0x1054)?;
