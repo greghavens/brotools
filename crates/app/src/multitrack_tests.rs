@@ -368,7 +368,7 @@ fn finish(
     files: Vec<File>,
 ) -> (u64, Written) {
     drop(capture);
-    shared.stop.store(true, Release);
+    shared.stop.store(true, SeqCst);
     write(queue, shared, files, 48000)
 }
 
@@ -630,6 +630,13 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
     assert!(!shared.failed.load(Acquire));
     push(&mut capture, &block(4, 100..200));
     assert!(shared.failed.load(Acquire));
+    // An exact fit is no planned end either.
+    let mut exact = Shared::new(&armed, 48000, None, None);
+    (exact.ceiling, exact.limit) = (100, AtomicU64::new(100));
+    let exact = Arc::new(exact);
+    let mut other = Capture::new(&armed, 4, exact.clone(), RingBuffer::new(18000).0, None);
+    push(&mut other, &block(4, 0..100));
+    assert!(exact.failed.load(Acquire) && exact.frames.load(Relaxed) == 100);
     let (frames, written) = finish(capture, &mut queue, &shared, files);
     assert_eq!(frames, 150);
     check(written[0].as_ref().unwrap(), Inputs::Stereo(0, 1), 0..150);
@@ -737,22 +744,21 @@ fn a_take_that_missed_a_whole_pass_can_be_recovered() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn separate_converters_are_brought_back_together() -> Result<()> {
+/// Input and output on converters that differ by `ppm`.
+fn drifted(ppm: f64, passes: Option<Passes>) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Stereo(0, 1)]);
     let clock = Arc::new(Clock::new(48000, 0, true));
-    let link = (clock.clone(), overdub::monitor(48000).0);
-    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, None, Some(link))?;
-    let (_, player) = backing(dir.path(), 48000, 1000)?;
-    let monitor = overdub::monitor(48000).1;
-    let tap = Tap {
-        clock: clock.clone(),
-        monitor,
-    };
-    let mut renderer = Renderer::new(player, 2, 0, Some(tap));
-    // The input runs 200 ppm fast and hears a tone that playback times.
-    let fast = 48000. * (1. + 200e-6);
+    let (sender, monitor) = overdub::monitor(48000);
+    let link = Some((clock.clone(), sender));
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, passes, link)?;
+    let (_, mut player) = backing(dir.path(), 48000, 480_000)?;
+    if let Some(p) = passes {
+        player.set_loop(Some(0..p.frames))?;
+    }
+    let mut renderer = Renderer::new(player, 2, 0, Some(Tap { clock, monitor }));
+    // Playback times a tone, and the input captures it at its own rate.
+    let real = 48000. * (1. + ppm * 1e-6);
     let tone = |s: f64| (s * 440. * std::f64::consts::TAU).sin() as f32 * 0.5;
     let epoch = Instant::now() + Duration::from_secs(1);
     let mut out = vec![0.; 960];
@@ -760,36 +766,144 @@ fn separate_converters_are_brought_back_together() -> Result<()> {
     for n in 0..1200 {
         let from = f64::from(n) * 480.;
         let data = (0..480)
-            .flat_map(|i| [tone((from + f64::from(i)) / fast); 2])
+            .flat_map(|i| [tone((from + f64::from(i)) / real); 2])
             .collect::<Vec<_>>();
-        let done = Duration::from_secs_f64((from + 480.) / fast);
-        capture.push(&data, epoch + done, Duration::from_secs_f64(480. / fast));
+        let done = Duration::from_secs_f64((from + 480.) / real);
+        capture.push(&data, epoch + done, Duration::from_secs_f64(480. / real));
         let time = OutputStreamTimestamp {
             callback: zero,
             playback: zero + Duration::from_millis(10),
         };
         let now = Duration::from_secs_f64(from / 48000.);
         renderer.render(&mut out, time, epoch + now);
-        // Leave the writer time to keep up.
-        if n % 200 == 199 {
-            thread::sleep(Duration::from_millis(20));
-        }
+        thread::sleep(Duration::from_micros(200));
     }
+    assert_eq!(take.reached_out(), passes.is_some());
     let takes = takes(take.finish());
     for take in &takes {
         assert!(take.notices.contains("drift removed"), "{}", take.notices);
-        let raw = take.original.as_ref().unwrap();
-        assert!(raw.is_file() && take.path.is_file());
+        assert!(!take.partial && take.original.as_ref().unwrap().is_file());
         let channels = if take.track == 100 { 1 } else { 2 };
         let data = samples(&take.path);
+        let placed = take.placements((data.len() / channels) as u64);
+        let total = placed[0].frames as usize;
+        match passes {
+            Some(p) => assert_eq!(placed[0].frames, p.frames, "{ppm} ppm"),
+            None => assert!(total > 570_000),
+        }
         // Playback frame j was heard 10 ms after the epoch.
         let mut worst = 0f32;
-        for j in (1000..570_000usize).step_by(997) {
+        for j in (1000..total - 100).step_by(997).chain([total - 1]) {
             let at = (j as i64 + take.lead) as usize * channels;
             worst = worst.max((data[at] - tone(0.01 + j as f64 / 48000.)).abs());
         }
-        // Two frames of a 440 Hz tone. Uncorrected, it would slip 115.
-        assert!(worst < 0.06, "{worst}");
+        // Two frames of a 440 Hz tone. Uncorrected, it would slip 96 or more.
+        assert!(worst < 0.06, "{ppm} ppm: {worst}");
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_converters_are_brought_back_together() -> Result<()> {
+    let passes = Passes {
+        frames: 480_000,
+        count: 1,
+    };
+    drifted(200., None)?;
+    drifted(200., Some(passes))?;
+    drifted(-200., Some(passes))
+}
+
+#[test]
+fn one_failed_correction_leaves_every_track_as_captured() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, None, None)?;
+    push(&mut capture, &block(2, 0..5000));
+    let good = takes(take.finish()).remove(0).path;
+    let warp = retime::Warp {
+        origin: 0.,
+        lead: 0,
+        step: 1.0001,
+    };
+    let unwritten = Err("disk full".to_owned());
+    let fixed = correct(&vec![unwritten, Ok(good.clone())], warp).unwrap();
+    assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.is_file());
+    let before = std::fs::read_dir(dir.path())?.count();
+    let missing = dir.path().join("Missing.wav");
+    assert!(correct(&vec![Ok(good), Ok(missing)], warp).is_none());
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), before);
+    Ok(())
+}
+
+#[test]
+fn a_stop_waits_for_the_block_in_flight() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, None, None)?;
+    push(&mut capture, &block(2, 0..100));
+    let shared = take.shared.clone();
+    shared.busy.store(true, SeqCst);
+    let done = thread::spawn(move || take.finish().takes);
+    thread::sleep(Duration::from_millis(400));
+    assert!(shared.stop.load(SeqCst) && !done.is_finished());
+    capture.commit(&block(2, 100..200));
+    shared.busy.store(false, SeqCst);
+    // Any later block is refused.
+    push(&mut capture, &block(2, 200..300));
+    let takes = done.join().unwrap();
+    assert!(!takes[0].partial);
+    check(&takes[0].path, Inputs::Mono(0), 0..200);
+
+    // A driver that never returns cannot hang the program or lose the file.
+    let armed = [Armed {
+        path: dir.path().join("Stuck.wav"),
+        ..armed[0].clone()
+    }];
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, None, None)?;
+    push(&mut capture, &block(2, 0..100));
+    let (shared, spool) = (take.shared.clone(), take.spools[0].clone());
+    shared.busy.store(true, SeqCst);
+    let done = take.finish();
+    assert!(done.takes.is_empty());
+    assert!(done.errors[0].1.contains(&*spool.to_string_lossy()));
+    check(&spool, Inputs::Mono(0), 0..100);
+    shared.busy.store(false, SeqCst);
+    Ok(())
+}
+
+#[test]
+fn a_lost_output_is_seen_after_the_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let passes = Passes {
+        frames: 4800,
+        count: 1,
+    };
+    for lost in [50, 200] {
+        let clock = Arc::new(Clock::new(48000, 0, false));
+        let shared = Shared::new(&armed, 48000, Some(passes), Some(clock.clone()));
+        let (_, player) = backing(dir.path(), 48000, 9600)?;
+        let monitor = overdub::monitor(48000).1;
+        let tap = Tap {
+            clock: clock.clone(),
+            monitor,
+        };
+        let mut renderer = Renderer::new(player, 2, 0, Some(tap));
+        let epoch = Instant::now() + Duration::from_secs(1);
+        clock.captured(0, epoch, Duration::ZERO);
+        let time = OutputStreamTimestamp {
+            callback: StreamInstant::ZERO,
+            playback: StreamInstant::ZERO,
+        };
+        renderer.render(&mut vec![0.; 19200], time, epoch);
+        clock.lose(epoch + Duration::from_millis(lost));
+        // Capture got to its end before the writer looked.
+        shared.limit.store(9600, Release);
+        shared.frames.store(9600, Release);
+        shared.bound();
+        // Losing the output after the take was heard costs nothing.
+        assert_eq!(shared.failed.load(Acquire), lost == 50);
     }
     Ok(())
 }
