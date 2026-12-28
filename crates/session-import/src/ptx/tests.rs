@@ -572,6 +572,43 @@ fn audio_only_sessions_keep_their_tempo() {
 }
 
 #[test]
+fn a_lost_tempo_map_is_noticed() {
+    let mut parts = sample();
+    parts.truncate(6);
+    let (raw, dir) = opened(&parts);
+    let project = dir.path().join("New/Session.brotools");
+    let mut bad: serde_json::Value = serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+    let tracks = bad["tracks"].as_array_mut().unwrap();
+    assert_eq!(tracks.pop().unwrap()["name"], "Tempo");
+    fs::write(&project, bad.to_string()).unwrap();
+    let out = dir.path().join("New");
+    let passed = std::panic::catch_unwind(|| check::matches(&raw, &out, dir.path()));
+    assert!(passed.is_err());
+}
+#[test]
+fn musical_places_without_a_tempo_run_at_120() {
+    let mut parts = sample();
+    parts.truncate(5);
+    opened(&parts);
+}
+/// Converts these tables and compares the result.
+fn opened(parts: &[Vec<u8>]) -> (Vec<u8>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = document(parts, 3);
+    let song = dir.path().join("Song.ptx");
+    fs::write(&song, &raw).unwrap();
+    // Copies can differ in letter case, and backups are none of our business.
+    wav(&dir.path().join("mono.WAV"), 1, 96_000);
+    wav(&dir.path().join("Wide.wav"), 2, 48_000);
+    fs::create_dir(dir.path().join("Backup")).unwrap();
+    wav(&dir.path().join("Backup/Wide.wav"), 2, 100);
+    let out = dir.path().join("New");
+    convert(&song, dir.path(), &out).unwrap();
+    check::matches(&raw, &out, dir.path());
+    (raw, dir)
+}
+
+#[test]
 fn letter_case_needs_a_chosen_folder_and_omissions_are_listed() {
     let dir = tempfile::tempdir().unwrap();
     let song = dir.path().join("Song.ptx");
@@ -715,6 +752,7 @@ fn the_separate_reading_notices_altered_projects() {
         ("/tracks/3/midi/events/4/tick", 191_998),
         ("/locations/0/start", 9),
         ("/sample_rate", 44_100),
+        ("/tracks/2/balance", -1),
     ];
     let altered = altered.map(|(path, value)| (path, value.into()));
     all_noticed(&raw, dir.path(), &altered);
