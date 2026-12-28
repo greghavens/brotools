@@ -65,6 +65,9 @@ impl Rig {
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| studio.midi_editor(ui, ed));
             studio.midi_editor_keys(ctx, ed);
+            if let Some(action) = studio.editors.pending.take() {
+                studio.action(action);
+            }
         })
     }
     fn button(&mut self, pos: Pos2, pressed: bool) {
@@ -452,4 +455,329 @@ fn the_window_menu_opens_beside_its_button() {
     let place = find(&shown, "Track List").unwrap();
     rig.click(place);
     assert!(!rig.ed.list);
+}
+
+/// One frame of the Edit window with its keys.
+fn edit_window(rig: &mut Rig, events: Vec<Event>) {
+    rig.time += 0.5;
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 640.))),
+        time: Some(rig.time),
+        events,
+        ..Default::default()
+    };
+    let studio = &mut rig.studio;
+    let _ = rig.ctx.run(input, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| studio.timeline(ui));
+        studio.shortcuts(ctx);
+    });
+}
+fn control(rig: &mut Rig, track: usize, points: &[(u64, u16)]) {
+    let wheel = Controller::Number(1);
+    let end = points.last().unwrap().0 + 1;
+    let done = rig.studio.edit_midi(|doc| {
+        doc.set_controller(track, wheel, 0, 0..end, points)?;
+        Ok(BTreeSet::new())
+    });
+    done.unwrap();
+}
+#[test]
+fn shift_grows_chosen_time_from_the_notes_before_it() {
+    let mut rig = Rig::new(&[note(60, 120, 120), note(62, 300, 60), note(64, 600, 120)]);
+    let place = rig.at(180, 60);
+    rig.click(place);
+    rig.ed.kit = Kit::Select;
+    rig.mods = Modifiers::SHIFT;
+    let (from, to) = (rig.at(480, 70), rig.at(960, 70));
+    rig.drag(from, to);
+    rig.mods = Modifiers::NONE;
+    assert_eq!(rig.ed.hand.span, Some(120..960));
+    assert_eq!(rig.ed.hand.chosen.len(), 3);
+    rig.key(Key::X, Modifiers::COMMAND);
+    assert!(rig.notes(0).is_empty());
+    rig.key(Key::V, Modifiers::COMMAND);
+    let starts: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
+    assert_eq!(starts, [120, 300, 600]);
+}
+#[test]
+fn a_spot_dialog_closes_when_its_track_changes() {
+    let mut rig = Rig::new(&[note(60, 480, 240), note(64, 960, 240)]);
+    rig.ed.mode = Mode::Spot;
+    let place = rig.at(600, 60);
+    rig.click(place);
+    assert!(rig.studio.editors.spot.is_some());
+    // Another window erases the note, so the next one takes its number.
+    let on = rig.studio.score.notes[0][0].on;
+    let gone = vec![(0, (Some(on), None))];
+    rig.studio
+        .edit_midi(|doc| midi_edit::write(doc, gone))
+        .unwrap();
+    rig.frame(vec![]);
+    assert!(rig.studio.editors.spot.is_none());
+    assert!(rig.studio.status.contains("Spot"), "{}", rig.studio.status);
+    assert_eq!(rig.notes(0), [(64, 960, 240, 90)]);
+}
+#[test]
+fn a_spot_dialog_keeps_ticks_the_counter_cannot_show() {
+    let mut rig = Rig::new(&[]);
+    rig.studio
+        .edit_midi(|doc| {
+            for track in &mut doc.tracks {
+                track.midi.as_mut().unwrap().ppq = 1920;
+            }
+            midi_edit::write(doc, vec![(0, (None, Some(note(60, 1, 480))))])
+        })
+        .unwrap();
+    rig.ed.mode = Mode::Spot;
+    let id = (0, rig.studio.score.notes[0][0].on);
+    let mut hand = Hand::default();
+    let owner = Some(rig.ed.id);
+    rig.studio.obey(&mut hand, owner, vec![Did::Spot(id, None)]);
+    let before = rig.studio.doc.clone();
+    rig.frame(vec![]);
+    rig.key(Key::Enter, Modifiers::NONE);
+    assert!(rig.studio.editors.spot.is_none());
+    assert_eq!(rig.studio.doc, before);
+}
+#[test]
+fn undo_from_a_window_keeps_it_on_its_track() {
+    let mut rig = Rig::new(&[note(60, 0, 480)]);
+    let before = rig.studio.doc.clone().unwrap();
+    // B is the second track, and one in front of it moves it along.
+    rig.studio.open_midi_editor(1);
+    let mut doc = before.clone();
+    let mut extra = doc.tracks[0].clone();
+    extra.name = "Extra".into();
+    doc.tracks.insert(1, extra);
+    let path = rig.studio.path.clone();
+    rig.studio.refresh(doc, path, MediaPool::default()).unwrap();
+    rig.studio.history.record(before);
+    assert_eq!(rig.studio.editors.open[0].shown, BTreeSet::from([2]));
+    let key = Event::Key {
+        key: Key::Z,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 640.))),
+        modifiers: Modifiers::COMMAND,
+        events: vec![key],
+        ..Default::default()
+    };
+    // The keys arrive while the window is out of the list, as they do live.
+    let studio = &mut rig.studio;
+    let _ = egui::Context::default().run(input, |ctx| {
+        let mut ed = studio.editors.open.remove(0);
+        studio.midi_editor_keys(ctx, &mut ed);
+        studio.editors.open.insert(0, ed);
+    });
+    let action = rig.studio.editors.pending.take().expect("undo waits");
+    rig.studio.action(action);
+    assert_eq!(rig.studio.doc.as_ref().unwrap().tracks.len(), 2);
+    assert_eq!(rig.studio.editors.open[0].shown, BTreeSet::from([1]));
+}
+#[test]
+fn copied_time_remembers_silent_tracks() {
+    let mut rig = Rig::new(&[note(60, 1920, 240)]);
+    rig.ed.shown.insert(1);
+    rig.ed.pencil = BTreeSet::from([0]);
+    let new = vec![(1, (None, Some(note(50, 0, 240))))];
+    rig.studio
+        .edit_midi(|doc| midi_edit::write(doc, new))
+        .unwrap();
+    rig.frame(vec![]);
+    // The first track is silent here, the second one is not.
+    let from = pos2(rig.x(0) + 1., 45.);
+    rig.drag(from, pos2(rig.x(480), 45.));
+    rig.key(Key::C, Modifiers::COMMAND);
+    rig.click(pos2(rig.x(1920), 45.));
+    rig.key(Key::V, Modifiers::COMMAND);
+    assert!(rig.notes(0).is_empty(), "silence replaced the note");
+    let keys: Vec<_> = rig.notes(1).iter().map(|n| (n.0, n.1)).collect();
+    assert_eq!(keys, [(50, 0), (50, 1920)]);
+}
+#[test]
+fn hidden_tracks_are_never_pasted_on() {
+    let mut rig = Rig::new(&[note(60, 0, 240)]);
+    rig.studio.add_midi(None).unwrap();
+    let new = vec![(1, (None, Some(note(50, 0, 240))))];
+    rig.studio
+        .edit_midi(|doc| midi_edit::write(doc, new))
+        .unwrap();
+    rig.ed.shown = BTreeSet::from([0, 1]);
+    rig.frame(vec![]);
+    rig.key(Key::A, Modifiers::COMMAND);
+    rig.key(Key::C, Modifiers::COMMAND);
+    rig.ed.shown = BTreeSet::from([2]);
+    rig.ed.hand.let_go();
+    rig.frame(vec![]);
+    let before = rig.studio.doc.clone();
+    rig.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(rig.studio.doc, before);
+    assert!(
+        rig.studio.status.contains("2 tracks"),
+        "{}",
+        rig.studio.status
+    );
+}
+#[test]
+fn chosen_time_always_holds_its_notes() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 480, 240)]);
+    control(&mut rig, 0, &[(0, 10), (480, 90)]);
+    let from = pos2(rig.x(0) + 1., 45.);
+    rig.drag(from, pos2(rig.x(960), 45.));
+    // Another window changes a note on the same track.
+    let on = rig.studio.score.notes[0][0].on;
+    let louder = vec![(0, (Some(on), Some(note(61, 0, 240))))];
+    rig.studio
+        .edit_midi(|doc| midi_edit::write(doc, louder))
+        .unwrap();
+    rig.frame(vec![]);
+    assert_eq!(rig.ed.hand.chosen.len(), 2);
+    rig.key(Key::Delete, Modifiers::NONE);
+    assert!(rig.notes(0).is_empty());
+    assert!(rig.values(Controller::Number(1)).is_empty());
+}
+#[test]
+fn points_at_one_moment_are_changed_one_by_one() {
+    let mut rig = Rig::new(&[note(60, 0, 1920)]);
+    control(&mut rig, 0, &[(480, 20), (480, 100)]);
+    let wheel = Controller::Number(1);
+    rig.ed.lanes = vec![Lane::new(What::Values(0, wheel, 0))];
+    rig.frame(vec![]);
+    let from = pos2(rig.x(480), rig.value(20. / 127.));
+    rig.drag(from, pos2(from.x, rig.value(50. / 127.)));
+    assert_eq!(rig.values(wheel), [(480, 50), (480, 100)]);
+    rig.mods = Modifiers::ALT;
+    rig.click(pos2(from.x, rig.value(100. / 127.)));
+    rig.mods = Modifiers::NONE;
+    assert_eq!(rig.values(wheel), [(480, 50)]);
+}
+#[test]
+fn a_held_point_is_let_go_when_undo_changes_the_track() {
+    let mut rig = Rig::new(&[note(60, 0, 1920)]);
+    let wheel = Controller::Number(1);
+    control(&mut rig, 0, &[(480, 64), (960, 64), (1440, 64)]);
+    let before = rig.studio.doc.clone().unwrap();
+    rig.ed.lanes = vec![Lane::new(What::Values(0, wheel, 0))];
+    rig.frame(vec![]);
+    let from = pos2(rig.x(960), rig.value(64. / 127.));
+    rig.frame(vec![Event::PointerMoved(from)]);
+    rig.button(from, true);
+    rig.frame(vec![Event::PointerMoved(from - vec2(0., 10.))]);
+    let mut other = before.clone();
+    other.set_controller(0, wheel, 0, 480..481, &[]).unwrap();
+    let path = rig.studio.path.clone();
+    rig.studio
+        .refresh(other.clone(), path, MediaPool::default())
+        .unwrap();
+    rig.frame(vec![Event::PointerMoved(from - vec2(0., 20.))]);
+    rig.button(from - vec2(0., 20.), false);
+    rig.frame(vec![]);
+    assert_eq!(rig.studio.doc.as_ref(), Some(&other));
+}
+#[test]
+fn a_pasted_note_ends_as_the_copied_one() {
+    let mut rig = Rig::new(&[]);
+    let ends = Some(brotools_engine::Release {
+        off: true,
+        velocity: 75,
+    });
+    rig.studio
+        .edit_midi(|doc| {
+            doc.edit_released(0, &[((None, Some(note(60, 480, 480))), ends)])?;
+            Ok(BTreeSet::new())
+        })
+        .unwrap();
+    let before = rig.studio.doc.clone();
+    let place = rig.at(700, 60);
+    rig.click(place);
+    rig.key(Key::X, Modifiers::COMMAND);
+    assert!(rig.notes(0).is_empty());
+    rig.click(pos2(rig.x(480), 45.));
+    rig.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(rig.studio.doc, before);
+}
+#[test]
+fn a_refused_cut_keeps_the_clipboard() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(64, 960, 240)]);
+    let place = rig.at(100, 60);
+    rig.click(place);
+    rig.key(Key::C, Modifiers::COMMAND);
+    // A note without an end can be chosen, but not cut.
+    rig.studio
+        .edit_midi(|doc| {
+            let midi = doc.tracks[0].midi.as_mut().unwrap();
+            let events = Arc::make_mut(&mut midi.events);
+            let off = events.iter().rposition(|e| e.status >> 4 == 8).unwrap();
+            events.remove(off);
+            Ok(BTreeSet::new())
+        })
+        .unwrap();
+    let on = rig.studio.score.notes[0][1].on;
+    let doc = rig.studio.doc.clone().unwrap();
+    rig.ed.hand.choose(&doc, BTreeSet::from([(0, on)]));
+    rig.mods = Modifiers::COMMAND;
+    let out = rig.frame(vec![Event::Cut]);
+    rig.mods = Modifiers::NONE;
+    assert!(out.platform_output.commands.is_empty());
+    assert!(rig.studio.status.starts_with("Error"));
+    rig.ed.hand.let_go();
+    rig.click(pos2(rig.x(1920), 45.));
+    rig.key(Key::V, Modifiers::COMMAND);
+    let doc = rig.studio.doc.as_ref().unwrap();
+    let pasted = roll::begun(doc, &rig.studio.score, &[0], &(1920..1921));
+    let id = *pasted.first().expect("the first phrase is still held");
+    let read = roll::read(doc, &rig.studio.score, id).unwrap();
+    assert_eq!((read.key, read.length), (60, 240));
+}
+#[test]
+fn lanes_of_hidden_tracks_are_out_of_reach() {
+    let mut rig = Rig::new(&[note(60, 0, 1920)]);
+    let wheel = Controller::Number(1);
+    control(&mut rig, 0, &[(480, 64)]);
+    rig.ed.lanes = vec![Lane::new(What::Values(0, wheel, 0))];
+    rig.ed.kit = Kit::Pencil;
+    rig.ed.shown = BTreeSet::from([1]);
+    rig.frame(vec![]);
+    let from = pos2(rig.x(480), rig.value(0.2));
+    rig.drag(from, pos2(rig.x(960), rig.value(0.8)));
+    assert_eq!(rig.values(wheel), [(480, 64)]);
+    // It comes back with its track.
+    rig.ed.shown.insert(0);
+    rig.frame(vec![]);
+    let from = pos2(rig.x(480), rig.value(0.2));
+    rig.drag(from, pos2(rig.x(960), rig.value(0.8)));
+    assert!(rig.values(wheel).len() > 1);
+}
+#[test]
+fn cut_notes_are_pasted_in_the_edit_window() {
+    let mut rig = Rig::new(&[note(60, 480, 960)]);
+    rig.studio.editors.open.clear();
+    edit_window(&mut rig, vec![]);
+    let left = rig.studio.show.header();
+    let wide = 1130. - left - GUTTER;
+    let end = rig.studio.end as f32;
+    let x = |tick: f32| left + tick / PPQ as f32 * 24_000. / end * wide;
+    let y = rig.studio.show.rulers() + tracks::MEDIUM / 2.;
+    let place = pos2(x(960.), y);
+    let press = |pressed| Event::PointerButton {
+        pos: place,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    edit_window(&mut rig, vec![Event::PointerMoved(place)]);
+    edit_window(&mut rig, vec![press(true), press(false)]);
+    assert_eq!(rig.studio.editors.edit.chosen.len(), 1);
+    edit_window(&mut rig, vec![Event::Cut]);
+    assert!(rig.notes(0).is_empty());
+    rig.studio.cursor = 0;
+    edit_window(&mut rig, vec![Event::Paste("notes".into())]);
+    assert_eq!(rig.notes(0), [(60, 0, 960, 90)]);
+    assert_eq!(rig.steps(), 2);
 }
