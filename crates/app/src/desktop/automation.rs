@@ -46,7 +46,7 @@ impl GainEditor {
             paint.hline(
                 r.x_range(),
                 at,
-                Stroke::new(1., if v == 1 { DIM } else { C::from_gray(56) }),
+                Stroke::new(1_f32, if v == 1 { DIM } else { C::from_gray(56) }),
             );
             paint.text(
                 pos2(r.left() - 9., at),
@@ -56,8 +56,12 @@ impl GainEditor {
                 DIM,
             );
         }
-        paint.vline(x(cursor.min(span)), r.y_range(), Stroke::new(1., C::WHITE));
-        let line = Stroke::new(2., ACCENT);
+        paint.vline(
+            x(cursor.min(span)),
+            r.y_range(),
+            Stroke::new(1_f32, C::WHITE),
+        );
+        let line = Stroke::new(2_f32, ACCENT);
         let mut previous = pos2(r.left(), y(self.points.first().map_or(1., |p| p.gain)));
         let mut hold = false;
         let pointer = response
