@@ -15,6 +15,8 @@ pub struct Listen {
     /// The caller's own track number.
     pub track: usize,
     pub inputs: Inputs,
+    /// From the first block of a take on.
+    pub gains: Gains,
 }
 
 #[derive(Default)]
@@ -162,17 +164,16 @@ pub struct Ear {
     channels: usize,
 }
 impl Ear {
-    /// Opens wide enough for the inputs up to `highest`. The others are heard
-    /// if the device happens to reach them.
+    /// Opens wide enough for as many of the inputs as the device has.
     pub fn open(
         setup: &audio_io::Setup,
         list: &[Listen],
-        highest: u16,
         rate: u32,
         out: MonitorIn,
     ) -> Result<Self> {
         let (device, _) = audio_io::pair(setup)?;
-        let config = multitrack::suit(&device, rate, setup.block, highest)?;
+        let wishes = list.iter().map(|l| l.inputs.highest());
+        let config = multitrack::suit(&device, rate, setup.block, None, wishes)?;
         let (mut ear, monitor) = Self::prepare(list, usize::from(config.channels()), out);
         let format = config.sample_format();
         let config = audio_io::stream_config(config, setup.block);
@@ -201,9 +202,9 @@ impl Ear {
         };
         (ear, monitor)
     }
-    /// Whether the open device has this channel.
-    pub fn reaches(&self, channel: u16) -> bool {
-        usize::from(channel) < self.channels
+    /// Whether the open device has these inputs.
+    pub fn reaches(&self, inputs: Inputs) -> bool {
+        usize::from(inputs.highest()) < self.channels
     }
 }
 fn input<T: SizedSample>(
