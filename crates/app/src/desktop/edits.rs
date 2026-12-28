@@ -614,7 +614,10 @@ impl Studio {
             Command::Consolidate => {
                 let area = self.area()?;
                 let range = area.range.clone();
-                let files = doc.consolidate_clips(&self.path, pool, &area.tracks, area.range)?;
+                let now = self.doc.as_ref().ok_or("open a session")?;
+                let reserved = self.history.reserved(&self.path, now);
+                let (path, tracks) = (&self.path, &area.tracks);
+                let files = doc.consolidate_clips(path, pool, tracks, area.range, &reserved)?;
                 Done {
                     status: format!("Consolidated into {} new files", files.len()),
                     range: Some(range),
@@ -1046,7 +1049,7 @@ impl Studio {
             self.status = "Duplicated · Other clips lie between, so the copy is selected".into();
             return Ok(());
         }
-        self.editing.made = Some(span.clone()).filter(|_| !drawn);
+        self.editing.made = (!drawn).then(|| span.clone());
         self.span = Some(span);
         self.selection = None;
         Ok(())
