@@ -148,8 +148,11 @@ fn a_split_leaves_the_fades_at_the_outer_ends() {
 
 #[test]
 fn clips_the_format_cannot_express_leave_their_track_alone() {
-    let edits: [fn(&mut Vec<Clip>); 5] = [
+    let edits: [fn(&mut Vec<Clip>); 8] = [
         |c| c[0].gain = 0.5,
+        |c| c[0].props.name = Some("Verse".into()),
+        |c| c[0].props.lock.time = true,
+        |c| c[0].props.layer = 1,
         |c| c[0].fades.as_mut().unwrap().in_shape = FadeShape::EqualPower,
         // Neither clip would be heard the way it sounds here.
         |c| c[0].start = c[1].start + 100,
