@@ -5,7 +5,7 @@ mod dynamics;
 mod eq;
 mod filter;
 mod space;
-use super::{Frame, Result, Track, routing::TILE};
+use super::{Frame, Result, routing::TILE};
 pub use catalog::{CATALOG, Param, Spec, for_identity, spec};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,6 +51,11 @@ pub struct Insert {
     pub original_state: Option<String>,
 }
 impl Insert {
+    /// Frames of delay this insert adds, known without building it.
+    fn latency(&self, spec: &Spec, rate: u32) -> usize {
+        let ahead = spec.params.iter().find(|p| p.id == "look_ahead");
+        dynamics::look_ahead_frames(f64::from(rate), ahead.is_some_and(|p| self.value(p) > 0.5))
+    }
     pub fn new(plugin: &str) -> Self {
         Self {
             plugin: plugin.into(),
@@ -170,19 +175,44 @@ impl Live {
 /// Controls by track, then by insert. Unavailable inserts have none.
 pub type Controls = Arc<Vec<Vec<Option<Arc<Live>>>>>;
 
-/// Refuse unusable rates and oversized sessions before allocating anything.
-pub(super) fn preflight(tracks: &[Track], rate: u32) -> Result<()> {
-    let specs = tracks.iter().flat_map(|t| &t.inserts);
-    let mut seconds = 0.;
-    let mut any = false;
-    for spec in specs.filter_map(|i| spec(&i.plugin)) {
-        any = true;
-        seconds += spec.storage;
+/// What a rack needs, worked out before any of it exists.
+#[derive(Default)]
+pub(super) struct Plan {
+    pub latency: usize,
+    /// Key track, buffer index and latency ahead of the insert.
+    pub keys: Vec<(String, usize, usize)>,
+    /// Whether any insert is available.
+    pub active: bool,
+    /// Bytes of delay memory.
+    pub bytes: f64,
+}
+impl Plan {
+    /// `keys` counts key buffers across the graph.
+    pub fn new(inserts: &[Insert], track: &str, rate: u32, keys: &mut usize) -> Result<Self> {
+        if inserts.len() > MAX_INSERTS {
+            return Err(format!("more than {MAX_INSERTS} inserts on {track}").into());
+        }
+        let mut plan = Self::default();
+        for insert in inserts {
+            insert.validate(track)?;
+            let Some(spec) = spec(&insert.plugin) else {
+                continue;
+            };
+            if !RATES.contains(&rate) {
+                return Err(format!("plug-ins do not run at {rate} Hz").into());
+            }
+            if let Some(name) = &insert.key {
+                plan.keys.push((name.clone(), *keys, plan.latency));
+                *keys += 1;
+            }
+            let late = insert.latency(spec, rate);
+            plan.latency += late;
+            plan.active = true;
+            plan.bytes += spec.storage * f64::from(rate) * size_of::<f64>() as f64;
+            plan.bytes += late as f64 * size_of::<Frame>() as f64;
+        }
+        Ok(plan)
     }
-    if any && !RATES.contains(&rate) {
-        return Err(format!("plug-ins do not run at {rate} Hz").into());
-    }
-    check_storage(seconds * f64::from(rate) * size_of::<f64>() as f64)
 }
 pub(super) fn check_storage(bytes: f64) -> Result<()> {
     if bytes > MAX_STORAGE {
@@ -258,25 +288,17 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Rack {
     slots: Vec<Slot>,
-    pub latency: usize,
 }
 impl Rack {
-    /// `keys` counts key buffers across the graph. The second result lists
-    /// (key track, buffer index, latency ahead of the insert).
-    #[allow(clippy::type_complexity)]
+    /// Build what `Plan::new` accepted. Key buffers count up in the same order.
     pub fn build(
         inserts: &[Insert],
-        track: &str,
         rate: u32,
         keys: &mut usize,
-    ) -> Result<(Self, Vec<(String, usize, usize)>, Vec<Option<Arc<Live>>>)> {
-        if inserts.len() > MAX_INSERTS {
-            return Err(format!("more than {MAX_INSERTS} inserts on {track}").into());
-        }
+    ) -> (Self, Vec<Option<Arc<Live>>>) {
         let mut rack = Self::default();
-        let (mut wanted, mut controls) = (Vec::new(), Vec::new());
+        let mut controls = Vec::new();
         for insert in inserts {
-            insert.validate(track)?;
             let Some(spec) = spec(&insert.plugin) else {
                 controls.push(None);
                 continue;
@@ -288,15 +310,14 @@ impl Rack {
                 .collect::<Vec<_>>();
             let mut process = (spec.make)(f64::from(rate), &values);
             process.set(&values);
-            let key = insert.key.as_ref().map(|name| {
-                wanted.push((name.clone(), *keys, rack.latency));
+            let key = insert.key.as_ref().map(|_| {
                 *keys += 1;
                 *keys - 1
             });
             let live = Arc::new(Live::new(insert, spec));
             controls.push(Some(live.clone()));
             let late = process.latency();
-            rack.latency += late;
+            debug_assert_eq!(late, insert.latency(spec, rate));
             rack.slots.push(Slot {
                 process,
                 spec,
@@ -310,7 +331,7 @@ impl Rack {
                 clock: 0,
             });
         }
-        Ok((rack, wanted, controls))
+        (rack, controls)
     }
     pub fn run(&mut self, audio: &mut [Frame], keys: &[[Frame; TILE]]) {
         for slot in &mut self.slots {
@@ -335,7 +356,7 @@ impl Rack {
     pub fn hears(&self, key: usize) -> bool {
         self.slots.iter().any(|s| {
             let listen = s.spec.params.iter().position(|p| p.id == "key_listen");
-            s.key == Some(key) && listen.is_some_and(|i| s.current[i] > 0.5)
+            s.blend > 0. && s.key == Some(key) && listen.is_some_and(|i| s.current[i] > 0.5)
         })
     }
 }
