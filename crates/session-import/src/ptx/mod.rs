@@ -3,6 +3,7 @@ mod clips;
 mod container;
 mod desk;
 mod document;
+mod lanes;
 mod mixer;
 pub(crate) mod original;
 mod save;
