@@ -1,6 +1,12 @@
 //! What the protocols share: one unit's controls, its face, and the record
 //! of what it already shows.
-use crate::{Button, Counter, Profile, Protocol, StripKey, model::Pot, motor::NEAR};
+use crate::{
+    Button, Counter, Profile, Protocol, StripKey,
+    digi::Desk,
+    diginet::{self, DigiNet},
+    model::Pot,
+    motor::NEAR,
+};
 use std::{collections::HashMap, time::Duration};
 
 /// Strips of a unit whose protocol fixes the number.
@@ -30,6 +36,8 @@ pub(crate) enum Input {
     Set(usize, StripKey, bool),
     Button(Button, bool),
     Jog(i32),
+    /// Where a sprung ring stands. It rests at 0.
+    Shuttle(i32),
     Parameter(u8, i32),
 }
 
@@ -69,7 +77,11 @@ pub(crate) fn codec(profile: &Profile, main: bool) -> Box<dyn Codec> {
     match profile.protocol {
         Protocol::MackieControl => Box::new(crate::mcu::Mcu::new(main, profile.lcd_meters)),
         Protocol::Hui => Box::new(crate::hui::Hui::default()),
-        Protocol::Command8 => Box::new(crate::command8::Command8::default()),
+        Protocol::Command8 => Box::new(crate::digi::Digi::new(Desk::Command8)),
+        Protocol::Digi002 => Box::new(crate::digi::Digi::new(Desk::Digi002)),
+        Protocol::Digi003 => Box::new(crate::digi::Digi::new(Desk::Digi003)),
+        Protocol::ProControl => Box::new(DigiNet::new(&diginet::PRO_CONTROL)),
+        Protocol::Control24 => Box::new(DigiNet::new(&diginet::CONTROL_24)),
         Protocol::Midi => Box::new(crate::generic::Generic::new(profile)),
         Protocol::Osc => Box::new(crate::osc::Osc::new(profile)),
     }
@@ -190,6 +202,31 @@ pub(crate) fn ring(pot: Pot) -> u8 {
     }
 }
 
+/// Which of up to 16 lamps around a knob are lit. The first is on the left.
+pub(crate) fn lamps(pot: Pot, count: u8) -> u16 {
+    let last = f32::from(count - 1);
+    let step = |x: f32, steps: f32| (x.clamp(0., 1.) * steps).round() as u16;
+    match pot {
+        Pot::Off => 0,
+        Pot::Pan(at) => 1 << step((at + 1.) / 2., last),
+        Pot::Level(x) => (2 << step(x, last)) - 1,
+        Pot::Width(x) => {
+            let side = step(x, last / 2.);
+            ((2 << (2 * side)) - 1) << (u16::from(count / 2) - side)
+        }
+    }
+}
+
+/// Fourteen steps from the bottom. The Control|24 has marked its seventh
+/// -18 dB; the others are ours.
+pub(crate) fn segments(db: f32) -> u16 {
+    const STEPS: [f32; 14] = [
+        -60., -50., -42., -36., -30., -24., -18., -14., -10., -8., -6., -4., -2., 0.,
+    ];
+    let lit = STEPS.iter().filter(|s| db >= **s).count();
+    (1 << lit) - 1
+}
+
 /// Lights on a twelve-step meter, from the HUI table.
 pub(crate) fn level(db: f32) -> u8 {
     const STEPS: [f32; 12] = [
@@ -230,5 +267,53 @@ impl Holds {
     }
     pub fn clear(&mut self) {
         self.0.clear();
+    }
+}
+
+/// A touched motor fader. Desks return a released fader to the last position
+/// they were given, and their touch sensors flicker while it moves.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Grip {
+    held: bool,
+    /// Where the hand has taken it.
+    at: Option<f32>,
+    ends: Option<Duration>,
+    /// Last use, to show the value for a while.
+    used: Option<Duration>,
+}
+impl Grip {
+    /// Answers whether to report the touch, and where the motor has to stay.
+    pub fn touch(&mut self, down: bool, calm: Duration, now: Duration) -> (bool, Option<f32>) {
+        self.used = Some(now);
+        if down {
+            self.ends = None;
+            return (!std::mem::replace(&mut self.held, true), None);
+        }
+        if !self.held {
+            return (true, None);
+        }
+        self.ends.get_or_insert(now + calm);
+        (false, self.at.take())
+    }
+    pub fn moved(&mut self, at: f32, now: Duration) {
+        self.used = Some(now);
+        self.at = self.held.then_some(at);
+    }
+    /// The knob above it was turned.
+    pub fn turned(&mut self, now: Duration) {
+        self.used = Some(now);
+    }
+    /// Whether the hand has now been away for long enough.
+    pub fn over(&mut self, now: Duration) -> bool {
+        let over = self.ends.is_some_and(|t| now >= t);
+        if over {
+            (self.held, self.ends) = (false, None);
+        }
+        over
+    }
+    /// Whether to show the value in place of the name.
+    pub fn busy(&self, now: Duration) -> bool {
+        const SHOWN: Duration = Duration::from_millis(1500);
+        self.held || self.used.is_some_and(|t| now.saturating_sub(t) < SHOWN)
     }
 }
