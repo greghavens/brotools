@@ -59,9 +59,10 @@ impl Session {
             files.push(path);
         }
         let mut scratch = [[0.; 2]; routing::TILE];
+        let mut made = automation::Lanes::default();
         let lanes = inputs.iter().map(|&i| {
             let t = &self.tracks[i];
-            automation::Lane::pan(&t.pan_points, t.pan.map_or(0., |p| p.center))
+            made.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))
         });
         let mut paths = lanes.collect::<Result<Vec<_>>>()?;
         // Plug-in tails depend on earlier audio, so start from the beginning.
