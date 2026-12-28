@@ -683,16 +683,13 @@ fn halves_and_repeats_from_long_ago_do_nothing() {
     }
     s.receive(0, &frame(0, 9, 0, 1, 1, &[0x90, 0x10, 0x5c]), ms(4));
     assert_eq!(s.events(), []);
-    // Two halves from two frames are no position.
-    let touch = Event::Touch {
-        on: ONE,
-        held: true,
-    };
+    // Two halves from two frames are no position but damage.
+    let touch = |held| Event::Touch { on: ONE, held };
     let bodies = [&[0x90, 9, 0x40][..], &[0xb0, 0, 0x7f], &[0xb0, 0x20, 0]];
     for (n, body) in (100..).zip(bodies) {
         s.receive(0, &frame(0, n, 0, 0, 1, body), ms(5));
     }
-    assert_eq!(s.events(), [touch]);
+    assert_eq!(s.events(), [touch(true), touch(false)]);
 }
 
 #[test]
@@ -742,40 +739,75 @@ fn nothing_is_sent_that_was_taken_back_in_time() {
 
 #[test]
 fn a_frame_that_lacks_a_command_ends_every_hold() {
-    let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
     let play = |down| Event::Button {
         button: Button::Play,
         down,
     };
-    s.receive(0, &frame(0, 2, 0, 0, 2, &[0x90, 0x10, 0x5c]), ms(2));
-    assert_eq!(s.events(), [play(true), play(false)]);
+    let press = [0x90, 0x10, 0x5c];
+    for (count, body) in [
+        (1, &[][..]),
+        (2, &press),
+        (2, &[0xb0, 0, 0x7f]),
+        (2, &[0xb0, 0x40, 0x40, 0, 0x7f]),
+    ] {
+        let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
+        s.receive(0, &frame(0, 2, 0, 0, 1, &press), ms(2));
+        s.receive(0, &frame(0, 4, 0, 0, count, body), ms(2));
+        assert_eq!(s.events(), [play(true), play(false)], "{body:x?}");
+    }
+    // More commands than a frame can declare are no trouble either.
+    let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
+    let many = [&[0xc0][..], &[0; 256]].concat();
+    s.receive(0, &frame(0, 2, 0, 0, 1, &many), ms(2));
+    assert_eq!(s.events(), []);
 }
 
 #[test]
-fn a_straggler_is_ignored_and_a_new_count_is_followed() {
-    let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
+fn an_old_number_is_a_repetition_or_the_end_of_the_session() {
+    let state = tracks(1);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
     let key = StripKey::Solo;
     let solo = Event::Strip { track: 100, key };
-    let mut press = |n, retry| {
-        s.receive(0, &frame(0, n, 0, retry, 1, &[0x90, 7, 0x40]), ms(2));
-        s.events().len()
-    };
+    let press = |n, retry| frame(0, n, 0, retry, 1, &[0x90, 7, 0x40]);
     for n in 9..100 {
-        assert_eq!(press(n, 0), 1);
-    }
-    assert_eq!(
-        (press(9, 0), press(9, 0), press(9, 1), press(10, 1)),
-        (0, 0, 0, 0)
-    );
-    assert_eq!(press(100, 0), 1);
-    // The desk has started its numbers again.
-    assert_eq!((press(1, 0), press(2, 0), press(3, 0)), (0, 1, 1));
-    // They may also run over the end.
-    let mut s = ready("Digidesign Control 24", &tracks(1)).0;
-    for n in [u32::MAX, 0, 1] {
-        s.receive(0, &frame(0, n, 0, 0, 1, &[0x90, 7, 0x40]), ms(2));
+        s.receive(0, &press(n, 0), ms(2));
         assert_eq!(s.events(), [solo]);
     }
+    s.output(0);
+    for (n, retry) in [(9, 1), (99, 0), (99, 1), (50, 2)] {
+        s.receive(0, &press(n, retry), ms(2));
+        assert_eq!(frames(&s.output(0)).len(), 1, "it is answered");
+        assert_eq!(s.events(), []);
+    }
+    // The desk has started its numbers again without a word.
+    s.receive(0, &press(1, 0), ms(3));
+    assert_eq!(s.events(), [Event::Link { unit: 0, up: false }]);
+    s.show(&state, ms(3));
+    assert_eq!(s.output(0), [], "no answer, so that it gives us up");
+    // Numbers may also run over the end.
+    let mut s = ready("Digidesign Control 24", &state).0;
+    for n in [u32::MAX, 0, 1] {
+        s.receive(0, &press(n, 0), ms(2));
+        assert_eq!(s.events(), [solo]);
+    }
+}
+
+#[test]
+fn an_order_to_stay_is_not_repeated_after_the_hold() {
+    let mut state = tracks(1);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    let top = [0xb0, 0, 0x7f, 0x20, 0x70];
+    for (n, body) in (1..).zip([&[0x90, 9, 0x40][..], &top, &[0x90, 9, 0]]) {
+        s.receive(0, &frame(0, n, 0, 0, 1, body), ms(10));
+    }
+    s.show(&state, ms(10));
+    assert!(has(&s.output(0), &top));
+    // That one was lost, and the session has moved on.
+    state.tracks[0].fader = 0.;
+    s.show(&state, ms(300));
+    let again = s.output(0);
+    assert_eq!(frames(&again)[0].retry, 1);
+    assert!(!has(&again, &top[..3]));
 }
 
 #[test]
