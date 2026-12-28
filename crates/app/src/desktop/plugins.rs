@@ -1,16 +1,53 @@
-//! Track inserts. Knob moves reach a running player directly. Changes to the
+//! Plug-in windows. Knob moves reach a running player directly. Changes to the
 //! chain itself prepare the session again, which stops playback.
 use super::*;
 use brotools_engine::plugins::{CATALOG, Insert, MAX_INSERTS, Param, Spec, spec};
+use faces::Face;
+use presets::{Origin, Params, Preset, Shelf};
+use skin::*;
+use window::plate;
 
+/// The strip with the track, the settings and the switches.
+const HEADER: egui::Vec2 = vec2(453., 84.);
+/// A face taller than this scrolls.
+const TALLEST: f32 = 640.;
+
+/// The open plug-in windows. One of them is the target, whose place the next
+/// plug-in takes.
 #[derive(Default)]
-pub(super) struct Rack {
+pub(super) struct Racks {
+    open: Vec<Rack>,
+    target: Option<u64>,
+    next: u64,
+    /// The pointer holds a control in one of them.
+    held: bool,
+    pub shelf: Shelf,
+}
+#[derive(Clone, Default)]
+struct Rack {
+    id: u64,
     track: usize,
     slot: usize,
     /// Deepest recent gain reduction, falling back between updates.
     meter: f32,
     /// The running processor the meter belongs to.
     source: usize,
+    question: Option<Question>,
+    browser: Option<Browser>,
+}
+#[derive(Clone)]
+enum Question {
+    Name { typed: String, error: String },
+    Delete { error: String },
+}
+/// The list of settings, for listening through them.
+#[derive(Clone)]
+struct Browser {
+    /// None shows every folder.
+    folder: Option<String>,
+    step: bool,
+    seconds: f32,
+    since: f64,
 }
 impl Rack {
     fn listen(&mut self, live: Option<&brotools_engine::plugins::Live>) {
@@ -24,27 +61,95 @@ impl Rack {
             self.meter = 0.;
         }
     }
-    pub(super) fn track(&self) -> usize {
-        self.track
-    }
 }
-/// A change to the chain, as opposed to a change of one control.
-enum Change {
-    Add(&'static str),
-    Remove(usize),
-    Swap(usize, usize),
-    Key(usize, Option<String>),
-    Structural(usize, &'static Param, f32),
-    Reset(usize),
-}
-
-impl Studio {
-    pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
-        self.rack = Some(Rack {
+impl Racks {
+    fn show(&mut self, track: usize, slot: usize) {
+        let old = self.open.iter().position(|r| Some(r.id) == self.target);
+        let id = match old {
+            Some(at) => self.open.remove(at).id,
+            None => {
+                self.next += 1;
+                self.next
+            }
+        };
+        // One window for each insert.
+        self.open.retain(|r| (r.track, r.slot) != (track, slot));
+        self.target = Some(id);
+        self.open.push(Rack {
+            id,
             track,
             slot,
             ..Rack::default()
         });
+    }
+    fn close(&mut self, id: u64) {
+        self.open.retain(|r| r.id != id);
+        if self.target == Some(id) {
+            self.target = None;
+        }
+    }
+    /// Another session begins.
+    pub fn clear(&mut self) {
+        self.open.clear();
+        self.target = None;
+        self.shelf.forget(None);
+    }
+    /// The windows follow their tracks, and close with them.
+    pub fn follow(&mut self, places: &[Option<usize>]) {
+        self.open.retain_mut(|rack| {
+            let place = places.get(rack.track).copied().flatten();
+            rack.track = place.unwrap_or_default();
+            place.is_some()
+        });
+        let target = |id: &u64| self.open.iter().any(|r| r.id == *id);
+        self.target = self.target.filter(target);
+    }
+    /// One move of a control is one step to undo, however long it takes.
+    pub fn holding(&self) -> bool {
+        self.held
+    }
+}
+/// A change to the chain, as opposed to a change of one control.
+enum Change {
+    /// A plug-in for the place after the last one.
+    Add(&'static str),
+    Replace(usize, &'static str),
+    Remove(usize),
+    Swap(usize, usize),
+    Key(usize, Option<String>),
+    Structural(usize, &'static Param, f32),
+    Settings(usize, Params),
+}
+/// What was asked for in a plug-in window, besides moving its controls.
+enum Wish {
+    Track(usize),
+    Slot(usize),
+    Chain(Change),
+    Target,
+    Compare,
+    Take(Preset),
+    Step(isize),
+    Browse,
+    Save,
+    SaveAs,
+    Copy,
+    Paste,
+    Import,
+    Delete,
+    Lock(bool),
+    SetDefault,
+    UseDefault(bool),
+    InSession(bool),
+    Root,
+}
+
+impl Studio {
+    pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
+        self.rack.show(track, slot);
+    }
+    /// Something outside the main window holds a control.
+    pub(super) fn holding(&self) -> bool {
+        self.surfaces.holding() || self.rack.holding()
     }
     pub(super) fn update_inserts(&self) {
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
@@ -62,293 +167,847 @@ impl Studio {
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
         let list = &mut next.tracks[track].inserts;
+        // Settings are remembered by place, so a new order forgets them.
+        let moved = matches!(change, Change::Remove(_) | Change::Swap(..));
         match change {
-            Change::Add(id) => list.push(Insert::new(id)),
+            Change::Add(id) => list.push(self.rack.shelf.fresh(id)),
+            Change::Replace(i, id) => list[i] = self.rack.shelf.fresh(id),
             Change::Remove(i) => {
                 list.remove(i);
             }
             Change::Swap(a, b) => list.swap(a, b),
             Change::Key(i, key) => list[i].key = key,
             Change::Structural(i, p, value) => list[i].set(p, value),
-            Change::Reset(i) => list[i].params.clear(),
+            Change::Settings(i, params) => list[i].params = params,
         }
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
+        if moved && let Some(doc) = &self.doc {
+            self.rack.shelf.forget(Some(&doc.tracks[track].name));
+        }
         Ok(())
     }
-    pub(super) fn plugins_window(&mut self, ctx: &egui::Context) {
-        let Some(mut rack) = self.rack.take() else {
-            return;
+    /// The folder of the session, once it has one of its own.
+    fn session_folder(&self) -> Option<PathBuf> {
+        let own = !self.unsaved && !self.path.as_os_str().is_empty();
+        own.then(|| self.path.parent().map(Path::to_owned))?
+    }
+    /// Change controls without preparing the session again. The undo step
+    /// closes when the pointer is released.
+    fn edit_insert(&mut self, track: usize, slot: usize, next: Insert) {
+        let Some(doc) = &mut self.doc else { return };
+        if self.mix_before.is_none() {
+            self.mix_before = Some(doc.clone());
+        }
+        doc.tracks[track].inserts[slot] = next;
+        self.recovery.changed();
+        self.update_inserts();
+    }
+    fn settle(&mut self, rack: &Rack, params: Params) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let insert = &doc.tracks[rack.track].inserts[rack.slot];
+        let reshapes = spec(&insert.plugin).is_some_and(|s| presets::reshapes(s, insert, &params));
+        if reshapes {
+            return self.change_chain(rack.track, Change::Settings(rack.slot, params));
+        }
+        let next = Insert {
+            params,
+            ..insert.clone()
         };
-        let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(rack.track)) else {
-            return;
-        };
-        let names = self
-            .doc
-            .iter()
-            .flat_map(|d| &d.tracks)
-            .filter(|t| t.name != track.name)
-            .map(|t| t.name.clone())
-            .collect::<Vec<_>>();
-        let title = format!("Inserts · {}", track.name);
-        let mut inserts = track.inserts.clone();
-        rack.slot = rack.slot.min(inserts.len().saturating_sub(1));
-        let playback = self.playback.as_ref();
-        let mut open = true;
-        let mut change = None;
-        egui::Window::new(title)
-            .id("plug-in rack".into())
-            .open(&mut open)
-            .default_pos([300., 170.])
-            .default_width(700.)
-            .resizable([true, true])
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(190.);
-                        chain(ui, &mut inserts, &mut rack.slot, &mut change);
-                    });
-                    // Selecting an insert above already decides whose meter shows.
-                    let lane = playback.and_then(|p| p.inserts.get(rack.track));
-                    rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        let slot = rack.slot;
-                        match inserts.get_mut(slot) {
-                            Some(insert) => {
-                                editor(ui, insert, slot, rack.meter, &names, &mut change)
-                            }
-                            None => {
-                                ui.label("Add a plug-in to start shaping this track.");
-                            }
-                        }
-                    });
-                });
-            });
-        if let Some(change) = change {
-            let track = rack.track;
-            if let Change::Add(_) = change {
-                rack.slot = inserts.len();
-            } else if let Change::Swap(_, to) = change {
-                rack.slot = to;
-            }
-            self.status = match self.change_chain(track, change) {
-                Ok(()) => "Inserts updated".into(),
-                Err(e) => format!("Error · {e}"),
+        self.edit_insert(rack.track, rack.slot, next);
+        Ok(())
+    }
+    /// Every open plug-in window. Returns a key pressed in one of them.
+    pub(super) fn plugin_windows(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
+        self.rack.held = false;
+        let ids = self.rack.open.iter().map(|r| r.id).collect::<Vec<_>>();
+        let mut pressed = None;
+        for id in ids {
+            let mut open = self.rack.open.iter();
+            let Some(mut rack) = open.find(|r| r.id == id).cloned() else {
+                continue;
             };
-        } else if let Some(doc) = &mut self.doc
-            && doc.tracks[rack.track].inserts != inserts
-        {
-            // The undo step closes when the pointer is released.
-            if self.mix_before.is_none() {
-                self.mix_before = Some(doc.clone());
+            let (stays, key) = self.plugin_window(ctx, free, &mut rack);
+            pressed = pressed.or(key);
+            if !stays {
+                self.rack.close(id);
+            } else if let Some(old) = self.rack.open.iter_mut().find(|r| r.id == id) {
+                // The change itself may have moved the track.
+                *old = rack;
             }
-            doc.tracks[rack.track].inserts = inserts;
-            self.recovery.changed();
-            self.update_inserts();
         }
-        if open {
-            self.rack = Some(rack);
+        pressed
+    }
+    fn plugin_window(
+        &mut self,
+        ctx: &egui::Context,
+        free: bool,
+        rack: &mut Rack,
+    ) -> (bool, Option<Action>) {
+        let Some(doc) = &self.doc else {
+            return (false, None);
+        };
+        let Some(track) = doc.tracks.get(rack.track) else {
+            return (false, None);
+        };
+        // The place after the last plug-in takes a new one.
+        let last = track.inserts.len().min(MAX_INSERTS - 1);
+        rack.slot = rack.slot.min(last);
+        let insert = track.inserts.get(rack.slot).cloned();
+        let session = self.session_folder();
+        let mut shelf = std::mem::take(&mut self.rack.shelf);
+        let origin = insert
+            .as_ref()
+            .map(|i| shelf.origin(&track.name, rack.slot, i, session.as_deref()));
+        let lane = self
+            .playback
+            .as_ref()
+            .and_then(|p| p.inserts.get(rack.track));
+        rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
+        let s = insert.as_ref().and_then(|i| spec(&i.plugin));
+        let face = s.map(Face::new);
+        let inside = face.as_ref().map_or(vec2(HEADER.x, 96.), |f| f.size);
+        let size = vec2(inside.x.max(HEADER.x), HEADER.y + inside.y.min(TALLEST));
+        let title = match &insert {
+            Some(i) => format!("{} · {}", track.name, i.title()),
+            None => format!("{} · Insert {}", track.name, tracks::letter(rack.slot)),
+        };
+        let shell = window::Shell {
+            id: egui::Id::new("plug-in").with(rack.id),
+            title: &title,
+            size,
+            least: vec2(size.x, size.y.min(HEADER.y + 150.)),
+        };
+        let mut look = Look {
+            doc,
+            rack,
+            s,
+            origin: origin.as_ref(),
+            shelf: &mut shelf,
+            session: session.as_deref(),
+            target: self.rack.target,
+        };
+        let mut next = insert.clone();
+        let (mut wish, mut held) = (None, false);
+        let (mut stays, key) = window::show(ctx, &shell, |ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            let width = ui.available_width().max(size.x);
+            let (top, _) = ui.allocate_exact_size(vec2(width, HEADER.y), egui::Sense::hover());
+            ui.add_enabled_ui(free, |ui| {
+                wish = look.header(ui, top, next.as_mut()).or(wish.take());
+                let rest = egui::ScrollArea::vertical().auto_shrink(false);
+                let high = ui.available_height().min(inside.y);
+                rest.max_height(high).show(ui, |ui| {
+                    wish = match (&face, s, next.as_mut()) {
+                        (Some(face), Some(s), Some(insert)) => {
+                            let depth = look.rack.meter;
+                            let settled = face.show(ui, s, insert, depth, doc.sample_rate);
+                            let slot = look.rack.slot;
+                            settled.map(|(p, v)| Wish::Chain(Change::Structural(slot, p, v)))
+                        }
+                        (_, _, insert) => {
+                            words(ui, insert.as_deref());
+                            None
+                        }
+                    }
+                    .or(wish.take());
+                });
+                wish = look.question(ui, wish.take());
+                wish = look.keys(ui).or(wish.take());
+            });
+            held = free && ui.input(|i| i.pointer.primary_down());
+        });
+        let browsing = look.browse(ctx, free);
+        let stepping = rack.browser.as_ref().is_some_and(|b| b.step);
+        self.rack.shelf = shelf;
+        self.rack.held |= held || stepping;
+        let wish = wish.or(browsing);
+        if let (Some(old), Some(next)) = (&insert, next)
+            && *old != next
+        {
+            self.edit_insert(rack.track, rack.slot, next);
         }
+        if let Some(wish) = wish {
+            match self.grant(rack, wish, origin, session.as_deref()) {
+                Ok(open) => stays &= open,
+                Err(e) => match &mut rack.question {
+                    Some(Question::Name { error, .. } | Question::Delete { error }) => {
+                        *error = e.to_string();
+                    }
+                    None => self.status = format!("Error · {e}"),
+                },
+            }
+        }
+        (stays, key)
+    }
+    /// Do what was asked. Returns whether the window stays open.
+    fn grant(
+        &mut self,
+        rack: &mut Rack,
+        wish: Wish,
+        origin: Option<Origin>,
+        session: Option<&Path>,
+    ) -> Result<bool> {
+        let (at, slot) = (rack.track, rack.slot);
+        match wish {
+            Wish::Track(track) => {
+                (rack.track, rack.slot) = (track, 0);
+                (rack.question, rack.browser) = (None, None);
+                return Ok(true);
+            }
+            Wish::Slot(slot) => {
+                rack.slot = slot;
+                (rack.question, rack.browser) = (None, None);
+                return Ok(true);
+            }
+            Wish::Target => {
+                let target = &mut self.rack.target;
+                *target = (*target != Some(rack.id)).then_some(rack.id);
+                return Ok(true);
+            }
+            Wish::Chain(change) => {
+                let removed = matches!(change, Change::Remove(_));
+                if let Change::Swap(_, to) = change {
+                    rack.slot = to;
+                }
+                if let Err(e) = self.change_chain(at, change) {
+                    rack.slot = slot;
+                    return Err(e);
+                }
+                self.status = "Inserts updated".into();
+                return Ok(!removed);
+            }
+            Wish::InSession(on) => {
+                self.rack.shelf.save_in_session(on)?;
+                return Ok(true);
+            }
+            Wish::Root => {
+                let dialog = FileDialog::new().set_directory(self.rack.shelf.root());
+                if let Some(root) = dialog.set_title("Root Settings Folder").pick_folder() {
+                    self.rack.shelf.set_root(root)?;
+                }
+                return Ok(true);
+            }
+            _ => {}
+        }
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let track = doc.tracks.get(at).ok_or("this track is gone")?;
+        let insert = track.inserts.get(slot).ok_or("choose a plug-in first")?;
+        let s = spec(&insert.plugin).ok_or("this plug-in is not available here")?;
+        let (name, now) = (track.name.clone(), insert.params.clone());
+        let mut origin = origin.ok_or("choose a plug-in first")?;
+        let shelf = &mut self.rack.shelf;
+        let mut taken = None;
+        match wish {
+            Wish::Compare => {
+                let params = origin.compare(&now);
+                self.settle(rack, params)?;
+            }
+            Wish::Take(preset) => taken = Some(preset),
+            Wish::Step(by) => {
+                let list = shelf.list(s, session);
+                let old = list.iter().position(|p| *p == origin.preset);
+                let count = list.len() as isize;
+                let next = match (old, by > 0) {
+                    (Some(n), _) => (n as isize + by).rem_euclid(count),
+                    (None, true) => 0,
+                    (None, false) => count - 1,
+                };
+                taken = list.get(next as usize).cloned();
+            }
+            Wish::Browse => {
+                shelf.look_again();
+                rack.browser = match rack.browser {
+                    Some(_) => None,
+                    None => Some(Browser {
+                        folder: None,
+                        step: false,
+                        seconds: 5.,
+                        since: 0.,
+                    }),
+                };
+                return Ok(true);
+            }
+            Wish::Save if origin.preset.path.is_some() && !origin.preset.locked => {
+                origin = Shelf::start(shelf.save(s, &origin.preset, &now)?);
+                self.status = format!("Saved {}", origin.preset.name);
+            }
+            Wish::Save | Wish::SaveAs => match &rack.question {
+                Some(Question::Name { typed, .. }) => {
+                    origin = Shelf::start(shelf.save_as(s, typed, &now, session)?);
+                    rack.question = None;
+                    self.status = format!("Saved {}", origin.preset.name);
+                }
+                _ => {
+                    rack.question = Some(Question::Name {
+                        typed: String::new(),
+                        error: String::new(),
+                    });
+                    return Ok(true);
+                }
+            },
+            Wish::Copy => {
+                shelf.copy(s, &now);
+                self.status = format!("Copied the settings of {}", s.name);
+                return Ok(true);
+            }
+            Wish::Paste => {
+                let params = shelf.copied(s).cloned();
+                self.settle(rack, params.ok_or("copy settings of this plug-in first")?)?;
+                return Ok(true);
+            }
+            Wish::Import => {
+                let dialog = FileDialog::new().add_filter("Bro Tools settings", &["bropreset"]);
+                let Some(file) = dialog.set_title("Import Settings").pick_file() else {
+                    return Ok(true);
+                };
+                taken = Some(shelf.import(s, &file, session)?);
+            }
+            Wish::Delete => {
+                if !matches!(rack.question, Some(Question::Delete { .. })) {
+                    rack.question = Some(Question::Delete {
+                        error: String::new(),
+                    });
+                    return Ok(true);
+                }
+                shelf.delete(s, &origin.preset)?;
+                self.status = format!("Deleted {}", origin.preset.name);
+                // The sound stays, without a file to its name.
+                origin.preset.path = None;
+                rack.question = None;
+            }
+            Wish::Lock(locked) => origin.preset = shelf.lock(s, &origin.preset, locked)?,
+            Wish::SetDefault => {
+                shelf.set_own(s.id, &now)?;
+                shelf.look_again();
+                self.status = format!("Set the user default of {}", s.name);
+                return Ok(true);
+            }
+            Wish::UseDefault(own) => {
+                shelf.use_own(s.id, own)?;
+                return Ok(true);
+            }
+            _ => return Ok(true),
+        }
+        if let Some(preset) = taken {
+            self.settle(rack, preset.params.clone())?;
+            origin = Shelf::start(preset);
+        }
+        self.rack.shelf.came_from(&name, slot, s.id, origin);
+        Ok(true)
     }
 }
 
-fn chain(
-    ui: &mut egui::Ui,
-    inserts: &mut [Insert],
-    selected: &mut usize,
-    change: &mut Option<Change>,
-) {
-    let count = inserts.len();
-    for (i, insert) in inserts.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            let mut on = !insert.bypass;
-            if ui
-                .checkbox(&mut on, "")
-                .on_hover_text("Active or bypassed")
-                .changed()
-            {
-                insert.bypass = !on;
+/// What a face says when there are no controls to show.
+fn words(ui: &mut egui::Ui, insert: Option<&Insert>) {
+    egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.;
+        match insert {
+            Some(insert) => {
+                ui.heading(insert.title());
+                ui.label("This plug-in is not available here. Audio passes through unchanged, and its settings stay with the session.");
             }
-            let missing = spec(&insert.plugin).is_none();
-            let text = RichText::new(format!("{}  {}", i + 1, insert.title()));
-            let text = if missing { text.color(DIM) } else { text };
-            if ui.selectable_label(*selected == i, text).clicked() {
-                *selected = i;
+            None => {
+                ui.label("Choose a plug-in in the header above.");
             }
-        });
+        }
+    });
+}
+/// Everything the header shows.
+struct Look<'a> {
+    doc: &'a Session,
+    rack: &'a mut Rack,
+    s: Option<&'static Spec>,
+    origin: Option<&'a Origin>,
+    shelf: &'a mut Shelf,
+    session: Option<&'a Path>,
+    target: Option<u64>,
+}
+/// Plug-ins by what they do, as the families come in the catalog.
+fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
+    let mut kinds: Vec<&str> = Vec::new();
+    for s in CATALOG {
+        if !kinds.contains(&s.family) {
+            kinds.push(s.family);
+        }
     }
-    ui.add_space(6.);
-    ui.add_enabled_ui(count < MAX_INSERTS, |ui| {
-        ui.menu_button("+ Plug-in", |ui| {
-            for s in CATALOG {
-                if ui.button(s.name).clicked() {
-                    *change = Some(Change::Add(s.id));
+    let mut chosen = None;
+    for kind in kinds {
+        let name = match kind {
+            "eq" => "EQ".to_owned(),
+            _ => {
+                let (first, rest) = kind.split_at(1);
+                first.to_uppercase() + rest
+            }
+        };
+        ui.menu_button(name, |ui| {
+            for s in CATALOG.iter().filter(|s| s.family == kind) {
+                let now = picked == Some(s.id);
+                if ui.selectable_label(now, s.name).clicked() {
+                    chosen = Some(s.id);
                     ui.close();
                 }
             }
         });
-    });
-    if count > 0 {
-        let at = *selected;
-        ui.horizontal(|ui| {
-            if ui.add_enabled(at > 0, egui::Button::new("Up")).clicked() {
-                *change = Some(Change::Swap(at, at - 1));
-            }
-            if ui
-                .add_enabled(at + 1 < count, egui::Button::new("Down"))
-                .clicked()
-            {
-                *change = Some(Change::Swap(at, at + 1));
-            }
-            if ui.button("Remove").clicked() {
-                *change = Some(Change::Remove(at));
-            }
-        });
     }
+    chosen
 }
-
-fn editor(
-    ui: &mut egui::Ui,
-    insert: &mut Insert,
-    slot: usize,
-    meter: f32,
-    names: &[String],
-    change: &mut Option<Change>,
-) {
-    let Some(s) = spec(&insert.plugin) else {
-        ui.heading(insert.title());
-        ui.label("This plug-in is not available here. Audio passes through unchanged, and its settings stay with the session.");
-        return;
-    };
-    if let Some(art) = icons::panel(ui.ctx(), s.family) {
-        // A band from the middle leaves the room to the controls.
-        let band = Rect::from_min_max(pos2(0., 0.3), pos2(1., 0.78));
-        ui.add(
-            egui::Image::new(art)
-                .uv(band)
-                .maintain_aspect_ratio(false)
-                .fit_to_exact_size(vec2(480., 72.)),
-        );
-    }
-    ui.horizontal(|ui| {
-        ui.heading(s.name);
-        if let Some(c) = &insert.compatibility {
-            ui.colored_label(DIM, format!("in place of {}", c.name));
-        }
-        if ui.button("Reset").clicked() {
-            if s.params
-                .iter()
-                .any(|p| p.structural && insert.value(p) != p.default)
-            {
-                *change = Some(Change::Reset(slot));
-            } else {
-                insert.params.clear();
-            }
-        }
-    });
-    if s.family == "dynamics" {
-        let depth = meter.abs();
-        let fill = if depth < 0.05 {
-            C::TRANSPARENT
-        } else {
-            C::from_rgb(250, 188, 109)
+impl Look<'_> {
+    fn header(
+        &mut self,
+        ui: &mut egui::Ui,
+        all: Rect,
+        insert: Option<&mut Insert>,
+    ) -> Option<Wish> {
+        let at = |top: f32, left: f32, high: f32, wide: f32| {
+            Rect::from_min_size(all.min + vec2(left, top), vec2(wide, high))
         };
-        ui.horizontal(|ui| {
-            ui.label("Gain reduction");
-            ui.add(
-                egui::ProgressBar::new((depth / 30.).min(1.))
-                    .desired_width(260.)
-                    .fill(fill),
-            );
-            ui.monospace(format!("{depth:.1} dB"));
+        let mut wish = None;
+        ui.painter().rect_filled(all, 0., BAR);
+        let band = Rect::from_min_size(all.min, vec2(all.width(), 17.));
+        ui.painter().rect_filled(band, 0., SHADE);
+        for x in [134., 256., 298., 361.] {
+            divider(ui, all.left() + x, all.top() + 1.0..=all.top() + 59.);
+        }
+        for (x, name) in [(8., "Track"), (141., "Preset"), (262., "Auto")] {
+            let place = all.min + vec2(x, 9.);
+            text(ui, place, Align2::LEFT_CENTER, 10., LABEL, name);
+        }
+        let track = &self.doc.tracks[self.rack.track];
+        let press = tracks::field(ui, at(20., 7., 17., 98.), "Track", &track.name, true);
+        window::choices(&press, |ui| {
+            for (n, t) in self.doc.tracks.iter().enumerate() {
+                if ui.selectable_label(n == self.rack.track, &t.name).clicked() {
+                    wish = Some(Wish::Track(n));
+                }
+            }
         });
-    }
-    if s.keyed {
-        key_input(ui, insert, slot, names, change);
-    }
-    egui::ScrollArea::vertical()
-        .max_height(330.)
-        .show(ui, |ui| controls(ui, s, insert, slot, change));
-}
-
-fn key_input(
-    ui: &mut egui::Ui,
-    insert: &Insert,
-    slot: usize,
-    names: &[String],
-    change: &mut Option<Change>,
-) {
-    ui.horizontal(|ui| {
-        ui.label("Key input");
-        let mut key = insert.key.clone();
-        egui::ComboBox::from_id_salt("key input")
-            .selected_text(key.as_deref().unwrap_or("This track"))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut key, None, "This track");
-                for name in names {
-                    ui.selectable_value(&mut key, Some(name.clone()), name);
+        let slot = self.rack.slot;
+        let letter = tracks::letter(slot);
+        let press = tracks::field(
+            ui,
+            at(20., 106., 17., 24.),
+            "Insert Position",
+            &letter,
+            true,
+        );
+        window::choices(&press, |ui| {
+            for n in 0..(track.inserts.len() + 1).min(MAX_INSERTS) {
+                let name = track.inserts.get(n).map_or("no insert", Insert::title);
+                let line = format!("{}   {name}", tracks::letter(n));
+                if ui.selectable_label(n == slot, line).clicked() {
+                    wish = Some(Wish::Slot(n));
+                }
+            }
+            let (here, count) = (slot < track.inserts.len(), track.inserts.len());
+            ui.separator();
+            for (name, on, to) in [
+                ("Move Earlier", here && slot > 0, slot.wrapping_sub(1)),
+                ("Move Later", slot + 1 < count, slot + 1),
+            ] {
+                if ui.add_enabled(on, egui::Button::new(name)).clicked() {
+                    wish = Some(Wish::Chain(Change::Swap(slot, to)));
+                    ui.close();
+                }
+            }
+        });
+        let title = insert.as_deref().map_or("no insert", |i| i.title());
+        let press = tracks::field(
+            ui,
+            at(38., 7., 17., 123.),
+            "Plug-In",
+            title,
+            self.s.is_some(),
+        );
+        window::choices(&press, |ui| {
+            let empty = insert.is_none();
+            if ui.selectable_label(empty, "no insert").clicked() && !empty {
+                wish = Some(Wish::Chain(Change::Remove(slot)));
+            }
+            ui.separator();
+            if let Some(id) = families(ui, self.s.map(|s| s.id)) {
+                wish = Some(Wish::Chain(match empty {
+                    true => Change::Add(id),
+                    false => Change::Replace(slot, id),
+                }));
+            }
+        });
+        let Some(insert) = insert else { return wish };
+        if let Some(asked) = self.settings(ui, all, insert) {
+            wish = Some(asked);
+        }
+        // The engine has no automation of plug-in controls yet.
+        for (top, name, word, help) in [
+            (
+                20.,
+                "Automation",
+                "Auto",
+                "Plug-in controls cannot be automated yet",
+            ),
+            (
+                38.,
+                "Automation Safe",
+                "Safe",
+                "Plug-in controls cannot be automated yet",
+            ),
+        ] {
+            let face = Key::new(name, help).enabled(false);
+            plate(ui, at(top, 262., 17., 32.), face, word);
+        }
+        let face = Key::new("Effect Bypass", "Effect Bypass").lit(insert.bypass, ORANGE);
+        if plate(ui, at(20., 305., 17., 50.), face, "Bypass").clicked() {
+            insert.bypass ^= true;
+        }
+        let native = at(38., 305., 17., 50.);
+        ui.painter().rect_filled(native, 2., EDGE);
+        let ink = if self.s.is_some() { HEAD } else { DIM };
+        let word = if self.s.is_some() {
+            "Native"
+        } else {
+            "Offline"
+        };
+        text(ui, native.center(), Align2::CENTER_CENTER, 10., ink, word);
+        let lit = self.target == Some(self.rack.id);
+        let place = Rect::from_min_size(pos2(all.right() - 21., all.top() + 20.), vec2(17., 17.));
+        let help = "Target: the next plug-in opens in this window";
+        if plate(ui, place, Key::new("Target", help).lit(lit, PICKED), "◎").clicked() {
+            wish = Some(Wish::Target);
+        }
+        if self.s.is_some_and(|s| s.keyed) {
+            text(
+                ui,
+                all.min + vec2(9., 71.),
+                Align2::LEFT_CENTER,
+                10.,
+                LABEL,
+                "Key",
+            );
+            let key = insert.key.as_deref().unwrap_or("no key input");
+            let lit = insert.key.is_some();
+            let press = tracks::field(ui, at(63., 35., 17., 95.), "Key Input", key, lit);
+            window::choices(&press, |ui| {
+                if ui.selectable_label(!lit, "no key input").clicked() {
+                    wish = Some(Wish::Chain(Change::Key(slot, None)));
+                }
+                for t in self.doc.tracks.iter().filter(|t| t.name != track.name) {
+                    let now = insert.key.as_ref() == Some(&t.name);
+                    if ui.selectable_label(now, &t.name).clicked() {
+                        wish = Some(Wish::Chain(Change::Key(slot, Some(t.name.clone()))));
+                    }
                 }
             });
-        if key != insert.key {
-            *change = Some(Change::Key(slot, key));
         }
-    });
-}
-
-fn controls(
-    ui: &mut egui::Ui,
-    s: &'static Spec,
-    insert: &mut Insert,
-    slot: usize,
-    change: &mut Option<Change>,
-) {
-    egui::Grid::new(("controls", s.id))
-        .num_columns(2)
-        .show(ui, |ui| {
-            for p in s.params {
-                ui.label(p.name);
-                let old = insert.value(p);
-                let mut value = old;
-                match p.choices {
-                    ["Off", "On"] => {
-                        let mut on = value > 0.5;
-                        if ui.checkbox(&mut on, "").changed() {
-                            value = f32::from(on);
+        if let Some(c) = &insert.compatibility
+            && self.s.is_some()
+        {
+            let place = Rect::from_min_max(all.min + vec2(141., 63.), all.max - vec2(8., 4.));
+            tracks::fitted(ui, place, 10., LABEL, &format!("in place of {}", c.name));
+        }
+        wish
+    }
+    /// The settings menu, the librarian and the buttons below it.
+    fn settings(&mut self, ui: &mut egui::Ui, all: Rect, insert: &Insert) -> Option<Wish> {
+        let at = |top: f32, left: f32, high: f32, wide: f32| {
+            Rect::from_min_size(all.min + vec2(left, top), vec2(wide, high))
+        };
+        let (s, origin) = (self.s?, self.origin?);
+        let mut wish = None;
+        let preset = &origin.preset;
+        let press = key(
+            ui,
+            at(3., 240., 12., 12.),
+            Key::new("Settings Menu", "Plug-In Settings menu"),
+        );
+        icons::mark(ui, at(3., 240., 12., 12.), "dropdown-small", C::WHITE);
+        window::choices(&press, |ui| {
+            let filed = preset.path.is_some();
+            let mut item = |ui: &mut egui::Ui, on: bool, name: &str, keys: &str, asked: Wish| {
+                let button = egui::Button::new(name).shortcut_text(keys);
+                if ui.add_enabled(on, button).clicked() {
+                    wish = Some(asked);
+                    ui.close();
+                }
+            };
+            item(ui, true, "Save Settings", "Ctrl+Shift+S", Wish::Save);
+            item(ui, true, "Save Settings As…", "", Wish::SaveAs);
+            item(ui, true, "Copy Settings", "Ctrl+Shift+C", Wish::Copy);
+            let copied = self.shelf.copied(s).is_some();
+            item(ui, copied, "Paste Settings", "Ctrl+Shift+V", Wish::Paste);
+            item(ui, true, "Import Settings…", "", Wish::Import);
+            let free = filed && !preset.locked;
+            item(ui, free, "Delete Current Settings File…", "", Wish::Delete);
+            let name = match preset.locked {
+                true => "Unlock Settings File",
+                false => "Lock Settings File",
+            };
+            item(ui, filed, name, "", Wish::Lock(!preset.locked));
+            ui.separator();
+            item(ui, true, "Set As User Default", "", Wish::SetDefault);
+            ui.menu_button("Settings Preferences", |ui| {
+                ui.menu_button("Set Plug-In Default To", |ui| {
+                    let own = self.shelf.uses_own(s.id);
+                    let mut now = own == Some(true);
+                    if ui.radio_value(&mut now, false, "Factory Default").clicked() {
+                        wish = Some(Wish::UseDefault(false));
+                    }
+                    let user = egui::RadioButton::new(now, "User Default");
+                    if ui.add_enabled(own.is_some(), user).clicked() {
+                        wish = Some(Wish::UseDefault(true));
+                    }
+                });
+                ui.menu_button("Save Plug-In Settings To", |ui| {
+                    for (name, there) in [("Session Folder", true), ("Root Settings Folder", false)]
+                    {
+                        if ui.radio(self.shelf.in_session == there, name).clicked() {
+                            wish = Some(Wish::InSession(there));
                         }
                     }
-                    [] => {
-                        ui.add(
-                            egui::Slider::new(&mut value, p.min..=p.max)
-                                .logarithmic(p.log)
-                                .clamping(egui::SliderClamping::Edits)
-                                .suffix(if p.unit.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" {}", p.unit)
-                                }),
-                        );
-                    }
-                    names => {
-                        egui::ComboBox::from_id_salt(p.id)
-                            .selected_text(names[(value as usize).min(names.len() - 1)])
-                            .show_ui(ui, |ui| {
-                                for (n, name) in names.iter().enumerate() {
-                                    ui.selectable_value(&mut value, n as f32, *name);
-                                }
-                            });
-                    }
+                });
+                if ui.button("Set Root Settings Folder…").clicked() {
+                    wish = Some(Wish::Root);
+                    ui.close();
                 }
-                if value != old {
-                    if p.structural {
-                        *change = Some(Change::Structural(slot, p, value));
-                    } else {
-                        insert.set(p, value);
-                    }
+            });
+        });
+        let edited = origin.edited(&insert.params);
+        // An asterisk, since the interface font has no italics to show an edit.
+        let shown = match edited {
+            true => format!("{} *", preset.name),
+            false => preset.name.clone(),
+        };
+        let press = tracks::field(ui, at(20., 140., 17., 112.), "Librarian", &shown, true);
+        if press.clicked() {
+            self.shelf.look_again();
+        }
+        window::choices(&press, |ui| {
+            let list = self.shelf.list(s, self.session);
+            let mut folder = "";
+            for (n, p) in list.iter().enumerate() {
+                if p.folder != folder {
+                    folder = &p.folder;
+                    ui.separator();
+                    ui.label(RichText::new(folder).size(10.).color(LABEL));
                 }
-                ui.end_row();
+                let row = ui.push_id(n, |ui| ui.selectable_label(p == preset, &p.name));
+                if row.inner.clicked() {
+                    wish = Some(Wish::Take(p.clone()));
+                }
             }
         });
+        for (x, name, word, by) in [
+            (140., "Previous Setting", "−", -1),
+            (156., "Next Setting", "+", 1),
+        ] {
+            if plate(ui, at(38., x, 17., 16.), Key::new(name, name), word).clicked() {
+                self.shelf.look_again();
+                wish = Some(Wish::Step(by));
+            }
+        }
+        let lit = self.rack.browser.is_some();
+        let face = Key::new("Settings Select", "List the settings").lit(lit, PICKED);
+        if plate(ui, at(38., 172., 17., 17.), face, "…").clicked() {
+            wish = Some(Wish::Browse);
+        }
+        let face = Key::new(
+            "Compare",
+            "Switch between the saved and the edited settings",
+        );
+        let face = face.lit(edited, PICKED);
+        let face = face.enabled(origin.comparable(&insert.params));
+        if plate(ui, at(38., 191., 17., 60.), face, "Compare").clicked() {
+            wish = Some(Wish::Compare);
+        }
+        wish
+    }
+    /// A question over the window. It holds back everything below.
+    fn question(&mut self, ui: &mut egui::Ui, wish: Option<Wish>) -> Option<Wish> {
+        let Some(asked) = &mut self.rack.question else {
+            return wish;
+        };
+        let (mut ok, mut done) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let id = ui.id().with("question");
+        let shown = egui::Modal::new(id).show(ui.ctx(), |ui| {
+            ui.set_width(300.);
+            ui.spacing_mut().item_spacing.y = 6.;
+            let (name, error) = match asked {
+                Question::Name { typed, error } => {
+                    ui.label("Name of the settings:");
+                    let edit = egui::TextEdit::singleline(typed).desired_width(290.);
+                    let edit = ui.add(edit);
+                    if ui.memory(|m| m.focused().is_none()) && !ok {
+                        edit.request_focus();
+                    }
+                    ("Save", error)
+                }
+                Question::Delete { error } => {
+                    let name = self.origin.map_or("", |o| &o.preset.name);
+                    ui.label(format!("Delete the file “{name}” for good?"));
+                    ("Delete", error)
+                }
+            };
+            if !error.is_empty() {
+                ui.colored_label(RED, &**error);
+            }
+            dialogs::buttons(ui, name, &mut ok, &mut done);
+            matches!(asked, Question::Name { .. })
+        });
+        if done {
+            self.rack.question = None;
+            return None;
+        }
+        let naming = shown.inner;
+        ok.then_some(if naming { Wish::SaveAs } else { Wish::Delete })
+    }
+    /// Settings keys go to the plug-in in the window that has the keyboard.
+    fn keys(&self, ui: &egui::Ui) -> Option<Wish> {
+        self.s?;
+        if !ui.is_enabled() || self.rack.question.is_some() || ui.ctx().wants_keyboard_input() {
+            return None;
+        }
+        // The system turns these into requests for the clipboard.
+        let (copy, paste, save) = ui.input(|i| {
+            let held = i.modifiers.command && i.modifiers.shift;
+            let any = |f: fn(&egui::Event) -> bool| held && i.events.iter().any(f);
+            (
+                any(|e| matches!(e, egui::Event::Copy)),
+                any(|e| matches!(e, egui::Event::Paste(_))),
+                held && i.key_pressed(egui::Key::S),
+            )
+        });
+        if copy {
+            // A paste only arrives while the clipboard holds something.
+            ui.ctx().copy_text("Bro Tools plug-in settings".to_owned());
+        }
+        match (copy, paste, save) {
+            (true, ..) => Some(Wish::Copy),
+            (_, true, _) => Some(Wish::Paste),
+            (.., true) => Some(Wish::Save),
+            _ => None,
+        }
+    }
+    /// The Plug-In Settings window, which can walk through the list by itself.
+    fn browse(&mut self, ctx: &egui::Context, free: bool) -> Option<Wish> {
+        let (s, preset) = (self.s?, &self.origin?.preset);
+        let mut browser = self.rack.browser.clone()?;
+        let title = format!("Plug-In Settings · {}", s.name);
+        let shell = window::Shell {
+            id: egui::Id::new("plug-in settings").with(self.rack.id),
+            title: &title,
+            size: vec2(300., 330.),
+            least: vec2(300., 220.),
+        };
+        let mut folders = Vec::new();
+        for p in self.shelf.list(s, self.session) {
+            if !p.folder.is_empty() && !folders.contains(&p.folder) {
+                folders.push(p.folder.clone());
+            }
+        }
+        // A folder can disappear with its last file.
+        browser.folder = browser.folder.filter(|f| folders.contains(f));
+        let mut list = self.shelf.list(s, self.session).to_vec();
+        if let Some(folder) = &browser.folder {
+            list.retain(|p| p.folder == *folder);
+        }
+        let now = list.iter().position(|p| p == preset);
+        let mut chosen = None;
+        let mut done = false;
+        let (stays, _) = window::show(ctx, &shell, |ui| {
+            let frame = egui::Frame::NONE.inner_margin(8);
+            frame.show(ui, |ui| {
+                ui.add_enabled_ui(free, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Folder:");
+                        let shown = browser.folder.as_deref().unwrap_or("All");
+                        egui::ComboBox::from_id_salt("folder")
+                            .width(220.)
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut browser.folder, None, "All");
+                                for f in &folders {
+                                    ui.selectable_value(&mut browser.folder, Some(f.clone()), f);
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Patch:");
+                        ui.add(egui::Label::new(&preset.name).truncate());
+                    });
+                    ui.separator();
+                    let (up, down) = ui.input(|i| {
+                        let hit = |key| i.modifiers.is_none() && i.key_pressed(key);
+                        (hit(egui::Key::ArrowUp), hit(egui::Key::ArrowDown))
+                    });
+                    let moved = free && (up || down) && !ui.ctx().wants_keyboard_input();
+                    if moved && !list.is_empty() {
+                        let last = list.len() - 1;
+                        chosen = Some(match now {
+                            Some(n) if up => n.saturating_sub(1),
+                            Some(n) => (n + 1).min(last),
+                            None => 0,
+                        });
+                    }
+                    let room = (ui.available_height() - 62.).max(60.);
+                    egui::ScrollArea::vertical()
+                        .max_height(room)
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            for (n, p) in list.iter().enumerate() {
+                                let row = egui::Button::selectable(now == Some(n), &p.name);
+                                let row = row.truncate();
+                                let row = ui.push_id(n, |ui| {
+                                    ui.add_sized([ui.available_width(), 18.], row)
+                                });
+                                if row.inner.clicked() {
+                                    chosen = Some(n);
+                                }
+                                if chosen == Some(n) {
+                                    row.inner.scroll_to_me(None);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let time = ui.input(|i| i.time);
+                        if ui
+                            .checkbox(&mut browser.step, "Increment Setting Every")
+                            .changed()
+                        {
+                            browser.since = time;
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut browser.seconds)
+                                .range(1.0..=60.)
+                                .speed(0.1)
+                                .fixed_decimals(0),
+                        );
+                        ui.label("Sec");
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.with_layout(right, |ui| done |= ui.button("Done").clicked());
+                    });
+                });
+                let time = ui.input(|i| i.time);
+                if chosen.is_some() || !free {
+                    browser.since = time;
+                } else if browser.step && !list.is_empty() {
+                    let left = f64::from(browser.seconds) - (time - browser.since);
+                    if left <= 0. {
+                        browser.since = time;
+                        chosen = Some(now.map_or(0, |n| (n + 1) % list.len()));
+                    } else {
+                        let wait = Duration::from_secs_f64(left.min(1.));
+                        ui.ctx().request_repaint_after(wait);
+                    }
+                }
+            });
+        });
+        self.rack.browser = (stays && !done).then_some(browser);
+        chosen.and_then(|n| Some(Wish::Take(list.get(n)?.clone())))
+    }
 }
 
 #[cfg(test)]
@@ -401,7 +1060,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn the_window_closes_when_its_track_goes_away() -> Result<()> {
+    fn windows_follow_their_tracks_and_close_with_them() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let track = |name: &str| brotools_engine::Track::auxiliary(name.into());
         let session = |names: &[&str]| Session {
@@ -413,19 +1072,271 @@ mod tests {
         };
         let mut app = Studio::default();
         let path = dir.path().join("a.brotools");
-        app.refresh(
-            session(&["A", "B", "C"]),
-            path.clone(),
-            MediaPool::default(),
-        )?;
-        let mut check = |names: &[&str], path: PathBuf, stays: bool| -> Result<()> {
-            app.open_rack_at(1, 0);
-            app.refresh(session(names), path, MediaPool::default())?;
-            assert_eq!(app.rack.is_some(), stays, "{names:?}");
-            Ok(())
+        let load = |app: &mut Studio, names: &[&str], path: &Path| {
+            app.refresh(session(names), path.into(), MediaPool::default())
         };
-        check(&["A", "B", "C"], path.clone(), true)?;
-        check(&["B", "C"], path.clone(), false)?;
-        check(&["B", "C"], dir.path().join("b.brotools"), false)
+        let open = |app: &Studio| app.rack.open.iter().map(|r| r.track).collect::<Vec<_>>();
+        load(&mut app, &["A", "B", "C"], &path)?;
+        app.open_rack_at(1, 0);
+        load(&mut app, &["A", "New", "B", "C"], &path)?;
+        assert_eq!(open(&app), [2]);
+        load(&mut app, &["B", "C"], &path)?;
+        assert_eq!(open(&app), [0]);
+        load(&mut app, &["C"], &path)?;
+        assert!(open(&app).is_empty() && app.rack.target.is_none());
+        app.open_rack_at(0, 0);
+        load(&mut app, &["C"], &dir.path().join("b.brotools"))?;
+        assert!(open(&app).is_empty());
+        Ok(())
+    }
+
+    struct Desk {
+        ctx: egui::Context,
+        studio: Studio,
+        time: f64,
+        dir: tempfile::TempDir,
+    }
+    impl Desk {
+        fn new(plugins: &[&str]) -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let mut studio = Studio::default();
+            studio.rack.shelf = Shelf::at(dir.path());
+            let mut tracks = ["Vox", "Drums"].map(|n| {
+                let mut t = brotools_engine::Track::auxiliary(n.into());
+                t.routing.auxiliary = false;
+                t
+            });
+            tracks[0].inserts = plugins.iter().map(|id| Insert::new(id)).collect();
+            let doc = Session {
+                version: 1,
+                sample_rate: 48_000,
+                locations: vec![],
+                minimum_frames: Some(100),
+                tracks: tracks.into(),
+            };
+            let path = dir.path().join("Song").join("Song.brotools");
+            studio.refresh(doc, path, MediaPool::default())?;
+            studio.open_rack_at(0, 0);
+            Ok(Self {
+                ctx: egui::Context::default(),
+                studio,
+                time: 0.,
+                dir,
+            })
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.1;
+            let modifiers = events.iter().rev().find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1300., 1000.))),
+                time: Some(self.time),
+                modifiers: modifiers.unwrap_or_default(),
+                events,
+                ..Default::default()
+            };
+            let studio = &mut self.studio;
+            self.ctx.run(input, |ctx| {
+                studio.plugin_windows(ctx, true);
+                if !studio.holding() {
+                    studio.commit_pending_mix();
+                }
+            })
+        }
+        /// Every line of text on screen and its place, from bottom to top.
+        fn texts(&mut self) -> Vec<(String, Rect, Rect)> {
+            self.frame(vec![]);
+            let out = self.frame(vec![]);
+            let all = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect(),
+                    s.clip_rect,
+                )),
+                _ => None,
+            });
+            all.collect()
+        }
+        fn find(&mut self, words: &str) -> egui::Pos2 {
+            let texts = self.texts();
+            let last = texts.iter().rev().find(|t| t.0 == words);
+            let shown = || texts.iter().map(|t| &t.0).collect::<Vec<_>>();
+            last.unwrap_or_else(|| panic!("no {words} in {:?}", shown()))
+                .1
+                .center()
+        }
+        fn press(&mut self, pos: egui::Pos2, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        fn click(&mut self, words: &str) {
+            let pos = self.find(words);
+            self.click_at(pos);
+        }
+        fn click_at(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.press(pos, true);
+            self.press(pos, false);
+        }
+        /// Rest on an entry until its submenu opens.
+        fn hover(&mut self, words: &str) {
+            let pos = self.find(words);
+            self.click_at(pos);
+        }
+        fn drag(&mut self, from: egui::Pos2, by: egui::Vec2) {
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.press(from, true);
+            for n in 1..=4 {
+                self.frame(vec![egui::Event::PointerMoved(from + by * n as f32 / 4.)]);
+            }
+            self.press(from + by, false);
+            self.frame(vec![]);
+        }
+        fn key(&mut self, key: egui::Key) {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+        }
+        fn insert(&self) -> &Insert {
+            &self.studio.doc.as_ref().unwrap().tracks[0].inserts[0]
+        }
+    }
+
+    #[test]
+    fn a_knob_is_one_undo_step_and_compare_brings_it_back() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let label = desk.find("Threshold");
+        desk.drag(label + vec2(0., 28.), vec2(0., -40.));
+        let moved = desk.insert().params["threshold"];
+        assert!(moved > -20., "{moved}");
+        assert_eq!(desk.studio.history.done(), 1);
+        desk.click("Compare");
+        assert!(desk.insert().params.is_empty());
+        desk.click("Compare");
+        assert_eq!(desk.insert().params["threshold"], moved);
+        desk.click("Bypass");
+        assert!(desk.insert().bypass);
+        // Compare twice and the bypass are steps of their own.
+        for _ in 0..4 {
+            desk.studio.run(Action::Undo(false))?;
+        }
+        assert_eq!(*desk.insert(), Insert::new("comp"));
+        Ok(())
+    }
+    #[test]
+    fn figures_can_be_typed() -> Result<()> {
+        let mut desk = Desk::new(&["eq1"])?;
+        desk.click("1 kHz");
+        desk.frame(vec![egui::Event::Text("8k".into())]);
+        desk.key(egui::Key::Enter);
+        desk.frame(vec![]);
+        assert_eq!(desk.insert().params["freq"], 8_000.);
+        Ok(())
+    }
+    #[test]
+    fn settings_are_saved_listed_and_taken_up() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let ratio = desk.find("Ratio") + vec2(0., 28.);
+        desk.drag(ratio, vec2(30., 0.));
+        let mine = desk.insert().params.clone();
+        let menu = desk.find("Compare") + vec2(25., -40.);
+        desk.click_at(menu);
+        desk.click("Save Settings As…");
+        desk.frame(vec![]);
+        desk.frame(vec![egui::Event::Text("Mine".into())]);
+        desk.click("Save");
+        let file = desk.dir.path().join("Settings/comp/Mine.bropreset");
+        assert!(file.is_file());
+        // The buttons go round: the factory default, then the file.
+        desk.click("+");
+        assert!(desk.insert().params.is_empty());
+        desk.click("−");
+        assert_eq!(desk.insert().params, mine);
+        desk.click("…");
+        desk.click(presets::FACTORY);
+        assert!(desk.insert().params.is_empty());
+        desk.click("Done");
+        desk.click("−");
+        desk.click_at(menu);
+        desk.click("Delete Current Settings File…");
+        assert!(file.is_file());
+        desk.click("Delete");
+        assert!(!file.exists());
+        assert_eq!(desk.insert().params, mine);
+        Ok(())
+    }
+    #[test]
+    fn the_header_changes_track_place_plug_in_and_key() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "eq7"])?;
+        desk.click("no key input");
+        desk.click("Drums");
+        assert_eq!(desk.insert().key.as_deref(), Some("Drums"));
+        desk.click("A");
+        desk.click("B   Bro EQ 7");
+        desk.find("LOW MID");
+        desk.click("Bro EQ 7");
+        desk.hover("Dynamics");
+        desk.click("Bro Gate");
+        let ids = |desk: &Desk| {
+            let list = desk.studio.doc.as_ref().unwrap().tracks[0].inserts.iter();
+            list.map(|i| i.plugin.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&desk), ["comp", "gate"]);
+        // This control changes the latency, so the session is prepared again.
+        let look = desk.find("Look ahead") + vec2(0., 28.);
+        desk.click_at(look);
+        let doc = desk.studio.doc.as_ref().unwrap();
+        assert_eq!(doc.tracks[0].inserts[1].params["look_ahead"], 1.);
+        desk.click("Vox");
+        desk.click("Drums");
+        desk.find("Choose a plug-in in the header above.");
+        desk.click("no insert");
+        desk.hover("Reverb");
+        desk.click("Bro Verb");
+        let doc = desk.studio.doc.as_ref().unwrap();
+        assert_eq!(doc.tracks[1].inserts[0].plugin, "verb");
+        desk.click("Bro Verb");
+        desk.click("no insert");
+        assert!(desk.studio.rack.open.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn an_untargeted_window_stays_when_another_opens() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "eq7"])?;
+        desk.studio.open_rack_at(0, 1);
+        assert_eq!(desk.studio.rack.open.len(), 1);
+        desk.click("◎");
+        desk.studio.open_rack_at(0, 0);
+        assert_eq!(desk.studio.rack.open.len(), 2);
+        desk.frame(vec![]);
+        assert_eq!(desk.studio.rack.open.len(), 2);
+        Ok(())
+    }
+    #[test]
+    fn nothing_in_a_plug_in_window_is_cut_off() -> Result<()> {
+        for s in CATALOG {
+            let mut desk = Desk::new(&[s.id])?;
+            for (words, place, clip) in desk.texts() {
+                let place = place.shrink(1.5);
+                // Panels that scroll show the rest when they are moved.
+                let scrolls = Face::new(s).size.y > TALLEST;
+                assert!(
+                    clip.contains_rect(place) || scrolls || words.is_empty(),
+                    "{}: {words} at {place:?} in {clip:?}",
+                    s.id
+                );
+            }
+        }
+        Ok(())
     }
 }
