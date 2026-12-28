@@ -1,11 +1,11 @@
-<p align="center"><img src="assets/brand/splash.png" alt="Brotools"></p>
+<p align="center"><img src="assets/brand/splash.png" alt="Bro Tools"></p>
 
-<h1 align="center">Brotools</h1>
+<h1 align="center">Bro Tools</h1>
 
 <p align="center"><b>Record the band. Comp the best take. Mix the song.</b><br>
 The free, open-source studio for Linux, macOS and Windows.</p>
 
-<p align="center"><a href="https://github.com/greghavens/brotools/releases"><b>Download</b></a> · <a href="docs/index.md">Documentation</a></p>
+<p align="center"><a href="https://github.com/greghavens/brotools/releases"><b>Download</b></a> · <a href="https://greghavens.github.io/brotools/">Documentation</a></p>
 
 ## Made for tracking musicians
 
@@ -30,11 +30,11 @@ No subscription. No account. No iLok. No internet connection needed. Your sessio
 
 ## Get started
 
-1. [Download Brotools](https://github.com/greghavens/brotools/releases) for your system.
+1. [Download Bro Tools](https://github.com/greghavens/brotools/releases) for your system.
 2. Unpack it and run it.
 
-On Linux, `./install.sh` adds Brotools to your app menu.
+On Linux, `./install.sh` adds Bro Tools to your app menu.
 
 ---
 
-<sub>[MIT licensed](LICENSE). Pro Tools is a trademark of Avid Technology, Inc. Brotools is an independent project.</sub>
+<sub>[MIT licensed](LICENSE). Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</sub>
