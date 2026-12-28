@@ -882,6 +882,24 @@ impl Multitrack {
         }
         writer.join().ok()
     }
+    /// Stop, and delete everything this take wrote. Returns what is left.
+    pub fn cancel(mut self) -> Vec<String> {
+        let Some((_, written)) = self.close() else {
+            // The writer may still be at work on these.
+            let left = |spool: &PathBuf| format!("could not delete {}", spool.display());
+            return self.spools.iter().map(left).collect();
+        };
+        // A take never gets the name of another file, so all of these are its own.
+        let own = self.spools.iter().zip(written);
+        let own = own.map(|(spool, name)| name.unwrap_or_else(|_| spool.clone()));
+        own.filter_map(|path| match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Some(format!("could not delete {}: {e}", path.display()))
+            }
+            _ => None,
+        })
+        .collect()
+    }
     /// Stop, and wait for every file to reach the disk. Takes from separate
     /// devices are resampled here, so a long one needs a moment.
     pub fn finish(mut self) -> Finished {
