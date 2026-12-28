@@ -684,6 +684,10 @@ fn crowded_notes_and_beats_are_bounded() -> Result<()> {
     chain.push(Insert::new("solo"));
     let bench = Bench::notes(RATE, &[(0, 480, 60, 100)], &chain)?;
     assert!(bench.play(1, 1).is_err());
+    // The built-in voice is no way around the limit.
+    let six = vec![with("notestack", &set); 6];
+    let bench = Bench::notes(RATE, &[(0, 480, 60, 100)], &six)?;
+    assert!(bench.play(1, 1).is_err());
     let many = vec![(0, 480, 60, 100); 1100];
     let bench = Bench::notes(RATE, &many, &[Insert::new("solo")])?;
     assert!(bench.play(1, 1).is_err());
@@ -774,5 +778,36 @@ fn releases_and_dry_paths_are_complete() -> Result<()> {
     let bench = Bench::new(&input, insert)?;
     write(&bench.dir.path().join("none.wav"), RATE, &[0.; 4800])?;
     assert!(bench.play(9600, 512)?.iter().all(|f| *f == [0.; 2]));
+    Ok(())
+}
+
+#[test]
+fn jumps_find_old_notes_and_first_hits() -> Result<()> {
+    // One note outlives a crowd that its instrument ignores.
+    let mut notes = vec![(0, 1920, 60, 100)];
+    notes.extend((0..100).map(|n| (10 + n, 480 + n, 61 + (n % 60) as u8, 100)));
+    let set = [("a_sound", 8.), ("a_low", 60.), ("a_high", 60.)];
+    let bench = Bench::notes(RATE, &notes, &[with("layers", &set)])?;
+    let mut p = bench.doc.prepare(&bench.dir.path().join("mix.json"))?;
+    p.seek(60_000);
+    p.play();
+    let mut out = vec![[0.; 2]; 24_000];
+    p.render(&mut out);
+    assert!(part(&out[4800..], 0, 261.63) > -50.);
+    // Playback that starts just ahead of the wrap keeps the first hit.
+    for effect in ["drums", "click"] {
+        let notes = [(0, 48, 36, 127), (960, 1000, 36, 1)];
+        // The click has to be heard without any note beside it.
+        let notes = &notes[usize::from(effect == "click")..];
+        let bench = Bench::notes(RATE, notes, &[Insert::new(effect)])?;
+        let mut p = bench.doc.prepare(&bench.dir.path().join("mix.json"))?;
+        p.set_loop(Some(0..12_000))?;
+        p.seek(11_968);
+        p.play();
+        let mut out = vec![[0.; 2]; 2000];
+        p.render(&mut out);
+        let hit = first(&out, 0.02).ok_or(effect)?;
+        assert!((32..200).contains(&hit), "{effect} at {hit}");
+    }
     Ok(())
 }
