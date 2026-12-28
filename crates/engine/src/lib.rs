@@ -2,7 +2,7 @@
 mod arrange;
 pub use arrange::Snap;
 mod assets;
-pub use assets::file_sha256;
+pub use assets::{file_sha256, sha256};
 mod automation;
 pub use automation::{GainPoint, PanPoint};
 mod clips;
