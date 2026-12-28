@@ -256,6 +256,8 @@ pub struct Clock {
     planned: AtomicU64,
     moved: AtomicU64,
     lost: AtomicU64,
+    /// `played` when the output failed. A block on its way then is left out.
+    held: AtomicU64,
 }
 /// Callbacks use only what is atomic here: `captured`, `playing`, the two that
 /// report a gap, `lose` and `moved`. The rest reads the history.
@@ -273,6 +275,7 @@ impl Clock {
             planned: AtomicU64::new(u64::MAX),
             moved: AtomicU64::new(u64::MAX),
             lost: AtomicU64::new(u64::MAX),
+            held: AtomicU64::new(u64::MAX),
         }
     }
     /// Frames to reserve beside a take of `total` for what is captured before
@@ -296,6 +299,10 @@ impl Clock {
     }
     /// The next `count` frames will be heard `latency` after `now`.
     fn playing(&self, count: usize, now: Instant, latency: Duration) {
+        // Nothing a failed device still asks for belongs to the take.
+        if self.lost() {
+            return;
+        }
         let frame = self.played.load(Relaxed);
         self.output
             .note(frame, self.zero(frame, now, nanos(latency)));
@@ -379,8 +386,11 @@ impl Clock {
     }
     /// The output device failed. What it had not yet played was never heard.
     pub fn lose(&self, now: Instant) {
-        let at = self.since(now) as u64;
-        let _ = self.lost.compare_exchange(u64::MAX, at, Release, Relaxed);
+        // One error callback reports every failure, and the first one counts.
+        if !self.lost() {
+            self.held.store(self.played.load(Acquire), Relaxed);
+            self.lost.store(self.since(now) as u64, Release);
+        }
     }
     pub fn lost(&self) -> bool {
         self.lost.load(Acquire) != u64::MAX
@@ -475,9 +485,7 @@ impl<'a> View<'a> {
                 let most = last.gap.max(sure);
                 ran.max(last.began.max(sure) as f64).min(most as f64)
             });
-            heard = heard
-                .min(clock.played.load(Acquire))
-                .min(ran.round() as u64);
+            heard = heard.min(clock.held.load(Relaxed)).min(ran.round() as u64);
         }
         match heard {
             u64::MAX => heard,
@@ -1005,6 +1013,30 @@ mod tests {
         clock.playing(16, at(388_832), ahead);
         assert_eq!(clock.span(), 384_000);
         assert!(clock.cut(384_016));
+    }
+    #[test]
+    fn a_block_after_the_loss_was_never_heard() {
+        // The callback is not running at the loss, or is about to publish.
+        for in_flight in [false, true] {
+            let clock = Clock::new(48000, 0, false);
+            clock.plan(1440);
+            let at = |ms| clock.base + Duration::from_millis(ms);
+            let ahead = Duration::from_millis(10);
+            (0..2).for_each(|n| clock.playing(480, at(n * 10), ahead));
+            clock.lose(at(50));
+            if in_flight {
+                clock
+                    .output
+                    .note(960, clock.zero(960, at(60), nanos(ahead)));
+                clock.played.store(1440, Release);
+            } else {
+                clock.missed_output();
+                clock.playing(480, at(60), ahead);
+            }
+            clock.lose(at(70));
+            assert_eq!(clock.span(), 960);
+            assert!(clock.cut(1440) && !clock.cut(960));
+        }
     }
     #[test]
     fn a_gap_joined_after_a_short_pass_leaves_it_in_place() {
