@@ -430,3 +430,26 @@ fn notes_in_the_edit_window_move_too() {
     assert!(rig.notes(0).is_empty());
     assert_eq!(rig.steps(), 2);
 }
+#[test]
+fn the_window_menu_opens_beside_its_button() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    let words = |out: egui::FullOutput| {
+        let text = out.shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+            _ => None,
+        });
+        text.collect::<Vec<_>>()
+    };
+    rig.click(pos2(1130. - 12., 18.));
+    let shown = words(rig.frame(vec![]));
+    let find = |shown: &[(String, Pos2)], name: &str| {
+        let found = shown.iter().find(|w| w.0 == name);
+        found.map(|w| w.1 + vec2(4., 6.))
+    };
+    let place = find(&shown, "Selection Display").expect("the menu is open");
+    rig.click(place);
+    assert!(rig.ed.selection);
+    let place = find(&shown, "Track List").unwrap();
+    rig.click(place);
+    assert!(!rig.ed.list);
+}
