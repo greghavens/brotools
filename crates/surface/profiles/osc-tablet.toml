@@ -1,0 +1,45 @@
+schema = 1
+name = "OSC tablet"
+status = "unverified"
+note = "For TouchOSC, Open Stage Control and similar. Build a layout with these addresses. Buttons have to send 1 when pressed and 0 when let go."
+protocol = "osc"
+units = 1
+strips = 8
+touch = false
+
+[osc]
+write = true
+fader = "/strip/{n}/fader"
+touch = "/strip/{n}/touch"
+pan = "/strip/{n}/pan"
+turn = "/strip/{n}/turn"
+select = "/strip/{n}/select"
+solo = "/strip/{n}/solo"
+mute = "/strip/{n}/mute"
+arm = "/strip/{n}/arm"
+name = "/strip/{n}/name"
+value = "/strip/{n}/value"
+meter = "/strip/{n}/meter"
+master = "/master/fader"
+jog = "/jog"
+counter = "/counter"
+message = ["/message/1", "/message/2"]
+refresh = "/refresh"
+
+[osc.buttons]
+"/button/play" = "play"
+"/button/stop" = "stop"
+"/button/record" = "record"
+"/button/rewind" = "rewind"
+"/button/forward" = "forward"
+"/button/to_start" = "to_start"
+"/button/to_end" = "to_end"
+"/button/loop" = "loop"
+"/button/quick_punch" = "quick_punch"
+"/button/click" = "click"
+"/button/bank_left" = "bank_left"
+"/button/bank_right" = "bank_right"
+"/button/channel_left" = "channel_left"
+"/button/channel_right" = "channel_right"
+"/button/undo" = "undo"
+"/button/save" = "save"
