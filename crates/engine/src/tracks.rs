@@ -337,16 +337,14 @@ impl Session {
             })?;
             doc.keep_conductor(&gone)?;
             // One of them may hold the only identity of a file that stays.
-            let known = assets::listed(doc).unwrap_or_default();
+            let known = assets::listed(doc)?;
             let mut n = 0;
             doc.tracks.retain(|_| {
                 n += 1;
                 !gone.contains(&(n - 1))
             });
             for (media, sha256) in assets::references(doc) {
-                if let Some(hash) = known.get(media) {
-                    sha256.clone_from(hash);
-                }
+                sha256.clone_from(&known[media]);
             }
             doc.arrange();
             doc.check_mix()
