@@ -154,11 +154,14 @@ pub(crate) fn check(controls: &[Control], strips: usize) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum Hand {
     On,
     Off,
-    /// A cut message may have ended the touch.
+    /// A cut message may have ended the touch, or begun it.
     Lost,
+    /// A cut message may have ended the touch.
+    LostOff,
 }
 /// Which controls feel a hand on which fader.
 #[derive(Default)]
@@ -167,6 +170,9 @@ struct Touches {
     unsure: Vec<(usize, usize)>,
 }
 impl Touches {
+    fn held(&self, fader: usize) -> bool {
+        self.sure.iter().chain(&self.unsure).any(|t| t.1 == fader)
+    }
     fn set(&mut self, source: usize, fader: usize, hand: Hand) -> Option<Input> {
         let this = (source, fader);
         let known = self.sure.contains(&this) || self.unsure.contains(&this);
@@ -174,9 +180,11 @@ impl Touches {
         self.unsure.retain(|t| *t != this);
         match hand {
             Hand::On => self.sure.push(this),
+            // It may be a second hand on a fader that is held already.
+            Hand::Lost if known || self.held(fader) => self.unsure.push(this),
             _ if !known => return None,
             Hand::Off => {}
-            Hand::Lost => self.unsure.push(this),
+            Hand::Lost | Hand::LostOff => self.unsure.push(this),
         }
         let any = |all: &[(usize, usize)]| all.iter().any(|t| t.1 == fader);
         Some(if any(&self.sure) {
@@ -268,6 +276,10 @@ impl Generic {
                     0xb0 => c.kind == Kind::Cc,
                     _ => false,
                 };
+                let hand = match status & 0xf0 {
+                    0x80 => Hand::LostOff,
+                    _ => Hand::Lost,
+                };
                 for (source, c) in self.controls.iter().enumerate() {
                     let here = status & 0xf == c.channel - 1 && family(c);
                     if !here || first.is_some_and(|n| n != c.number) {
@@ -276,12 +288,10 @@ impl Generic {
                     match c.does {
                         Action::Touch(n) => {
                             let fader = usize::from(n) - 1;
-                            io.inputs
-                                .extend(self.touches.set(source, fader, Hand::Lost));
+                            io.inputs.extend(self.touches.set(source, fader, hand));
                         }
                         Action::TouchMaster => {
-                            io.inputs
-                                .extend(self.touches.set(source, MASTER, Hand::Lost));
+                            io.inputs.extend(self.touches.set(source, MASTER, hand));
                         }
                         Action::Button(b) => {
                             let end = Input::Button(b, false);
