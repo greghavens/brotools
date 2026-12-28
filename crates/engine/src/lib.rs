@@ -255,6 +255,18 @@ impl Session {
     pub fn audition(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
         self.plan(path, pool, true)
     }
+    /// As `audition`, for a player whose strips report their levels.
+    pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
+        let mut player = self.plan(path, pool, true)?;
+        if player.graph.is_none() {
+            (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
+        }
+        if let Some(graph) = &mut player.graph {
+            graph.direct_capture = false;
+            graph.metered = true;
+        }
+        Ok(player)
+    }
     fn plan(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
         if self.version != 1 || self.sample_rate == 0 {
             return Err("invalid version or rate".into());
