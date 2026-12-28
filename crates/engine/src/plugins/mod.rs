@@ -20,7 +20,7 @@ use super::{Frame, Result, routing::TILE};
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 use feed::Feed;
 pub(super) use feed::{Act, Cues, beats, cues};
-pub(super) use notes::perform;
+pub(super) use notes::{ROOM, perform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -169,6 +169,10 @@ pub(super) trait Process: Send {
     }
     /// Something the session plays: a note, a bend or a beat.
     fn cue(&mut self, _: Act) {}
+    /// Whether notes that began before a jump sound again behind it.
+    fn sustains(&self) -> bool {
+        true
+    }
     /// Playback jumped. Let go of every note.
     fn hush(&mut self) {}
     /// Take a sound file, ahead of playback.
