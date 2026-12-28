@@ -2,6 +2,7 @@
 use super::{
     Frame, GainPoint, Mixer, Result, Track,
     automation::{Curve, Trim},
+    plugins::{Controls, MAX_TAIL, Pad, Rack},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,6 +42,7 @@ impl Track {
             mute: false,
             midi: None,
             gain_points: Default::default(),
+            inserts: vec![],
             clips: vec![],
             routing: Routing {
                 auxiliary: true,
@@ -53,17 +55,33 @@ struct Edge {
     target: usize,
     gain: f32,
     pre: bool,
+    /// Feeds a detector buffer instead of the target strip.
+    key: Option<usize>,
+    pad: Pad,
 }
 struct Node {
     auxiliary: bool,
-    master: bool,
+    /// Holds local audio until the slowest input of the strip arrives.
+    entry: Pad,
+    /// Automation travels with the audio it belongs to, through loops too.
+    level: Pad,
+    master: Option<Pad>,
     edges: Vec<Edge>,
 }
 pub(super) struct Graph {
     pub direct_capture: bool,
+    /// Plug-ins are present, so output depends on earlier audio.
+    pub processed: bool,
+    pub latency: usize,
+    /// Frames each strip trails the timeline after its inserts.
+    pub late: Vec<usize>,
     nodes: Vec<Node>,
     order: Vec<usize>,
+    racks: Vec<Rack>,
+    keys: Vec<[Frame; TILE]>,
     pub buffers: Vec<[Frame; TILE]>,
+    /// Scratch for the longest tail reaching each strip, in seconds.
+    reach: Vec<f64>,
 }
 // Separate contiguous slices let LLVM vectorize common static strips. Keep
 // multiplication order identical to the automated route for exact bypass.
@@ -75,9 +93,21 @@ fn add(input: &[Frame], output: &mut [Frame], gain: Frame, send: f32) {
 }
 
 impl Graph {
-    pub fn compile(tracks: &[Track], capture: bool) -> Result<Option<Self>> {
-        if !capture && tracks.iter().all(|t| t.routing.direct()) {
-            return Ok(None);
+    pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
+        let mut key_count = 0;
+        let (mut racks, mut wanted, mut controls) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, t) in tracks.iter().enumerate() {
+            let (rack, keys, live) = Rack::build(&t.inserts, &t.name, rate, &mut key_count)?;
+            racks.push(rack);
+            wanted.extend(keys.into_iter().map(|(name, k, ahead)| (i, name, k, ahead)));
+            controls.push(live);
+        }
+        Rack::check_storage(&racks)?;
+        let processed = controls.iter().flatten().any(Option::is_some);
+        let controls = Controls::new(controls);
+        let direct = !processed && tracks.iter().all(|t| t.routing.direct());
+        if !capture && direct {
+            return Ok((None, controls));
         }
         let mut names = BTreeMap::new();
         for (i, t) in tracks
@@ -110,7 +140,13 @@ impl Graph {
                     return Err(format!("send level out of range on {}", t.name).into());
                 }
                 incoming[target] += 1;
-                edges.push(Edge { target, gain, pre });
+                edges.push(Edge {
+                    target,
+                    gain,
+                    pre,
+                    key: None,
+                    pad: Pad::new(0),
+                });
                 Ok(())
             };
             if let Some(name) = &t.routing.output {
@@ -121,8 +157,30 @@ impl Graph {
             }
             nodes.push(Node {
                 auxiliary: t.routing.auxiliary,
-                master: t.routing.output.is_none(),
+                entry: Pad::new(0),
+                level: Pad::new(0),
+                master: t.routing.output.is_none().then(|| Pad::new(0)),
                 edges,
+            });
+        }
+        let mut ahead = vec![0; key_count];
+        for (target, name, key, before) in wanted {
+            let mut found = tracks.iter().enumerate().filter(|(_, t)| t.name == name);
+            let (Some((source, _)), None) = (found.next(), found.next()) else {
+                return Err(format!(
+                    "key input {name:?} on {} needs exactly one track with that name",
+                    tracks[target].name
+                )
+                .into());
+            };
+            ahead[key] = before;
+            incoming[target] += 1;
+            nodes[source].edges.push(Edge {
+                target,
+                gain: 1.,
+                pre: true,
+                key: Some(key),
+                pad: Pad::new(0),
             });
         }
         let mut ready: BTreeSet<_> = (0..tracks.len()).filter(|&i| incoming[i] == 0).collect();
@@ -137,17 +195,88 @@ impl Graph {
             }
         }
         if order.len() != tracks.len() {
-            return Err("feedback cycle in auxiliary outputs or sends".into());
+            return Err("feedback cycle in auxiliary outputs, sends or key inputs".into());
         }
-        Ok(Some(Self {
-            direct_capture: capture && tracks.iter().all(|t| t.routing.direct()),
-            nodes,
-            order,
-            buffers: vec![[[0.; 2]; TILE]; tracks.len()],
-        }))
+        // Delay the early arrivals so parallel paths stay in phase.
+        let mut arrive = vec![0usize; tracks.len()];
+        let mut late = vec![0usize; tracks.len()];
+        for &i in &order {
+            late[i] = arrive[i] + racks[i].latency;
+            for edge in &nodes[i].edges {
+                arrive[edge.target] = arrive[edge.target].max(late[i]);
+            }
+        }
+        let latency = (0..nodes.len())
+            .filter(|&i| nodes[i].master.is_some())
+            .map(|i| late[i])
+            .max()
+            .unwrap_or(0);
+        for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
+            if !node.auxiliary {
+                node.entry = Pad::new(arrive[i]);
+            }
+            if !tracks[i].gain_points.is_empty() {
+                node.level = Pad::new(late);
+            }
+            if let Some(pad) = &mut node.master {
+                *pad = Pad::new(latency - late);
+            }
+            for edge in &mut node.edges {
+                let extra = edge.key.map_or(0, |k| ahead[k]);
+                edge.pad = Pad::new(arrive[edge.target] + extra - late);
+            }
+        }
+        Ok((
+            Some(Self {
+                direct_capture: capture && direct,
+                processed,
+                latency,
+                late,
+                nodes,
+                order,
+                racks,
+                keys: vec![[[0.; 2]; TILE]; key_count],
+                buffers: vec![[[0.; 2]; TILE]; tracks.len()],
+                reach: vec![0.; tracks.len()],
+            }),
+            controls,
+        ))
+    }
+    /// Seconds of sound after the last source, limited for endless settings.
+    pub fn tail(&mut self) -> f64 {
+        self.reach.fill(0.);
+        let mut longest = 0f64;
+        for &i in &self.order {
+            let here = (self.reach[i] + self.racks[i].tail()).min(MAX_TAIL);
+            if self.nodes[i].master.is_some() {
+                longest = longest.max(here);
+            }
+            for edge in self.nodes[i].edges.iter().filter(|e| e.key.is_none()) {
+                self.reach[edge.target] = self.reach[edge.target].max(here);
+            }
+        }
+        longest
+    }
+    /// Silence every delay and envelope. The cost does not depend on delay length.
+    pub fn reset(&mut self) {
+        if !self.processed {
+            return;
+        }
+        self.racks.iter_mut().for_each(Rack::reset);
+        for node in &mut self.nodes {
+            node.entry.reset();
+            node.level.reset();
+            if let Some(pad) = &mut node.master {
+                pad.reset();
+            }
+            node.edges.iter_mut().for_each(|e| e.pad.reset());
+        }
     }
     pub fn master_inputs(&self) -> impl Iterator<Item = usize> + '_ {
-        self.order.iter().copied().filter(|&i| self.nodes[i].master)
+        self.order
+            .iter()
+            .copied()
+            .filter(|&i| self.nodes[i].master.is_some())
     }
     pub fn clear(&mut self, len: usize) {
         for strip in &mut self.buffers {
@@ -183,20 +312,42 @@ impl Graph {
         monitor: Option<&[[Trim; 2]]>,
         curves: &[Arc<[GainPoint]>],
     ) {
-        for &i in &self.order {
-            let node = &self.nodes[i];
+        let Self {
+            nodes,
+            order,
+            racks,
+            keys,
+            buffers,
+            ..
+        } = self;
+        // At this point the strips hold local audio only.
+        for (node, strip) in nodes.iter_mut().zip(buffers.iter_mut()) {
+            if !node.entry.is_empty() {
+                for x in &mut strip[..out.len()] {
+                    *x = node.entry.step(*x);
+                }
+            }
+        }
+        for &i in order.iter() {
+            racks[i].run(&mut buffers[i][..out.len()], keys);
+            let node = &mut nodes[i];
             let [post, pre] = monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
-            if curves[i].is_empty() && !post.active() && !pre.active() {
-                if node.master {
-                    add(&self.buffers[i], out, post.at(0), 1.);
+            let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
+                && node
+                    .edges
+                    .iter()
+                    .all(|e| e.key.is_none() && e.pad.is_empty());
+            if aligned && curves[i].is_empty() && !post.active() && !pre.active() {
+                if node.master.is_some() {
+                    add(&buffers[i], out, post.at(0), 1.);
                 }
                 for edge in &node.edges {
                     // A self-edge would have failed topological validation.
                     let (input, output) = if i < edge.target {
-                        let (before, after) = self.buffers.split_at_mut(edge.target);
+                        let (before, after) = buffers.split_at_mut(edge.target);
                         (&before[i], &mut after[0])
                     } else {
-                        let (before, after) = self.buffers.split_at_mut(i);
+                        let (before, after) = buffers.split_at_mut(i);
                         (&after[0], &mut before[edge.target])
                     };
                     let gain = if edge.pre { pre.at(0) } else { post.at(0) };
@@ -209,7 +360,7 @@ impl Graph {
             let held = (period == 1).then(|| curve.sample());
             let mut wrap = period;
             for (n, dst) in out.iter_mut().enumerate() {
-                let src = self.buffers[i][n];
+                let src = buffers[i][n];
                 let gain = post.at(offset + n + 1);
                 let level = held.unwrap_or_else(|| {
                     if n == wrap {
@@ -218,19 +369,26 @@ impl Graph {
                     }
                     curve.sample()
                 });
+                let level = node.level.step([level; 2])[0];
                 let mixed = [src[0] * gain[0] * level, src[1] * gain[1] * level];
-                if node.master {
+                if let Some(pad) = &mut node.master {
+                    let mixed = pad.step(mixed);
                     dst[0] += mixed[0];
                     dst[1] += mixed[1];
                 }
-                for edge in &node.edges {
+                for edge in &mut node.edges {
                     let signal = if edge.pre {
                         let gate = pre.at(offset + n + 1)[0];
                         [src[0] * gate, src[1] * gate]
                     } else {
                         mixed
                     };
-                    let to = &mut self.buffers[edge.target][n];
+                    let signal = edge.pad.step(signal);
+                    if let Some(key) = edge.key {
+                        keys[key][n] = signal;
+                        continue;
+                    }
+                    let to = &mut buffers[edge.target][n];
                     to[0] += signal[0] * edge.gain;
                     to[1] += signal[1] * edge.gain;
                 }
