@@ -1,6 +1,9 @@
 //! Independent PTX session import. The source document is never modified.
 mod container;
+mod desk;
 mod document;
+mod mixer;
+mod settings;
 #[cfg(test)]
 mod tests;
 use brotools_engine::{
@@ -48,8 +51,9 @@ impl Warnings {
                 value
                     .as_object()
                     .and_then(|m| {
-                        m.keys()
-                            .find(|k| !matches!(k.as_str(), "track" | "midi_track"))
+                        m.keys().find(|k| {
+                            !matches!(k.as_str(), "track" | "midi_track" | "inserts" | "controls")
+                        })
                     })
                     .cloned()
                     .unwrap_or_default()
@@ -145,6 +149,8 @@ fn describe(v: &Value) -> String {
             "{}: left and right edits differ, so the tracks are not linked",
             text("unlinked_stereo")
         )
+    } else if let Some(line) = describe_mixer(v) {
+        line
     } else if v.get("letter_case").is_some() {
         format!("{} was used for {}", text("letter_case"), text("requested"))
     } else if let Some(names) = v["playlists_without_tracks"].as_array() {
@@ -159,6 +165,62 @@ fn describe(v: &Value) -> String {
     }
 }
 
+fn describe_mixer(v: &Value) -> Option<String> {
+    let list = |k: &str| {
+        let names = v[k].as_array()?.iter().filter_map(Value::as_str);
+        Some(names.collect::<Vec<_>>().join(", "))
+    };
+    let track = v["track"].as_str().unwrap_or_default();
+    let count = |k: &str| v[k].as_u64();
+    Some(if let Some(reason) = v["mixer_not_applied"].as_str() {
+        format!("Mixer settings were not applied: {reason}")
+    } else if let Some(names) = list("alternate_playlists") {
+        format!("Alternate playlists opened as muted tracks: {names}")
+    } else if let Some(names) = list("outputs_in_stereo") {
+        format!("These outputs play through the stereo master: {names}")
+    } else if let Some(names) = list("inactive_tracks") {
+        format!("Inactive tracks opened muted: {names}")
+    } else if let Some(names) = list("inputs_from_plugins") {
+        format!("Fed by extra outputs of an instrument plug-in, so silent for now: {names}")
+    } else if let Some(names) = list("vca_automation") {
+        format!("Volume automation leaves out moves of the VCA masters: {names}")
+    } else if let Some(names) = list("sends_without_listener") {
+        format!("{track}: sends to {names} reach no track and were left out")
+    } else if let Some(name) = v["plugin_without_counterpart"].as_str() {
+        format!(
+            "{name}: no counterpart yet, so {} inserts pass audio through",
+            v["inserts"]
+        )
+    } else if let Some(name) = v["plugin_controls"].as_str() {
+        let controls = list("controls").unwrap_or_default();
+        format!(
+            "{name}: {} inserts keep default values for {controls}",
+            v["inserts"]
+        )
+    } else if let Some(n) = count("inactive_inserts") {
+        format!("{track}: {n} inactive inserts opened bypassed")
+    } else if let Some(n) = count("plugin_automation") {
+        format!("{track}: automation of {n} plug-in controls not applied")
+    } else if let Some(n) = count("send_automation") {
+        format!("{track}: automation of {n} sends not applied")
+    } else if v.get("pan_automation").is_some() {
+        format!("{track}: pan automation not applied")
+    } else if let Some(n) = v["muted_send"].as_i64() {
+        format!(
+            "{track}: a muted send at {:.1} dB opened at zero",
+            n as f64 / 10.
+        )
+    } else if let Some(bus) = v["feedback_send"].as_str() {
+        format!("{track}: the send to {bus} made a feedback loop and was left out")
+    } else if let Some(key) = v["feedback_key"].as_str() {
+        format!("{track}: the key input {key} made a feedback loop and was left out")
+    } else if let Some(bus) = v["feedback_output"].as_str() {
+        format!("{track}: muted, because its output {bus} made a feedback loop")
+    } else {
+        return None;
+    })
+}
+
 fn spend(budget: &mut usize, amount: usize) -> Result<()> {
     *budget = budget
         .checked_sub(amount)
@@ -166,7 +228,7 @@ fn spend(budget: &mut usize, amount: usize) -> Result<()> {
     Ok(())
 }
 
-const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer levels, pan, automation, clip gain, sends, buses, folders, inserts, plug-in state, alternate playlists, controllers, MIDI channels, meter and video are not applied. The complete original is retained in Source.ptx.";
+const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume and mute automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the decay and filter scales of older delays and reverbs are estimates. Pan, send and plug-in automation, solo, VCA and folder grouping, surround positions, clip gain, controllers, MIDI channels, meter and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
 
 pub(super) fn is_document(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -836,6 +898,69 @@ pub(super) fn import(input: &Path, folder: &Path, root: &Path) -> Result<Session
     Ok(session)
 }
 
+/// Puts the edits onto their mixer strips, or lists them plainly without a mixer.
+fn strips(
+    doc: &Document,
+    mut audio: Vec<desk::Source>,
+    mut score: Vec<desk::Source>,
+    clock: &Clock,
+    warnings: &mut Warnings,
+    budget: &mut usize,
+) -> Result<Vec<Track>> {
+    use desk::Source;
+    let plain = |sources: Vec<Source>| {
+        sources.into_iter().flat_map(|s| match s {
+            Source::Audio(lanes) => lanes,
+            Source::Midi(track) => vec![track],
+        })
+    };
+    let refused = match &doc.mixer {
+        Ok(None) => return Ok(plain(audio).chain(plain(score)).collect()),
+        Ok(Some(mixer)) if desk::matches(mixer, doc) => {
+            let count = |kind| mixer.strips.iter().filter(|s| s.kind == kind).count();
+            // Rows past the visible tracks are playlists the session keeps aside.
+            let spare = audio.split_off(count(mixer::Kind::Audio));
+            let resting = score.split_off(count(mixer::Kind::Instrument));
+            let mut aside = plain(spare).chain(plain(resting)).collect::<Vec<_>>();
+            let hidden = aside
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<BTreeSet<_>>();
+            if !hidden.is_empty() {
+                warnings.push(json!({"alternate_playlists":hidden}));
+            }
+            aside.iter_mut().for_each(|t| t.mute = true);
+            // Edits arrive by kind, strips in the order of the mixer.
+            let (mut audio, mut score) = (audio.into_iter(), score.into_iter());
+            let ordered = mixer
+                .strips
+                .iter()
+                .filter_map(|s| match s.kind {
+                    mixer::Kind::Audio => audio.next(),
+                    mixer::Kind::Instrument => score.next(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let plugins = &doc.plugins;
+            let built = desk::build(mixer, plugins, &ordered, hidden, clock, warnings, budget);
+            match built {
+                Ok(mut tracks) => {
+                    tracks.extend(aside);
+                    return Ok(tracks);
+                }
+                Err(e) => {
+                    warnings.push(json!({"mixer_not_applied":e.to_string()}));
+                    return Ok(plain(ordered).chain(aside).collect());
+                }
+            }
+        }
+        Ok(Some(_)) => "the mixer lists different tracks",
+        Err(e) => e.as_str(),
+    };
+    warnings.push(json!({"mixer_not_applied":refused}));
+    Ok(plain(audio).chain(plain(score)).collect())
+}
+
 type Assembled = (Session, BTreeMap<usize, PathBuf>, Vec<Value>);
 fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result<Assembled> {
     let clock = Clock::new(doc.rate, &doc.tempos);
@@ -895,12 +1020,17 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     };
     let mut budget = MAX_EVENTS;
     let mut used = BTreeSet::new();
+    let mut audio = Vec::new();
+    let mut placed_tracks = 0usize;
     for row in &doc.tracks {
         let width = row.channels.len();
         if width > 2 {
             warnings.push(json!({"track":row.name,"channels":width,"layout":"Each channel became a separate centred track. Surround positions are not applied."}));
         }
-        let group = u32::try_from(session.tracks.len() + 1)?;
+        // Take groups were numbered by the first track they hold.
+        let group = u32::try_from(placed_tracks + 1)?;
+        placed_tracks += width;
+        let mut lanes = Vec::with_capacity(width);
         for (channel, &index) in row.channels.iter().enumerate() {
             used.insert(index);
             let clips = lane(
@@ -918,18 +1048,17 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
                 (1, _) => (row.name.clone(), 0.),
                 _ => (format!("{} · {}", row.name, channel + 1), 0.),
             };
-            session.tracks.push(track(name, balance, clips));
+            lanes.push(track(name, balance, clips));
         }
         if width == 2 {
-            let at = session.tracks.len() - 2;
-            let (l, r) = (&session.tracks[at].clips, &session.tracks[at + 1].clips);
+            let (l, r) = (&lanes[0].clips, &lanes[1].clips);
             // Linked edits need the same clip boundaries on both sides.
             let level = l.len() == r.len()
                 && l.iter()
                     .zip(r)
                     .all(|(a, b)| (a.start, a.frames) == (b.start, b.frames));
             if level {
-                for (side, lane) in (1..).zip(&mut session.tracks[at..]) {
+                for (side, lane) in (1..).zip(&mut lanes) {
                     lane.take = Some(Take {
                         group,
                         lane: 0,
@@ -940,6 +1069,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
                 warnings.push(json!({"unlinked_stereo":row.name}));
             }
         }
+        audio.push(desk::Source::Audio(lanes));
     }
     let unlisted = doc
         .playlists
@@ -951,11 +1081,12 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     if !unlisted.is_empty() {
         warnings.push(json!({"playlists_without_tracks":unlisted}));
     }
+    let mut score = Vec::new();
     for (i, list) in doc.midi_playlists.iter().enumerate() {
-        session
-            .tracks
-            .push(midi(list, doc, i == 0, &mut warnings, &mut budget)?);
+        let track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
+        score.push(desk::Source::Midi(track));
     }
+    session.tracks = strips(doc, audio, score, &clock, &mut warnings, &mut budget)?;
     let steady = matches!(doc.tempos.as_slice(), [] | [Tempo { bpm: 120., .. }]);
     if doc.midi_playlists.is_empty() && !steady {
         // Keep the grid on the session tempo when there is no MIDI to carry it.
