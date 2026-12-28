@@ -14,8 +14,9 @@ defaults:
   run:
     shell: bash
 env:
-  # The one place to choose cargo features for the Windows package. Set it to
-  # "asio" to include ASIO, and add the SDK step where the windows job says so.
+  # The one place to choose cargo features for the Windows package. ASIO needs the
+  # asio feature in crates/app/Cargo.toml and scripts/asio-sdk.sh. Once both are
+  # there, set this to "asio".
   WINDOWS_FEATURES: ""
 jobs:
   version:
@@ -142,7 +143,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -t x86_64-pc-windows-msvc
-      # ASIO: fetch the SDK here, outside the repository, when WINDOWS_FEATURES has asio.
+      - name: Fetch the ASIO SDK, outside the repository
+        if: contains(env.WINDOWS_FEATURES, 'asio')
+        run: scripts/asio-sdk.sh "$RUNNER_TEMP/asio" >> "$GITHUB_ENV"
       - name: Install Inno Setup
         env:
           GH_TOKEN: ${{ github.token }}
@@ -167,9 +170,19 @@ jobs:
           path: target/dist/Bro-Tools-${{ env.VERSION }}-Windows-Setup.exe
           archive: false
           if-no-files-found: error
-      - name: Smoke test install, upgrade and uninstall
+      - name: Get software OpenGL for the window test, as this runner has no graphics driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/mesa" && cd "$RUNNER_TEMP/mesa"
+          gh release download 26.3.3 -R pal1000/mesa-dist-win -p mesa3d-26.3.3-release-msvc.7z
+          echo "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c *mesa3d-26.3.3-release-msvc.7z" | sha256sum -c
+          7z x mesa3d-26.3.3-release-msvc.7z x64
+      - name: Smoke test install, upgrade, window and uninstall
         shell: pwsh
-        run: packaging/windows/smoke.ps1 "target/dist/Bro-Tools-$env:VERSION-Windows-Setup.exe" $env:VERSION
+        run: >-
+          packaging/windows/smoke.ps1 "target/dist/Bro-Tools-$env:VERSION-Windows-Setup.exe"
+          $env:VERSION "$env:RUNNER_TEMP/mesa/x64"
 
   publish:
     if: github.event_name == 'push'
@@ -191,3 +204,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: scripts/publish-release.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" package
+
+  # Covers a publish job that died before it could clean up after itself.
+  discard:
+    if: always() && github.event_name == 'push' && contains(fromJSON('["failure", "cancelled"]'), needs.publish.result)
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Delete an unfinished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/discard-drafts.sh "$GITHUB_REF_NAME"
