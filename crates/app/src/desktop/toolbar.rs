@@ -399,7 +399,8 @@ impl Studio {
             );
         }
         let open = self.doc.is_some();
-        let playing = self.playback.is_some() && !self.paused;
+        let rolling = self.tape.live.is_some();
+        let playing = rolling || (self.playback.is_some() && !self.paused);
         let second = u64::from(doc.sample_rate.max(1));
         let mut act = None;
         for (left, name, art, help, action) in [
@@ -454,8 +455,11 @@ impl Studio {
         let place = at(o, 58., 197., 20., 31.);
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
-        if press.clicked() && playing {
-            act = Some(Action::Play);
+        if press.clicked() {
+            self.tape.ready = false;
+            if playing {
+                act = Some(Action::Play);
+            }
         }
         let place = at(o, 58., 232., 20., 31.);
         let art = match self.cycle.enabled {
@@ -474,14 +478,24 @@ impl Studio {
             act = Some(Action::Play);
         }
         let place = at(o, 58., 267., 20., 31.);
+        // Flashes until it records.
+        let flash = self.tape.ready && ui.input(|i| i.time).rem_euclid(1.) < 0.5;
+        if self.tape.ready {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        let lit = rolling || flash;
         let press = key(
             ui,
             place,
-            Key::new("Record", "Record a new take at the cursor"),
+            Key::new(
+                "Record",
+                "Record · Play then starts it · F12 or Ctrl+Space at once",
+            )
+            .lit(lit, RED),
         );
-        icons::mark(ui, place, "record", RED);
+        icons::mark(ui, place, "record", if lit { C::WHITE } else { RED });
         if press.clicked()
-            && let Err(e) = self.begin_take(None)
+            && let Err(e) = self.press_record()
         {
             self.status = format!("Error · {e}");
         }
