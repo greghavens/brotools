@@ -552,20 +552,30 @@ pub(super) fn relay(
     for placed in lanes {
         *users.entry(placed.list).or_default() += 1;
     }
-    let changed = lanes
-        .iter()
+    // Both sides of a stereo track are written, or neither.
+    let mut changed = BTreeMap::<_, Vec<Lane>>::new();
+    let mut barred = BTreeSet::new();
+    for (n, placed) in lanes.iter().enumerate() {
+        let old = find(&before.tracks, placed.origin);
+        let Some((old, new)) = old.zip(now.get(placed.origin)) else {
+            continue;
+        };
+        if old.clips == new.clips {
+            continue;
+        }
+        let pair = old.take.filter(|t| t.side != 0);
+        let unit = pair.map_or(Err(n), |t| Ok((t.group, t.lane)));
         // An edit to one track would show on every track that shares the list.
-        .filter(|placed| users[&placed.list] == 1)
-        .filter_map(|placed| {
-            let old = find(&before.tracks, placed.origin)?;
-            let new = now.get(placed.origin)?;
-            (old.clips != new.clips).then_some(Lane {
-                placed,
-                before: &old.clips,
-                now: &new.clips,
-            })
-        })
-        .collect::<Vec<_>>();
+        if users[&placed.list] > 1 {
+            barred.insert(unit);
+        }
+        changed.entry(unit).or_default().push(Lane {
+            placed,
+            before: &old.clips,
+            now: &new.clips,
+        });
+    }
+    changed.retain(|unit, _| !barred.contains(unit));
     if changed.is_empty() {
         return Ok(());
     }
@@ -611,9 +621,9 @@ pub(super) fn relay(
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))
     };
     let usual = (0..doc.playlists.len()).find_map(ticks).unwrap_or(false);
-    for lane in changed {
+    for unit in changed.into_values() {
         let mark = (book.clips.len(), book.fades.len());
-        let written = || -> Option<Vec<Node>> {
+        let mut write = |lane: &Lane| -> Option<Vec<Node>> {
             let events = lane.events(&mut book, &media)?;
             // Sessions without any fades may lack the list for them.
             if !fadeable && book.fades.len() > mark.1 {
@@ -643,18 +653,20 @@ pub(super) fn relay(
                 }
             };
             events.iter().map(make).collect()
-        }();
-        let Some(rows) = written else {
+        };
+        let Some(written) = unit.iter().map(&mut write).collect::<Option<Vec<_>>>() else {
             // Nothing refers to what this track added, so take it back.
             book.rewind(mark);
             continue;
         };
-        let table = tree.table(0x1054)?;
-        let mut lists = table.nodes().filter(|n| n.kind == 0x1052);
-        let list = lists.nth(lane.placed.list).ok_or("unknown list")?;
-        let named = number(&list.head(8)?[..4]) as usize;
-        let head = 4 + named;
-        list.refill(head, 0x1050, rows, true)?;
+        for (lane, rows) in unit.iter().zip(written) {
+            let table = tree.table(0x1054)?;
+            let mut lists = table.nodes().filter(|n| n.kind == 0x1052);
+            let list = lists.nth(lane.placed.list).ok_or("unknown list")?;
+            let named = number(&list.head(8)?[..4]) as usize;
+            let head = 4 + named;
+            list.refill(head, 0x1050, rows, true)?;
+        }
     }
     if !book.clips.is_empty() {
         tree.table(0x262a)?.refill(0, 0x2629, book.clips, false)?;
