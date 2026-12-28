@@ -1,0 +1,655 @@
+//! Turns stored mixer strips into engine tracks, auxiliaries and sends.
+use super::{
+    Clock, Position, Warnings,
+    document::{Document, PluginRef},
+    mixer::{Feed, Id, Kind, Lane, Mixer, PathRef, Slot, Strip},
+    settings, spend,
+};
+use brotools_engine::{
+    GainPoint, Pan, Result, Send, Track,
+    plugins::{Identity, Insert, spec},
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Faders bottom out here and mean silence.
+const SILENT: i32 = -1440;
+/// Center level of the pan law. The session's own setting is not located yet.
+const CENTER: f32 = -3.;
+/// Longest straight piece of a volume ramp, in tenths of a decibel.
+const RAMP: i32 = 10;
+
+/// The edits of one track, before its strip is applied.
+pub(super) enum Source {
+    /// One engine track per channel.
+    Audio(Vec<Track>),
+    Midi(Track),
+}
+
+/// Where a path leads.
+#[derive(Clone, Debug, PartialEq)]
+struct Target {
+    /// None is the stereo master.
+    bus: Option<String>,
+    /// The path only holds this side of the bus.
+    side: Option<usize>,
+}
+
+struct Names(BTreeSet<String>);
+impl Names {
+    fn claim(&mut self, wanted: &str) -> String {
+        let wanted = match wanted.trim() {
+            "" => "Bus",
+            name if name.eq_ignore_ascii_case("master") => "Master Fader",
+            name => name,
+        };
+        let mut name = wanted.to_owned();
+        let mut n = 2;
+        while !self.0.insert(name.clone()) {
+            name = format!("{wanted} {n}");
+            n += 1;
+        }
+        name
+    }
+}
+
+fn level(tenths: i32) -> f32 {
+    if tenths <= SILENT {
+        0.
+    } else {
+        10f32.powf(tenths as f32 / 200.).min(4.)
+    }
+}
+fn frame(at: Position, clock: &Clock) -> Result<u64> {
+    // Automation can start ahead of the session. Only its value matters there.
+    match at {
+        Position::Ticks(n) if clock.exact(n) < 0. => Ok(0),
+        at => clock.frame(at),
+    }
+}
+
+/// Volume and mute breakpoints as one absolute gain curve.
+fn curve(
+    volumes: &Lane,
+    mutes: &Lane,
+    clock: &Clock,
+    budget: &mut usize,
+) -> Result<Vec<GainPoint>> {
+    let mut line = Vec::<(u64, i32)>::new();
+    for &(at, v) in &volumes.points {
+        let at = frame(at, clock)?;
+        let Some(&(before, from)) = line.last() else {
+            line.push((at, v));
+            continue;
+        };
+        if at < before {
+            return Err("volume automation runs backwards".into());
+        }
+        if at == before {
+            // A jump. Keep the old value up to the sample ahead of it.
+            line.pop();
+            if at > 0 && line.last().is_none_or(|p| p.0 < at - 1) {
+                line.push((at - 1, from));
+            }
+            line.push((at, v));
+            continue;
+        }
+        // Ramps are straight in decibels and the engine's are straight in level.
+        let span = at - before;
+        let pieces = u64::from((v - from).unsigned_abs().div_ceil(RAMP.unsigned_abs())).min(span);
+        spend(budget, usize::try_from(pieces.max(1))?)?;
+        for n in 1..pieces {
+            let part = |whole: i64| whole * n as i64 / pieces as i64;
+            let place = before + (u128::from(span) * u128::from(n) / u128::from(pieces)) as u64;
+            line.push((place, from + part(i64::from(v - from)) as i32));
+        }
+        line.push((at, v));
+    }
+    let point = |frame, tenths, step| GainPoint {
+        frame,
+        gain: level(tenths),
+        step,
+    };
+    let value = |at: u64| {
+        let after = line.partition_point(|p| p.0 <= at);
+        match (after.checked_sub(1).map(|n| line[n]), line.get(after)) {
+            (Some((a, x)), Some(&(b, y))) => {
+                let part = (at - a) as f32 / (b - a) as f32;
+                level(x) + (level(y) - level(x)) * part
+            }
+            (Some((_, x)), None) => level(x),
+            (None, Some(&(_, y))) => level(y),
+            (None, None) => 1.,
+        }
+    };
+    let mut gates = Vec::<(u64, bool)>::new();
+    for &(at, v) in &mutes.points {
+        let at = frame(at, clock)?;
+        while gates.last().is_some_and(|g| g.0 >= at) {
+            gates.pop();
+        }
+        if gates.last().is_none_or(|g| g.1 != (v != 0)) {
+            gates.push((at, v != 0));
+        }
+    }
+    if gates.is_empty() {
+        gates.push((0, false));
+    }
+    // The first value also covers everything ahead of it.
+    gates[0].0 = 0;
+    let mut out = Vec::<GainPoint>::new();
+    for (n, &(from, muted)) in gates.iter().enumerate() {
+        let until = gates.get(n + 1).map_or(u64::MAX, |g| g.0);
+        if muted {
+            out.push(point(from, SILENT, true));
+            continue;
+        }
+        spend(budget, 2)?;
+        let start = GainPoint {
+            frame: from,
+            gain: value(from),
+            step: false,
+        };
+        out.push(start);
+        let first = line.partition_point(|p| p.0 <= from);
+        let last = line.partition_point(|p| p.0 < until).max(first);
+        out.extend(line[first..last].iter().map(|&(at, v)| point(at, v, false)));
+        if until != u64::MAX && out.last().is_some_and(|p| p.frame < until - 1) {
+            out.push(GainPoint {
+                frame: until - 1,
+                gain: value(until - 1),
+                step: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn pan(feed: &Feed) -> Option<Pan> {
+    let place = |at: i32| at.clamp(-100, 100) as f32 / 100.;
+    Some(Pan {
+        left: place(feed.left?),
+        right: feed.right.map(place),
+        center: CENTER,
+    })
+}
+
+struct Desk<'a> {
+    mixer: &'a Mixer,
+    plugins: &'a [PluginRef],
+    /// Bus name of each auxiliary with an input, in mixer order.
+    readers: Vec<(Id, String)>,
+    /// Bus name of each master fader by the path it controls.
+    masters: Vec<(Id, String)>,
+    /// Buses that only feed key inputs.
+    keys: Vec<(Id, String)>,
+    /// Buses that carry sends straight to an output.
+    direct: Vec<(Id, String)>,
+    names: Names,
+    /// Muted bus for strips that lead nowhere.
+    sink: Option<String>,
+    outputs: BTreeSet<String>,
+    /// Plug-ins without a counterpart, and unread controls of the others.
+    missing: BTreeMap<String, u64>,
+    unread: BTreeMap<String, (u64, BTreeSet<String>)>,
+}
+impl Desk<'_> {
+    fn channels(&self, id: &Id) -> &[u16] {
+        self.mixer.paths.get(id).map_or(&[], |p| &p.channels)
+    }
+    fn meet(&self, a: &Id, b: &Id) -> bool {
+        let other = self.channels(b);
+        a == b || self.channels(a).iter().any(|c| other.contains(c))
+    }
+    /// Sub-paths carry channels of the output they belong to.
+    fn hardware(&self, id: &Id) -> bool {
+        let mut real = self.mixer.paths.iter().filter(|(_, p)| p.hardware);
+        real.any(|(other, _)| self.meet(id, other))
+    }
+    /// Everything that hears this path. A master fader comes first.
+    fn follow(&mut self, path: &PathRef, past_master: bool) -> Vec<Target> {
+        let side = |desk: &Self, bus: &Id| match (desk.channels(&path.id), desk.channels(bus)) {
+            ([one], [left, right, ..]) if left != right => {
+                [left, right].iter().position(|c| *c == one)
+            }
+            _ => None,
+        };
+        if !past_master
+            && let Some((bus, name)) = self.masters.iter().find(|m| self.meet(&m.0, &path.id))
+        {
+            return vec![Target {
+                bus: Some(name.clone()),
+                side: side(self, bus),
+            }];
+        }
+        let mut out = Vec::new();
+        for (bus, name) in self.readers.iter().chain(&self.keys) {
+            if self.meet(bus, &path.id) {
+                out.push(Target {
+                    bus: Some(name.clone()),
+                    side: side(self, bus),
+                });
+            }
+        }
+        if self.hardware(&path.id) {
+            self.outputs.insert(path.name.clone());
+            // A mono output has no place in the stereo master of its own.
+            out.push(Target {
+                bus: None,
+                side: None,
+            });
+        }
+        out
+    }
+    fn all(&mut self, paths: &[PathRef], past_master: bool) -> Vec<Target> {
+        let mut out = Vec::new();
+        for path in paths {
+            for target in self.follow(path, past_master) {
+                if !out.contains(&target) {
+                    out.push(target);
+                }
+            }
+        }
+        out
+    }
+    fn sink(&mut self) -> String {
+        if self.sink.is_none() {
+            self.sink = Some(self.names.claim("No output"));
+        }
+        self.sink.clone().unwrap_or_default()
+    }
+
+    fn rack(&mut self, strip: &Strip, warnings: &mut Warnings) -> Result<Vec<Insert>> {
+        let mut out = Vec::new();
+        let (mut moving, mut inactive) = (0u64, 0u64);
+        for slot in &strip.inserts {
+            let row = self
+                .plugins
+                .get(slot.plugin)
+                .ok_or("insert references an unknown plug-in")?;
+            let mut insert = Insert::standing_in(Identity {
+                name: row.name.clone(),
+                manufacturer: row.manufacturer.clone(),
+                product: row.product.clone(),
+                variant: row.variant.clone(),
+                bundle: row.bundle.clone(),
+            });
+            self.settings(slot, &row.name, &mut insert);
+            insert.bypass = !slot.active || slot.control("MasterBypassID").is_some_and(|v| v != 0);
+            inactive += u64::from(!slot.active);
+            moving += slot.controls.values().filter(|l| l.moves()).count() as u64;
+            out.push(insert);
+        }
+        if inactive > 0 {
+            warnings.push(json!({"track":strip.name,"inactive_inserts":inactive}));
+        }
+        if moving > 0 {
+            warnings.push(json!({"track":strip.name,"plugin_automation":moving}));
+        }
+        Ok(out)
+    }
+    fn settings(&mut self, slot: &Slot, name: &str, insert: &mut Insert) {
+        insert.original_state = Some(slot.state.iter().map(|b| format!("{b:02x}")).collect());
+        let Some(known) = spec(&insert.plugin) else {
+            *self.missing.entry(name.into()).or_default() += 1;
+            return;
+        };
+        let unread = settings::apply(slot, insert);
+        if !unread.is_empty() {
+            let (count, controls) = self.unread.entry(name.into()).or_default();
+            *count += 1;
+            controls.extend(unread);
+        }
+        if known.keyed
+            && let Some(path) = &slot.key
+        {
+            let mut heard = self.readers.iter().chain(&self.keys);
+            let found = heard.find(|(bus, _)| self.meet(bus, &path.id));
+            insert.key = found.map(|(_, name)| name.clone());
+        }
+    }
+
+    /// Sends need a bus. Give one that reaches an output a bus of its own.
+    fn direct(&mut self, path: &PathRef) -> String {
+        if let Some((_, name)) = self.direct.iter().find(|d| d.0 == path.id) {
+            return name.clone();
+        }
+        let name = self.names.claim(&path.name);
+        self.direct.push((path.id, name.clone()));
+        name
+    }
+
+    /// Fader, pan, outputs and sends. Inserts are left to the caller.
+    fn fill(
+        &mut self,
+        track: &mut Track,
+        strip: &Strip,
+        clock: &Clock,
+        warnings: &mut Warnings,
+        budget: &mut usize,
+    ) -> Result<()> {
+        let main = strip.main.as_ref().ok_or("strip has no main output")?;
+        track.balance = 0.;
+        track.pan = pan(main);
+        track.mute = !strip.active || (main.mute && !main.mutes.moves());
+        if main.volumes.moves() || main.mutes.moves() {
+            let still = Lane::default();
+            let mutes = if main.mutes.moves() {
+                &main.mutes
+            } else {
+                &still
+            };
+            track.gain = 1.;
+            track.gain_points = curve(&main.volumes, mutes, clock, budget)?.into();
+        } else {
+            track.gain = level(main.volume);
+        }
+        // Only the output of a strip can be the master itself.
+        let mut targets = self.all(&main.to, strip.kind == Kind::Master);
+        targets.sort_by_key(|t| (t.bus.is_some(), t.side.is_some()));
+        let own = track.pan;
+        let mut moved = false;
+        if targets.is_empty() {
+            track.routing.output = Some(self.sink());
+        } else {
+            let first = targets.remove(0);
+            if let Some(side) = first.side {
+                track.pan = one_side(side, own);
+                moved = true;
+            }
+            track.routing.output = first.bus;
+        }
+        for target in targets {
+            let Some(bus) = target.bus else { continue };
+            track.routing.sends.push(Send {
+                bus,
+                gain: 1.,
+                pre_fader: false,
+                pan: match target.side {
+                    Some(side) => one_side(side, own),
+                    None => own.filter(|_| moved),
+                },
+            });
+        }
+        let mut silent = Vec::new();
+        let mut moving = 0u64;
+        for feed in &strip.sends {
+            moving += u64::from(feed.volumes.moves() || feed.mutes.moves() || feed.pan_moves);
+            let place = if feed.follows { own } else { pan(feed) };
+            let mut reached = false;
+            for path in &feed.to {
+                for target in self.follow(path, false) {
+                    reached = true;
+                    let bus = match target.bus {
+                        Some(bus) => bus,
+                        None => self.direct(path),
+                    };
+                    let along = feed.follows && feed.post && !moved;
+                    track.routing.sends.push(Send {
+                        bus,
+                        gain: if feed.mute { 0. } else { level(feed.volume) },
+                        pre_fader: !feed.post,
+                        pan: match target.side {
+                            Some(side) => one_side(side, place),
+                            None => place.filter(|_| !along),
+                        },
+                    });
+                }
+            }
+            if !reached {
+                silent.extend(feed.to.iter().map(|p| p.name.clone()));
+            }
+            if feed.mute {
+                warnings.push(json!({"track":strip.name,"muted_send":feed.volume}));
+            }
+        }
+        if !silent.is_empty() {
+            warnings.push(json!({"track":strip.name,"sends_without_listener":silent}));
+        }
+        if moving > 0 {
+            warnings.push(json!({"track":strip.name,"send_automation":moving}));
+        }
+        if main.pan_moves {
+            warnings.push(json!({"track":strip.name,"pan_automation":1}));
+        }
+        Ok(())
+    }
+}
+/// Both sides of a strip into one side of a bus, at full level.
+fn one_side(side: usize, from: Option<Pan>) -> Option<Pan> {
+    let at = if side == 0 { -1. } else { 1. };
+    Some(Pan {
+        left: at,
+        right: from.is_none_or(|p| p.right.is_some()).then_some(at),
+        center: CENTER,
+    })
+}
+
+/// The mixer rows have to list the same tracks as the edits, in the same order.
+pub(super) fn matches(mixer: &Mixer, doc: &Document) -> bool {
+    let named = |kind: Kind| {
+        let strips = mixer.strips.iter().filter(move |s| s.kind == kind);
+        strips.map(|s| s.name.as_str())
+    };
+    let audio = named(Kind::Audio).count();
+    let midi = named(Kind::Instrument).count();
+    audio <= doc.tracks.len()
+        && midi <= doc.midi_playlists.len()
+        && named(Kind::Audio).eq(doc.tracks[..audio].iter().map(|t| t.name.as_str()))
+        && named(Kind::Instrument).eq(doc.midi_playlists[..midi].iter().map(|p| p.name.as_str()))
+}
+
+/// Builds the session's tracks in mixer order. `taken` lists names in use elsewhere.
+pub(super) fn build(
+    mixer: &Mixer,
+    plugins: &[PluginRef],
+    sources: &[Source],
+    taken: BTreeSet<String>,
+    clock: &Clock,
+    warnings: &mut Warnings,
+    budget: &mut usize,
+) -> Result<Vec<Track>> {
+    let mut names = Names(taken);
+    for source in sources {
+        let tracks = match source {
+            Source::Audio(lanes) => lanes.as_slice(),
+            Source::Midi(track) => std::slice::from_ref(track),
+        };
+        names.0.extend(tracks.iter().map(|t| t.name.clone()));
+    }
+    let mut desk = Desk {
+        mixer,
+        plugins,
+        readers: vec![],
+        masters: vec![],
+        keys: vec![],
+        direct: vec![],
+        names,
+        sink: None,
+        outputs: BTreeSet::new(),
+        missing: BTreeMap::new(),
+        unread: BTreeMap::new(),
+    };
+    // Buses need their names before anything can point at them.
+    let mut sources = sources.iter();
+    let mut rows = Vec::new();
+    for strip in &mixer.strips {
+        let source = match strip.kind {
+            Kind::Folder | Kind::Vca => continue,
+            Kind::Audio | Kind::Instrument => {
+                Some(sources.next().ok_or("mixer lists an unknown track")?)
+            }
+            Kind::Auxiliary | Kind::Master => None,
+        };
+        let bus = match source {
+            Some(Source::Midi(_)) => None,
+            Some(Source::Audio(lanes)) if lanes.len() == 1 => None,
+            _ => Some(desk.names.claim(&strip.name)),
+        };
+        if let (Some(name), true) = (&bus, strip.active) {
+            if strip.kind == Kind::Auxiliary
+                && let Some(input) = strip.input
+            {
+                desk.readers.push((input, name.clone()));
+            }
+            if strip.kind == Kind::Master {
+                let paths = strip.main.iter().flat_map(|m| &m.to);
+                desk.masters.extend(paths.map(|p| (p.id, name.clone())));
+            }
+        }
+        rows.push((strip, source, bus));
+    }
+    for slot in mixer.strips.iter().flat_map(|s| &s.inserts) {
+        if let Some(path) = &slot.key
+            && !desk
+                .readers
+                .iter()
+                .chain(&desk.keys)
+                .any(|b| desk.meet(&b.0, &path.id))
+        {
+            let name = desk.names.claim(&path.name);
+            desk.keys.push((path.id, name));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (strip, source, bus) in rows {
+        let mut track = match source {
+            Some(Source::Midi(track)) => track.clone(),
+            Some(Source::Audio(lanes)) if lanes.len() == 1 => lanes[0].clone(),
+            _ => Track::auxiliary(bus.clone().unwrap_or_default()),
+        };
+        let inserts = desk.rack(strip, warnings)?;
+        desk.fill(&mut track, strip, clock, warnings, budget)?;
+        let moved = track.gain != 1. || track.mute || !track.gain_points.is_empty();
+        if strip.kind == Kind::Master && !inserts.is_empty() && moved {
+            // Master fader inserts sit behind the fader, ours ahead of it.
+            let mut rack = Track::auxiliary(desk.names.claim(&format!("{} inserts", track.name)));
+            rack.inserts = inserts;
+            rack.routing.output = track.routing.output.replace(rack.name.clone());
+            rack.routing.sends = std::mem::take(&mut track.routing.sends);
+            out.extend([track, rack]);
+            continue;
+        }
+        track.inserts = inserts;
+        out.push(track);
+        if let (Some(bus), Some(Source::Audio(lanes))) = (bus, source) {
+            out.extend(lanes.iter().cloned().map(|mut lane| {
+                lane.routing.output = Some(bus.clone());
+                lane
+            }));
+        }
+    }
+    for (_, name) in std::mem::take(&mut desk.keys) {
+        let mut bus = Track::auxiliary(name);
+        bus.routing.output = Some(desk.sink());
+        out.push(bus);
+    }
+    for (_, name) in std::mem::take(&mut desk.direct) {
+        out.push(Track::auxiliary(name));
+    }
+    if let Some(name) = desk.sink.take() {
+        let mut sink = Track::auxiliary(name);
+        sink.mute = true;
+        out.push(sink);
+    }
+    untangle(&mut out, warnings);
+    desk.report(warnings);
+    Ok(out)
+}
+
+/// The engine runs strips in order, so a loop through buses has to open somewhere.
+fn untangle(tracks: &mut [Track], warnings: &mut Warnings) {
+    loop {
+        let mut open = (0..tracks.len()).collect::<BTreeSet<_>>();
+        let index = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect::<BTreeMap<_, _>>();
+        loop {
+            // Drop every strip that nothing left in the set feeds.
+            let mut fed = BTreeSet::new();
+            for &i in &open {
+                let route = &tracks[i].routing;
+                let buses = route
+                    .output
+                    .iter()
+                    .chain(route.sends.iter().map(|s| &s.bus));
+                fed.extend(buses.filter_map(|b| index.get(b).copied()));
+            }
+            for &i in &open {
+                let mut keys = tracks[i].inserts.iter().filter_map(|p| p.key.as_ref());
+                if keys.any(|k| index.get(k).is_some_and(|k| open.contains(k))) {
+                    fed.insert(i);
+                }
+            }
+            let before = open.len();
+            open.retain(|i| fed.contains(i));
+            if open.len() == before {
+                break;
+            }
+        }
+        if open.is_empty() {
+            return;
+        }
+        let looped = |bus: &String| index.get(bus).is_some_and(|i| open.contains(i));
+        for &i in &open {
+            let track = &mut tracks[i];
+            if let Some(n) = track.routing.sends.iter().position(|s| looped(&s.bus)) {
+                let send = track.routing.sends.remove(n);
+                warnings.push(json!({"track":track.name,"feedback_send":send.bus}));
+                break;
+            }
+            let mut keyed = track.inserts.iter_mut().filter(|p| p.key.is_some());
+            if let Some(insert) = keyed.find(|p| p.key.as_ref().is_some_and(looped)) {
+                let key = insert.key.take();
+                warnings.push(json!({"track":track.name,"feedback_key":key}));
+                break;
+            }
+            if track.routing.output.as_ref().is_some_and(looped) {
+                // Silence is safer than sending a loop to the speakers.
+                let bus = track.routing.output.take();
+                track.mute = true;
+                warnings.push(json!({"track":track.name,"feedback_output":bus}));
+                break;
+            }
+        }
+    }
+}
+
+impl Desk<'_> {
+    fn report(&self, warnings: &mut Warnings) {
+        for (name, count) in &self.missing {
+            warnings.push(json!({"plugin_without_counterpart":name,"inserts":count}));
+        }
+        for (name, (count, controls)) in &self.unread {
+            warnings.push(json!({"plugin_controls":name,"inserts":count,"controls":controls}));
+        }
+        let wide = |p: &super::mixer::Path| p.hardware && p.channels.len() > 2;
+        if self.outputs.len() > 1 || self.mixer.paths.values().any(wide) {
+            warnings.push(json!({"outputs_in_stereo":self.outputs}));
+        }
+        let strips = |test: &dyn Fn(&Strip) -> bool| {
+            let found = self.mixer.strips.iter().filter(|s| test(s));
+            found.map(|s| s.name.clone()).collect::<Vec<_>>()
+        };
+        let inactive = strips(&|s| !s.active);
+        if !inactive.is_empty() {
+            warnings.push(json!({"inactive_tracks":inactive}));
+        }
+        // Extra outputs of an instrument plug-in are not paths of the mixer.
+        let foreign = strips(&|s| {
+            s.input
+                .is_some_and(|id| !self.mixer.paths.contains_key(&id))
+        });
+        if !foreign.is_empty() {
+            warnings.push(json!({"inputs_from_plugins":foreign}));
+        }
+        let vcas = strips(&|s| s.kind == Kind::Vca);
+        let moving = |s: &Strip| s.main.as_ref().is_some_and(|m| m.volumes.moves());
+        if !vcas.is_empty() && self.mixer.strips.iter().any(moving) {
+            warnings.push(json!({"vca_automation":vcas}));
+        }
+    }
+}
