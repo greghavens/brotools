@@ -964,6 +964,66 @@ fn groups_cut_differently_heal_in_order() -> Result<()> {
     Ok(())
 }
 #[test]
+fn groups_cut_apart_on_each_track_heal() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 200)])?;
+    let (all, pair) = (b.doc.linked([0, 2]), b.pair());
+    let mono = BTreeSet::from([2]);
+    b.doc.tracks[2].clips = vec![clip("M.wav", 0, 0, 200)];
+    b.doc.group_clips(&all, 0..200, None)?;
+    let first = b.doc.clone();
+    // The left parts end in different places.
+    b.doc.separate_range(&pair, 100..200)?;
+    b.doc.separate_range(&mono, 150..200)?;
+    let cut = b.doc.clone();
+    assert!(b.doc.heal_separation(&mono, 0..200).is_err());
+    assert_eq!(b.doc, cut);
+    b.doc.heal_separation(&all, 0..200)?;
+    assert_eq!(b.doc, first);
+
+    // The outer seam would swallow part of the other track.
+    b.doc.separate_range(&all, 100..200)?;
+    b.doc.separate_range(&mono, 50..100)?;
+    let cut = b.doc.clone();
+    assert!(b.doc.heal_separation(&mono, 90..110).is_err());
+    assert_eq!(b.doc, cut);
+    b.doc.heal_separation(&mono, 40..60)?;
+    b.doc.heal_separation(&mono, 90..110)?;
+    b.doc.heal_separation(&pair, 90..110)?;
+    assert_eq!(b.doc, first);
+
+    // A cut in silence leaves no seam of its own.
+    b.doc.tracks[2].clips[0].frames = 80;
+    b.doc.separate_range(&all, 100..200)?;
+    b.doc.separate_range(&mono, 40..50)?;
+    b.doc.heal_separation(&all, 0..200)?;
+    assert_eq!(b.doc.whole_clips(&at(&[0]))?.len(), 3);
+    assert_eq!(b.doc.tracks[2].clips[0].span(), 0..200);
+
+    // A part that has moved is left out.
+    b.doc.separate_range(&all, 100..200)?;
+    b.doc.separate_range(&all, 50..100)?;
+    b.doc.nudge_clips(&at(&[2]), -70)?;
+    b.doc.heal_separation(&all, 0..100)?;
+    assert_eq!(b.doc.whole_clips(&at(&[0]))?.len(), 3);
+    assert_eq!(b.doc.tracks[0].clips[0].span(), 0..100);
+    Ok(())
+}
+#[test]
+fn cuts_reach_a_group_inside_others() -> Result<()> {
+    let mut b = bench(48_000, &[(0, 0, 200)])?;
+    let all = b.doc.linked([0, 2]);
+    b.doc.tracks[2].clips = vec![clip("M.wav", 0, 0, 200)];
+    b.doc.group_clips(&all, 0..200, None)?;
+    b.doc.group_clips(&BTreeSet::from([2]), 0..200, None)?;
+    b.doc.separate_clips(&at(&[0]), 100)?;
+    assert_eq!(b.doc.tracks[2].clips.len(), 2);
+    b.doc.ungroup_clips(&Clips::from([(2, 0), (2, 1)]), false)?;
+    for c in [0, 1] {
+        assert_eq!(b.doc.whole_clips(&at(&[c]))?.len(), 3);
+    }
+    Ok(())
+}
+#[test]
 fn cuts_in_silence_part_groups_on_every_track() -> Result<()> {
     let mut b = bench(48_000, &[(0, 0, 80), (120, 500, 80)])?;
     let all = b.doc.linked([0, 2]);
@@ -1025,6 +1085,37 @@ fn groups_on_several_tracks_stay_whole() -> Result<()> {
         }
     }
     assert!(done.iter().all(|&n| n > 20), "{done:?}");
+    Ok(())
+}
+#[test]
+fn healing_everything_undoes_any_cuts() -> Result<()> {
+    let mut healed = 0;
+    for seed in 1..=300 {
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed));
+        let mut b = bench(48_000, &[(100, 0, 1_000)])?;
+        b.doc.tracks[2].clips = vec![clip("M.wav", 100, 0, 1_000)];
+        let all = b.doc.linked([0, 2]);
+        let picks = [all.clone(), BTreeSet::from([0]), BTreeSet::from([2])];
+        for _ in 0..1 + dice.roll(2) {
+            b.doc.group_clips(&all, 100..1_100, None)?;
+        }
+        let first = b.doc.clone();
+        for _ in 0..10 {
+            let from = 90 + 10 * dice.roll(100);
+            let range = from..from + 10 * (1 + dice.roll(20));
+            let some = &picks[dice.roll(3) as usize];
+            if dice.roll(3) > 0 {
+                b.doc.separate_range(some, range)?;
+            } else {
+                healed += usize::from(b.doc.heal_separation(some, range).is_ok());
+            }
+        }
+        if b.doc != first {
+            b.doc.heal_separation(&all, 0..2_000)?;
+        }
+        assert_eq!(b.doc, first, "seed {seed}");
+    }
+    assert!(healed > 100, "{healed}");
     Ok(())
 }
 #[test]
