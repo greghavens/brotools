@@ -287,36 +287,30 @@ pub(crate) struct Grip {
     at: Option<f32>,
     /// The sensor feels nothing, and at this time the hold is over.
     ends: Option<Duration>,
-    /// A position from the time without contact. It counts if the hand turns
-    /// out to be there still.
-    gap: Option<f32>,
     /// Where the motor has to stay, still to be sent.
     stay: Option<f32>,
     /// Last use, to show the value for a while.
     used: Option<Duration>,
 }
 impl Grip {
-    /// Answers whether to report the touch, and a position that the hand has
-    /// moved it to meanwhile.
-    pub fn touch(&mut self, down: bool, calm: Duration, now: Duration) -> (bool, Option<f32>) {
+    /// Answers whether to report the touch.
+    pub fn touch(&mut self, down: bool, calm: Duration, now: Duration) -> bool {
         self.used = Some(now);
         if down {
             (self.stay, self.ends) = (None, None);
-            let gap = self.gap.take();
-            self.at = gap.or(self.at);
-            return (!std::mem::replace(&mut self.held, true), gap);
+            return !std::mem::replace(&mut self.held, true);
         }
         if self.held && self.ends.is_none() {
             self.ends = Some(now + calm);
             self.stay = self.at;
         }
-        (!self.held, None)
+        !self.held
     }
-    /// Answers whether to report the position.
+    /// Answers whether to report the position. Without contact it may be the
+    /// motor's, even if the hand is back in a moment.
     pub fn moved(&mut self, at: f32, now: Duration) -> bool {
         self.used = Some(now);
         if self.ends.is_some() {
-            self.gap = Some(at);
             return false;
         }
         self.at = self.held.then_some(at);
@@ -345,7 +339,7 @@ impl Grip {
         if over {
             (self.held, self.ends) = (false, None);
             // From here on the session says where it stands.
-            (self.at, self.gap, self.stay) = (None, None, None);
+            (self.at, self.stay) = (None, None);
         }
         over
     }
