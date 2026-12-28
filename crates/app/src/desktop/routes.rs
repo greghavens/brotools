@@ -1,6 +1,6 @@
 //! Staged stereo routing edits commit as a single undo step.
 use super::*;
-use brotools_engine::{Send as BusSend, Track};
+use brotools_engine::{Pan, Send as BusSend, Track};
 
 pub(super) struct Editor {
     draft: Session,
@@ -152,6 +152,12 @@ impl Editor {
                     }
                 });
                 let mut drop_send = None;
+                // A send starts where its track sits.
+                let place = t.pan.unwrap_or(Pan {
+                    left: -1.,
+                    right: Some(1.),
+                    center: -3.,
+                });
                 for (index, send) in t.routing.sends.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_space(38.);
@@ -171,6 +177,17 @@ impl Editor {
                                 .clamping(egui::SliderClamping::Edits),
                         );
                         ui.checkbox(&mut send.pre_fader, "Pre");
+                        let mut own = send.pan.is_some();
+                        if ui
+                            .checkbox(&mut own, "Own pan")
+                            .on_hover_text("Off follows the track after the fader")
+                            .changed()
+                        {
+                            send.pan = own.then_some(place);
+                        }
+                        if let Some(pan) = &mut send.pan {
+                            pan_dials(ui, pan);
+                        }
                         if ui.button("Remove").clicked() {
                             drop_send = Some(index);
                         }
