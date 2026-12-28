@@ -1,4 +1,4 @@
-"""Read-only consolidation check for a private Brotools unity project."""
+"""Read-only consolidation check for a private Bro Tools unity project."""
 import argparse
 import hashlib
 import json
