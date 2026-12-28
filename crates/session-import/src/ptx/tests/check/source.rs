@@ -121,8 +121,10 @@ impl Source {
             return raw as f64;
         }
         let tick = (raw & !MUSICAL) as i64 - ORIGIN;
-        let past = self.tempo.iter().rposition(|t| t.0 <= tick).unwrap_or(0);
-        let (from, seconds, quarter) = self.tempo[past];
+        let past = self.tempo.iter().rfind(|t| t.0 <= tick);
+        // Without a tempo a session runs at 120 beats per minute.
+        let first = self.tempo.first().copied().unwrap_or((0, 0., 0.5));
+        let (from, seconds, quarter) = past.copied().unwrap_or(first);
         (seconds + (tick - from) as f64 / QUARTER * quarter) * f64::from(self.rate)
     }
     pub fn recordings(&self) -> Vec<String> {
