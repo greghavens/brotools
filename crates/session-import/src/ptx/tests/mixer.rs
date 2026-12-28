@@ -237,6 +237,8 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
                 plugin("Compressor/Limiter Dyn 3", b"Digidn3cmono"),
                 plugin("Mystery", b"Abcdmystmono"),
                 plugin("Black Op Distortion", b"DigiBkOpmono"),
+                plugin("De-Esser Dyn 3", b"Digidn3dmono"),
+                plugin("Pro Compressor", b"AVIDPrCmmono"),
             ],
         ),
         block(0x2519, 1, &names),
@@ -632,6 +634,108 @@ fn altered_keys_and_processors_are_noticed() {
         ("/tracks/1/inserts/0/plugin", json!("gate")),
         ("/tracks/1/inserts/1/plugin", json!("")),
         ("/tracks/1/inserts/1/params", json!({})),
+    ];
+    all_noticed(&raw, dir.path(), &altered);
+}
+#[test]
+fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
+    let feed = Feed {
+        volume: -60,
+        volumes: &[(0, -60)],
+        pans: &[50],
+        ..PLAIN_FEED
+    };
+    let strips = sources(vec![feed], vec![PLAIN_FEED]);
+    let (raw, dir) = converted(tables(&strips), check::matches);
+    let project = dir.path().join("Song.brotools");
+    let save = |now: &Session| super::super::save(&raw, dir.path(), true, &project, now).unwrap();
+    let song = dir.path().join("Song.ptx");
+    let (mut now, _) = super::super::open(&song, dir.path(), true, &project).unwrap();
+    // Without edits not a byte changes.
+    assert_eq!(save(&now), (raw.clone(), vec![]));
+
+    let place = |doc: &Session, name: &str| {
+        let mut found = doc.tracks.iter();
+        found.position(|t| t.name == name).unwrap()
+    };
+    let (mono, wide, keys) = (
+        place(&now, "Mono"),
+        place(&now, "Wide"),
+        place(&now, "Keys"),
+    );
+    now.tracks[mono].gain = 0.25;
+    now.tracks[mono].pan.as_mut().unwrap().left = -0.3;
+    now.tracks[wide].mute = true;
+    now.tracks[wide].pan.as_mut().unwrap().right = Some(0.2);
+    now.tracks[keys].gain = 0.;
+    let (saved, lost) = save(&now);
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!(saved.len(), raw.len(), "only values changed");
+    // The separate reading agrees with what a fresh conversion makes of it.
+    fs::write(&song, &saved).unwrap();
+    let out = dir.path().join("Again");
+    convert(&song, dir.path(), &out).unwrap();
+    check::matches(&saved, &out, dir.path());
+    let again = Session::load(&out.join("Session.brotools")).unwrap();
+    // The nearest tenth of a decibel.
+    near(again.tracks[mono].gain, 0.2512);
+    near(again.tracks[mono].pan.unwrap().left, -0.3);
+    assert!(again.tracks[wide].mute);
+    assert_eq!(again.tracks[keys].gain, 0.);
+
+    // Whatever has no record yet is named, never dropped in silence.
+    now.tracks[mono].clips.pop();
+    now.tracks[keys].name = "Piano".into();
+    let (_, lost) = save(&now);
+    assert_eq!(lost, ["Mono: clips", "Piano: name", "Piano: fader"]);
+}
+#[test]
+fn a_send_keeps_the_moves_its_track_cannot_carry() {
+    let sweep: &[(u64, i32)] = &[(0, -100), (2, 100), (2, 0), (50_000, 100)];
+    let hall = Feed {
+        to: ("Hall", 103),
+        pans: &[0],
+        follows: true,
+        ..PLAIN_FEED
+    };
+    for main in [("Band.L", 102), ("Nowhere", 104)] {
+        let mono = Feed {
+            to: main,
+            pans: &[-100],
+            drift: sweep,
+            ..PLAIN_FEED
+        };
+        let [mono, wide, keys] = sources(vec![mono, hall.clone()], vec![PLAIN_FEED]);
+        let band = aux("Band", ("Band", 101), vec![PLAIN_FEED]);
+        let hall = aux("Hall", ("Hall", 103), vec![PLAIN_FEED]);
+        let (raw, dir) = converted(tables(&[mono, wide, band, hall, keys]), check::matches);
+        if main.0 == "Band.L" {
+            let altered = [("/tracks/0/routing/sends/0/pan_points", json!([]))];
+            all_noticed(&raw, dir.path(), &altered);
+        }
+    }
+}
+#[test]
+fn a_short_trigger_is_followed_to_the_detector() {
+    let trigger = Feed {
+        to: ("Trigger", 105),
+        pans: &[],
+        mutes: &[(0, 1), (100, 0), (200, 1)],
+        ..PLAIN_FEED
+    };
+    let [mono, mut wide, keys] = sources(vec![PLAIN_FEED, trigger], vec![PLAIN_FEED]);
+    // The third processor detects on its own, whatever it is wired to.
+    wide.inserts = vec![
+        insert(0, Some(("Trigger", 105)), &[]),
+        insert(0, None, &[]),
+        insert(3, Some(("Trigger", 105)), &[]),
+    ];
+    let (raw, dir) = converted(tables(&[mono, wide, keys]), check::matches);
+    let altered = [
+        ("/tracks/0/routing/sends", json!([])),
+        ("/tracks/0/routing/sends/0/gain", json!(0.)),
+        ("/tracks/1/inserts/1/key", json!("Trigger key")),
+        ("/tracks/1/inserts/2/key", json!("Trigger key")),
     ];
     all_noticed(&raw, dir.path(), &altered);
 }
