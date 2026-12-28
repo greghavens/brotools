@@ -96,6 +96,8 @@ pub(super) enum Ask {
     Take(fn(usize) -> Action),
     Mix(Box<Track>),
     Solo(solo::Press),
+    Arm(arm::Press),
+    Source(arm::Choice),
     MuteAll(bool),
     Wire(mix::Wire),
     Rack(usize),
@@ -110,6 +112,7 @@ pub(super) struct Look<'a> {
     pub show: &'a Show,
     pub solo: bool,
     pub safe: bool,
+    pub arm: arm::Lamp,
     pub picked: bool,
     pub color: C,
     pub buses: &'a [String],
@@ -118,7 +121,13 @@ pub(super) struct Look<'a> {
 }
 
 /// A pop-up field with small text and a triangle.
-fn field(ui: &mut egui::Ui, at: Rect, id: &str, value: &str, lit: bool) -> egui::Response {
+pub(super) fn field(
+    ui: &mut egui::Ui,
+    at: Rect,
+    id: &str,
+    value: &str,
+    lit: bool,
+) -> egui::Response {
     let press = ui.interact(at, ui.id().with(id), egui::Sense::click());
     press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, id));
     let face = if press.hovered() { FACE_OVER } else { FACE };
@@ -231,7 +240,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         true => [none, none, button(0.), button(1.)],
         false => [0., 1., 2., 3.].map(button),
     };
-    ask = switches(ui, places, track, (look.solo, look.safe)).or(ask);
+    ask = switches(ui, places, track, (look.solo, look.safe), look.arm).or(ask);
     if high >= 60. {
         let (name, other) = match track.midi {
             Some(_) => ("notes", Some("MIDI Editor")),
@@ -298,7 +307,9 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     }
     if look.show.io {
         if slots > 0 {
-            source(ui, at(4., x + 3., 17., 79.), track);
+            let place = at(4., x + 3., 17., 79.);
+            let choice = arm::source(ui, place, track, look.arm.width);
+            ask = choice.map(Ask::Source).or(ask);
         }
         if slots > 1 {
             ask = output(ui, at(22., x + 3., 17., 79.), track, look.buses).or(ask);
@@ -339,18 +350,14 @@ pub(super) fn switches(
     [record, input, solo_at, mute]: [Rect; 4],
     track: &Track,
     (soloed, safe): (bool, bool),
+    lamp: arm::Lamp,
 ) -> Option<Ask> {
     let mut ask = None;
     let label = |ui: &egui::Ui, at: Rect, ink: C, name: &str| {
         text(ui, at.center(), Align2::CENTER_CENTER, 11., ink, name);
     };
     if record.is_positive() {
-        let audio = !track.routing.auxiliary && track.midi.is_none();
-        key(ui, record, Key::new("Record Enable", "").enabled(false));
-        let dim = if audio { 0.45 } else { 0.15 };
-        icons::mark(ui, record, "record-enable", RED.gamma_multiply(dim));
-        key(ui, input, Key::new("Input Monitor", "").enabled(false));
-        label(ui, input, LABEL.gamma_multiply(0.45), "I");
+        ask = arm::buttons(ui, [record, input], track, lamp).map(Ask::Arm);
     }
     let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
     let yellow = C::from_rgb(232, 196, 60);
@@ -507,15 +514,6 @@ fn send_level(
     ask
 }
 /// Where the sound of a track comes from.
-pub(super) fn source(ui: &mut egui::Ui, place: Rect, track: &Track) {
-    let name = match (track.midi.is_some(), track.routing.auxiliary) {
-        (true, _) => "All",
-        (_, true) => track.name.as_str(),
-        _ => "no input",
-    };
-    ui.painter().rect_filled(place, 2., FACE);
-    fitted(ui, place.shrink2(vec2(4., 0.)), 10., LABEL, name);
-}
 pub(super) fn output(
     ui: &mut egui::Ui,
     place: Rect,
