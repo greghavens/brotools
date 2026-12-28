@@ -125,6 +125,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
             name,
             gain: 1.,
             balance: 0.,
+            pan: None,
             mute: false,
             clips: vec![],
             midi: Some(MidiTrack {
