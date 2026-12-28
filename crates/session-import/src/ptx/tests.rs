@@ -291,9 +291,31 @@ fn listed_sessions_match_a_separate_reading() {
         let raw = fs::read(song).unwrap();
         println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
         assert!(rewritten(&raw) == raw, "{song} changed");
+        faders_survive_saving(Path::new(song), Path::new(audio), &raw);
     }
 }
 
+/// Moves every resting fader and turns the mutes around.
+fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let doc = Document::decode(raw).unwrap();
+    let opened = super::assemble(&doc, audio, true, super::Place::Keep(&project)).unwrap();
+    let mut now = opened.session;
+    now.bind_media(&project).unwrap();
+    let mut moved = 0;
+    for &(_, track) in &opened.homes {
+        let t = &mut now.tracks[track];
+        if t.gain_points.is_empty() {
+            t.gain = if t.gain > 0.5 { t.gain * 0.5 } else { 1. };
+            t.mute = !t.mute;
+            moved += 1;
+        }
+    }
+    let (bytes, lost) = super::save(raw, audio, true, &project, &now).unwrap();
+    println!("{moved} strips saved, {} differences", lost.len());
+    lost.iter().take(12).for_each(|l| println!("  {l}"));
+    assert_eq!(bytes.len(), raw.len());
+}
 fn rewritten(raw: &[u8]) -> Vec<u8> {
     super::tree::Document::read(raw).unwrap().write().unwrap()
 }
@@ -779,6 +801,11 @@ fn all_noticed(raw: &[u8], dir: &Path, altered: &[(&str, serde_json::Value)]) {
     let good = fs::read(&project).unwrap();
     for (path, value) in altered {
         let mut bad: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        // Fields at their default are left out of the file, so add those.
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        if let Some(serde_json::Value::Object(o)) = bad.pointer_mut(parent) {
+            o.entry(field).or_insert(serde_json::Value::Null);
+        }
         let place = bad.pointer_mut(path).unwrap_or_else(|| panic!("no {path}"));
         assert_ne!(place, value, "{path}");
         *place = value.clone();
