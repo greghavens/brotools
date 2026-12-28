@@ -14,9 +14,7 @@ impl Desk {
         let dir = tempfile::tempdir().unwrap();
         wav(&dir.path().join("Mono.wav"), 1, 96_000);
         wav(&dir.path().join("Wide.wav"), 2, 48_000);
-        let song = dir.path().join("Song.ptx");
-        fs::write(&song, &raw).unwrap();
-        let (now, _) = super::super::open(&song, dir.path(), true, &Self::at(&dir)).unwrap();
+        let (now, _) = super::super::open(&raw, dir.path(), true, &Self::at(&dir)).unwrap();
         Self { raw, dir, now }
     }
     fn at(dir: &tempfile::TempDir) -> PathBuf {
@@ -28,7 +26,7 @@ impl Desk {
     }
     fn save(&self) -> (Vec<u8>, Vec<String>) {
         let project = Self::at(&self.dir);
-        super::super::save(&self.raw, self.dir.path(), true, &project, &self.now).unwrap()
+        saved(&self.raw, self.dir.path(), &project, &self.now)
     }
     /// Saves everything, has the separate reading confirm it, and opens it.
     fn kept(&self) -> Vec<u8> {
@@ -317,7 +315,7 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             cut += 1;
         }
     }
-    let (bytes, lost) = super::super::save(raw, audio, true, &project, &now).unwrap();
+    let (bytes, lost) = saved(raw, audio, &project, &now);
     println!(
         "{moved} clips copied, {cut} cut, {} differences",
         lost.len()
