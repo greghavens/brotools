@@ -503,6 +503,22 @@ mod tests {
     }
 
     #[test]
+    fn a_surface_waits_for_the_answer_too() -> Result<()> {
+        use brotools_surface::{Button, Event};
+        let mut song = song()?;
+        let studio = &mut song.studio;
+        studio.run(Action::Move(0, 0, 3000))?;
+        lose(studio)?;
+        let before = studio.doc.clone();
+        let press = |button| (0, Event::Button { button, down: true });
+        let all = [Button::Save, Button::Undo, Button::Record];
+        studio.heed_all(all.map(press).into(), true);
+        assert!(studio.unwritten.is_some() && studio.doc == before);
+        assert!(studio.recording.is_none() && studio.dialog.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn closing_asks_about_unsaved_edits_and_open_questions() -> Result<()> {
         let mut song = song()?;
         let studio = &mut song.studio;
