@@ -51,6 +51,14 @@ impl Key {
         self.high.reset();
         self.low.reset();
     }
+    /// Seconds the filters ring on while they are what plays.
+    fn tail(&self) -> f64 {
+        if !self.listen {
+            return 0.;
+        }
+        let filters = [&self.high, &self.low].into_iter().zip(self.on);
+        filters.filter(|f| f.1).map(|f| f.0.ring()).sum::<f64>() / self.rate
+    }
 }
 
 /// Envelopes in decibels stop once the remainder is inaudible.
@@ -147,6 +155,9 @@ impl Process for Compressor {
         self.peak = 0.;
         self.held = 0.;
         self.key.reset();
+    }
+    fn tail(&self) -> f64 {
+        self.key.tail()
     }
 }
 
@@ -275,6 +286,9 @@ impl Process for Gate {
     fn latency(&self) -> usize {
         self.ahead
     }
+    fn tail(&self) -> f64 {
+        self.key.tail()
+    }
 }
 
 /// Reduces sibilance when the band above the frequency dominates the signal.
@@ -368,6 +382,16 @@ impl Process for DeEsser {
         self.high.reset();
         (self.band, self.full, self.held) = (0., 0., 0.);
     }
+    fn tail(&self) -> f64 {
+        let frames = if self.listen {
+            self.detect.ring()
+        } else if self.high_only {
+            self.low.ring().max(self.high.ring())
+        } else {
+            0.
+        };
+        frames / self.rate
+    }
 }
 
 /// Trim, expander, compressor, filters and EQ in one insert.
@@ -439,6 +463,8 @@ impl Process for Strip {
         self.comp.reset();
     }
     fn tail(&self) -> f64 {
-        if self.on[0] { self.eq.tail() } else { 0. }
+        let stages: [&dyn Process; 3] = [&self.eq, &self.gate, &self.comp];
+        let active = stages.into_iter().zip(self.on);
+        active.filter(|s| s.1).map(|s| s.0.tail()).sum()
     }
 }
