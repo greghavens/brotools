@@ -1,11 +1,12 @@
-//! Windows that stay open beside the main one: the Big Counter and the
-//! Undo History.
+//! Windows that stay open beside the main one: the Transport, the Big Counter
+//! and the Undo History.
 use super::*;
 use rulers::Bars;
 use skin::*;
 
 #[derive(Default)]
 pub(super) struct Floats {
+    pub transport: bool,
     pub counter: bool,
     pub undo: bool,
     /// Show when each operation was made.
@@ -56,33 +57,42 @@ fn float(
 }
 
 impl Studio {
-    /// `free` is false while a dialog or a recording holds the session.
-    pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) {
-        if self.floats.counter {
-            let (open, key) = float(ctx, "Big Counter", vec2(574., 86.), |ui| {
-                self.big_counter(ui);
+    /// `free` is false while a dialog or a recording holds the session. Returns
+    /// whether Space was pressed in one of these windows then.
+    pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        let mut act = None;
+        let mut keys = [None, None, None];
+        if self.floats.transport {
+            let size = vec2(317., 84.);
+            (self.floats.transport, keys[0]) = float(ctx, "Transport", size, |ui| {
+                let (all, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.add_enabled_ui(free, |ui| self.transport(ui, all.min));
             });
-            self.floats.counter = open;
-            if let Some(action) = key.filter(|_| free) {
-                self.action(action);
-            }
+        }
+        if self.floats.counter {
+            (self.floats.counter, keys[1]) = float(ctx, "Big Counter", vec2(574., 86.), |ui| {
+                self.big_counter(ui)
+            });
         }
         if self.floats.undo {
-            let mut act = None;
-            let (open, key) = float(ctx, "Undo History", vec2(300., 340.), |ui| {
+            (self.floats.undo, keys[2]) = float(ctx, "Undo History", vec2(300., 340.), |ui| {
                 egui::Frame::NONE.inner_margin(6).show(ui, |ui| {
                     ui.add_enabled_ui(free, |ui| act = self.undo_list(ui).or(act.take()));
                 });
             });
-            self.floats.undo = open;
-            if let Some(action) = act.or(key).filter(|_| free) {
-                self.action(action);
-            }
         }
         if !self.floats.undo {
             self.floats.seen = None;
             self.floats.steps.clear();
         }
+        let key = keys.into_iter().flatten().next();
+        if !free {
+            return matches!(key, Some(Action::Play));
+        }
+        if let Some(action) = act.or(key) {
+            self.action(action);
+        }
+        false
     }
     fn big_counter(&mut self, ui: &mut egui::Ui) {
         let (all, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
@@ -202,7 +212,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| studio.floats(ctx, free));
+        let _ = ctx.run(input, |ctx| _ = studio.floats(ctx, free));
     }
     /// Click the middle of the words the window shows.
     fn click(ctx: &egui::Context, studio: &mut Studio, free: bool, words: &str) {
@@ -213,7 +223,7 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 700.))),
                     ..Default::default()
                 },
-                |ctx| studio.floats(ctx, free),
+                |ctx| _ = studio.floats(ctx, free),
             );
             place = out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text().starts_with(words) => {
@@ -273,7 +283,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut seen = false;
         for _ in 0..3 {
-            let out = ctx.run(Default::default(), |ctx| studio.floats(ctx, true));
+            let out = ctx.run(Default::default(), |ctx| _ = studio.floats(ctx, true));
             seen = out.shapes.iter().any(|s| match &s.shape {
                 egui::Shape::Text(t) => {
                     t.galley.text() == "1234"
@@ -284,6 +294,66 @@ mod tests {
             });
         }
         assert!(seen);
+        Ok(())
+    }
+    #[test]
+    fn space_in_a_window_of_its_own_reaches_a_recording() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        studio.floats.counter = true;
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        // Every window but the main one receives the key.
+        egui::Context::set_immediate_viewport_renderer(|ctx, window| {
+            let id = window.ids.this;
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                ..Default::default()
+            };
+            input.viewports.insert(id, Default::default());
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+            let mut show = Some(window.viewport_ui_cb);
+            let _ = ctx.run(input, |ctx| {
+                if let Some(mut show) = show.take() {
+                    show(ctx);
+                }
+            });
+        });
+        let mut heard = false;
+        let _ = ctx.run(Default::default(), |ctx| heard = studio.floats(ctx, false));
+        assert!(heard && studio.playback.is_none());
+        studio.floats.counter = false;
+        let _ = ctx.run(Default::default(), |ctx| heard = studio.floats(ctx, false));
+        assert!(!heard);
+        Ok(())
+    }
+    #[test]
+    fn a_long_jump_keeps_the_solos_of_tracks_with_one_name() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        let mut doc = studio.doc.clone().unwrap();
+        doc.tracks.push(doc.tracks[0].clone());
+        let (path, pool) = (studio.path.clone(), studio.pool.clone());
+        studio.refresh(doc.clone(), path, pool)?;
+        studio.solo.press(&doc, 0, solo::Press::Toggle);
+        studio.solo.press(&doc, 1, solo::Press::Safe);
+        let kept = |studio: &Studio| {
+            let doc = studio.doc.as_ref().unwrap();
+            let hidden = |i: usize| studio.solo.hides(i, &doc.tracks[i]);
+            studio.solo.has(0) && !hidden(0) && !hidden(1)
+        };
+        studio.selection = Some((0, 0));
+        studio.run(Action::ToggleClipMute)?;
+        studio.add_midi(None)?;
+        assert!(kept(&studio));
+        studio.run(Action::Recall(0))?;
+        assert!(kept(&studio));
+        studio.run(Action::Recall(2))?;
+        assert!(kept(&studio));
         Ok(())
     }
 }
