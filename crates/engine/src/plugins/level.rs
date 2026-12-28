@@ -263,6 +263,7 @@ pub struct Limiter {
     at: usize,
     sum: u64,
     lines: [Line; 2],
+    dry: [Line; 2],
 }
 impl Limiter {
     pub fn new(rate: f64) -> Self {
@@ -286,6 +287,7 @@ impl Limiter {
             at: 0,
             sum: WHOLE as u64 * (span as u64 + 1),
             lines: [line(), line()],
+            dry: [line(), line()],
         }
     }
 }
@@ -305,6 +307,9 @@ impl Process for Limiter {
         let (fast, slow) = (pole(0.03, self.rate), pole(0.6, self.rate));
         let mut most = 1f64;
         for f in audio {
+            for (line, x) in self.dry.iter_mut().zip(*f) {
+                line.push(x.into());
+            }
             let x = f.map(|x| {
                 let x = f64::from(x) * self.push;
                 // Rounds off what comes near the ceiling, at unity below.
@@ -335,8 +340,8 @@ impl Process for Limiter {
                 f[ch] = narrow(if self.listen {
                     late * (1. - g) * self.ceiling
                 } else {
-                    // The dry part is the input at its own level.
-                    late / self.push * (1. - self.mix) + wet * self.mix
+                    let dry = self.dry[ch].tap(self.span + KNOWN);
+                    dry * (1. - self.mix) + wet * self.mix
                 });
             }
         }
@@ -353,6 +358,7 @@ impl Process for Limiter {
         self.box_.fill(WHOLE as u64);
         self.sum = WHOLE as u64 * self.box_.len() as u64;
         self.lines.iter_mut().for_each(Line::reset);
+        self.dry.iter_mut().for_each(Line::reset);
     }
     fn latency(&self) -> usize {
         self.span + KNOWN
