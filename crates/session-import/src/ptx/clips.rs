@@ -556,18 +556,20 @@ pub(super) fn relay(
     let mut changed = BTreeMap::<_, Vec<Lane>>::new();
     let mut barred = BTreeSet::new();
     for (n, placed) in lanes.iter().enumerate() {
-        let old = find(&before.tracks, placed.origin);
-        let Some((old, new)) = old.zip(now.get(placed.origin)) else {
+        let Some(old) = find(&before.tracks, placed.origin) else {
+            continue;
+        };
+        let pair = old.take.filter(|t| t.side != 0);
+        let unit = pair.map_or(Err(n), |t| Ok((t.group, t.lane)));
+        // An edit to one track would show on every track that shares the list,
+        // and a side that is gone or there twice has no list of its own.
+        let new = now.get(placed.origin).filter(|_| users[&placed.list] == 1);
+        let Some(new) = new else {
+            barred.insert(unit);
             continue;
         };
         if old.clips == new.clips {
             continue;
-        }
-        let pair = old.take.filter(|t| t.side != 0);
-        let unit = pair.map_or(Err(n), |t| Ok((t.group, t.lane)));
-        // An edit to one track would show on every track that shares the list.
-        if users[&placed.list] > 1 {
-            barred.insert(unit);
         }
         changed.entry(unit).or_default().push(Lane {
             placed,
