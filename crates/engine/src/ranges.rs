@@ -33,7 +33,7 @@ impl Session {
         range: Range<u64>,
         close: bool,
     ) -> Result<bool> {
-        self.replace(tracks, &range, |clips, numbers| {
+        self.replace(tracks, &range, range.end, |clips, stop, numbers| {
             let mut kept = clips.to_vec();
             let hit = clips.iter().any(|c| c.overlaps(&range));
             let later = close && clips.iter().any(|c| c.start >= range.end);
@@ -50,7 +50,7 @@ impl Session {
             kept.retain(|c| !gone(c));
             if close {
                 let length = range.end - range.start;
-                shove(&mut kept, range.end, |start| Some(start - length))?;
+                shove(&mut kept, range.end, stop, |start| Some(start - length))?;
             }
             Ok(kept)
         })
@@ -58,7 +58,7 @@ impl Session {
     /// Cut clips, clip groups and loops at both ends of the range without
     /// moving anything.
     pub fn separate_range(&mut self, tracks: &BTreeSet<usize>, range: Range<u64>) -> Result<bool> {
-        self.replace(tracks, &range, |clips, numbers| {
+        self.replace(tracks, &range, range.end, |clips, _, numbers| {
             let mut kept = clips.to_vec();
             for at in [range.start, range.end] {
                 cut(&mut kept, at, true, numbers)?;
@@ -74,12 +74,13 @@ impl Session {
         frames: u64,
     ) -> Result<bool> {
         let end = at.checked_add(frames).ok_or("no time left to insert")?;
-        self.replace(tracks, &(at..end), |clips, numbers| {
+        self.replace(tracks, &(at..end), at, |clips, stop, numbers| {
             let mut kept = clips.to_vec();
             cut(&mut kept, at, true, numbers)?;
-            if shove(&mut kept, at, |start| start.checked_add(frames))? < end {
+            if stop < end {
                 return Err(NO_ROOM.into());
             }
+            shove(&mut kept, at, stop, |start| start.checked_add(frames))?;
             Ok(kept)
         })
     }
@@ -96,11 +97,14 @@ impl Session {
         }
         Ok(out)
     }
+    /// Runs an edit on each track. It also gets the first place from `later` on
+    /// that a lock on either side of a stereo pair holds still.
     fn replace(
         &mut self,
         tracks: &BTreeSet<usize>,
         range: &Range<u64>,
-        edit: impl Fn(&[Clip], &mut Numbers) -> Result<Vec<Clip>>,
+        later: u64,
+        edit: impl Fn(&[Clip], u64, &mut Numbers) -> Result<Vec<Clip>>,
     ) -> Result<bool> {
         if range.is_empty() {
             return Err("select a range first".into());
@@ -110,7 +114,10 @@ impl Session {
         let mut numbers = Numbers::new(self);
         for i in self.linked(tracks.iter().copied()) {
             let track = &self.tracks[i];
-            let clips = edit(&track.clips, &mut numbers)?;
+            let sides = self.linked([i]).into_iter();
+            let stops = sides.map(|t| stop(&self.tracks[t].clips, later));
+            let held = stops.min().unwrap_or(u64::MAX);
+            let clips = edit(&track.clips, held, &mut numbers)?;
             if clips != track.clips {
                 staged.push((i, clips));
             }
@@ -141,16 +148,20 @@ fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool, numbers: &mut Numbers) -> Re
     }
     groups::part_groups(clips, at, loops, numbers)
 }
-/// Start of the first locked clip from this position on.
+/// Where the first locked clip plays from this position on.
 pub(super) fn stop(clips: &[Clip], from: u64) -> u64 {
-    let locked = clips.iter().filter(|c| c.start >= from && c.fixed());
-    locked.map(|c| c.start).min().unwrap_or(u64::MAX)
+    let locked = clips.iter().filter(|c| c.end() > from && c.fixed());
+    let starts = locked.map(|c| c.start.max(from));
+    starts.min().unwrap_or(u64::MAX)
 }
 const NO_ROOM: &str = "a locked clip leaves no room here";
-/// Move the clips from this position on. The first locked one holds itself and
-/// everything behind it in place. Returns where that is.
-pub(super) fn shove(clips: &mut [Clip], from: u64, to: impl Fn(u64) -> Option<u64>) -> Result<u64> {
-    let stop = stop(clips, from);
+/// Move the clips from this position on, up to where a lock stops them.
+pub(super) fn shove(
+    clips: &mut [Clip],
+    from: u64,
+    stop: u64,
+    to: impl Fn(u64) -> Option<u64>,
+) -> Result<()> {
     for clip in clips.iter_mut() {
         if clip.start >= from && clip.start < stop {
             let was = clip.start;
@@ -161,7 +172,7 @@ pub(super) fn shove(clips: &mut [Clip], from: u64, to: impl Fn(u64) -> Option<u6
             }
         }
     }
-    Ok(stop)
+    Ok(())
 }
 
 #[cfg(test)]
