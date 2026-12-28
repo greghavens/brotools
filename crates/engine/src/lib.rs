@@ -292,7 +292,7 @@ impl Session {
         let mut player = self.plan(path, pool, true)?;
         if player.graph.is_none() {
             (player.graph, _) =
-                routing::Graph::compile(&self.heard().tracks, true, self.sample_rate)?;
+                routing::Graph::compile(&self.heard()?.tracks, true, self.sample_rate)?;
         }
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
@@ -305,10 +305,10 @@ impl Session {
             return Err("invalid version or rate".into());
         }
         self.check_tracks()?;
-        let heard = self.heard();
-        let player = heard.plan_heard(path, pool, audition)?;
-        // Inactive clips are still drawn, as far as their files can be found.
+        // An inactive clip may be the one that knows the identity of a file.
         let files = assets::listed(self)?;
+        let player = self.heard()?.plan_heard(path, pool, audition, &files)?;
+        // Inactive clips are still drawn, as far as their files can be found.
         for (i, track) in self.tracks.iter().enumerate() {
             if !self.is_active(i) {
                 for (media, _) in track.clips.iter().flat_map(Clip::files) {
@@ -320,11 +320,16 @@ impl Session {
         }
         Ok(player)
     }
-    fn plan_heard(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
+    fn plan_heard(
+        &self,
+        path: &Path,
+        pool: &mut MediaPool,
+        audition: bool,
+        identities: &BTreeMap<PathBuf, Option<String>>,
+    ) -> Result<Player> {
         Location::validate(&self.locations)?;
         takes::validate(&self.tracks)?;
         let (graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
-        let identities = assets::listed(self)?;
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
         // Resolve each logical path once per plan. Repeated edits share one
