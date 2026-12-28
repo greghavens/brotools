@@ -254,18 +254,6 @@ fn split(new: &mut New, length: u64) -> Vec<Vec<(usize, Vec<Clip>)>> {
     }
     earlier
 }
-/// Every earlier pass becomes an alternate of its track.
-fn shelve(doc: &mut Session, earlier: &[Vec<(usize, Vec<Clip>)>]) -> Result<()> {
-    for pass in earlier {
-        for (track, _) in pass {
-            // One call adds both sides of a pair.
-            if doc.linked([*track]).first() == Some(track) {
-                doc.add_take(*track, pass)?;
-            }
-        }
-    }
-    Ok(())
-}
 /// Put the new clips in, in place of what they cover.
 fn lay(doc: &mut Session, new: &New) -> Result<()> {
     let span = |c: &Clip| c.start..c.start.saturating_add(c.frames);
@@ -606,7 +594,7 @@ impl Studio {
                 let whole = kept.first().and_then(|t| t.passes).map_or(0, |p| p.frames);
                 let earlier = split(&mut new, whole);
                 let placed = lay(&mut next, &new)
-                    .and_then(|()| shelve(&mut next, &earlier))
+                    .and_then(|()| next.add_takes(&earlier))
                     .and_then(|()| self.refresh(next, self.path.clone(), self.pool.clone()));
                 match placed {
                     Ok(()) => self.history.record(before),
