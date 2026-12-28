@@ -203,7 +203,11 @@ impl Session {
             };
             let halves = track.clips.iter().map(Clip::halves);
             let (left, right): (Vec<_>, Vec<_>) = halves.map(|[l, r]| (l, r)).unzip();
-            let sides = [(pair.left, left), (pair.right, right)].map(|(n, clips)| {
+            // What the balance leaves of each side.
+            let turn = track.balance;
+            let level = [1. - turn.max(0.), 1. + turn.min(0.)];
+            let sides = [(pair.left, left, level[0]), (pair.right, right, level[1])];
+            let sides = sides.map(|(n, clips, level)| {
                 let old = &before.tracks[n];
                 let mut side = match pair.bus {
                     Some(_) => old.clone(),
@@ -211,6 +215,7 @@ impl Session {
                         name: old.name.clone(),
                         origin: old.origin,
                         balance: old.balance,
+                        gain: track.gain * level,
                         ..track.clone()
                     },
                 };
