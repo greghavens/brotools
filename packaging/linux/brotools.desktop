@@ -2,6 +2,7 @@
 Type=Application
 Name=Brotools
 Comment=Record and edit multitrack audio
+Icon=brotools
 Exec=brotools studio %f
 Terminal=false
 Categories=AudioVideo;Audio;AudioVideoEditing;
