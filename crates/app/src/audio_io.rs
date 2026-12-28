@@ -249,6 +249,12 @@ pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
     }
 }
 
+/// Both directions of one piece of hardware share its converter clock. Other
+/// names, such as ALSA's default, can hide two devices behind one.
+pub fn one_clock(input: &str, output: &str) -> bool {
+    input == output && (!input.starts_with("alsa:") || input.contains("hw:"))
+}
+
 /// Input and output for one overdub, both found before either opens.
 pub fn pair(setup: &Setup) -> Result<(cpal::Device, cpal::Device)> {
     if let (Some(input), Some(output)) = (&setup.input, &setup.output) {
@@ -486,6 +492,8 @@ mod tests {
         }
         assert_eq!((seen.0.len(), seen.recall("asio:A")), (1, Some(3)));
         assert_eq!(seen.recall("wasapi:B"), None);
+        assert!(one_clock("asio:A", "asio:A") && one_clock("alsa:hw:CARD=1", "alsa:hw:CARD=1"));
+        assert!(!one_clock("asio:A", "wasapi:A") && !one_clock("alsa:default", "alsa:default"));
         let setup = Setup {
             input: Some("asio:One".into()),
             output: Some("asio:Two".into()),
