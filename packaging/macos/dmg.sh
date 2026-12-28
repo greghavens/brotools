@@ -20,7 +20,14 @@ notarize() {
 if [ "$signed" = yes ]; then
   keychain="$work/signing.keychain-db"
   password=$(uuidgen)
-  trap 'security delete-keychain "$keychain"; rm -f "$work/certificate.p12" "$work/notary.p8"' EXIT
+  previous=()
+  while IFS= read -r line; do previous+=("$line"); done < <(security list-keychains -d user | sed 's/^ *"//; s/"$//')
+  clean() {
+    rm -f "$work/certificate.p12" "$work/notary.p8" || true
+    if [ ${#previous[@]} -gt 0 ]; then security list-keychains -d user -s "${previous[@]}" || true; fi
+    security delete-keychain "$keychain" || true
+  }
+  trap clean EXIT
   (umask 077
     printf %s "$MACOS_CERTIFICATE" | base64 --decode > "$work/certificate.p12"
     printf %s "$APPLE_API_KEY" | base64 --decode > "$work/notary.p8")
@@ -30,7 +37,7 @@ if [ "$signed" = yes ]; then
   security import "$work/certificate.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign \
     -f pkcs12 -k "$keychain"
   security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
-  security list-keychains -d user -s "$keychain" login.keychain-db
+  security list-keychains -d user -s "$keychain" ${previous[@]+"${previous[@]}"}
   identity=$(security find-identity -v -p codesigning "$keychain" |
     awk '/Developer ID Application/ { print $2; exit }')
   test -n "$identity" || { echo "The certificate is not a valid Developer ID Application." >&2; exit 1; }
