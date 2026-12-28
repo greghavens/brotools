@@ -387,6 +387,16 @@ impl Studio {
         self.action(Action::Seek(to.max(0.) as u64));
     }
     fn heed(&mut self, desk: usize, event: Event, free: bool) {
+        if matches!(
+            event,
+            Event::Button {
+                button: Button::Stop,
+                down: true
+            }
+        ) {
+            // Even behind a dialog, or a later Play would record.
+            self.tape.ready = false;
+        }
         // Holds are followed in every state, or one could last for ever.
         match event {
             Event::Touch { on, held } => {
@@ -530,13 +540,7 @@ impl Studio {
         let playing = self.playback.is_some() && !self.paused;
         let action = match button {
             Button::Play if !playing => Action::Play,
-            Button::Stop => {
-                self.tape.ready = false;
-                if !playing {
-                    return;
-                }
-                Action::Play
-            }
+            Button::Stop if playing => Action::Play,
             Button::ToStart => Action::Seek(0),
             Button::ToEnd => Action::Seek(self.end),
             Button::Save => Action::Save(false),
@@ -1240,7 +1244,12 @@ mod tests {
         let mut studio = studio();
         studio.button(Button::Record);
         assert!(studio.tape.ready);
-        studio.button(Button::Stop);
+        let stop = Event::Button {
+            button: Button::Stop,
+            down: true,
+        };
+        // A dialog holds the session.
+        studio.heed(0, stop, false);
         assert!(!studio.tape.ready && studio.playback.is_none());
     }
 }
