@@ -221,7 +221,8 @@ fn gather(folder: &Path, out: &mut HashMap<String, Vec<PathBuf>>) {
     for place in [folder.to_owned(), folder.join("Audio Files")] {
         for entry in fs::read_dir(place).into_iter().flatten() {
             let entry = entry.unwrap();
-            if entry.path().is_file() {
+            // The entry itself, not what a link points to.
+            if entry.file_type().unwrap().is_file() {
                 let name = entry.file_name().to_string_lossy().to_lowercase();
                 out.entry(name).or_default().push(entry.path());
             }
