@@ -607,6 +607,27 @@ fn a_name_that_undo_still_needs_stays_free() -> Result<()> {
 }
 
 #[test]
+fn a_cancelled_take_is_deleted_even_when_the_driver_returns_late() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, None, None)?;
+    push(&mut capture, &block(4, 0..100));
+    // The driver is in the middle of a block and does not come back.
+    let shared = take.shared.clone();
+    shared.busy.store(true, SeqCst);
+    let left = take.cancel();
+    assert!(left.len() == 2 && left[0].ends_with("once the driver answers again"));
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    shared.busy.store(false, SeqCst);
+    let since = Instant::now();
+    while std::fs::read_dir(dir.path())?.count() > 0 {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
