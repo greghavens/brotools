@@ -36,6 +36,15 @@ fn opened(path: &Path) -> (Session, Original) {
     } = open(path, &Choices::default()).unwrap();
     (session, original.unwrap())
 }
+fn elsewhere(
+    original: &Original,
+    path: &Path,
+    now: &Session,
+) -> brotools_engine::Result<crate::Moved> {
+    let out = original.rewrite(now)?;
+    let plan = original.plan_copies(path, &out)?;
+    original.save_as(path, out, &plan, now)
+}
 /// Moves the first clip of the first track with audio.
 fn nudge(session: &mut Session, by: u64) {
     let track = session.tracks.iter_mut().find(|t| t.name == "Wide");
@@ -49,14 +58,14 @@ fn saving_replaces_the_file_and_keeps_the_previous_one() {
     // Nothing changed, so nothing is written.
     let same = original.rewrite(&now).unwrap();
     assert!(same.bytes == song.raw && same.missing.is_empty() && same.reopened == now);
-    assert_eq!(original.replace(same.bytes).unwrap(), None);
+    assert_eq!(original.replace(same).unwrap(), None);
     assert!(song.backups().is_empty());
 
     nudge(&mut now, 10);
     let out = original.rewrite(&now).unwrap();
     assert!(out.missing.is_empty());
     let first = out.bytes.clone();
-    let backup = original.replace(out.bytes).unwrap().unwrap();
+    let backup = original.replace(out).unwrap().unwrap();
     assert!(backup.extension().is_some_and(|e| e == "ptx"));
     assert!(fs::read(backup).unwrap() == song.raw);
     assert!(song.open().0 == now);
@@ -65,7 +74,7 @@ fn saving_replaces_the_file_and_keeps_the_previous_one() {
     nudge(&mut now, 25);
     let out = original.rewrite(&now).unwrap();
     assert!(out.missing.is_empty());
-    original.replace(out.bytes).unwrap();
+    original.replace(out).unwrap();
     assert!(song.open().0 == now);
     assert!(song.backups().contains(&first) && song.backups().len() == 2);
 }
@@ -76,15 +85,16 @@ fn a_file_someone_else_changed_is_never_replaced() {
     let (mut now, mut original) = song.open();
     nudge(&mut now, 10);
     let out = original.rewrite(&now).unwrap();
+    let same = original.rewrite(&song.open().0).unwrap();
     fs::write(&song.path, b"theirs").unwrap();
-    assert!(original.replace(out.bytes.clone()).is_err());
+    assert!(original.replace(out).is_err());
     // Neither when only the edits are gone again.
-    assert!(original.replace(song.raw.clone()).is_err());
+    assert!(same.bytes == song.raw && original.replace(same).is_err());
     assert!(fs::read(&song.path).unwrap() == b"theirs");
     assert!(song.backups().is_empty());
     // Another name still works.
     let next = song.path.with_file_name("Mine.ptx");
-    original.save_as(&next, out, &now).unwrap();
+    elsewhere(&original, &next, &now).unwrap();
     assert!(opened(&next).0 == now);
 }
 
@@ -93,17 +103,16 @@ fn a_new_name_keeps_the_recordings_and_a_new_folder_takes_them_along() {
     let song = Song::new();
     let (mut now, original) = song.open();
     nudge(&mut now, 10);
-    let out = || original.rewrite(&now).unwrap();
     let near = song.path.with_file_name("Mix 2.ptx");
-    let moved = original.save_as(&near, out(), &now).unwrap();
-    assert!(moved.session == now && moved.absent.is_empty());
-    assert!(original.save_as(&near, out(), &now).is_err());
+    let moved = elsewhere(&original, &near, &now).unwrap();
+    assert!(moved.session == now && !moved.left_folder());
+    assert!(elsewhere(&original, &near, &now).is_err());
     assert!(fs::read(&song.path).unwrap() == song.raw);
 
     let away = song.dir.path().join("Away");
     fs::create_dir(&away).unwrap();
     let far = away.join("Song.ptx");
-    let mut moved = original.save_as(&far, out(), &now).unwrap();
+    let mut moved = elsewhere(&original, &far, &now).unwrap();
     for name in ["Mono.wav", "Wide.wav"] {
         let [a, b] = [song.path.parent().unwrap(), &away].map(|p| {
             let file = p.join("Audio Files").join(name);
@@ -116,7 +125,7 @@ fn a_new_name_keeps_the_recordings_and_a_new_folder_takes_them_along() {
     nudge(&mut moved.session, 7);
     let out = moved.original.rewrite(&moved.session).unwrap();
     assert!(out.missing.is_empty());
-    moved.original.replace(out.bytes).unwrap();
+    moved.original.replace(out).unwrap();
     assert!(opened(&far).0 == moved.session);
     assert!(fs::read(&song.path).unwrap() == song.raw);
 }
@@ -131,9 +140,7 @@ fn a_recording_in_the_way_stops_a_save_elsewhere() {
         let there = away.join(name);
         wav(&there, 1, 5);
         let far = away.join("Song.ptx");
-        let error = original
-            .save_as(&far, original.rewrite(&now).unwrap(), &now)
-            .err();
+        let error = elsewhere(&original, &far, &now).err();
         assert!(error.unwrap().to_string().contains("another Mono.wav"));
         assert!(!far.exists() && !away.join("Audio Files").exists());
         fs::remove_file(there).unwrap();
@@ -142,9 +149,7 @@ fn a_recording_in_the_way_stops_a_save_elsewhere() {
     let files = song.path.parent().unwrap().join("Audio Files");
     fs::copy(files.join("Mono.wav"), away.join("Mono.wav")).unwrap();
     let far = away.join("Song.ptx");
-    let moved = original
-        .save_as(&far, original.rewrite(&now).unwrap(), &now)
-        .unwrap();
+    let moved = elsewhere(&original, &far, &now).unwrap();
     assert!(opened(&far).0 == moved.session);
     assert!(!away.join("Audio Files/Mono.wav").exists());
 }
@@ -155,7 +160,7 @@ fn an_autosave_remembers_its_file() {
     let (mut now, mut original) = song.open();
     nudge(&mut now, 10);
     let out = original.rewrite(&now).unwrap();
-    original.replace(out.bytes).unwrap();
+    original.replace(out).unwrap();
     let snapshot = song.dir.path().join("1-Song.autosave.brotools");
     assert!(Original::of_snapshot(&snapshot).unwrap().is_none());
     let kept = original.keep_beside(&snapshot).unwrap();
@@ -170,13 +175,13 @@ fn an_autosave_remembers_its_file() {
     );
     let out = again.rewrite(&now).unwrap();
     assert!(out.missing.is_empty());
-    again.replace(out.bytes).unwrap();
+    again.replace(out).unwrap();
     assert!(song.open().0 == now);
 
     // The file moved on since the autosave, so it cannot be replaced.
     let mut late = Original::of_snapshot(&snapshot).unwrap().unwrap();
     let out = late.rewrite(&now).unwrap();
-    assert!(late.replace(out.bytes).is_err());
+    assert!(late.replace(out).is_err());
     fs::write(&kept[0], &song.raw[1..]).unwrap();
     assert!(Original::of_snapshot(&snapshot).is_err());
 }
@@ -196,10 +201,94 @@ fn recordings_nobody_has_are_named() {
     let away = song.dir.path().join("Away");
     fs::create_dir(&away).unwrap();
     let far = away.join("Song.ptx");
-    let moved = original
-        .save_as(&far, original.rewrite(&now).unwrap(), &now)
-        .unwrap();
-    assert_eq!(moved.absent, ["Gone.wav"]);
+    let out = original.rewrite(&now).unwrap();
+    let plan = original.plan_copies(&far, &out).unwrap();
+    assert_eq!(plan.absent, ["missing audio file Gone.wav, not copied"]);
+    // Asking leaves nothing behind.
+    assert!(!far.exists() && !away.join("Audio Files").exists());
+    original.save_as(&far, out, &plan, &now).unwrap();
+}
+
+#[test]
+fn only_the_recordings_that_were_reviewed_are_copied() {
+    let song = Song::new();
+    let (now, original) = song.open();
+    let files = song.path.parent().unwrap().join("Audio Files");
+    let good = fs::read(files.join("Mono.wav")).unwrap();
+    let mut other = good.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let away = song.dir.path().join("Away");
+    fs::create_dir(&away).unwrap();
+    let far = away.join("Song.ptx");
+    let out = original.rewrite(&now).unwrap();
+    let plan = original.plan_copies(&far, &out).unwrap();
+    // Swapped while the question was open.
+    fs::write(files.join("Mono.wav"), &other).unwrap();
+    assert!(original.plan_copies(&far, &out).is_err());
+    assert!(original.save_as(&far, out, &plan, &now).is_err());
+    let there = away.join("Audio Files/Mono.wav");
+    assert!(!far.exists() && !there.exists());
+    fs::write(files.join("Mono.wav"), &good).unwrap();
+    // Another recording that turned up at the destination.
+    let out = original.rewrite(&now).unwrap();
+    fs::write(&there, &other).unwrap();
+    let error = original.save_as(&far, out, &plan, &now).err().unwrap();
+    assert!(error.to_string().contains("not the recording"), "{error}");
+    assert!(!far.exists() && fs::read(there).unwrap() == other);
+}
+
+#[test]
+fn a_save_never_undoes_the_one_before_it() {
+    let song = Song::new();
+    let (mut now, mut original) = song.open();
+    let fresh = now.clone();
+    nudge(&mut now, 10);
+    let out = original.rewrite(&now).unwrap();
+    original.replace(out).unwrap();
+    let saved = now.clone();
+    let snapshot = song.dir.path().join("1-Song.autosave.brotools");
+    original.keep_beside(&snapshot).unwrap();
+    let mut other = Original::of_snapshot(&snapshot).unwrap().unwrap();
+    let wide = |s: &mut Session| s.tracks.iter().position(|t| t.name == "Wide").unwrap();
+    let at = wide(&mut now);
+    // A clip name has no place, a track without its original has none either.
+    let mut named = saved.clone();
+    named.tracks[at].clips[0].props.name = Some("Verse".into());
+    let mut gone = saved.clone();
+    gone.tracks.remove(at);
+    for now in [named, gone] {
+        for original in [&mut original, &mut other] {
+            let out = original.rewrite(&now).unwrap();
+            assert!(!out.missing.is_empty() && out.reopened == saved);
+            assert!(!out.missing.iter().any(|l| l.contains("goes back")));
+            assert_eq!(original.replace(out).unwrap(), None);
+        }
+    }
+    assert!(song.open().0 == saved && saved != fresh);
+}
+
+#[test]
+fn of_two_saves_at_once_one_is_refused() {
+    let song = Song::new();
+    let (now, original) = song.open();
+    let start = std::sync::Barrier::new(8);
+    let done = std::thread::scope(|s| {
+        let all = (1..=8).map(|by| {
+            let (mut now, mut original) = (now.clone(), original.clone());
+            nudge(&mut now, by);
+            let out = original.rewrite(&now).unwrap();
+            let start = &start;
+            s.spawn(move || {
+                start.wait();
+                original.replace(out).is_ok()
+            })
+        });
+        let all = all.collect::<Vec<_>>();
+        let done = all.into_iter().map(|t| t.join().unwrap());
+        done.filter(|ok| *ok).count()
+    });
+    assert_eq!(done, 1);
+    assert!(song.backups() == std::slice::from_ref(&song.raw));
 }
 
 /// Saves an edit into a copy of a real session, twice, and opens it again.
@@ -227,7 +316,7 @@ pub(super) fn survives_in_place(song: &Path, audio: &Path, raw: &[u8]) {
         });
         let (next, out) = edits.expect("a strip that can be muted");
         let bytes = out.bytes.clone();
-        let backup = original.replace(out.bytes).unwrap().unwrap();
+        let backup = original.replace(out).unwrap().unwrap();
         assert!(fs::read(backup).unwrap() == known && fs::read(&path).unwrap() == bytes);
         let again = fresh();
         assert!(again.session == next, "round {n} of {}", song.display());
