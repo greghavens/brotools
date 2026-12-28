@@ -6,7 +6,7 @@ use super::{
     mixer::Lane,
     tree::Node,
 };
-use brotools_engine::{GainPoint, Pan, PanPoint, Result, Track};
+use brotools_engine::{GainPoint, PanPoint, Result, Track};
 
 const LOWEST: i32 = -1440;
 const HIGHEST: i32 = 120;
@@ -30,62 +30,102 @@ fn tenths(gain: f32) -> Option<i32> {
     (gain <= level(HIGHEST)).then_some((at as i32).max(LOWEST))
 }
 
-/// How many points at either end two lanes share.
-fn shared<T: PartialEq>(a: &[T], b: &[T]) -> (usize, usize) {
-    let head = a.iter().zip(b).take_while(|(a, b)| a == b).count();
-    let rest = a.len().min(b.len()) - head;
-    let ends = a.iter().rev().zip(b.iter().rev()).take(rest);
-    (head, ends.take_while(|(a, b)| a == b).count())
+/// An edit that the lane cannot hold.
+#[derive(Debug)]
+pub(super) struct Refused;
+/// The new points of a lane, or None if it can stay.
+type Drawn = std::result::Result<Option<Vec<(Position, i32)>>, Refused>;
+
+/// A stretch that changed, between two points that did not. Without one, it
+/// goes on to that end.
+struct Change<'a, T> {
+    first: Option<u64>,
+    last: Option<u64>,
+    /// The new points, with both of those.
+    now: &'a [T],
+}
+fn changes<'a, T: PartialEq>(old: &[T], now: &'a [T], at: fn(&T) -> u64) -> Vec<Change<'a, T>> {
+    let mut out = Vec::new();
+    let mut add = |from: Option<usize>, to: Option<usize>| {
+        out.push(Change {
+            first: from.map(|n| at(&now[n])),
+            last: to.map(|n| at(&now[n])),
+            now: &now[from.unwrap_or(0)..to.map_or(now.len(), |n| n + 1)],
+        });
+    };
+    let (mut i, mut kept, mut changed) = (0, None, false);
+    for (j, point) in now.iter().enumerate() {
+        while old.get(i).is_some_and(|p| at(p) < at(point)) {
+            (i, changed) = (i + 1, true);
+        }
+        if old.get(i) == Some(point) {
+            if changed {
+                add(kept, Some(j));
+            }
+            (i, kept, changed) = (i + 1, Some(j), false);
+        } else {
+            changed = true;
+        }
+    }
+    if changed || i < old.len() {
+        add(kept, None);
+    }
+    out
+}
+fn place(lane: &Lane, clock: &Clock, frame: u64) -> Option<Position> {
+    match lane.musical {
+        true => clock.tick(frame).map(Position::Ticks),
+        false => Some(Position::Samples(frame)),
+    }
+}
+/// Where a control that rests has its only point.
+fn start(lane: &Lane, clock: &Clock) -> Option<Position> {
+    let first = lane.points.first().map(|p| p.0);
+    first.or_else(|| place(lane, clock, 0))
 }
 
-/// The changed part of a lane drawn from `now`, between what stays of `old`.
-/// `draw` turns the points of a part into a line of its own.
-fn splice<T: PartialEq + Clone>(
-    old: &Lane,
+/// Draws the stretches that changed between what stays of the lane.
+fn splice<T: PartialEq>(
+    lane: &Lane,
     clock: &Clock,
     (before, now): (&[T], &[T]),
     at: fn(&T) -> u64,
     draw: impl Fn(&[T]) -> Option<Line>,
 ) -> Option<Vec<(Position, i32)>> {
-    let musical = matches!(old.points.first(), Some((Position::Ticks(_), _)));
-    let place = |frame: u64| match musical {
-        true => clock.tick(frame).map(Position::Ticks),
-        false => Some(Position::Samples(frame)),
-    };
-    let (head, tail) = shared(before, now);
-    // The last shared point is where the change begins, and the first one
-    // behind it is where it ends.
-    let from = head.saturating_sub(1);
-    let to = (now.len() - tail + 1).min(now.len());
-    let first = head.checked_sub(1).map(|n| at(&now[n]));
-    let last = (tail > 0).then(|| at(&now[now.len() - tail]));
-    let mut kept = Vec::with_capacity(old.points.len());
-    for &(position, value) in &old.points {
-        kept.push((frame(position, clock).ok()?, position, value));
+    let mut own = Vec::with_capacity(lane.points.len());
+    for &(position, value) in &lane.points {
+        own.push((frame(position, clock).ok()?, position, value));
     }
+    let on =
+        |edge: Option<u64>| edge.is_some_and(|e| own.binary_search_by_key(&e, |k| k.0).is_ok());
     let mut out = Vec::new();
-    for &(frame, position, value) in &kept {
-        if first.is_some_and(|f| frame <= f) {
-            out.push((position, value));
+    let mut next = 0;
+    for Change { first, last, now } in changes(before, now, at) {
+        if let Some(first) = first {
+            let end = own.partition_point(|k| k.0 <= first);
+            out.extend(own[next..end.max(next)].iter().map(|k| (k.1, k.2)));
         }
+        // The edges have records of their own if the lane has a point there.
+        let mut drawn = draw(now)?;
+        if on(last) {
+            drawn.pop();
+        }
+        let ahead = usize::from(on(first)).min(drawn.len());
+        for &(frame, value) in &drawn[ahead..] {
+            out.push((place(lane, clock, frame)?, value));
+        }
+        // Several points on the last edge are a jump, and only its end stays.
+        next = last.map_or(own.len(), |l| {
+            own.partition_point(|k| k.0 <= l) - usize::from(on(last))
+        });
     }
-    let on = |edge: Option<u64>| edge.is_some_and(|e| kept.iter().any(|k| k.0 == e));
-    // The edges have records of their own if the lane has a point there.
-    let mut drawn = draw(&now[from..to])?;
-    if on(last) {
-        drawn.pop();
-    }
-    let ahead = usize::from(on(first)).min(drawn.len());
-    for &(frame, value) in &drawn[ahead..] {
-        out.push((place(frame)?, value));
-    }
-    // Several points on the last edge are a jump, and only its end is shared.
-    let rest = last.map_or(kept.len(), |l| {
-        let behind = kept.partition_point(|k| k.0 <= l);
-        behind - usize::from(on(last))
-    });
-    out.extend(kept[rest..].iter().map(|k| (k.1, k.2)));
-    (!out.is_empty()).then_some(out)
+    out.extend(own[next..].iter().map(|k| (k.1, k.2)));
+    let order = |p: &(Position, i32)| match p.0 {
+        Position::Samples(n) => i128::from(n),
+        Position::Ticks(n) => i128::from(n),
+    };
+    // Close points can swap places when they turn musical.
+    (!out.is_empty() && out.is_sorted_by_key(order)).then_some(out)
 }
 
 /// A volume curve as straight moves in decibels.
@@ -104,21 +144,25 @@ fn volumes(points: &[GainPoint], gain: f32) -> Option<Line> {
             continue;
         }
         let ends = [here, next.gain * gain].map(f64::from);
-        let db = ends.map(|x| (20. * x.log10()).max(FLOOR));
-        let span = next.frame - p.frame;
-        let pieces = ((db[1] - db[0]).abs() / PIECE).ceil() as u64;
-        for piece in 1..pieces.min(span) {
-            // Even steps in decibels, placed where the level reaches them.
-            let part = piece as f64 / pieces.min(span) as f64;
-            let gain = 10f64.powf((db[0] + (db[1] - db[0]) * part) / 20.);
-            let along = (gain - ends[0]) / (ends[1] - ends[0]);
-            let ahead = (along * span as f64).round() as u64;
-            // Rounded to a sample, the level is the one at that sample.
-            let gain = ends[0] + (ends[1] - ends[0]) * (ahead as f64 / span as f64);
-            let place = p.frame + ahead;
-            if ahead > 0 && ahead < span && out.last().is_some_and(|l| l.0 < place) {
-                out.push((place, tenths(gain as f32)?));
+        let slope = (ends[1] - ends[0]) / (next.frame - p.frame) as f64;
+        let floor = 10f64.powf(FLOOR / 20.);
+        let step = 10f64.powf(PIECE / 20.);
+        let mut at = p.frame;
+        loop {
+            let level = ends[0] + slope * (at - p.frame) as f64;
+            let goal = match slope {
+                s if s > 0. => (level * step).max(floor),
+                s if s < 0. && level > floor => level / step,
+                _ => break,
+            };
+            // The last sample that is within reach, or the very next one.
+            let ahead = ((goal - level) / slope).min(next.frame as f64) as u64;
+            at = at.saturating_add(ahead.max(1));
+            if at >= next.frame {
+                break;
             }
+            let level = ends[0] + slope * (at - p.frame) as f64;
+            out.push((at, tenths(level.max(0.) as f32)?));
         }
     }
     Some(out)
@@ -169,61 +213,90 @@ fn shifted(lane: &Lane, clock: &Clock, by: i32) -> Option<Vec<(Position, i32)>> 
     }
     Some(out)
 }
-/// The lane of a volume that changed, or None if the original cannot hold it.
-pub(super) fn volume(
-    lane: &Lane,
-    clock: &Clock,
-    before: &Track,
-    now: &Track,
-) -> Option<Vec<(Position, i32)>> {
-    let start = lane.points.first().map_or(Position::Samples(0), |p| p.0);
-    if now.gain_points.is_empty() {
-        return Some(vec![(start, tenths(now.gain)?)]);
+/// The lane of a volume that changed.
+pub(super) fn volume(lane: &Lane, clock: &Clock, before: &Track, now: &Track) -> Drawn {
+    let heard = now.gain_points.iter().any(|p| p.gain > 0.);
+    // The lane holds fader and curve in one. A closed fader would wipe out
+    // the curve below it.
+    if !lane.present || now.gain == 0. && heard {
+        return Err(Refused);
     }
     let same = before.gain == now.gain;
-    if !same && before.gain_points == now.gain_points && !before.gain_points.is_empty() {
+    let points = if now.gain_points.is_empty() {
+        let start = start(lane, clock);
+        start.and_then(|at| Some(vec![(at, tenths(now.gain)?)]))
+    } else if !same && before.gain_points == now.gain_points && before.gain > 0. {
         // A fader on top of drawn moves shifts all of them.
-        let by = tenths(now.gain)? - tenths(before.gain)?;
-        return shifted(lane, clock, by);
-    }
-    // Without drawn moves so far, nothing of the lane needs to stay.
-    let old = if same { &*before.gain_points } else { &[] };
-    let draw = |points: &[GainPoint]| volumes(points, now.gain);
-    splice(lane, clock, (old, &now.gain_points), |p| p.frame, draw)
+        let by = 200. * (f64::from(now.gain) / f64::from(before.gain)).log10();
+        shifted(lane, clock, by.round() as i32)
+    } else {
+        // With another fader, nothing of the lane needs to stay.
+        let old = if same { &*before.gain_points } else { &[] };
+        let draw = |points: &[GainPoint]| volumes(points, now.gain);
+        splice(lane, clock, (old, &now.gain_points), |p| p.frame, draw)
+    };
+    points.map(Some).ok_or(Refused)
 }
 
-/// One side of the panner. `rest` is where it sits without drawn moves.
-pub(super) fn pan(
-    lane: &Lane,
-    clock: &Clock,
-    (before, now): (&[PanPoint], &[PanPoint]),
-    rest: Option<Pan>,
-    side: fn(Pan) -> Option<f32>,
-) -> Option<Vec<(Position, i32)>> {
-    let spot = |p: &PanPoint| {
-        let at = side(Pan {
-            left: p.left,
-            right: p.right,
-            center: 0.,
-        })?;
-        (at.abs() <= 1.).then(|| (at * 100.).round() as i32)
+/// The moves of one side of a panner.
+type Side = Vec<(u64, f32, bool)>;
+fn side(track: &Track, right: bool) -> Option<Side> {
+    let of = |p: &PanPoint| {
+        let at = if right { p.right? } else { p.left };
+        (at.abs() <= 1.).then_some((p.frame, at, p.step))
     };
-    if now.is_empty() {
-        let start = lane.points.first().map_or(Position::Samples(0), |p| p.0);
-        let at = side(rest?).filter(|x| x.abs() <= 1.)?;
-        return Some(vec![(start, (at * 100.).round() as i32)]);
+    if track.pan_points.is_empty() {
+        let pan = track.pan?;
+        let at = if right { pan.right? } else { pan.left };
+        return (at.abs() <= 1.).then(|| vec![(0, at, false)]);
     }
-    let draw = |points: &[PanPoint]| {
-        let mut out = Line::new();
-        for (n, p) in points.iter().enumerate() {
-            out.push((p.frame, spot(p)?));
-            if let Some(next) = points.get(n + 1).filter(|_| p.step) {
-                out.push((next.frame, spot(p)?));
-            }
+    track.pan_points.iter().map(of).collect()
+}
+fn side_at(points: &Side, at: u64) -> f32 {
+    let after = points.partition_point(|p| p.0 <= at);
+    match (after.checked_sub(1).map(|n| points[n]), points.get(after)) {
+        (Some((a, x, false)), Some(&(b, y, _))) => {
+            (f64::from(x) + f64::from(y - x) * ((at - a) as f64 / (b - a) as f64)) as f32
         }
-        Some(out)
+        (Some((_, x, _)), _) | (None, Some(&(_, x, _))) => x,
+        (None, None) => 0.,
+    }
+}
+/// The lane of one side of the panner. Our points hold both sides, so a side
+/// can have new points and still not move.
+pub(super) fn pan(lane: &Lane, clock: &Clock, before: &Track, now: &Track, right: bool) -> Drawn {
+    let new = side(now, right).ok_or(Refused)?;
+    let old = side(before, right).unwrap_or_default();
+    let same = |at| (side_at(&old, at) - side_at(&new, at)).abs() <= 1e-4;
+    if !old.is_empty() && edges(old.iter().chain(&new).map(|p| p.0)).all(same) {
+        return Ok(None);
+    }
+    if !lane.present {
+        return Err(Refused);
+    }
+    let spot = |at: f32| (at * 100.).round() as i32;
+    let points = if now.pan_points.is_empty() {
+        start(lane, clock).map(|at| vec![(at, spot(new[0].1))])
+    } else {
+        // A side at rest has nothing to keep.
+        let old = if before.pan_points.is_empty() {
+            &[]
+        } else {
+            &*old
+        };
+        let draw = |points: &[(u64, f32, bool)]| {
+            let mut out = Line::new();
+            for (n, &(frame, at, step)) in points.iter().enumerate() {
+                out.push((frame, spot(at)));
+                if let Some(next) = points.get(n + 1).filter(|_| step) {
+                    out.push((next.0, spot(at)));
+                }
+            }
+            Some(out)
+        };
+        splice(lane, clock, (old, &new), |p| p.0, draw)
     };
-    splice(lane, clock, (before, now), |p| p.frame, draw)
+    points.map(Some).ok_or(Refused)
 }
 
 /// Writes points into a lane that has an own size, timebase and value width.
@@ -318,7 +391,7 @@ fn edges(frames: impl Iterator<Item = u64>) -> impl Iterator<Item = u64> {
     let middles = middles.collect::<Vec<_>>();
     let around = all
         .into_iter()
-        .flat_map(|f| [f.saturating_sub(1), f, f + 1]);
+        .flat_map(|f| [f.saturating_sub(1), f, f.saturating_add(1)]);
     around.chain(middles)
 }
 /// The same for the moves of a panner.
