@@ -20,18 +20,15 @@ jobs:
         shell: bash
     env:
       PACKAGE: brotools-${{ matrix.name }}
-      FEATURES: ${{ startsWith(matrix.os, 'windows') && 'brotools/asio' || '' }}
     steps:
       - uses: actions/checkout@v5
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: rustup update stable
-      - if: runner.os == 'Windows'
-        run: scripts/asio-sdk.sh "$RUNNER_TEMP/asio" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked --features "$FEATURES"
-      - run: cargo build --release --locked --features "$FEATURES"
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
       - run: mkdir "$PACKAGE" && cp LICENSE "$PACKAGE/"
-      - run: scripts/notices.sh "$PACKAGE/Third-party licenses.txt" "$FEATURES"
+      - run: scripts/notices.sh "$PACKAGE/Third-party licenses.txt"
       - if: runner.os == 'Linux'
         run: |
           cp target/release/brotools packaging/linux/install.sh packaging/linux/brotools.desktop "$PACKAGE/"
