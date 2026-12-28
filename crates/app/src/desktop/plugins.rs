@@ -9,6 +9,13 @@ pub(super) struct Rack {
     slot: usize,
     /// Deepest recent gain reduction, falling back between updates.
     meter: f32,
+    /// The running processor the meter belongs to.
+    source: usize,
+}
+impl Rack {
+    pub(super) fn track(&self) -> usize {
+        self.track
+    }
 }
 /// A change to the chain, as opposed to a change of one control.
 enum Change {
@@ -17,6 +24,7 @@ enum Change {
     Swap(usize, usize),
     Key(usize, Option<String>),
     Structural(usize, &'static Param, f32),
+    Reset(usize),
 }
 
 impl Studio {
@@ -50,6 +58,7 @@ impl Studio {
             Change::Swap(a, b) => list.swap(a, b),
             Change::Key(i, key) => list[i].key = key,
             Change::Structural(i, p, value) => list[i].set(p, value),
+            Change::Reset(i) => list[i].params.clear(),
         }
         // Keep the view where it was. A new session would reset it.
         let solo = self.solo;
@@ -75,12 +84,19 @@ impl Studio {
         let title = format!("Inserts · {}", track.name);
         let mut inserts = track.inserts.clone();
         rack.slot = rack.slot.min(inserts.len().saturating_sub(1));
-        let fresh = self
+        let live = self
             .playback
             .as_ref()
-            .and_then(|p| p.inserts.get(rack.track)?.get(rack.slot)?.as_ref())
-            .map_or(0., |live| live.take_reduction());
-        rack.meter = fresh.min(rack.meter * 0.9);
+            .and_then(|p| p.inserts.get(rack.track)?.get(rack.slot)?.as_ref());
+        let fresh = live.map_or(0., |live| live.take_reduction());
+        let source = live.map_or(0, |live| std::sync::Arc::as_ptr(live) as usize);
+        if source == rack.source {
+            rack.meter = fresh.min(rack.meter * 0.9);
+        } else {
+            // What this slot collected while nobody watched is old news.
+            rack.source = source;
+            rack.meter = 0.;
+        }
         let mut open = true;
         let mut change = None;
         egui::Window::new(title)
@@ -221,8 +237,13 @@ fn editor(
             ui.colored_label(DIM, format!("in place of {}", c.name));
         }
         if ui.button("Reset").clicked() {
-            for p in s.params.iter().filter(|p| !p.structural) {
-                insert.set(p, p.default);
+            if s.params
+                .iter()
+                .any(|p| p.structural && insert.value(p) != p.default)
+            {
+                *change = Some(Change::Reset(slot));
+            } else {
+                insert.params.clear();
             }
         }
     });
@@ -292,8 +313,9 @@ fn controls(
                 match p.choices {
                     ["Off", "On"] => {
                         let mut on = value > 0.5;
-                        ui.checkbox(&mut on, "");
-                        value = f32::from(on);
+                        if ui.checkbox(&mut on, "").changed() {
+                            value = f32::from(on);
+                        }
                     }
                     [] => {
                         ui.add(
@@ -377,5 +399,33 @@ mod tests {
         app.run(Action::Undo(true))?;
         assert_eq!(ids(&app), ["eq7"]);
         Ok(())
+    }
+    #[test]
+    fn the_window_closes_when_its_track_goes_away() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let track = |name: &str| brotools_engine::Track::auxiliary(name.into());
+        let session = |names: &[&str]| Session {
+            version: 1,
+            sample_rate: 48_000,
+            locations: vec![],
+            minimum_frames: Some(100),
+            tracks: names.iter().map(|n| track(n)).collect(),
+        };
+        let mut app = Studio::default();
+        let path = dir.path().join("a.brotools");
+        app.refresh(
+            session(&["A", "B", "C"]),
+            path.clone(),
+            MediaPool::default(),
+        )?;
+        let mut check = |names: &[&str], path: PathBuf, stays: bool| -> Result<()> {
+            app.open_rack(1);
+            app.refresh(session(names), path, MediaPool::default())?;
+            assert_eq!(app.rack.is_some(), stays, "{names:?}");
+            Ok(())
+        };
+        check(&["A", "B", "C"], path.clone(), true)?;
+        check(&["B", "C"], path.clone(), false)?;
+        check(&["B", "C"], dir.path().join("b.brotools"), false)
     }
 }
