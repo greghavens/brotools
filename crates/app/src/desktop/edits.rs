@@ -55,6 +55,22 @@ pub(super) enum Cut {
     /// The same as far as the recording reaches.
     File(bool, bool),
 }
+impl Command {
+    /// Whether it adds, removes and reorders no clip.
+    fn steady(&self, old: &Session, new: &Session) -> bool {
+        match self {
+            Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
+            Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
+            Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
+            // It can only remove clips.
+            Self::Trim(_) => {
+                let count = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+                count(old) == count(new)
+            }
+            _ => false,
+        }
+    }
+}
 /// Changes to the selection alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Select {
@@ -82,6 +98,8 @@ pub(super) struct Editing {
     last: Option<Kept>,
     /// A range that an edit put around its clips. Any other one was drawn.
     pub made: Option<tools::Span>,
+    /// The edit under way leaves every clip its place in the list.
+    pub steady: bool,
 }
 /// A selection to come back to.
 #[derive(Clone)]
@@ -104,13 +122,21 @@ impl Editing {
     pub fn forget(&mut self) {
         (self.seen, self.last, self.made) = (None, None, None);
     }
-    /// Give up remembered clips whose track this edit has rearranged.
-    pub fn follow(&mut self, old: &Session, new: &Session) {
+    /// Give up remembered clips on tracks that this edit changed, unless it is
+    /// one that leaves every clip its place in the list. What a track held
+    /// before and after does not tell, as clips can equal each other.
+    pub fn follow(&mut self, old: &Session, new: &Session, steady: bool) {
         for kept in [&mut self.seen, &mut self.last].into_iter().flatten() {
             if let Some((t, _)) = kept.clip {
                 let rows = old.tracks.get(t).zip(new.tracks.get(t));
-                kept.lost |= !rows.is_some_and(|(a, b)| in_place(&a.clips, &b.clips));
+                kept.lost |= !steady && !rows.is_some_and(|(a, b)| a.clips == b.clips);
             }
+        }
+    }
+    /// Give up all remembered clips, as undo can pass over many edits.
+    pub fn lose(&mut self) {
+        for kept in [&mut self.seen, &mut self.last].into_iter().flatten() {
+            kept.lost = true;
         }
     }
 }
@@ -242,21 +268,16 @@ pub(super) fn same_tracks(a: &Session, b: &Session) -> bool {
     };
     row(a) == row(b)
 }
-/// Whether each clip kept its place in the list, though it may have been moved
-/// or trimmed. Values alone cannot tell, as clips can equal each other.
-fn in_place(old: &[Clip], new: &[Clip]) -> bool {
-    let place = |c: &Clip| i128::from(c.start) - i128::from(c.offset);
-    let stayed = |(a, b): (&Clip, &Clip)| {
-        (&a.media, &a.sha256, &a.right) == (&b.media, &b.sha256, &b.right)
-            && (place(a) == place(b) || (a.offset, a.frames) == (b.offset, b.frames))
-    };
-    old.len() == new.len() && old.iter().zip(new).all(stayed)
-}
 /// Where a clip went in an edit that may have added or removed others.
-fn follow(old: &Session, new: &Session, (t, c): (usize, usize)) -> Option<(usize, usize)> {
+fn follow(
+    old: &Session,
+    new: &Session,
+    (t, c): (usize, usize),
+    steady: bool,
+) -> Option<(usize, usize)> {
     let (before, after) = (&old.tracks.get(t)?.clips, &new.tracks.get(t)?.clips);
     let was = before.get(c)?;
-    if before.len() == after.len() {
+    if steady || before == after {
         return Some((t, c));
     }
     let place = |c: &Clip| i128::from(c.start) - i128::from(c.offset);
@@ -477,6 +498,8 @@ impl Studio {
         let drawn = self.drawn() && !matches!(command, Command::Snap(_) | Command::Quantize);
         let (span, selection) = (self.span.clone(), self.selection);
         let target = self.paste_target;
+        let steady = command.steady(&before, &next);
+        self.editing.steady = steady;
         if let Err(e) = self.refresh(next, self.path.clone(), pool) {
             // Written a moment ago for this step, and nothing refers to it.
             for file in &done.files {
@@ -496,7 +519,7 @@ impl Studio {
                 if !drawn && span.as_ref().is_some_and(mixed) {
                     self.selection = match command {
                         Command::Repeat(_) => done.clip,
-                        _ => first.and_then(|one| follow(&before, doc, one)),
+                        _ => first.and_then(|one| follow(&before, doc, one, steady)),
                     };
                 } else {
                     self.editing.made = span.clone().filter(|_| !drawn);
@@ -507,7 +530,7 @@ impl Studio {
                 self.span = span;
                 let doc = self.doc.as_ref();
                 let kept = selection.filter(|_| !matches!(command, Command::Delete));
-                self.selection = kept.and_then(|one| follow(&before, doc?, one));
+                self.selection = kept.and_then(|one| follow(&before, doc?, one, steady));
             }
         }
         self.history.record(before);
