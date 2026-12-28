@@ -1,7 +1,8 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
-    Frame, GainPoint, Mixer, Result, Track,
+    Frame, GainPoint, Mixer, Pan, Result, Track,
     automation::{Curve, Trim},
+    pan::place,
     plugins::{self, Controls, MAX_TAIL, Pad, Plan, Rack},
 };
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,10 @@ pub struct Send {
     pub bus: String,
     pub gain: f32,
     pub pre_fader: bool,
+    /// None follows the strip after the fader and leaves both sides in place
+    /// ahead of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<Pan>,
 }
 impl Track {
     pub fn auxiliary(name: String) -> Self {
@@ -39,6 +44,7 @@ impl Track {
             name,
             gain: 1.,
             balance: 0.,
+            pan: None,
             mute: false,
             midi: None,
             gain_points: Default::default(),
@@ -58,9 +64,13 @@ struct Edge {
     /// Feeds a detector buffer instead of the target strip.
     key: Option<usize>,
     pad: Pad,
+    /// Placement of a send that does not follow its strip.
+    place: Option<[Frame; 2]>,
 }
 struct Node {
     auxiliary: bool,
+    /// The strip places each side itself.
+    placed: bool,
     /// Holds local audio until the slowest input of the strip arrives.
     entry: Pad,
     /// Automation travels with the audio it belongs to, through loops too.
@@ -92,6 +102,17 @@ fn add(input: &[Frame], output: &mut [Frame], gain: Frame, send: f32) {
     }
 }
 
+fn lay(input: &[Frame], output: &mut [Frame], spot: Option<[Frame; 2]>, gain: Frame, send: f32) {
+    let Some(spot) = spot else {
+        return add(input, output, gain, send);
+    };
+    for (src, dst) in input.iter().zip(output) {
+        let x = place(*src, spot);
+        dst[0] += x[0] * gain[0] * send;
+        dst[1] += x[1] * gain[1] * send;
+    }
+}
+
 impl Graph {
     pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
         let mut key_count = 0;
@@ -108,7 +129,7 @@ impl Graph {
             let (racks, live): (Vec<_>, Vec<_>) = built.unzip();
             (racks, Controls::new(live))
         };
-        let direct = !processed && tracks.iter().all(|t| t.routing.direct());
+        let direct = !processed && tracks.iter().all(|t| t.routing.direct() && t.pan.is_none());
         if !capture && direct {
             // Nothing here is processed, so this only lists absent controls.
             return Ok((None, build().1));
@@ -136,31 +157,34 @@ impl Graph {
         let mut nodes = Vec::with_capacity(tracks.len());
         for t in tracks {
             let mut edges = Vec::new();
-            let mut connect = |name: &String, gain: f32, pre: bool| -> Result<()> {
-                let &target = names
-                    .get(name)
-                    .ok_or_else(|| format!("unknown bus {name} on {}", t.name))?;
-                if !(0.0..=4.0).contains(&gain) {
-                    return Err(format!("send level out of range on {}", t.name).into());
-                }
-                incoming[target] += 1;
-                edges.push(Edge {
-                    target,
-                    gain,
-                    pre,
-                    key: None,
-                    pad: Pad::new(0),
-                });
-                Ok(())
-            };
+            let mut connect =
+                |name: &String, gain: f32, pre: bool, pan: Option<Pan>| -> Result<()> {
+                    let &target = names
+                        .get(name)
+                        .ok_or_else(|| format!("unknown bus {name} on {}", t.name))?;
+                    if !(0.0..=4.0).contains(&gain) {
+                        return Err(format!("send level out of range on {}", t.name).into());
+                    }
+                    incoming[target] += 1;
+                    edges.push(Edge {
+                        target,
+                        gain,
+                        pre,
+                        place: pan.map(Pan::spread),
+                        key: None,
+                        pad: Pad::new(0),
+                    });
+                    Ok(())
+                };
             if let Some(name) = &t.routing.output {
-                connect(name, 1., false)?;
+                connect(name, 1., false, None)?;
             }
             for send in &t.routing.sends {
-                connect(&send.bus, send.gain, send.pre_fader)?;
+                connect(&send.bus, send.gain, send.pre_fader, send.pan)?;
             }
             nodes.push(Node {
                 auxiliary: t.routing.auxiliary,
+                placed: t.pan.is_some(),
                 entry: Pad::new(0),
                 level: Pad::new(0),
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
@@ -185,6 +209,7 @@ impl Graph {
                 target,
                 gain: 1.,
                 pre: true,
+                place: None,
                 key: Some(key),
                 pad: Pad::new(0),
             });
@@ -339,7 +364,7 @@ impl Graph {
         timeline: std::ops::Range<u64>,
         offset: usize,
         mixer: &Mixer,
-        monitor: Option<&[[Trim; 2]]>,
+        monitor: Option<&[[Trim; 4]]>,
         curves: &[Arc<[GainPoint]>],
     ) {
         let Self {
@@ -361,15 +386,19 @@ impl Graph {
         for &i in order.iter() {
             racks[i].run(&mut buffers[i][..out.len()], keys);
             let node = &mut nodes[i];
-            let [post, pre] = monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
+            let [post, pre, left, right] =
+                monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
+            // Faders, automation and pan of a resting strip are constant.
+            let still = !post.active() && !pre.active() && !left.active() && !right.active();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
                 && node
                     .edges
                     .iter()
                     .all(|e| e.key.is_none() && e.pad.is_empty());
-            if aligned && curves[i].is_empty() && !post.active() && !pre.active() {
+            if aligned && curves[i].is_empty() && still {
+                let spot = node.placed.then(|| [left.at(0), right.at(0)]);
                 if node.master.is_some() {
-                    add(&buffers[i], out, post.at(0), 1.);
+                    lay(&buffers[i], out, spot, post.at(0), 1.);
                 }
                 for edge in &node.edges {
                     // A self-edge would have failed topological validation.
@@ -381,7 +410,8 @@ impl Graph {
                         (&after[0], &mut before[edge.target])
                     };
                     let gain = if edge.pre { pre.at(0) } else { post.at(0) };
-                    add(input, &mut output[..out.len()], gain, edge.gain);
+                    let spot = edge.place.or(spot.filter(|_| !edge.pre));
+                    lay(input, &mut output[..out.len()], spot, gain, edge.gain);
                 }
                 continue;
             }
@@ -400,18 +430,26 @@ impl Graph {
                     curve.sample()
                 });
                 let level = node.level.step([level; 2])[0];
-                let mixed = [src[0] * gain[0] * level, src[1] * gain[1] * level];
+                let at = offset + n + 1;
+                let set = if node.placed {
+                    place(src, [left.at(at), right.at(at)])
+                } else {
+                    src
+                };
+                let fade = |x: Frame| [x[0] * gain[0] * level, x[1] * gain[1] * level];
+                let mixed = fade(set);
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
                     dst[0] += mixed[0];
                     dst[1] += mixed[1];
                 }
                 for edge in &mut node.edges {
+                    let own = edge.place.map(|spot| place(src, spot));
                     let signal = if edge.pre {
-                        let gate = pre.at(offset + n + 1)[0];
-                        [src[0] * gate, src[1] * gate]
+                        let gate = pre.at(at)[0];
+                        own.unwrap_or(src).map(|x| x * gate)
                     } else {
-                        mixed
+                        own.map_or(mixed, fade)
                     };
                     let signal = edge.pad.step(signal);
                     if let Some(key) = edge.key {
