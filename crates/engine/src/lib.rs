@@ -73,6 +73,10 @@ impl Location {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
+    /// What this track is in the file it was opened from. It outlives renaming
+    /// and reordering, so that edits find their way back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take: Option<Take>,
     #[serde(default, skip_serializing_if = "Routing::direct")]
@@ -178,6 +182,7 @@ impl Session {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                origin: None,
                 pan_points: Default::default(),
                 inserts: vec![],
                 midi: None,
