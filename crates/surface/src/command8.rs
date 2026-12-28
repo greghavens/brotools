@@ -133,6 +133,11 @@ impl Command8 {
     }
     fn message(&mut self, message: Message, now: Duration, io: &mut Io) {
         let input = match message {
+            Message::Reset => {
+                self.woken = None;
+                self.held = [None; 2];
+                std::mem::take(&mut self.up).then_some(Input::Down)
+            }
             // Never answered: it would return the answer for ever.
             Message::Short(0x90, 0, 0x7f) => {
                 self.heard = now;
@@ -141,6 +146,8 @@ impl Command8 {
                 }
                 None
             }
+            // Without its answer there is no end to a hold either.
+            _ if !self.up => None,
             Message::Short(0x90, number, value) => {
                 let (down, id) = (value & 0x40 != 0, value & 0x3f);
                 let strip = usize::from(id);
