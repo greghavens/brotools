@@ -1,0 +1,267 @@
+//! Presses on the real controls of both windows.
+use super::*;
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, epaint::Shape};
+
+struct Window {
+    ctx: egui::Context,
+    studio: Studio,
+    time: f64,
+    _dir: tempfile::TempDir,
+}
+impl Window {
+    /// Two mono tracks, a stereo one and an effect return.
+    fn new(view: mix::View) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Arm.brotools");
+        let pan = |left, right| {
+            Some(brotools_engine::Pan {
+                left,
+                right,
+                center: 0.,
+            })
+        };
+        let mut doc = blank();
+        for (name, pan) in [
+            ("Kick", pan(0., None)),
+            ("Snare", pan(0., None)),
+            ("Keys", pan(-1., Some(1.))),
+        ] {
+            let mut track = Track::auxiliary(name.into());
+            track.routing.auxiliary = false;
+            track.pan = pan;
+            doc.tracks.push(track);
+        }
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc.save_new(&path)?;
+        let mut studio = Studio {
+            view,
+            ..Default::default()
+        };
+        studio.run(Action::Open(path))?;
+        // Never look for real devices.
+        studio.io.defaults.input = 4;
+        Ok(Self {
+            ctx: egui::Context::default(),
+            studio,
+            time: 0.,
+            _dir: dir,
+        })
+    }
+    fn frame(&mut self, modifiers: Modifiers, events: Vec<Event>) -> egui::FullOutput {
+        self.time += 0.25;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 900.))),
+            time: Some(self.time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        self.ctx.clone().run(input, |ctx| {
+            studio.shortcuts(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| match studio.view {
+                mix::View::Edit => studio.timeline(ui),
+                mix::View::Mix => studio.mix_window(ui),
+            });
+        })
+    }
+    /// Where the control with this name is on the nth track that shows it.
+    fn find(&mut self, name: &str, nth: usize) -> Pos2 {
+        let named = |ctx: &egui::Context, on| {
+            ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = on);
+        };
+        named(&self.ctx, true);
+        self.frame(Modifiers::NONE, vec![]);
+        self.frame(Modifiers::NONE, vec![]);
+        named(&self.ctx, false);
+        let mut found = self.ctx.viewport(|v| {
+            let all = &v.prev_pass.widgets;
+            let rects = all.layers().flat_map(|(_, rects)| rects);
+            let ours = rects.filter(|r| {
+                let info = all.info(r.id);
+                info.is_some_and(|i| i.label.as_deref() == Some(name))
+            });
+            ours.map(|r| r.rect.center()).collect::<Vec<_>>()
+        });
+        found.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
+        *found.get(nth).unwrap_or_else(|| panic!("no {name}"))
+    }
+    fn click(&mut self, pos: Pos2, modifiers: Modifiers) {
+        self.frame(modifiers, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            self.frame(modifiers, vec![button]);
+        }
+    }
+    fn press(&mut self, name: &str, nth: usize, modifiers: Modifiers) {
+        let at = self.find(name, nth);
+        self.click(at, modifiers);
+    }
+    fn words(&mut self) -> Vec<(String, Pos2)> {
+        let out = self.frame(Modifiers::NONE, vec![]);
+        let shown = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some((t.galley.text().into(), t.pos + t.galley.size() / 2.)),
+            _ => None,
+        });
+        shown.collect()
+    }
+    fn choose(&mut self, track: usize, input: &str) {
+        self.press("Input", track, Modifiers::NONE);
+        self.words();
+        let words = self.words();
+        let at = words.iter().rfind(|w| w.0 == input).expect("the input").1;
+        self.click(at, Modifiers::NONE);
+    }
+    fn key(&mut self, modifiers: Modifiers, key: egui::Key) {
+        let event = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        self.frame(modifiers, vec![event]);
+    }
+    fn armed(&self) -> Vec<usize> {
+        (0..9).filter(|&i| self.studio.arm.has(i)).collect()
+    }
+    fn input(&self, i: usize) -> Option<Input> {
+        self.studio.doc.as_ref().unwrap().tracks[i].input
+    }
+}
+const BOTH: [mix::View; 2] = [mix::View::Edit, mix::View::Mix];
+const SAFE: Modifiers = Modifiers::COMMAND;
+
+#[test]
+fn clicks_arm_one_track_all_tracks_or_the_picked_one() -> Result<()> {
+    for view in BOTH {
+        let mut w = Window::new(view)?;
+        let record = "Record Enable";
+        w.press(record, 1, Modifiers::NONE);
+        w.press(record, 0, Modifiers::NONE);
+        assert_eq!(w.armed(), [0, 1]);
+        // From an armed track, all are put out.
+        w.press(record, 0, Modifiers::ALT);
+        assert!(w.armed().is_empty());
+        // The effect return has nothing to record.
+        w.press(record, 0, Modifiers::ALT);
+        assert_eq!(w.armed(), [0, 1, 2]);
+        w.studio.paste_target = Some(2);
+        w.press(record, 0, Modifiers::ALT | Modifiers::SHIFT);
+        assert_eq!(w.armed(), [0, 1]);
+        w.press(record, 3, Modifiers::NONE);
+        assert_eq!(w.armed(), [0, 1]);
+        assert!(!w.studio.dirty());
+    }
+    Ok(())
+}
+#[test]
+fn a_safe_track_cannot_be_armed() -> Result<()> {
+    for view in BOTH {
+        let mut w = Window::new(view)?;
+        let record = "Record Enable";
+        w.press(record, 1, Modifiers::NONE);
+        w.press(record, 1, SAFE);
+        assert!(w.armed().is_empty());
+        w.press(record, 1, Modifiers::NONE);
+        assert!(w.armed().is_empty());
+        w.press(record, 0, Modifiers::ALT);
+        assert_eq!(w.armed(), [0, 2]);
+        w.press(record, 1, SAFE);
+        w.press(record, 1, Modifiers::NONE);
+        assert_eq!(w.armed(), [0, 1, 2]);
+        w.press(record, 0, SAFE | Modifiers::ALT);
+        assert!(w.armed().is_empty());
+        assert!((0..3).all(|i| w.studio.arm.lamp(i, 0).safe));
+    }
+    Ok(())
+}
+#[test]
+fn the_input_menu_fits_the_track_and_can_be_undone() -> Result<()> {
+    for view in BOTH {
+        let mut w = Window::new(view)?;
+        let saved = std::fs::read_to_string(&w.studio.path)?;
+        assert!(!saved.contains("\"input\""));
+        w.press("Input", 0, Modifiers::NONE);
+        w.words();
+        let shown = w.words().into_iter().map(|t| t.0);
+        let shown = shown.filter(|t| t.starts_with("In ")).collect::<Vec<_>>();
+        assert_eq!(shown, ["In 1", "In 2", "In 3", "In 4"]);
+        w.click(pos2(1300., 850.), Modifiers::NONE);
+        w.choose(0, "In 3");
+        w.choose(2, "In 3–4");
+        let input = |first, stereo| Some(Input { first, stereo });
+        assert_eq!([w.input(0), w.input(2)], [input(2, false), input(2, true)]);
+        // Saved with the track, and read back.
+        let copy = w._dir.path().join("Copy.brotools");
+        w.studio.commit_pending_mix();
+        w.studio.doc.as_ref().unwrap().save_new(&copy)?;
+        assert_eq!(Some(Session::load(&copy)?), w.studio.doc);
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!([w.input(0), w.input(2)], [input(2, false), None]);
+        w.studio.run(Action::Undo(false))?;
+        assert!(!w.studio.dirty());
+    }
+    Ok(())
+}
+#[test]
+fn keys_reach_the_picked_track_and_the_armed_ones() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    w.studio.pick(1);
+    w.key(Modifiers::SHIFT, egui::Key::R);
+    w.key(Modifiers::SHIFT, egui::Key::I);
+    assert_eq!(w.armed(), [1]);
+    let inputs = |w: &Window| [0, 1, 2].map(|i| w.studio.arm.lamp(i, 0).input);
+    assert_eq!(inputs(&w), [false, true, false]);
+    w.press("Record Enable", 0, Modifiers::NONE);
+    w.key(Modifiers::ALT, egui::Key::K);
+    assert_eq!(inputs(&w), [true, true, false]);
+    w.key(Modifiers::ALT, egui::Key::K);
+    assert_eq!(inputs(&w), [false; 3]);
+    w.press("Input Monitor", 2, Modifiers::ALT);
+    assert_eq!(inputs(&w), [true; 3]);
+    Ok(())
+}
+#[test]
+fn lights_follow_their_tracks_through_edits_and_undo() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    w.press("Record Enable", 1, Modifiers::NONE);
+    w.press("Input Monitor", 2, Modifiers::NONE);
+    w.press("Record Enable", 0, SAFE);
+    let lit = |w: &Window| {
+        let lamp = |i| w.studio.arm.lamp(i, 0);
+        let find = |f: fn(Lamp) -> bool| (0..9).find(|&i| f(lamp(i)));
+        [find(|l| l.safe), find(|l| l.on), find(|l| l.input)]
+    };
+    assert_eq!(lit(&w), [Some(0), Some(1), Some(2)]);
+    let before = w.studio.doc.clone().unwrap();
+    let mut next = before.clone();
+    next.tracks.rotate_right(1);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(next, path.clone(), pool.clone())?;
+    w.studio.history.record(before);
+    assert_eq!(lit(&w), [Some(1), Some(2), Some(3)]);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(lit(&w), [Some(0), Some(1), Some(2)]);
+    let mut fewer = w.studio.doc.clone().unwrap();
+    fewer.tracks.remove(1);
+    w.studio.refresh(fewer, path.clone(), pool)?;
+    assert_eq!(lit(&w), [Some(0), None, Some(1)]);
+    w.studio.doc = w.studio.saved.clone();
+    w.studio.run(Action::Open(path))?;
+    Ok(())
+}
+#[test]
+fn a_control_surface_arms_the_same_tracks() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    w.studio.arm(1, Press::Record(Reach::One));
+    let state = w.studio.shown();
+    let arm = state.tracks.iter().map(|t| t.arm).collect::<Vec<_>>();
+    assert_eq!(arm, [false, true, false, false]);
+    Ok(())
+}
