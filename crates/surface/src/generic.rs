@@ -154,6 +154,41 @@ pub(crate) fn check(controls: &[Control], strips: usize) -> Result<(), String> {
     Ok(())
 }
 
+enum Hand {
+    On,
+    Off,
+    /// A cut message may have ended the touch.
+    Lost,
+}
+/// Which controls feel a hand on which fader.
+#[derive(Default)]
+struct Touches {
+    sure: Vec<(usize, usize)>,
+    unsure: Vec<(usize, usize)>,
+}
+impl Touches {
+    fn set(&mut self, source: usize, fader: usize, hand: Hand) -> Option<Input> {
+        let this = (source, fader);
+        let known = self.sure.contains(&this) || self.unsure.contains(&this);
+        self.sure.retain(|t| *t != this);
+        self.unsure.retain(|t| *t != this);
+        match hand {
+            Hand::On => self.sure.push(this),
+            _ if !known => return None,
+            Hand::Off => {}
+            Hand::Lost => self.unsure.push(this),
+        }
+        let any = |all: &[(usize, usize)]| all.iter().any(|t| t.1 == fader);
+        Some(if any(&self.sure) {
+            Input::Touch(fader, true)
+        } else if any(&self.unsure) {
+            Input::Doubt(fader)
+        } else {
+            Input::Touch(fader, false)
+        })
+    }
+}
+
 pub(crate) struct Generic {
     controls: Vec<Control>,
     mmc: bool,
@@ -163,6 +198,7 @@ pub(crate) struct Generic {
     /// High halves waiting for their low halves.
     high: Vec<Option<u8>>,
     holds: Holds,
+    touches: Touches,
 }
 
 fn ticks(mode: Mode, value: i32) -> i32 {
@@ -207,6 +243,7 @@ impl Generic {
             up: false,
             high: vec![None; profile.controls.len()],
             holds: Holds::default(),
+            touches: Touches::default(),
         }
     }
     /// Any message proves that something is there.
@@ -236,16 +273,23 @@ impl Generic {
                     if !here || first.is_some_and(|n| n != c.number) {
                         continue;
                     }
-                    let mut lost = |end| self.holds.set(source, end, false, now);
-                    let touch = |fader| (Input::Touch(fader, false), Input::Doubt(fader));
-                    let (end, doubt) = match c.does {
-                        Action::Touch(n) => touch(usize::from(n) - 1),
-                        Action::TouchMaster => touch(MASTER),
-                        Action::Button(b) => (Input::Button(b, false), Input::Button(b, false)),
-                        _ => continue,
-                    };
-                    if lost(end) {
-                        io.inputs.push(doubt);
+                    match c.does {
+                        Action::Touch(n) => {
+                            let fader = usize::from(n) - 1;
+                            io.inputs
+                                .extend(self.touches.set(source, fader, Hand::Lost));
+                        }
+                        Action::TouchMaster => {
+                            io.inputs
+                                .extend(self.touches.set(source, MASTER, Hand::Lost));
+                        }
+                        Action::Button(b) => {
+                            let end = Input::Button(b, false);
+                            if self.holds.set(source, end, false, now) {
+                                io.inputs.push(end);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 return;
@@ -253,6 +297,7 @@ impl Generic {
             Message::Reset => {
                 self.high.fill(None);
                 self.holds.clear();
+                self.touches = Touches::default();
                 if std::mem::take(&mut self.up) {
                     io.inputs.push(Input::Down);
                 }
@@ -284,20 +329,13 @@ impl Generic {
             let down = at > 0. || c.mode == Mode::Latch;
             let strip = usize::from(c.strip().unwrap_or(1)) - 1;
             let key = |key| down.then_some(Input::Strip(strip, key));
+            let hand = if down { Hand::On } else { Hand::Off };
             let mut hold = |end| self.holds.set(source, end, down, now);
             let input = match c.does {
                 Action::Fader(_) => Some(Input::Fader(strip, at)),
                 Action::Master => Some(Input::Fader(MASTER, at)),
-                Action::Touch(_) => {
-                    hold(Input::Touch(strip, false));
-                    let down = self.holds.has(Input::Touch(strip, false));
-                    Some(Input::Touch(strip, down))
-                }
-                Action::TouchMaster => {
-                    hold(Input::Touch(MASTER, false));
-                    let down = self.holds.has(Input::Touch(MASTER, false));
-                    Some(Input::Touch(MASTER, down))
-                }
+                Action::Touch(_) => self.touches.set(source, strip, hand),
+                Action::TouchMaster => self.touches.set(source, MASTER, hand),
                 Action::Pan(_) => Some(Input::Knob(strip, at)),
                 Action::Turn(_) => Some(Input::Pot(strip, ticks(c.mode, raw.into()))),
                 Action::Jog => Some(Input::Jog(ticks(c.mode, raw.into()))),
@@ -328,6 +366,7 @@ impl Codec for Generic {
         self.parser = Parser::default();
         self.high.fill(None);
         self.holds.clear();
+        self.touches = Touches::default();
         (self.open, self.up) = (false, false);
     }
     fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io) {
