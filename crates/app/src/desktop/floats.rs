@@ -39,6 +39,7 @@ impl Studio {
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         let mut act = None;
         let mut keys = [None, None, None, None];
+        let free = free && self.recording.is_none();
         if self.floats.transport {
             let size = vec2(317., 84.);
             (self.floats.transport, keys[0]) = float(ctx, "Transport", size, size, |ui| {
@@ -46,6 +47,8 @@ impl Studio {
                 ui.add_enabled_ui(free, |ui| self.transport(ui, all.min));
             });
         }
+        // The Transport may just have started a take.
+        let free = free && self.recording.is_none();
         if self.floats.counter {
             (self.floats.counter, keys[1]) =
                 float(ctx, "Big Counter", vec2(574., 86.), vec2(287., 43.), |ui| {
