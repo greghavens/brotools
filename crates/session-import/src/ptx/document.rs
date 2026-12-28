@@ -1,4 +1,4 @@
-//! Field decoding for the records Brotools understands. No conversion here.
+//! Field decoding for the records Bro Tools understands. No conversion here.
 use super::container::{Block, Container, Cursor};
 use brotools_engine::Result;
 use serde::Serialize;
