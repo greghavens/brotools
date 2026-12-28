@@ -55,6 +55,12 @@ pub(super) fn edge(clip: &mut Clip, incoming: bool, length: u64, shape: FadeShap
     Ok(())
 }
 
+/// What each channel of a clip plays.
+fn sides(clip: &Clip) -> impl Iterator<Item = (usize, &std::path::Path)> {
+    let right = clip.right.as_ref().map_or(&clip.media, |r| &r.media);
+    [clip.media.as_path(), right].into_iter().enumerate()
+}
+
 impl Track {
     /// Apply one overlap at a cursor, or all unambiguous overlaps in the
     /// track. Stage both sides of every transition before committing any.
@@ -63,12 +69,12 @@ impl Track {
         let mut starts = BTreeSet::new();
         let mut ends = BTreeSet::new();
         for (i, c) in self.clips.iter().enumerate() {
-            starts.insert((&c.media, c.offset, c.start));
-            ends.insert((
-                &c.media,
-                c.offset.checked_add(c.frames).ok_or("source overflow")?,
-                c.start.checked_add(c.frames).ok_or("timeline overflow")?,
-            ));
+            let last = c.offset.checked_add(c.frames).ok_or("source overflow")?;
+            let end = c.start.checked_add(c.frames).ok_or("timeline overflow")?;
+            for side in sides(c) {
+                starts.insert((side, c.offset, c.start));
+                ends.insert((side, last, end));
+            }
             spans.push((
                 c.start,
                 c.start.checked_add(c.frames).ok_or("timeline overflow")?,
@@ -97,8 +103,8 @@ impl Track {
             }
             let a = &self.clips[left];
             let b = &self.clips[right];
-            if starts.contains(&(&a.media, a.offset + a.frames, end))
-                || ends.contains(&(&b.media, b.offset, next))
+            if sides(a).any(|s| starts.contains(&(s, a.offset + a.frames, end)))
+                || sides(b).any(|s| ends.contains(&(s, b.offset, next)))
             {
                 return Err(
                     "overlap touches a continuous split. Edit the split envelopes manually".into(),
