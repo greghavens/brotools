@@ -470,7 +470,7 @@ impl Process for Multiband {
         for (turn, hz) in self.turns.iter_mut().zip([edges[2], edges[0]]) {
             turn.design(Shape::All, hz, FRAC_1_SQRT_2, 0., self.rate);
         }
-        for (band, p) in self.bands.iter_mut().zip(p[5..].chunks_exact(BAND)) {
+        for (band, p) in self.bands.iter_mut().zip(p[5..].as_chunks::<BAND>().0) {
             let v = |i: usize| f64::from(p[i]);
             *band = Band {
                 active: p[0] > 0.5,
