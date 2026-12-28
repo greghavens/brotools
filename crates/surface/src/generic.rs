@@ -1,0 +1,360 @@
+//! Any other controller, message by message, and MIDI learn.
+use crate::{
+    Button, Pot, Profile, StripKey,
+    codec::{Codec, Face, Input, Io, MASTER, Sent, Slot, StripFace, travel},
+    wire::{Message, Parser},
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+const MOST_CONTROLS: usize = 1024;
+
+/// What a control does. Strips count from 1, as printed on hardware.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Fader(u8),
+    Master,
+    Touch(u8),
+    /// A pan knob with ends.
+    Pan(u8),
+    /// A knob without ends.
+    Turn(u8),
+    Select(u8),
+    Solo(u8),
+    Mute(u8),
+    Arm(u8),
+    Jog,
+    Button(Button),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Note,
+    Cc,
+    /// High bits on `number`, low bits on `number` + 32.
+    Cc14,
+    Pitch,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// A position, or a button that sends on and off.
+    #[default]
+    Absolute,
+    /// A button that alternates between two values. Every message is a press.
+    Latch,
+    /// Clicks added to 64.
+    Offset,
+    /// Clicks with 64 as the sign of counter-clockwise.
+    SignBit,
+    /// Clicks in seven-bit two's complement.
+    TwosComplement,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Control {
+    pub does: Action,
+    pub kind: Kind,
+    /// From 1 to 16.
+    pub channel: u8,
+    #[serde(default)]
+    pub number: u8,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Send the value back for a light or a motor.
+    #[serde(default)]
+    pub feedback: bool,
+}
+impl Control {
+    fn strip(&self) -> Option<u8> {
+        match self.does {
+            Action::Fader(n)
+            | Action::Touch(n)
+            | Action::Pan(n)
+            | Action::Turn(n)
+            | Action::Select(n)
+            | Action::Solo(n)
+            | Action::Mute(n)
+            | Action::Arm(n) => Some(n),
+            Action::Master | Action::Jog | Action::Button(_) => None,
+        }
+    }
+    /// Whether both would answer to the same message.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        let numbers = |c: &Self| match c.kind {
+            Kind::Cc14 => [c.number, c.number + 32],
+            _ => [c.number; 2],
+        };
+        let family = |c: &Self| match c.kind {
+            Kind::Note => 0,
+            Kind::Cc | Kind::Cc14 => 1,
+            Kind::Pitch => 2,
+        };
+        self.channel == other.channel
+            && family(self) == family(other)
+            && (family(self) == 2 || numbers(self).iter().any(|n| numbers(other).contains(n)))
+    }
+}
+fn is_button(action: Action) -> bool {
+    use Action::*;
+    !matches!(action, Fader(_) | Master | Pan(_) | Turn(_) | Jog)
+}
+
+pub(crate) fn check(controls: &[Control], strips: usize) -> Result<(), String> {
+    if controls.len() > MOST_CONTROLS {
+        return Err(format!("more than {MOST_CONTROLS} controls"));
+    }
+    for (i, c) in controls.iter().enumerate() {
+        let turns = matches!(c.does, Action::Turn(_) | Action::Jog);
+        let fits = match c.mode {
+            Mode::Absolute => !turns,
+            Mode::Latch => is_button(c.does) && !matches!(c.does, Action::Touch(_)),
+            _ => turns && c.kind == Kind::Cc,
+        };
+        let wrong = if !(1..=16).contains(&c.channel) || c.number > 127 {
+            "channel or number out of range"
+        } else if c.kind == Kind::Cc14 && c.number > 31 {
+            "14-bit controllers use numbers 0 to 31"
+        } else if c.strip().is_some_and(|n| n == 0 || usize::from(n) > strips) {
+            "there is no such strip"
+        } else if !fits {
+            "the mode does not suit the control"
+        } else if controls[..i].iter().any(|b| b.overlaps(c)) {
+            "another control uses the message"
+        } else {
+            continue;
+        };
+        return Err(format!("control {}: {wrong}", i + 1));
+    }
+    Ok(())
+}
+
+pub(crate) struct Generic {
+    controls: Vec<Control>,
+    mmc: bool,
+    parser: Parser,
+    open: bool,
+    up: bool,
+    /// High halves waiting for their low halves.
+    high: Vec<Option<u8>>,
+}
+
+fn ticks(mode: Mode, value: i32) -> i32 {
+    match mode {
+        Mode::Offset => value - 0x40,
+        Mode::SignBit if value >= 0x40 => 0x40 - value,
+        Mode::TwosComplement if value >= 0x40 => value - 0x80,
+        _ => value,
+    }
+}
+/// The transport commands of MIDI Machine Control, to any device number.
+fn machine(body: &[u8]) -> Option<Button> {
+    let [0x7f, _, 6, command] = body else {
+        return None;
+    };
+    Some(match command {
+        1 => Button::Stop,
+        2 | 3 => Button::Play,
+        4 => Button::Forward,
+        5 => Button::Rewind,
+        6 => Button::Record,
+        _ => return None,
+    })
+}
+
+impl Generic {
+    pub fn new(profile: &Profile) -> Self {
+        Self {
+            controls: profile.controls.clone(),
+            mmc: profile.mmc,
+            parser: Parser::default(),
+            open: false,
+            up: false,
+            high: vec![None; profile.controls.len()],
+        }
+    }
+    /// Any message proves that something is there.
+    fn up(&mut self, io: &mut Io) {
+        if !std::mem::replace(&mut self.up, true) {
+            io.inputs.push(Input::Up);
+        }
+    }
+    fn message(&mut self, message: Message, io: &mut Io) {
+        let (status, a, b) = match message {
+            Message::Short(status, a, b) => (status, a, b),
+            Message::Sysex(body) => {
+                if let Some(button) = machine(body).filter(|_| self.mmc) {
+                    self.up(io);
+                    let click = [true, false].map(|down| Input::Button(button, down));
+                    io.inputs.extend(click);
+                }
+                return;
+            }
+            Message::Reset => return,
+        };
+        self.up(io);
+        for (c, high) in self.controls.iter().zip(&mut self.high) {
+            if status & 0xf != c.channel - 1 {
+                continue;
+            }
+            let wide =
+                |high: u8, low: u8| f32::from(u16::from(high) << 7 | u16::from(low)) / 16383.;
+            let (at, raw) = match (status & 0xf0, c.kind) {
+                (0x90, Kind::Note) | (0xb0, Kind::Cc) if a == c.number => (f32::from(b) / 127., b),
+                (0x80, Kind::Note) if a == c.number => (0., 0),
+                (0xb0, Kind::Cc14) if a == c.number => {
+                    *high = Some(b);
+                    continue;
+                }
+                (0xb0, Kind::Cc14) if a == c.number + 32 => match *high {
+                    // A small move may repeat only the low half.
+                    Some(high) => (wide(high, b), b),
+                    None => continue,
+                },
+                (0xe0, Kind::Pitch) => (wide(b, a), b),
+                _ => continue,
+            };
+            let down = at > 0. || c.mode == Mode::Latch;
+            let strip = usize::from(c.strip().unwrap_or(1)) - 1;
+            let key = |key| down.then_some(Input::Strip(strip, key));
+            io.inputs.extend(match c.does {
+                Action::Fader(_) => Some(Input::Fader(strip, at)),
+                Action::Master => Some(Input::Fader(MASTER, at)),
+                Action::Touch(_) => Some(Input::Touch(strip, down)),
+                Action::Pan(_) => Some(Input::Knob(strip, at)),
+                Action::Turn(_) => Some(Input::Pot(strip, ticks(c.mode, raw.into()))),
+                Action::Jog => Some(Input::Jog(ticks(c.mode, raw.into()))),
+                Action::Select(_) => key(StripKey::Select),
+                Action::Solo(_) => key(StripKey::Solo),
+                Action::Mute(_) => key(StripKey::Mute),
+                Action::Arm(_) => key(StripKey::Arm),
+                Action::Button(button) => Some(Input::Button(button, down)),
+            });
+            if let (Action::Button(button), Mode::Latch) = (c.does, c.mode) {
+                io.inputs.push(Input::Button(button, false));
+            }
+        }
+    }
+}
+
+impl Codec for Generic {
+    fn open(&mut self, _: Duration, io: &mut Io) {
+        self.close();
+        self.open = true;
+        io.inputs.push(Input::Assumed);
+    }
+    fn close(&mut self) {
+        self.parser = Parser::default();
+        self.high.fill(None);
+        (self.open, self.up) = (false, false);
+    }
+    fn receive(&mut self, bytes: &[u8], _: Duration, io: &mut Io) {
+        let mut parser = std::mem::take(&mut self.parser);
+        for b in bytes {
+            parser.feed(*b, &mut |m| self.message(m, io));
+        }
+        self.parser = parser;
+    }
+    fn tick(&mut self, _: Duration, _: &mut Io) {}
+    fn ready(&self) -> bool {
+        self.open
+    }
+    fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
+        for (i, c) in self.controls.iter().enumerate().filter(|(_, c)| c.feedback) {
+            let strip = &face.strips[usize::from(c.strip().unwrap_or(1)) - 1];
+            let lit = |on: bool| Some(f32::from(u8::from(on)));
+            let pan = |s: &StripFace| match s.pot {
+                Pot::Pan(at) if !s.turning => Some((at + 1.) / 2.),
+                _ => None,
+            };
+            // Faders keep their own slots, which a release clears.
+            let (slot, at) = match c.does {
+                Action::Fader(n) => (Slot::Fader(usize::from(n) - 1), strip.fader),
+                Action::Master => (Slot::Fader(MASTER), face.master),
+                Action::Pan(_) => (Slot::Control(i), pan(strip)),
+                Action::Select(_) => (Slot::Control(i), lit(strip.select)),
+                Action::Solo(_) => (Slot::Control(i), lit(strip.solo)),
+                Action::Mute(_) => (Slot::Control(i), lit(strip.mute)),
+                Action::Arm(_) => (Slot::Control(i), lit(strip.arm)),
+                Action::Button(button) => (Slot::Control(i), lit((face.lit)(button))),
+                Action::Touch(_) | Action::Turn(_) | Action::Jog => continue,
+            };
+            let Some(at) = at else { continue };
+            let channel = c.channel - 1;
+            let short = (at.clamp(0., 1.) * 127.).round() as u8;
+            let [high, low] = travel(at);
+            let bytes: &[u8] = match c.kind {
+                Kind::Note => &[0x90 | channel, c.number, short],
+                Kind::Cc => &[0xb0 | channel, c.number, short],
+                Kind::Cc14 => {
+                    let cc = 0xb0 | channel;
+                    &[cc, c.number, high, cc, c.number + 32, low]
+                }
+                Kind::Pitch => &[0xe0 | channel, low, high],
+            };
+            sent.put(slot, bytes, now, out);
+        }
+    }
+}
+
+/// Watches what a control sends while the user moves it.
+#[derive(Default)]
+pub struct Learn {
+    parser: Parser,
+    /// Status and number, and how often each was seen.
+    seen: Vec<((u8, u8), usize)>,
+}
+impl Learn {
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            let seen = &mut self.seen;
+            self.parser.feed(*b, &mut |message| {
+                let what = match message {
+                    Message::Short(s @ 0x90..=0x9f, n, 1..) => (s, n),
+                    Message::Short(s @ 0xb0..=0xbf, n, _) => (s, n),
+                    Message::Short(s @ 0xe0..=0xef, ..) => (s, 0),
+                    _ => return,
+                };
+                if let Some((_, times)) = seen.iter_mut().find(|(w, _)| *w == what) {
+                    *times += 1;
+                } else if seen.len() < 512 {
+                    seen.push((what, 1));
+                }
+            });
+        }
+    }
+    /// The likeliest message, or nothing before a control was moved. A touch
+    /// note does not hide a fader's moves. The user has to say how a knob
+    /// without ends counts, since the ways look alike.
+    pub fn finish(&self, does: Action, mode: Mode) -> Option<Control> {
+        let button = is_button(does);
+        let times = |what| self.seen.iter().find(|(w, _)| *w == what).map(|s| s.1);
+        let rank =
+            |((status, _), times): &((u8, u8), usize)| ((status & 0xf0 == 0x90) == button, *times);
+        // The first one moved wins a draw.
+        let best = self.seen.iter().rev().max_by_key(|s| rank(s))?;
+        let (status, number) = best.0;
+        let half = !button && mode == Mode::Absolute;
+        let (kind, number) = match status & 0xf0 {
+            0x90 => (Kind::Note, number),
+            0xe0 => (Kind::Pitch, 0),
+            _ if half && number < 32 && times((status, number + 32)).is_some() => {
+                (Kind::Cc14, number)
+            }
+            _ if half && (32..64).contains(&number) && times((status, number - 32)).is_some() => {
+                (Kind::Cc14, number - 32)
+            }
+            _ => (Kind::Cc, number),
+        };
+        Some(Control {
+            does,
+            kind,
+            channel: (status & 0xf) + 1,
+            number,
+            mode,
+            feedback: false,
+        })
+    }
+}
