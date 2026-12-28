@@ -4,19 +4,35 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-/// One publication per stereo pair, no lock or pointer exchange.
+/// One publication per stereo pair, no lock or pointer exchange. Each strip has
+/// its fader pair and where its left and right inputs go.
 #[derive(Clone)]
-pub struct Mixer(Arc<[AtomicU64]>);
+pub struct Mixer(Arc<[[AtomicU64; 3]]>);
+fn pack(pair: Frame) -> u64 {
+    (u64::from(pair[0].to_bits()) << 32) | u64::from(pair[1].to_bits())
+}
+fn unpack(pair: u64) -> Frame {
+    [
+        f32::from_bits((pair >> 32) as u32),
+        f32::from_bits(pair as u32),
+    ]
+}
 impl Mixer {
     pub(super) fn new(tracks: &[Track]) -> Self {
-        let m = Self((0..tracks.len()).map(|_| AtomicU64::new(0)).collect());
+        let m = Self((0..tracks.len()).map(|_| Default::default()).collect());
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
         }
         m
     }
     pub fn set(&self, i: usize, t: &Track) {
-        let Some(slot) = self.0.get(i) else { return };
+        let Some([slot, places @ ..]) = self.0.get(i) else {
+            return;
+        };
+        let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
+        for (place, pair) in places.iter().zip(spread) {
+            place.store(pack(pair), Relaxed);
+        }
         // All-ones is outside the finite coefficient domain. Encode the mute
         // gate and stereo pair together so a zero fader still feeds pre sends.
         if t.mute || !t.gain.is_finite() || !(-1.0..=1.0).contains(&t.balance) {
@@ -26,23 +42,16 @@ impl Mixer {
         let gain = t.gain;
         let l = gain * (1. - t.balance.max(0.));
         let r = gain * (1. + t.balance.min(0.));
-        slot.store(
-            (u64::from(l.to_bits()) << 32) | u64::from(r.to_bits()),
-            Relaxed,
-        );
+        slot.store(pack([l, r]), Relaxed);
     }
-    pub(super) fn read(&self, i: usize) -> [Frame; 2] {
-        let pair = self.0[i].load(Relaxed);
+    /// Fader pair, mute gate, and the placement of the left and right inputs.
+    pub(super) fn read(&self, i: usize) -> [Frame; 4] {
+        let [pair, left, right] = self.0[i].each_ref().map(|slot| slot.load(Relaxed));
+        let (left, right) = (unpack(left), unpack(right));
         if pair == u64::MAX {
-            return [[0.; 2]; 2];
+            return [[0.; 2], [0.; 2], left, right];
         }
-        [
-            [
-                f32::from_bits((pair >> 32) as u32),
-                f32::from_bits(pair as u32),
-            ],
-            [1.; 2],
-        ]
+        [unpack(pair), [1.; 2], left, right]
     }
 }
 
