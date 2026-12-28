@@ -437,3 +437,13 @@ fn long_playlists_are_saved_quickly() {
     let spent = began.elapsed();
     assert!(spent.as_secs() < 60, "{spent:?}");
 }
+
+#[test]
+fn track_state_the_format_does_not_get_is_reported() {
+    let mut desk = Desk::new(&sample());
+    desk.track("Mono").props.hidden = true;
+    let group = brotools_engine::Group::new(1, "Kit");
+    desk.now.grouping.groups.push(group);
+    let (_, lost) = desk.save();
+    assert_eq!(lost, ["Groups", "Mono: folder, groups and state"]);
+}
