@@ -378,7 +378,8 @@ impl Session {
                     .as_ref()
                     .map_or(audio.len(), |r| r.len().min(audio.len()));
                 let stop = validate_region(t, c, length as u64)?;
-                end = end.max(stop);
+                // A group or loop may go on in silence after its last clip.
+                end = end.max(stop).max(c.span().end);
                 for part in layers.audible(n) {
                     regions.push(Region {
                         source: Source::Audio(audio.clone(), right.clone()),
