@@ -1,0 +1,437 @@
+use super::{
+    Frame, Process, TILE,
+    eq::{Seven, Trim},
+    filter::{Cut, Line, Section, Shape, db, gain, pole, settle},
+};
+
+fn peak(f: Frame) -> f64 {
+    f64::from(f[0].abs().max(f[1].abs()))
+}
+
+/// Detector filters shared by the keyed processors.
+struct Key {
+    rate: f64,
+    high: Cut,
+    low: Cut,
+    on: [bool; 2],
+    listen: bool,
+}
+impl Key {
+    fn new(rate: f64) -> Self {
+        Self {
+            rate,
+            high: Cut::default(),
+            low: Cut::default(),
+            on: [false; 2],
+            listen: false,
+        }
+    }
+    // high pass Hz (20 is off), low pass Hz (20000 is off), listen
+    fn set(&mut self, p: &[f32]) {
+        self.on = [p[0] > 20., p[1] < 20_000.];
+        self.high.design(true, p[0].into(), 2, self.rate);
+        self.low.design(false, p[1].into(), 2, self.rate);
+        self.listen = p[2] > 0.5;
+    }
+    fn run(&mut self, f: Frame) -> Frame {
+        let mut out = f;
+        for (ch, x) in out.iter_mut().enumerate() {
+            let mut y = f64::from(*x);
+            if self.on[0] {
+                y = self.high.run(ch, y);
+            }
+            if self.on[1] {
+                y = self.low.run(ch, y);
+            }
+            *x = y as f32;
+        }
+        out
+    }
+    fn reset(&mut self) {
+        self.high.reset();
+        self.low.reset();
+    }
+}
+
+/// Envelopes in decibels stop once the remainder is inaudible.
+fn rest(x: f64) -> f64 {
+    if x.abs() < 1e-7 { 0. } else { x }
+}
+
+/// Decibels of gain change above the threshold for a given knee width.
+fn over(level: f64, threshold: f64, slope: f64, knee: f64) -> f64 {
+    let x = level - threshold;
+    if x <= -knee / 2. {
+        0.
+    } else if x < knee / 2. {
+        slope * (x + knee / 2.).powi(2) / (2. * knee)
+    } else {
+        slope * x
+    }
+}
+
+pub struct Compressor {
+    rate: f64,
+    threshold: f64,
+    slope: f64,
+    knee: f64,
+    attack: f64,
+    release: f64,
+    makeup: f64,
+    depth: f64,
+    key: Key,
+    peak: f64,
+    held: f64,
+}
+impl Compressor {
+    pub fn new(rate: f64) -> Self {
+        Self {
+            rate,
+            threshold: 0.,
+            slope: 0.,
+            knee: 0.,
+            attack: 0.,
+            release: 0.,
+            makeup: 1.,
+            depth: 100.,
+            key: Key::new(rate),
+            peak: 0.,
+            held: 0.,
+        }
+    }
+}
+impl Compressor {
+    /// Reports each frame's reduction so several stages can be combined.
+    fn each(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        mut log: impl FnMut(usize, f64),
+    ) {
+        for (i, f) in audio.iter_mut().enumerate() {
+            let side = self.key.run(key.map_or(*f, |k| k[i]));
+            let want = over(db(peak(side)), self.threshold, self.slope, self.knee).max(-self.depth);
+            // Release first, then attack. Between the peaks of a low note the
+            // detector keeps riding the peaks instead of averaging the cycle.
+            self.peak = rest(want.min(want + (self.peak - want) * self.release));
+            self.held = rest(self.peak + (self.held - self.peak) * self.attack);
+            log(i, self.held);
+            let g = (gain(self.held) * self.makeup) as f32;
+            *f = if self.key.listen {
+                side
+            } else {
+                f.map(|x| x * g)
+            };
+        }
+    }
+}
+impl Process for Compressor {
+    // threshold, ratio, attack ms, release ms, knee, gain, depth, key filters
+    fn set(&mut self, p: &[f32]) {
+        let v = |i: usize| f64::from(p[i]);
+        self.threshold = v(0);
+        self.slope = 1. / v(1).max(1.) - 1.;
+        self.attack = pole(v(2) / 1000., self.rate);
+        self.release = pole(v(3) / 1000., self.rate);
+        self.knee = v(4);
+        self.makeup = gain(v(5));
+        self.depth = v(6);
+        self.key.set(&p[7..10]);
+    }
+    fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        let mut most = 0f64;
+        self.each(audio, key, |_, r| most = most.min(r));
+        most as f32
+    }
+    fn reset(&mut self) {
+        self.peak = 0.;
+        self.held = 0.;
+        self.key.reset();
+    }
+}
+
+pub struct Gate {
+    rate: f64,
+    threshold: f64,
+    slope: f64,
+    knee: f64,
+    range: f64,
+    attack: f64,
+    release: f64,
+    hold: u32,
+    key: Key,
+    held: f64,
+    /// Gain the current hit asked for, kept for the hold time.
+    open: f64,
+    wait: u32,
+    ahead: usize,
+    lines: [Line; 2],
+    heard: [Line; 2],
+}
+impl Gate {
+    pub fn new(rate: f64, look_ahead: bool) -> Self {
+        let ahead = if look_ahead {
+            (rate * 0.002).round() as usize
+        } else {
+            0
+        };
+        Self {
+            rate,
+            threshold: 0.,
+            slope: 0.,
+            knee: 0.,
+            range: 0.,
+            attack: 0.,
+            release: 0.,
+            hold: 0,
+            key: Key::new(rate),
+            held: 0.,
+            open: 0.,
+            wait: 0,
+            ahead,
+            lines: [Line::new(ahead), Line::new(ahead)],
+            heard: [Line::new(ahead), Line::new(ahead)],
+        }
+    }
+}
+impl Gate {
+    fn each(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        mut log: impl FnMut(usize, f64),
+    ) {
+        for (i, f) in audio.iter_mut().enumerate() {
+            let side = self.key.run(key.map_or(*f, |k| k[i]));
+            // Mirror the level around the threshold to reuse the knee.
+            let want = over(
+                2. * self.threshold - db(peak(side)),
+                self.threshold,
+                self.slope,
+                self.knee,
+            )
+            .max(self.range);
+            if want >= self.open {
+                self.open = want;
+                self.wait = self.hold;
+            } else if self.wait > 0 {
+                self.wait -= 1;
+            } else {
+                self.open = want;
+            }
+            // A short hit still opens fully, because the hold keeps its target.
+            let want = self.open;
+            if want >= self.held {
+                self.held = want + (self.held - want) * self.attack;
+            } else {
+                self.held = want + (self.held - want) * self.release;
+            }
+            self.held = rest(self.held);
+            log(i, self.held);
+            let g = gain(self.held);
+            for ch in 0..2 {
+                // The listened key takes the same delay, so its timing holds.
+                self.lines[ch].push(f[ch].into());
+                self.heard[ch].push(side[ch].into());
+                f[ch] = if self.key.listen {
+                    self.heard[ch].tap(self.ahead)
+                } else {
+                    self.lines[ch].tap(self.ahead) * g
+                } as f32;
+            }
+        }
+    }
+}
+impl Process for Gate {
+    // threshold, ratio, attack ms, hold ms, release ms, range, knee, look ahead, key
+    fn set(&mut self, p: &[f32]) {
+        let v = |i: usize| f64::from(p[i]);
+        self.threshold = v(0);
+        self.slope = 1. - v(1).max(1.);
+        self.attack = pole(v(2) / 1000., self.rate);
+        self.hold = (v(3) / 1000. * self.rate) as u32;
+        self.release = pole(v(4) / 1000., self.rate);
+        self.range = v(5);
+        self.knee = v(6);
+        self.key.set(&p[8..11]);
+    }
+    fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        let mut most = 0f64;
+        self.each(audio, key, |_, r| most = most.min(r));
+        most as f32
+    }
+    fn reset(&mut self) {
+        self.held = 0.;
+        self.open = 0.;
+        self.wait = 0;
+        self.key.reset();
+        self.lines.iter_mut().for_each(Line::reset);
+        self.heard.iter_mut().for_each(Line::reset);
+    }
+    fn latency(&self) -> usize {
+        self.ahead
+    }
+}
+
+/// Reduces sibilance when the band above the frequency dominates the signal.
+pub struct DeEsser {
+    rate: f64,
+    detect: Cut,
+    low: Section,
+    high: Section,
+    range: f64,
+    high_only: bool,
+    listen: bool,
+    band: f64,
+    full: f64,
+    held: f64,
+    fall: f64,
+    attack: f64,
+    release: f64,
+}
+impl DeEsser {
+    pub fn new(rate: f64) -> Self {
+        Self {
+            rate,
+            detect: Cut::default(),
+            low: Section::default(),
+            high: Section::default(),
+            range: 0.,
+            high_only: false,
+            listen: false,
+            band: 0.,
+            full: 0.,
+            held: 0.,
+            fall: pole(0.005, rate),
+            attack: pole(0.0005, rate),
+            release: pole(0.03, rate),
+        }
+    }
+}
+impl Process for DeEsser {
+    // frequency, range, high frequencies only, listen
+    fn set(&mut self, p: &[f32]) {
+        self.detect.design(true, p[0].into(), 4, self.rate);
+        // These two sum to a flat response once the high side is inverted.
+        self.low.design(Shape::Low, p[0].into(), 0.5, 0., self.rate);
+        self.high
+            .design(Shape::High, p[0].into(), 0.5, 0., self.rate);
+        self.range = p[1].into();
+        self.high_only = p[2] > 0.5;
+        self.listen = p[3] > 0.5;
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        let mut most = 0f64;
+        for f in audio {
+            let bright = [0, 1].map(|ch| self.detect.run(ch, f[ch].into()));
+            let sibilant = bright[0].abs().max(bright[1].abs());
+            self.band = sibilant.max(settle(self.band * self.fall));
+            self.full = peak(*f).max(settle(self.full * self.fall));
+            let share = db(self.band) - db(self.full);
+            // Ordinary speech stays well below half the level above the split.
+            // From there reduction deepens, reaching the range once nearly
+            // everything is above it.
+            let want = if self.full > 1e-5 {
+                self.range * ((share + 6.) / 5.).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let c = if want < self.held {
+                self.attack
+            } else {
+                self.release
+            };
+            self.held = rest(want + (self.held - want) * c);
+            most = most.min(self.held);
+            let g = gain(self.held);
+            for ch in 0..2 {
+                let x = f64::from(f[ch]);
+                let (low, high) = (self.low.run(ch, x), self.high.run(ch, x));
+                f[ch] = if self.listen {
+                    bright[ch]
+                } else if self.high_only {
+                    low - high * g
+                } else {
+                    x * g
+                } as f32;
+            }
+        }
+        most as f32
+    }
+    fn reset(&mut self) {
+        self.detect.reset();
+        self.low.reset();
+        self.high.reset();
+        (self.band, self.full, self.held) = (0., 0., 0.);
+    }
+}
+
+/// Trim, expander, compressor, filters and EQ in one insert.
+pub struct Strip {
+    input: Trim,
+    eq: Seven,
+    gate: Gate,
+    comp: Compressor,
+    output: Trim,
+    eq_first: bool,
+    on: [bool; 3],
+}
+impl Strip {
+    pub fn new(rate: f64) -> Self {
+        Self {
+            input: Trim::new(),
+            eq: Seven::new(rate),
+            gate: Gate::new(rate, false),
+            comp: Compressor::new(rate),
+            output: Trim::new(),
+            eq_first: false,
+            on: [false; 3],
+        }
+    }
+}
+impl Process for Strip {
+    // trim, invert, output, EQ first, EQ/gate/comp on, gate(7), comp(7), key(3), EQ(32)
+    fn set(&mut self, p: &[f32]) {
+        self.input.set(&[p[0], 2., p[1], 0.]);
+        self.output.set(&[p[2], 1., 0., 0.]);
+        self.eq_first = p[3] > 0.5;
+        self.on = [p[4] > 0.5, p[5] > 0.5, p[6] > 0.5];
+        let (gate, comp, key) = (&p[7..14], &p[14..21], &p[21..24]);
+        let mut g = [0.; 11];
+        g[..7].copy_from_slice(gate);
+        g[8..].copy_from_slice(key);
+        self.gate.set(&g);
+        let mut c = [0.; 10];
+        c[..7].copy_from_slice(comp);
+        c[7..].copy_from_slice(key);
+        self.comp.set(&c);
+        let mut e = [0.; 35];
+        e[3..].copy_from_slice(&p[24..56]);
+        self.eq.set(&e);
+    }
+    fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        self.input.run(audio, None);
+        if self.eq_first && self.on[0] {
+            self.eq.run(audio, None);
+        }
+        // The stages can act at different moments, so add them frame by frame.
+        let mut both = [0f64; TILE];
+        if self.on[1] {
+            self.gate.each(audio, key, |i, r| both[i] += r);
+        }
+        if self.on[2] {
+            self.comp.each(audio, key, |i, r| both[i] += r);
+        }
+        let most = both.iter().copied().fold(0., f64::min) as f32;
+        if !self.eq_first && self.on[0] {
+            self.eq.run(audio, None);
+        }
+        self.output.run(audio, None);
+        most
+    }
+    fn reset(&mut self) {
+        self.eq.reset();
+        self.gate.reset();
+        self.comp.reset();
+    }
+}
