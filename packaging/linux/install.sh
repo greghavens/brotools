@@ -24,4 +24,4 @@ while IFS= read -r line; do
     *) printf '%s\n' "$line" ;;
   esac
 done < brotools.desktop > "$data/applications/brotools.desktop"
-echo "Installed. Start Brotools from your app menu or run $bin/brotools"
+echo "Installed. Start Bro Tools from your app menu or run $bin/brotools"
