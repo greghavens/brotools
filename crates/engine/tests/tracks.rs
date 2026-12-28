@@ -1398,3 +1398,80 @@ fn clicks_that_cannot_be_counted_do_not_become_active() -> Result<()> {
     assert_eq!(b.doc, before);
     Ok(())
 }
+#[test]
+fn taking_a_master_away_can_be_too_much() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let points = (0..6_400).map(|i| (i * 1_000, if i % 2 == 0 { 0. } else { 4. }, false));
+    let zigzag = line(&points.collect::<Vec<_>>());
+    let first = b.doc.add_vca("First", 5)?;
+    let second = b.doc.add_vca("Second", 6)?;
+    b.doc.tracks[0].gain_points = zigzag.clone();
+    b.doc.tracks[first].gain_points = line(&[(0, 0., false)]);
+    b.doc.tracks[second].gain_points = zigzag;
+    b.doc
+        .put_group(Group::new(1, "One"), &set([0]), Some(first), false)?;
+    b.doc
+        .put_group(Group::new(2, "Two"), &set([0]), Some(second), false)?;
+    let before = b.doc.clone();
+    assert!(b.doc.set_active(&set([first]), false).is_err());
+    let one = BTreeSet::from([1]);
+    assert!(b.doc.delete_groups(&one, false).is_err());
+    assert_eq!(b.doc, before);
+    // What was too much before can still be taken apart.
+    b.doc.tracks[first].gain_points = Default::default();
+    assert!(b.doc.audition(&b.path, &mut b.pool).is_err());
+    b.doc.set_active(&set([first]), false)?;
+    b.doc.set_active(&set([second]), false)?;
+    b.doc.audition(&b.path, &mut b.pool)?;
+    Ok(())
+}
+#[test]
+fn unreadable_keys_hide_no_conflict() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let key = |sharps: &'static [u8]| (0x59, sharps);
+    b.doc.tracks.extend([
+        chords("One", 1, &[key(&[0, 0])]),
+        chords("Two", 1, &[key(&[7, 0])]),
+        chords("Three", 1, &[key(&[1])]),
+    ]);
+    let before = b.doc.clone();
+    assert!(b.doc.move_tracks(&set([6]), 5, None).is_err());
+    assert_eq!(b.doc, before);
+    b.doc.move_tracks(&set([7]), 5, None).map(|_| ())
+}
+#[test]
+fn split_pairs_keep_their_stereo_responses() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.tracks.truncate(2);
+    // Long enough for the plug-ins to answer.
+    b.doc.minimum_frames = Some(20_000);
+    for (i, track) in b.doc.tracks.iter_mut().enumerate() {
+        track.balance = [-1., 1.][i];
+        track.inserts = vec![sound("W.wav", None)];
+        track.take = Some(Take {
+            group: 1,
+            lane: 0,
+            side: i as u8 + 1,
+        });
+    }
+    let whole = b.render()?;
+    b.doc.split_to_mono(&b.path, &mut b.pool, &set([0]))?;
+    b.doc.delete_tracks(&set([0]), false)?;
+    assert_eq!(b.doc.tracks.len(), 2);
+    assert!(b.doc.tracks.iter().all(|t| t.take.is_none()));
+    close(&b.render()?, &whole, 1e-7);
+    assert!(whole.iter().any(|x| x[0] != 0. && x[1] != 0.));
+    Ok(())
+}
+#[test]
+fn plug_ins_need_room_behind_the_end() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.minimum_frames = Some(u64::MAX);
+    b.doc.tracks[0].inserts = vec![insert("space")];
+    b.doc.tracks[0].props.inactive = true;
+    b.doc.audition(&b.path, &mut b.pool)?;
+    let before = b.doc.clone();
+    assert!(b.doc.set_active(&set([0]), true).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
