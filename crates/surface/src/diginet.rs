@@ -291,8 +291,8 @@ pub(crate) struct DigiNet {
     queue: VecDeque<Command>,
     /// When data was last sent. Acknowledgments do not keep a desk awake.
     spoke: Duration,
-    /// Numbers of the last frames that were carried out, and the highest.
-    done: VecDeque<u32>,
+    /// The last frames that were carried out, and the highest number.
+    done: VecDeque<(u32, Vec<u8>)>,
     newest: Option<u32>,
     nudge: bool,
     held: [Option<Button>; 2],
@@ -458,7 +458,7 @@ impl DigiNet {
                     self.lose(io);
                 }
             }
-            ACK if self.answers(word(8)) => {
+            ACK if body.is_empty() && header[15] == 0 && self.answers(word(8)) => {
                 self.flight = None;
                 if self.link == Link::Waking {
                     self.link = Link::Up;
@@ -467,7 +467,12 @@ impl DigiNet {
             }
             DATA if self.link == Link::Up => {
                 let number = word(4);
-                let known = self.done.contains(&number) || header[12..14] != [0, 0];
+                let same = self
+                    .done
+                    .iter()
+                    .find(|d| d.0 == number)
+                    .map(|d| d.1 == body);
+                let known = same.unwrap_or(header[12..14] != [0, 0]);
                 let after = |old: u32| number.wrapping_sub(old) as i32 > 0;
                 if !known && self.newest.is_some_and(|n| !after(n)) {
                     // It counts from the start again. Without an answer it
@@ -476,14 +481,14 @@ impl DigiNet {
                 }
                 io.bytes.extend(frame(ACK, self.counter, number, 0, 0, &[]));
                 // It repeats what it thinks was lost.
-                if self.done.contains(&number) || self.newest.is_some_and(|n| !after(n)) {
+                if same.is_some() || self.newest.is_some_and(|n| !after(n)) {
                     return;
                 }
                 self.newest = Some(number);
                 if self.done.len() == REMEMBERED {
                     self.done.pop_front();
                 }
-                self.done.push_back(number);
+                self.done.push_back((number, body.to_vec()));
                 self.high = None;
                 let mut parser = Parser::default();
                 let mut commands = 0;
@@ -493,18 +498,18 @@ impl DigiNet {
                         // Both halves of a position are one.
                         commands += match m {
                             Message::Short(0xb0, 0..=0x1f, _) => 0,
-                            Message::Short(0xb0, 0x20..=0x3f, _) => {
-                                usize::from(self.high.is_some())
+                            Message::Short(0xb0, n @ 0x20..=0x3f, _) => {
+                                let strip = usize::from(n - 0x20);
+                                usize::from(self.high.is_some_and(|h| h.0 == strip))
                             }
                             _ => 1,
                         };
                         self.message(m, now, io);
                     });
                 }
-                // What is missing may have been a release. A body that starts
-                // without a status is something else.
-                let read = body.first().is_none_or(|b| *b >= 0x80);
-                if read && commands < usize::from(header[15]) {
+                // What is missing may have been a release. Only the frame that
+                // keeps a connection alive has no command in it.
+                if body != [0] && commands < usize::from(header[15]) {
                     self.message(Message::Cut(0, None), now, io);
                 }
             }
@@ -517,8 +522,12 @@ impl DigiNet {
         let input = match message {
             Message::Cut(..) | Message::Reset => {
                 // Where the hand was gone, nothing is in doubt.
-                for (i, grip) in self.grips.iter_mut().enumerate() {
-                    if std::mem::take(grip).left() {
+                for i in 0..strips {
+                    let grip = std::mem::take(&mut self.grips[i]);
+                    if grip.held() {
+                        self.release_motor(i as u8);
+                    }
+                    if grip.left() {
                         io.inputs.push(Input::Touch(i, false));
                     }
                 }
