@@ -329,14 +329,30 @@ impl Session {
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
         takes::validate(&self.tracks)?;
-        let (graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
+        let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
         // Resolve each logical path once per plan. Repeated edits share one
         // snapshot even when a source changes during a later compile.
-        let mut resolved = HashMap::<&Path, Arc<Vec<Frame>>>::new();
+        let mut resolved = HashMap::<PathBuf, Arc<Vec<Frame>>>::new();
+        let mut open = |media: &Path| -> Result<Arc<Vec<Frame>>> {
+            if let Some(audio) = resolved.get(media) {
+                return Ok(audio.clone());
+            }
+            let source = parent(path).join(media);
+            let key = source
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", source.display()))?;
+            let identity = identities[media].as_deref();
+            let data = pool.resolve(key, self.sample_rate, identity, audition)?;
+            resolved.insert(media.into(), data.clone());
+            Ok(data)
+        };
         let score = midi::Score::compile(self)?;
         let mut instrument = midi::Instrument::default();
+        let scales = score.scales(self)?;
+        let mut room = plugins::ROOM;
+        let mut parts = Vec::with_capacity(self.tracks.len());
         let mut end = self.minimum_frames.unwrap_or_default().max(score.end);
         for (index, t) in self.tracks.iter().enumerate() {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
@@ -364,7 +380,15 @@ impl Session {
             if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
             }
-            for note in &score.notes[index] {
+            let notes = plugins::perform(&t.inserts, &score.notes[index], &scales, &mut room)?;
+            // An instrument on the track plays instead of the built-in voice.
+            let played = t.inserts.iter().any(plugins::Insert::plays);
+            parts.push(if played {
+                plugins::cues(self, index, &notes, &score)?
+            } else {
+                Default::default()
+            });
+            for note in notes.iter().filter(|_| !played) {
                 regions.push(Region {
                     source: Source::Synth(instrument.voice(
                         note,
@@ -383,31 +407,14 @@ impl Session {
             }
             let layers = clips::Layers::new(&t.clips);
             for (n, c) in t.clips.iter().enumerate() {
-                let mut load = |media| -> Result<Arc<Vec<Frame>>> {
-                    if let Some(audio) = resolved.get(media) {
-                        return Ok(audio.clone());
-                    }
-                    let source = parent(path).join(media);
-                    let key = source
-                        .canonicalize()
-                        .map_err(|e| format!("{}: {e}", source.display()))?;
-                    let data = pool.resolve(
-                        key,
-                        self.sample_rate,
-                        identities[media].as_deref(),
-                        audition,
-                    )?;
-                    resolved.insert(media, data.clone());
-                    Ok(data)
-                };
-                let audio = load(c.media.as_path())?;
-                let right = c.right.as_ref().map(|r| load(r.media.as_path()));
-                let right = right.transpose()?;
+                let audio = open(&c.media)?;
+                let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
                 let length = right
                     .as_ref()
                     .map_or(audio.len(), |r| r.len().min(audio.len()));
                 let stop = validate_region(t, c, length as u64)?;
-                end = end.max(stop);
+                // A group or loop may go on in silence after its last clip.
+                end = end.max(stop).max(c.span().end);
                 for part in layers.audible(n) {
                     regions.push(Region {
                         source: Source::Audio(audio.clone(), right.clone()),
@@ -421,6 +428,24 @@ impl Session {
                         channel: c.props.channel.map(usize::from),
                     });
                 }
+            }
+        }
+
+        if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
+            let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
+            let wanted = self.tracks.iter().flat_map(|t| &t.inserts).any(beating);
+            let beats = if wanted {
+                score.beats(self, end)?
+            } else {
+                vec![]
+            };
+            graph.attach(&parts, &plugins::beats(&beats));
+            for (i, t) in self.tracks.iter().enumerate() {
+                let files = t.inserts.iter().filter(|i| i.convolves());
+                let files = files
+                    .map(|i| i.impulse.as_ref().map(|m| open(&m.media)).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+                graph.load(i, files.into_iter());
             }
         }
 

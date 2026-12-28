@@ -6,3 +6,5 @@ Icon=brotools
 Exec=brotools studio %f
 Terminal=false
 Categories=AudioVideo;Audio;AudioVideoEditing;
+MimeType=application/x-brotools;application/x-protools-session;
+StartupWMClass=brotools

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-brotools">
+    <comment>Bro Tools session</comment>
+    <sub-class-of type="application/json"/>
+    <icon name="brotools"/>
+    <glob pattern="*.brotools"/>
+  </mime-type>
+  <mime-type type="application/x-protools-session">
+    <comment>Pro Tools session</comment>
+    <glob pattern="*.ptx"/>
+  </mime-type>
+</mime-info>

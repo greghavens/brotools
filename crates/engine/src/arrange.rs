@@ -30,7 +30,7 @@ impl Session {
     /// Where the session ends.
     pub(super) fn end(&self) -> Result<u64> {
         let clips = self.tracks.iter().flat_map(|t| &t.clips);
-        let last = clips.map(Clip::end).max().unwrap_or(0);
+        let last = clips.map(|c| c.span().end).max().unwrap_or(0);
         let least = self.minimum_frames.unwrap_or(0);
         Ok(last.max(least).max(Score::compile(self)?.end))
     }

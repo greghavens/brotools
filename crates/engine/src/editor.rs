@@ -435,8 +435,7 @@ impl Session {
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
         let root = parent(to).canonicalize()?;
         let mut session = self.clone();
-        let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
-        for (media, _) in clips.flat_map(|c| c.files_mut()) {
+        for (media, _) in assets::references(&mut session) {
             let full = parent(from).join(&*media).canonicalize()?;
             *media = portable_path(&full, &root);
         }
@@ -456,8 +455,7 @@ impl Session {
         let dest = std::path::absolute(parent(to))?;
         let mut copy = self.clone();
         if root != dest {
-            let clips = copy.tracks.iter_mut().flat_map(|t| &mut t.clips);
-            for (media, _) in clips.flat_map(|c| c.files_mut()) {
+            for (media, _) in assets::references(&mut copy) {
                 if media.is_relative() {
                     *media = root.join(&*media);
                 }
@@ -534,9 +532,7 @@ impl History {
     fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
-            .flat_map(|session| &session.tracks)
-            .flat_map(|track| &track.clips)
-            .flat_map(|clip| clip.files().map(|f| f.0))
+            .flat_map(|session| assets::sources(session).map(|f| f.0))
     }
 
     /// A missing take may still be required by the document or an undo step.
