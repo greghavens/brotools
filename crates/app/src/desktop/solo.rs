@@ -66,16 +66,30 @@ impl Solo {
         self.on.clear();
         self.safe.clear();
     }
-    /// Follow the tracks of one session to their new places. Tracks added or
-    /// taken off at the end move nothing. Otherwise names have to tell.
+    /// Follow the tracks of one session to their new places.
     pub fn follow(&mut self, before: &Session, after: &Session) {
+        let places = Self::places(before, after);
+        let place = |i: usize| places.get(i).copied().flatten();
+        self.on = self.on.iter().filter_map(|&i| place(i)).collect();
+        let safe = std::mem::take(&mut self.safe).into_iter();
+        self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+    }
+    /// Where each track of one session went in the next. One block of tracks
+    /// added or taken off anywhere is found by its unchanged neighbours.
+    /// Otherwise names have to tell.
+    pub fn places(before: &Session, after: &Session) -> Vec<Option<usize>> {
         // Adding an instrument changes the MIDI format, never the events.
         let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
         let alike = |(a, b): (&Track, &Track)| {
             (&a.name, &a.clips, notes(a)) == (&b.name, &b.clips, notes(b))
         };
-        let count = after.tracks.len();
-        let extended = before.tracks.iter().zip(&after.tracks).all(alike);
+        let (old, count) = (before.tracks.len(), after.tracks.len());
+        let fewest = old.min(count);
+        let pairs = before.tracks.iter().zip(&after.tracks);
+        let head = pairs.take_while(|&p| alike(p)).count();
+        let pairs = before.tracks.iter().rev().zip(after.tracks.iter().rev());
+        let tail = pairs.take(fewest - head).take_while(|&p| alike(p)).count();
+        let block = head + tail == fewest;
         let place = |i: usize| {
             let name = &before.tracks.get(i)?.name;
             let one = |d: &Session| {
@@ -86,14 +100,15 @@ impl Solo {
             if same && before.tracks.len() == count {
                 return Some(i);
             }
-            if extended {
-                return (i < count).then_some(i);
+            if block && i < head {
+                return Some(i);
+            }
+            if block {
+                return (i >= old - tail).then(|| i + count - old);
             }
             one(before).and_then(|_| one(after))
         };
-        self.on = self.on.iter().filter_map(|&i| place(i)).collect();
-        let safe = std::mem::take(&mut self.safe).into_iter();
-        self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+        (0..before.tracks.len()).map(place).collect()
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
         ui.radio_value(&mut self.alone, false, "Latch");
@@ -173,6 +188,25 @@ mod tests {
         solo.follow(&after, &before);
         assert_eq!(heard(&solo, &before), [0, 1, 3]);
         assert!(!solo.has(4));
+    }
+    #[test]
+    fn tracks_put_between_two_of_one_name_keep_their_solos() {
+        let mut before = doc();
+        before.tracks[1].name = "Kick".into();
+        let mut after = before.clone();
+        for name in ["New", "Newer"] {
+            after.tracks.insert(1, Track::auxiliary(name.into()));
+        }
+        let mut solo = Solo::default();
+        solo.press(&before, 0, Press::Toggle);
+        solo.press(&before, 1, Press::Safe);
+        for _ in 0..2 {
+            solo.follow(&before, &after);
+            assert!(solo.has(0) && solo.safe(3, &after.tracks[3]));
+            assert!(!solo.has(1) && !solo.has(3));
+            solo.follow(&after, &before);
+            assert!(solo.has(0) && solo.safe(1, &before.tracks[1]));
+        }
     }
     #[test]
     fn adding_an_instrument_to_single_track_midi_keeps_solos() -> Result<()> {

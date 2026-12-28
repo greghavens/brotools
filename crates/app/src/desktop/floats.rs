@@ -22,13 +22,14 @@ fn float(
     ctx: &egui::Context,
     name: &str,
     size: egui::Vec2,
+    least: egui::Vec2,
     mut add: impl FnMut(&mut egui::Ui),
 ) -> (bool, Option<Action>) {
     let builder = egui::ViewportBuilder::default()
         .with_title(name)
         .with_app_id("brotools")
         .with_inner_size(size)
-        .with_min_inner_size(size * 0.5)
+        .with_min_inner_size(least)
         .with_always_on_top();
     let id = egui::ViewportId::from_hash_of(name);
     ctx.show_viewport_immediate(id, builder, |ctx, class| {
@@ -37,6 +38,7 @@ fn float(
             egui::Window::new(name)
                 .open(&mut open)
                 .default_size(size)
+                .min_size(least)
                 .show(ctx, |ui| add(ui));
             return (open, None);
         }
@@ -64,22 +66,29 @@ impl Studio {
         let mut keys = [None, None, None];
         if self.floats.transport {
             let size = vec2(317., 84.);
-            (self.floats.transport, keys[0]) = float(ctx, "Transport", size, |ui| {
+            (self.floats.transport, keys[0]) = float(ctx, "Transport", size, size, |ui| {
                 let (all, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 ui.add_enabled_ui(free, |ui| self.transport(ui, all.min));
             });
         }
         if self.floats.counter {
-            (self.floats.counter, keys[1]) = float(ctx, "Big Counter", vec2(574., 86.), |ui| {
-                self.big_counter(ui)
-            });
+            (self.floats.counter, keys[1]) =
+                float(ctx, "Big Counter", vec2(574., 86.), vec2(287., 43.), |ui| {
+                    self.big_counter(ui)
+                });
         }
         if self.floats.undo {
-            (self.floats.undo, keys[2]) = float(ctx, "Undo History", vec2(300., 340.), |ui| {
-                egui::Frame::NONE.inner_margin(6).show(ui, |ui| {
-                    ui.add_enabled_ui(free, |ui| act = self.undo_list(ui).or(act.take()));
-                });
-            });
+            (self.floats.undo, keys[2]) = float(
+                ctx,
+                "Undo History",
+                vec2(300., 340.),
+                vec2(150., 170.),
+                |ui| {
+                    egui::Frame::NONE.inner_margin(6).show(ui, |ui| {
+                        ui.add_enabled_ui(free, |ui| act = self.undo_list(ui).or(act.take()));
+                    });
+                },
+            );
         }
         if !self.floats.undo {
             self.floats.seen = None;
