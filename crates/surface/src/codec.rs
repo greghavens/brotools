@@ -52,6 +52,8 @@ pub(crate) trait Codec: Send {
     fn open(&mut self, now: Duration, io: &mut Io);
     /// The port is gone. Nothing is drawn until the next one opens.
     fn close(&mut self);
+    /// The output so far has been taken to be sent.
+    fn taken(&mut self) {}
     fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io);
     /// Keeps the connection alive and notices when it ends.
     fn tick(&mut self, now: Duration, io: &mut Io);
@@ -318,6 +320,10 @@ impl Grip {
     /// cancels it.
     pub fn stay(&mut self) -> Option<f32> {
         self.stay.take()
+    }
+    /// The hand is known to be gone, though the hold is not over yet.
+    pub fn left(&self) -> bool {
+        self.ends.is_some()
     }
     /// The knob above it was turned.
     pub fn turned(&mut self, now: Duration) {
