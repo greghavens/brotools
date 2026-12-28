@@ -749,6 +749,8 @@ fn a_frame_that_lacks_a_command_ends_every_hold() {
         (2, &press),
         (2, &[0xb0, 0, 0x7f]),
         (2, &[0xb0, 0x40, 0x40, 0, 0x7f]),
+        (1, &[0xb0, 0, 0x7f, 0x21, 0x70]),
+        (1, &[0x10, 0x1c]),
     ] {
         let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
         s.receive(0, &frame(0, 2, 0, 0, 1, &press), ms(2));
@@ -784,6 +786,11 @@ fn an_old_number_is_a_repetition_or_the_end_of_the_session() {
     assert_eq!(s.events(), [Event::Link { unit: 0, up: false }]);
     s.show(&state, ms(3));
     assert_eq!(s.output(0), [], "no answer, so that it gives us up");
+    // Nor does a remembered number hide that.
+    let mut s = ready("Digidesign Control 24", &state).0;
+    s.receive(0, &press(1, 0), ms(2));
+    s.receive(0, &frame(0, 1, 0, 0, 1, &[0x90, 9, 0x40]), ms(3));
+    assert_eq!(s.events(), [solo, Event::Link { unit: 0, up: false }]);
     // Numbers may also run over the end.
     let mut s = ready("Digidesign Control 24", &state).0;
     for n in [u32::MAX, 0, 1] {
@@ -820,4 +827,38 @@ fn a_motor_that_settles_after_a_cut_release_is_no_hand() {
         s.receive(0, &frame(0, n, 0, 0, 1, body), ms(5));
     }
     assert_eq!(s.events(), [touch(true), touch(false), touch(true)]);
+}
+
+#[test]
+fn damage_takes_back_an_order_to_stay() {
+    let mut state = tracks(1);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    let top = [0xb0, 0, 0x7f, 0x20, 0x70];
+    for (n, body) in (1..).zip([&[0x90, 9, 0x40][..], &top, &[0x90, 9, 0]]) {
+        s.receive(0, &frame(0, n, 0, 0, 1, body), ms(10));
+    }
+    s.show(&state, ms(10));
+    assert!(has(&s.output(0), &top));
+    s.receive(0, &frame(0, 4, 0, 0, 1, &[0xff]), ms(50));
+    s.output(0);
+    state.tracks[0].fader = 0.;
+    s.show(&state, ms(300));
+    assert!(!has(&s.output(0), &top[..3]));
+}
+
+#[test]
+fn an_answer_with_anything_in_it_is_none() {
+    let mut state = tracks(1);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    state.tracks[0].mute = true;
+    s.show(&state, ms(10));
+    let counter = frames(&s.output(0))[0].counter;
+    s.receive(
+        0,
+        &frame(0xa0, 0, counter, 0, 1, &[0x90, 0x10, 0x5c]),
+        ms(11),
+    );
+    state.tracks[0].solo = true;
+    s.show(&state, ms(12));
+    assert_eq!(s.output(0), []);
 }
