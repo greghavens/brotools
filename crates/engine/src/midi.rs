@@ -383,6 +383,71 @@ impl Score {
     }
 }
 
+/// Most beats one session may count, far beyond a day at any playable tempo.
+const MAX_BEATS: usize = 1 << 22;
+impl Score {
+    /// Every beat before the end, and whether it opens a bar. Without a meter
+    /// a bar has four quarters.
+    pub(super) fn beats(&self, doc: &Session, end: u64) -> Result<Vec<(u64, bool)>> {
+        let mut meters = BTreeMap::from([(0, (4u8, 2u8))]);
+        for event in events(doc).filter(|e| e.meta == Some(0x58)) {
+            meters.insert(event.tick, (event.data[0], event.data[1]));
+        }
+        let idle = Clock {
+            rate: doc.sample_rate,
+            ppq: 960,
+            segments: vec![(0, 0, 500_000)],
+        };
+        let clock = self.clock.as_ref().unwrap_or(&idle);
+        let mut out = Vec::new();
+        let mut meters = meters.into_iter().peekable();
+        while let Some((from, (count, unit))) = meters.next() {
+            let until = meters.peek().map_or(u64::MAX, |m| m.0);
+            // No beat is shorter than a tick.
+            let unit = u32::from(unit).min((u32::from(clock.ppq) * 4).ilog2());
+            for n in 0u64.. {
+                // Each beat is counted from the meter, so nothing drifts.
+                let past = (u128::from(n) * u128::from(clock.ppq) * 4) >> unit;
+                let Some(tick) = u64::try_from(past).ok().and_then(|p| from.checked_add(p)) else {
+                    break;
+                };
+                if tick >= until {
+                    break;
+                }
+                let frame = clock.frame(tick)?;
+                if frame >= end {
+                    return Ok(out);
+                }
+                if out.len() == MAX_BEATS {
+                    return Err("the session has too many beats to click".into());
+                }
+                out.push((frame, n.is_multiple_of(count.into())));
+            }
+        }
+        Ok(out)
+    }
+    /// Notes of the scale in force from each frame, as twelve bits from C.
+    pub(super) fn scales(&self, doc: &Session) -> Result<Vec<(u64, u16)>> {
+        let mut out = Vec::new();
+        for event in events(doc).filter(|e| e.meta == Some(0x59)) {
+            // Sharps or flats already settle the notes, minor or not.
+            let &[sharps, _] = event.data.as_slice() else {
+                continue;
+            };
+            let root = (i32::from(sharps as i8) * 7).rem_euclid(12);
+            let steps = [0, 2, 4, 5, 7, 9, 11];
+            let scale = steps.iter().fold(0, |s, n| s | 1 << ((root + n) % 12));
+            out.push((self.frame_at_tick(event.tick)?, scale));
+        }
+        out.sort_by_key(|s| s.0);
+        Ok(out)
+    }
+}
+fn events(doc: &Session) -> impl Iterator<Item = &Event> {
+    let sequences = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
+    sequences.flat_map(|m| m.events.iter())
+}
+
 impl Session {
     /// Replace simultaneous tempo changes with one conductor event or delete
     /// the changes at this tick. The original opaque payload order is stable.

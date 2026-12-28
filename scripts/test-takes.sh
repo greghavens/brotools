@@ -17,11 +17,11 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
     "$1" studio "$2/Edit.brotools" &
     pid=$!
     trap "kill $pid 2>/dev/null || true" EXIT
-    timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus
-    sleep 1
-    xdotool mousemove 586 310 sleep .25 click 1 sleep .4 key --delay 75 shift+t
+    timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus windowmove 0 0 windowsize 1300 800
+    sleep 2
+    xdotool mousemove 822 262 sleep .25 click 1 sleep .4 key --delay 75 shift+t
     sleep .8
-    xdotool mousemove 590 420 sleep .25 click 1 sleep .4 key t
+    xdotool mousemove 822 359 sleep .25 click 1 sleep .4 key t
     sleep .5
     xdotool key --delay 75 ctrl+s
     sleep .8
