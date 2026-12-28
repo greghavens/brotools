@@ -122,6 +122,8 @@ pub(super) struct Graph {
     pub direct_capture: bool,
     /// Plug-ins are present, so output depends on earlier audio.
     pub processed: bool,
+    /// Strips report their peaks to the mixer.
+    pub metered: bool,
     pub latency: usize,
     /// Frames each strip trails the timeline after its inserts.
     pub late: Vec<usize>,
@@ -132,6 +134,10 @@ pub(super) struct Graph {
     pub buffers: Vec<[Frame; TILE]>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
+}
+fn louder(peak: &mut Frame, x: Frame) {
+    peak[0] = peak[0].max(x[0].abs());
+    peak[1] = peak[1].max(x[1].abs());
 }
 // Separate contiguous slices let LLVM vectorize common static strips. Keep
 // multiplication order identical to the automated route for exact bypass.
@@ -324,6 +330,7 @@ impl Graph {
             Some(Self {
                 direct_capture: capture && direct,
                 processed,
+                metered: false,
                 latency,
                 late,
                 nodes,
@@ -421,6 +428,7 @@ impl Graph {
             racks,
             keys,
             buffers,
+            metered,
             ..
         } = self;
         // At this point the strips hold local audio only.
@@ -434,6 +442,11 @@ impl Graph {
         for &i in order.iter() {
             racks[i].run(&mut buffers[i][..out.len()], keys);
             let node = &mut nodes[i];
+            let [mut before, mut after] = [[0.; 2]; 2];
+            if *metered {
+                let strip = &buffers[i][..out.len()];
+                strip.iter().for_each(|x| louder(&mut before, *x));
+            }
             // `open` holds the mute gate and the fader without the balance.
             let [post, open, left, right] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
@@ -446,6 +459,14 @@ impl Graph {
                     .all(|e| e.key.is_none() && e.pad.is_empty() && !e.moves());
             if aligned && curves[i].is_empty() && node.path.is_empty() && still {
                 let spot = node.placed.then(|| [left.at(0), right.at(0)]);
+                if *metered {
+                    let gain = post.at(0);
+                    for x in &buffers[i][..out.len()] {
+                        let x = spot.map_or(*x, |spot| place(*x, spot));
+                        louder(&mut after, [x[0] * gain[0], x[1] * gain[1]]);
+                    }
+                    mixer.meter(i, [before, after]);
+                }
                 if node.master.is_some() {
                     lay(&buffers[i], out, spot, post.at(0), 1.);
                 }
@@ -496,6 +517,7 @@ impl Graph {
                 };
                 let fade = |x: Frame| [x[0] * gain[0] * level, x[1] * gain[1] * level];
                 let mixed = fade(set);
+                louder(&mut after, mixed);
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
                     dst[0] += mixed[0];
@@ -521,6 +543,9 @@ impl Graph {
                     to[0] += signal[0] * edge.gain;
                     to[1] += signal[1] * edge.gain;
                 }
+            }
+            if *metered {
+                mixer.meter(i, [before, after]);
             }
         }
     }
