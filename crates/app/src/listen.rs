@@ -1,9 +1,10 @@
 //! Inputs heard through the outputs, during a take or without one.
 use super::*;
 use cpal::Sample;
-use multitrack::Inputs;
+use multitrack::{Capture, Inputs, Shared};
 use overdub::MonitorIn;
-use std::sync::atomic::AtomicU32;
+use stage::{Feed, Slot};
+use std::sync::{Mutex, atomic::AtomicU32};
 
 /// How loud the left and then the right input is heard on each output. A mono
 /// input is the left one.
@@ -15,7 +16,7 @@ pub struct Listen {
     /// The caller's own track number.
     pub track: usize,
     pub inputs: Inputs,
-    /// From the first block of a take on.
+    /// From the first block on.
     pub gains: Gains,
 }
 
@@ -71,27 +72,28 @@ pub struct Monitor {
     loud: Vec<[[f32; 2]; 2]>,
 }
 impl Monitor {
-    pub fn new(inputs: &[Inputs], channels: usize, out: MonitorIn) -> Self {
-        let pair = |i: &Inputs| {
-            let pair = match *i {
+    pub fn new(list: &[Listen], channels: usize, out: MonitorIn) -> Self {
+        let pair = |l: &Listen| {
+            let pair = match l.inputs {
                 Inputs::Mono(n) => [n; 2],
                 Inputs::Stereo(left, right) => [left, right],
             };
             let pair = pair.map(usize::from);
             pair.iter().all(|c| *c < channels).then_some(pair)
         };
+        let levels = Levels(list.iter().map(|_| Level::default()).collect());
+        for (n, l) in list.iter().enumerate() {
+            levels.set(n, l.gains);
+        }
         Self {
             out,
-            levels: Arc::new(Levels(inputs.iter().map(|_| Level::default()).collect())),
+            levels: Arc::new(levels),
             channels,
-            pairs: inputs.iter().map(pair).collect(),
-            last: vec![Gains::default(); inputs.len()],
-            next: vec![Gains::default(); inputs.len()],
-            loud: vec![Default::default(); inputs.len()],
+            pairs: list.iter().map(pair).collect(),
+            last: vec![Gains::default(); list.len()],
+            next: vec![Gains::default(); list.len()],
+            loud: vec![Default::default(); list.len()],
         }
-    }
-    pub fn levels(&self) -> Arc<Levels> {
-        self.levels.clone()
     }
     /// Every whole frame of one block.
     pub fn hear<T: SizedSample>(&mut self, data: &[T])
@@ -156,15 +158,64 @@ fn between(from: &Gains, to: &Gains, at: f32) -> Gains {
     out
 }
 
-/// An open input that is only heard.
+/// Everything the input callback owns. Takes come and go without a gap in what
+/// is heard.
+pub struct Intake {
+    monitor: Monitor,
+    takes: Slot<Box<Capture>>,
+    take: Option<Box<Capture>>,
+}
+impl Intake {
+    pub fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
+    where
+        f32: FromSample<T>,
+    {
+        if let Some(old) = self.take.take_if(|t| t.over()) {
+            self.takes.give_back(old);
+        }
+        if self.take.is_none() {
+            self.take = self.takes.next();
+        }
+        self.monitor.hear(data);
+        if let Some(take) = &mut self.take {
+            take.push(data, now, latency);
+        }
+    }
+}
+/// The error callback's end.
+#[derive(Clone, Default)]
+struct Watch {
+    failed: Arc<AtomicBool>,
+    notices: Arc<Notices>,
+    take: Arc<Mutex<Option<Arc<Shared>>>>,
+}
+impl Watch {
+    fn trouble(&self, kind: cpal::ErrorKind) {
+        // The desktop holds this only to name the next take, which has no
+        // audio yet then. A failure still ends that one through `failed`.
+        if let Ok(take) = self.take.try_lock()
+            && let Some(take) = &*take
+        {
+            take.fault(kind);
+        }
+        if !self.notices.recoverable(kind, 0) {
+            self.failed.store(true, Relaxed);
+        }
+    }
+}
+
+/// An open input. Tracks hear it, and takes are recorded from it.
 pub struct Ear {
-    _stream: Option<cpal::Stream>,
+    stream: Option<cpal::Stream>,
+    pub id: String,
     pub levels: Arc<Levels>,
-    pub failed: Arc<AtomicBool>,
-    channels: usize,
+    pub channels: usize,
+    takes: Feed<Box<Capture>>,
+    watch: Watch,
 }
 impl Ear {
     /// Opens wide enough for as many of the inputs as the device has.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn open(
         setup: &audio_io::Setup,
         list: &[Listen],
@@ -174,57 +225,94 @@ impl Ear {
         let (device, _) = audio_io::pair(setup)?;
         let wishes = list.iter().map(|l| l.inputs.highest());
         let config = multitrack::suit(&device, rate, setup.block, None, wishes)?;
-        let (mut ear, monitor) = Self::prepare(list, usize::from(config.channels()), out);
+        let id = device.id()?.to_string();
+        let (mut ear, intake) = Self::prepare(id, list, usize::from(config.channels()), out);
         let format = config.sample_format();
         let config = audio_io::stream_config(config, setup.block);
-        let failed = ear.failed.clone();
+        let watch = ear.watch.clone();
         let stream = match format {
-            SampleFormat::F32 => input::<f32>(&device, config, monitor, failed)?,
-            SampleFormat::F64 => input::<f64>(&device, config, monitor, failed)?,
-            SampleFormat::I32 => input::<i32>(&device, config, monitor, failed)?,
-            SampleFormat::I24 => input::<cpal::I24>(&device, config, monitor, failed)?,
-            SampleFormat::I16 => input::<i16>(&device, config, monitor, failed)?,
+            SampleFormat::F32 => input::<f32>(&device, config, intake, watch)?,
+            SampleFormat::F64 => input::<f64>(&device, config, intake, watch)?,
+            SampleFormat::I32 => input::<i32>(&device, config, intake, watch)?,
+            SampleFormat::I24 => input::<cpal::I24>(&device, config, intake, watch)?,
+            SampleFormat::I16 => input::<i16>(&device, config, intake, watch)?,
             _ => unreachable!(),
         };
         stream.play()?;
-        ear._stream = Some(stream);
+        ear.stream = Some(stream);
         Ok(ear)
     }
     /// Everything but the device.
-    pub fn prepare(list: &[Listen], channels: usize, out: MonitorIn) -> (Self, Monitor) {
-        let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
-        let monitor = Monitor::new(&inputs, channels, out);
+    pub fn prepare(id: String, list: &[Listen], channels: usize, out: MonitorIn) -> (Self, Intake) {
+        let monitor = Monitor::new(list, channels, out);
+        let (takes, slot) = stage::slot();
         let ear = Self {
-            _stream: None,
-            levels: monitor.levels(),
-            failed: Default::default(),
+            stream: None,
+            id,
+            levels: monitor.levels.clone(),
             channels,
+            takes,
+            watch: Watch::default(),
         };
-        (ear, monitor)
+        let intake = Intake {
+            monitor,
+            takes: slot,
+            take: None,
+        };
+        (ear, intake)
     }
     /// Whether the open device has these inputs.
     pub fn reaches(&self, inputs: Inputs) -> bool {
         usize::from(inputs.highest()) < self.channels
     }
+    /// Records from the next block on. Returns what tells that the device has
+    /// failed.
+    pub fn attach(&mut self, take: Capture) -> Result<Arc<AtomicBool>> {
+        if let Ok(mut seen) = self.watch.take.lock() {
+            *seen = Some(take.shared.clone());
+        }
+        self.takes.send(Box::new(take))?;
+        Ok(self.watch.failed.clone())
+    }
+    /// Whether a real device calls back in its own time.
+    pub fn runs(&self) -> bool {
+        self.stream.is_some()
+    }
+    pub fn failed(&self) -> bool {
+        self.watch.failed.load(Relaxed)
+    }
+    /// Frees takes that have ended. Call it now and then.
+    pub fn sweep(&mut self) {
+        self.takes.sweep();
+    }
+    #[cfg(test)]
+    pub fn unplug(&self) {
+        self.watch.trouble(cpal::ErrorKind::DeviceNotAvailable);
+    }
+    /// The same with the take out of reach just then.
+    #[cfg(test)]
+    pub fn fail_unseen(&self) {
+        self.watch.failed.store(true, Relaxed);
+    }
 }
+#[cfg_attr(test, allow(dead_code))]
 fn input<T: SizedSample>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut monitor: Monitor,
-    failed: Arc<AtomicBool>,
+    mut intake: Intake,
+    watch: Watch,
 ) -> Result<cpal::Stream>
 where
     f32: FromSample<T>,
 {
-    let notices = Notices::default();
     Ok(device.build_input_stream(
         config,
-        move |data: &[T], _: &cpal::InputCallbackInfo| monitor.hear(data),
-        move |error| {
-            if !notices.recoverable(error.kind(), 0) {
-                failed.store(true, Relaxed);
-            }
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
+            let now = Instant::now();
+            let time = info.timestamp();
+            intake.push(data, now, time.callback.duration_since(time.capture));
         },
+        move |error| watch.trouble(error.kind()),
         None,
     )?)
 }
@@ -235,6 +323,13 @@ mod tests {
 
     const THROUGH: Gains = [[1., 0.], [0., 1.]];
     const SWAPPED: Gains = [[0., 1.], [1., 0.]];
+    fn silent(inputs: Inputs) -> Listen {
+        Listen {
+            track: 0,
+            inputs,
+            gains: Gains::default(),
+        }
+    }
     fn heard(out: &mut overdub::MonitorOut, count: usize) -> Vec<[f32; 2]> {
         let mut frames = vec![[0.; 2]; count];
         out.begin(count);
@@ -244,8 +339,8 @@ mod tests {
     #[test]
     fn a_change_under_way_never_mixes_two_settings() {
         let (sender, mut out) = overdub::monitor(48000);
-        let mut monitor = Monitor::new(&[Inputs::Stereo(0, 1)], 2, sender);
-        let levels = monitor.levels();
+        let mut monitor = Monitor::new(&[silent(Inputs::Stereo(0, 1))], 2, sender);
+        let levels = monitor.levels.clone();
         let block = [0.5f32, -0.25].repeat(64);
         levels.set(0, THROUGH);
         monitor.hear(&block);
@@ -268,8 +363,8 @@ mod tests {
     fn a_ramp_goes_on_from_the_last_frame_sent() {
         // Room for 80 frames, so that the fade is cut after 16 of 64.
         let (sender, mut out) = overdub::monitor(80);
-        let mut monitor = Monitor::new(&[Inputs::Mono(0)], 1, sender);
-        let levels = monitor.levels();
+        let mut monitor = Monitor::new(&[silent(Inputs::Mono(0))], 1, sender);
+        let levels = monitor.levels.clone();
         levels.set(0, [[1.; 2], [0.; 2]]);
         monitor.last = vec![[[1.; 2], [0.; 2]]];
         monitor.hear(&[1f32; 64]);
@@ -295,9 +390,9 @@ mod tests {
     #[test]
     fn an_input_is_metered_unheard_and_a_missing_one_is_silent() {
         let (sender, mut out) = overdub::monitor(48000);
-        let inputs = [Inputs::Mono(1), Inputs::Mono(7)];
+        let inputs = [Inputs::Mono(1), Inputs::Mono(7)].map(silent);
         let mut monitor = Monitor::new(&inputs, 2, sender);
-        let levels = monitor.levels();
+        let levels = monitor.levels.clone();
         levels.set(1, [[1.; 2], [0.; 2]]);
         monitor.hear(&[0f32, 0.5, f32::NAN, -0.25]);
         assert_eq!(levels.take(0), [[0.5; 2], [0.; 2]]);
