@@ -40,8 +40,14 @@ publishing() {
 # Make a complete draft public. Everything is looked at again before each request,
 # because a reply can get lost and people can edit a draft.
 publish() {
-  local files_now state checked
+  local files_now state checked file
   checked=$(assets "$1")
+  # The body can be edited, so it never decides which files a release holds.
+  test "$(wc -l <<< "$checked")" = "${#files[@]}" || { echo "Draft $1 does not hold three files" >&2; exit 1; }
+  for file in "${files[@]}"; do
+    grep -qE "^${file//./\\.} uploaded [1-9][0-9]* sha256:[0-9a-f]{64}$" <<< "$checked" ||
+      { echo "Draft $1 lacks a complete $file" >&2; exit 1; }
+  done
   # The fourth look only learns how the third request ended.
   for attempt in 1 2 3 4; do
     if state=$(gh api "repos/$GH_REPO/releases/$1" --jq '"\(.draft) \(.tag_name) \(.body)"') &&
@@ -50,7 +56,7 @@ publish() {
         echo "The release is public"
         return
       fi
-      [ "$state" = "true $tag $(publishing "$files_now")" ] ||
+      [ "$files_now" = "$checked" ] && [ "$state" = "true $tag $(publishing "$files_now")" ] ||
         { echo "Draft $1 has changed. Delete it by hand." >&2; exit 1; }
       [ "$attempt" != 4 ] || break
       check_tag
