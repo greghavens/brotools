@@ -75,7 +75,8 @@ const DIGI_002: [(u8, u8, Button); 6] = [
     (12, 13, F4),
     (13, 13, F5),
 ];
-/// MIDI Edit, MIDI Recall and the monitor section work inside the unit.
+/// MIDI Edit, MIDI Recall and the monitor section, bank 15, work inside the
+/// unit. Monitor here is the Input button beside the automation modes.
 const DIGI_003: [(u8, u8, Button); 13] = [
     (2, 11, ChannelInserts),
     (12, 10, Default),
@@ -135,8 +136,8 @@ pub(crate) struct Digi {
     arming: bool,
     meter: Meter,
     grips: [Grip; STRIPS],
-    /// The high part of a position whose low part is on its way.
-    high: [Option<u8>; STRIPS],
+    /// Strip and high part of a position whose low part has to come next.
+    high: Option<(usize, u8)>,
 }
 
 /// A position as the ten bits all of them use.
@@ -166,7 +167,7 @@ impl Digi {
             arming: false,
             meter: 0,
             grips: [Grip::default(); STRIPS],
-            high: [None; STRIPS],
+            high: None,
         }
     }
     fn buttons(&self) -> impl Iterator<Item = &'static (u8, u8, Button)> + use<> {
@@ -258,22 +259,21 @@ impl Digi {
         };
         Some(Input::Button(button, down))
     }
-    fn touch(&mut self, strip: usize, down: bool, now: Duration, io: &mut Io) -> Option<Input> {
+    fn touch(&mut self, strip: usize, down: bool, now: Duration) -> Option<Input> {
         let calm = match self.desk {
             Digi002 => CALM,
             _ => Duration::ZERO,
         };
-        let (tell, hold) = self.grips[strip].touch(down, calm, now);
-        if let Some(at) = hold.filter(|_| self.desk != Command8) {
-            io.bytes.extend(self.fader(strip as u8, at));
+        let (tell, at) = self.grips[strip].touch(down, calm, now);
+        if tell || self.grips[strip].over(now) {
+            return Some(Input::Touch(strip, down));
         }
-        let over = self.grips[strip].over(now);
-        (tell || over).then_some(Input::Touch(strip, down))
+        at.map(|at| Input::Fader(strip, at))
     }
     fn moved(&mut self, strip: usize, raw: u16, now: Duration) -> Option<Input> {
         let at = f32::from(raw) / 1023.;
-        self.grips[strip].moved(at, now);
-        Some(Input::Fader(strip, at))
+        let tell = self.grips[strip].moved(at, now);
+        tell.then_some(Input::Fader(strip, at))
     }
     fn cut(&mut self, number: Option<u8>, io: &mut Io) {
         // The number alone does not say which bank or strip it was.
@@ -291,6 +291,7 @@ impl Digi {
     }
     fn message(&mut self, message: Message, now: Duration, io: &mut Io) {
         let [solo, mute, touch] = self.rows();
+        let high = self.high.take();
         if self.desk != Command8 && !self.up && matches!(message, Message::Short(0x90 | 0xb0, ..)) {
             self.up = true;
             io.inputs.push(Input::Up);
@@ -329,7 +330,7 @@ impl Digi {
                     (0, 0..=7) => key(StripKey::Select),
                     (n, 0..=7) if n == solo => key(StripKey::Solo),
                     (n, 0..=7) if n == mute => key(StripKey::Mute),
-                    (n, 0..=7) if n == touch => self.touch(strip, down, now, io),
+                    (n, 0..=7) if n == touch => self.touch(strip, down, now),
                     _ => self.button(number, id, down),
                 }
             }
@@ -338,12 +339,12 @@ impl Digi {
                 match (strip, n & 0x20) {
                     (STRIPS.., _) => None,
                     (_, 0) => {
-                        self.high[strip] = Some(value);
+                        self.high = Some((strip, value));
                         None
                     }
                     _ => {
-                        let high = self.high[strip].take();
-                        let raw = high.map(|h| u16::from(h) << 3 | u16::from(value >> 4));
+                        let high = high.filter(|h| h.0 == strip);
+                        let raw = high.map(|(_, h)| u16::from(h) << 3 | u16::from(value >> 4));
                         raw.and_then(|raw| self.moved(strip, raw, now))
                     }
                 }
@@ -485,6 +486,13 @@ impl Codec for Digi {
         for (strip, grip) in self.grips.iter_mut().enumerate() {
             if grip.over(now) {
                 io.inputs.push(Input::Touch(strip, false));
+            }
+        }
+        // The Command|8 stays by itself.
+        for strip in 0..STRIPS {
+            let stay = self.grips[strip].stay();
+            if let Some(at) = stay.filter(|_| self.desk != Command8) {
+                io.bytes.extend(self.fader(strip as u8, at));
             }
         }
         if self.desk != Command8 {
