@@ -402,6 +402,7 @@ impl Studio {
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
         let (take, playback, ctrl) = open((&armed, &also), player, start, passes)?;
+        take.reserve(self.history.reserved(&self.path, &doc));
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
             stereo: matches!(a.inputs, Inputs::Stereo(..)),
@@ -441,6 +442,11 @@ impl Studio {
             .parent()
             .unwrap_or(Path::new(""))
             .join("Audio Files");
+        let reserved = self.history.reserved(&self.path, doc);
+        let barred = |whole: &Path, path: &Path| {
+            let name = path.file_name();
+            name.is_some_and(|name| reserved.contains(&whole.join(name)))
+        };
         let mut out = Vec::<Armed>::new();
         for i in tracks {
             let track = &doc.tracks[i];
@@ -449,11 +455,13 @@ impl Studio {
                 .ok_or(format!("choose an input for {}", track.name))?;
             let name = plain(&track.name);
             std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+            let whole = folder.canonicalize().ok();
             let mut paths = (1..100_000).map(|n| folder.join(format!("{name}_{n:02}.wav")));
             let free = |path: &PathBuf| {
                 !path.exists()
                     && out.iter().all(|a| a.path != *path)
                     && self.history.verify_take_path(&self.path, doc, path).is_ok()
+                    && !whole.as_ref().is_some_and(|w| barred(w, path))
             };
             out.push(Armed {
                 track: i,
@@ -477,6 +485,7 @@ impl Studio {
             || self.roll.is_some()
             || self.synth.is_some()
             || self.inspector.is_some()
+            || self.editing.dialog.is_some()
     }
     /// The keys that end a take work ahead of any dialog.
     pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
@@ -499,6 +508,7 @@ impl Studio {
             (self.routes, self.locations, self.tempo) = (None, None, None);
             (self.gain_editor, self.roll) = (None, None);
             (self.synth, self.inspector) = (None, None);
+            self.editing.dialog = None;
             self.status = format!("Error · {BUSY}");
         }
         let (Some(live), Some(doc)) = (&mut self.tape.live, &self.doc) else {

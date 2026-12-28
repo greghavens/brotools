@@ -216,7 +216,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
             self.commit_pending_mix();
         }
     }
@@ -255,6 +255,7 @@ impl Studio {
             Ask::Pick => self.pick(i),
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
+            Ask::Another(slot) => self.rack.beside(i, slot),
             Ask::Routes => self.open_routes(),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {
@@ -280,8 +281,7 @@ impl Studio {
         let mut next = before.clone();
         match wire {
             Wire::Insert(i, id) => {
-                let list = &mut next.tracks[i].inserts;
-                list.push(brotools_engine::plugins::Insert::new(id));
+                next.tracks[i].inserts.push(self.rack.shelf.fresh(id));
             }
             Wire::Output(i, bus) => next.tracks[i].routing.output = bus,
             Wire::Send(i, bus) => next.tracks[i].routing.sends.push(BusSend {

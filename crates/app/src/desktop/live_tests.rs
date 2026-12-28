@@ -701,3 +701,44 @@ fn a_cancelled_take_leaves_nothing_behind() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_take_never_gets_a_name_that_undo_still_needs() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    let take = |desk: &mut Desk| -> Result<()> {
+        desk.studio.cursor = 0;
+        desk.record()?;
+        desk.step(30);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        Ok(())
+    };
+    take(&mut desk)?;
+    desk.studio.run(Action::Undo(false))?;
+    // Redo still wants the file, which is away for the moment.
+    let first = desk.dir.path().join("Audio Files/Kick_01.wav");
+    let away = desk.dir.path().join("away.wav");
+    std::fs::rename(&first, &away)?;
+    take(&mut desk)?;
+    assert!(desk.clips(1)[0].media.ends_with("Kick_02.wav") && !first.exists());
+    Ok(())
+}
+#[test]
+fn a_take_holds_the_session_and_the_window() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    assert!(!desk.studio.taken());
+    desk.record()?;
+    desk.step(5);
+    assert!(desk.studio.taken() && !desk.studio.asked());
+    let mut input = egui::RawInput::default();
+    let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+    root.events.push(egui::ViewportEvent::Close);
+    let studio = &mut desk.studio;
+    let out = desk.ctx.run(input, |ctx| studio.closing(ctx));
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+    desk.land();
+    assert_eq!(desk.clips(1).len(), 1);
+    Ok(())
+}

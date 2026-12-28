@@ -117,6 +117,9 @@ impl Recording {
             inner,
         })
     }
+    pub fn reserve(&self, names: brotools_engine::Reserved) {
+        self.inner.reserve(names);
+    }
     pub fn frames(&self) -> u64 {
         self.inner.frames()
     }

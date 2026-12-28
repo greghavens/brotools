@@ -101,6 +101,8 @@ pub(super) enum Ask {
     MuteAll(bool),
     Wire(mix::Wire),
     Rack(usize),
+    /// A plug-in window beside the others.
+    Another(usize),
     Roll,
     Curve,
     Routes,
@@ -139,7 +141,7 @@ pub(super) fn field(
     press
 }
 /// Text cut to its place, never spilling into the next control.
-fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) {
+pub(super) fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) {
     let mut job =
         egui::text::LayoutJob::simple_singleline(value.into(), FontId::proportional(size), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(at.width());
@@ -419,16 +421,19 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
     };
     let lit = !now.bypass && spec(&now.plugin).is_some();
     let title = Insert::title(now).to_string();
-    let press =
-        field(ui, place, &id, &title, lit).on_hover_text(format!("{title}\nCtrl-click to bypass"));
+    let press = field(ui, place, &id, &title, lit).on_hover_text(format!(
+        "{title}\nCtrl-click to bypass · Shift-click for another window"
+    ));
     if press.clicked() {
-        ask = Some(match ui.input(|i| i.modifiers.command) {
-            true => {
-                let mut next = track.clone();
-                next.inserts[n].bypass = !now.bypass;
-                Ask::Mix(Box::new(next))
-            }
-            false => Ask::Rack(n),
+        let held = ui.input(|i| i.modifiers);
+        ask = Some(if held.command {
+            let mut next = track.clone();
+            next.inserts[n].bypass = !now.bypass;
+            Ask::Mix(Box::new(next))
+        } else if held.shift {
+            Ask::Another(n)
+        } else {
+            Ask::Rack(n)
         });
     }
     ask
@@ -714,8 +719,12 @@ impl Studio {
         }
     }
 }
-/// The name of a clip's recording, or of both when each side has its own.
-fn title(clip: &brotools_engine::Clip) -> String {
+/// A clip's own name, or that of its recording, or of both when each side has
+/// its own.
+pub(super) fn title(clip: &brotools_engine::Clip) -> String {
+    if let Some(name) = &clip.props.name {
+        return name.clone();
+    }
     let stem = |p: &std::path::Path| {
         let name = p.file_stem().unwrap_or_default();
         name.to_string_lossy().into_owned()

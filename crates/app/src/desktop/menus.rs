@@ -11,8 +11,6 @@ fn later(ui: &mut egui::Ui, names: &[&str]) {
 impl Studio {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let open = self.doc.is_some();
-        let clip = self.selection.is_some();
-        let ranged = self.ranged();
         let mut act = None;
         let mut item = |ui: &mut egui::Ui, on: bool, name: &str, keys: &str, action: Action| {
             let button = egui::Button::new(name).shortcut_text(keys);
@@ -78,54 +76,7 @@ impl Studio {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            ui.menu_button("Edit", |ui| {
-                item(ui, open, "Undo", "Ctrl+Z", Action::Undo(false));
-                item(ui, open, "Redo", "Ctrl+Shift+Z", Action::Undo(true));
-                ui.separator();
-                let any = clip || ranged;
-                item(ui, any, "Cut", "Ctrl+X", Action::Copy(true));
-                item(ui, any, "Copy", "Ctrl+C", Action::Copy(false));
-                item(ui, open, "Paste", "Ctrl+V", Action::Paste);
-                let clear = match ranged {
-                    true => Action::ClearRange,
-                    false => Action::Delete,
-                };
-                item(ui, any, "Clear", "Ctrl+B", clear);
-                later(ui, &["Cut Special", "Copy Special", "Paste Special"]);
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("Select All").shortcut_text("Ctrl+A"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.select_all();
-                }
-                later(ui, &["Selection"]);
-                item(ui, any, "Duplicate", "Ctrl+D", Action::Duplicate);
-                later(ui, &["Repeat…", "Shift…", "Insert Silence", "Snap To"]);
-                later(ui, &["Trim Clip"]);
-                let separate = match ranged {
-                    true => Action::SeparateRange,
-                    false => Action::Split,
-                };
-                item(ui, open, "Separate Clip", "Ctrl+E", separate);
-                later(ui, &["Heal Separation", "Consolidate Clip"]);
-                later(ui, &["Mute Clips", "Strip Silence", "TCE Edit to"]);
-                later(ui, &["Automation"]);
-                ui.menu_button("Fades", |ui| {
-                    for (name, batch, linear) in [
-                        ("Create, Equal Power", false, false),
-                        ("Create, Linear", false, true),
-                        ("Create on Track, Equal Power", true, false),
-                        ("Create on Track, Linear", true, true),
-                    ] {
-                        item(ui, clip, name, "", Action::Crossfade { batch, linear });
-                    }
-                });
-            });
+            ui.menu_button("Edit", |ui| self.edit_menu(ui));
             ui.menu_button("View", |ui| {
                 ui.menu_button("Edit Window Views", |ui| {
                     ui.checkbox(&mut self.show.inserts, "Inserts A-E");
@@ -190,14 +141,7 @@ impl Studio {
                     self.scroll_to_track();
                 }
             });
-            ui.menu_button("Clip", |ui| {
-                item(ui, clip, "Mute/Unmute", "Ctrl+M", Action::ToggleClipMute);
-                later(ui, &["Edit Lock/Unlock", "Time Lock/Unlock"]);
-                later(ui, &["Send to Back", "Bring to Front"]);
-                ui.separator();
-                later(ui, &["Group", "Ungroup", "Regroup", "Loop…", "Unloop…"]);
-                later(ui, &["Rename…", "Clip Gain", "Quantize to Grid"]);
-            });
+            ui.menu_button("Clip", |ui| self.clip_menu(ui));
             ui.menu_button("Event", |ui| {
                 if ui
                     .add_enabled(open, egui::Button::new("Tempo Operations…"))
