@@ -217,7 +217,7 @@ impl Session {
             } else if !tracks.is_empty() {
                 members = doc.strips(tracks)?;
             }
-            doc.detach(coalesce, |doc| {
+            doc.detach(coalesce, &BTreeSet::new(), |doc| {
                 let list = &mut doc.grouping.groups;
                 let at = list.partition_point(|g| g.id < id);
                 if list.get(at).is_some_and(|g| g.id == id) {
@@ -259,7 +259,7 @@ impl Session {
         }
         self.staged(|doc| {
             let before = doc.clone();
-            doc.detach(coalesce, |doc| {
+            doc.detach(coalesce, &BTreeSet::new(), |doc| {
                 doc.grouping.groups.retain(|g| !ids.contains(&g.id));
                 for props in doc.tracks.iter_mut().map(|t| &mut t.props) {
                     props.groups.retain(|g| !ids.contains(g));
@@ -545,7 +545,7 @@ impl Session {
     /// Give a master another group, or none.
     pub fn assign_vca(&mut self, vca: usize, group: Option<u8>, coalesce: bool) -> Result<()> {
         self.staged(|doc| {
-            doc.detach(coalesce, |doc| {
+            doc.detach(coalesce, &BTreeSet::new(), |doc| {
                 let track = doc.tracks.get_mut(vca).ok_or("unknown track")?;
                 let master = track.props.vca.as_mut();
                 master.ok_or("choose a VCA master track")?.group = group;
@@ -571,14 +571,17 @@ impl Session {
             track.gain = 1.;
             track.mute = false;
             track.gain_points = Default::default();
-            doc.bake(&before, &lost, Some(vca))
+            doc.bake(&before, lost, &BTreeSet::from([vca]))?;
+            doc.check_less(&before)
         })
     }
     /// Run an edit that can take tracks away from their masters. With
-    /// `coalesce` they sound as before. The edit moves no tracks.
+    /// `coalesce` they sound as before, but for those that are `gone` next. The
+    /// edit moves no tracks.
     pub(super) fn detach(
         &mut self,
         coalesce: bool,
+        gone: &BTreeSet<usize>,
         edit: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let before = self.clone();
@@ -588,20 +591,21 @@ impl Session {
         }
         let lost = (0..self.tracks.len()).map(|i| &before.masters(i) - &self.masters(i));
         let lost = lost.collect::<Vec<_>>();
-        self.bake(&before, &lost, None)
+        self.bake(&before, lost, gone)
     }
     /// Write what each track lost into it, unless a master that lost the same
-    /// already passes it on. What was silent stays so, but for a master that
-    /// was `reset`.
+    /// already passes it on. What was silent stays so. Nothing is written
+    /// into the tracks of `skip`.
     fn bake(
         &mut self,
         before: &Self,
-        lost: &[BTreeSet<usize>],
-        reset: Option<usize>,
+        mut lost: Vec<BTreeSet<usize>>,
+        skip: &BTreeSet<usize>,
     ) -> Result<()> {
+        skip.iter().for_each(|&i| lost[i].clear());
         let above = (0..lost.len()).map(|i| self.masters(i));
         let above = above.collect::<Vec<_>>();
-        let all = lost;
+        let all = &lost;
         let own = lost.iter().zip(&above).map(|(lost, above)| {
             let passed = above.iter().flat_map(|&m| &all[m]);
             lost - &passed.copied().collect()
@@ -624,9 +628,7 @@ impl Session {
         // Mutes also come from the folders that masters are in.
         let quiet = |doc: &Self, i| &before.muters(i) - &doc.muters(i);
         let mut quiet = (0..lost.len()).map(|i| quiet(self, i)).collect::<Vec<_>>();
-        if let Some(i) = reset {
-            quiet[i].clear();
-        }
+        skip.iter().for_each(|&i| quiet[i].clear());
         let own = quiet.iter().enumerate().filter(|(i, own)| {
             let passed = self.mutes(*i).into_iter().flat_map(|n| &quiet[n]);
             !own.is_subset(&passed.copied().collect())
