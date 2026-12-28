@@ -386,10 +386,11 @@ impl Graph {
         for &i in order.iter() {
             racks[i].run(&mut buffers[i][..out.len()], keys);
             let node = &mut nodes[i];
-            let [post, pre, left, right] =
+            // `open` holds the mute gate and the fader without the balance.
+            let [post, open, left, right] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // Faders, automation and pan of a resting strip are constant.
-            let still = !post.active() && !pre.active() && !left.active() && !right.active();
+            let still = !post.active() && !open.active() && !left.active() && !right.active();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
                 && node
                     .edges
@@ -409,7 +410,12 @@ impl Graph {
                         let (before, after) = buffers.split_at_mut(i);
                         (&after[0], &mut before[edge.target])
                     };
-                    let gain = if edge.pre { pre.at(0) } else { post.at(0) };
+                    let [gate, fader] = open.at(0);
+                    let gain = match (edge.pre, edge.place) {
+                        (true, _) => [gate; 2],
+                        (_, Some(_)) => [fader; 2],
+                        _ => post.at(0),
+                    };
                     let spot = edge.place.or(spot.filter(|_| !edge.pre));
                     lay(input, &mut output[..out.len()], spot, gain, edge.gain);
                 }
@@ -445,11 +451,11 @@ impl Graph {
                 }
                 for edge in &mut node.edges {
                     let own = edge.place.map(|spot| place(src, spot));
+                    let [gate, fader] = open.at(at);
                     let signal = if edge.pre {
-                        let gate = pre.at(at)[0];
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {
-                        own.map_or(mixed, fade)
+                        own.map_or(mixed, |x| x.map(|x| x * fader * level))
                     };
                     let signal = edge.pad.step(signal);
                     if let Some(key) = edge.key {
