@@ -23,6 +23,12 @@ pub enum Inputs {
     Stereo(u16, u16),
 }
 impl Inputs {
+    pub fn highest(self) -> u16 {
+        match self {
+            Self::Mono(n) => n,
+            Self::Stereo(left, right) => left.max(right),
+        }
+    }
     fn list(self) -> Vec<u16> {
         match self {
             Self::Mono(n) => vec![n],
@@ -278,24 +284,28 @@ impl Capture {
     }
 }
 
-/// The best way to open an input that has this channel.
+/// The best way to open an input that has channel `must`, and as many of the
+/// others as it can.
 pub fn suit(
     device: &cpal::Device,
     rate: u32,
     block: Option<u32>,
-    highest: u16,
+    must: Option<u16>,
+    wishes: impl IntoIterator<Item = u16>,
 ) -> Result<cpal::SupportedStreamConfig> {
-    let reach = audio_io::Pick {
-        first: highest,
-        stereo: false,
-    };
     let native = device.default_input_config()?.channels();
-    let configs = device.supported_input_configs()?;
-    let chosen = audio_io::choose_input(configs, rate, block, Some(reach), native);
-    let (config, _) = chosen.ok_or_else(|| {
-        format!("device cannot record input {reach} at {rate} Hz and requested buffer size")
-    })?;
-    Ok(config)
+    let configs = device.supported_input_configs()?.collect::<Vec<_>>();
+    let chosen = audio_io::choose_reach(&configs, rate, block, native, must, wishes);
+    let what = must.map_or("these inputs".into(), |first| {
+        let reach = audio_io::Pick {
+            first,
+            stereo: false,
+        };
+        format!("input {reach}")
+    });
+    Ok(chosen.ok_or_else(|| {
+        format!("device cannot open {what} at {rate} Hz and requested buffer size")
+    })?)
 }
 fn capacity(rate: u32, width: usize) -> usize {
     // Ten seconds, up to 64 MB. Whole frames only.
@@ -611,6 +621,7 @@ pub struct Multitrack {
     playback: Option<Arc<Control>>,
     levels: Option<Arc<Levels>>,
     capacity: usize,
+    channels: usize,
 }
 impl Multitrack {
     /// Record with playback stopped. Nothing is monitored.
@@ -701,7 +712,9 @@ impl Multitrack {
         duplex: Option<Duplex>,
     ) -> Result<Self> {
         let highest = armed.iter().flat_map(|a| a.inputs.list()).max();
-        let config = suit(device, rate, block, highest.unwrap_or(0))?;
+        let also = duplex.as_ref().map_or(&[][..], |d| d.1);
+        let wishes = also.iter().map(|l| l.inputs.highest());
+        let config = suit(device, rate, block, highest.or(Some(0)), wishes)?;
         let name = device.description().map(|d| d.name().to_owned());
         let format = config.sample_format();
         let input_label = format!("{} · {format:?}", name.unwrap_or("Input".into()));
@@ -774,13 +787,16 @@ impl Multitrack {
             clock.plan(p.total());
         }
         let shared = Arc::new(Shared::new(armed, rate, passes, clock));
-        // Track by track like the armed ones, and silent until told.
+        // The armed ones first, all with their gains from the first block on.
         let monitor = link.map(|(also, out)| {
             let inputs = armed.iter().map(|a| a.inputs);
             let inputs = inputs.chain(also.iter().map(|l| l.inputs));
             let monitor = Monitor::new(&inputs.collect::<Vec<_>>(), channels, out);
             for (n, a) in armed.iter().enumerate() {
                 monitor.levels().set(n, a.monitor);
+            }
+            for (n, l) in (armed.len()..).zip(also) {
+                monitor.levels().set(n, l.gains);
             }
             monitor
         });
@@ -803,6 +819,7 @@ impl Multitrack {
             playback: None,
             levels,
             capacity,
+            channels,
         };
         Ok((take, capture))
     }
@@ -818,6 +835,10 @@ impl Multitrack {
             let peak = self.shared.peaks.get(2 * n + side);
             peak.map_or(0., |p| f32::from_bits(p.swap(0, Relaxed)))
         })
+    }
+    /// Whether the open device has these inputs.
+    pub fn reaches(&self, inputs: Inputs) -> bool {
+        usize::from(inputs.highest()) < self.channels
     }
     /// The inputs heard during an overdub: every armed track, then the others
     /// it was given.
