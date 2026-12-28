@@ -11,16 +11,17 @@ pub enum Act {
     /// The number pairs a note with its end.
     On {
         id: u32,
+        channel: u8,
         key: u8,
         velocity: u8,
     },
     Off {
         id: u32,
     },
-    /// Between minus one and one.
-    Bend(f32),
-    /// Modulation wheel between zero and one.
-    Wheel(f32),
+    /// Channel, and a place between minus one and one.
+    Bend(u8, f32),
+    /// Channel, and the modulation wheel between zero and one.
+    Wheel(u8, f32),
     Beat {
         first: bool,
     },
@@ -30,7 +31,48 @@ pub struct Cue {
     pub frame: u64,
     pub act: Act,
 }
-pub type Cues = Arc<[Cue]>;
+/// Cues in order, with what still sounds at every `STRIDE`th of them.
+#[derive(Default)]
+pub struct Timeline {
+    cues: Vec<Cue>,
+    marks: Vec<Held>,
+}
+pub type Cues = Arc<Timeline>;
+
+const STRIDE: usize = 64;
+/// Most notes taken up again after a jump, more than any instrument sounds.
+const HELD: usize = 64;
+/// Cues one instrument takes within so many frames.
+const DENSE: usize = 1024;
+const WINDOW: u64 = 64;
+/// Held notes, bends and wheels at one moment.
+#[derive(Clone, Default)]
+struct Held {
+    notes: Vec<Act>,
+    bend: [f32; 16],
+    wheel: [f32; 16],
+}
+impl Held {
+    fn take(&mut self, act: Act) {
+        match act {
+            Act::On { .. } => {
+                if self.notes.len() == HELD {
+                    self.notes.remove(0);
+                }
+                self.notes.push(act);
+            }
+            Act::Off { id } => {
+                let same = |n: &Act| matches!(n, Act::On { id: other, .. } if *other == id);
+                if let Some(i) = self.notes.iter().position(same) {
+                    self.notes.remove(i);
+                }
+            }
+            Act::Bend(channel, x) => self.bend[usize::from(channel & 15)] = x,
+            Act::Wheel(channel, x) => self.wheel[usize::from(channel & 15)] = x,
+            Act::Beat { .. } => {}
+        }
+    }
+}
 
 /// Everything an instrument on this track plays, in order.
 pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Result<Cues> {
@@ -39,6 +81,7 @@ pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Resul
         let id = u32::try_from(id)?;
         let on = Act::On {
             id,
+            channel: note.channel,
             key: note.key,
             velocity: note.velocity,
         };
@@ -52,12 +95,13 @@ pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Resul
         });
     }
     for event in doc.tracks[track].midi.iter().flat_map(|m| m.events.iter()) {
+        let channel = event.status & 15;
         let act = match (event.status >> 4, event.data.as_slice()) {
             (14, &[low, high]) => {
                 let at = i32::from(high) * 128 + i32::from(low) - 8192;
-                Act::Bend((at as f32 / 8191.).max(-1.))
+                Act::Bend(channel, (at as f32 / 8191.).max(-1.))
             }
-            (11, &[1, value]) => Act::Wheel(f32::from(value) / 127.),
+            (11, &[1, value]) => Act::Wheel(channel, f32::from(value) / 127.),
             _ => continue,
         };
         out.push(Cue {
@@ -74,16 +118,61 @@ pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Resul
         };
         (c.frame, order)
     });
-    Ok(out.into())
+    // Of several moves of one controller at one moment only the last counts.
+    let mut last = [None::<usize>; 32];
+    let mut cues = Vec::<Cue>::with_capacity(out.len());
+    for cue in out {
+        if cues.last().is_some_and(|c| c.frame != cue.frame) {
+            last = [None; 32];
+        }
+        let place = match cue.act {
+            Act::Bend(channel, _) => usize::from(channel & 15),
+            Act::Wheel(channel, _) => usize::from(channel & 15) + 16,
+            _ => {
+                cues.push(cue);
+                continue;
+            }
+        };
+        if let Some(i) = last[place] {
+            cues[i] = cue;
+        } else {
+            last[place] = Some(cues.len());
+            cues.push(cue);
+        }
+    }
+    let crowd = |w: &[Cue]| w[DENSE].frame - w[0].frame < WINDOW;
+    if cues.windows(DENSE + 1).any(crowd) {
+        let name = &doc.tracks[track].name;
+        return Err(format!("too many notes at one moment on {name}").into());
+    }
+    let mut held = Held::default();
+    let mut marks = Vec::with_capacity(cues.len() / STRIDE + 1);
+    for (i, cue) in cues.iter().enumerate() {
+        if i % STRIDE == 0 {
+            marks.push(held.clone());
+        }
+        held.take(cue.act);
+    }
+    marks.push(held);
+    Ok(Arc::new(Timeline { cues, marks }))
 }
 
 /// Beats and whether each opens a bar.
 pub fn beats(list: &[(u64, bool)]) -> Cues {
-    let cue = |&(frame, first)| Cue {
-        frame,
-        act: Act::Beat { first },
-    };
-    list.iter().map(cue).collect()
+    let mut cues = Vec::<Cue>::with_capacity(list.len());
+    for &(frame, first) in list {
+        // Beats closer than a frame sound once.
+        if cues.last().is_none_or(|c| c.frame != frame) {
+            cues.push(Cue {
+                frame,
+                act: Act::Beat { first },
+            });
+        }
+    }
+    Arc::new(Timeline {
+        cues,
+        marks: vec![],
+    })
 }
 
 const NONE: u64 = u64::MAX;
@@ -98,17 +187,63 @@ pub struct Feed {
     /// Frames that arrived since the last reset. Older ones do not count.
     valid: usize,
     times: [u64; TILE],
+    held: Held,
+    /// Frames since the last jump. Loops shorter than the window stay silent.
+    ran: u64,
+    idle: bool,
 }
 impl Feed {
     pub fn new(late: usize) -> Self {
         Self {
-            cues: Arc::from([]),
+            cues: Arc::default(),
             next: 0,
             last: NONE,
             line: vec![NONE; late],
             at: 0,
             valid: 0,
             times: [NONE; TILE],
+            held: Held {
+                notes: Vec::with_capacity(HELD),
+                ..Held::default()
+            },
+            ran: 0,
+            idle: false,
+        }
+    }
+    /// Take up what sounds at this frame.
+    fn chase(&mut self, time: u64, to: &mut dyn Process) {
+        let line = &self.cues;
+        self.next = line.cues.partition_point(|c| c.frame < time);
+        let Some(mark) = line.marks.get(self.next / STRIDE) else {
+            return;
+        };
+        self.held.notes.clear();
+        self.held.notes.extend_from_slice(&mark.notes);
+        (self.held.bend, self.held.wheel) = (mark.bend, mark.wheel);
+        for cue in &line.cues[self.next / STRIDE * STRIDE..self.next] {
+            self.held.take(cue.act);
+        }
+        // Notes that end right here do not start again.
+        while let Some(cue) = line.cues.get(self.next)
+            && cue.frame == time
+            && matches!(cue.act, Act::Off { .. })
+        {
+            self.held.take(cue.act);
+            self.next += 1;
+        }
+        for channel in 0..16u8 {
+            let i = usize::from(channel);
+            if self.held.bend[i] != 0. {
+                to.cue(Act::Bend(channel, self.held.bend[i]));
+            }
+            if self.held.wheel[i] != 0. {
+                to.cue(Act::Wheel(channel, self.held.wheel[i]));
+            }
+        }
+        if to.sustains() {
+            for note in &self.held.notes {
+                to.cue(*note);
+            }
         }
     }
     pub fn enter(&mut self, from: u64, count: usize) {
@@ -133,23 +268,37 @@ impl Feed {
         if time == NONE {
             return;
         }
-        if self.last == NONE || time != self.last {
-            if self.last == NONE || time != self.last + 1 {
-                if self.last != NONE {
-                    to.hush();
-                }
-                self.next = self.cues.partition_point(|c| c.frame < time);
+        let fresh = self.last == NONE;
+        if fresh || time != self.last + 1 {
+            if !fresh {
+                to.hush();
             }
-            self.last = time;
+            self.idle = !fresh && self.ran < WINDOW;
+            self.ran = 0;
+            if !self.idle {
+                self.chase(time, to);
+            }
+        } else if self.idle && self.ran >= WINDOW {
+            self.idle = false;
+            self.chase(time, to);
         }
-        while let Some(cue) = self.cues.get(self.next).filter(|c| c.frame == time) {
+        self.last = time;
+        if self.idle {
+            return;
+        }
+        while let Some(cue) = self.cues.cues.get(self.next).filter(|c| c.frame == time) {
             to.cue(cue.act);
             self.next += 1;
         }
     }
     /// Samples from here on without anything new, at least one.
     pub fn quiet(&mut self, at: usize, most: usize) -> usize {
-        let next = self.cues.get(self.next).map_or(NONE, |c| c.frame);
+        let next = self.cues.cues.get(self.next).map_or(NONE, |c| c.frame);
+        let most = if self.idle {
+            most.min(WINDOW.saturating_sub(self.ran).max(1) as usize)
+        } else {
+            most
+        };
         let mut n = 1;
         while n < most {
             let (before, time) = (self.times[at + n - 1], self.times[at + n]);
@@ -162,11 +311,13 @@ impl Feed {
         }
         if self.times[at] != NONE {
             self.last = self.times[at + n - 1];
+            self.ran = self.ran.saturating_add(n as u64);
         }
         n
     }
     pub fn reset(&mut self) {
         self.last = NONE;
         self.valid = 0;
+        (self.ran, self.idle) = (0, false);
     }
 }
