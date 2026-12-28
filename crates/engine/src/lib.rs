@@ -332,7 +332,7 @@ impl Session {
         end: u64,
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
-        takes::validate(&self.tracks)?;
+        self.check_strips()?;
         let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
@@ -359,31 +359,6 @@ impl Session {
         let mut parts = Vec::with_capacity(self.tracks.len());
         let mut end = end;
         for (index, t) in self.tracks.iter().enumerate() {
-            if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
-                return Err("invalid mixer settings".into());
-            }
-            // A strip that places each side has no balance as well.
-            let sends = t.routing.sends.iter().filter_map(|s| s.pan);
-            let mut pans = t.pan.into_iter().chain(sends);
-            if (t.pan.is_some() && t.balance != 0.) || !pans.all(Pan::valid) {
-                return Err(format!("invalid pan on {}", t.name).into());
-            }
-            let sends = &t.routing.sends;
-            let mut fine = sends.iter().map(|s| (&s.pan_points, s.pan));
-            if !automation::valid_pans(&t.pan_points, t.pan)
-                || !fine.all(|(points, pan)| automation::valid_pans(points, pan))
-            {
-                return Err(format!("invalid pan automation in {}", t.name).into());
-            }
-            if !sends
-                .iter()
-                .all(|s| automation::valid(&s.gain_points, automation::MAX_GAIN))
-            {
-                return Err(format!("invalid send automation in {}", t.name).into());
-            }
-            if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
-                return Err(format!("invalid gain automation in {}", t.name).into());
-            }
             let (notes, cues) = self.perform(index, &score, &scales, &mut room)?;
             parts.push(cues);
             for note in &notes {
@@ -472,6 +447,41 @@ impl Session {
             false => Ok(vec![]),
         }
     }
+    /// Everything about strips and clips that shows without their files.
+    fn check_strips(&self) -> Result<()> {
+        takes::validate(&self.tracks)?;
+        for t in &self.tracks {
+            if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
+                return Err("invalid mixer settings".into());
+            }
+            // A strip that places each side has no balance as well.
+            let sends = t.routing.sends.iter().filter_map(|s| s.pan);
+            let mut pans = t.pan.into_iter().chain(sends);
+            if (t.pan.is_some() && t.balance != 0.) || !pans.all(Pan::valid) {
+                return Err(format!("invalid pan on {}", t.name).into());
+            }
+            let sends = &t.routing.sends;
+            let mut fine = sends.iter().map(|s| (&s.pan_points, s.pan));
+            if !automation::valid_pans(&t.pan_points, t.pan)
+                || !fine.all(|(points, pan)| automation::valid_pans(points, pan))
+            {
+                return Err(format!("invalid pan automation in {}", t.name).into());
+            }
+            if !sends
+                .iter()
+                .all(|s| automation::valid(&s.gain_points, automation::MAX_GAIN))
+            {
+                return Err(format!("invalid send automation in {}", t.name).into());
+            }
+            if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
+                return Err(format!("invalid gain automation in {}", t.name).into());
+            }
+            for clip in &t.clips {
+                validate_region(t, clip, u64::MAX)?;
+            }
+        }
+        Ok(())
+    }
     /// Notes for the built-in voice of a track, or for its own instrument.
     fn perform(
         &self,
@@ -502,6 +512,7 @@ impl Session {
     fn check_mix(&self) -> Result<()> {
         self.check_tracks()?;
         let heard = self.heard()?;
+        heard.check_strips()?;
         let end = self.end()?;
         routing::Graph::check(&heard.tracks, self.sample_rate, end)?;
         let score = midi::Score::compile(&heard)?;
