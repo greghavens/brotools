@@ -3,12 +3,17 @@
 # drafts made by hand stay. Usage: scripts/discard-drafts.sh TAG. Needs GH_TOKEN and GH_REPO.
 set -euo pipefail
 tag=$1
+marked=".draft and .tag_name == \"$tag\" and ((.body // \"\") | contains(\"<!-- release workflow draft -->\"))"
 for attempt in 1 2 3 4 5; do
-  if ids=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$tag\"
-      and ((.body // \"\") | contains(\"<!-- release workflow draft -->\"))) | .id"); then
+  if ids=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select($marked) | .id"); then
     failed=
     for id in $ids; do
-      if gh api -X DELETE "repos/$GH_REPO/releases/$id"; then
+      # Look again right before deleting, in case it has just been published.
+      if ! still=$(gh api "repos/$GH_REPO/releases/$id" --jq "$marked"); then
+        failed=yes
+      elif [ "$still" != true ]; then
+        continue
+      elif gh api -X DELETE "repos/$GH_REPO/releases/$id"; then
         echo "Deleted unfinished draft $id" >&2
       else
         failed=yes
