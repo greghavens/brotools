@@ -118,24 +118,25 @@ impl Clip {
     }
 }
 
-/// The two clips hand over to each other in a crossfade. Ramps are anchored in
-/// the recording, so pieces cut from either side still are.
+/// The two clips hand over to each other in a crossfade.
 pub(super) fn joined(a: &Clip, b: &Clip) -> bool {
+    hands_over(a, b) || hands_over(b, a)
+}
+/// The first clip fades out while the second fades in. Ramps are anchored in
+/// the recording, so pieces cut from either side still match.
+pub(super) fn hands_over(a: &Clip, b: &Clip) -> bool {
     let ramp = |c: &Clip, first: u64, frames: u64| {
         let start = i128::from(c.start) - i128::from(c.offset) + i128::from(first);
         (frames > 0).then_some((start, start + i128::from(frames)))
     };
-    let falls = |c: &Clip| {
-        let f = c.fades?;
-        ramp(c, f.end.checked_sub(f.fade_out)?, f.fade_out)
-    };
-    let rises = |c: &Clip| c.fades.and_then(|f| ramp(c, f.first, f.fade_in));
+    let falls = a.fades.and_then(|f| {
+        let first = f.end.checked_sub(f.fade_out)?;
+        ramp(a, first, f.fade_out)
+    });
+    let rises = b.fades.and_then(|f| ramp(b, f.first, f.fade_in));
     let start = i128::from(a.start.max(b.start));
     let end = i128::from(a.end().min(b.end()));
-    let over = |x: Option<_>, y: Option<_>| {
-        x == y && x.is_some_and(|(from, to)| from <= start && end <= to)
-    };
-    start < end && (over(falls(a), rises(b)) || over(falls(b), rises(a)))
+    start < end && falls == rises && falls.is_some_and(|(from, to)| from <= start && end <= to)
 }
 
 /// Finds the parts of clips that no higher layer hides.
