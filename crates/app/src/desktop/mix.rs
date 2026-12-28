@@ -156,6 +156,12 @@ impl Studio {
                 for (i, track) in doc.tracks.iter().enumerate() {
                     let left = area.left() + i as f32 * STRIP;
                     let place = Rect::from_min_size(pos2(left, area.top()), vec2(STRIP, high));
+                    if self.reveal == Some(i) {
+                        self.reveal = None;
+                        // Across only, or the strip's foot would come along.
+                        let view = ui.clip_rect().y_range();
+                        ui.scroll_to_rect(Rect::from_x_y_ranges(place.x_range(), view), None);
+                    }
                     if !ui.is_rect_visible(place) {
                         continue;
                     }
