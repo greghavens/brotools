@@ -45,7 +45,7 @@ fn bottom(layer: &i32) -> bool {
     *layer == 0
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Lock {
     /// Refuses every change.
@@ -56,6 +56,13 @@ pub struct Lock {
     #[serde(skip)]
     allowed: bool,
 }
+/// Leave to edit is no difference between two clips.
+impl PartialEq for Lock {
+    fn eq(&self, other: &Self) -> bool {
+        (self.edit, self.time) == (other.edit, other.time)
+    }
+}
+impl Eq for Lock {}
 impl Lock {
     fn is_open(&self) -> bool {
         !self.edit && !self.time
@@ -111,19 +118,24 @@ impl Clip {
     }
 }
 
-/// The two clips hand over to each other in a crossfade.
+/// The two clips hand over to each other in a crossfade. Ramps are anchored in
+/// the recording, so pieces cut from either side still are.
 pub(super) fn joined(a: &Clip, b: &Clip) -> bool {
-    let (a, b) = if a.start <= b.start { (a, b) } else { (b, a) };
-    if a.start == b.start || b.end() <= a.end() || a.end() <= b.start {
-        return false;
-    }
-    let shared = a.end() - b.start;
-    let out = a.fades.is_some_and(|f| {
-        f.fade_out == shared && a.offset.checked_add(a.frames).is_some_and(|e| f.end == e)
-    });
-    out && b
-        .fades
-        .is_some_and(|f| f.fade_in == shared && f.first == b.offset)
+    let ramp = |c: &Clip, first: u64, frames: u64| {
+        let start = i128::from(c.start) - i128::from(c.offset) + i128::from(first);
+        (frames > 0).then_some((start, start + i128::from(frames)))
+    };
+    let falls = |c: &Clip| {
+        let f = c.fades?;
+        ramp(c, f.end.checked_sub(f.fade_out)?, f.fade_out)
+    };
+    let rises = |c: &Clip| c.fades.and_then(|f| ramp(c, f.first, f.fade_in));
+    let start = i128::from(a.start.max(b.start));
+    let end = i128::from(a.end().min(b.end()));
+    let over = |x: Option<_>, y: Option<_>| {
+        x == y && x.is_some_and(|(from, to)| from <= start && end <= to)
+    };
+    start < end && (over(falls(a), rises(b)) || over(falls(b), rises(a)))
 }
 
 /// Finds the parts of clips that no higher layer hides.
@@ -327,7 +339,11 @@ impl Session {
         if name.is_empty() {
             return Err("type a name for the clip".into());
         }
-        for (t, c) in self.whole_clips(clips)? {
+        let whole = self.whole_clips(clips)?;
+        for &at in &whole {
+            self.clip(at)?.editable()?;
+        }
+        for (t, c) in whole {
             let props = &mut self.tracks[t].clips[c].props;
             match props.groups.iter_mut().find(|g| g.pass.is_none()) {
                 Some(group) => group.name = name.into(),
