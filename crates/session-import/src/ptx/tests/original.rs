@@ -234,7 +234,16 @@ fn only_the_recordings_that_were_reviewed_are_copied() {
     fs::write(&there, &other).unwrap();
     let error = original.save_as(&far, out, &plan, &now).err().unwrap();
     assert!(error.to_string().contains("not the recording"), "{error}");
-    assert!(!far.exists() && fs::read(there).unwrap() == other);
+    assert!(!far.exists() && fs::read(&there).unwrap() == other);
+    // One that changes, or gets a namesake, while others are still copied.
+    fs::write(&there, &good).unwrap();
+    plan.carry_out(&away).unwrap();
+    plan.confirm(&away).unwrap();
+    fs::write(&there, &other).unwrap();
+    assert!(plan.confirm(&away).is_err());
+    fs::write(&there, &good).unwrap();
+    fs::write(away.join("Mono.wav"), &good).unwrap();
+    assert!(plan.confirm(&away).is_err());
 }
 
 #[test]
