@@ -52,6 +52,10 @@ def invoke(*args, success=True):
     return result
 
 
+def convert(*args):
+    subprocess.run([BIN.parent / "examples" / ("convert" + BIN.suffix), *args], check=True, capture_output=True, timeout=30)
+
+
 def samples(path):
     data = path.read_bytes()
     offset = data.index(b"data") + 8
@@ -67,7 +71,7 @@ class Interchange(unittest.TestCase):
                 fixture(source, kind)
                 original = source.read_bytes()
                 project = root / "portable"
-                invoke("migrate", source, project)
+                convert(source, project)
                 self.assertEqual(source.read_bytes(), original)
                 self.assertEqual((project / "Source.mid").read_bytes(), original)
                 info = json.loads((project / "Import.json").read_bytes())
