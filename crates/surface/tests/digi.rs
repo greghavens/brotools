@@ -431,3 +431,14 @@ fn a_002_gets_no_order_before_it_is_awake() {
     s.show(&state, ms(5000));
     assert!(!s.output(0).is_empty());
 }
+
+#[test]
+fn a_whole_drawing_fits_the_system_buffer_twice() {
+    for name in ["Digidesign Digi 002", "Digidesign 003"] {
+        let mut s = surface(name);
+        s.connect(0, ms(0));
+        s.show(&tracks(8), ms(0));
+        s.show(&tracks(8), ms(5000));
+        assert!(s.output(0).len() < 2048);
+    }
+}
