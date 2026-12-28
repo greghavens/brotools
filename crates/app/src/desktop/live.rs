@@ -86,7 +86,7 @@ impl Live {
         if !rect.is_positive() {
             return;
         }
-        p.rect_filled(rect, 1., RED.gamma_multiply(0.55).to_opaque());
+        p.rect_filled(rect, 1., C::from_rgb(150, 44, 44));
         let sides = if own.stereo { 2 } else { 1 };
         let tall = rect.height() / sides as f32;
         let place = |n: usize| x(self.start + n as u64 * u64::from(self.rate) / u64::from(COLUMNS));
