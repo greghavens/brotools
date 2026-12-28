@@ -164,6 +164,14 @@ impl Studio {
                 let playing = self.playback.is_some() && !self.paused;
                 self.cycle.controls(ui, self.end, self.cursor, playing);
                 ui.checkbox(&mut self.meters.ahead, "Pre-Fader Metering");
+                ui.menu_button("Solo Mode", |ui| {
+                    let mut on = true;
+                    ui.radio_value(&mut on, true, "SIP (Solo In Place)");
+                    later(ui, &["AFL (After Fader Listen)", "PFL (Pre Fader Listen)"]);
+                    ui.separator();
+                    self.solo.choices(ui);
+                    later(ui, &["Momentary"]);
+                });
                 later(ui, &["Destructive Record", "Loop Record", "QuickPunch"]);
                 later(ui, &["Pre/Post-Roll", "Dynamic Transport", "Click"]);
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);

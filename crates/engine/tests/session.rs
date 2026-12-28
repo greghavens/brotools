@@ -1917,6 +1917,11 @@ fn joined_sides_sound_the_same_and_come_apart_again() -> Result<()> {
     assert!(tiles.len() == 2 && tiles[0] != tiles[1]);
     let whole = pool.peak_tile(&path, 48000, clip, 8)?;
     assert_eq!(*whole, pool.peaks(&path, 48000, clip, 8)?);
+    let again = pool.peak_tile(&path, 48000, clip, 8)?;
+    assert!(std::sync::Arc::ptr_eq(&whole, &again));
+    let mut other = clip.clone();
+    other.right.as_mut().unwrap().media = "left.wav".into();
+    assert!(whole != pool.peak_tile(&path, 48000, &other, 8)?);
     for (n, peak) in whole.iter().enumerate() {
         assert_eq!(peak[0], tiles[0][n][0].min(tiles[1][n][0]));
         assert_eq!(peak[1], tiles[0][n][1].max(tiles[1][n][1]));

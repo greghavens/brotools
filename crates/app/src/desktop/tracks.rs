@@ -95,7 +95,8 @@ pub(super) enum Ask {
     /// A take command, given the track it is for.
     Take(fn(usize) -> Action),
     Mix(Box<Track>),
-    Solo,
+    Solo(solo::Press),
+    MuteAll(bool),
     Wire(mix::Wire),
     Rack(usize),
     Roll,
@@ -108,6 +109,7 @@ pub(super) enum Ask {
 pub(super) struct Look<'a> {
     pub show: &'a Show,
     pub solo: bool,
+    pub safe: bool,
     pub picked: bool,
     pub color: C,
     pub buses: &'a [String],
@@ -229,7 +231,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         true => [none, none, button(0.), button(1.)],
         false => [0., 1., 2., 3.].map(button),
     };
-    ask = switches(ui, places, track, look.solo).or(ask);
+    ask = switches(ui, places, track, (look.solo, look.safe)).or(ask);
     if high >= 60. {
         let (name, other) = match track.midi {
             Some(_) => ("notes", Some("MIDI Editor")),
@@ -334,9 +336,9 @@ pub(super) fn automated(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option
 /// Record, input, solo and mute, in this order. Places may be left empty.
 pub(super) fn switches(
     ui: &mut egui::Ui,
-    [record, input, solo, mute]: [Rect; 4],
+    [record, input, solo_at, mute]: [Rect; 4],
     track: &Track,
-    soloed: bool,
+    (soloed, safe): (bool, bool),
 ) -> Option<Ask> {
     let mut ask = None;
     let label = |ui: &egui::Ui, at: Rect, ink: C, name: &str| {
@@ -350,18 +352,30 @@ pub(super) fn switches(
         key(ui, input, Key::new("Input Monitor", "").enabled(false));
         label(ui, input, LABEL.gamma_multiply(0.45), "I");
     }
-    if !track.routing.auxiliary {
-        let yellow = C::from_rgb(232, 196, 60);
-        let press = key(ui, solo, Key::new("Solo", "Solo").lit(soloed, yellow));
-        label(ui, solo, if soloed { C::BLACK } else { LABEL }, "S");
-        if press.clicked() {
-            ask = Some(Ask::Solo);
-        }
+    let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
+    let yellow = C::from_rgb(232, 196, 60);
+    let help = "Solo · Ctrl-click keeps the track audible, Alt-click solos all";
+    let press = key(ui, solo_at, Key::new("Solo", help).lit(soloed, yellow));
+    let ink = match (soloed, safe) {
+        (true, _) => C::BLACK,
+        // Safe tracks wear a faint button.
+        (_, true) => LABEL.gamma_multiply(0.4),
+        _ => LABEL,
+    };
+    label(ui, solo_at, ink, "S");
+    if press.clicked() {
+        ask = Some(Ask::Solo(match (command, alt) {
+            (true, _) => solo::Press::Safe,
+            (_, true) => solo::Press::Every,
+            _ => solo::Press::Toggle,
+        }));
     }
     let orange = C::from_rgb(226, 128, 38);
     let press = key(ui, mute, Key::new("Mute", "Mute").lit(track.mute, orange));
     label(ui, mute, if track.mute { C::BLACK } else { LABEL }, "M");
-    if press.clicked() {
+    if press.clicked() && alt {
+        ask = Some(Ask::MuteAll(!track.mute));
+    } else if press.clicked() {
         let mut next = track.clone();
         next.mute = !next.mute;
         ask = Some(Ask::Mix(Box::new(next)));
@@ -654,14 +668,21 @@ impl Studio {
         let names = names.into_iter().collect::<Vec<_>>();
         // Recordings of the same name also show their folder.
         let label = |n: usize| {
-            let (name, media, _) = &names[n].0;
+            let (name, media, right) = &names[n].0;
             let twin = |m: Option<usize>| {
                 let other = m.and_then(|m| names.get(m));
                 other.is_some_and(|o| o.0.0 == *name)
             };
-            let folder = media.parent().filter(|f| !f.as_os_str().is_empty());
-            match folder.filter(|_| twin(n.checked_sub(1)) || twin(Some(n + 1))) {
-                Some(folder) => format!("{name} ({})", folder.display()),
+            let twin = twin(n.checked_sub(1)) || twin(Some(n + 1));
+            let files = std::iter::once(*media).chain(*right);
+            let folders = files.filter_map(|m| m.parent());
+            let mut folders = folders
+                .map(|f| f.display().to_string())
+                .filter(|f| !f.is_empty())
+                .collect::<Vec<_>>();
+            folders.dedup();
+            match (twin && !folders.is_empty()).then(|| folders.join(" + ")) {
+                Some(folders) => format!("{name} ({folders})"),
                 None => name.clone(),
             }
         };

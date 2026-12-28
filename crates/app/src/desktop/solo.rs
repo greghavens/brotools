@@ -1,0 +1,163 @@
+//! Which tracks are heard while others are soloed. Never saved or undone.
+use super::*;
+use brotools_engine::Track;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Press {
+    Toggle,
+    /// Keep the track audible, or stop doing so.
+    Safe,
+    Every,
+}
+#[derive(Default)]
+pub(super) struct Solo {
+    on: BTreeSet<usize>,
+    /// Tracks set apart from the way their kind starts out.
+    safe: BTreeMap<usize, bool>,
+    /// A new solo cancels the ones before it.
+    pub alone: bool,
+}
+impl Solo {
+    pub fn any(&self) -> bool {
+        !self.on.is_empty()
+    }
+    pub fn has(&self, i: usize) -> bool {
+        self.on.contains(&i)
+    }
+    /// Submixes and effect returns stay audible unless told otherwise.
+    pub fn safe(&self, i: usize, track: &Track) -> bool {
+        let own = self.safe.get(&i).copied();
+        own.unwrap_or(track.routing.auxiliary)
+    }
+    /// Another track's solo keeps this one quiet.
+    pub fn hides(&self, i: usize, track: &Track) -> bool {
+        self.any() && !self.has(i) && !self.safe(i, track)
+    }
+    pub fn press(&mut self, doc: &Session, i: usize, how: Press) {
+        let Some(track) = doc.tracks.get(i) else {
+            return;
+        };
+        // Both sides of a linked pair are one track to the ear.
+        let mut both = doc.linked([i]);
+        both.insert(i);
+        let on = self.has(i);
+        match how {
+            Press::Safe => {
+                let safe = !self.safe(i, track);
+                self.safe.extend(both.into_iter().map(|n| (n, safe)));
+            }
+            Press::Every if on => self.on.clear(),
+            Press::Every => self.on = (0..doc.tracks.len()).collect(),
+            Press::Toggle if on => self.on.retain(|n| !both.contains(n)),
+            Press::Toggle => {
+                if self.alone {
+                    self.on.clear();
+                }
+                self.on.extend(both);
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        self.on.clear();
+    }
+    /// Another session starts afresh, with solos adding up the same way.
+    pub fn reset(&mut self) {
+        self.on.clear();
+        self.safe.clear();
+    }
+    /// Follow the tracks of one session to their new places by name.
+    pub fn follow(&mut self, before: &Session, after: &Session) {
+        let place = |i: usize| {
+            let name = &before.tracks.get(i)?.name;
+            let one = |d: &Session| {
+                let mut all = (0..d.tracks.len()).filter(|&n| d.tracks[n].name == *name);
+                all.next().filter(|_| all.next().is_none())
+            };
+            let same = after.tracks.get(i).is_some_and(|t| t.name == *name);
+            if same && before.tracks.len() == after.tracks.len() {
+                return Some(i);
+            }
+            one(before).and_then(|_| one(after))
+        };
+        self.on = self.on.iter().filter_map(|&i| place(i)).collect();
+        let safe = std::mem::take(&mut self.safe).into_iter();
+        self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+    }
+    pub fn choices(&mut self, ui: &mut egui::Ui) {
+        ui.radio_value(&mut self.alone, false, "Latch");
+        ui.radio_value(&mut self.alone, true, "X-OR (Cancels Previous Solos)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc() -> Session {
+        let mut studio = Studio::default();
+        studio.add_midi(None).unwrap();
+        let mut doc = studio.doc.take().unwrap();
+        let one = doc.tracks.pop().unwrap();
+        for name in ["Kick", "Snare", "Bass"] {
+            doc.tracks.push(Track {
+                name: name.into(),
+                ..one.clone()
+            });
+        }
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc
+    }
+    fn heard(solo: &Solo, doc: &Session) -> Vec<usize> {
+        let tracks = doc.tracks.iter().enumerate();
+        tracks
+            .filter(|(i, t)| !solo.hides(*i, t))
+            .map(|t| t.0)
+            .collect()
+    }
+    #[test]
+    fn solos_add_up_or_replace_each_other() {
+        let doc = doc();
+        let mut solo = Solo::default();
+        assert_eq!(heard(&solo, &doc), [0, 1, 2, 3]);
+        solo.press(&doc, 0, Press::Toggle);
+        assert_eq!(heard(&solo, &doc), [0, 3]);
+        solo.press(&doc, 2, Press::Toggle);
+        assert_eq!(heard(&solo, &doc), [0, 2, 3]);
+        solo.press(&doc, 0, Press::Toggle);
+        assert_eq!(heard(&solo, &doc), [2, 3]);
+        solo.alone = true;
+        solo.press(&doc, 1, Press::Toggle);
+        assert_eq!(heard(&solo, &doc), [1, 3]);
+        solo.press(&doc, 1, Press::Toggle);
+        assert!(!solo.any());
+    }
+    #[test]
+    fn safe_tracks_stay_audible_and_returns_start_safe() {
+        let doc = doc();
+        let mut solo = Solo::default();
+        solo.press(&doc, 0, Press::Toggle);
+        solo.press(&doc, 1, Press::Safe);
+        solo.press(&doc, 3, Press::Safe);
+        assert_eq!(heard(&solo, &doc), [0, 1]);
+        solo.press(&doc, 3, Press::Toggle);
+        assert_eq!(heard(&solo, &doc), [0, 1, 3]);
+        solo.press(&doc, 2, Press::Every);
+        assert_eq!(heard(&solo, &doc).len(), 4);
+        solo.press(&doc, 2, Press::Every);
+        assert!(!solo.any());
+    }
+    #[test]
+    fn solos_follow_their_tracks() {
+        let before = doc();
+        let mut after = before.clone();
+        after.tracks.remove(0);
+        let mut solo = Solo::default();
+        solo.press(&before, 0, Press::Toggle);
+        solo.press(&before, 2, Press::Toggle);
+        solo.press(&before, 1, Press::Safe);
+        solo.follow(&before, &after);
+        assert_eq!(heard(&solo, &after), [0, 1, 2]);
+        assert!(solo.has(1) && !solo.has(0));
+    }
+}
