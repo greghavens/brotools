@@ -159,6 +159,8 @@ fn a_recorded_session_is_understood() {
         Event::Fader { on, position },
     ];
     assert_eq!(s.events(), events);
+    // From other sessions, which count from the start.
+    let (mut s, _) = ready("Digidesign Control 24", &state);
     // Two moves of one fader, the second without its status byte.
     s.receive(
         0,
@@ -180,22 +182,23 @@ fn a_recorded_session_is_understood() {
     let touch = Event::Touch { on, held: true };
     let moves = [touch, fader(0x1f << 3 | 6), fader(0x23 << 3)];
     assert_eq!(s.events(), moves);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
     // The wheel both ways and a knob.
     for bytes in [
+        "00130131000000030000000000000001b04041",
         "0013014b000000f60000000000000001b05c3f",
         "0013014d0000012c0000000000000001b05c41",
-        "00130131000000030000000000000001b04041",
     ] {
         s.receive(0, &hex(bytes), ms(4));
     }
     let wheel = Wheel::Jog;
     let events = [
-        Event::Jog { wheel, ticks: -1 },
-        Event::Jog { wheel, ticks: 1 },
         Event::Pan {
             track: 100,
             ticks: 1,
         },
+        Event::Jog { wheel, ticks: -1 },
+        Event::Jog { wheel, ticks: 1 },
     ];
     assert_eq!(s.events(), events);
 }
@@ -350,6 +353,7 @@ fn a_lost_frame_is_sent_again_and_a_dead_desk_let_go() {
     s.events();
     for n in 2..=11 {
         s.show(&state, ms(10 + 100 * n));
+        s.output(0);
     }
     let touch = Event::Touch {
         on: ONE,
@@ -706,4 +710,82 @@ fn damage_after_a_release_does_not_bring_the_hand_back() {
         s.receive(0, &frame(0, n, 0, 0, 1, body), ms(5));
     }
     assert_eq!(s.events(), [touch(true), touch(false)]);
+}
+
+#[test]
+fn nothing_is_sent_that_was_taken_back_in_time() {
+    let mut state = tracks(24);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    // A touch after the drawing.
+    state.tracks[0].fader = 1.;
+    s.show(&state, ms(10));
+    s.receive(0, &frame(0, 1, 0, 0, 1, &[0x90, 9, 0x40]), ms(10));
+    let sent = frames(&s.output(0));
+    assert!(sent.iter().all(|f| !has(&f.body, &[0xb0, 0])));
+    // An answer after the repetition.
+    let last = sent.iter().find(|f| f.kind == 0).unwrap().counter;
+    state.tracks[1].mute = true;
+    s.show(&state, ms(200));
+    s.receive(0, &frame(0xa0, 0, last, 0, 0, &[]), ms(200));
+    s.show(&state, ms(200));
+    let sent = frames(&s.output(0));
+    assert_eq!((sent.len(), sent[0].retry), (1, 0));
+    assert!(sent[0].counter > last);
+    // Another desk after the wake frame.
+    let mut s = surface("Digidesign Control 24");
+    s.connect(0, ms(0));
+    s.receive(0, &hex(ANNOUNCE), ms(0));
+    s.show(&state, ms(0));
+    s.receive(0, &announce(0xe0, b"C24", [0; 6]), ms(0));
+    assert_eq!(s.output(0), []);
+}
+
+#[test]
+fn a_frame_that_lacks_a_command_ends_every_hold() {
+    let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
+    let play = |down| Event::Button {
+        button: Button::Play,
+        down,
+    };
+    s.receive(0, &frame(0, 2, 0, 0, 2, &[0x90, 0x10, 0x5c]), ms(2));
+    assert_eq!(s.events(), [play(true), play(false)]);
+}
+
+#[test]
+fn a_straggler_is_ignored_and_a_new_count_is_followed() {
+    let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
+    let key = StripKey::Solo;
+    let solo = Event::Strip { track: 100, key };
+    let mut press = |n, retry| {
+        s.receive(0, &frame(0, n, 0, retry, 1, &[0x90, 7, 0x40]), ms(2));
+        s.events().len()
+    };
+    for n in 9..100 {
+        assert_eq!(press(n, 0), 1);
+    }
+    assert_eq!(
+        (press(9, 0), press(9, 0), press(9, 1), press(10, 1)),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(press(100, 0), 1);
+    // The desk has started its numbers again.
+    assert_eq!((press(1, 0), press(2, 0), press(3, 0)), (0, 1, 1));
+    // They may also run over the end.
+    let mut s = ready("Digidesign Control 24", &tracks(1)).0;
+    for n in [u32::MAX, 0, 1] {
+        s.receive(0, &frame(0, n, 0, 0, 1, &[0x90, 7, 0x40]), ms(2));
+        assert_eq!(s.events(), [solo]);
+    }
+}
+
+#[test]
+fn a_motor_that_settles_after_a_cut_release_is_no_hand() {
+    let (mut s, _) = ready("Digidesign Control 24", &tracks(1));
+    let touch = |held| Event::Touch { on: ONE, held };
+    let settle = [0xb0, 0, 0x7f, 0x20, 0];
+    let bodies = [&[0x90, 9, 0x40][..], &[0x90, 9], &settle, &[0x90, 9, 0x40]];
+    for (n, body) in (1..).zip(bodies) {
+        s.receive(0, &frame(0, n, 0, 0, 1, body), ms(5));
+    }
+    assert_eq!(s.events(), [touch(true), touch(false), touch(true)]);
 }
