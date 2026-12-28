@@ -118,7 +118,13 @@ pub(super) struct Look<'a> {
 }
 
 /// A pop-up field with small text and a triangle.
-fn field(ui: &mut egui::Ui, at: Rect, id: &str, value: &str, lit: bool) -> egui::Response {
+pub(super) fn field(
+    ui: &mut egui::Ui,
+    at: Rect,
+    id: &str,
+    value: &str,
+    lit: bool,
+) -> egui::Response {
     let press = ui.interact(at, ui.id().with(id), egui::Sense::click());
     press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, id));
     let face = if press.hovered() { FACE_OVER } else { FACE };
@@ -130,7 +136,7 @@ fn field(ui: &mut egui::Ui, at: Rect, id: &str, value: &str, lit: bool) -> egui:
     press
 }
 /// Text cut to its place, never spilling into the next control.
-fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) {
+pub(super) fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) {
     let mut job =
         egui::text::LayoutJob::simple_singleline(value.into(), FontId::proportional(size), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(at.width());
