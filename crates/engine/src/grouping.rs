@@ -458,7 +458,10 @@ impl Session {
     }
     /// Bypass an insert, and what its group has in the same slot.
     pub fn set_bypass(&mut self, track: usize, slot: usize, on: bool) -> Result<()> {
-        self.each_insert(track, slot, Attribute::Bypass, |i| i.bypass = on)
+        self.staged(|doc| {
+            doc.each_insert(track, slot, Attribute::Bypass, |i| i.bypass = on)?;
+            doc.check_mix()
+        })
     }
     /// Set a control of a plug-in, and of the same one in its group.
     pub fn set_param(&mut self, track: usize, slot: usize, id: &str, value: f32) -> Result<()> {
@@ -473,10 +476,13 @@ impl Session {
         }
         lead.params.insert(id.into(), value);
         lead.validate(&self.tracks[track].name)?;
-        self.each_insert(track, slot, Attribute::Plugin, |i| {
-            if i.plugin == plugin {
-                i.params.insert(id.into(), value);
-            }
+        self.staged(|doc| {
+            doc.each_insert(track, slot, Attribute::Plugin, |i| {
+                if i.plugin == plugin {
+                    i.params.insert(id.into(), value);
+                }
+            })?;
+            doc.check_mix()
         })
     }
     fn each_insert(
