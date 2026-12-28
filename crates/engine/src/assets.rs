@@ -84,13 +84,13 @@ pub(super) fn references(
     })
 }
 impl super::plugins::Impulse {
-    /// Refer to a sound file from this project, as clips refer to theirs.
+    /// Refer to a sound file from this project, and to what it holds now.
     pub fn new(project: &Path, file: &Path) -> Result<Self> {
         let full = file.canonicalize()?;
         let root = parent(project).canonicalize()?;
         Ok(Self {
             media: super::portable_path(&full, &root),
-            sha256: None,
+            sha256: Some(file_sha256(&full)?),
         })
     }
     /// Why the file cannot be used at this rate, as its header tells.
