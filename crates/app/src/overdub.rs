@@ -10,7 +10,8 @@ use std::sync::atomic::{
 
 type Frame = [f32; 2];
 const ANCHORS: usize = 64;
-/// Stretches between gaps that are timed apart. Later ones share the last.
+/// Stretches between gaps that are timed apart, none ever overwritten. Only
+/// gaps from the first playback callback to just after the start need one.
 const RUNS: usize = 64;
 /// Longer reported latencies are driver faults.
 const LATENCY: Duration = Duration::from_secs(2);
@@ -137,17 +138,22 @@ fn median(slots: &[AtomicU64]) -> Option<i64> {
     seen.get(slots.len() / 2).copied()
 }
 impl Anchors {
-    /// Each stream has one callback, so one writer.
-    fn note(&self, frame: u64, nanos: i64, window: u64) {
+    /// Each stream has one callback, so one writer. With `fresh`, no take can
+    /// have started before this frame.
+    fn note(&self, frame: u64, nanos: i64, window: u64, fresh: bool) {
         let mut run = self.current.load(Relaxed);
         if self.broken.swap(false, AcqRel) {
             self.recent.noted.store(0, Release);
-            self.runs[run].settled.store(true, Release);
-            if run + 1 < RUNS {
-                run += 1;
-            } else {
+            if fresh {
+                // Nothing before the gap matters. Begin again.
                 self.runs[run].count.store(0, Release);
                 self.runs[run].settled.store(false, Release);
+                self.whole.noted.store(0, Release);
+                self.gap.store(u64::MAX, Release);
+            } else {
+                self.runs[run].settled.store(true, Release);
+                run = (run + 1).min(RUNS - 1);
+                let _ = self.gap.compare_exchange(u64::MAX, frame, Release, Relaxed);
             }
         }
         self.runs[run].note(frame, nanos, window);
@@ -187,12 +193,13 @@ impl Anchors {
         if self.whole.noted.load(Acquire) < 2 * ANCHORS as u64 {
             return None;
         }
-        let from = self.runs[0].until.load(Relaxed) as f64 / 2.;
+        let run = &self.runs[0];
+        let from = (run.from.load(Relaxed) + run.until.load(Relaxed)) as f64 / 2.;
         let (to, zero) = self.whole.middle()?;
         if to - from < 2. * f64::from(rate) {
             return None;
         }
-        let first = self.runs[0].zero()? as f64;
+        let first = run.zero()? as f64;
         let slope = (zero - first) / (to - from);
         Some((first - slope * from, slope))
     }
@@ -239,21 +246,23 @@ impl Clock {
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64
     }
-    fn note(&self, side: &Anchors, frame: u64, now: Instant, ahead: i64) {
+    fn note(&self, side: &Anchors, frame: u64, now: Instant, ahead: i64, fresh: bool) {
         let elapsed = u128::from(frame) * 1_000_000_000 / u128::from(self.rate);
         let zero = self.since(now) + ahead - elapsed as i64;
         // Later first estimates would mix in drift.
-        side.note(frame, zero, 2 * u64::from(self.rate));
+        side.note(frame, zero, 2 * u64::from(self.rate), fresh);
     }
     /// `frame` was captured `latency` before `now`.
     pub fn captured(&self, frame: u64, now: Instant, latency: Duration) {
-        self.note(&self.input, frame, now, -nanos(latency));
+        let fresh = self.output.whole.noted.load(Acquire) == 0;
+        self.note(&self.input, frame, now, -nanos(latency), fresh);
     }
     /// The next `count` frames will be heard `latency` after `now`.
     fn playing(&self, count: usize, now: Instant, latency: Duration) {
         let frame = self.played.load(Relaxed);
-        self.note(&self.output, frame, now, nanos(latency));
-        self.played.store(frame + count as u64, Relaxed);
+        self.note(&self.output, frame, now, nanos(latency), false);
+        // Whoever sees these frames also sees the timing noted for them.
+        self.played.store(frame + count as u64, Release);
     }
     pub fn plan(&self, total: u64) {
         self.planned.store(total, Relaxed);
@@ -326,7 +335,7 @@ impl Clock {
     /// The output has been given the first `span` timeline frames. Until then
     /// a gap could still delay them.
     pub fn given(&self, span: u64) -> bool {
-        self.played.load(Relaxed) >= span.saturating_add(self.delay)
+        self.played.load(Acquire) >= span.saturating_add(self.delay)
     }
     /// The input dropped audio after `frame` captured frames.
     pub fn missed_input(&self, frame: u64) {
@@ -373,7 +382,7 @@ impl Clock {
             });
             // What came before the last gap was all heard.
             let ran = ran.max(self.output.recent.base.load(Relaxed) as f64);
-            heard = heard.min(self.played.load(Relaxed)).min(ran.round() as u64);
+            heard = heard.min(self.played.load(Acquire)).min(ran.round() as u64);
         }
         match heard {
             u64::MAX => heard,
@@ -656,35 +665,45 @@ mod tests {
     }
     #[test]
     fn capture_gaps_before_playback_move_the_take() {
-        let clock = Clock::new(48000, 0, false);
-        let at = |ms| clock.base + Duration::from_millis(ms);
-        let mut late = 0;
-        for n in 0..300 {
-            // Eight dropouts of 20 ms before playback starts at 400 ms, and
-            // one well inside the take.
-            if n < 24 && n % 3 == 1 || n == 150 {
-                clock.missed_input(n * 480);
-                late += 20;
+        // Dropouts before playback starts, then one well inside the take.
+        for (early, delay) in [(0, 0), (8, 0), (69, 0), (69, 700)] {
+            let clock = Clock::new(48000, delay, true);
+            let at = |ms| clock.base + Duration::from_millis(ms);
+            let (mut late, mut played) = (0, 0);
+            for n in 0..700 {
+                if (1..=early).contains(&n) || n == 500 {
+                    clock.missed_input(n * 480);
+                    late += 5;
+                }
+                let now = n * 10 + late;
+                while 1200 + played * 10 <= now {
+                    clock.playing(480, at(1200 + played * 10), Duration::ZERO);
+                    played += 1;
+                }
+                clock.captured(n * 480, at(now), Duration::ZERO);
             }
-            clock.captured(n * 480, at(n * 10 + late), Duration::ZERO);
-            clock.playing(480, at(400 + n * 10), Duration::ZERO);
+            let lead = (1200 - 5 * early as i64) * 48 + delay as i64;
+            assert_eq!(clock.lead(), Some(lead), "{early} gaps");
+            // Only the gap in the take counts, and drift is fitted before it.
+            assert!(clock.gaps(0, 240_001) && !clock.gaps(0, 240_000));
+            let warp = clock.warp().unwrap();
+            assert!((warp.step - 1.).abs() < 1e-9 && warp.lead == lead);
         }
-        assert_eq!(clock.lead(), Some((400 - 160) * 48));
     }
     #[test]
-    fn more_gaps_than_runs_still_follow_the_newest() {
+    fn many_gaps_during_a_take_leave_its_start_alone() {
         let clock = Clock::new(48000, 0, false);
         let at = |ms| clock.base + Duration::from_millis(ms);
-        let gaps = RUNS as u64 + 5;
-        for n in 0..200 {
-            if (1..=gaps).contains(&n) {
+        for n in 0..400u64 {
+            let late = 5 * n.saturating_sub(100);
+            if n > 100 {
                 clock.missed_input(n * 480);
+                clock.missed_output();
             }
-            let late = 5 * n.min(gaps);
+            clock.playing(480, at(n * 10 + late), Duration::from_millis(20));
             clock.captured(n * 480, at(n * 10 + late), Duration::ZERO);
-            clock.playing(480, at(1200 + n * 10), Duration::ZERO);
         }
-        assert_eq!(clock.lead(), Some((1200 - 5 * gaps as i64) * 48));
+        assert_eq!(clock.lead(), Some(960));
     }
     #[test]
     fn a_resumed_block_that_was_never_heard_moves_nothing() {
