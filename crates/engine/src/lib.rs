@@ -308,8 +308,7 @@ impl Session {
         // An inactive clip may be the one that knows the identity of a file.
         let files = assets::listed(self)?;
         // What is inactive still takes its time.
-        let clips = self.tracks.iter().flat_map(|t| &t.clips);
-        let end = clips.map(|c| c.span().end).max().unwrap_or(0);
+        let end = self.end()?;
         let heard = self.heard()?;
         let player = heard.plan_heard(path, pool, audition, &files, end)?;
         // Inactive clips are still drawn, as far as their files can be found.
@@ -358,8 +357,7 @@ impl Session {
         let scales = score.scales(self)?;
         let mut room = plugins::ROOM;
         let mut parts = Vec::with_capacity(self.tracks.len());
-        let least = self.minimum_frames.unwrap_or_default();
-        let mut end = end.max(least).max(score.end);
+        let mut end = end;
         for (index, t) in self.tracks.iter().enumerate() {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
@@ -432,13 +430,7 @@ impl Session {
         }
 
         if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
-            let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
-            let wanted = self.tracks.iter().flat_map(|t| &t.inserts).any(beating);
-            let beats = if wanted {
-                score.beats(self, end)?
-            } else {
-                vec![]
-            };
+            let beats = self.beats(&score, end)?;
             graph.attach(&parts, &plugins::beats(&beats));
             for (i, t) in self.tracks.iter().enumerate() {
                 let files = t.inserts.iter().filter(|i| i.convolves());
@@ -476,6 +468,14 @@ impl Session {
         })
     }
 
+    /// What clicks follow, where there are any.
+    fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
+        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
+        match self.tracks.iter().flat_map(|t| &t.inserts).any(beating) {
+            true => score.beats(self, end),
+            false => Ok(vec![]),
+        }
+    }
     /// Notes for the built-in voice of a track, or for its own instrument.
     fn perform(
         &self,
@@ -501,6 +501,7 @@ impl Session {
         routing::Graph::check(&heard.tracks, self.sample_rate)?;
         let score = midi::Score::compile(&heard)?;
         let scales = score.scales(&heard)?;
+        heard.beats(&score, self.end()?)?;
         let mut room = plugins::ROOM;
         for i in 0..heard.tracks.len() {
             heard.perform(i, &score, &scales, &mut room)?;
