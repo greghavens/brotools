@@ -85,7 +85,7 @@ fn surface(name: &str) -> Surface {
     Surface::new(&profile.unwrap()).unwrap()
 }
 /// Answers every frame until nothing more comes. Returns all bodies.
-fn settle(s: &mut Surface, now: Duration) -> Vec<u8> {
+fn settle(s: &mut Surface, state: &State, now: Duration) -> Vec<u8> {
     let mut all = vec![];
     loop {
         let sent = frames(&s.output(0));
@@ -99,6 +99,7 @@ fn settle(s: &mut Surface, now: Duration) -> Vec<u8> {
             all.extend(&f.body);
             s.receive(0, &frame(0xa0, 0, f.counter, 0, 0, &[]), now);
         }
+        s.show(state, now);
     }
 }
 fn ready(name: &str, state: &State) -> (Surface, Vec<u8>) {
@@ -112,18 +113,19 @@ fn ready(name: &str, state: &State) -> (Surface, Vec<u8>) {
         b"MAINUNIT"
     };
     s.receive(0, &announce(0xe0, own, [0; 6]), ms(0));
+    s.show(state, ms(0));
     assert_eq!(s.output(0), hex("0010000000000000000000000000e200"));
     s.show(state, ms(1));
     assert_eq!(s.output(0), [], "it is not awake yet");
     s.receive(0, &frame(0xa0, 0, 0, 0, 0, &[]), ms(1));
     assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
     s.show(state, ms(1));
-    let drawn = settle(&mut s, ms(1));
+    let drawn = settle(&mut s, state, ms(1));
     (s, drawn)
 }
 fn step(s: &mut Surface, state: &State, expected: &[u8]) {
     s.show(state, ms(2));
-    assert_eq!(settle(s, ms(2)), expected);
+    assert_eq!(settle(s, state, ms(2)), expected);
 }
 
 #[test]
@@ -132,11 +134,12 @@ fn a_recorded_session_is_understood() {
     let mut s = surface("Digidesign Control 24");
     s.connect(0, ms(0));
     s.receive(0, &hex(ANNOUNCE), ms(0));
+    s.show(&state, ms(0));
     assert_eq!(s.output(0), hex("0010000000000000000000000000e200"));
     // Its answer, as recorded.
     s.receive(0, &hex("0010000000000000000000000000a000"), ms(1));
     s.show(&state, ms(1));
-    settle(&mut s, ms(1));
+    settle(&mut s, &state, ms(1));
     s.events();
     // Touch, a move and the release of fader 1. The frames carry the numbers
     // that the desk gave them, and each is acknowledged by its own.
@@ -164,8 +167,19 @@ fn a_recorded_session_is_understood() {
     );
     let on = Target::Track(123);
     s.show(&state, ms(3));
-    let moves = s.events();
-    assert_eq!(moves.len(), 0, "{on:?} is not held, so its motor moves it");
+    assert_eq!(s.events(), [], "it is not held, so its motor moves it");
+    s.output(0);
+    // The same with a hand on it.
+    s.receive(0, &frame(0, 6, 0, 0, 1, &[0x90, 9, 0x57]), ms(3));
+    let two = [0xb0, 0x17, 0x1f, 0x37, 0x60, 0xb0, 0x17, 0x23, 0x37, 0];
+    s.receive(0, &frame(0, 8, 0, 0, 2, &two), ms(3));
+    let fader = |n: u16| Event::Fader {
+        on,
+        position: f32::from(n) / 1023.,
+    };
+    let touch = Event::Touch { on, held: true };
+    let moves = [touch, fader(0x1f << 3 | 6), fader(0x23 << 3)];
+    assert_eq!(s.events(), moves);
     // The wheel both ways and a knob.
     for bytes in [
         "0013014b000000f60000000000000001b05c3f",
@@ -264,18 +278,27 @@ fn every_frame_with_state_is_of_the_acknowledged_kind() {
             for f in sent {
                 s.receive(0, &frame(0xa0, 0, f.counter, 0, 0, &[]), ms(12));
             }
-            settle(&mut s, ms(12));
+            settle(&mut s, &state, ms(12));
         }
     }
 }
 
 #[test]
 fn other_desks_are_never_woken() {
-    for name in [&b"D-CMD-M "[..], b"D-CMD-F ", b"C24", b"CNTRL|25", b""] {
+    for name in [
+        &b"D-CMD-M "[..],
+        b"D-CMD-F ",
+        b"C24",
+        b"CNTRL|25",
+        b"CNTRL|24X",
+        b"MAINUNIT",
+        b"",
+    ] {
         let mut s = surface("Digidesign Control 24");
         s.connect(0, ms(0));
         s.receive(0, &announce(0xe0, name, [0; 6]), ms(0));
         s.receive(0, &announce(0xe1, name, [1; 6]), ms(0));
+        s.show(&tracks(1), ms(0));
         assert_eq!(s.output(0), []);
     }
     // Nor one that works for another computer.
@@ -301,8 +324,9 @@ fn ports_that_are_not_for_it_are_refused() {
         assert!(!built_in().iter().any(|p| p.protocol == profile.protocol));
         let refused = Driver::new(Plain, &profile, vec![Pair::default()]);
         assert!(refused.is_err());
-        assert!(!Midi::default().carries(profile.protocol));
-        assert!(!Udp::network().carries(profile.protocol));
+        let pair = Pair::default();
+        assert!(!Midi::default().carries(profile.protocol, &pair));
+        assert!(!Udp::network().carries(profile.protocol, &pair));
     }
 }
 
@@ -336,10 +360,11 @@ fn a_lost_frame_is_sent_again_and_a_dead_desk_let_go() {
     s.output(0);
     // It comes back by itself and is drawn afresh.
     s.receive(0, &hex(ANNOUNCE), ms(2000));
+    s.show(&state, ms(2000));
     assert_eq!(frames(&s.output(0))[0].kind, 0xe2);
     s.receive(0, &frame(0xa0, 0, 0, 0, 0, &[]), ms(2001));
     s.show(&state, ms(2001));
-    assert!(has(&settle(&mut s, ms(2001)), &[0x90, 8, 0x40]));
+    assert!(has(&settle(&mut s, &state, ms(2001)), &[0x90, 8, 0x40]));
 }
 
 #[test]
@@ -348,10 +373,11 @@ fn a_repeated_frame_counts_once_and_a_damaged_one_not_at_all() {
     let press = |retry| frame(0, 9, 0, retry, 1, &[0x90, 7, 0x40]);
     s.receive(0, &press(0), ms(2));
     s.receive(0, &press(3), ms(3));
+    s.receive(0, &press(0), ms(3));
     let key = StripKey::Solo;
     assert_eq!(s.events(), [Event::Strip { track: 100, key }]);
     let acks = frames(&s.output(0));
-    assert_eq!(acks.len(), 2, "both are acknowledged, or it goes on");
+    assert_eq!(acks.len(), 3, "all are acknowledged, or it goes on");
     assert!(acks.iter().all(|f| (f.kind, f.ack) == (0xa0, 9)));
     let mut bad = frame(0, 10, 0, 0, 1, &[0x90, 7, 0x40]);
     bad[17] ^= 1;
@@ -374,8 +400,10 @@ fn a_repeated_frame_counts_once_and_a_damaged_one_not_at_all() {
 fn a_fader_stays_where_the_hand_left_it() {
     let mut state = tracks(1);
     let (mut s, _) = ready("Digidesign Control 24", &state);
+    let before = state.clone();
     let hand = |s: &mut Surface, n, body: &[u8], at| {
         s.receive(0, &frame(0, n, 0, 0, 1, body), ms(at));
+        s.show(&before, ms(at));
         let sent = frames(&s.output(0));
         sent.into_iter().filter(|f| f.kind == 0).collect::<Vec<_>>()
     };
@@ -389,7 +417,7 @@ fn a_fader_stays_where_the_hand_left_it() {
     assert_eq!(s.events(), [touch(true), moved]);
     state.tracks[0].fader = 1.;
     s.show(&state, ms(20));
-    assert_eq!(settle(&mut s, ms(20)), [], "the motor is off");
+    assert_eq!(settle(&mut s, &state, ms(20)), [], "the motor is off");
     // At once, before the session has even heard of the release.
     let stay = hand(&mut s, 3, &[0x90, 9, 0], 30).remove(0);
     assert_eq!(stay.body, [0xb0, 0, 0x7f, 0x20, 0x70]);
@@ -439,6 +467,113 @@ fn nudge_moves_the_banks_by_one() {
     assert_eq!(press(&mut s, 3, &right), [Event::Bank { first: 25 }]);
 }
 
+#[test]
+fn a_frame_leaves_only_after_the_answer_to_the_last_one() {
+    let mut state = tracks(24);
+    let mut s = surface("Digidesign Control 24");
+    s.connect(0, ms(0));
+    s.receive(0, &hex(ANNOUNCE), ms(0));
+    s.show(&state, ms(0));
+    s.output(0);
+    s.receive(0, &frame(0xa0, 0, 0, 0, 0, &[]), ms(1));
+    s.show(&state, ms(1));
+    assert_eq!(frames(&s.output(0)).len(), 1);
+    // One of these is an answer to something that was never sent.
+    for counter in [48, 96, 144] {
+        s.receive(0, &frame(0xa0, 0, counter, 0, 0, &[]), ms(2));
+    }
+    state.tracks[0].mute = true;
+    s.show(&state, ms(2));
+    let next = frames(&s.output(0));
+    assert_eq!((next.len(), next[0].counter), (1, 96));
+}
+
+#[test]
+fn a_touch_takes_back_every_order_for_its_motor() {
+    let mut state = tracks(24);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    let order = [0xb0, 0, 0x7f];
+    // Lost on its way to the desk, so it has to go again.
+    state.tracks[0].fader = 1.;
+    state.tracks[1].fader = 1.;
+    s.show(&state, ms(10));
+    assert!(has(&s.output(0), &order));
+    s.receive(0, &frame(0, 1, 0, 0, 1, &[0x90, 9, 0x40]), ms(20));
+    s.show(&state, ms(110));
+    let sent = frames(&s.output(0));
+    let again = sent.iter().find(|f| f.kind == 0).unwrap();
+    assert_eq!((again.retry, again.count), (1, 2));
+    assert!(!has(&again.body, &order[..2]));
+    assert!(has(&again.body, &[0xb0, 1, 0x7f]));
+    // Waiting behind other frames.
+    let mut s = surface("Digidesign Control 24");
+    s.connect(0, ms(0));
+    s.receive(0, &hex(ANNOUNCE), ms(0));
+    s.show(&state, ms(0));
+    s.output(0);
+    s.receive(0, &frame(0xa0, 0, 0, 0, 0, &[]), ms(1));
+    s.show(&state, ms(1));
+    s.receive(0, &frame(0, 1, 0, 0, 1, &[0x90, 9, 0x40]), ms(1));
+    let sent = frames(&s.output(0));
+    s.receive(0, &frame(0xa0, 0, sent[0].counter, 0, 0, &[]), ms(1));
+    let mut all = vec![];
+    for n in 2..40 {
+        s.show(&state, ms(n));
+        for f in frames(&s.output(0)).into_iter().filter(|f| f.kind == 0) {
+            s.receive(0, &frame(0xa0, 0, f.counter, 0, 0, &[]), ms(n));
+            all.extend(f.body);
+        }
+    }
+    assert!(!has(&all, &order[..2]));
+    assert!(has(&all, &[0xb0, 1, 0x7f]));
+}
+
+#[test]
+fn a_busy_hand_does_not_keep_the_desk_from_being_drawn() {
+    let mut state = tracks(24);
+    let (mut s, _) = ready("Digidesign Control 24", &state);
+    let (mut n, mut meters) = (0, 0);
+    for round in 0..100u64 {
+        let now = ms(10 + 20 * round);
+        for _ in 0..2 {
+            let taps = [
+                &[0x90, 9, 0x40][..],
+                &[0xb0, 0, 0x7f, 0x20, 0x70],
+                &[0x90, 9, 0],
+            ];
+            for body in taps {
+                n += 1;
+                s.receive(0, &frame(0, n, 0, 0, 1, body), now);
+            }
+        }
+        state.tracks[5].peak = [-((round % 50) as f32); 2];
+        s.show(&state, now);
+        for f in frames(&s.output(0)).into_iter().filter(|f| f.kind == 0) {
+            meters += usize::from(has(&f.body, &[0xf0, 0x13, 1, 0x10, 5]));
+            s.receive(0, &frame(0xa0, 0, f.counter, 0, 0, &[]), now);
+        }
+    }
+    assert!(meters > 20, "{meters}");
+}
+
+#[test]
+fn a_cut_command_or_a_reset_ends_every_hold() {
+    for damage in [&[0x90, 0x10][..], &[0x90], &[0xff]] {
+        let state = tracks(1);
+        let (mut s, _) = ready("Digidesign Control 24", &state);
+        let down = [0x90, 9, 0x40, 0x10, 0x5c];
+        s.receive(0, &frame(0, 2, 0, 0, 2, &down), ms(2));
+        s.receive(0, &frame(0, 3, 0, 0, 1, damage), ms(3));
+        let touch = |held| Event::Touch { on: ONE, held };
+        let play = |down| Event::Button {
+            button: Button::Play,
+            down,
+        };
+        let ends = [touch(true), play(true), touch(false), play(false)];
+        assert_eq!(s.events(), ends, "{damage:x?}");
+    }
+}
+
 /// The whole path with a desk that answers for itself.
 #[derive(Default)]
 struct Desk {
@@ -448,7 +583,7 @@ struct Desk {
 struct Wire(Arc<Mutex<Desk>>);
 struct Cable(Arc<Mutex<Desk>>);
 impl Ports for Wire {
-    fn carries(&self, protocol: Protocol) -> bool {
+    fn carries(&self, protocol: Protocol, _: &Pair) -> bool {
         protocol == Protocol::Control24
     }
     fn names(&mut self) -> Result<Names, String> {
