@@ -144,6 +144,7 @@ impl Editor {
                             bus: name.clone(),
                             gain: 0.,
                             pre_fader: false,
+                            pan: None,
                         });
                     }
                     if t.routing.auxiliary && ui.button("Remove").clicked() {
