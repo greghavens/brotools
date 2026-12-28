@@ -591,6 +591,7 @@ fn lane(
             frames: source.frames,
             gain: 1.,
             fades: None,
+            props: Default::default(),
         });
     }
     if empty > 0 {
