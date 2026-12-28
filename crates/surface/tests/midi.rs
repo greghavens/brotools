@@ -197,6 +197,39 @@ fn a_cut_message_lets_go_of_what_it_may_have_ended() {
 }
 
 #[test]
+fn a_doubtful_touch_outlives_the_release_of_another() {
+    let controls = "{does={touch=1},kind=\"note\",channel=1,number=3},{does={touch=1},kind=\"note\",channel=1,number=4},{does={fader=1},kind=\"cc\",channel=1,number=1,feedback=true}";
+    let mut state = state(&[0., 0.]);
+    let mut s = ready("", controls, &state);
+    let on = Target::Track(100);
+    let touch = |held| Event::Touch { on, held };
+    s.receive(0, &[0x90, 3, 9, 4, 9], ms(1));
+    s.show(&state, ms(1));
+    s.output(0);
+    assert_eq!(s.events()[1..], [touch(true)]);
+    s.receive(0, &[0x90, 3, 0x80], ms(2));
+    assert_eq!(s.events(), [], "the other one is certain");
+    s.receive(0, &[0x80, 4, 0], ms(3));
+    assert_eq!(s.events(), [touch(false)]);
+    state.tracks[0].fader = 1.;
+    s.show(&state, ms(4));
+    assert_eq!(s.output(0), []);
+    // A move takes hold again, and a second cut ends that too.
+    s.receive(0, &[0xb0, 1, 64], ms(5));
+    s.receive(0, &[0x80, 3, 0xb0], ms(6));
+    let position = 64. / 127.;
+    assert_eq!(
+        s.events(),
+        [touch(true), Event::Fader { on, position }, touch(false)]
+    );
+    s.show(&state, ms(7));
+    assert_eq!(s.output(0), []);
+    s.receive(0, &[0x80, 3, 0], ms(8));
+    s.show(&state, ms(8));
+    assert_eq!(s.output(0), [0xb0, 1, 127]);
+}
+
+#[test]
 fn buttons_with_one_function_hold_it_together() {
     let text = "schema=1\nname=\"T\"\nprotocol=\"mackie_control\"\nunits=2\n[remap]\nf1=\"play\"";
     let mut s = Surface::new(&Profile::parse(text).unwrap()).unwrap();
