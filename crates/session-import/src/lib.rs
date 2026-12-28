@@ -10,11 +10,137 @@ pub fn is_aiff(path: &std::path::Path) -> bool {
 }
 mod bridge;
 mod locations;
+mod ptx;
 mod smf;
+pub use ptx::{PluginRef, inspect as inspect_ptx};
 pub use smf::{export_midi, read_midi};
 pub fn is_midi(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi"))
+}
+/// Session documents from other applications that open directly.
+pub const FOREIGN: &[&str] = &[
+    "ptx", "ptxt", "ptbridge", "aaf", "txt", "aif", "aiff", "aifc",
+];
+pub fn is_foreign(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| FOREIGN.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+/// A problem the user can settle by answering a question.
+#[derive(Debug)]
+pub enum Trouble {
+    /// The recordings need to come from a folder the user picks.
+    Audio(String),
+    /// Alternate takes cannot be resolved. The main playlists may still open.
+    Takes(String),
+}
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (Self::Audio(why) | Self::Takes(why)) = self;
+        f.write_str(why)
+    }
+}
+impl std::error::Error for Trouble {}
+
+/// A recording that cannot be listed or read calls for another folder.
+pub(crate) fn source_error(path: &Path, e: impl std::fmt::Display) -> Trouble {
+    Trouble::Audio(format!("{}: {e}", path.display()))
+}
+/// Copy one recording. Read failures concern the source, write failures do not.
+pub(crate) fn copy_recording(source: &Path, out: &mut impl Write) -> Result<()> {
+    let mut input = fs::File::open(source).map_err(|e| source_error(source, e))?;
+    let mut block = vec![0; 1 << 18];
+    loop {
+        match std::io::Read::read(&mut input, &mut block) {
+            Ok(0) => return Ok(()),
+            Ok(n) => out.write_all(&block[..n])?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(source_error(source, e).into()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Choices {
+    /// Folder the user picked for the recordings.
+    pub audio: Option<PathBuf>,
+    /// The user agreed to open a snapshot without its alternate takes.
+    pub main_only: bool,
+}
+pub struct Opened {
+    pub session: Session,
+    /// Where the native project lives, or would be saved for in-place opens.
+    pub project: PathBuf,
+    /// False while the project exists only in memory.
+    pub saved: bool,
+    pub note: String,
+    /// Edits in this session that did not come across, one per line.
+    pub left_out: Vec<String>,
+}
+/// Open another application's session, converting whatever it needs.
+///
+/// PTX documents open in memory against their original recordings. Formats
+/// that embed or need rewritten audio convert into a new folder alongside.
+pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
+    let has = |ext: &str| {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let picked = choices.audio.as_deref();
+    if ptx::is_document(path) {
+        let project = path.with_extension("brotools");
+        let (session, left_out) =
+            ptx::open(path, picked.unwrap_or(parent), picked.is_some(), &project)?;
+        return Ok(Opened {
+            session,
+            project,
+            saved: false,
+            note: "levels, automation, plug-ins and alternate playlists are not loaded yet".into(),
+            left_out,
+        });
+    }
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut folder = parent.join(format!("{name} - Brotools"));
+    let mut copy = 2;
+    while folder.try_exists()? {
+        folder = parent.join(format!("{name} - Brotools {copy}"));
+        copy += 1;
+    }
+    // These formats copy recordings found by file name. Without a content hash
+    // a stale file with the same name would pass, so the user picks the folder.
+    let nested = parent.join("Audio Files");
+    let nothing = tempfile::tempdir()?;
+    let mut strict = false;
+    let audio = match picked {
+        Some(folder) => folder,
+        None if has("ptbridge") && bridge::is_hashed(path)? => {
+            // The conversion reads the file again, so it must insist on hashes.
+            strict = true;
+            if nested.is_dir() { &nested } else { parent }
+        }
+        None if has("ptbridge") || has("txt") => {
+            return Err(Trouble::Audio("this session keeps its audio separately".into()).into());
+        }
+        // Embedded audio converts without any folder.
+        None => nothing.path(),
+    };
+    let takes = has("ptbridge") && !choices.main_only;
+    let project = convert_audio(path, audio, &folder, takes, strict)?;
+    let mut note = format!("project created in {}", folder.display());
+    if choices.main_only {
+        note.push_str(" · alternate takes left out");
+    }
+    Ok(Opened {
+        session: Session::load(&project)?,
+        project,
+        saved: true,
+        note,
+        left_out: vec![],
+    })
 }
 use brotools_engine::{Result, Session, Track};
 use serde::Serialize;
@@ -263,41 +389,48 @@ fn parse(text: &str) -> Result<Report> {
     })
 }
 
-/// Migrate into a fresh portable directory. Publish the playable session last.
-pub fn migrate(info: &Path, media: &Path, destination: &Path) -> Result<PathBuf> {
-    migrate_with_options(info, media, destination, false)
+/// Convert into a fresh portable directory. Publish the playable session last.
+pub fn convert(info: &Path, media: &Path, destination: &Path) -> Result<PathBuf> {
+    convert_with_options(info, media, destination, false)
 }
 
 /// Expand alternate audio playlists into muted native tracks when requested.
-pub fn migrate_with_options(
+pub fn convert_with_options(
     info: &Path,
     media: &Path,
     destination: &Path,
     takes: bool,
 ) -> Result<PathBuf> {
-    migrate_audio(info, media, destination, takes, false)
+    convert_audio(info, media, destination, takes, false)
 }
 
 /// Import a companion with source-recorded digests required for every selected WAV.
-pub fn migrate_verified(
+pub fn convert_verified(
     info: &Path,
     media: &Path,
     destination: &Path,
     takes: bool,
 ) -> Result<PathBuf> {
-    migrate_audio(info, media, destination, takes, true)
+    convert_audio(info, media, destination, takes, true)
 }
 
-fn migrate_audio(
+fn convert_audio(
     info: &Path,
     media: &Path,
     destination: &Path,
     takes: bool,
     strict: bool,
 ) -> Result<PathBuf> {
-    let bridge = info
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ptbridge") || ext.eq_ignore_ascii_case("ptx"));
+    // A companion beside the PTX stays authoritative. It carries host-reported
+    // state and identities that the document reader does not decode.
+    let native = ptx::is_document(info)
+        && !strict
+        && !takes
+        && !info.with_extension("ptbridge").try_exists()?;
+    let bridge = !native
+        && info.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("ptbridge") || ext.eq_ignore_ascii_case("ptx")
+        });
     if strict && !bridge {
         return Err("verified transfer requires an audio-bound PTSL companion".into());
     }
@@ -312,9 +445,12 @@ fn migrate_audio(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let stage = tempfile::tempdir_in(parent)?;
-    let root = stage.path();
+    let root = &stage.path().join("Project");
+    fs::create_dir(root)?;
     fs::create_dir(root.join("Audio"))?;
-    let (session, source) = if bridge {
+    let (session, source) = if native {
+        (ptx::import(info, media, root)?, "Source.ptx")
+    } else if bridge {
         (
             bridge::import(info, media, root, takes, strict)?,
             "Source.ptbridge",
@@ -322,7 +458,7 @@ fn migrate_audio(
     } else if is_aiff(info) {
         (aiff::import(info, root)?, "Source.aiff")
     } else if is_midi(info) {
-        (smf::migrate(info, root)?, "Source.mid")
+        (smf::convert(info, root)?, "Source.mid")
     } else if info
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("aaf"))
@@ -332,10 +468,10 @@ fn migrate_audio(
         (import_text(info, media, root)?, "Source.txt")
     };
     session.save_new(&root.join("Session.brotools"))?;
-    fs::create_dir(destination)?;
-    for name in ["Audio", source, "Import.json", "Session.brotools"] {
-        fs::rename(root.join(name), destination.join(name))?;
-    }
+    debug_assert!(root.join(source).is_file());
+    // One rename publishes everything or nothing. It cannot replace a folder
+    // that holds files.
+    fs::rename(root, destination)?;
     Ok(destination.join("Session.brotools"))
 }
 
@@ -352,10 +488,14 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
     let original = fs::read(info)?;
     let mut report = parse(std::str::from_utf8(&original)?)?;
     let mut lookup = BTreeMap::<String, Vec<PathBuf>>::new();
-    for entry in fs::read_dir(media)? {
-        let entry = entry?;
+    let listing = fs::read_dir(media).map_err(|e| source_error(media, e))?;
+    for entry in listing {
+        let entry = entry.map_err(|e| source_error(media, e))?;
         let path = entry.path();
-        if !entry.file_type()?.is_file()
+        if !entry
+            .file_type()
+            .map_err(|e| source_error(media, e))?
+            .is_file()
             || !path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
@@ -386,6 +526,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
+            inserts: vec![],
             midi: None,
             name: playlist.name.clone(),
             mute: playlist.muted,
@@ -401,10 +542,10 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
                 .unwrap_or_default()
                 .to_lowercase();
             let Some([source]) = lookup.get(&key).map(Vec::as_slice) else {
-                return Err(format!(
+                return Err(Trouble::Audio(format!(
                     "line {}: missing or ambiguous WAV for {}",
                     event.line, event.source
-                )
+                ))
                 .into());
             };
             if origins
@@ -415,7 +556,8 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
                     format!("line {}: conflicting original WAV references", event.line).into(),
                 );
             }
-            let meta = Session::stems(info, std::slice::from_ref(source))?;
+            let meta = Session::stems(info, std::slice::from_ref(source))
+                .map_err(|e| Trouble::Audio(format!("{}: {e}", source.display())))?;
             let mut clip = meta.tracks[0].clips[0].clone();
             if meta.sample_rate != session.sample_rate
                 || match event.offset {
@@ -425,10 +567,10 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
                     None => clip.frames != event.frames,
                 }
             {
-                return Err(format!(
+                return Err(Trouble::Audio(format!(
                     "line {}: check the rate, source offset or whole-file duration for {}.",
                     event.line, event.clip
-                )
+                ))
                 .into());
             }
             let next = sources.len() + 1;
@@ -449,7 +591,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
 
     for (source, target) in sources {
         let mut out = fs::File::create_new(destination.join(target))?;
-        std::io::copy(&mut fs::File::open(source)?, &mut out)?;
+        copy_recording(&source, &mut out)?;
         out.sync_all()?;
     }
     session.bind_media(&destination.join("Session.brotools"))?;
