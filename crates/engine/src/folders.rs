@@ -191,15 +191,16 @@ impl Session {
             let head = order.len();
             order.extend(&moved);
             order.extend(rest);
-            let tempo = midi::Score::compile(doc)?.tempos();
+            let before = doc.clone();
             doc.reorder(&order);
             let places = doc.arrange();
-            doc.check_tracks()?;
-            if midi::Score::compile(doc)?.tempos() != tempo {
+            if doc.conductor() != before.conductor() {
                 return Err(
-                    "these MIDI tracks disagree on the tempo, so they keep their order".into(),
+                    "these MIDI tracks disagree on the tempo, meter or key, so they keep their order".into(),
                 );
             }
+            // Out of an inactive folder they play again.
+            doc.check_mix()?;
             let new = (head..head + moved.len()).zip(&moved);
             let new = new.filter(|(_, old)| chosen.contains(old));
             Ok(new.map(|(i, _)| places[i]).collect())
@@ -239,7 +240,7 @@ impl Session {
                         doc.tracks[i].routing.output = Some(name.into());
                     }
                 }
-                routing::Graph::compile(&doc.heard()?.tracks, false, doc.sample_rate)?;
+                doc.check_mix()?;
             }
             Ok(at)
         })
