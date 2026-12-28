@@ -332,7 +332,7 @@ impl Session {
                 doc.tracks[i].props.within = kept.map(|f| f.id);
             }
             doc.free_of(&gone)?;
-            doc.detach(true, |doc| {
+            doc.detach(true, &gone, |doc| {
                 for &i in &gone {
                     if let Some(vca) = &mut doc.tracks[i].props.vca {
                         vca.group = None;
