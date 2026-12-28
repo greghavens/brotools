@@ -64,13 +64,28 @@
     <main class="doc" id="main">
 <h1>Editing</h1>
 <p class="lead">Move, trim, fade and mark.</p>
-<h2 id="edit-grid-and-clipboard">Edit grid and clipboard</h2>
-<p>The transport <strong>Slip</strong> menu switches between free placement, a fixed sample step, and musical divisions from quarters to thirty-seconds including eighth-note triplets. Musical positions follow the imported MIDI tempo map.</p>
-<p>Audio-only sessions use 120 BPM. Click the ruler or drag an audio clip to snap. Hold <kbd>Shift</kbd> for a free gesture. Typed inspector positions remain exact.</p>
-<p>Enable <strong>Shuffle</strong> in the same menu to close the removed clip duration on its track after Cut or Delete. Overlapping clips block this operation.</p>
-<p>Automation points and markers stay at their existing timeline positions. The setting persists for the editor window.</p>
-<p>Select a clip. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste.</p>
-<p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping events sum. Split stereo pairs transfer together in left/right order.</p>
+<h2 id="edit-grid-and-clipboard">Edit modes</h2>
+<p>Four buttons above the tracks set how clips move.</p>
+<ul>
+  <li><p><strong>Shuffle</strong> (<kbd>F1</kbd>) closes the gap after Cut or Delete. Overlapping clips block this.</p></li>
+  <li><p><strong>Slip</strong> (<kbd>F2</kbd>) moves clips freely.</p></li>
+  <li><p><strong>Spot</strong> (<kbd>F3</kbd>) asks for the exact position of a clip you click.</p></li>
+  <li><p><strong>Grid</strong> (<kbd>F4</kbd>) snaps to the value in the menu beside it, from quarters to thirty-seconds, eighth-note triplets or a number of samples. Hold <kbd>Shift</kbd> to move freely.</p></li>
+</ul>
+<p>Musical positions follow the tempo map. Sessions without one use 120 BPM. Automation points and markers stay where they are.</p>
+<h2 id="smart-tool">Smart Tool</h2>
+<p>The Smart Tool picks the right tool from where you point at a clip.</p>
+<ul>
+  <li><p><strong>Upper half.</strong> Click to place the cursor, or drag to select a range. Drag across tracks to include them, or along the ruler for all of them.</p></li>
+  <li><p><strong>Lower half.</strong> Drag to move the clip.</p></li>
+  <li><p><strong>Either end.</strong> Drag to trim.</p></li>
+  <li><p><strong>Upper corners.</strong> Drag to fade.</p></li>
+</ul>
+<p><strong>Zoom</strong>, <strong>Trim</strong>, <strong>Select</strong> and <strong>Grab</strong> (<kbd>F5</kbd> to <kbd>F8</kbd>) do one thing everywhere.</p>
+<p>Start, End and Length show the selected range. <kbd>Delete</kbd> clears it, <kbd>B</kbd> separates the clips at both ends, and Cut, Copy, Paste and Duplicate work on all its tracks. A pasted range replaces what it lands on. <strong>Loop selection</strong> plays it round and round.</p>
+<h2 id="clipboard">Clipboard</h2>
+<p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste.</p>
+<p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
 <p>Opening another session or saving to a new location clears the clipboard.</p>
 <h2 id="clip-mute-and-stereo-edits">Clip mute and stereo edits</h2>
 <p>Select an audio clip and press <kbd>U</kbd> to toggle mute. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
@@ -89,7 +104,9 @@
     </main>
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
-      <a href="#edit-grid-and-clipboard">Edit grid and clipboard</a>
+      <a href="#edit-grid-and-clipboard">Edit modes</a>
+      <a href="#smart-tool">Smart Tool</a>
+      <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>
       <a href="#crossfades">Crossfades</a>
       <a href="#markers-and-memory-locations">Markers and memory locations</a>
