@@ -403,6 +403,8 @@ impl Score {
         let mut meters = meters.into_iter().peekable();
         while let Some((from, (count, unit))) = meters.next() {
             let until = meters.peek().map_or(u64::MAX, |m| m.0);
+            // No beat is shorter than a tick.
+            let unit = u32::from(unit).min((u32::from(clock.ppq) * 4).ilog2());
             for n in 0u64.. {
                 // Each beat is counted from the meter, so nothing drifts.
                 let past = (u128::from(n) * u128::from(clock.ppq) * 4) >> unit;
