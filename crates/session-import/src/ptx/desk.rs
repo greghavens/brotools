@@ -3,6 +3,7 @@ use super::{
     Clock, Position, Warnings,
     document::{Document, PluginRef},
     mixer::{Feed, Id, Kind, Lane, Mixer, PathRef, Slot, Strip},
+    save::Homes,
     settings, spend,
 };
 use brotools_engine::{
@@ -259,8 +260,14 @@ fn pans(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<Vec<PanPoint>>
                 if at == before {
                     // A jump. Keep the old place up to the sample ahead of it.
                     out.pop();
-                    if at > 0 && out.last().is_none_or(|p| p.0 < at - 1) {
-                        out.push((at - 1, held));
+                    let from = out.last().copied();
+                    if at > 0 && from.is_none_or(|p| p.0 < at - 1) {
+                        // Still on the ramp that led here.
+                        let place = from.map_or(held, |(a, x)| {
+                            let part = (at - 1 - a) as f64 / (at - a) as f64;
+                            x + (held - x) * part as f32
+                        });
+                        out.push((at - 1, place));
                     }
                 }
             }
@@ -554,21 +561,23 @@ impl Desk<'_> {
         let mut targets = self.all(&main.to, strip.kind == Kind::Master);
         targets.sort_by_key(|t| (t.bus.is_some(), t.fit != Fit::Same));
         let own = track.pan;
-        let mut moved = false;
+        // Whether the track itself pans the way the strip did.
+        let mut carried = true;
         if targets.is_empty() {
+            track.pan_points = paths.clone();
             track.routing.output = Some(self.sink());
         } else {
             let first = targets.remove(0);
             track.pan = first.fit.pan(own, strip.mono);
-            moved = track.pan != own;
-            if first.fit == Fit::Same {
+            carried = first.fit == Fit::Same;
+            if carried {
                 track.pan_points = paths.clone();
             }
             track.routing.output = first.bus;
         }
         for target in targets {
             let Some(bus) = target.bus else { continue };
-            let pan = (moved || target.fit != Fit::Same)
+            let pan = (!carried || target.fit != Fit::Same)
                 .then(|| target.fit.placed(own, strip.mono))
                 .flatten();
             let along = pan.is_some() && target.fit == Fit::Same;
@@ -606,7 +615,7 @@ impl Desk<'_> {
                         Some(bus) => bus,
                         None => self.direct(path),
                     };
-                    let along = feed.follows && feed.post && !moved && target.fit == Fit::Same;
+                    let along = feed.follows && feed.post && carried && target.fit == Fit::Same;
                     let own_path = !along && target.fit == Fit::Same;
                     track.routing.sends.push(Send {
                         bus,
@@ -662,7 +671,7 @@ pub(super) fn build(
     clock: &Clock,
     warnings: &mut Warnings,
     budget: &mut usize,
-) -> Result<Vec<Track>> {
+) -> Result<(Vec<Track>, Homes)> {
     let mut names = Names(taken);
     for source in sources {
         let tracks = match source {
@@ -690,7 +699,7 @@ pub(super) fn build(
     // Buses need their names before anything can point at them.
     let mut sources = sources.iter();
     let mut rows = Vec::new();
-    for strip in &mixer.strips {
+    for (place, strip) in mixer.strips.iter().enumerate() {
         let source = match strip.kind {
             Kind::Folder | Kind::Vca => continue,
             Kind::Audio | Kind::Instrument => {
@@ -714,7 +723,7 @@ pub(super) fn build(
                 desk.masters.extend(paths.map(|p| (p.id, name.clone())));
             }
         }
-        rows.push((strip, source, bus));
+        rows.push((place, strip, source, bus));
     }
     for slot in mixer.strips.iter().flat_map(|s| &s.inserts) {
         // Listeners add their own inserts, so a detector never shares one.
@@ -728,7 +737,9 @@ pub(super) fn build(
     }
 
     let mut out = Vec::new();
-    for (strip, source, bus) in rows {
+    let mut homes = Homes::new();
+    for (place, strip, source, bus) in rows {
+        homes.push((place, out.len()));
         let mut track = match source {
             Some(Source::Midi(track)) => (**track).clone(),
             Some(Source::Audio(lanes)) if lanes.len() == 1 => lanes[0].clone(),
@@ -771,7 +782,7 @@ pub(super) fn build(
     }
     untangle(&mut out, warnings);
     desk.report(warnings);
-    Ok(out)
+    Ok((out, homes))
 }
 
 /// The engine runs strips in order, so a loop through buses has to open
