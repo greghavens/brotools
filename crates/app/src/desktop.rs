@@ -369,6 +369,8 @@ enum Action {
     Stop,
     /// Record at once, or stop the running take.
     Record,
+    /// Give up the running take and its audio.
+    Cancel,
     Undo(bool),
     Split,
     DuplicateTake(usize),
@@ -613,8 +615,16 @@ impl Studio {
                     live.stop();
                     Ok(())
                 }
+                Action::Cancel => {
+                    live.cancel();
+                    Ok(())
+                }
                 _ => Err(live::BUSY.into()),
             };
+        }
+        if matches!(a, Action::Cancel) {
+            // The take is over already.
+            return Ok(());
         }
         let idle = self.playback.is_none() || self.paused;
         if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
