@@ -248,6 +248,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     frames,
                     gain: 1.,
                     fades: None,
+                    props: Default::default(),
                 });
             }
             start = start.checked_add(frames).ok_or("AAF timeline overflow")?;
