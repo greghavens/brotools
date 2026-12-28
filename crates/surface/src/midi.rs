@@ -1,5 +1,5 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
-use crate::{Names, Pair, Port, Ports, identity::Identity, raw, usb, wire::messages};
+use crate::{Names, Pair, Port, Ports, Protocol, identity::Identity, raw, usb, wire::messages};
 use midir::{
     Ignore, MidiIO, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput,
     MidiOutputConnection, MidiOutputPort,
@@ -66,6 +66,14 @@ fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> (Vec<(String, String)>
 }
 
 impl Ports for Midi {
+    fn carries(&self, protocol: Protocol, pair: &Pair) -> bool {
+        match protocol {
+            Protocol::ProControl | Protocol::Control24 => false,
+            // Its motors ignore an order that the sequencer has split.
+            Protocol::Digi002 if cfg!(target_os = "linux") => raw::owns(&pair.input),
+            _ => true,
+        }
+    }
     fn expect(&mut self, pairs: &[Pair]) {
         let system = |name: &&str| !direct(name);
         *lock(&self.known) = (
