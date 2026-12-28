@@ -659,7 +659,7 @@ impl Session {
         }
         span.start.checked_add(total).ok_or(far)?;
         let passes = total.div_ceil(length);
-        if passes * members.len() as u64 > MAX_COPIES {
+        if passes > MAX_COPIES / members.len() as u64 {
             return Err("the loop has too many passes".into());
         }
         if let Some((cross, _)) = fade {
@@ -670,6 +670,11 @@ impl Session {
             }
             if cross < 2 || cross > length / 2 || last <= cross {
                 return Err("the crossfade does not fit between the passes".into());
+            }
+            // Unlooping could not bring it back.
+            let ends = |&at: &(usize, usize)| self.clip(at).is_ok_and(|c| c.fades_out());
+            if members.iter().any(ends) {
+                return Err("remove the fade-out of the clip before crossfading its loop".into());
             }
             if !members.iter().all(early) {
                 return Err("the recording is too short ahead of the clip to crossfade".into());
@@ -759,7 +764,13 @@ impl Session {
                     clip.editable()?;
                     full = pass.frames;
                     // A group inside knows its length even where it is silent.
-                    let part = clip.level(1);
+                    let mut part = clip.level(1);
+                    // The lead-in of a crossfade goes when the loop does.
+                    let row = members.iter().filter(|m| m.0 == at.0);
+                    let mut row = row.map(|m| &doc.tracks[m.0].clips[m.1]);
+                    if row.any(|o| hands_over(o, clip)) {
+                        part.start = (part.start + clip.lead()).min(part.end);
+                    }
                     let row = passes.entry(pass.number).or_insert((part.start, part.end));
                     *row = (row.0.min(part.start), row.1.max(part.end));
                 }
@@ -805,6 +816,19 @@ impl Session {
         })
     }
 }
+impl Clip {
+    /// Frames until its fade-in is over.
+    fn lead(&self) -> u64 {
+        let ramp = self.fades.filter(|f| f.fade_in > 0);
+        ramp.map_or(0, |f| (f.first + f.fade_in).saturating_sub(self.offset))
+    }
+    /// Some of its fade-out is heard.
+    fn fades_out(&self) -> bool {
+        let end = self.offset.saturating_add(self.frames);
+        let ramp = self.fades.filter(|f| f.fade_out > 0);
+        ramp.is_some_and(|f| f.end.saturating_sub(f.fade_out) < end)
+    }
+}
 /// Drop the ramp a clip shares with another, and the lead-in added for it.
 fn release(clip: &mut Clip, other: &Clip) -> Result<()> {
     let Some(mut fades) = clip.fades else {
@@ -816,7 +840,7 @@ fn release(clip: &mut Clip, other: &Clip) -> Result<()> {
         clip.fades = Some(fades);
     } else {
         // A cut may have taken the head of the ramp already.
-        let lead = (fades.first + fades.fade_in).saturating_sub(clip.offset);
+        let lead = clip.lead();
         fades.fade_in = 0;
         fades.in_shape = FadeShape::Linear;
         let mut rest = takes::portion(clip, clip.start + lead..u64::MAX)?
