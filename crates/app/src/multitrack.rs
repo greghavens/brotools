@@ -113,6 +113,12 @@ impl Shared {
     /// The device reported trouble, which no longer matters after the end.
     fn fault(&self, kind: cpal::ErrorKind) {
         let frames = self.frames.load(Relaxed);
+        // Even then, a gap would bend the measured drift.
+        if let Some(clock) = &self.clock
+            && kind == cpal::ErrorKind::Xrun
+        {
+            clock.missed_input(frames);
+        }
         if frames < self.limit.load(Relaxed) && !self.notices.recoverable(kind, frames) {
             self.failed.store(true, Release);
         }
@@ -927,11 +933,17 @@ impl Multitrack {
         // Under half a millisecond may be nothing but timing noise.
         let warp = warp.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
         let mut fixed = None;
-        let output = self.playback.as_ref();
-        // A gap looks like drift but cannot be stretched away.
-        let gaps = self.shared.notices.dropped() || output.is_some_and(|c| c.notices.dropped());
-        if let Some(warp) = warp.filter(|w| w.plausible() && !gaps) {
-            fixed = correct(&written, warp);
+        // A gap cannot be stretched away, unless it follows the take.
+        let gaps = |last: f64| {
+            let span = self.shared.span().min(frames);
+            clock.is_some_and(|c| c.gaps(span, last.min(frames as f64)))
+        };
+        if let Some(warp) = warp {
+            if warp.plausible() && !gaps(warp.needed(self.shared.span())) {
+                fixed = correct(&written, warp);
+            }
+        } else if clock.is_some_and(|c| c.independent && c.warp().is_none()) && gaps(f64::MAX) {
+            add(&mut notices, "clock drift not measured");
         }
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
         for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
