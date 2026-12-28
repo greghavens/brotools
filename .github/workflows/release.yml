@@ -221,4 +221,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: scripts/discard-drafts.sh "$GITHUB_REF_NAME"
+        run: scripts/discard-drafts.sh "$GITHUB_REF_NAME" all
