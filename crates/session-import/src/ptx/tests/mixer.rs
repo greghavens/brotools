@@ -1,0 +1,491 @@
+//! Mixer tables written byte by byte, then opened like any session.
+use super::*;
+use brotools_engine::Track;
+
+const TAG: [u8; 4] = [0x2a, 0, 0, 0];
+
+fn id(n: u8) -> [u8; 8] {
+    [n, 1, 2, 3, 4, 5, 6, 7]
+}
+/// Each point starts a segment of its own, or all share the first one.
+fn lane(kind: u16, points: &[(u64, i32)], packed: bool) -> Vec<u8> {
+    let wide = kind == 0x260b;
+    let value = |v: i32| {
+        let bytes = v.to_le_bytes();
+        bytes[..if wide { 4 } else { 2 }].to_vec()
+    };
+    let more = if packed { points.len() as u16 - 1 } else { 0 };
+    let mut rest = vec![0, 0];
+    rest.extend((points.len() as u32).to_le_bytes());
+    rest.extend(if wide { 4u16 } else { 2 }.to_le_bytes());
+    rest.extend(more.to_le_bytes());
+    if packed {
+        rest.extend(points[0].0.to_le_bytes());
+        rest.extend(value(points[0].1));
+        for (at, v) in &points[1..] {
+            rest.extend(((at - points[0].0) as u32).to_le_bytes());
+            rest.extend(value(*v));
+        }
+        rest.extend([0; 2]);
+    } else {
+        for (at, v) in points {
+            rest.extend(at.to_le_bytes());
+            rest.extend(value(*v));
+            rest.extend([0; 2]);
+        }
+    }
+    let mut body = vec![0; 4];
+    body.extend((rest.len() as u32 - 2).to_le_bytes());
+    body.extend(rest);
+    block(kind, 1, &body)
+}
+fn path(name: &str, n: u8, channels: &[u16], hardware: bool) -> Vec<u8> {
+    let mut body = vec![0, 0];
+    body.extend(text(name));
+    body.extend((channels.len() as u32).to_le_bytes());
+    channels.iter().for_each(|c| body.extend(c.to_le_bytes()));
+    body.extend([0; 8]);
+    body.extend(TAG);
+    body.extend(id(n));
+    let real = if hardware {
+        block(0x2600, 1, &[0; 4])
+    } else {
+        vec![]
+    };
+    body.extend(block(0x2601, 1, &real));
+    block(0x2602, 1, &body)
+}
+fn to(target: Option<(&str, u8)>) -> Vec<u8> {
+    let (name, n) = target.unwrap_or_default();
+    let mut body = if target.is_some() {
+        vec![n, 0, 1, 1]
+    } else {
+        vec![0xff, 0xff, 1, 1]
+    };
+    body.extend([0; 4]);
+    body.extend(TAG);
+    body.extend(id(n));
+    body.extend([0; 16]);
+    body.extend(text(name));
+    block(0x260e, 1, &body)
+}
+#[derive(Clone)]
+struct Feed<'a> {
+    to: (&'a str, u8),
+    post: bool,
+    volume: i32,
+    mute: bool,
+    pans: &'a [i32],
+    follows: bool,
+    volumes: &'a [(u64, i32)],
+    mutes: &'a [(u64, i32)],
+}
+const MAIN: (&str, u8) = ("Main", 100);
+const PLAIN_FEED: Feed = Feed {
+    to: MAIN,
+    post: true,
+    volume: 0,
+    mute: false,
+    pans: &[-100, 100],
+    follows: false,
+    volumes: &[(0, 0)],
+    mutes: &[(0, 0)],
+};
+impl Feed<'_> {
+    fn bytes(&self) -> Vec<u8> {
+        let mut values = vec![u8::from(self.post)];
+        values.extend(self.volume.to_le_bytes());
+        values.extend(i32::from(self.mute).to_le_bytes());
+        values.resize(13, 0);
+        values.extend(self.pans.first().unwrap_or(&0).to_le_bytes());
+        values.resize(41, 0);
+        values.extend(self.pans.get(1).unwrap_or(&0).to_le_bytes());
+        values.resize(78, 0);
+        values.push(u8::from(self.follows));
+        let mut body = block(0x1029, 1, &values);
+        body.extend(lane(0x260a, self.volumes, true));
+        body.extend(lane(0x260a, self.mutes, false));
+        for n in 0..2 {
+            let at = self.pans.get(n).map(|p| lane(0x260a, &[(0, *p)], false));
+            body.extend(block(0x260c, 1, &at.unwrap_or_default()));
+        }
+        body.extend(to(Some(self.to)));
+        block(0x260d, 1, &body)
+    }
+}
+/// A plug-in row, its key input and its named controls.
+fn insert(row: u16, key: Option<(&str, u8)>, controls: &[(&str, i32)]) -> Vec<u8> {
+    let core = [to(key), vec![1]].concat();
+    let mut holder = block(0x2626, 1, &[]);
+    holder.extend(row.to_le_bytes());
+    holder.extend(block(0x2613, 1, &core));
+    let mut set = Vec::new();
+    for (name, value) in controls {
+        let mut body = vec![0];
+        body.extend(lane(0x260b, &[(0, *value)], false));
+        body.extend(text(name));
+        body.extend([0; 12]);
+        body.extend(text(name));
+        set.extend(block(0x260f, 1, &body));
+    }
+    let body = [block(0x2615, 1, &holder), block(0x2614, 1, &set)].concat();
+    block(0x2616, 1, &body)
+}
+#[derive(Clone)]
+struct Strip<'a> {
+    kind: u16,
+    name: &'a str,
+    active: bool,
+    input: Option<(&'a str, u8)>,
+    inserts: Vec<Vec<u8>>,
+    feeds: Vec<Feed<'a>>,
+}
+fn strip<'a>(kind: u16, name: &'a str, feeds: Vec<Feed<'a>>) -> Strip<'a> {
+    Strip {
+        kind,
+        name,
+        active: true,
+        input: None,
+        inserts: vec![],
+        feeds,
+    }
+}
+impl Strip<'_> {
+    fn bytes(&self, n: u8) -> Vec<u8> {
+        let mut title = text(self.name);
+        title.extend([0; 7]);
+        title.extend(TAG);
+        title.extend(id(n));
+        let mut body = block(0x102d, 1, &block(0x2619, 1, &title));
+        body.push(1);
+        body.extend(if self.input.is_some() {
+            [1, 0]
+        } else {
+            [0xff, 0xff]
+        });
+        body.push(u8::from(self.active));
+        body.extend(block(0x2627, 1, &self.inserts.concat()));
+        body.extend(self.feeds[0].bytes());
+        body.extend([0; 2]);
+        for send in &self.feeds[1..] {
+            body.extend(send.bytes());
+        }
+        if let Some((name, n)) = self.input {
+            body.extend([1, 1, 2, 0]);
+            body.extend([0; 8 + 9]);
+            body.extend(text(name));
+            body.extend([0; 4]);
+            body.extend(TAG);
+            body.extend(id(n));
+        }
+        match self.kind {
+            0x2621 => block(0x2621, 1, &body),
+            kind => block(kind, 1, &block(0x261b, 1, &body)),
+        }
+    }
+}
+fn plugin(name: &str, codes: &[u8; 12]) -> Vec<u8> {
+    let mut body = vec![0];
+    body.extend(text(name));
+    for code in codes.as_chunks::<4>().0 {
+        body.extend(code.iter().rev());
+    }
+    body.extend([0; 7]);
+    body.extend(text("com.example.plugin"));
+    block(0x1017, 1, &body)
+}
+fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
+    let mut names = vec![0; 16];
+    names.extend((strips.len() as u32).to_le_bytes());
+    let mut rows = Vec::new();
+    for (n, s) in (1..).zip(strips) {
+        let mut row = vec![0, 0];
+        row.extend(text(s.name));
+        row.extend([0; 6]);
+        row.extend(TAG);
+        row.extend(id(n));
+        names.extend(block(0x251a, 1, &row));
+        rows.push(s.bytes(n));
+    }
+    vec![
+        list(
+            0x2603,
+            &[
+                path("Main", 100, &[1, 2], true),
+                path("Band", 101, &[3, 4], false),
+                path("Band.L", 102, &[3], false),
+                path("Hall", 103, &[5, 6], false),
+                path("Nowhere", 104, &[7, 8], false),
+                path("Trigger", 105, &[9], false),
+            ],
+        ),
+        list(
+            0x1018,
+            &[
+                plugin("Compressor/Limiter Dyn 3", b"Digidn3cmono"),
+                plugin("Mystery", b"Abcdmystmono"),
+            ],
+        ),
+        block(0x2519, 1, &names),
+        list(0x2624, &rows),
+    ]
+}
+fn opened(strips: &[Strip]) -> (Session, Vec<serde_json::Value>) {
+    let mut blocks = sample();
+    blocks.extend(tables(strips));
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.ptx");
+    fs::write(&song, document(&blocks, 9)).unwrap();
+    wav(&dir.path().join("Mono.wav"), 1, 96_000);
+    wav(&dir.path().join("Wide.wav"), 2, 48_000);
+    let out = dir.path().join("New");
+    let project = convert(&song, dir.path(), &out).unwrap();
+    let doc = Session::load(&project).unwrap();
+    doc.prepare(&project).unwrap();
+    let report = fs::read(out.join("Import.json")).unwrap();
+    let mut report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let serde_json::Value::Array(warnings) = report["warnings"].take() else {
+        panic!("no warnings list")
+    };
+    (doc, warnings)
+}
+fn sources<'a>(mono: Vec<Feed<'a>>, wide: Vec<Feed<'a>>) -> [Strip<'a>; 3] {
+    [
+        strip(0x261c, "Mono", mono),
+        strip(0x261c, "Wide", wide),
+        strip(0x2621, "Keys", vec![PLAIN_FEED]),
+    ]
+}
+fn find<'a>(doc: &'a Session, name: &str) -> &'a Track {
+    let mut found = doc.tracks.iter().filter(|t| t.name == name);
+    found.next().unwrap_or_else(|| panic!("no track {name}"))
+}
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 1e-3, "{a} is not {b}");
+}
+
+#[test]
+fn strips_take_their_faders_pans_buses_and_sends() {
+    let [mut mono, wide, keys] = sources(
+        vec![
+            Feed {
+                to: ("Band.L", 102),
+                volume: -60,
+                pans: &[50],
+                ..PLAIN_FEED
+            },
+            Feed {
+                to: ("Hall", 103),
+                volume: -200,
+                pans: &[0],
+                follows: true,
+                ..PLAIN_FEED
+            },
+            Feed {
+                to: ("Nowhere", 104),
+                pans: &[0],
+                post: false,
+                ..PLAIN_FEED
+            },
+        ],
+        vec![Feed {
+            to: ("Band", 101),
+            volumes: &[(0, 0), (48_000, -60)],
+            mutes: &[(0, 0), (96_000, 1)],
+            ..PLAIN_FEED
+        }],
+    );
+    mono.inserts = vec![
+        insert(1, None, &[]),
+        insert(0, None, &[("MasterBypassID", 1)]),
+    ];
+    let mut band = strip(0x261e, "Band", vec![PLAIN_FEED]);
+    band.input = Some(("Band", 101));
+    let mut hall = strip(0x261e, "Hall", vec![PLAIN_FEED]);
+    hall.input = Some(("Hall", 103));
+    let (doc, warnings) = opened(&[keys, band, mono, wide, hall]);
+    let names = doc.tracks.iter().map(|t| t.name.as_str());
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            "Keys",
+            "Band",
+            "Mono",
+            "Wide",
+            "Wide · L",
+            "Wide · R",
+            "Hall"
+        ],
+        "mixer order"
+    );
+    let mono = find(&doc, "Mono");
+    near(mono.gain, 0.5012);
+    assert_eq!(mono.routing.output.as_deref(), Some("Band"));
+    // A mono path into the left of a stereo bus overrides the panner.
+    assert_eq!(
+        (mono.pan.unwrap().left, mono.pan.unwrap().right),
+        (-1., None)
+    );
+    let [send] = &mono.routing.sends[..] else {
+        panic!("one send has a listener")
+    };
+    assert_eq!((send.bus.as_str(), send.pre_fader), ("Hall", false));
+    near(send.gain, 0.1);
+    near(send.pan.unwrap().left, 0.5);
+    assert!(mono.inserts[1].bypass && !mono.inserts[0].bypass);
+    assert_eq!(
+        mono.inserts[0].compatibility.as_ref().unwrap().name,
+        "Mystery"
+    );
+    let wide = find(&doc, "Wide");
+    assert!(wide.routing.auxiliary && wide.gain == 1.);
+    let at = |frame| {
+        wide.gain_points
+            .iter()
+            .rfind(|p| p.frame <= frame)
+            .unwrap()
+            .gain
+    };
+    near(at(0), 1.);
+    near(at(48_000), 0.5012);
+    near(at(95_999), 0.5012);
+    near(at(96_000), 0.);
+    for (side, balance) in [("Wide · L", -1.), ("Wide · R", 1.)] {
+        let lane = find(&doc, side);
+        assert_eq!(lane.routing.output.as_deref(), Some("Wide"));
+        assert_eq!(lane.balance, balance);
+    }
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["sends_without_listener"][0] == "Nowhere")
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["plugin_without_counterpart"] == "Mystery")
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.get("mixer_not_applied").is_some())
+    );
+}
+#[test]
+fn masters_keys_and_several_listeners_keep_the_signal_flow() {
+    let [mono, mut wide, keys] = sources(
+        vec![Feed {
+            to: ("Trigger", 105),
+            pans: &[],
+            ..PLAIN_FEED
+        }],
+        vec![PLAIN_FEED],
+    );
+    wide.inserts = vec![insert(0, Some(("Trigger", 105)), &[])];
+    let mut first = strip(0x261e, "First", vec![PLAIN_FEED]);
+    first.input = Some(("Band", 101));
+    let mut second = strip(0x261e, "Second", vec![PLAIN_FEED]);
+    second.input = Some(("Band", 101));
+    second.active = false;
+    let mut third = strip(0x261e, "Third", vec![PLAIN_FEED]);
+    third.input = Some(("Band", 101));
+    let mut keys = Strip {
+        feeds: vec![Feed {
+            to: ("Band", 101),
+            ..PLAIN_FEED
+        }],
+        ..keys
+    };
+    keys.name = "Keys";
+    let mut top = strip(
+        0x261d,
+        "Top",
+        vec![Feed {
+            volume: -60,
+            pans: &[],
+            ..PLAIN_FEED
+        }],
+    );
+    top.inserts = vec![insert(1, None, &[])];
+    let (doc, warnings) = opened(&[mono, wide, keys, first, second, third, top]);
+    // The fader comes first and the inserts of a master fader after it.
+    let top = find(&doc, "Top");
+    near(top.gain, 0.5012);
+    assert!(top.inserts.is_empty());
+    assert_eq!(top.routing.output.as_deref(), Some("Top inserts"));
+    let rack = find(&doc, "Top inserts");
+    assert_eq!(
+        (rack.inserts.len(), rack.routing.output.as_deref()),
+        (1, None)
+    );
+    assert_eq!(find(&doc, "Wide").routing.output.as_deref(), Some("Top"));
+    let keys = find(&doc, "Keys");
+    assert_eq!(keys.routing.output.as_deref(), Some("First"));
+    let others = keys.routing.sends.iter().map(|s| (s.bus.as_str(), s.gain));
+    assert_eq!(
+        others.collect::<Vec<_>>(),
+        [("Third", 1.)],
+        "inactive strips hear nothing"
+    );
+    assert!(find(&doc, "Second").mute);
+    assert!(warnings.iter().any(|w| w["inactive_tracks"][0] == "Second"));
+    // The trigger is only heard by the compressor.
+    assert_eq!(
+        find(&doc, "Wide").inserts[0].key.as_deref(),
+        Some("Trigger")
+    );
+    assert_eq!(
+        find(&doc, "Mono").routing.output.as_deref(),
+        Some("Trigger")
+    );
+    let trigger = find(&doc, "Trigger");
+    assert!(find(&doc, trigger.routing.output.as_deref().unwrap()).mute);
+}
+#[test]
+fn feedback_opens_at_a_send_and_is_listed() {
+    let tracks = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let mut echo = strip(
+        0x261e,
+        "Echo",
+        vec![
+            PLAIN_FEED,
+            Feed {
+                to: ("Hall", 103),
+                ..PLAIN_FEED
+            },
+        ],
+    );
+    echo.input = Some(("Hall", 103));
+    let (doc, warnings) = opened(&[&tracks[..], &[echo]].concat());
+    assert!(find(&doc, "Echo").routing.sends.is_empty());
+    assert!(warnings.iter().any(|w| w["feedback_send"] == "Echo"));
+}
+#[test]
+fn playlists_without_a_strip_open_muted() {
+    let [mono, _, keys] = sources(vec![PLAIN_FEED], vec![]);
+    let (doc, warnings) = opened(&[mono, keys]);
+    let muted = doc
+        .tracks
+        .iter()
+        .filter(|t| t.mute)
+        .map(|t| t.name.as_str());
+    assert_eq!(muted.collect::<Vec<_>>(), ["Wide · L", "Wide · R"]);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.get("alternate_playlists").is_some())
+    );
+}
+#[test]
+fn an_unreadable_mixer_still_opens_the_edits() {
+    let tracks = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let mut wrong = tracks;
+    wrong[0].name = "Other";
+    let (doc, warnings) = opened(&wrong);
+    assert_eq!(doc.tracks.len(), 4);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.get("mixer_not_applied").is_some())
+    );
+}
