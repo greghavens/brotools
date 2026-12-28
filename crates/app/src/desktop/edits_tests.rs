@@ -919,3 +919,42 @@ fn a_picked_group_comes_back_as_a_group() -> Result<()> {
     assert_eq!(window.clips(1), [(0, 0, 12_000)]);
     Ok(())
 }
+#[test]
+fn a_restored_range_is_still_one_that_an_edit_made() -> Result<()> {
+    let mut window = sparse(12_000, (36_000, 12_000))?;
+    for _ in 0..2 {
+        window.studio.action(Action::Duplicate);
+        window.frame(vec![]);
+    }
+    assert_eq!(window.range(), 24_000..36_000);
+    window.studio.action(Action::Select(Select::Restore));
+    assert_eq!(window.range(), 12_000..24_000);
+    window.command(Command::Loop(LoopTo::Count(3), None));
+    assert!(!window.studio.ranged());
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(1), [(36_000, 0, 12_000)]);
+    Ok(())
+}
+#[test]
+fn a_group_that_is_gone_is_not_restored_as_a_range() -> Result<()> {
+    let mut window = sparse(12_000, (0, 12_000))?;
+    window.studio.action(Action::Delete);
+    window.frame(vec![]);
+    window.studio.action(Action::Select(Select::Restore));
+    assert!(window.studio.status.contains("has changed"));
+    assert!(!window.studio.ranged() && window.studio.selection.is_none());
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(1), [(0, 0, 12_000)]);
+    Ok(())
+}
+#[test]
+fn a_range_moved_away_from_a_group_is_not_a_drawn_one() -> Result<()> {
+    let mut window = sparse(12_000, (36_000, 12_000))?;
+    window.studio.action(Action::Select(Select::Right));
+    assert_eq!(window.range(), 12_000..24_000);
+    assert!(!window.studio.drawn());
+    window.span(12_000..36_000, (0, 0));
+    window.studio.action(Action::Select(Select::Halve));
+    assert!(window.studio.drawn());
+    Ok(())
+}
