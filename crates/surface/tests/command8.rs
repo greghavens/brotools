@@ -129,6 +129,13 @@ fn arrows_do_what_the_lit_button_says() {
         down,
     };
     assert_eq!(s.events(), [button(true), button(false)]);
+    // Also when the press is repeated in between.
+    s.receive(
+        0,
+        &[0x90, 4, 0x4d, 6, 0x4d, 2, 0x4d, 6, 0x4d, 6, 0x0d],
+        ms(4),
+    );
+    assert_eq!(s.events(), [button(true), button(false)]);
 }
 
 #[test]
