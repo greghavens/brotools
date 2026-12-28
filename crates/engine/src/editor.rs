@@ -478,29 +478,41 @@ impl Session {
         if &serde_json::from_slice::<Session>(&bytes)? != previous {
             return Err("project changed on disk, use Save As".into());
         }
-        let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), self)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
-            temp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        temp.as_file().sync_all()?;
-        let mut backup = tempfile::Builder::new()
-            .prefix("brotools-backup-")
-            .suffix(".json")
-            .tempfile_in(parent(path))?;
-        backup.write_all(&bytes)?;
-        backup.as_file().sync_all()?;
-        let (_, saved) = backup.keep()?;
-        if std::fs::read(path)? != bytes {
-            return Err("project changed during save".into());
-        }
-        temp.persist(path)?;
-        Ok(saved)
+        replace_file(path, &bytes, &serde_json::to_vec_pretty(self)?, ".json")
     }
+}
+
+/// Puts new contents in place of the known ones in one step. The known ones go
+/// into a backup next to the file, which is returned.
+pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Result<PathBuf> {
+    if path.symlink_metadata()?.is_symlink() {
+        return Err("use Save As for symbolic links".into());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
+    temp.write_all(next)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    temp.as_file().sync_all()?;
+    if std::fs::read(path)? != known {
+        return Err("the file changed on disk, use Save As".into());
+    }
+    let mut backup = tempfile::Builder::new()
+        .prefix("brotools-backup-")
+        .suffix(suffix)
+        .tempfile_in(parent(path))?;
+    backup.write_all(known)?;
+    backup.as_file().sync_all()?;
+    let (_, saved) = backup.keep()?;
+    if std::fs::read(path)? != known {
+        return Err("the file changed during save".into());
+    }
+    temp.persist(path)?;
+    Ok(saved)
 }
 
 /// One operation in the undo history.
