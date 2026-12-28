@@ -285,8 +285,13 @@ impl Digi {
         let lost = self.buttons().filter(|b| named(b.0));
         io.inputs.extend(lost.map(|b| Input::Button(b.2, false)));
         if named(self.rows()[2]) {
-            self.grips = [Grip::default(); STRIPS];
-            io.inputs.extend((0..STRIPS).map(Input::Doubt));
+            let grips = std::mem::take(&mut self.grips);
+            // Where the hand was gone, nothing is in doubt.
+            let end = |(i, grip): (usize, &Grip)| match grip.left() {
+                true => Input::Touch(i, false),
+                false => Input::Doubt(i),
+            };
+            io.inputs.extend(grips.iter().enumerate().map(end));
         }
     }
     fn message(&mut self, message: Message, now: Duration, io: &mut Io) {
@@ -368,6 +373,13 @@ impl Digi {
             _ => None,
         };
         io.inputs.extend(input);
+    }
+    fn expire(&mut self, now: Duration, io: &mut Io) {
+        for (strip, grip) in self.grips.iter_mut().enumerate() {
+            if grip.over(now) {
+                io.inputs.push(Input::Touch(strip, false));
+            }
+        }
     }
     fn waking(&self) -> Duration {
         match self.desk {
@@ -473,6 +485,8 @@ impl Codec for Digi {
         *self = Self::new(self.desk);
     }
     fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io) {
+        // What comes now is no part of a gesture that is over.
+        self.expire(now, io);
         let mut parser = std::mem::take(&mut self.parser);
         for b in bytes {
             parser.feed(*b, &mut |m| self.message(m, now, io));
@@ -483,24 +497,21 @@ impl Codec for Digi {
         if !self.open {
             return;
         }
-        for (strip, grip) in self.grips.iter_mut().enumerate() {
-            if grip.over(now) {
-                io.inputs.push(Input::Touch(strip, false));
-            }
-        }
-        // The Command|8 stays by itself.
-        for strip in 0..STRIPS {
-            let stay = self.grips[strip].stay();
-            if let Some(at) = stay.filter(|_| self.desk != Command8) {
-                io.bytes.extend(self.fader(strip as u8, at));
-            }
-        }
+        self.expire(now, io);
         if self.desk != Command8 {
             // Out of standby. What it was sent before is lost.
             if self.awake.is_some_and(|t| now >= t) {
                 self.awake = Some(Duration::MAX);
                 self.woken = Some(now);
                 io.inputs.push(Input::Assumed);
+            }
+            // A Command|8 stays by itself.
+            for strip in 0..STRIPS {
+                if self.woken.is_some()
+                    && let Some(at) = self.grips[strip].stay()
+                {
+                    io.bytes.extend(self.fader(strip as u8, at));
+                }
             }
             return;
         }
