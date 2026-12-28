@@ -148,8 +148,11 @@ fn a_split_leaves_the_fades_at_the_outer_ends() {
 
 #[test]
 fn clips_the_format_cannot_express_leave_their_track_alone() {
-    let edits: [fn(&mut Vec<Clip>); 5] = [
+    let edits: [fn(&mut Vec<Clip>); 8] = [
         |c| c[0].gain = 0.5,
+        |c| c[0].props.name = Some("Verse".into()),
+        |c| c[0].props.lock.time = true,
+        |c| c[0].props.layer = 1,
         |c| c[0].fades.as_mut().unwrap().in_shape = FadeShape::EqualPower,
         // Neither clip would be heard the way it sounds here.
         |c| c[0].start = c[1].start + 100,
@@ -205,6 +208,55 @@ fn stereo_clips_on_a_mono_track_are_reported() {
         assert_eq!(a.clips.len(), b.clips.len());
         assert!(a.playlists[1].events[0].at != b.playlists[1].events[0].at);
     }
+}
+
+#[test]
+fn a_stereo_edit_is_saved_on_both_sides_or_neither() {
+    let mut desk = Desk::new(&sample());
+    desk.now.join_sides();
+    let clip = &mut desk.track("Wide").clips[0];
+    clip.start += 10;
+    clip.right = Some(brotools_engine::Side {
+        media: "Elsewhere.wav".into(),
+        sha256: None,
+    });
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost.len(), 2, "{lost:?}");
+}
+
+#[test]
+fn one_side_is_not_saved_without_the_other() {
+    // The right side is there twice, or gone.
+    let edits: [fn(&mut Desk); 2] = [
+        |d| {
+            let mut twin = d.track("Wide · R").clone();
+            (twin.name, twin.take) = ("Twin".into(), None);
+            d.now.tracks.push(twin);
+        },
+        |d| d.now.tracks.retain(|t| t.name != "Wide · R"),
+    ];
+    for edit in edits {
+        let mut desk = Desk::new(&sample());
+        desk.track("Wide · L").clips[0].start += 10;
+        edit(&mut desk);
+        let (saved, lost) = desk.save();
+        assert_eq!(saved, desk.raw);
+        assert!(lost.contains(&"Wide · L: clips".to_string()), "{lost:?}");
+    }
+    // Another track plays the list of the right side.
+    let mut blocks = sample();
+    let one = |clip| {
+        let row = [At(clip, MUSICAL | (ORIGIN + 2 * BEAT), PLAIN)];
+        playlist(0x1052, 0x1050, "Wide", &row)
+    };
+    blocks[3] = list(0x1054, &[one(2), one(3), one(2)]);
+    blocks[4] = list(0x1015, &[track("Wide", &[0, 1]), track("Also", &[2, 1])]);
+    let mut desk = Desk::new(&blocks);
+    desk.track("Wide · L").clips[0].start += 10;
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Wide · L: clips"]);
 }
 
 #[test]
