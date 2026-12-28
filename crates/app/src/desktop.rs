@@ -1,4 +1,5 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
+mod arm;
 mod automation;
 mod clipboard;
 mod cycle;
@@ -189,6 +190,7 @@ struct Studio {
     end: u64,
     selection: Option<(usize, usize)>,
     solo: solo::Solo,
+    arm: arm::Arm,
     floats: floats::Floats,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
@@ -498,7 +500,7 @@ impl Studio {
         };
         let from = self.history.done();
         // Solos follow every edit on the way, as single steps would have them.
-        let mut solo = self.solo.clone();
+        let (mut solo, mut arm) = (self.solo.clone(), self.arm.clone());
         let ids = self.surfaces.ids.clone();
         let mut places: Vec<_> = (0..doc.tracks.len()).map(Some).collect();
         while self.history.done() != done {
@@ -509,6 +511,7 @@ impl Studio {
             }
             solo.follow(&before, &doc);
             let step = solo::Solo::places(&before, &doc);
+            arm.follow(&step, &doc);
             for place in &mut places {
                 *place = place.and_then(|i| step.get(i).copied().flatten());
             }
@@ -521,6 +524,7 @@ impl Studio {
             return Err(err);
         }
         self.solo = solo;
+        self.arm = arm;
         self.surfaces.ids = ids;
         self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
@@ -562,10 +566,12 @@ impl Studio {
             Some(old) if self.path == path => {
                 self.solo.follow(old, &doc);
                 let places = solo::Solo::places(old, &doc);
+                self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
             }
             _ => {
                 self.solo.reset();
+                self.arm.reset();
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
@@ -1132,6 +1138,9 @@ impl Studio {
             }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::R)) {
                 self.open_routes();
+                return;
+            }
+            if self.arm_keys(ctx) {
                 return;
             }
             // The longer combinations come first, or the short ones take them.
@@ -1729,6 +1738,7 @@ impl Studio {
                         show: &self.show,
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, &doc.tracks[i]),
+                        arm: self.arm.lamp(i, self.io.channels(true)),
                         picked: self.paste_target == Some(i),
                         color,
                         buses: &buses,
@@ -2340,6 +2350,7 @@ impl eframe::App for Studio {
             };
         }
         self.poll_playback(ctx);
+        self.poll_devices(ctx);
         if !self.confirm_close
             && (self.roll.is_some() || self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
