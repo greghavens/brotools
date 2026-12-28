@@ -27,8 +27,6 @@ brotools-backup-*.json
 
 # Local session studies, captures, generated inventory and host-specific notes
 /research/inventory/
-/RESEARCH.md
-/HANDOFF.md
 /decompiled/
 /disassembly/
 **/decompiled/**

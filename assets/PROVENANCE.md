@@ -1,6 +1,6 @@
-# Brotools artwork
+# Bro Tools artwork
 
-All artwork was created from scratch for Brotools. Nothing was copied, traced or adapted from another product. No third-party artwork, fonts, downloads or image-generation models were used.
+All artwork was created from scratch for Bro Tools. Nothing was copied, traced or adapted from another product. No third-party artwork, fonts, downloads or image-generation models were used.
 
 - Each file in `icons/` uses hand-authored paths and geometric primitives on a 24-unit grid. A local Python script assembled the SVG markup, reusing geometry for related controls and reflecting paired actions.
 - Each matching file in `png/` uses the alpha channel from a 384-pixel librsvg 2.63.5 render of the SVG. Pillow 12.3.0 reduced coverage to 64 pixels with Lanczos filtering and applied it to solid white RGB.
