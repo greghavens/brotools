@@ -232,7 +232,12 @@ impl Studio {
                     ui.close();
                     self.floats.undo ^= true;
                 }
-                later(ui, &["System Usage", "Color Palette"]);
+                later(ui, &["System Usage"]);
+                let colors = egui::Button::new("Color Palette").selected(self.palette.open);
+                if ui.add(colors).clicked() {
+                    ui.close();
+                    self.palette.open ^= true;
+                }
             });
             ui.menu_button("Help", |ui| {
                 ui.hyperlink_to("Bro Tools Help", "https://greghavens.github.io/brotools/");
