@@ -424,6 +424,7 @@ struct Band {
     release: f64,
     level: f64,
     depth: f64,
+    peak: f64,
     held: f64,
 }
 pub const BANDS: usize = 4;
@@ -476,6 +477,7 @@ impl Process for Multiband {
                 level: v(7),
                 depth: v(8),
                 flip: p[9] > 0.5,
+                peak: band.peak,
                 held: band.held,
             };
         }
@@ -511,14 +513,21 @@ impl Process for Multiband {
                 } else {
                     over(level, band.threshold, band.slope, band.knee)
                 };
+                let past = past.min(band.depth.abs());
+                // Loud moments count at once and wear off with the release, so
+                // the detector rides the peaks of a cycle. The attack follows.
+                let eased = past + (band.peak - past) * band.release;
+                band.peak = rest(if band.flip {
+                    past.min(eased)
+                } else {
+                    past.max(eased)
+                });
                 let want = if band.active {
-                    past.min(band.depth.abs()) * band.depth.signum()
+                    band.peak * band.depth.signum()
                 } else {
                     0.
                 };
-                let quick = want.abs() >= band.held.abs();
-                let slow = if quick { band.attack } else { band.release };
-                band.held = rest(want + (band.held - want) * slow);
+                band.held = rest(want + (band.held - want) * band.attack);
                 most = most.min(band.held);
                 if self.solo && !band.solo {
                     continue;
@@ -536,7 +545,7 @@ impl Process for Multiband {
         self.splits.iter_mut().for_each(Split::reset);
         self.turns.iter_mut().for_each(Section::reset);
         for band in &mut self.bands {
-            band.held = 0.;
+            (band.peak, band.held) = (0., 0.);
         }
     }
     fn tail(&self) -> f64 {
