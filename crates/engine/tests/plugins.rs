@@ -885,7 +885,12 @@ fn high_cutoffs_ring_out_too() -> Result<()> {
         wav_at(&source, rate, click(99, 100).into_iter())?;
         let mut doc = Session::stems(&path, &[source])?;
         for cutoff in [1_000., 15_000., 21_900.] {
-            let set = [("l_mix", 100.), ("l_lpf", cutoff), ("l_delay", 0.)];
+            let set = [
+                ("l_mix", 100.),
+                ("r_mix", 0.),
+                ("l_lpf", cutoff),
+                ("l_delay", 0.),
+            ];
             doc.tracks[0].inserts = vec![with("moddelay", &set)];
             doc.minimum_frames = None;
             let file = dir.path().join(format!("{cutoff}.wav"));
