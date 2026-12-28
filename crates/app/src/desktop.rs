@@ -2530,9 +2530,9 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.poll_recovery(ctx);
-        // Any of these can start a take, which holds the session from then on.
+        // A take or a dialog can have begun since, and holds the session.
         self.floats(ctx, free);
-        if self.surfaces(ctx, free && self.recording.is_none())
+        if self.surfaces(ctx, free && !self.taken())
             && let Err(e) = self.finish_take()
         {
             self.status = format!("Error · {e}");
@@ -2541,10 +2541,30 @@ impl eframe::App for Studio {
     }
 }
 impl Studio {
+    /// A recording or a dialog has the session to itself.
+    fn taken(&self) -> bool {
+        self.recording.is_some()
+            || self.confirm_close
+            || self.scan.as_ref().is_some_and(|scan| !scan.dismissed)
+            || self.left_out_open
+            || self.preflight.is_some()
+            || self.surfaces.is_open()
+            || self.dialog.is_some()
+            || self.editing.dialog.is_some()
+            || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
+            || self.locations.is_some()
+            || self.routes.is_some()
+            || self.setup_open
+            || self.gain_editor.is_some()
+            || self.synth.is_some()
+            || self.tempo.is_some()
+            || self.roll.is_some()
+            || self.inspector.is_some()
+    }
     /// Decide on a request to close. Comes last, so that an edit made in the
     /// same frame counts.
     fn closing(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) || self.collection.is_some() {
+        if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
         let changed = self.dirty()
@@ -2554,8 +2574,13 @@ impl Studio {
             || self.routes_changed()
             || self.patch_dirty()
             || self.tempo.is_some()
-            || self.locations_changed();
-        if self.recording.is_some() {
+            || self.locations_changed()
+            || self.renaming();
+        if self.collection.is_some() {
+            // It can have begun in this very frame.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "Export still writing · close when it completes".into();
+        } else if self.recording.is_some() {
             // The next frame offers to stop the take.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if changed && !self.allow_close {
@@ -2952,7 +2977,28 @@ mod tests {
                 .contains(&egui::ViewportCommand::CancelClose)
         };
         assert!(!close(&mut studio, vec![]));
-        assert!(!studio.confirm_close);
+        assert!(!studio.confirm_close && !studio.taken());
+        // Names typed so far count, those that only stand there do not.
+        studio.selection = Some((0, 0));
+        studio.ask_names();
+        assert!(studio.taken());
+        assert!(!close(&mut studio, vec![]));
+        if let Some(edit_dialogs::Dialog::Rename { left, named }) = &mut studio.editing.dialog {
+            named.push(((0, 0), "Verse".into()));
+            left.clear();
+        }
+        assert!(close(&mut studio, vec![]));
+        assert!(std::mem::take(&mut studio.confirm_close));
+        studio.editing.dialog = None;
+        // A render that began in this frame.
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        studio.collection = Some(std::thread::spawn(move || {
+            let _ = wait.recv();
+            Err("stopped".into())
+        }));
+        assert!(close(&mut studio, vec![]));
+        drop(done);
+        studio.collection.take().map(|job| job.join());
         studio.selection = Some((0, 0));
         let delete = egui::Event::Key {
             key: egui::Key::Delete,
