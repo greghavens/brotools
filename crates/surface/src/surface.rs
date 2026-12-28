@@ -18,6 +18,8 @@ const FADERS: usize = MASTER + 1;
 #[derive(Clone, Copy, Default)]
 struct Hand {
     held: bool,
+    /// It may have ended unheard. The motor stays off until that is settled.
+    doubt: bool,
     /// When an unfelt hold ends. Absent when the unit reports the release.
     until: Option<Duration>,
     /// What the fader stood for when it was taken. Cleared when the bank moves
@@ -311,12 +313,13 @@ impl Surface {
     fn take(&mut self, unit: usize, fader: usize, until: Option<Duration>) {
         let on = self.target(unit, fader);
         let hand = &mut self.units[unit].hands[fader];
-        if hand.held {
+        if hand.held && !hand.doubt {
             hand.until = until;
             return;
         }
         *hand = Hand {
             held: true,
+            doubt: false,
             until,
             on,
         };
@@ -354,7 +357,11 @@ impl Surface {
                     self.events.push(Event::Link { unit, up: false });
                 }
             }
-            Input::Release => self.let_go(unit),
+            Input::Doubt(fader) => self.doubt(unit, fader),
+            Input::DoubtAll => {
+                (0..FADERS).for_each(|fader| self.doubt(unit, fader));
+                self.let_go_buttons(unit);
+            }
             Input::Touch(fader, true) => self.take(unit, fader, None),
             Input::Touch(fader, false) => self.release(unit, fader),
             Input::Fader(fader, position) => {
@@ -379,7 +386,10 @@ impl Surface {
                     }
                     motor.hand(position, travels, now);
                 }
-                if !feels && (!hand.held || hand.until.is_some()) {
+                if hand.doubt {
+                    // The motor is off, so only a hand can have moved it.
+                    self.take(unit, fader, None);
+                } else if !feels && (!hand.held || hand.until.is_some()) {
                     self.take(unit, fader, Some(now + REST));
                 }
                 // A fader that can feel a hand but does not is being moved by
@@ -445,6 +455,18 @@ impl Surface {
         for fader in 0..FADERS {
             self.release(unit, fader);
         }
+        self.let_go_buttons(unit);
+    }
+    /// Ends a hold for the session, but not for the motor.
+    fn doubt(&mut self, unit: usize, fader: usize) {
+        let hand = &mut self.units[unit].hands[fader];
+        if hand.held && hand.until.is_none() {
+            hand.doubt = true;
+            let end = hand.on.take().map(|on| Event::Touch { on, held: false });
+            self.events.extend(end);
+        }
+    }
+    fn let_go_buttons(&mut self, unit: usize) {
         while let Some(button) = self.units[unit].down.pop_first() {
             self.press(unit, button, false);
         }
