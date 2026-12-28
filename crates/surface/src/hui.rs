@@ -210,7 +210,8 @@ impl Hui {
                 }
                 return;
             }
-            Message::Short(0xb0, control, value) => (control, value),
+            // Without a reply there is no end to a hold either.
+            Message::Short(0xb0, control, value) if self.up => (control, value),
             _ => return,
         };
         let input = match control {
