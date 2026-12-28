@@ -2,7 +2,8 @@
 //! specification. Addresses come from the profile.
 use crate::{
     Button, Pot, Profile, StripKey,
-    codec::{Codec, Face, Input, Io, MASTER, Sent, Slot},
+    codec::{Codec, Face, Holds, Input, Io, MASTER, Sent, Slot},
+    generic::click,
     udp::LARGEST,
 };
 use serde::{Deserialize, Serialize};
@@ -89,8 +90,10 @@ fn read(packet: &[u8], depth: usize, out: &mut Messages) -> Option<()> {
         return None;
     }
     let mut args = vec![];
-    // Old senders leave out the types when there are no arguments.
-    if !r.0.is_empty() {
+    if r.0.is_empty() {
+        // An old sender without arguments, or a packet that was cut.
+        args.push(Arg::Other);
+    } else {
         for tag in r.text()?.strip_prefix(',')?.bytes() {
             match tag {
                 b'i' => args.push(Arg::Int(i32::from_be_bytes(r.word()?))),
@@ -235,7 +238,8 @@ enum Act {
     Refresh,
 }
 
-type Actions = HashMap<String, (Act, usize)>;
+/// What an address does, to which strip, and its own number.
+type Actions = HashMap<String, (Act, usize, usize)>;
 fn actions(map: &Map, strips: usize) -> Result<Actions, String> {
     let mut all = vec![];
     for (address, act) in map.strips() {
@@ -258,7 +262,8 @@ fn actions(map: &Map, strips: usize) -> Result<Actions, String> {
             // Also what a strip's address without a number leads to.
             return Err(format!("the OSC address {address} is used twice"));
         }
-        actions.insert(address, (act, strip));
+        let source = actions.len();
+        actions.insert(address, (act, strip, source));
     }
     Ok(actions)
 }
@@ -273,6 +278,17 @@ pub(crate) fn check(map: &Map, strips: usize) -> Result<(), String> {
     }
     if map.buttons.len() > 256 || map.keepalive.len() > 8 || map.message.len() > 2 {
         return Err("too many OSC addresses".into());
+    }
+    let single = [
+        &map.lights,
+        &map.master,
+        &map.jog,
+        &map.refresh,
+        &map.counter,
+    ];
+    let single = single.into_iter().chain(&map.message).chain(&map.keepalive);
+    if let Some(bad) = single.chain(map.buttons.keys()).find(|a| a.contains('{')) {
+        return Err(format!("the OSC address {bad} belongs to no strip"));
     }
     let actions = actions(map, strips)?;
     if !map.lights.is_empty() {
@@ -302,8 +318,7 @@ pub(crate) struct Osc {
     heard: Duration,
     /// What the mixer last said. Its first word on a strip is not a change.
     states: HashMap<(usize, StripKey), bool>,
-    /// The release of everything that is down, and when it was last heard of.
-    held: Vec<(Input, Duration)>,
+    holds: Holds,
 }
 
 impl Osc {
@@ -321,7 +336,7 @@ impl Osc {
             asked: None,
             heard: Duration::ZERO,
             states: HashMap::new(),
-            held: vec![],
+            holds: Holds::default(),
         }
     }
     fn packet(&mut self, packet: &[u8], now: Duration, io: &mut Io) {
@@ -351,7 +366,7 @@ impl Osc {
         }
     }
     fn act(&mut self, address: &str, arg: Option<&Arg>, now: Duration, io: &mut Io) {
-        let Some(&(act, strip)) = self.actions.get(address) else {
+        let Some(&(act, strip, source)) = self.actions.get(address) else {
             return;
         };
         let value = arg.and_then(Arg::number);
@@ -362,11 +377,18 @@ impl Osc {
         let down = value.is_none_or(|v| v > 0.);
         let at = value.map(|v| v.clamp(0., 1.));
         let ticks = value.map(|v| v.clamp(-127., 127.).round() as i32);
-        let start = io.inputs.len();
-        io.inputs.extend(match act {
-            Act::Fader => at.map(|at| Input::Fader(strip, at)),
+        let input = match act {
+            Act::Fader => {
+                // A move proves that the finger is still there.
+                self.holds.renew(Input::Touch(strip, false), now);
+                at.map(|at| Input::Fader(strip, at))
+            }
             Act::Pan => at.map(|at| Input::Knob(strip, at)),
-            Act::Touch => value.map(|_| Input::Touch(strip, down)),
+            Act::Touch => {
+                let end = Input::Touch(strip, false);
+                let new = value.is_some() && self.holds.set(source, end, down, now);
+                new.then_some(Input::Touch(strip, down))
+            }
             Act::Turn => ticks.map(|n| Input::Pot(strip, n)),
             Act::Jog => ticks.map(Input::Jog),
             Act::Refresh => down.then_some(Input::Assumed),
@@ -377,27 +399,17 @@ impl Osc {
                     .then_some(Input::Set(strip, key, on))
             }),
             Act::Key(key) => down.then_some(Input::Strip(strip, key)),
-            Act::Button(button) => Some(Input::Button(button, down)),
-        });
-        if let (Act::Button(button), None) = (act, value) {
-            io.inputs.push(Input::Button(button, false));
-        }
-        for input in &io.inputs[start..] {
-            let (end, down) = match *input {
-                Input::Touch(fader, down) => (Input::Touch(fader, false), down),
-                Input::Button(button, down) => (Input::Button(button, false), down),
-                // A move proves that the finger is still there.
-                Input::Fader(fader, _) => {
-                    let end = Input::Touch(fader, false);
-                    (end, self.held.iter().any(|h| h.0 == end))
-                }
-                _ => continue,
-            };
-            self.held.retain(|h| h.0 != end);
-            if down {
-                self.held.push((end, now));
+            Act::Button(button) if value.is_none() => {
+                click(&self.holds, button, io);
+                None
             }
-        }
+            Act::Button(button) => {
+                let end = Input::Button(button, false);
+                let new = self.holds.set(source, end, down, now);
+                new.then_some(Input::Button(button, down))
+            }
+        };
+        io.inputs.extend(input);
     }
 }
 
@@ -410,7 +422,7 @@ impl Codec for Osc {
     fn close(&mut self) {
         self.part.clear();
         self.states.clear();
-        self.held.clear();
+        self.holds.clear();
         (self.open, self.up, self.asked) = (false, false, None);
     }
     fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io) {
@@ -433,17 +445,14 @@ impl Codec for Osc {
     }
     fn tick(&mut self, now: Duration, io: &mut Io) {
         // A lost packet or a closed tablet must not leave anything down.
-        let over = |h: &(Input, Duration)| now.saturating_sub(h.1) >= LEASE;
-        io.inputs
-            .extend(self.held.iter().filter(|h| over(h)).map(|h| h.0));
-        self.held.retain(|h| !over(h));
+        io.inputs.extend(self.holds.expire(LEASE, now));
         if !self.open || self.map.keepalive.is_empty() {
             return;
         }
         if self.up && now.saturating_sub(self.heard) >= LOST_AFTER {
             self.up = false;
             self.states.clear();
-            self.held.clear();
+            self.holds.clear();
             io.inputs.push(Input::Down);
         }
         if self.asked.is_none_or(|at| now.saturating_sub(at) >= KEEP) {
@@ -456,8 +465,9 @@ impl Codec for Osc {
     fn ready(&self) -> bool {
         self.up && self.map.write
     }
-    fn feels(&self, _: usize) -> bool {
-        !self.map.touch.is_empty()
+    fn feels(&self, fader: usize) -> bool {
+        // There is no touch address for the master.
+        fader != MASTER && !self.map.touch.is_empty()
     }
     fn drives(&self, slot: Slot) -> bool {
         let address = match slot {
