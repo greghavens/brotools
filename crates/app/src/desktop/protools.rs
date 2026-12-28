@@ -1,0 +1,533 @@
+//! A session opened from a Pro Tools file is saved back into that file.
+use super::*;
+use brotools_session_import::{Choices, Original, Rewritten};
+
+/// A save that would lose something and waits for an answer.
+pub(super) struct Unwritten {
+    doc: Session,
+    out: Rewritten,
+    /// Another file to write. None for the one that is open.
+    to: Option<PathBuf>,
+}
+pub(super) struct Recovered {
+    pub session: Session,
+    pub project: PathBuf,
+    pub original: Option<Original>,
+    pub note: String,
+}
+
+/// Leads an autosave back to the Pro Tools file it belongs to.
+pub(super) fn recovered(snapshot: &Path, session: Session) -> Recovered {
+    let found = Original::of_snapshot(snapshot).and_then(|original| {
+        original
+            .map(|o| {
+                let session = session.rebase(snapshot, o.project())?;
+                Ok((session, o))
+            })
+            .transpose()
+    });
+    let note = match found {
+        Ok(Some((session, original))) => {
+            let name = name(original.path());
+            return Recovered {
+                session,
+                project: original.project().to_owned(),
+                note: format!("Autosave opened · Save puts the recovered edits into {name}"),
+                original: Some(original),
+            };
+        }
+        Ok(None) => "Autosave opened · Save As to keep recovered edits".into(),
+        Err(e) => {
+            format!("Autosave opened without its Pro Tools file ({e}) · Save As to keep edits")
+        }
+    };
+    Recovered {
+        session,
+        project: snapshot.to_owned(),
+        original: None,
+        note,
+    }
+}
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into()
+}
+fn is_pro_tools(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ptx") || e.eq_ignore_ascii_case("ptxt"))
+}
+
+impl Studio {
+    /// Save keeps the file. Save As asks for another one, or for a project of
+    /// our own if the user picks that.
+    pub(super) fn save_pro_tools(&mut self, copy: bool) -> Result<()> {
+        if !copy {
+            return self.write_pro_tools(None);
+        }
+        let Some(original) = &self.original else {
+            return Ok(());
+        };
+        let open = original.path();
+        let mut dialog = FileDialog::new()
+            .add_filter("Pro Tools session", &["ptx"])
+            .add_filter("Bro Tools session", &["brotools"])
+            .set_file_name(name(open));
+        if let Some(folder) = open.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dialog = dialog.set_directory(folder);
+        }
+        match dialog.save_file() {
+            Some(path) => self.save_pro_tools_as(path),
+            None => Ok(()),
+        }
+    }
+    fn save_pro_tools_as(&mut self, mut path: PathBuf) -> Result<()> {
+        if path.extension().is_none() {
+            path.set_extension("ptx");
+        }
+        if is_pro_tools(&path) {
+            return self.write_pro_tools(Some(path));
+        }
+        // The user asked for a project of our own, which stands alone.
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let mut next = doc.rebase(&self.path, &path)?;
+        next.tracks.iter_mut().for_each(|t| t.origin = None);
+        self.save_native(next, path)?;
+        self.original = None;
+        self.saved = self.doc.clone();
+        self.recovery.clean();
+        Ok(())
+    }
+    /// Writes the edits, or asks first if some of them cannot be written.
+    fn write_pro_tools(&mut self, to: Option<PathBuf>) -> Result<()> {
+        let doc = self.doc.clone().ok_or("open a session")?;
+        let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
+        // Choosing the open file again is a plain save.
+        let same = |p: &PathBuf| {
+            let there = p.canonicalize().ok();
+            there.is_some() && there == original.path().canonicalize().ok()
+        };
+        let to = to.filter(|p| !same(p));
+        let out = original.rewrite(&doc)?;
+        if out.missing.is_empty() {
+            return self.finish_pro_tools(doc, out, to);
+        }
+        let file = to.as_deref().unwrap_or(original.path());
+        self.status = format!(
+            "Not saved yet · {} edits cannot go into {}",
+            out.missing.len(),
+            name(file)
+        );
+        self.unwritten = Some(Unwritten { doc, out, to });
+        Ok(())
+    }
+    fn finish_pro_tools(
+        &mut self,
+        doc: Session,
+        out: Rewritten,
+        to: Option<PathBuf>,
+    ) -> Result<()> {
+        let original = self.original.as_mut().ok_or("no Pro Tools file is open")?;
+        let lost = out.missing.len();
+        let mut said = match lost {
+            0 => "Saved".to_owned(),
+            n => format!("Saved without {n} edits, which are still open here"),
+        };
+        let (doc, reopened) = match to {
+            None => {
+                let backup = original.replace(out.bytes)?;
+                if let Some(backup) = backup {
+                    said += &format!(" · Previous version in {}", backup.display());
+                }
+                (doc, out.reopened)
+            }
+            Some(path) => {
+                let moved = original.save_as(&path, out, &doc)?;
+                said += &format!(" · {}", path.display());
+                if !moved.absent.is_empty() {
+                    let names = moved.absent.join(", ");
+                    said += &format!(" · Recordings not found and not copied: {names}");
+                }
+                // Undo steps name the recordings of the old folder.
+                if moved.session != doc {
+                    said += " · Undo history reset for new media paths";
+                    self.history = History::default();
+                    self.clipboard = None;
+                }
+                self.path = moved.original.project().to_owned();
+                self.original = Some(moved.original);
+                (moved.session, moved.reopened)
+            }
+        };
+        self.saved = Some(if lost == 0 { doc.clone() } else { reopened });
+        self.doc = Some(doc);
+        if lost == 0 {
+            self.recovery.clean();
+        } else {
+            // The edits exist nowhere else.
+            self.recovery.changed();
+        }
+        self.status = said;
+        Ok(())
+    }
+    /// Opens the file again, dropping every edit since the last save.
+    pub(super) fn reopen_pro_tools(&mut self) -> Result<()> {
+        let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
+        let choices = Choices {
+            audio: original.audio().map(Path::to_owned),
+            main_only: false,
+        };
+        let opened = brotools_session_import::open(original.path(), &choices)?;
+        self.refresh(opened.session, opened.project, MediaPool::default())?;
+        self.original = opened.original;
+        self.left_out = opened.left_out;
+        Ok(())
+    }
+
+    pub(super) fn unwritten_window(&mut self, ctx: &egui::Context) {
+        let Some(asked) = &self.unwritten else { return };
+        let lines = &asked.out.missing;
+        let open = self.original.as_ref().map(|o| o.path());
+        let file = asked.to.as_deref().or(open).map(name).unwrap_or_default();
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut save, mut native) = (false, false);
+        egui::Modal::new("unwritten".into()).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
+            ui.heading("Some edits cannot be saved");
+            ui.label(format!(
+                "{file} cannot take these edits. Nothing is saved yet."
+            ));
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.45)
+                .show_rows(ui, 18., lines.len(), |ui, rows| {
+                    for line in &lines[rows] {
+                        ui.add(egui::Label::new(line).truncate());
+                    }
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                cancel |= ui.button("Cancel").clicked();
+                save = ui.button("Save without these edits").clicked();
+                native = ui.button("Save as a Bro Tools session…").clicked();
+                if ui.button("Copy list").clicked() {
+                    ctx.copy_text(lines.join("\n"));
+                }
+            });
+        });
+        if native {
+            self.unwritten = None;
+            let mut dialog = FileDialog::new().add_filter("Bro Tools session", &["brotools"]);
+            if let Some(name) = self.path.file_name() {
+                dialog = dialog.set_file_name(name.to_string_lossy());
+            }
+            if let Some(mut path) = dialog.save_file() {
+                path.set_extension("brotools");
+                if let Err(e) = self.save_pro_tools_as(path) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+        } else if save {
+            if let Err(e) = self.save_without() {
+                self.status = format!("Error · {e}");
+            }
+        } else if cancel {
+            self.unwritten = None;
+            self.status = "Nothing was saved".into();
+        }
+    }
+    /// The user saw what gets lost. A control surface can have changed the
+    /// session since, and then the question is asked again.
+    fn save_without(&mut self) -> Result<()> {
+        let Some(Unwritten { doc, out, to }) = self.unwritten.take() else {
+            return Ok(());
+        };
+        self.commit_pending_mix();
+        if self.doc.as_ref() != Some(&doc) {
+            return self.write_pro_tools(to);
+        }
+        self.finish_pro_tools(doc, out, to)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x5a, 1, 0];
+        out.extend((body.len() as u32 + 2).to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(body);
+        out
+    }
+    fn text(s: &str) -> Vec<u8> {
+        [&(s.len() as u32).to_le_bytes()[..], s.as_bytes()].concat()
+    }
+    /// A generated document with one clip on one track.
+    fn document() -> Vec<u8> {
+        let one = 1u32.to_le_bytes();
+        let names = [&one[..], &[2, 0, 0, 0, 0], &text("Tone.wav"), &[0; 4]].concat();
+        let mut info = 48_000u32.to_le_bytes().to_vec();
+        info.extend([1, 16]);
+        info.extend(1000u64.to_le_bytes());
+        info.extend([0; 17]);
+        let record = block(0x1003, &block(0x1001, &info));
+        let media = [&one[..], &block(0x103a, &names), &record].concat();
+        let mut span = text("tone");
+        span.extend([0, 0x80, 0x80, 0, 0]);
+        span.extend([100u64, 500].map(u64::to_le_bytes).concat());
+        let clip = [&block(0x2628, &span)[..], &[0; 48]].concat();
+        let mut place = vec![0; 7];
+        place.extend(2000u64.to_le_bytes());
+        place.extend([0; 20]);
+        let event = [&block(0x104f, &place)[..], &[0, 1, 1]].concat();
+        let list = [&text("Tone")[..], &one, &block(0x1050, &event)].concat();
+        let track = [&text("Tone")[..], &[0], &one, &[0; 14]].concat();
+        let mut format = vec![3, 24];
+        format.extend(48_000u32.to_le_bytes());
+        format.extend([0; 20]);
+        let row = |kind, body: &[u8]| [&one[..], &block(kind, body)].concat();
+        let tables = [
+            block(0x1028, &format),
+            block(0x1004, &media),
+            block(0x262a, &row(0x2629, &clip)),
+            block(0x1054, &row(0x1052, &list)),
+            block(0x1015, &row(0x1014, &track)),
+        ];
+        let mut raw = b"\x030010111100101011\0\x05\0".to_vec();
+        raw.extend(tables.concat());
+        assert!(raw.len() < 4096, "one page needs no mask");
+        raw
+    }
+    struct Song {
+        dir: tempfile::TempDir,
+        path: PathBuf,
+        raw: Vec<u8>,
+        studio: Studio,
+    }
+    fn song() -> Result<Song> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("Song");
+        std::fs::create_dir_all(home.join("Audio Files"))?;
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = hound::WavWriter::create(home.join("Audio Files/Tone.wav"), spec)?;
+        for n in 0..1000i16 {
+            wav.write_sample(n)?;
+        }
+        wav.finalize()?;
+        let raw = document();
+        let path = home.join("Song.ptx");
+        std::fs::write(&path, &raw)?;
+        let mut studio = Studio::default();
+        studio.run(Action::Open(path.clone()))?;
+        Ok(Song {
+            dir,
+            path,
+            raw,
+            studio,
+        })
+    }
+    fn at(studio: &Studio) -> u64 {
+        studio.doc.as_ref().unwrap().tracks[0].clips[0].start
+    }
+    /// The clip position a fresh window finds in a file.
+    fn stored(path: &Path) -> Result<u64> {
+        let mut other = Studio::default();
+        other.run(Action::Open(path.to_owned()))?;
+        Ok(at(&other))
+    }
+    /// An edit the format has no words for.
+    fn lose(studio: &mut Studio) -> Result<()> {
+        let before = studio.doc.clone().unwrap();
+        let mut next = before.clone();
+        next.tracks[0].clips[0].props.name = Some("Verse".into());
+        studio.refresh(next, studio.path.clone(), studio.pool.clone())?;
+        studio.history.record(before);
+        Ok(())
+    }
+    fn title(studio: &mut Studio) -> String {
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| studio.window_title(ctx));
+        let commands = out.viewport_output.into_values().flat_map(|v| v.commands);
+        let mut titles = commands.filter_map(|c| match c {
+            egui::ViewportCommand::Title(t) => Some(t),
+            _ => None,
+        });
+        titles.next().unwrap()
+    }
+
+    #[test]
+    fn a_pro_tools_session_is_saved_into_its_own_file() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        assert!(!studio.dirty() && !studio.revertible());
+        assert_eq!(title(&mut studio), "Edit: Song - Bro Tools");
+        studio.run(Action::Move(0, 0, 3000))?;
+        assert_eq!(title(&mut studio), "Edit: Song * - Bro Tools");
+        studio.run(Action::Save(false))?;
+        assert!(!studio.dirty() && studio.status.contains("Previous version in"));
+        assert_eq!(stored(&path)?, 3000);
+        // No project of ours appears, and the previous file is kept.
+        let home = path.parent().unwrap();
+        let mut kept = 0;
+        for file in std::fs::read_dir(home)? {
+            let file = file?.path();
+            assert!(file.extension().is_none_or(|e| e != "brotools"));
+            if name(&file).starts_with("brotools-backup-") {
+                assert!(std::fs::read(file)? == raw);
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, 1);
+
+        // Undo reaches behind the save, and saving that brings the file back.
+        studio.run(Action::Undo(false))?;
+        assert!(studio.dirty() && studio.revertible() && at(&studio) == 2000);
+        studio.run(Action::Save(false))?;
+        assert!(std::fs::read(&path)? == raw && !studio.dirty());
+        studio.run(Action::Undo(true))?;
+        assert_eq!(at(&studio), 3000);
+        studio.revert()?;
+        assert!(at(&studio) == 2000 && !studio.dirty() && studio.original.is_some());
+        drop(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_replaced_before_the_losses_are_accepted() -> Result<()> {
+        let Song {
+            dir: _dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.run(Action::Save(false))?;
+        let first = std::fs::read(&path)?;
+        lose(&mut studio)?;
+        studio.run(Action::Save(false))?;
+        let asked = studio.unwritten.as_ref().unwrap();
+        assert_eq!(asked.out.missing, ["Tone: clips"]);
+        assert!(std::fs::read(&path)? == first && studio.dirty());
+        // The window names the edit and Escape leaves everything as it was.
+        let ctx = egui::Context::default();
+        let input = |events| egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input(vec![]), |ctx| studio.unwritten_window(ctx));
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let _ = ctx.run(input(vec![escape]), |ctx| studio.unwritten_window(ctx));
+        assert!(studio.unwritten.is_none() && std::fs::read(&path)? == first);
+
+        // Edits made while the question was open bring up a new one.
+        studio.run(Action::Save(false))?;
+        studio.doc.as_mut().unwrap().tracks[0].name = "Other".into();
+        studio.save_without()?;
+        let asked = studio.unwritten.as_ref().unwrap();
+        assert_eq!(asked.out.missing, ["Other: name", "Other: clips"]);
+        assert!(std::fs::read(&path)? == first);
+        studio.save_without()?;
+        // The track asked for something impossible, so it is stored as opened.
+        assert!(std::fs::read(&path)? == raw);
+        // What is missing stays open and marked.
+        assert!(studio.dirty() && studio.status.contains("without 2 edits"));
+        assert_eq!(studio.doc.as_ref().unwrap().tracks[0].name, "Other");
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_stays_a_pro_tools_file_unless_another_kind_is_chosen() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.save_pro_tools_as(path.with_file_name("Mix 2"))?;
+        let next = path.with_file_name("Mix 2.ptx");
+        assert_eq!(stored(&next)?, 3000);
+        assert!(std::fs::read(&path)? == raw && !studio.dirty());
+        assert_eq!(title(&mut studio), "Edit: Mix 2 - Bro Tools");
+        studio.run(Action::Undo(false))?;
+        assert_eq!(at(&studio), 2000);
+        studio.run(Action::Undo(true))?;
+        assert!(studio.save_pro_tools_as(path.clone()).is_err());
+
+        let away = dir.path().join("Away");
+        std::fs::create_dir(&away)?;
+        studio.save_pro_tools_as(away.join("Song.ptx"))?;
+        assert!(away.join("Audio Files/Tone.wav").is_file());
+        // The recordings lie the same way there, so undo still works.
+        studio.run(Action::Undo(false))?;
+        assert_eq!(at(&studio), 2000);
+        studio.run(Action::Move(0, 0, 4000))?;
+        studio.run(Action::Save(false))?;
+        assert_eq!(stored(&away.join("Song.ptx"))?, 4000);
+        assert_eq!(stored(&next)?, 3000);
+
+        // Asked for, the session becomes one of ours and stays that way.
+        let own = away.join("Song.brotools");
+        studio.save_pro_tools_as(own.clone())?;
+        assert!(studio.original.is_none() && !studio.dirty());
+        let before = std::fs::read(away.join("Song.ptx"))?;
+        studio.run(Action::Move(0, 0, 5000))?;
+        studio.run(Action::Save(false))?;
+        assert_eq!(stored(&own)?, 5000);
+        assert!(std::fs::read(away.join("Song.ptx"))? == before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovered_session_still_belongs_to_its_file() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.run(Action::Save(false))?;
+        studio.run(Action::Move(0, 0, 4000))?;
+        let autosave = studio.autosave_into(&dir.path().join("Recovery"))?;
+
+        let mut other = Studio::default();
+        other.run(Action::Open(autosave.clone()))?;
+        assert!(other.dirty() && at(&other) == 4000);
+        assert_eq!(title(&mut other), "Edit: Song * - Bro Tools");
+        assert!(other.status.contains("Song.ptx"));
+        assert_eq!(other.doc, studio.doc);
+        other.run(Action::Save(false))?;
+        assert!(!other.dirty() && stored(&path)? == 4000);
+
+        // The first window does not know that version, so it must not win.
+        studio.run(Action::Move(0, 0, 5000))?;
+        assert!(studio.run(Action::Save(false)).is_err());
+        assert!(stored(&path)? == 4000 && studio.dirty());
+
+        // Without its document an autosave still opens.
+        std::fs::write(autosave.with_extension("ptx"), &raw[1..])?;
+        let mut plain = Studio::default();
+        plain.run(Action::Open(autosave))?;
+        assert!(plain.original.is_none() && plain.dirty() && at(&plain) == 4000);
+        assert_eq!(title(&mut plain), "Edit: Untitled - Bro Tools");
+        Ok(())
+    }
+}
