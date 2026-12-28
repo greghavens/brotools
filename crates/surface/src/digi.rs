@@ -529,6 +529,9 @@ impl Codec for Digi {
             io.bytes.extend(WAKE);
         }
     }
+    fn returns(&self) -> bool {
+        self.desk != Command8
+    }
     fn ready(&self) -> bool {
         match self.desk {
             Command8 => self.up,
