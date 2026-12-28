@@ -195,7 +195,10 @@ impl<P: Ports> Driver<P> {
         let line = &mut self.lines[unit];
         line.port = None;
         line.joins = false;
-        line.next = next + self.pause;
+        line.next = next;
+        if !self.pause.is_zero() {
+            line.wait = Some(self.pause);
+        }
         line.error = error;
         self.surface.disconnect(unit);
     }
