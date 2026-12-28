@@ -94,18 +94,26 @@ impl Session {
                 let mut sides = Vec::new();
                 for &t in &lane {
                     let clip = &self.tracks[t].clips[c];
-                    let audio = self.recording(project, pool, clip)?;
                     let from = clip.offset.checked_add(start - clip.start);
                     let to = from.and_then(|f| f.checked_add(end - start));
                     let (from, to) = from.zip(to).ok_or("source range overflow")?;
-                    if to > audio.len() as u64 {
-                        return Err(format!("{} exceeds its recording", clip.title()).into());
+                    let mut files = Vec::new();
+                    for (media, sha256) in clip.files() {
+                        let audio = self.recording(project, pool, media, sha256)?;
+                        if to > audio.len() as u64 {
+                            return Err(format!("{} exceeds its recording", clip.title()).into());
+                        }
+                        files.push(audio);
                     }
-                    sides.push((audio, from as usize));
+                    let left = files.remove(0);
+                    let right = files.pop().unwrap_or_else(|| left.clone());
+                    sides.push((left, right, from as usize));
                 }
                 let sound = |n: usize| {
-                    let mut frames = sides.iter().map(|(audio, from)| audio[from + n]);
-                    frames.any(|x| x[0].abs().max(x[1].abs()) >= quiet.below)
+                    sides.iter().any(|(left, right, from)| {
+                        let level = left[from + n][0].abs().max(right[from + n][1].abs());
+                        level >= quiet.below
+                    })
                 };
                 let mut spans = Vec::new();
                 let mut since = Some(0);
@@ -244,11 +252,12 @@ impl Session {
         &self,
         project: &Path,
         pool: &mut MediaPool,
-        clip: &Clip,
+        media: &Path,
+        sha256: Option<&str>,
     ) -> Result<Arc<Vec<Frame>>> {
-        let path = parent(project).join(&clip.media);
+        let path = parent(project).join(media);
         let full = path.canonicalize();
         let full = full.map_err(|e| format!("{}: {e}", path.display()))?;
-        pool.resolve(full, self.sample_rate, clip.sha256.as_deref(), true)
+        pool.resolve(full, self.sample_rate, sha256, true)
     }
 }
