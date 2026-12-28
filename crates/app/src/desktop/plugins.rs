@@ -20,18 +20,42 @@ pub(super) struct Racks {
     /// The pointer holds a control in one of them.
     held: bool,
     /// Where the next change puts things, when that is known.
-    pub plan: Option<Plan>,
+    pub plan: Option<Trail>,
     /// The operations counted when a held control and when timed listening
     /// in one window began. Each stays one step to undo.
     gesture: Option<u64>,
     audition: Option<(u64, u64)>,
     pub shelf: Shelf,
 }
-pub(super) enum Plan {
-    /// New places of the inserts of one track.
-    Chain(usize, Vec<Option<usize>>),
-    /// New places of the tracks.
-    Tracks(Vec<Option<usize>>),
+/// Where every insert went, by its old track and place. An insert that is
+/// still the one it was, with the settings it had, keeps its file.
+pub(super) struct Trail(Vec<Option<(usize, Chain)>>);
+type Chain = Vec<Option<(usize, bool)>>;
+impl Trail {
+    pub fn new(doc: &Session) -> Self {
+        let chain =
+            |t: &brotools_engine::Track| (0..t.inserts.len()).map(|i| Some((i, true))).collect();
+        let all = doc.tracks.iter().enumerate();
+        Self(all.map(|(n, t)| Some((n, chain(t)))).collect())
+    }
+    /// Go on by one operation, which changes no more than one place of a chain.
+    pub fn step(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
+        for track in &mut self.0 {
+            let Some((at, chain)) = track else { continue };
+            let Some(to) = places.get(*at).copied().flatten() else {
+                *track = None;
+                continue;
+            };
+            let next = moved(&old.tracks[*at].inserts, &new.tracks[to].inserts);
+            for slot in chain {
+                *slot = slot.and_then(|(i, same)| {
+                    let (i, still) = next.get(i).copied().flatten()?;
+                    Some((i, same && still))
+                });
+            }
+            *at = to;
+        }
+    }
 }
 /// Whether the last operation is the one that began at this count.
 fn goes_on(began: Option<u64>, now: u64) -> bool {
@@ -40,13 +64,9 @@ fn goes_on(began: Option<u64>, now: u64) -> bool {
 fn alike(a: &Insert, b: &Insert) -> bool {
     (&a.plugin, &a.compatibility, &a.params) == (&b.plugin, &b.compatibility, &b.params)
 }
-/// Whether undo leaves open which of several equal inserts this one is.
-fn unclear(insert: &Insert, old: &[Insert], new: &[Insert]) -> bool {
-    let twins = |all: &[Insert]| all.iter().filter(|i| *i == insert).count() > 1;
-    twins(old) || twins(new)
-}
-/// Where the inserts of a chain went, as far as it can be told.
-fn moved(old: &[Insert], new: &[Insert]) -> Vec<Option<usize>> {
+/// Where one operation took the inserts of a chain, and which kept their
+/// settings.
+fn moved(old: &[Insert], new: &[Insert]) -> Chain {
     let mut free = vec![true; new.len()];
     let mut map = vec![None; old.len()];
     let rules: [&dyn Fn(usize, usize) -> bool; 3] = [
@@ -54,10 +74,15 @@ fn moved(old: &[Insert], new: &[Insert]) -> Vec<Option<usize>> {
         &|i, n| old[i] == new[n],
         &|i, n| i == n && !old[i].plugin.is_empty() && old[i].plugin == new[n].plugin,
     ];
+    // With one more or less, nothing tells equal ones apart.
+    let twins = |i: usize| {
+        old.len() != new.len() && old.iter().filter(|o| **o == old[i]).count() > 1
+            || old.len() != new.len() && new.iter().filter(|o| **o == old[i]).count() > 1
+    };
     for rule in rules {
         for (i, to) in map.iter_mut().enumerate().filter(|m| m.1.is_none()) {
-            *to = (0..new.len()).find(|&n| free[n] && rule(i, n));
-            if let Some(n) = *to {
+            if let Some(n) = (0..new.len()).find(|&n| free[n] && rule(i, n)) {
+                *to = Some((n, alike(&old[i], &new[n]) && !twins(i)));
                 free[n] = false;
             }
         }
@@ -98,6 +123,10 @@ struct Browser {
     since: f64,
 }
 impl Rack {
+    /// What was going on here concerned another insert or other settings.
+    fn rest(&mut self) {
+        (self.question, self.browser) = (None, None);
+    }
     fn listen(&mut self, live: Option<&brotools_engine::plugins::Live>) {
         let fresh = live.map_or(0., |l| l.take_reduction());
         let source = live.map_or(0, |l| std::ptr::from_ref(l) as usize);
@@ -158,55 +187,36 @@ impl Racks {
     /// Windows and settings follow their inserts.
     pub fn follow(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
         (self.gesture, self.audition) = (None, None);
-        let (known, places, back) = match self.plan.take() {
-            Some(Plan::Chain(track, map)) => (Some((track, map)), places.to_vec(), false),
-            Some(Plan::Tracks(places)) => (None, places, true),
-            None => (None, places.to_vec(), false),
-        };
-        let chain = |doc: &'_ Session, t: usize| {
-            let track = doc.tracks.get(t);
-            track.map_or_else(Vec::new, |t| t.inserts.clone())
-        };
-        let count = old.tracks.len().max(places.len());
-        let all = (0..count).map(|t| {
-            let to = places.get(t).copied().flatten()?;
-            let (was, now) = (chain(old, t), chain(new, to));
-            let map = match &known {
-                Some((track, map)) if *track == t => map.clone(),
-                _ => moved(&was, &now),
-            };
-            Some((to, map, was, now))
+        let trail = self.plan.take().unwrap_or_else(|| {
+            let mut trail = Trail::new(old);
+            trail.step(places, old, new);
+            trail
         });
-        let all = all.collect::<Vec<_>>();
         self.open.retain_mut(|rack| {
-            let Some(Some((track, map, was, now))) = all.get(rack.track) else {
+            let Some(Some((track, chain))) = trail.0.get(rack.track) else {
                 return false;
             };
             rack.track = *track;
-            let old = was.get(rack.slot);
-            if back && old.is_some_and(|i| unclear(i, was, now)) {
-                (rack.question, rack.browser) = (None, None);
-            }
-            match map.get(rack.slot) {
-                Some(Some(slot)) => rack.slot = *slot,
-                // Another plug-in took its place.
-                Some(None) if was.len() == now.len() => {
-                    (rack.question, rack.browser) = (None, None);
+            match chain.get(rack.slot) {
+                Some(Some((slot, same))) => {
+                    rack.slot = *slot;
+                    if !same {
+                        // The list stays open and no longer goes on by itself.
+                        rack.question = None;
+                        rack.browser.iter_mut().for_each(|b| b.step = false);
+                    }
                 }
+                // Another plug-in took its place.
+                Some(None) if chain.len() == new.tracks[*track].inserts.len() => rack.rest(),
                 Some(None) => return false,
                 // The place after the last one.
                 None => {}
             }
             true
         });
-        let planned = known.map(|k| k.0);
         self.shelf.follow(|t, i| {
-            let (track, map, was, now) = all.get(t)?.as_ref()?;
-            let slot = map.get(i).copied().flatten()?;
-            // Undo can bring back settings from before a file was loaded.
-            let old = was.get(i)?;
-            let same = alike(old, now.get(slot)?) && !(back && unclear(old, was, now));
-            let same = planned == Some(t) || same;
+            let (track, chain) = trail.0.get(t)?.as_ref()?;
+            let (slot, same) = chain.get(i).copied().flatten()?;
             same.then_some((*track, slot))
         });
         let target = |id: &u64| self.open.iter().any(|r| r.id == *id);
@@ -234,7 +244,7 @@ impl Racks {
     /// This window turns to another place, which is its own from now on.
     fn turn(&mut self, rack: &mut Rack, track: usize, slot: usize) {
         (rack.track, rack.slot) = (track, slot);
-        (rack.question, rack.browser) = (None, None);
+        rack.rest();
         let there = |r: &Rack| r.id != rack.id && (r.track, r.slot) == (track, slot);
         if let Some(other) = self.open.iter().find(|r| there(r)).map(|r| r.id) {
             if self.target == Some(other) {
@@ -304,17 +314,26 @@ impl Studio {
         }
     }
     fn change_chain(&mut self, track: usize, change: Change) -> Result<()> {
-        let before = self.reshape(track, change)?;
-        self.history.record(before);
+        if let Some(before) = self.reshape(track, change)? {
+            self.history.record(before);
+        }
         Ok(())
     }
     /// Change the chain and return the session before, which is not recorded.
-    fn reshape(&mut self, track: usize, change: Change) -> Result<Session> {
+    /// Two equal inserts that trade places change nothing.
+    fn reshape(&mut self, track: usize, change: Change) -> Result<Option<Session>> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
         let list = &mut next.tracks[track].inserts;
-        let mut map = (0..list.len()).map(Some).collect::<Vec<_>>();
+        if let Change::Swap(a, b) = change
+            && list[a] == list[b]
+        {
+            return Ok(None);
+        }
+        let mut trail = Trail::new(&before);
+        let map = trail.0[track].as_mut().map(|t| &mut t.1);
+        let map = map.ok_or("this track is gone")?;
         match change {
             Change::Add(id) => list.push(self.rack.shelf.fresh(id)),
             Change::Replace(i, id) => {
@@ -334,10 +353,10 @@ impl Studio {
             Change::Structural(i, p, value) => list[i].set(p, value),
             Change::Settings(i, params) => list[i].params = params,
         }
-        self.rack.plan = Some(Plan::Chain(track, map));
+        self.rack.plan = Some(trail);
         let done = self.refresh(next, self.path.clone(), self.pool.clone());
         self.rack.plan = None;
-        done.map(|()| before)
+        done.map(|()| Some(before))
     }
     /// The folder of the session, once it has one of its own.
     fn session_folder(&self) -> Option<PathBuf> {
@@ -380,7 +399,7 @@ impl Studio {
         let reshapes = spec(&insert.plugin).is_some_and(|s| presets::reshapes(s, insert, &params));
         if reshapes {
             let before = self.reshape(rack.track, Change::Settings(rack.slot, params))?;
-            if !goes_on {
+            if let Some(before) = before.filter(|_| !goes_on) {
                 self.history.record(before);
             }
         } else {
@@ -391,7 +410,9 @@ impl Studio {
             self.put_insert(rack.track, rack.slot, next, !goes_on);
             self.commit_pending_mix();
         }
-        self.rack.audition = timed.then_some(began);
+        // Without a change there is no step to go on with.
+        let recorded = self.history.revision() == began.1 + 1;
+        self.rack.audition = Some(began).filter(|_| timed && recorded);
         Ok(())
     }
     /// Every open plug-in window. Returns a key pressed in one of them.
@@ -567,7 +588,10 @@ impl Studio {
             Wish::Chain(change) => {
                 let removed = matches!(change, Change::Remove(_));
                 let replaced = matches!(change, Change::Replace(..));
-                if let Change::Swap(_, to) = change {
+                let list = self.doc.as_ref().map(|d| &d.tracks[at].inserts);
+                if let Change::Swap(from, to) = change
+                    && list.is_some_and(|l| l[from] != l[to])
+                {
                     rack.slot = to;
                 }
                 if let Err(e) = self.change_chain(at, change) {
@@ -575,7 +599,7 @@ impl Studio {
                     return Err(e);
                 }
                 if replaced {
-                    (rack.question, rack.browser) = (None, None);
+                    rack.rest();
                 }
                 self.status = "Inserts updated".into();
                 return Ok(!removed);
@@ -1263,6 +1287,9 @@ impl Look<'_> {
             });
         });
         self.rack.browser = (stays && !done).then_some(browser);
+        if !stays || done {
+            chosen = None;
+        }
         let preset = chosen.and_then(|n| list.get(n).cloned());
         let wish = match timed {
             true => preset.map(Wish::Hear),
@@ -1662,11 +1689,33 @@ mod tests {
         let places = |app: &Studio| app.rack.open.iter().map(|r| r.slot).collect::<Vec<_>>();
         assert_eq!(places(app), [0, 1]);
         assert!(app.rack.open[1].browser.is_some());
-        app.change_chain(0, Change::Key(0, None))?;
+        // A jump over a swap and other keys follows every step.
+        let key = |name: &str| Some(name.to_owned());
         app.change_chain(0, Change::Swap(0, 1))?;
+        app.change_chain(0, Change::Key(0, key("Drums")))?;
+        app.change_chain(0, Change::Key(1, None))?;
+        let done = app.history.done();
+        app.run(Action::Recall(done - 3))?;
+        assert_eq!(places(app), [0, 1]);
+        // Equal ones that trade places change nothing.
+        app.change_chain(0, Change::Key(0, None))?;
+        let done = app.history.done();
+        app.change_chain(0, Change::Swap(0, 1))?;
+        assert_eq!((places(app), app.history.done()), (vec![0, 1], done));
+        // Undo elsewhere leaves them alone, and undo here stops the timer.
+        app.change_chain(1, Change::Add("gate"))?;
         app.run(Action::Undo(false))?;
-        // Nothing does here, so nothing goes on by itself.
-        assert!(app.rack.open.iter().all(|r| r.browser.is_none()));
+        let steps = |app: &Studio| app.rack.open[1].browser.as_ref().map(|b| b.step);
+        assert_eq!(steps(app), Some(true));
+        let insert = Insert {
+            bypass: false,
+            params: Params::from([("ratio".into(), 9.)]),
+            ..Insert::new("comp")
+        };
+        app.edit_insert(0, 1, insert);
+        app.commit_pending_mix();
+        app.run(Action::Undo(false))?;
+        assert_eq!(steps(app), Some(false));
         Ok(())
     }
     #[test]
