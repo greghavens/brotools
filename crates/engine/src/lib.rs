@@ -12,7 +12,7 @@ mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
 mod groups;
-pub use groups::{ClipGroup, LoopTo, Pass, Unloop};
+pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 pub mod midi;
 mod pan;
 pub mod plugins;
