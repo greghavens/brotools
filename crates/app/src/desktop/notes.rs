@@ -98,6 +98,7 @@ impl Studio {
                 name,
                 gain: 1.,
                 balance: 0.,
+                pan: None,
                 mute: false,
                 clips: vec![],
             });
