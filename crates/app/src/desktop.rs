@@ -506,6 +506,7 @@ impl Studio {
         let mut solo = self.solo.clone();
         let ids = self.surfaces.ids.clone();
         let mut places: Vec<_> = (0..doc.tracks.len()).map(Some).collect();
+        let mut trail = plugins::Trail::new(&doc);
         while self.history.done() != done {
             let (at, before) = (self.history.done(), doc.clone());
             let next = if done > at { at + 1 } else { at - 1 };
@@ -514,6 +515,7 @@ impl Studio {
             }
             solo.follow(&before, &doc);
             let step = solo::Solo::places(&before, &doc);
+            trail.step(&step, &before, &doc);
             for place in &mut places {
                 *place = place.and_then(|i| step.get(i).copied().flatten());
             }
@@ -521,7 +523,7 @@ impl Studio {
         if self.history.done() == from {
             return Ok(());
         }
-        self.rack.plan = Some(plugins::Plan::Tracks(places.clone()));
+        self.rack.plan = Some(trail);
         if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
             self.rack.plan = None;
             self.history.go(&mut doc, from);
