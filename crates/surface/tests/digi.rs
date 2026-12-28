@@ -405,3 +405,29 @@ fn damaged_input_does_nothing() {
         }
     }
 }
+
+#[test]
+fn a_touch_after_the_calm_is_a_new_one() {
+    let state = tracks(1);
+    let mut s = ready("Digidesign Digi 002", &state);
+    let touch = |held| Event::Touch { on: ONE, held };
+    s.receive(0, &[0x90, 5, 0x40, 0x90, 5, 0], ms(5010));
+    s.receive(0, &[0xb0, 0, 0x7f, 0x20, 0], ms(5030));
+    // Nothing was shown in between.
+    s.receive(0, &[0x90, 5, 0x40], ms(5111));
+    assert_eq!(s.events(), [touch(true), touch(false), touch(true)]);
+}
+
+#[test]
+fn a_002_gets_no_order_before_it_is_awake() {
+    let state = tracks(1);
+    let mut s = surface("Digidesign Digi 002");
+    s.connect(0, ms(0));
+    s.show(&state, ms(0));
+    let gesture = [0x90, 5, 0x40, 0xb0, 0, 0x7f, 0x20, 0x70, 0x90, 5, 0];
+    s.receive(0, &gesture, ms(1000));
+    s.show(&state, ms(1000));
+    assert_eq!(s.output(0), []);
+    s.show(&state, ms(5000));
+    assert!(!s.output(0).is_empty());
+}
