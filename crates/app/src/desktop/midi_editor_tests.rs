@@ -781,3 +781,126 @@ fn cut_notes_are_pasted_in_the_edit_window() {
     assert_eq!(rig.notes(0), [(60, 0, 960, 90)]);
     assert_eq!(rig.steps(), 2);
 }
+/// Two instruments in view, with a note and the wheel on both.
+fn pair() -> Rig {
+    let mut rig = Rig::new(&[note(60, 0, 240)]);
+    rig.ed.shown.insert(1);
+    rig.ed.pencil = BTreeSet::from([0]);
+    let new = vec![(1, (None, Some(note(50, 1920, 240))))];
+    rig.studio
+        .edit_midi(|doc| midi_edit::write(doc, new))
+        .unwrap();
+    control(&mut rig, 1, &[(1920, 64)]);
+    rig.frame(vec![]);
+    rig
+}
+fn wheel(rig: &Rig, track: usize) -> Vec<(u64, u16)> {
+    let doc = rig.studio.doc.as_ref().unwrap();
+    let midi = doc.tracks[track].midi.as_ref().unwrap();
+    midi.values(Controller::Number(1), 0)
+}
+#[test]
+fn pasted_time_covers_only_the_tracks_it_went_to() {
+    let mut rig = pair();
+    // Time is copied while only the first track is in view.
+    rig.ed.shown = BTreeSet::from([0]);
+    rig.frame(vec![]);
+    let from = pos2(rig.x(0) + 1., 45.);
+    rig.drag(from, pos2(rig.x(480), 45.));
+    rig.key(Key::C, Modifiers::COMMAND);
+    rig.ed.shown.insert(1);
+    rig.ed.hand.let_go();
+    rig.frame(vec![]);
+    rig.click(pos2(rig.x(1920), 45.));
+    rig.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(rig.notes(0).len(), 2);
+    rig.frame(vec![]);
+    assert!(rig.ed.hand.chosen.iter().all(|n| n.0 == 0));
+    rig.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(rig.notes(0).len(), 1);
+    assert_eq!(rig.notes(1).len(), 1, "the neighbour stays");
+    assert_eq!(wheel(&rig, 1), [(1920, 64)]);
+    // A selection by hand means every track again.
+    rig.drag(pos2(rig.x(1920), 45.), pos2(rig.x(2400), 45.));
+    rig.key(Key::Delete, Modifiers::NONE);
+    assert!(rig.notes(1).is_empty() && wheel(&rig, 1).is_empty());
+}
+#[test]
+fn a_track_hidden_with_the_paste_is_left_alone() {
+    let mut rig = pair();
+    rig.key(Key::A, Modifiers::COMMAND);
+    rig.ed.shown = BTreeSet::from([1]);
+    rig.ed.hand.let_go();
+    rig.frame(vec![]);
+    rig.key(Key::A, Modifiers::COMMAND);
+    rig.key(Key::C, Modifiers::COMMAND);
+    rig.ed.shown = BTreeSet::from([0, 1]);
+    rig.ed.pencil = BTreeSet::from([0]);
+    rig.ed.hand.let_go();
+    rig.frame(vec![]);
+    let before = rig.studio.doc.as_ref().unwrap().tracks[0].clone();
+    // The list hides the pencil's track after the window looked at it.
+    rig.ed.shown.remove(&0);
+    let mut ed = std::mem::replace(&mut rig.ed, Editor::new(9, 1));
+    rig.studio.midi_command(&mut ed, Do::Paste);
+    rig.ed = ed;
+    assert_eq!(rig.studio.doc.as_ref().unwrap().tracks[0], before);
+}
+#[test]
+fn chosen_time_in_the_edit_window_keeps_silent_tracks() {
+    let mut rig = pair();
+    // The second track has no note in this time, only the wheel.
+    control(&mut rig, 1, &[(100, 90)]);
+    rig.frame(vec![]);
+    let from = pos2(rig.x(0) + 1., 45.);
+    rig.drag(from, pos2(rig.x(480), 45.));
+    rig.key(Key::C, Modifiers::COMMAND);
+    rig.studio.editors.open.clear();
+    rig.studio.paste_target = Some(0);
+    rig.studio.cursor = 0;
+    edit_window(&mut rig, vec![Event::Paste("notes".into())]);
+    // Another window changes the first track.
+    let more = vec![(0, (None, Some(note(72, 0, 120))))];
+    rig.studio
+        .edit_midi(|doc| midi_edit::write(doc, more))
+        .unwrap();
+    edit_window(&mut rig, vec![Event::Cut]);
+    assert!(rig.notes(0).is_empty());
+    assert!(wheel(&rig, 1).iter().all(|p| p.0 != 100));
+}
+#[test]
+fn every_paste_goes_to_the_track_clicked_last() {
+    let mut rig = pair();
+    rig.key(Key::A, Modifiers::COMMAND);
+    rig.ed.shown = BTreeSet::from([0]);
+    rig.ed.hand.let_go();
+    rig.frame(vec![]);
+    let place = rig.at(100, 60);
+    rig.click(place);
+    rig.key(Key::X, Modifiers::COMMAND);
+    assert!(rig.notes(0).is_empty());
+    rig.studio.editors.open.clear();
+    rig.studio.paste_target = Some(0);
+    rig.studio.tool = tools::Tool::Select;
+    edit_window(&mut rig, vec![]);
+    let left = rig.studio.show.header();
+    let y = rig.studio.show.rulers() + tracks::MEDIUM * 1.5;
+    let place = pos2(left + 5., y);
+    let press = |pressed| Event::PointerButton {
+        pos: place,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    edit_window(&mut rig, vec![Event::PointerMoved(place)]);
+    edit_window(&mut rig, vec![press(true), press(false)]);
+    assert_eq!(rig.studio.paste_target, Some(1));
+    // The Edit menu gives this action.
+    rig.studio.action(Action::Paste);
+    assert!(rig.notes(0).is_empty());
+    assert_eq!(rig.notes(1).len(), 2, "{}", rig.studio.status);
+    rig.studio.action(Action::Undo(false));
+    rig.studio.paste_target = Some(1);
+    edit_window(&mut rig, vec![Event::Paste("notes".into())]);
+    assert_eq!(rig.notes(1).len(), 2);
+}
