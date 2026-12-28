@@ -611,12 +611,9 @@ fn native(insert: &Value, wired: bool) {
     let own = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product));
     let plugin = own.map_or("", |p| p.2);
     assert_eq!(insert["plugin"], plugin, "processor for {product}");
-    let keyed = matches!(plugin, "strip" | "comp" | "procomp" | "gate" | "deesser");
-    if !keyed {
-        assert!(insert["key"].is_null(), "{product} has no key input");
-    } else if wired {
-        assert!(insert["key"].is_string(), "{product} lost its key input");
-    }
+    let keyed = matches!(plugin, "strip" | "comp" | "procomp" | "gate");
+    let heard = insert["key"].is_string();
+    assert_eq!(heard, keyed && wired, "key input of {product}");
     let set = |id: &str| insert["params"][id].as_f64();
     match product {
         "BkOp" => assert_eq!(set("voice"), Some(1.), "voice of {product}"),
@@ -624,19 +621,36 @@ fn native(insert: &Value, wired: bool) {
         _ => {}
     }
     let state = insert["original_state"].as_str().unwrap_or_default();
-    let filters: &[_] = match product {
+    // One switch and frequency for each side, or one for both and a type.
+    let filters: &[(_, _, _, Option<f64>)] = match product {
         "dn3c" | "dn3e" => &[
-            ("l_HiFE", "d_HiFF", "key_lp"),
-            ("l_LoFE", "d_LoFF", "key_hp"),
+            ("l_HiFE", "d_HiFF", "key_lp", None),
+            ("l_LoFE", "d_LoFF", "key_hp", None),
+        ],
+        "PrCm" => &[
+            (
+                "l_Sc Filter In/Out",
+                "d_Sc Filter Frequency",
+                "key_hp",
+                Some(0.),
+            ),
+            (
+                "l_Sc Filter In/Out",
+                "d_Sc Filter Frequency",
+                "key_lp",
+                Some(1.),
+            ),
         ],
         _ => &[],
     };
-    for (on, freq, control) in filters {
-        let want = saved(state, freq).filter(|_| saved(state, on) == Some(1.));
+    for (on, freq, control, kind) in filters {
+        let chosen = kind.is_none_or(|k| saved(state, "l_Sc Filter Type") == Some(k));
+        let want = saved(state, freq).filter(|_| chosen && saved(state, on) == Some(1.));
         let want = want.map(|hz| hz.clamp(20.01, 19_999.));
         let got = set(control);
         let close = match (want, got) {
-            (Some(a), Some(b)) => (a - b).abs() <= 0.001 * a,
+            // At either end of its range the filter would be off.
+            (Some(a), Some(b)) => b > 20. && b < 20_000. && (a - b).abs() <= 0.001 * a,
             (None, None) => true,
             _ => false,
         };
@@ -699,7 +713,7 @@ pub fn levels(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
     let shared = feeds
         .iter()
         .flat_map(|k| desk.active(*k))
-        .map(|(_, s)| &s.main);
+        .flat_map(|(_, s)| s.sends.iter().chain([&s.main]));
     let shared = shared.collect::<Vec<_>>();
     // Converted strips follow the source order, so racks compare in place.
     let mut order = tracks.iter();
@@ -788,13 +802,14 @@ pub fn levels(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
             }
         }
         let heard = sources.into_iter();
-        all.extend(heard.map(|(t, into, pair)| (strip, index(t), into, pair)));
+        let moments = std::rc::Rc::new(moments);
+        all.extend(heard.map(|(t, into, pair)| (strip, index(t), into, pair, moments.clone())));
     }
     // What a detector hears never reaches the speakers, so follow it there.
     for (tap, goal) in taps {
         let desk = desk.listening(tap);
-        for (strip, track, into, pair) in &all {
-            for at in [0., 48_000., 3_000_001.] {
+        for (strip, track, into, pair, moments) in &all {
+            for at in moments.iter().map(|&m| m as f64) {
                 let want = desk.run(strip, *into, at, 0);
                 let got = project.run(*track, *pair, at, Some(goal), 0);
                 for (a, b) in want.into_iter().zip(got) {
