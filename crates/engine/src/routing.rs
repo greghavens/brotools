@@ -50,6 +50,7 @@ impl Track {
             name,
             gain: 1.,
             balance: 0.,
+            origin: None,
             pan: None,
             pan_points: Default::default(),
             mute: false,
