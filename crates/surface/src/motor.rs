@@ -84,23 +84,26 @@ impl Motor {
             let late = |o: &Order| since(o.at) < ECHO && away(o) <= o.same;
             return stands || older.iter().any(late);
         }
-        // A motor that had not arrived needs a moment to turn round, and
-        // starts back from there.
+        // A motor that had not arrived needs a moment to turn round. While it
+        // may still head for an older goal, every later order starts from
+        // anywhere on that way.
         let mut turning = false;
-        // From here it goes on to its goal, and to any it has not turned from.
-        let mut ahead = wider((position, position), order.goal);
-        let mut replaced = order.at;
-        for old in older.iter_mut().rev() {
+        let mut ahead = (position, position);
+        for i in 0..older.len() {
+            let replaced = older.get(i + 1).map_or(order.at, |next| next.at);
+            let old = &mut older[i];
             let near = |(low, high): (f32, f32)| old.goal - low <= PULL && high - old.goal <= PULL;
             let arrived = old.way.is_some_and(near);
-            if since(replaced) < TURN && !arrived && on_way(old) {
+            let heading = since(replaced) < TURN && !arrived && on_way(old);
+            let way = wider(ahead, old.goal);
+            old.way = if turning { Some(way) } else { rest(old) };
+            if heading {
                 turning = true;
-                ahead = wider(ahead, old.goal);
+                ahead = way;
             }
-            old.way = rest(old);
-            replaced = old.at;
         }
         let echo = turning || stands || (since(order.at) < TRAVEL && on_way(order));
+        ahead = wider(ahead, order.goal);
         order.way = if turning { Some(ahead) } else { rest(order) };
         self.range = Some(ahead);
         echo
@@ -243,6 +246,18 @@ mod tests {
         assert!(m.echo(0.45, true, ms(1130)));
         m.order((0.46, NEAR), ms(1140));
         assert!(!m.echo(0.25, true, ms(1260)));
+    }
+    #[test]
+    fn a_goal_passed_on_the_way_to_an_older_one_is_not_reached() {
+        let mut m = Motor::default();
+        m.hand(0., true);
+        m.order((0.8, NEAR), ms(1000));
+        assert!(m.echo(0.4, true, ms(1100)));
+        m.order((0.5, NEAR), ms(1110));
+        m.order((0.9, NEAR), ms(1150));
+        assert!(m.echo(0.45, true, ms(1155)));
+        assert!(m.echo(0.54, true, ms(1215)));
+        assert!(m.echo(0.5, true, ms(1240)));
     }
     #[test]
     fn a_pull_away_from_two_goals_ahead_is_a_hand() {
