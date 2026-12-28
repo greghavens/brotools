@@ -125,9 +125,11 @@ fn pack(message: &[u8], out: &mut Vec<u8>) {
     }
 }
 /// The bytes of whole packets from the first cable. The others are the MIDI
-/// sockets at the back.
+/// sockets at the back. A packet that was cut becomes a note that was cut, as
+/// it may have been a release.
 fn unpack(packets: &[u8], out: &mut Vec<u8>) {
-    for packet in packets.as_chunks::<4>().0 {
+    let (packets, cut) = packets.as_chunks::<4>();
+    for packet in packets {
         let length = match packet[0] {
             0x05 | 0x0f => 1,
             0x02 | 0x06 | 0x0c | 0x0d => 2,
@@ -135,6 +137,9 @@ fn unpack(packets: &[u8], out: &mut Vec<u8>) {
             _ => 0,
         };
         out.extend(&packet[1..=length]);
+    }
+    if !cut.is_empty() {
+        out.extend([0x90, 0xf7]);
     }
 }
 
@@ -165,6 +170,6 @@ mod tests {
         let mut out = vec![];
         let bytes = [0x19, 0x90, 1, 2, 0, 1, 2, 3, 0x0f, 0xf8, 0, 0, 9, 0x90, 1];
         unpack(&bytes, &mut out);
-        assert_eq!(out, [0xf8]);
+        assert_eq!(out, [0xf8, 0x90, 0xf7]);
     }
 }
