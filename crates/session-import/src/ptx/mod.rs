@@ -964,6 +964,12 @@ pub(super) fn open(
     Ok((session, warnings.iter().map(describe).collect()))
 }
 
+/// What an earlier save put into the file.
+pub(super) enum Before<'a> {
+    Nothing,
+    Known(&'a Session),
+    File(&'a [u8]),
+}
 /// The document `raw` with the edits in `now`, and any it could not take.
 pub(super) fn save(
     raw: &[u8],
@@ -971,6 +977,7 @@ pub(super) fn save(
     chosen: bool,
     project: &Path,
     now: &Session,
+    last: Before,
 ) -> Result<original::Rewritten> {
     let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
         let doc = Document::decode(raw)?;
@@ -983,15 +990,40 @@ pub(super) fn save(
     let now = &now.part_sides(&before.session);
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
-    let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
-    let mut reopened = read(&bytes)?.1.session;
-    recognize(&mut reopened, &before.session, project)?;
-    let missing = save::unwritten(now, &reopened);
+    let write = |now: &Session| -> Result<(Vec<u8>, Session)> {
+        let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
+        let mut reopened = read(&bytes)?.1.session;
+        recognize(&mut reopened, &before.session, project)?;
+        save::settle(&mut reopened, now);
+        Ok((bytes, reopened))
+    };
+    let (mut bytes, mut parted) = write(now)?;
+    let mut lost = save::unwritten(now, &parted);
+    let mut undone = vec![];
+    let held;
+    let last = match last {
+        _ if lost.is_empty() => None,
+        Before::Nothing => None,
+        Before::Known(last) => Some(last),
+        Before::File(bytes) => {
+            let mut last = read(bytes)?.1.session;
+            recognize(&mut last, &before.session, project)?;
+            held = last;
+            Some(&held)
+        }
+    };
+    if let Some(last) = last {
+        (bytes, parted) = write(&save::fall_back(now, last, &lost))?;
+        lost = save::unwritten(now, &parted);
+        undone = save::unwritten(last, &parted);
+    }
+    let mut reopened = parted.clone();
     reopened.join_sides();
     Ok(original::Rewritten {
         bytes,
-        missing,
+        missing: save::lines(&lost, &undone),
         reopened,
+        parted,
     })
 }
 /// Gives recordings the identities that were just found for the same files.
