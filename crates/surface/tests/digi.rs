@@ -101,7 +101,8 @@ fn a_002_reads_both_halves_of_a_position_and_stays_where_it_was_left() {
     assert_eq!(s.events(), [fader(513. / 1023.)]);
     // The motor would take it back, so it is told where the hand left it.
     s.receive(0, &[0x90, 5, 0], ms(5020));
-    assert_eq!(s.output(0), [0xb0, 0, 0x40, 0x20, 0x10]);
+    s.show(&state, ms(5020));
+    assert!(has(&s.output(0), &[0xb0, 0, 0x40, 0x20, 0x10]));
     // The sensor flickers.
     s.receive(0, &[0x90, 5, 0x40], ms(5060));
     s.show(&state, ms(5200));
@@ -111,9 +112,81 @@ fn a_002_reads_both_halves_of_a_position_and_stays_where_it_was_left() {
     assert_eq!(s.events(), []);
     s.show(&state, ms(5310));
     assert_eq!(s.events(), [touch(false)]);
-    // A low half on its own is no position.
-    s.receive(0, &[0xb0, 0x20, 0x10, 0x28, 1, 8, 1], ms(5400));
-    assert_eq!(s.events(), []);
+    // A low half on its own is no position, nor behind an older high half.
+    s.receive(0, &[0x90, 5, 0x40], ms(5400));
+    assert_eq!(s.events(), [touch(true)]);
+    for bytes in [
+        &[0xb0, 0x20, 0x10][..],
+        &[0xb0, 0, 0x7f, 0x90, 0x0a, 0x0e, 0xb0, 0x20, 0x70],
+        &[0xb0, 0, 0x7f, 0x20, 0xb0, 0x20, 0x70],
+        &[0xb0, 1, 0x7f, 0x20, 0x70],
+    ] {
+        s.receive(0, bytes, ms(5400));
+        assert_eq!(s.events(), [], "{bytes:x?}");
+    }
+}
+
+#[test]
+fn a_motor_that_settles_after_the_release_is_no_hand() {
+    let mut state = tracks(1);
+    state.tracks[0].fader = 1.;
+    let mut s = ready("Digidesign Digi 002", &state);
+    s.output(0);
+    let touch = |held| Event::Touch { on: ONE, held };
+    let fader = |position| Event::Fader { on: ONE, position };
+    let top = [0xb0, 0, 0x7f, 0x20, 0x70];
+    s.receive(0, &[0x90, 5, 0x40], ms(5010));
+    s.receive(0, &top, ms(5011));
+    s.receive(0, &[0x90, 5, 0], ms(5020));
+    s.receive(0, &[0xb0, 0, 0, 0x20, 0], ms(5030));
+    s.show(&state, ms(5200));
+    assert_eq!(s.events(), [touch(true), fader(1.), touch(false)]);
+    s.output(0);
+    // It is not where the next touch ends either.
+    s.receive(0, &[0x90, 5, 0x40], ms(5300));
+    s.receive(0, &[0x90, 5, 0], ms(5310));
+    s.show(&state, ms(5311));
+    assert!(!has(&s.output(0), &[0xb0, 0]));
+    s.show(&state, ms(5500));
+    s.events();
+    // But a hand that was there all the time has moved it.
+    s.receive(0, &[0x90, 5, 0x40], ms(5600));
+    s.receive(0, &[0x90, 5, 0], ms(5610));
+    s.receive(0, &top, ms(5620));
+    s.receive(0, &[0x90, 5, 0x40], ms(5630));
+    assert_eq!(s.events(), [touch(true), fader(1.)]);
+}
+
+#[test]
+fn a_new_touch_takes_back_the_order_to_stay() {
+    let state = tracks(1);
+    let mut s = ready("Digidesign 003", &state);
+    s.output(0);
+    let again = [
+        0x90, 3, 0x40, 0xb0, 0x38, 0x7f, 0x90, 3, 0, 3, 0x40, 0xb0, 0, 0,
+    ];
+    s.receive(0, &again, ms(5001));
+    s.show(&state, ms(5001));
+    assert!(!has(&s.output(0), &[0xb0]));
+    s.receive(0, &[0x90, 3, 0], ms(5002));
+    s.show(&state, ms(5002));
+    assert!(has(&s.output(0), &[0xb0, 0, 0]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_002_needs_a_port_that_keeps_its_orders_whole() {
+    let profile = built_in()
+        .into_iter()
+        .find(|p| p.protocol == Protocol::Digi002)
+        .unwrap();
+    let pair = |name: &str| Pair {
+        input: name.into(),
+        output: name.into(),
+    };
+    let open = |name| Driver::new(Midi::default(), &profile, vec![pair(name)]);
+    assert!(open("Digi 002 MIDI 2").is_err());
+    assert!(open("Digi 002 [Digi002] console (direct)").is_ok());
 }
 
 #[test]
@@ -176,6 +249,8 @@ fn a_003_reads_every_captured_control() {
         ([0x90, 0x00, 0x4a], Button::AssignPan),
         ([0x90, 0x07, 0x4a], Button::SendE),
         ([0x90, 0x0b, 0x4a], Button::Command),
+        // Marked Input. The monitor section has bank 15.
+        ([0x90, 0x0d, 0x4a], Button::Monitor),
         ([0x90, 0x02, 0x4b], Button::ChannelInserts),
         ([0x90, 0x08, 0x4b], Button::NameValue),
         ([0x90, 0x01, 0x4d], Button::MasterFaders),
