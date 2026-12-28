@@ -20,8 +20,10 @@ fn text(bytes: &[u8]) -> Result<String> {
         return Err("invalid UTF-16 length".into());
     }
     let words = bytes
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
         .collect::<Vec<_>>();
     let s = String::from_utf16(&words)?;
     Ok(s.trim_end_matches('\0').to_owned())
@@ -65,7 +67,7 @@ impl Object {
         let mut pos = 4 + count * 6;
         let table = data.get(4..pos).ok_or("truncated AAF property index")?;
         let mut fields = BTreeMap::new();
-        for entry in table.chunks_exact(6) {
+        for entry in table.as_chunks::<6>().0 {
             let id = u16::from_le_bytes([entry[0], entry[1]]);
             let length = usize::from(u16::from_le_bytes([entry[4], entry[5]]));
             let value = data
