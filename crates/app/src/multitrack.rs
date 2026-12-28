@@ -2,12 +2,12 @@
 //! track and file. One interleaved queue keeps every track sample-aligned.
 //! The callback owns no file handles or blocking primitives.
 use super::*;
+use brotools_engine::Reserved;
 use cpal::Sample;
 use overdub::{Clock, MonitorIn, Tap};
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
-    collections::HashSet,
     io::{BufWriter, Seek, Write},
     sync::{
         OnceLock,
@@ -78,11 +78,11 @@ struct Shared {
     /// The driver never returned from its last block.
     stalled: AtomicBool,
     /// Names no take may get. The callback never reads them.
-    reserved: OnceLock<HashSet<PathBuf>>,
+    reserved: OnceLock<Reserved>,
 }
 impl Shared {
-    fn reserved(&self) -> &HashSet<PathBuf> {
-        self.reserved.get_or_init(HashSet::new)
+    fn reserved(&self) -> &Reserved {
+        self.reserved.get_or_init(Reserved::default)
     }
     fn new(armed: &[Armed], rate: u32, passes: Option<Passes>, clock: Option<Arc<Clock>>) -> Self {
         let width = armed.iter().map(|a| a.inputs.list().len() as u16).max();
@@ -395,11 +395,7 @@ fn write(
 }
 
 /// Give the file its name, or a free one beside it.
-fn settle(
-    mut temp: tempfile::NamedTempFile,
-    path: &Path,
-    reserved: &HashSet<PathBuf>,
-) -> Option<PathBuf> {
+fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Option<PathBuf> {
     let folder = path.parent().and_then(|p| p.canonicalize().ok());
     let barred = |target: &Path| {
         let whole = folder.as_ref().zip(target.file_name());
@@ -868,7 +864,7 @@ impl Multitrack {
     }
     /// Files that takes must not be named after, although they may be missing.
     /// Tell it before the take ends. Only the first call counts.
-    pub fn reserve(&self, names: HashSet<PathBuf>) {
+    pub fn reserve(&self, names: Reserved) {
         let _ = self.shared.reserved.set(names);
     }
     /// Change what is heard of the nth armed track during an overdub.
@@ -1042,7 +1038,7 @@ fn add(notices: &mut String, note: &str) {
 fn correct(
     written: &Written,
     warp: retime::Warp,
-    reserved: &HashSet<PathBuf>,
+    reserved: &Reserved,
 ) -> Option<Vec<Option<(PathBuf, u64)>>> {
     let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
         let folder = raw.parent().ok_or("no take directory")?;
