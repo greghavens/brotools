@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    hash::{Hash, Hasher},
     io::{Read, Write},
     time::SystemTime,
 };
@@ -25,6 +26,34 @@ const LARGEST: u64 = 1 << 20;
 const MOST: usize = 4000;
 const DEEPEST: usize = 4;
 
+/// Which file was read and what it held, to notice another in its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stamp {
+    /// Drive and number of the file, where the system tells.
+    file: (u64, u64),
+    made: Option<SystemTime>,
+    changed: SystemTime,
+    content: u64,
+}
+impl Stamp {
+    fn new(about: &fs::Metadata, bytes: &[u8]) -> Result<Self> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            (about.dev(), about.ino())
+        };
+        #[cfg(not(unix))]
+        let file = (0, 0);
+        let mut hash = std::hash::DefaultHasher::new();
+        bytes.hash(&mut hash);
+        Ok(Self {
+            file,
+            made: about.created().ok(),
+            changed: about.modified()?,
+            content: hash.finish(),
+        })
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Preset {
     /// None for the settings every plug-in is made with.
@@ -34,8 +63,7 @@ pub(super) struct Preset {
     pub folder: String,
     /// The session whose folder it lies in, if any.
     home: Option<PathBuf>,
-    /// Length and time of the file when it was read.
-    stamp: Option<(u64, SystemTime)>,
+    stamp: Option<Stamp>,
     pub params: Params,
     pub locked: bool,
 }
@@ -184,7 +212,7 @@ pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
             .into(),
         folder: String::new(),
         home: None,
-        stamp: Some((about.len(), about.modified()?)),
+        stamp: Some(Stamp::new(&about, &bytes)?),
         params: tidy(s, &params)?,
         locked: all["locked"] == true,
     })
@@ -598,8 +626,17 @@ mod tests {
         let path = second.path.clone().unwrap();
         fs::remove_file(&path)?;
         assert!(shelf.save(s, &second, &ratio(5.)).is_err() && !path.exists());
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let third = shelf.save_as(s, "A", &ratio(3.5), None)?;
+        // Not even with the time of the first.
+        let time = second.stamp.unwrap().changed;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(time)?;
+        let third = Preset {
+            stamp: read(&path, s)?.stamp,
+            ..third
+        };
         assert!(shelf.delete(s, &second).is_err() && path.exists());
         let second = third;
         // An imported lock stays, with a new copy and with one that is there.
