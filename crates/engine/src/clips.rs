@@ -28,6 +28,9 @@ pub struct ClipProps {
     /// layers and both sides of a crossfade are summed.
     #[serde(skip_serializing_if = "bottom")]
     pub layer: i32,
+    /// Plays only this channel of the recording, on both sides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
     /// Clip groups and loops around this clip, the outermost first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<ClipGroup>,
