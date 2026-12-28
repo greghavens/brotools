@@ -24,33 +24,60 @@ impl Session {
         out
     }
     /// Remove whatever plays in this range. Clips reaching past it keep the
-    /// rest, and with `close` everything later moves up to fill the gap.
-    /// Returns whether anything changed.
+    /// rest, and with `close` everything later moves up to fill the gap, as
+    /// far as the first locked clip. Returns whether anything changed.
     pub fn clear_range(
         &mut self,
         tracks: &BTreeSet<usize>,
         range: Range<u64>,
         close: bool,
     ) -> Result<bool> {
-        self.replace(tracks, &range, |clip| {
-            let mut kept = Vec::new();
-            kept.extend(takes::portion(clip, 0..range.start)?);
-            if let Some(mut after) = takes::portion(clip, range.end..u64::MAX)? {
-                if close {
-                    after.start -= range.end - range.start;
-                }
-                kept.push(after);
+        self.replace(tracks, &range, |clips| {
+            let mut kept = clips.to_vec();
+            let hit = clips.iter().any(|c| c.overlaps(&range));
+            let later = close && clips.iter().any(|c| c.start >= range.end);
+            if !hit && !later {
+                return Ok(kept);
+            }
+            for at in [range.start, range.end] {
+                cut(&mut kept, at, close)?;
+            }
+            let gone = |c: &Clip| range.start <= c.start && c.start < range.end;
+            for clip in kept.iter().filter(|c| gone(c)) {
+                clip.editable()?;
+            }
+            kept.retain(|c| !gone(c));
+            if close {
+                let length = range.end - range.start;
+                shove(&mut kept, range.end, |start| Some(start - length))?;
             }
             Ok(kept)
         })
     }
-    /// Cut clips at both ends of the range without moving anything.
+    /// Cut clips, clip groups and loops at both ends of the range without
+    /// moving anything.
     pub fn separate_range(&mut self, tracks: &BTreeSet<usize>, range: Range<u64>) -> Result<bool> {
-        self.replace(tracks, &range, |clip| {
-            let parts = [0..range.start, range.clone(), range.end..u64::MAX];
-            let mut kept = Vec::new();
-            for part in parts {
-                kept.extend(takes::portion(clip, part)?);
+        self.replace(tracks, &range, |clips| {
+            let mut kept = clips.to_vec();
+            for at in [range.start, range.end] {
+                cut(&mut kept, at, true)?;
+            }
+            Ok(kept)
+        })
+    }
+    /// Move everything from this position on later, cutting clips there.
+    pub(super) fn make_room(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        at: u64,
+        frames: u64,
+    ) -> Result<bool> {
+        let end = at.checked_add(frames).ok_or("no time left to insert")?;
+        self.replace(tracks, &(at..end), |clips| {
+            let mut kept = clips.to_vec();
+            cut(&mut kept, at, true)?;
+            if shove(&mut kept, at, |start| start.checked_add(frames))? < end {
+                return Err(NO_ROOM.into());
             }
             Ok(kept)
         })
@@ -61,6 +88,7 @@ impl Session {
         let mut out = Vec::new();
         for clip in &track.clips {
             if let Some(mut part) = takes::portion(clip, range.clone())? {
+                part.crop_groups(&range)?;
                 part.start -= range.start;
                 out.push(part);
             }
@@ -71,7 +99,7 @@ impl Session {
         &mut self,
         tracks: &BTreeSet<usize>,
         range: &Range<u64>,
-        edit: impl Fn(&Clip) -> Result<Vec<Clip>>,
+        edit: impl Fn(&[Clip]) -> Result<Vec<Clip>>,
     ) -> Result<bool> {
         if range.is_empty() {
             return Err("select a range first".into());
@@ -80,10 +108,7 @@ impl Session {
         let mut staged = Vec::new();
         for &i in tracks {
             let track = self.tracks.get(i).ok_or("unknown track")?;
-            let mut clips = Vec::with_capacity(track.clips.len());
-            for clip in &track.clips {
-                clips.extend(edit(clip)?);
-            }
+            let clips = edit(&track.clips)?;
             if clips != track.clips {
                 staged.push((i, clips));
             }
@@ -94,6 +119,43 @@ impl Session {
         }
         Ok(changed)
     }
+}
+
+/// Cut every clip of a track that plays across this position, and the groups
+/// around them. `loops` says whether loops end there too.
+pub(super) fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool) -> Result<()> {
+    if clips.iter().any(|c| c.holds(at)) {
+        let mut parts = Vec::with_capacity(clips.len() + 1);
+        for clip in clips.drain(..) {
+            if !clip.holds(at) {
+                parts.push(clip);
+                continue;
+            }
+            clip.editable()?;
+            parts.extend(takes::portion(&clip, 0..at)?);
+            parts.extend(takes::portion(&clip, at..u64::MAX)?);
+        }
+        *clips = parts;
+    }
+    groups::part_groups(clips, at, loops)
+}
+const NO_ROOM: &str = "a locked clip leaves no room here";
+/// Move the clips from this position on. The first locked one holds itself and
+/// everything behind it in place. Returns where that is.
+pub(super) fn shove(clips: &mut [Clip], from: u64, to: impl Fn(u64) -> Option<u64>) -> Result<u64> {
+    let locked = clips.iter().filter(|c| c.start >= from && c.fixed());
+    let stop = locked.map(|c| c.start).min().unwrap_or(u64::MAX);
+    for clip in clips.iter_mut() {
+        if clip.start >= from && clip.start < stop {
+            let was = clip.start;
+            clip.start = to(was).ok_or("clips exceed the timeline")?;
+            let end = clip.start.checked_add(clip.frames);
+            if end.ok_or("clips exceed the timeline")? > stop && clip.start > was {
+                return Err(NO_ROOM.into());
+            }
+        }
+    }
+    Ok(stop)
 }
 
 #[cfg(test)]
@@ -110,6 +172,7 @@ mod tests {
             frames,
             gain: 1.,
             fades: None,
+            props: Default::default(),
         }
     }
     fn session() -> Session {
