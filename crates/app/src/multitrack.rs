@@ -69,6 +69,10 @@ struct Shared {
     notices: Notices,
     failed: AtomicBool,
     stop: AtomicBool,
+    /// The callback is adding a block. It adds none once it sees `stop`.
+    busy: AtomicBool,
+    /// The driver never returned from its last block.
+    stalled: AtomicBool,
 }
 impl Shared {
     fn new(armed: &[Armed], rate: u32, passes: Option<Passes>, clock: Option<Arc<Clock>>) -> Self {
@@ -94,6 +98,8 @@ impl Shared {
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
         }
     }
     /// Heard frames the take may cover.
@@ -114,6 +120,9 @@ impl Shared {
     /// Follow the clock from the writer thread.
     fn bound(&self) {
         let Some(clock) = &self.clock else { return };
+        if clock.cut(self.passes.map_or(u64::MAX, Passes::total)) {
+            self.failed.store(true, Release);
+        }
         if self.frames.load(Acquire) >= self.limit.load(Relaxed) {
             return;
         }
@@ -129,9 +138,6 @@ impl Shared {
                 self.open.store(false, Release);
             }
             self.limit.store(end.min(self.ceiling), Release);
-        }
-        if clock.lost() {
-            self.failed.store(true, Release);
         }
     }
 }
@@ -241,6 +247,17 @@ impl Capture {
     where
         f32: FromSample<T>,
     {
+        // Either this sees the stop, or the writer sees and awaits the block.
+        self.shared.busy.store(true, SeqCst);
+        if !self.shared.stop.load(SeqCst) {
+            self.commit(data);
+        }
+        self.shared.busy.store(false, SeqCst);
+    }
+    fn commit<T: SizedSample>(&mut self, data: &[T])
+    where
+        f32: FromSample<T>,
+    {
         let shared = &*self.shared;
         if shared.failed.load(Relaxed) {
             return;
@@ -253,8 +270,8 @@ impl Capture {
         let mut count = frames
             .len()
             .min(usize::try_from(room).unwrap_or(usize::MAX));
-        // Refuse what no file can hold, and say so.
-        let mut fault = count < frames.len() && shared.open.load(Acquire);
+        // Filling the file is no planned end.
+        let mut fault = frames.len() as u64 >= room && shared.open.load(Acquire);
         if count == 0 {
             if fault {
                 shared.failed.store(true, Release);
@@ -309,6 +326,9 @@ fn capacity(rate: u32, width: usize) -> usize {
     let most = (16_000_000 / width).max(16384);
     (rate as usize).saturating_mul(10).clamp(16384, most) * width
 }
+
+/// How long a driver may take over one block after its stream was closed.
+const STALL: Duration = Duration::from_secs(2);
 
 struct File {
     temp: tempfile::NamedTempFile,
@@ -409,16 +429,18 @@ fn fill(
     let mut frames = 0;
     let mut asked = None;
     loop {
-        shared.bound();
-        // A failure only asks the callback to stop. It may still be adding its
-        // last block, so drain until its end of the queue is gone.
-        if asked.is_none() && shared.stop.load(Acquire) {
-            asked = Some(Instant::now());
+        // A failure only asks the callback to stop. Drain until no block can
+        // follow, however long the driver takes.
+        let stopping = shared.stop.load(SeqCst);
+        let stopped = stopping && !shared.busy.load(SeqCst);
+        let late = stopping && asked.get_or_insert_with(Instant::now).elapsed() > STALL;
+        if late && !stopped && !shared.stalled.load(Relaxed) {
+            flush(&mut writers, &mut faults);
+            shared.stalled.store(true, Release);
         }
-        let stopped = asked.is_some_and(|since: Instant| {
-            queue.is_abandoned() || since.elapsed() > Duration::from_millis(200)
-        });
         loop {
+            // Even a long backlog must not delay the end of the take.
+            shared.bound();
             // Checkpoint the headers once a second.
             let second = u64::from(rate) - frames % u64::from(rate);
             let most = second.min(4096) as usize;
@@ -602,6 +624,8 @@ pub struct Multitrack {
     writer: Option<thread::JoinHandle<(u64, Written)>>,
     shared: Arc<Shared>,
     tracks: Vec<usize>,
+    /// Where each file is written until it gets its name.
+    spools: Vec<PathBuf>,
     playback: Option<Arc<Control>>,
     capacity: usize,
 }
@@ -746,7 +770,7 @@ impl Multitrack {
         if let Some(p) = passes {
             let width = widths.clone().max().unwrap_or(1);
             // An overdub also holds what was captured before playback.
-            let spare = duplex.as_ref().map_or(0, |d| d.0.spare());
+            let spare = duplex.as_ref().map_or(0, |d| d.0.spare(p.total()));
             if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
                 return Err("choose passes fitting a single WAV recording".into());
             }
@@ -773,6 +797,7 @@ impl Multitrack {
         let (clock, monitor) = duplex.unzip();
         let shared = Arc::new(Shared::new(armed, rate, passes, clock));
         let capture = Capture::new(armed, channels, shared.clone(), sender, monitor);
+        let spools = files.iter().map(|f| f.temp.path().to_owned()).collect();
         let status = shared.clone();
         let writer = thread::Builder::new()
             .name("capture-writer".into())
@@ -785,6 +810,7 @@ impl Multitrack {
             writer: Some(writer),
             shared,
             tracks: armed.iter().map(|a| a.track).collect(),
+            spools,
             playback: None,
             capacity,
         };
@@ -857,8 +883,16 @@ impl Multitrack {
     }
     fn close(&mut self) -> Option<(u64, Written)> {
         drop(self.stream.take());
-        self.shared.stop.store(true, Release);
-        self.writer.take()?.join().ok()
+        self.shared.stop.store(true, SeqCst);
+        let writer = self.writer.take()?;
+        while !writer.is_finished() {
+            // The writer stays behind with the files.
+            if self.shared.stalled.load(Acquire) {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        writer.join().ok()
     }
     /// Stop, and wait for every file to reach the disk. Takes from separate
     /// devices are resampled here, so a long one needs a moment.
@@ -868,8 +902,15 @@ impl Multitrack {
             errors: vec![],
         };
         let Some((frames, written)) = self.close() else {
-            let lost = "capture writer stopped unexpectedly";
-            done.errors = self.tracks.iter().map(|t| (*t, lost.into())).collect();
+            let lost = |(track, spool): (&usize, &PathBuf)| {
+                let kept = spool.display();
+                let cause = "the driver or writer stopped mid-block";
+                (
+                    *track,
+                    format!("{cause}. Unfinished take retained at {kept}"),
+                )
+            };
+            done.errors = self.tracks.iter().zip(&self.spools).map(lost).collect();
             return done;
         };
         self.shared.bound();
@@ -881,13 +922,14 @@ impl Multitrack {
         let warp = clock.and_then(|c| c.warp());
         // Under half a millisecond may be nothing but timing noise.
         let warp = warp.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
-        let mut fixed = written.iter().map(|_| None).collect::<Vec<_>>();
+        let mut fixed = None;
         let output = self.playback.as_ref();
         // A gap looks like drift but cannot be stretched away.
         let gaps = self.shared.notices.dropped() || output.is_some_and(|c| c.notices.dropped());
         if let Some(warp) = warp.filter(|w| w.plausible() && !gaps) {
             fixed = correct(&written, warp);
         }
+        let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
         for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
             let take = result.and_then(|raw| {
                 let mut take = TrackTake {
@@ -937,31 +979,42 @@ fn add(notices: &mut String, note: &str) {
     }
     notices.push_str(note);
 }
-/// Corrected copies beside the originals, or None where one failed.
-fn correct(written: &Written, warp: retime::Warp) -> Vec<Option<(PathBuf, u64)>> {
-    let one = |raw: &PathBuf| -> Result<(PathBuf, u64)> {
+/// Corrected copies beside the originals. All or none, so tracks stay aligned.
+fn correct(written: &Written, warp: retime::Warp) -> Option<Vec<Option<(PathBuf, u64)>>> {
+    let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
         let folder = raw.parent().ok_or("no take directory")?;
         let temp = tempfile::Builder::new()
             .prefix(".brotools-timing-")
             .suffix(".wav")
             .tempfile_in(folder)?;
         let length = retime::retime(raw, temp.as_file(), warp)?;
-        let stem = raw.file_stem().unwrap_or_default().to_string_lossy();
-        let target = raw.with_file_name(format!("{stem} in time.wav"));
-        Ok((settle(temp, &target).ok_or("no free name")?, length))
+        Ok((temp, length))
     };
-    let mut fixed = Vec::with_capacity(written.len());
+    let raws = written.iter().flatten().collect::<Vec<_>>();
+    let mut copies = Vec::with_capacity(raws.len());
     let workers = thread::available_parallelism().map_or(1, |n| n.get());
-    for group in written.chunks(workers) {
+    for group in raws.chunks(workers) {
         thread::scope(|scope| {
-            let jobs = group
-                .iter()
-                .map(|raw| scope.spawn(move || raw.as_ref().ok().and_then(|raw| one(raw).ok())));
+            let jobs = group.iter().map(|raw| scope.spawn(|| one(raw).ok()));
             let jobs = jobs.collect::<Vec<_>>();
-            fixed.extend(jobs.into_iter().map(|job| job.join().ok().flatten()));
+            copies.extend(jobs.into_iter().map(|job| job.join().ok().flatten()));
         });
     }
-    fixed
+    let copies = copies.into_iter().collect::<Option<Vec<_>>>()?;
+    let mut copies = copies.into_iter();
+    let mut name = |raw: &PathBuf| {
+        let (temp, length) = copies.next()?;
+        let stem = raw.file_stem().unwrap_or_default().to_string_lossy();
+        let target = raw.with_file_name(format!("{stem} in time.wav"));
+        let retained = temp.path().to_owned();
+        Some((settle(temp, &target).unwrap_or(retained), length))
+    };
+    Some(
+        written
+            .iter()
+            .map(|raw| raw.as_ref().ok().and_then(&mut name))
+            .collect(),
+    )
 }
 impl Drop for Multitrack {
     fn drop(&mut self) {
