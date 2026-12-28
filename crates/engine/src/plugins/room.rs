@@ -21,7 +21,7 @@ pub const EARLY: usize = 6;
 /// Taps through which the late sound sets in, and their longest reach.
 const SWELL: usize = 8;
 const REACH: f64 = 0.15;
-const BEFORE: f64 = 0.65;
+const BEFORE: f64 = 0.85;
 /// Longest sway of a loop in seconds.
 const SWAY: f64 = 0.0006;
 /// Share a one-pole filter moves in a frame.
