@@ -113,7 +113,7 @@ impl Clock {
             if m.format > 1
                 || !(1..=32767).contains(&m.ppq)
                 || *division.get_or_insert((m.format, m.ppq)) != (m.format, m.ppq)
-                || !track.clips.is_empty()
+                || !(track.clips.is_empty() || track.routing.frozen)
             {
                 return Err("expected dedicated MIDI tracks with one metrical clock".into());
             }
@@ -487,6 +487,7 @@ impl Session {
             }
         }
         Score::compile(&next)?;
+        self.check_frozen(&next)?;
         *self = next;
         Ok(())
     }
