@@ -194,10 +194,19 @@ impl Mcu {
                 self.greet(now, io);
                 return;
             }
-            Message::Cut => {
-                io.inputs.push(Input::Release);
+            // Only notes hold anything.
+            Message::Cut(0x80 | 0x90, first) => {
+                let button = |a| BUTTONS.iter().find(|(n, _)| *n == a);
+                io.inputs.extend(match first {
+                    None => Some(Input::DoubtAll),
+                    Some(a) if (TOUCH..=TOUCH + 8).contains(&a) => {
+                        Some(Input::Doubt(number(a - TOUCH)))
+                    }
+                    Some(a) => button(a).map(|(_, b)| Input::Button(*b, false)),
+                });
                 return;
             }
+            Message::Cut(..) => return,
             Message::Sysex(_) => return,
         };
         let strip = usize::from(a % 8);
