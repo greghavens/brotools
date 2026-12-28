@@ -69,7 +69,7 @@ Audio I/O now enumerates on demand, lets the user select CPAL IDs and requests a
 
 The 18-file Opus 5.6 follow-up identified an issue selecting devices from a nested popup. Reproduced it under Xvfb. Moved Audio I/O into a dedicated dialog and verified both selections and the requested block after reopening. An automated egui regression selects both endpoints and the block. The take panel now uses the supplied device description. Explicit play intent keeps seeking functional if another seek lands before an end transition drains. Paused and stopped seeks remain silent.
 
-New independent linked and embedded AAF fixtures cover 32-bit integer PCM and IEEE float WAVE. Reproduced acceptance of a conflicting linked PCM block alignment. The importer now checks PCM descriptor consistency before copying either kind of media. Eighteen successful renders and nine rejection cases passed along with destination protection. Real the source workstation AAF exports and nontrivial low-bit integer conversion still require qualification.
+New independent linked and embedded AAF fixtures cover 32-bit integer PCM and IEEE float WAVE. Reproduced acceptance of a conflicting linked PCM block alignment. The importer now checks PCM descriptor consistency before copying either kind of media. Eighteen successful renders and nine rejection cases passed along with destination protection. Real AAF exports from the source workstation and nontrivial low-bit integer conversion still require qualification.
 
 ## Transport handoff and additional stress tests
 
@@ -85,13 +85,13 @@ Collected the 73-source Low Roar unity project into temporary storage. Verified 
 
 ## Automatic recovery and transfer audit
 
-Opus 5.6 reviewed all 69 source snapshot files. Addressed five findings with regression cases. AAF and bridge reject different originals sharing a basename. Capture compares two timeline reads, requires a saved-session acknowledgement and retains a live-state warning. Pagination without totals runs to an empty page. Legacy clips can share a verified source. Portable-drive publication falls back to exclusive copy with intact staging on copy failure. Seven offline bridge tests and the AAF suite passed. An actual saved the source workstation host and real portable media still need qualification.
+Opus 5.6 reviewed all 69 source snapshot files. Addressed five findings with regression cases. AAF and bridge reject different originals sharing a basename. Capture compares two timeline reads, requires a saved-session acknowledgement and retains a live-state warning. Pagination without totals runs to an empty page. Legacy clips can share a verified source. Portable-drive publication falls back to exclusive copy with intact staging on copy failure. Seven offline bridge tests and the AAF suite passed. A reference host with a saved session and real portable media still need qualification.
 
 Added a per-window autosave worker and restart path. 55 Rust tests passed. In Linux Xvfb, forcibly terminated the test editor after an unsaved split, reopened its snapshot, confirmed dirty-close behavior and compared renders and original bytes. A new recording remains under the separate capture recovery protocol.
 
 ## Stereo auxiliary routing
 
-Added a validated stereo graph, typed pre/post sends, topological ordering, fixed scratch tiles and undoable desktop routing. 59 Rust tests passed. Xvfb automated adding a bus, routing, undo, redo, save and comparison. All 73 Low Roar unity tracks feeding one auxiliary rendered the identical float WAV SHA-256 recorded above. The render took 10.59 seconds including decoding under concurrent validation. No original the source workstation routing was available.
+Added a validated stereo graph, typed pre/post sends, topological ordering, fixed scratch tiles and undoable desktop routing. 59 Rust tests passed. Xvfb automated adding a bus, routing, undo, redo, save and comparison. All 73 Low Roar unity tracks feeding one auxiliary rendered the identical float WAV SHA-256 recorded above. The render took 10.59 seconds including decoding under concurrent validation. No original routing was available.
 
 Opus 5.6 reviewed the 21-file recovery update. Resolved own-snapshot retirement before replacement, close cleanup after undo or worker failure, portable-drive destination conflicts, and alternate AAF locators for a single source. Linked tests use two URL hints per source while different source mobs with conflicting hints still fail.
 

@@ -52,11 +52,11 @@ Type 0 and synchronous type 1, metrical division 1–32767 ticks per quarter. Re
 |---|---|
 | Audio | Native polyphonic wavetable instrument, velocity, per-track channel sustain and static mixer. Original instruments, pedal sharing between tracks and expression are unavailable |
 | Timeline | Tempo events, default 500000 µs per quarter, markers and cues, round once to nearest sample. Time signatures survive export. Editor grid shows quarter notes with fixed four-beat accents |
-| Structure | Ordered tracks, names and end ticks. No original the source workstation clip group, playlist, routing, timecode offset or region structure inferred |
+| Structure | Ordered tracks, names and end ticks. No original clip group, playlist, routing, timecode offset or region structure inferred |
 | Parameters | Preserve event order, channel messages, system-exclusive bytes and meta payloads. No transmission to devices. Running status encoding can change. Export excludes audio and mixer controls |
 | Editing | Paired notes by FIFO within track, channel and key. Unmatched notes are preserved and left read-only. Report unmatched events and zero-frame notes on migration. No tempo or controller editor yet |
 
-Use an authorized MIDI export alongside a common-origin print or AAF. Confirm first beat, tempo changes, pre-roll and instrument timing against the reference before mixing. No verified the source workstation MIDI export available yet.
+Use an authorized MIDI export alongside a common-origin print or AAF. Confirm first beat, tempo changes, pre-roll and instrument timing against the reference before mixing. MIDI exports from the reference host still need verification.
 
 ## Native gain curves
 
@@ -64,7 +64,7 @@ An optional track `gain_points` array in v1 holds objects with a u64 `frame`, a 
 
 ## PTX companion interchange
 
-A saved PTX is associated with a versioned JSON snapshot by matching its complete SHA-256. The importer can instead consume the snapshot independently. Capture depends on a running authorized the source workstation host with the required query commands. PTX binary decoding, standalone PTF import and legacy import are unsupported. The hash identifies the saved disk file. It cannot detect simultaneous unsaved changes to the open session.
+A saved PTX is associated with a versioned JSON snapshot by matching its complete SHA-256. The importer can instead consume the snapshot independently. Capture depends on an authorized running reference host with the required query commands. PTX binary decoding, standalone PTF import and legacy import are unsupported. The hash identifies the saved disk file. It cannot detect simultaneous unsaved changes to the open session.
 
 The optional capture tool stores track, file and clip rows, playlists by track ID, playlist elements by playlist ID, session identifiers and available supplementary data. The original snapshot survives byte-for-byte in Source.ptbridge. Session text can contain plug-in and marker information. Incomplete supplementary queries are reported. Main audio playlists in samples map to mono or interleaved stereo WAVs by unique local basename. Conflicting original paths for one basename stop bridge and AAF import. The selected audio folder must contain the correct sources. An equal-length substitute can pass the initial format checks. Supplied directories and URLs inside the transfer do not direct filesystem access.
 
