@@ -6,6 +6,7 @@ use super::{
     desk::level,
     document, lanes,
     mixer::{Feed, Mixer, Strip},
+    names,
     tree::{Document, Node},
 };
 use brotools_engine::{Clip, Pan, Result, Session, Track};
@@ -233,6 +234,7 @@ pub(super) fn rewrite(
     if let Ok(Some(mixer)) = &doc.mixer {
         faders(&mut tree, mixer, homes, clock, before, &tracks)?;
     }
+    names::rename(&mut tree, doc, homes, before, &tracks)?;
     clips::relay(&mut tree, doc, lanes, clock, before, &tracks)?;
     tree.write()
 }
@@ -341,6 +343,37 @@ pub(super) fn lines(lost: &[Lost], undone: &[Lost]) -> Vec<String> {
         false => l.to_string(),
     };
     lost.iter().map(line).collect()
+}
+
+/// The extra track with the inserts of a master fader is named after it, so
+/// it follows when the master gets a new name.
+pub(super) fn follow(now: &mut Session, before: &Session) {
+    let mut names = Vec::new();
+    for rack in &before.tracks {
+        let Some(place) = rack.origin.filter(|o| o % 4 == Origin::Rack as u64) else {
+            continue;
+        };
+        let master = origin(Origin::Strip, (place / 4) as usize);
+        let (Some(old), Some(new)) = (find(&before.tracks, master), find(&now.tracks, master))
+        else {
+            continue;
+        };
+        if old.name != new.name && rack.name == format!("{} inserts", old.name) {
+            names.push((rack.name.clone(), format!("{} inserts", new.name)));
+        }
+    }
+    for (from, to) in names {
+        if now.tracks.iter().any(|t| t.name == to) {
+            continue;
+        }
+        for track in &mut now.tracks {
+            let sends = track.routing.sends.iter_mut().map(|s| &mut s.bus);
+            let keys = track.inserts.iter_mut().filter_map(|i| i.key.as_mut());
+            let output = track.routing.output.iter_mut();
+            let all = output.chain(sends).chain(keys).chain([&mut track.name]);
+            all.filter(|n| **n == from).for_each(|n| n.clone_from(&to));
+        }
+    }
 }
 
 /// The session with the last saved state wherever an edit cannot be written,
