@@ -18,6 +18,9 @@ const KEEP: Duration = Duration::from_secs(8);
 const LOST_AFTER: Duration = Duration::from_secs(30);
 /// A tablet that speaks again after this long may have lost its picture.
 const QUIET: Duration = Duration::from_secs(10);
+/// UDP loses packets, so a press ends by itself unless it is repeated. A
+/// finger that moves its fader again takes hold of it again.
+const LEASE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, PartialEq, Debug)]
 enum Arg {
@@ -25,6 +28,8 @@ enum Arg {
     Float(f32),
     Text(String),
     Bool(bool),
+    /// Something no control sends.
+    Other,
 }
 impl Arg {
     fn number(&self) -> Option<f32> {
@@ -32,7 +37,7 @@ impl Arg {
             Self::Int(n) => Some(n as f32),
             Self::Float(n) => Some(n).filter(|n| n.is_finite()),
             Self::Bool(on) => Some(on.into()),
-            Self::Text(_) => None,
+            Self::Text(_) | Self::Other => None,
         }
     }
 }
@@ -51,6 +56,9 @@ impl<'a> Reader<'a> {
     fn text(&mut self) -> Option<&'a str> {
         let end = self.0.iter().position(|b| *b == 0)?;
         let padded = self.take((end / 4 + 1) * 4)?;
+        if padded[end..].iter().any(|b| *b != 0) {
+            return None;
+        }
         std::str::from_utf8(&padded[..end]).ok()
     }
 }
@@ -94,15 +102,26 @@ fn read(packet: &[u8], depth: usize, out: &mut Messages) -> Option<()> {
                     let wide = f64::from_be_bytes(r.take(8)?.try_into().ok()?);
                     args.push(Arg::Float(wide as f32));
                 }
-                b'h' | b't' => drop(r.take(8)?),
+                b'h' => {
+                    let wide = i64::from_be_bytes(r.take(8)?.try_into().ok()?);
+                    args.push(Arg::Float(wide as f32));
+                }
+                b't' => {
+                    r.take(8)?;
+                    args.push(Arg::Other);
+                }
                 b'b' => {
                     let size = u32::from_be_bytes(r.word()?) as usize;
                     r.take(size.checked_next_multiple_of(4)?)?;
+                    args.push(Arg::Other);
                 }
-                b'N' | b'I' => {}
+                b'N' | b'I' => args.push(Arg::Other),
                 _ => return None,
             }
         }
+    }
+    if !r.0.is_empty() {
+        return None;
     }
     out.push((address.into(), args));
     Some(())
@@ -124,6 +143,7 @@ fn encode(address: &str, args: &[Arg]) -> Vec<u8> {
         Arg::Text(_) => 's',
         Arg::Bool(true) => 'T',
         Arg::Bool(false) => 'F',
+        Arg::Other => 'N',
     };
     let tags: String = args.iter().map(tag).collect();
     text(&mut out, &format!(",{tags}"));
@@ -132,7 +152,7 @@ fn encode(address: &str, args: &[Arg]) -> Vec<u8> {
             Arg::Int(n) => out.extend(n.to_be_bytes()),
             Arg::Float(n) => out.extend(n.to_be_bytes()),
             Arg::Text(t) => text(&mut out, t),
-            Arg::Bool(_) => {}
+            Arg::Bool(_) | Arg::Other => {}
         }
     }
     let size = (out.len() - 4) as u32;
@@ -152,6 +172,10 @@ pub struct Map {
     pub states: bool,
     /// The mute address is on while the channel can be heard.
     pub mute_inverted: bool,
+    /// Added to the address of a button for its light, so that a device that
+    /// repeats what it hears presses nothing. Without it lights stay dark.
+    /// Mixer states use their own address.
+    pub lights: String,
     pub fader: String,
     pub touch: String,
     pub pan: String,
@@ -250,7 +274,20 @@ pub(crate) fn check(map: &Map, strips: usize) -> Result<(), String> {
     if map.buttons.len() > 256 || map.keepalive.len() > 8 || map.message.len() > 2 {
         return Err("too many OSC addresses".into());
     }
-    actions(map, strips).map(drop)
+    let actions = actions(map, strips)?;
+    if !map.lights.is_empty() {
+        let keys = map.strips().into_iter();
+        let keys = keys.filter(|(a, act)| matches!(act, Act::Key(_)) && !a.is_empty());
+        let mut all: Vec<_> = map.buttons.keys().cloned().collect();
+        for (address, _) in keys.filter(|_| !map.states) {
+            all.extend((0..strips).map(|i| expand(address, i)));
+        }
+        let light = |address: &String| format!("{address}{}", map.lights);
+        if let Some(bad) = all.iter().map(light).find(|a| actions.contains_key(a)) {
+            return Err(format!("the OSC address {bad} is a light and a control"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct Osc {
@@ -265,6 +302,8 @@ pub(crate) struct Osc {
     heard: Duration,
     /// What the mixer last said. Its first word on a strip is not a change.
     states: HashMap<(usize, StripKey), bool>,
+    /// The release of everything that is down, and when it was last heard of.
+    held: Vec<(Input, Duration)>,
 }
 
 impl Osc {
@@ -282,6 +321,7 @@ impl Osc {
             asked: None,
             heard: Duration::ZERO,
             states: HashMap::new(),
+            held: vec![],
         }
     }
     fn packet(&mut self, packet: &[u8], now: Duration, io: &mut Io) {
@@ -304,10 +344,13 @@ impl Osc {
             io.inputs.push(Input::Assumed);
         }
         for (address, args) in messages {
-            self.act(&address, args.first(), io);
+            // A control has one value. More of them mean something else.
+            if args.len() < 2 {
+                self.act(&address, args.first(), now, io);
+            }
         }
     }
-    fn act(&mut self, address: &str, arg: Option<&Arg>, io: &mut Io) {
+    fn act(&mut self, address: &str, arg: Option<&Arg>, now: Duration, io: &mut Io) {
         let Some(&(act, strip)) = self.actions.get(address) else {
             return;
         };
@@ -319,6 +362,7 @@ impl Osc {
         let down = value.is_none_or(|v| v > 0.);
         let at = value.map(|v| v.clamp(0., 1.));
         let ticks = value.map(|v| v.clamp(-127., 127.).round() as i32);
+        let start = io.inputs.len();
         io.inputs.extend(match act {
             Act::Fader => at.map(|at| Input::Fader(strip, at)),
             Act::Pan => at.map(|at| Input::Knob(strip, at)),
@@ -338,6 +382,22 @@ impl Osc {
         if let (Act::Button(button), None) = (act, value) {
             io.inputs.push(Input::Button(button, false));
         }
+        for input in &io.inputs[start..] {
+            let (end, down) = match *input {
+                Input::Touch(fader, down) => (Input::Touch(fader, false), down),
+                Input::Button(button, down) => (Input::Button(button, false), down),
+                // A move proves that the finger is still there.
+                Input::Fader(fader, _) => {
+                    let end = Input::Touch(fader, false);
+                    (end, self.held.iter().any(|h| h.0 == end))
+                }
+                _ => continue,
+            };
+            self.held.retain(|h| h.0 != end);
+            if down {
+                self.held.push((end, now));
+            }
+        }
     }
 }
 
@@ -350,6 +410,7 @@ impl Codec for Osc {
     fn close(&mut self) {
         self.part.clear();
         self.states.clear();
+        self.held.clear();
         (self.open, self.up, self.asked) = (false, false, None);
     }
     fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io) {
@@ -371,12 +432,18 @@ impl Codec for Osc {
         self.part = rest.to_vec();
     }
     fn tick(&mut self, now: Duration, io: &mut Io) {
+        // A lost packet or a closed tablet must not leave anything down.
+        let over = |h: &(Input, Duration)| now.saturating_sub(h.1) >= LEASE;
+        io.inputs
+            .extend(self.held.iter().filter(|h| over(h)).map(|h| h.0));
+        self.held.retain(|h| !over(h));
         if !self.open || self.map.keepalive.is_empty() {
             return;
         }
         if self.up && now.saturating_sub(self.heard) >= LOST_AFTER {
             self.up = false;
             self.states.clear();
+            self.held.clear();
             io.inputs.push(Input::Down);
         }
         if self.asked.is_none_or(|at| now.saturating_sub(at) >= KEEP) {
@@ -389,18 +456,50 @@ impl Codec for Osc {
     fn ready(&self) -> bool {
         self.up && self.map.write
     }
+    fn feels(&self, _: usize) -> bool {
+        !self.map.touch.is_empty()
+    }
+    fn drives(&self, slot: Slot) -> bool {
+        let address = match slot {
+            Slot::Fader(MASTER) => &self.map.master,
+            Slot::Fader(_) => &self.map.fader,
+            _ => &self.map.pan,
+        };
+        self.map.write && !address.is_empty()
+    }
     fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
+        // A console channel without a track belongs to somebody else. Send it
+        // everything again once it has one.
+        let skip = |i: usize| self.map.states && !face.strips[i].used;
+        for i in (0..face.strips.len()).filter(|i| skip(*i)) {
+            use StripKey::*;
+            let keys = [Select, Solo, Mute, Arm].map(|key| Slot::Key(i, key));
+            let rest = [
+                Slot::Fader,
+                Slot::Ring,
+                Slot::Name,
+                Slot::Value,
+                Slot::Meter,
+            ];
+            for slot in keys.into_iter().chain(rest.map(|slot| slot(i))) {
+                sent.forget(slot);
+            }
+        }
         let mut put = |slot, address: &str, strip: usize, args: &[Arg]| {
             if !address.is_empty() {
                 sent.put(slot, &encode(&expand(address, strip), args), now, out);
             }
         };
         let map = &self.map;
-        let flag = |on: bool| match map.states {
-            true => Arg::Int(on.into()),
-            false => Arg::Float(on.into()),
+        let flag = |on: bool| Arg::Float(on.into());
+        let light = |address: &str| match (address, &*map.lights) {
+            ("", _) | (_, "") => String::new(),
+            (address, lights) => format!("{address}{lights}"),
         };
         for (i, strip) in face.strips.iter().enumerate() {
+            if map.states && !strip.used {
+                continue;
+            }
             if let Some(at) = strip.fader {
                 put(Slot::Fader(i), &map.fader, i, &[Arg::Float(at)]);
             }
@@ -414,10 +513,12 @@ impl Codec for Osc {
                 (StripKey::Arm, &map.arm, strip.arm),
             ];
             for (key, address, on) in keys {
-                let sent = on != (key == StripKey::Mute && map.mute_inverted);
-                put(Slot::Key(i, key), address, i, &[flag(sent)]);
                 if map.states {
+                    let sent = on != (key == StripKey::Mute && map.mute_inverted);
+                    put(Slot::Key(i, key), address, i, &[Arg::Int(sent.into())]);
                     self.states.insert((i, key), on);
+                } else {
+                    put(Slot::Key(i, key), &light(address), i, &[flag(on)]);
                 }
             }
             put(
@@ -440,7 +541,8 @@ impl Codec for Osc {
             put(Slot::Fader(MASTER), &map.master, 0, &[Arg::Float(at)]);
         }
         for (i, (address, button)) in map.buttons.iter().enumerate() {
-            put(Slot::Control(i), address, 0, &[flag((face.lit)(*button))]);
+            let lit = (face.lit)(*button);
+            put(Slot::Control(i), &light(address), 0, &[flag(lit)]);
         }
         put(
             Slot::Counter,
