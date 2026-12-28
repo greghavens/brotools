@@ -9,6 +9,25 @@ use super::{
 };
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+/// Back to the start of a cycle, for steps shorter than one.
+#[inline]
+fn wrap(phase: f64) -> f64 {
+    if phase >= 1. { phase - 1. } else { phase }
+}
+/// Sine of a phase in cycles, up to eight either way. Off by less than 4e-6.
+#[inline]
+fn wave(phase: f64) -> f64 {
+    let x = phase - f64::from((phase + 8.5) as i32 - 8);
+    let x = if x > 0.25 {
+        0.5 - x
+    } else if x < -0.25 {
+        -0.5 - x
+    } else {
+        x
+    } * TAU;
+    let s = x * x;
+    x * (1. - s / 6. * (1. - s / 20. * (1. - s / 42. * (1. - s / 72.))))
+}
 fn hertz(key: f64) -> f64 {
     440. * ((key - 69.) / 12.).exp2()
 }
@@ -156,6 +175,8 @@ struct Voice {
     place: [f64; 2],
     phase: [f64; 4],
     step: [f64; 2],
+    /// Step and depth of the modulating sine.
+    turn: [f64; 2],
     open: f64,
     /// Attack, decay and release per frame.
     rates: [f64; 3],
@@ -184,7 +205,7 @@ impl Voice {
     }
     /// Pitch offset in semitones, modulation wheel and glide per update.
     fn run(&mut self, rate: f64, bend: f64, wheel: f64, glide: f64) -> [f64; 2] {
-        let t = self.tone;
+        let t = &self.tone;
         if self.clock == 0 {
             self.clock = STEP;
             self.key = self.goal + (self.key - self.goal) * glide;
@@ -193,6 +214,10 @@ impl Voice {
             let hz = hertz(self.key + bend + sway);
             let apart = (t.detune / 2_400.).exp2();
             self.step = [hz * apart, hz / apart].map(|hz| (hz / rate).min(0.45));
+            // High notes carry fewer overtones, which would fold back.
+            let step = self.step[0];
+            let index = t.index * (0.25 - step * (1. + t.ratio)).max(0.) * 4. / TAU;
+            self.turn = [(step * t.ratio).fract(), index];
             let hz = hz * (t.cutoff + t.sweep * self.open).exp2();
             self.filter
                 .design(Shape::Low, hz.clamp(20., 18_000.), t.around, 0., rate);
@@ -209,7 +234,7 @@ impl Voice {
         }
         let mut y = 0.;
         for (phase, step) in self.phase.iter_mut().zip(self.step) {
-            *phase = (*phase + step).fract();
+            *phase = wrap(*phase + step);
             if t.mix[0] > 0. {
                 y += saw(*phase, step) * t.mix[0];
             }
@@ -218,12 +243,10 @@ impl Voice {
             }
         }
         if t.mix[2] > 0. {
-            let step = self.step[0];
-            self.phase[2] = (self.phase[2] + step * t.ratio).fract();
-            // High notes carry fewer overtones, which would fold back.
-            let index = t.index * self.open * (0.25 - step * (1. + t.ratio)).max(0.) * 4.;
-            let bent = self.phase[0] + index / TAU * (TAU * self.phase[2]).sin();
-            y += (TAU * bent).sin() * 2. * t.mix[2];
+            let [turn, index] = self.turn;
+            self.phase[2] = wrap(self.phase[2] + turn);
+            let bent = self.phase[0] + index * self.open * wave(self.phase[2]);
+            y += wave(bent) * 2. * t.mix[2];
         }
         let y = self.filter.run(0, y) * self.open * self.level * 0.18;
         self.place.map(|side| y * side)
@@ -930,12 +953,12 @@ impl Process for Organ {
             self.ring = settle(self.ring * self.fade * release);
             for i in 0..WHEELS {
                 let step = self.step[i];
-                self.phase[i] = (self.phase[i] + step).fract();
+                self.phase[i] = wrap(self.phase[i] + step);
                 let now = self.want[i] + (self.now[i] - self.want[i]) * self.speed;
                 self.now[i] = if now < 1e-9 { 0. } else { now };
                 let level = self.now[i] + self.ping[i] * self.ring;
                 if level > 0. && step < 0.45 {
-                    y += (TAU * self.phase[i]).sin() * level;
+                    y += wave(self.phase[i]) * level;
                 }
             }
             *f = f.map(|x| narrow(f64::from(x) + y * self.level));
