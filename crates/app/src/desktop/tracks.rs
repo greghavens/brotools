@@ -420,7 +420,12 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
     };
     let lit = !now.bypass && spec(&now.plugin).is_some();
     let title = Insert::title(now).to_string();
-    let press = field(ui, place, &id, &title, lit).on_hover_text(format!(
+    // All of ours begin alike, which would fill a narrow slot.
+    let short = match place.width() < 50. {
+        true => title.strip_prefix("Bro ").unwrap_or(&title),
+        false => &title,
+    };
+    let press = field(ui, place, &id, short, lit).on_hover_text(format!(
         "{title}\nCtrl-click to bypass · Shift-click for another window"
     ));
     if press.clicked() {
@@ -613,16 +618,19 @@ pub(super) fn numbers(ui: &mut egui::Ui) {
     ui.visuals_mut().widgets.inactive.weak_bg_fill = WELL;
 }
 /// From <100 through 0 to 100>.
+pub(super) fn pan_text(pan: f32) -> String {
+    match (pan * 100.).round() as i32 {
+        0 => "0".into(),
+        n if n < 0 => format!("‹{}", -n),
+        n => format!("{n}›"),
+    }
+}
 pub(super) fn pan_field(value: &mut f32) -> egui::DragValue<'_> {
     egui::DragValue::new(value)
         .speed(0.01)
         .range(-1.0..=1.0)
         .clamp_existing_to_range(false)
-        .custom_formatter(|v, _| match (v * 100.).round() as i32 {
-            0 => "0".into(),
-            n if n < 0 => format!("‹{}", -n),
-            n => format!("{n}›"),
-        })
+        .custom_formatter(|v, _| pan_text(v as f32))
         .custom_parser(|s| {
             let left = s.contains(['‹', '<']);
             let n = s.trim_matches(|c| "‹›<> ".contains(c)).parse::<f64>();
