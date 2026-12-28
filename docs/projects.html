@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Projects and backups · Bro Tools</title>
+  <meta name="description" content="Keep your work safe and portable.">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a class="get" href="https://github.com/greghavens/brotools/releases">Download</a></nav>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <a href="getting-started.html">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="midi.html">MIDI</a>
+      <a href="open.html">Opening sessions</a>
+      <a href="projects.html" aria-current="page">Projects and backups</a>
+      <a href="command-line.html">Command line</a>
+      <a href="build.html">Building from source</a>
+    </nav>
+    <main>
+<h1>Projects and backups</h1>
+<p class="lead">Keep your work safe and portable.</p>
+<h2 id="portable-copies-and-offline-recordings">Portable copies and offline recordings</h2>
+<p>Choose <strong>Media → Collect current project</strong> for a new portable folder with full WAV originals and a snapshot of current edits. <strong>Media → Relink an offline session</strong> works even if the project cannot open. Point it at one directory containing the original WAVs, including renamed files. Recovery requires exact file hashes for missing files. The source remains untouched. Wait for the completion message, then open the new Session.brotools. Media.json records the mapping and can include private paths.</p>
+<pre><code>brotools collect Song.brotools Portable
+brotools relink Portable/Session.brotools RestoredAudio Recovered</code></pre>
+<h2 id="recover-unsaved-edits">Recover unsaved edits</h2>
+<p>The desktop schedules an automatic copy three seconds after the first change in each batch. On restart use <strong>Media → Recover autosave…</strong> and save the recovered document under a new name. Snapshots reference original recordings. They exclude the undo stack, uncommitted dialog edits and in-progress takes. Keep your own media backups. Save or explicit discard retires the active window's copy. Older crash copies stay until you remove them. Find them under Brotools/Recovery in XDG_STATE_HOME (default ~/.local/state), macOS ~/Library/Application Support or Windows LOCALAPPDATA.</p>
+    </main>
+  </div>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
+</body>
+</html>

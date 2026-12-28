@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Command line · Bro Tools</title>
+  <meta name="description" content="Everything here also works without a display.">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a class="get" href="https://github.com/greghavens/brotools/releases">Download</a></nav>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <a href="getting-started.html">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="midi.html">MIDI</a>
+      <a href="open.html">Opening sessions</a>
+      <a href="projects.html">Projects and backups</a>
+      <a href="command-line.html" aria-current="page">Command line</a>
+      <a href="build.html">Building from source</a>
+    </nav>
+    <main>
+<h1>Command line</h1>
+<p class="lead">Everything here also works without a display.</p>
+<h2 id="commands">Commands</h2>
+<pre><code>brotools devices
+brotools inspect-wav drums.wav bass.wav
+brotools import Mix.brotools drums.wav bass.wav
+brotools spot-bwf Field.brotools mic1.wav mic2.wav
+brotools check Mix.brotools
+brotools waveform Mix.brotools Mix.svg
+brotools render Mix.brotools Mix.wav
+brotools play Mix.brotools</code></pre>
+<p>CLI outputs require new filenames. Play accepts an optional output device ID and the lines <code>pause</code>, <code>seek 48000</code>, <code>play</code>, <code>stop</code> and <code>quit</code>.</p>
+    </main>
+  </div>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
+</body>
+</html>

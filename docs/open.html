@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Opening Pro Tools and other sessions · Bro Tools</title>
+  <meta name="description" content="Pick the file and get to work.">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a class="get" href="https://github.com/greghavens/brotools/releases">Download</a></nav>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <a href="getting-started.html">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="midi.html">MIDI</a>
+      <a href="open.html" aria-current="page">Opening sessions</a>
+      <a href="projects.html">Projects and backups</a>
+      <a href="command-line.html">Command line</a>
+      <a href="build.html">Building from source</a>
+    </nav>
+    <main>
+<h1>Opening Pro Tools and other sessions</h1>
+<p class="lead">Pick the file and get to work.</p>
+<h2 id="open-a-session">Open a session</h2>
+<p>Choose <strong>Open</strong> and pick the file, or drop it on the window. Bro Tools converts it as needed. The original is never changed.</p>
+<h2 id="pro-tools-sessions">Pro Tools sessions</h2>
+<p>Pick the .ptx file. Bro Tools finds the recordings beside it or in its <code>Audio Files</code> folder, and asks you for the folder if they are somewhere else. The session opens against those recordings. Nothing is written until you save, and <strong>Save</strong> then creates a Bro Tools project next to the original. If some edits could not come across, a list appears. <strong>Media → What was left out</strong> shows it again.</p>
+<p>Audio clips, stereo pairs, fades, clip mutes, MIDI notes, tempo and markers come across. Levels, pan, automation, sends, inserts, plug-in settings and alternate playlists do not yet. Keep the original session, and compare against a bounce before relying on the result. Tested with sessions saved between 2022 and 2026. PTF and other older formats need one of the exports below.</p>
+<h2 id="aaf-session-text-and-aiff">AAF, session text and AIFF</h2>
+<p>These formats hold audio that has to be unpacked or converted, so Bro Tools creates a new folder next to the file, named after it, and opens the project inside. Import.json in that folder lists anything left out. Session text and snapshots without audio hashes always ask for the audio folder, because a file name alone cannot prove it is the right recording.</p>
+<ul>
+  <li><strong>AAF.</strong> Choose <strong>File → Export → Selected Tracks as OMF/AAF</strong> in the other application. Export one audio composition with embedded audio or linked WAV files at the same sample rate.</li>
+  <li><strong>Session text.</strong> Choose <strong>File → Export → Session Info as Text</strong> with English UTF-8, sample positions, track EDLs and the clip list. Supply matching WAVs. Whole-file durations are required unless the table includes an explicit source offset in samples.</li>
+  <li><strong>AIFF and AIFF-C.</strong> The recording opens at frame zero with any valid sample markers.</li>
+  <li><strong>MIDI.</strong> A .mid file opens as instrument tracks.</li>
+</ul>
+<p>If trims or channel mapping cannot be supplied, export stems from a common start and import those as audio instead.</p>
+<h2 id="host-snapshots">Host snapshots</h2>
+<p>A snapshot captured on a licensed Mac or Windows host can carry alternate playlists. Install the optional capture dependencies in an isolated Python 3.12 or newer environment, open the saved PTX in the source workstation, stop editing and run the capture tool.</p>
+<pre><code>python -m pip install --only-binary=:all: --no-deps py-ptsl==602.0.1 grpcio==1.76.0 protobuf==7.37.1 typing-extensions==4.16.0
+python tools/capture_session.py --saved Song.ptx --audio-folder &quot;Audio Files&quot;</code></pre>
+<p>Open the resulting Song.ptbridge. Alternate playlists open as muted take lanes. If they cannot be resolved, Bro Tools asks before opening the main playlists alone. With <code>--audio-folder</code> the snapshot also records a SHA-256 for each listed WAV or BWF, and a recording that differs is refused. Snapshots are private and may contain personal paths, track names and other session data. The capture protocol has offline fixture coverage only.</p>
+<p>For session transfer, pass <code>--saved</code> only after saving the open session and leave it idle until capture finishes. The tool compares two reads of the audio timeline. Existing unsaved changes can still differ from the PTX on disk. Check the import report before using the result. Distinct source paths sharing a WAV filename require an unambiguous export.</p>
+    </main>
+  </div>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
+</body>
+</html>

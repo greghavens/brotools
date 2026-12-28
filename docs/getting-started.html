@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Getting started · Bro Tools</title>
+  <meta name="description" content="Find your way around.">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a class="get" href="https://github.com/greghavens/brotools/releases">Download</a></nav>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <a href="getting-started.html" aria-current="page">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="midi.html">MIDI</a>
+      <a href="open.html">Opening sessions</a>
+      <a href="projects.html">Projects and backups</a>
+      <a href="command-line.html">Command line</a>
+      <a href="build.html">Building from source</a>
+    </nav>
+    <main>
+<h1>Getting started</h1>
+<p class="lead">Find your way around.</p>
+<h2 id="basics">Basics</h2>
+<ul>
+  <li>Choose <strong>Media → Inspect WAV / BWF</strong> for a read-only check of rates, channels, encoding, lengths and embedded time references. Import the whole selection at zero or place every file at its BWF start if all timestamps are usable. Separate mixed rates before import. Files are checked again at import.</li>
+  <li>Drop WAV files onto the window or choose <strong>Import WAV</strong> to align tracks at zero. <strong>Spot BWF</strong> uses embedded sample positions and can produce long leading silence.</li>
+  <li>Click to seek, press Space to play or pause and Home to rewind. Drag clips to move them. Press B inside a selected clip to split, Delete to remove, or double-click for precise placement, offset, length, gain and fades.</li>
+  <li>Mix with track gain, balance, mute and monitor solo. Solo affects monitoring only. Bounce exports the full unmuted mix. Reduce monitor volume before auditioning overlapping unity-gain tracks.</li>
+  <li>Save with Ctrl/Cmd+S. Add Shift for Save As. Ctrl/Cmd+Z undoes and Ctrl/Cmd+Shift+Z redoes. Save As resets edit history. A saved revision keeps the previous JSON in the same directory.</li>
+  <li>Open trusted media only. Keep source files unchanged while the project is open. Detected changes can block playback and saves. Use <strong>Recovery copy</strong> before reopening if audio goes offline or changes. This writes your edits to a new .brotools file without copying or validating audio. It leaves the open session and its unsaved status intact. Restore and verify the original media before playback. Full files are decoded to memory. Import, waveform preparation, saves and bounce currently run on the control thread and can stall interaction.</li>
+</ul>
+    </main>
+  </div>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
+</body>
+</html>

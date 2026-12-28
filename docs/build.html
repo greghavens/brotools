@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Building from source · Bro Tools</title>
+  <meta name="description" content="Only needed for development.">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
+    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a class="get" href="https://github.com/greghavens/brotools/releases">Download</a></nav>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <a href="getting-started.html">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="midi.html">MIDI</a>
+      <a href="open.html">Opening sessions</a>
+      <a href="projects.html">Projects and backups</a>
+      <a href="command-line.html">Command line</a>
+      <a href="build.html" aria-current="page">Building from source</a>
+    </nav>
+    <main>
+<h1>Building from source</h1>
+<p class="lead">Only needed for development.</p>
+<h2 id="get-the-source">Get the source</h2>
+<pre><code>git clone https://github.com/greghavens/brotools.git
+cd brotools</code></pre>
+<h2 id="build-and-run">Build and run</h2>
+<p>Use Rust 1.94 or newer, Cargo and a native linker. On Linux install the distribution's ALSA development files and pkg-config. A working OpenGL display and a desktop portal for file selection are required on Linux.</p>
+<pre><code>cargo build --release --locked
+cargo run --release --locked</code></pre>
+<p>The native executable is <code>target/release/brotools</code> or <code>target\release\brotools.exe</code> on Windows.</p>
+<h2 id="mac-app">Mac app</h2>
+<p>Run <code>packaging/macos/bundle.sh</code> on a Mac to produce <code>Bro Tools.app</code>.</p>
+    </main>
+  </div>
+  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
+</body>
+</html>
