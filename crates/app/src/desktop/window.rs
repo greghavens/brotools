@@ -45,16 +45,28 @@ pub(super) fn show(
                 None
             } else if i.key_pressed(egui::Key::Space) {
                 Some(Action::Play)
-            } else if i.modifiers.command && i.key_pressed(egui::Key::Z) {
-                Some(Action::Undo(i.modifiers.shift))
             } else {
-                None
+                let undo = struck(i, egui::Key::Z).filter(|m| m.command);
+                undo.map(|held| Action::Undo(held.shift))
             };
             (!i.viewport().close_requested(), key)
         })
     })
 }
 
+/// What was held as this key went down. A quick hand has let go of everything
+/// by the time the frame is drawn, so the frame's own state would mislead.
+pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modifiers> {
+    i.events.iter().find_map(|event| match event {
+        egui::Event::Key {
+            key: this,
+            pressed: true,
+            modifiers,
+            ..
+        } if *this == key => Some(*modifiers),
+        _ => None,
+    })
+}
 /// The choices of a pop-up, which scroll where the window is low.
 pub(super) fn choices(press: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
     let room = press.ctx.content_rect().height();
