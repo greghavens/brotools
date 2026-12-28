@@ -9,11 +9,14 @@ type Frame = [f32; 2];
 const RATE: u32 = 48_000;
 
 fn wav(path: &Path, samples: impl Iterator<Item = f32>) -> Result<()> {
+    wav_at(path, RATE, samples)
+}
+fn wav_at(path: &Path, rate: u32, samples: impl Iterator<Item = f32>) -> Result<()> {
     let mut w = hound::WavWriter::create(
         path,
         hound::WavSpec {
             channels: 1,
-            sample_rate: RATE,
+            sample_rate: rate,
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
         },
@@ -842,5 +845,105 @@ fn alignment_memory_is_checked_before_use() -> Result<()> {
     doc.tracks = chain;
     let error = doc.prepare(&path).err().unwrap().to_string();
     assert!(error.contains("memory"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn delay_and_alignment_memory_share_one_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 100))])?;
+    let dry = doc.tracks[0].clone();
+    doc.sample_rate = 48_000;
+    let mut tracks = (0..80)
+        .map(|n| {
+            let mut t = brotools_engine::Track::auxiliary(format!("R{n}"));
+            t.inserts = vec![late(); 10];
+            t.routing.output = (n < 79).then(|| format!("R{}", n + 1));
+            t
+        })
+        .collect::<Vec<_>>();
+    tracks.extend((0..1540).map(|n| {
+        let mut t = dry.clone();
+        t.name = format!("D{n}");
+        if n < 40 {
+            t.inserts = vec![Insert::new("moddelay"); 10];
+        }
+        t
+    }));
+    doc.tracks = tracks;
+    let error = doc.prepare(&path).err().unwrap().to_string();
+    assert!(error.contains("memory"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn high_cutoffs_ring_out_too() -> Result<()> {
+    for rate in [8_000u32, 44_100, 48_000] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mix.json");
+        let source = dir.path().join("T.wav");
+        wav_at(&source, rate, click(99, 100).into_iter())?;
+        let mut doc = Session::stems(&path, &[source])?;
+        for cutoff in [1_000., 15_000., 21_900.] {
+            let set = [("l_mix", 100.), ("l_lpf", cutoff), ("l_delay", 0.)];
+            doc.tracks[0].inserts = vec![with("moddelay", &set)];
+            doc.minimum_frames = None;
+            let file = dir.path().join(format!("{cutoff}.wav"));
+            doc.prepare(&path)?.bounce(&file)?;
+            let short = read(&file)?.len();
+            doc.minimum_frames = Some(20_000);
+            let long = play(&doc, &path, 20_000, 512)?;
+            let sum = |out: &[Frame]| out.iter().map(|f| f[0].abs()).sum::<f32>();
+            let lost = sum(&long[short..]) / sum(&long);
+            assert!(lost < 0.02, "{rate} Hz, {cutoff}: {lost}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn strip_overflow_does_not_reach_later_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", vec![0.5; 200])])?;
+    let mut hot = doc.tracks[0].clips[0].clone();
+    (hot.start, hot.offset, hot.frames, hot.gain) = (3, 3, 1, 2e38);
+    let mut rest = doc.tracks[0].clips[0].clone();
+    (rest.start, rest.offset, rest.frames) = (4, 4, 196);
+    doc.tracks[0].clips[0].frames = 3;
+    doc.tracks[0].clips.extend([hot, rest]);
+    let mut strip = Insert::new("strip");
+    let spec = brotools_engine::plugins::spec("strip").unwrap();
+    for p in spec.params {
+        if p.id.contains("trim") {
+            strip.set(p, p.max);
+        } else if p.id.ends_with("hpf_on") || p.id.ends_with("hp_on") || p.id == "eq_on" {
+            strip.set(p, 1.);
+        }
+    }
+    doc.tracks[0].inserts = vec![strip];
+    let whole = play(&doc, &path, 200, 200)?;
+    assert!(whole.iter().flatten().all(|x| x.is_finite()));
+    assert_eq!(whole, play(&doc, &path, 200, 1)?);
+    Ok(())
+}
+
+#[test]
+fn bypassed_listeners_add_no_tail() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = vec![("Kick", click(0, 50)), ("Bass", vec![0.; 50])];
+    let (path, mut doc) = session(dir.path(), files)?;
+    let echo = with("moddelay", &[("l_delay", 100.), ("l_mix", 100.)]);
+    doc.tracks[0].inserts = vec![echo.clone()];
+    let mut comp = with("comp", &[("key_listen", 1.)]);
+    comp.key = Some("Kick".into());
+    comp.bypass = true;
+    doc.tracks[1].inserts = vec![comp, echo];
+    let file = dir.path().join("bypassed.wav");
+    doc.prepare(&path)?.bounce(&file)?;
+    let bypassed = read(&file)?.len();
+    doc.tracks[1].inserts[0].params.clear();
+    let file = dir.path().join("deaf.wav");
+    doc.prepare(&path)?.bounce(&file)?;
+    assert_eq!(bypassed, read(&file)?.len());
     Ok(())
 }
