@@ -339,7 +339,7 @@ impl Roll {
                 p.vline(
                     x(i * beat),
                     r.y_range(),
-                    Stroke::new(1., C::from_gray(if i % 4 == 0 { 95 } else { 58 })),
+                    Stroke::new(1_f32, C::from_gray(if i % 4 == 0 { 95 } else { 58 })),
                 );
             }
             let click = res
@@ -387,7 +387,7 @@ impl Roll {
                         vec2((px * self.edit.length as f32).max(3.), row - 1.),
                     ),
                     2.,
-                    Stroke::new(1.5, ACCENT),
+                    Stroke::new(1.5_f32, ACCENT),
                     egui::StrokeKind::Inside,
                 );
             }
