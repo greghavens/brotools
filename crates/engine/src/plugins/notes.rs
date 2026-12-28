@@ -1,10 +1,15 @@
 //! Effects on notes, applied while a session is prepared for playback.
 use super::{Insert, Role, spec};
-use crate::midi::Note;
+use crate::{Result, midi::Note};
 
 /// Notes as the instrument of a track receives them. `scales` holds the scale
-/// in force from each frame on.
-pub fn perform(inserts: &[Insert], notes: &[Note], scales: &[(u64, u16)]) -> Vec<Note> {
+/// in force from each frame on, `room` how many notes a session may still gain.
+pub fn perform(
+    inserts: &[Insert],
+    notes: &[Note],
+    scales: &[(u64, u16)],
+    room: &mut usize,
+) -> Result<Vec<Note>> {
     let mut notes = notes.to_vec();
     for (place, insert) in inserts.iter().enumerate() {
         if insert.plays() {
@@ -17,16 +22,23 @@ pub fn perform(inserts: &[Insert], notes: &[Note], scales: &[(u64, u16)]) -> Vec
         let v = insert.values(spec);
         let chance = |n: usize, voice: usize| chance(place, n, voice);
         let list = std::mem::take(&mut notes);
+        let before = list.len();
         for (n, note) in list.into_iter().enumerate() {
             match spec.id {
                 "notestack" => notes.extend(stack(&v, &note, |voice| chance(n, voice))),
                 "pitchcontrol" => notes.extend(pitch(&v, note, scales)),
                 _ => notes.push(velocity(&v, note, chance(n, 0))),
             }
+            if notes.len() > before + *room {
+                return Err("note effects make too many notes".into());
+            }
         }
+        *room -= notes.len().saturating_sub(before);
     }
-    notes
+    Ok(notes)
 }
+/// Notes the effects of one session may add.
+pub const ROOM: usize = 1 << 20;
 /// An even spread between zero and one, the same in every pass.
 fn chance(place: usize, note: usize, voice: usize) -> f32 {
     let mut x = (place as u64) << 56 ^ (voice as u64) << 48 ^ note as u64;
