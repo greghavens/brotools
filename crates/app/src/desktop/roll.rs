@@ -523,7 +523,9 @@ pub(super) fn trimmed(note: NoteEdit, end: bool, by: i64) -> NoteEdit {
         return NoteEdit { length, ..note };
     }
     let last = note.tick + note.length;
-    let tick = note.tick.saturating_add_signed(by).min(last - 1);
+    let tick = note.tick.saturating_add_signed(by);
+    // A note without length stays one, which the engine refuses in words.
+    let tick = tick.min(last.saturating_sub(1).max(note.tick));
     NoteEdit {
         tick,
         length: last - tick,
@@ -537,6 +539,22 @@ pub(super) fn louder(note: NoteEdit, by: i32) -> NoteEdit {
 pub(super) fn events(doc: &Session, track: usize) -> &[Event] {
     let midi = doc.tracks.get(track).and_then(|t| t.midi.as_ref());
     midi.map_or(&[], |m| &m.events)
+}
+/// Notes of these tracks that begin in a range.
+pub(super) fn begun(
+    doc: &Session,
+    score: &Score,
+    tracks: &[usize],
+    range: &Range<u64>,
+) -> BTreeSet<Id> {
+    let mut all = BTreeSet::new();
+    for &t in tracks {
+        let events = events(doc, t);
+        let notes = score.notes.get(t).into_iter().flatten();
+        let inside = notes.filter(|n| range.contains(&events[n.on].tick));
+        all.extend(inside.map(|n| (t, n.on)));
+    }
+    all
 }
 /// A note as it can be written back. Notes without an end cannot be.
 pub(super) fn read(doc: &Session, score: &Score, (track, on): Id) -> Option<NoteEdit> {
@@ -604,6 +622,8 @@ struct Drag {
     held: Option<Id>,
     /// Chosen before the drag began, when it adds to that.
     before: BTreeSet<Id>,
+    /// The time chosen before, or the time those notes begin in.
+    since: Option<Range<u64>>,
 }
 
 /// What the mouse asked for.
@@ -655,6 +675,17 @@ impl Hand {
             }
         }
         self.chosen = chosen;
+    }
+    /// Chosen time stands for every note that begins in it, whatever happened
+    /// to those tracks since. Commands never see one without the other.
+    pub fn fill(&mut self, doc: &Session, score: &Score, tracks: &[usize]) {
+        let Some(span) = self.span.clone() else {
+            return;
+        };
+        let found = begun(doc, score, tracks, &span);
+        if found != self.chosen {
+            self.choose(doc, found);
+        }
     }
     pub fn let_go(&mut self) {
         *self = Self::default();
@@ -733,11 +764,18 @@ impl Hand {
                     true => self.chosen.clone(),
                     false => Default::default(),
                 };
+                let starts = before
+                    .iter()
+                    .filter_map(|id| Some(pane.events(id.0).get(id.1)?.tick));
+                let first = starts.clone().min();
+                let noted = first.zip(starts.max()).map(|(a, b)| a..b + 1);
+                let since = self.span.clone().filter(|_| m.shift).or(noted);
                 self.drag = Some(Drag {
                     aim,
                     from,
                     held,
                     before,
+                    since,
                 });
             }
         }
@@ -836,9 +874,15 @@ impl Hand {
                 }
             }
             Aim::Span | Aim::Notes => {
-                let range = reach();
+                let mut range = reach();
+                if let Some(since) = drag.since.as_ref().filter(|_| drag.aim == Aim::Span) {
+                    // Chosen time has no holes, so it grows from what was there.
+                    range = range.start.min(since.start)..range.end.max(since.end);
+                }
                 let mut found = pane.begun(&range);
-                found.extend(&drag.before);
+                if drag.aim == Aim::Notes {
+                    found.extend(&drag.before);
+                }
                 self.choose(pane.doc, found);
                 self.span = (drag.aim == Aim::Span && !range.is_empty()).then(|| range.clone());
                 if stopped {
@@ -954,6 +998,22 @@ mod tests {
         assert_eq!(bars.read("2"), Some(1_440));
         assert_eq!(bars.read("0|1|0"), None);
         assert_eq!(bars.read("1|x"), None);
+    }
+    #[test]
+    fn notes_without_length_trim_without_a_crash() {
+        let note = |tick, length| NoteEdit {
+            channel: 0,
+            key: 60,
+            velocity: 90,
+            tick,
+            length,
+        };
+        for by in [-10, 0, 10] {
+            assert_eq!(trimmed(note(0, 0), false, by), note(0, 0));
+        }
+        assert_eq!(trimmed(note(5, 0), false, -2), note(3, 2));
+        assert_eq!(trimmed(note(5, 0), false, 9), note(5, 0));
+        assert_eq!(trimmed(note(5, 4), false, 9), note(8, 1));
     }
     #[test]
     fn strokes_have_their_shapes() {
