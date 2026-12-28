@@ -1,66 +1,193 @@
-# Tag v* to build packages into a draft release. Publishing stays manual.
+# Push a tag such as v1.2.3 to publish a release holding the three packages.
+# Run it by hand to build the same packages without publishing. They stay on the
+# run's page as artifacts.
 name: Release packages
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: release-${{ github.ref }}
+defaults:
+  run:
+    shell: bash
+env:
+  # The one place to choose cargo features for the Windows package. Set it to
+  # "asio" to include ASIO, and add the SDK step where the windows job says so.
+  WINDOWS_FEATURES: ""
 jobs:
-  package:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      rust: ${{ steps.version.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match the tag to the version in Cargo.toml
+        id: version
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          version=$(scripts/version.sh ${TAG:+"$TAG"})
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "rust=$(cat packaging/rust-version)" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: version
     strategy:
       matrix:
-        include:
-          - {os: ubuntu-24.04, name: linux-x86_64}
-          - {os: windows-2025, name: windows-x86_64}
-          - {os: macos-15, name: macos-arm64}
-          - {os: macos-15-intel, name: macos-x86_64}
+        os: [ubuntu-24.04, windows-2025, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 60
     env:
-      PACKAGE: brotools-${{ matrix.name }}
+      RUSTUP_TOOLCHAIN: ${{ needs.version.outputs.rust }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - run: rustup update stable
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c rustfmt -c clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked
-      - run: mkdir "$PACKAGE" && cp LICENSE "$PACKAGE/"
-      - run: scripts/notices.sh "$PACKAGE/Third-party licenses.txt"
-      - if: runner.os == 'Linux'
-        run: |
-          cp target/release/brotools packaging/linux/install.sh packaging/linux/brotools.desktop "$PACKAGE/"
-          cp assets/brand/brotools-256.png "$PACKAGE/brotools.png"
-          tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
-      - if: runner.os == 'Windows'
-        run: |
-          cp target/release/brotools.exe "$PACKAGE/"
-          cp target/release/studio.exe "$PACKAGE/Bro Tools.exe"
-          7z a "$PACKAGE.zip" "$PACKAGE"
-      - if: runner.os == 'macOS'
-        run: |
-          packaging/macos/bundle.sh
-          cp -R "target/release/Bro Tools.app" "$PACKAGE/"
-          ditto -c -k --keepParent "$PACKAGE" "$PACKAGE.zip"
-      - uses: actions/upload-artifact@v4
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: ${{ matrix.name }}
-          path: brotools-${{ matrix.name }}.*
+          persist-credentials: false
+      - run: packaging/linux/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/dist/Bro-Tools-${{ env.VERSION }}-Linux.AppImage
+          archive: false
           if-no-files-found: error
-  draft:
-    needs: package
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xauth xdotool libgl1-mesa-dri
+      - name: Smoke test on this system, with its window
+        run: packaging/linux/smoke.sh "target/dist/Bro-Tools-$VERSION-Linux.AppImage" "$VERSION" window
+      - name: Smoke test on the oldest system, with nothing installed
+        run: |
+          image=$(sed -n 's/^FROM //p' packaging/linux/Containerfile)
+          podman run --rm --security-opt label=disable -v "$PWD:/src:ro" -e APPIMAGE_EXTRACT_AND_RUN=1 "$image" \
+            sh -c 'cp "$1" /tmp/app && /src/packaging/linux/smoke.sh /tmp/app "$2"' \
+            smoke "/src/target/dist/Bro-Tools-$VERSION-Linux.AppImage" "$VERSION"
+
+  macos:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      RUSTUP_TOOLCHAIN: ${{ needs.version.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: >-
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          -t aarch64-apple-darwin -t x86_64-apple-darwin
+      - name: Build the DMG, signed and notarized when the secrets exist
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: packaging/macos/dmg.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/dist/Bro-Tools-${{ env.VERSION }}-macOS.dmg
+          archive: false
+          if-no-files-found: error
+
+  macos-smoke:
+    needs: [version, macos]
+    strategy:
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Bro-Tools-${{ env.VERSION }}-macOS.dmg
+          path: package
+      - run: packaging/macos/smoke.sh "package/Bro-Tools-$VERSION-macOS.dmg" "$VERSION"
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      RUSTUP_TOOLCHAIN: ${{ needs.version.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -t x86_64-pc-windows-msvc
+      # ASIO: fetch the SDK here, outside the repository, when WINDOWS_FEATURES has asio.
+      - name: Install Inno Setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download is-6_7_4 -R jrsoftware/issrc -p innosetup-6.7.4.exe
+          echo "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c *innosetup-6.7.4.exe" | sha256sum -c
+          MSYS2_ARG_CONV_EXCL='*' ./innosetup-6.7.4.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=$RUNNER_TEMP\\inno"
+          echo "ISCC=$RUNNER_TEMP\\inno\\ISCC.exe" >> "$GITHUB_ENV"
+      - name: Build the installer, signed when the secrets exist
+        env:
+          FEATURES: ${{ env.WINDOWS_FEATURES }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: packaging/windows/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/dist/Bro-Tools-${{ env.VERSION }}-Windows-Setup.exe
+          archive: false
+          if-no-files-found: error
+      - name: Smoke test install, upgrade and uninstall
+        shell: pwsh
+        run: packaging/windows/smoke.ps1 "target/dist/Bro-Tools-$env:VERSION-Windows-Setup.exe" $env:VERSION
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [version, check, linux, macos, macos-smoke, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write
-    runs-on: ubuntu-24.04
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: package
           merge-multiple: true
-      - run: sha256sum brotools-* > SHA256SUMS
-      - run: gh release create "$TAG" --draft --verify-tag --title "Bro Tools $TAG" brotools-* SHA256SUMS
+      - name: Publish the release with its three files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/publish-release.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" package
