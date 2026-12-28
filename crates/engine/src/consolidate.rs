@@ -1,9 +1,6 @@
 //! Prints what the clips of a range play into one new file per track.
 use super::*;
-use std::{
-    collections::{BTreeSet, HashSet},
-    ops::Range,
-};
+use std::{collections::BTreeSet, ops::Range};
 
 impl Session {
     /// Replace everything in this range by one clip per track, blank space
@@ -17,7 +14,7 @@ impl Session {
         pool: &mut MediaPool,
         tracks: &BTreeSet<usize>,
         range: Range<u64>,
-        reserved: &HashSet<PathBuf>,
+        reserved: &Reserved,
     ) -> Result<Vec<PathBuf>> {
         if range.is_empty() {
             return Err("select a range first".into());
@@ -94,7 +91,7 @@ impl Session {
         root: &Path,
         range: Range<u64>,
         stereo: bool,
-        reserved: &HashSet<PathBuf>,
+        reserved: &Reserved,
     ) -> Result<PathBuf> {
         let channels = if stereo { 2 } else { 1 };
         if range.end - range.start > (u64::from(u32::MAX) - 128) / (4 * u64::from(channels)) {
