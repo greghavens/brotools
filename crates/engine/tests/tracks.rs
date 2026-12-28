@@ -1147,3 +1147,192 @@ fn copies_keep_the_sound_files_of_their_plug_ins() -> Result<()> {
     assert!(fresh.is_err());
     Ok(())
 }
+fn insert(plugin: &str) -> brotools_engine::plugins::Insert {
+    brotools_engine::plugins::Insert {
+        plugin: plugin.into(),
+        bypass: false,
+        params: Default::default(),
+        key: None,
+        compatibility: None,
+        original_state: None,
+        impulse: None,
+    }
+}
+fn sound(file: &str, hash: Option<String>) -> brotools_engine::plugins::Insert {
+    let mut out = insert("space");
+    out.impulse = Some(brotools_engine::plugins::Impulse {
+        media: file.into(),
+        sha256: hash,
+    });
+    out
+}
+/// A MIDI track with chords of this many notes and these conductor events.
+fn chords(name: &str, notes: u8, signs: &[(u8, &[u8])]) -> Track {
+    let mut out = track(name, vec![]);
+    let event = |tick, status, meta, data: &[u8]| midi::Event {
+        tick,
+        status,
+        meta,
+        data: data.to_vec(),
+    };
+    let signs = signs.iter().map(|(m, d)| event(0, 0xff, Some(*m), d));
+    let mut events = signs.collect::<Vec<_>>();
+    for (tick, status) in [(0, 0x90), (480, 0x80)] {
+        for n in 0..notes {
+            let channel = n / 100;
+            events.push(event(tick, status | channel, None, &[n % 100 + 10, 64]));
+        }
+    }
+    events.push(event(480, 0xff, Some(0x2f), &[]));
+    let mut score = midi::MidiTrack::empty(480, name);
+    score.events = std::sync::Arc::new(events);
+    out.midi = Some(score);
+    out
+}
+#[test]
+fn files_stay_verified_after_the_track_that_knew_them() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let file = b.path.with_file_name("K.wav");
+    let hash = brotools_engine::file_sha256(&file)?;
+    b.doc.tracks[1].inserts = vec![sound("K.wav", Some(hash.clone()))];
+    b.doc.delete_tracks(&set([1]), false)?;
+    assert_eq!(b.doc.tracks[0].clips[0].sha256, Some(hash));
+    write(&file, 48_000, 1, |_, _| 0.5)?;
+    assert!(b.doc.compile(&b.path, &mut MediaPool::default()).is_err());
+    Ok(())
+}
+#[test]
+fn inactive_tracks_keep_their_time_and_make_no_voices() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.minimum_frames = None;
+    // A group that ends in silence, on a file that is gone since.
+    b.doc.group_clips(&set([0]), 0..480_000, Some("Long"))?;
+    let end = b.doc.audition(&b.path, &mut b.pool)?.end();
+    assert_eq!(end, 480_000);
+    b.doc.set_active(&set([0]), false)?;
+    b.doc.tracks[0].clips[0].media = "gone.wav".into();
+    assert_eq!(b.doc.audition(&b.path, &mut b.pool)?.end(), end);
+
+    b.doc.tracks.push(chords("Keys", 4, &[]));
+    let keys = b.doc.tracks.len() - 1;
+    b.doc.set_active(&set([keys]), false)?;
+    let mut player = b.doc.metered(&b.path, &mut b.pool)?;
+    let mut out = vec![[0.; 2]; 4_000];
+    player.play();
+    player.render(&mut out);
+    let quiet = render(&b.doc, &b.path, &mut b.pool)?;
+    assert_eq!(out, quiet[..4_000]);
+    assert_eq!(player.mixer().take_peaks(keys), [[0.; 2]; 2]);
+    Ok(())
+}
+#[test]
+fn commands_refuse_more_than_can_play() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.tracks[0].inserts = vec![sound("K.wav", None)];
+    let many = Duplicate {
+        copies: 64,
+        ..Default::default()
+    };
+    let before = b.doc.clone();
+    assert!(b.doc.duplicate_tracks(&set([0]), &many).is_err());
+    assert_eq!(b.doc, before);
+
+    let mut few = chords("Few", 1, &[]);
+    few.inserts = vec![insert("notestack")];
+    let mut crowd = chords("Crowd", 250, &[]);
+    crowd.inserts = few.inserts.clone();
+    b.doc.tracks.extend([few, crowd]);
+    let mut group = Group::new(1, "Keys");
+    group.attributes = Some(BTreeSet::from([Attribute::Plugin(0), Attribute::Bypass(0)]));
+    b.doc.put_group(group, &set([5, 6]), None, false)?;
+    let mut error = None;
+    for n in 1..=8 {
+        let before = b.doc.clone();
+        if let Err(e) = b.doc.set_param(5, 0, &format!("note_{n}"), 1.) {
+            assert_eq!(b.doc, before);
+            error = Some(e.to_string());
+            break;
+        }
+        b.doc.compile(&b.path, &mut b.pool)?;
+    }
+    assert!(error.is_some_and(|e| e.contains("too many notes")));
+    Ok(())
+}
+#[test]
+fn leaving_an_inactive_folder_is_checked_like_becoming_active() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let points = (0..6_400).map(|i| (i * 1_000, if i % 2 == 0 { 0. } else { 4. }, false));
+    let zigzag = line(&points.collect::<Vec<_>>());
+    let vca = b.doc.add_vca("VCA", 5)?;
+    b.doc.tracks[0].gain_points = zigzag.clone();
+    b.doc.tracks[vca].gain_points = zigzag;
+    let folder = b.doc.move_to_new_folder(&set([vca]), "Off", false, false)?;
+    b.doc.set_active(&set([folder]), false)?;
+    let vca = named(&b.doc, "VCA");
+    b.doc
+        .put_group(Group::new(1, "Kit"), &set([0]), Some(vca), false)?;
+    let before = b.doc.clone();
+    assert!(b.doc.move_tracks(&set([vca]), 0, None).is_err());
+    assert!(b.doc.delete_tracks(&set([folder]), false).is_err());
+    assert_eq!(b.doc, before);
+    b.doc.compile(&b.path, &mut b.pool)?;
+    Ok(())
+}
+#[test]
+fn meters_and_keys_do_not_change_with_the_order() -> Result<()> {
+    for (one, two) in [
+        ((0x59, &[0u8, 0][..]), (0x59, &[2u8, 0][..])),
+        ((0x58, &[3, 2, 24, 8]), (0x58, &[4, 2, 24, 8])),
+    ] {
+        let mut b = bench(48_000)?;
+        b.doc
+            .tracks
+            .extend([chords("One", 1, &[one]), chords("Two", 1, &[two])]);
+        let before = b.doc.clone();
+        assert!(b.doc.move_tracks(&set([6]), 5, None).is_err());
+        assert_eq!(b.doc, before);
+        b.doc.move_tracks(&set([5, 6]), 0, None)?;
+        // The later one was in force and stays so without its track.
+        let keys = named(&b.doc, "Two");
+        b.doc.delete_tracks(&set([keys]), false)?;
+        let left = b.doc.tracks[named(&b.doc, "One")].midi.clone();
+        let left = left.ok_or("no MIDI")?;
+        let mut signs = left.events.iter().filter(|e| e.meta == Some(two.0));
+        assert_eq!(signs.next_back().map(|e| &e.data[..]), Some(two.1));
+    }
+    Ok(())
+}
+#[test]
+fn stereo_responses_stop_a_split() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.tracks[2].inserts = vec![sound("W.wav", None)];
+    let before = b.doc.clone();
+    let split = b.doc.split_to_mono(&b.path, &mut b.pool, &set([2]));
+    assert!(split.is_err());
+    assert_eq!(b.doc, before);
+    b.doc.tracks[2].inserts = vec![sound("K.wav", None)];
+    b.doc.split_to_mono(&b.path, &mut b.pool, &set([2]))?;
+    Ok(())
+}
+#[test]
+fn buses_and_keys_find_different_tracks_of_one_name() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.tracks[0].name = "Bus".into();
+    b.doc.tracks[0].routing.output = Some("Bus".into());
+    b.doc.tracks[1].routing.output = Some("Bus".into());
+    let folder = b
+        .doc
+        .move_to_new_folder(&set([0]), "Folder", false, false)?;
+    b.doc.compile(&b.path, &mut b.pool)?;
+    b.doc
+        .duplicate_tracks(&set([folder]), &Duplicate::default())?;
+    let copy = &b.doc.tracks[named(&b.doc, "Bus.dup1")];
+    assert_eq!(copy.routing.output.as_deref(), Some("Bus"));
+    b.doc.compile(&b.path, &mut b.pool)?;
+    // The first one of that name is not the bus.
+    let first = named(&b.doc, "Bus");
+    assert!(!b.doc.tracks[first].routing.auxiliary);
+    b.doc.delete_tracks(&set([first]), false)?;
+    b.doc.compile(&b.path, &mut b.pool)?;
+    Ok(())
+}
