@@ -309,9 +309,28 @@ impl Studio {
             mac.append(&mut keys);
             keys = mac;
         }
-        let hit = keys.into_iter().find(|(held, key, _)| {
-            // Exact, so that a longer combination is never mistaken for this.
-            ctx.input_mut(|i| i.modifiers.matches_exact(*held) && i.consume_key(*held, *key))
+        // A quick press can be over before the frame is, so what counts is what
+        // was held with the key. Exact, or a longer combination matches too.
+        let hit = ctx.input_mut(|i| {
+            let mut hit = None;
+            i.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let same = |k: &(Modifiers, Key, Do)| k.1 == *key && modifiers.matches_exact(k.0);
+                if hit.is_none() {
+                    hit = keys.iter().position(same);
+                    return hit.is_none();
+                }
+                true
+            });
+            hit.map(|n| keys.swap_remove(n))
         });
         let Some((_, _, what)) = hit else {
             return false;
