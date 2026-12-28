@@ -219,6 +219,8 @@ pub(super) struct Surfaces {
     held: Vec<(usize, Target)>,
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
+    /// How far apart the sides of a strip were when its knob began to turn.
+    apart: std::collections::BTreeMap<u64, f32>,
     /// The winding button that is down, and when it last moved the cursor.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
@@ -338,7 +340,10 @@ impl Studio {
         }
         if let Some(turned) = self.surfaces.turned {
             match REST.saturating_sub(turned.elapsed()) {
-                Duration::ZERO => self.surfaces.turned = None,
+                Duration::ZERO => {
+                    self.surfaces.turned = None;
+                    self.surfaces.apart.clear();
+                }
                 left => ctx.request_repaint_after(left),
             }
         }
@@ -414,6 +419,7 @@ impl Studio {
             } => self.turn(id, |t| t.gain = mix::gain_at(position)),
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
+                self.surfaces.apart.remove(&track);
                 self.turn(track, |t| shift(t, ticks as f32 * 0.02));
             }
             Event::PanTo { track, at } => {
@@ -465,10 +471,10 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
-        let doc = self.mix_before.as_ref().or(self.doc.as_ref());
-        let pan = doc.and_then(|d| d.tracks.get(i)?.pan);
-        let apart = pan.and_then(|p| Some((p.right? - p.left) / 2.));
-        self.turn(id, |t| place(t, at, apart.unwrap_or(0.)));
+        let pan = self.doc.as_ref().and_then(|d| d.tracks.get(i)?.pan);
+        let now = pan.and_then(|p| Some((p.right? - p.left) / 2.));
+        let apart = *self.surfaces.apart.entry(id).or_insert(now.unwrap_or(0.));
+        self.turn(id, |t| place(t, at, apart));
     }
     fn strip(&mut self, id: u64, key: StripKey) {
         let Some(i) = self.surfaces.track(id) else {
@@ -481,7 +487,10 @@ impl Studio {
                 self.pick(i);
                 self.reveal = Some(i);
             }
-            StripKey::Pot => self.turn(id, |t| place(t, 0., 1.)),
+            StripKey::Pot => {
+                self.surfaces.apart.remove(&id);
+                self.turn(id, |t| place(t, 0., 1.));
+            }
             StripKey::Insert => {
                 let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
                 if used.is_some_and(|t| !t.inserts.is_empty()) {
@@ -789,7 +798,9 @@ fn clash(pairs: &[Pair], desks: &[Desk]) -> Option<String> {
     all.clone().find_map(|(n, pair)| {
         let same = |p: &Pair| {
             let one = |a: &String, b: &String| !a.is_empty() && a == b;
-            if one(&p.input, &pair.input) {
+            // Port zero asks the system for a free one each time.
+            let any = |a: &String| a.parse().is_ok_and(|a: std::net::SocketAddr| a.port() == 0);
+            if one(&p.input, &pair.input) && !any(&p.input) {
                 return Some(&pair.input);
             }
             one(&p.output, &pair.output).then_some(&pair.output)
@@ -947,6 +958,20 @@ mod tests {
         // Back in the middle the strip is as wide as before the move.
         studio.heed(0, to(0.), true);
         assert_eq!(sides(&studio), (-1., 1.));
+        // An edit still open elsewhere does not bring back an older width.
+        studio.heed(0, Event::Pan { track, ticks: 10 }, true);
+        assert!(studio.mix_before.is_some());
+        studio.heed(0, to(0.), true);
+        let (left, right) = sides(&studio);
+        assert!((left + 0.9).abs() < 1e-6 && (right - 0.9).abs() < 1e-6);
+        studio.heed(
+            0,
+            Event::Strip {
+                track,
+                key: StripKey::Pot,
+            },
+            true,
+        );
         // A later move starts from what the last one left.
         studio.heed(0, to(0.5), true);
         studio.commit_pending_mix();
@@ -1004,6 +1029,13 @@ mod tests {
         assert_eq!(said.unwrap(), "A in is already used by unit 1");
         let said = clash(&[pair("A in", "A out"), pair("B in", "A out")], &[]);
         assert_eq!(said.unwrap(), "A out is already used by unit 1");
+        let any = [
+            pair("0.0.0.0:0", "10.0.0.2:10023"),
+            pair("0.0.0.0:0", "10.0.0.3:10023"),
+        ];
+        assert_eq!(clash(&any, &[]), None);
+        let fixed = [pair("0.0.0.0:9000", ""), pair("0.0.0.0:9000", "")];
+        assert!(clash(&fixed, &[]).is_some());
         // Ports not chosen yet are no clash.
         assert_eq!(clash(&[Pair::default(), Pair::default()], &[]), None);
         let desk = Desk {
