@@ -362,6 +362,10 @@ fn write(
                 "recording write failed: {e}. Unfinished take retained at {kept}"
             ));
         }
+        // The caller was already told where these are.
+        if shared.stalled.load(Acquire) {
+            return Ok(retained);
+        }
         if frames == 0 {
             let _ = file.temp.close();
             return Err("capture stopped before receiving any audio".into());
@@ -956,6 +960,11 @@ impl Multitrack {
                         &mut take.notices,
                         &format!("{slip:.1} ms of clock drift {fate}"),
                     );
+                }
+                // A take that ended itself must hold all that was heard.
+                let held = i128::from(total) - i128::from(take.lead);
+                if take.span != u64::MAX && self.reached_out() && held < i128::from(take.span) {
+                    take.partial = true;
                 }
                 if take.placements(total).is_empty() {
                     let kept = take.original.as_ref().unwrap_or(&take.path).display();
