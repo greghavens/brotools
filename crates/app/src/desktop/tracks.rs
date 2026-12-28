@@ -727,8 +727,12 @@ impl Studio {
         }
     }
 }
-/// The name of a clip's recording, or of both when each side has its own.
-fn title(clip: &brotools_engine::Clip) -> String {
+/// A clip's own name, or that of its recording, or of both when each side has
+/// its own.
+pub(super) fn title(clip: &brotools_engine::Clip) -> String {
+    if let Some(name) = &clip.props.name {
+        return name.clone();
+    }
     let stem = |p: &std::path::Path| {
         let name = p.file_stem().unwrap_or_default();
         name.to_string_lossy().into_owned()

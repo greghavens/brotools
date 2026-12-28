@@ -150,6 +150,7 @@ impl Studio {
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
         self.selection = None;
+        self.editing.made = None;
         self.span = Some(span);
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
@@ -186,6 +187,7 @@ impl Studio {
         self.saved = self.doc.clone();
         self.history = History::default();
         self.clipboard = None;
+        self.editing = Default::default();
         self.recovery.clean();
         self.status = "Reverted to the saved session".into();
         Ok(())
