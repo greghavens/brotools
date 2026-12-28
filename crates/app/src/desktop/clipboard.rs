@@ -3,8 +3,23 @@
 use super::*;
 use brotools_engine::Clip;
 
-pub(super) struct Audio {
+pub(super) enum Audio {
+    /// One clip, or both sides of a stereo clip.
+    Clip(Vec<Clip>),
+    Range {
+        frames: u64,
+        lanes: Vec<Lane>,
+    },
+}
+pub(super) struct Lane {
+    /// Tracks below the first one.
+    below: usize,
+    /// Left or right side of a stereo track, or 0.
+    side: u8,
     clips: Vec<Clip>,
+}
+fn side(track: &brotools_engine::Track) -> u8 {
+    track.take.map_or(0, |t| t.side)
 }
 
 impl Audio {
@@ -15,10 +30,67 @@ impl Audio {
             .iter()
             .map(|&i| doc.tracks[i].clips[index].clone())
             .collect();
-        Ok(Self { clips })
+        Ok(Self::Clip(clips))
+    }
+    pub fn range(doc: &Session, span: &tools::Span) -> Result<Self> {
+        let range = span.range();
+        let tracks = doc.linked(span.tracks());
+        let first = *tracks.first().ok_or("select a range on audio tracks")?;
+        let lanes = tracks.iter().map(|&i| {
+            Ok(Lane {
+                below: i - first,
+                side: side(&doc.tracks[i]),
+                clips: doc.copy_range(i, range.clone())?,
+            })
+        });
+        Ok(Self::Range {
+            frames: range.end - range.start,
+            lanes: lanes.collect::<Result<_>>()?,
+        })
+    }
+    pub fn is_range(&self) -> bool {
+        matches!(self, Self::Range { .. })
+    }
+    /// Puts a range in place of whatever plays there, silence included.
+    pub fn replace(&self, doc: &mut Session, track: usize, at: u64) -> Result<tools::Span> {
+        let Self::Range { frames, lanes } = self else {
+            return Err("copy a range first".into());
+        };
+        let end = at.checked_add(*frames).ok_or("paste exceeds timeline")?;
+        // A stereo track is pasted from its upper lane, whichever was clicked.
+        let first = *doc
+            .linked([track])
+            .first()
+            .ok_or("paste into an audio lane")?;
+        let targets = lanes
+            .iter()
+            .map(|l| first + l.below)
+            .collect::<std::collections::BTreeSet<_>>();
+        let fits = lanes.iter().all(|l| {
+            let track = doc.tracks.get(first + l.below);
+            track.is_some_and(|t| side(t) == l.side)
+        });
+        // Auxiliaries and instruments drop out here, and lone sides gain a twin.
+        if !fits || doc.linked(targets.iter().copied()) != targets {
+            return Err("the tracks here do not match the copied ones".into());
+        }
+        doc.clear_range(&targets, at..end, false)?;
+        for lane in lanes {
+            let clips = lane.clips.iter().cloned().map(|mut clip| {
+                clip.start += at;
+                clip
+            });
+            doc.tracks[first + lane.below].clips.extend(clips);
+        }
+        let mut span = tools::Span::new(first, at);
+        span.extend(first + lanes.last().map_or(0, |l| l.below), end);
+        Ok(span)
     }
 
     pub fn paste(&self, doc: &mut Session, destination: usize, at: u64) -> Result<(usize, usize)> {
+        let Self::Clip(clips) = self else {
+            return Err("copy a clip first".into());
+        };
         let track = doc
             .tracks
             .get(destination)
@@ -43,11 +115,11 @@ impl Audio {
                 tracks.push(partner);
             }
         }
-        if tracks.len() != self.clips.len() {
+        if tracks.len() != clips.len() {
             return Err("match the source and target stereo layouts".into());
         }
         let selected = (destination, track.clips.len());
-        for (&i, source) in tracks.iter().zip(&self.clips) {
+        for (&i, source) in tracks.iter().zip(clips) {
             at.checked_add(source.frames)
                 .ok_or("paste exceeds timeline")?;
             let mut clip = source.clone();

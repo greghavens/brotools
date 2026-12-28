@@ -249,6 +249,7 @@ impl<'a> Sources<'a> {
                 frames,
                 gain: 1.,
                 fades: None,
+                right: None,
                 sha256: self.verified.get(media).cloned(),
             },
         })
@@ -284,6 +285,7 @@ fn audio_track(name: String, mute: bool, balance: f32) -> Track {
         midi: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        origin: None,
         pan_points: Default::default(),
         inserts: vec![],
     }

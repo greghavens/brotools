@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="38" height="33" viewBox="0 0 38 33">
+<g transform="translate(19.0 16.5)" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt">
+<g transform="translate(-5.75 0) rotate(0)"><path d="M-3 7V5L-6.5 0Q-6.5 -2 -5 -1.5L-3 0V-5A1.25 1.25 0 0 1 -.5 -5V-1 M-.5 -5V-7A1.25 1.25 0 0 1 2 -7V-1 M2 -5.5A1.25 1.25 0 0 1 4.5 -5.5V0 M4.5 -3.5A1.25 1.25 0 0 1 7 -3.5V2L5.5 5V7"/></g><g transform="translate(8.5 4) rotate(-90)"><circle cx="0" cy="-2.5" r="1.75"/><circle cx="0" cy="2.5" r="1.75"/><path d="M1.25 -1.25L9 3M1.25 1.25L9 -3"/></g>
+</g>
+</svg>

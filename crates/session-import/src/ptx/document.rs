@@ -27,6 +27,15 @@ impl Position {
             Err("unrecognized session timebase".into())
         }
     }
+    pub fn encode(self) -> Option<u64> {
+        match self {
+            Self::Samples(n) => (n >> 60 == 0).then_some(n),
+            Self::Ticks(n) => {
+                let raw = TICK_ORIGIN.checked_add_signed(n)?;
+                (raw < MUSICAL).then_some(raw | MUSICAL)
+            }
+        }
+    }
 }
 pub(super) fn musical(raw: u64) -> Result<i64> {
     i64::try_from(raw)

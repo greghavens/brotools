@@ -1,0 +1,157 @@
+//! What both protocols share: one unit's controls, its face, and the record
+//! of what it already shows.
+use crate::{Button, Counter, Protocol, StripKey, model::Pot};
+use std::{collections::HashMap, time::Duration};
+
+pub(crate) const STRIPS: usize = 8;
+/// Fader number of the master on a Mackie Control main unit.
+pub(crate) const MASTER: usize = STRIPS;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Input {
+    /// The unit answered. Whatever it showed before is unknown.
+    Up,
+    /// The unit is there but silent. Drive it anyway.
+    Assumed,
+    Down,
+    Touch(usize, bool),
+    Fader(usize, f32),
+    Pot(usize, i32),
+    Strip(usize, StripKey),
+    Button(Button, bool),
+    Jog(i32),
+    Parameter(u8, i32),
+}
+
+#[derive(Default)]
+pub(crate) struct Io {
+    pub inputs: Vec<Input>,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) trait Codec: Send {
+    /// A port has just been connected.
+    fn open(&mut self, now: Duration, io: &mut Io);
+    /// The port is gone. Nothing is drawn until the next one opens.
+    fn close(&mut self);
+    fn receive(&mut self, bytes: &[u8], now: Duration, io: &mut Io);
+    /// Keeps the connection alive and notices when it ends.
+    fn tick(&mut self, now: Duration, io: &mut Io);
+    /// Whether the unit can be drawn on.
+    fn ready(&self) -> bool;
+    fn draw(&self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>);
+}
+
+pub(crate) fn codec(protocol: Protocol, main: bool, lcd_meters: bool) -> Box<dyn Codec> {
+    match protocol {
+        Protocol::MackieControl => Box::new(crate::mcu::Mcu::new(main, lcd_meters)),
+        Protocol::Hui => Box::new(crate::hui::Hui::default()),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StripFace {
+    /// Absent while a hand holds it.
+    pub fader: Option<f32>,
+    pub name: String,
+    pub value: String,
+    pub pot: Pot,
+    pub mute: bool,
+    pub solo: bool,
+    pub arm: bool,
+    pub select: bool,
+    pub peak: [f32; 2],
+    pub clip: bool,
+}
+pub(crate) struct Face<'a> {
+    pub strips: [StripFace; STRIPS],
+    /// Absent on extenders and while a hand holds it.
+    pub master: Option<f32>,
+    /// Whether this unit has the parts that exist once per surface.
+    pub main: bool,
+    pub lit: &'a dyn Fn(Button) -> bool,
+    pub any_solo: bool,
+    pub counter: Counter,
+    pub assignment: &'a str,
+    pub message: &'a [String; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Slot {
+    Setup(usize),
+    Fader(usize),
+    Ring(usize),
+    Name(usize),
+    Value(usize),
+    Meter(usize),
+    Clip(usize),
+    Digit(usize),
+    Light(u8, u8),
+    Counter,
+    Assignment,
+    Message(usize),
+}
+
+/// The last bytes sent for each part of a unit.
+#[derive(Default)]
+pub(crate) struct Sent(HashMap<Slot, (Vec<u8>, Duration)>);
+impl Sent {
+    pub fn put(&mut self, slot: Slot, bytes: &[u8], now: Duration, out: &mut Vec<u8>) {
+        if self.0.get(&slot).is_none_or(|(old, _)| old != bytes) {
+            out.extend(bytes);
+            self.0.insert(slot, (bytes.to_vec(), now));
+        }
+    }
+    /// Meters fall by themselves, so a steady level has to be repeated.
+    pub fn put_meter(
+        &mut self,
+        slot: Slot,
+        bytes: &[u8],
+        silent: bool,
+        now: Duration,
+        out: &mut Vec<u8>,
+    ) {
+        const AGAIN: Duration = Duration::from_millis(250);
+        let stale = |at: Duration| !silent && now.saturating_sub(at) >= AGAIN;
+        if self.0.get(&slot).is_some_and(|(_, at)| stale(*at)) {
+            self.0.remove(&slot);
+        }
+        self.put(slot, bytes, now, out);
+    }
+    pub fn forget(&mut self, slot: Slot) {
+        self.0.remove(&slot);
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Travel as fourteen bits, high part first.
+pub(crate) fn travel(position: f32) -> [u8; 2] {
+    let n = (position.clamp(0., 1.) * 16383.).round() as u16;
+    [(n >> 7) as u8, (n & 0x7f) as u8]
+}
+
+/// Both protocols number the ring patterns alike: a single dot, a fill from
+/// the center, a fill from the left and a spread, in steps of 16.
+pub(crate) fn ring(pot: Pot) -> u8 {
+    let step = |x: f32, steps: f32| (x.clamp(0., 1.) * steps).round() as u8 + 1;
+    match pot {
+        Pot::Off => 0,
+        Pot::Pan(at) => {
+            let dot = step((at + 1.) / 2., 10.);
+            // The lamp under the ring marks the exact center.
+            dot | if at.abs() < 0.005 { 0x40 } else { 0 }
+        }
+        Pot::Level(x) => 0x20 + step(x, 10.),
+        Pot::Width(x) => 0x30 + step(x, 5.),
+    }
+}
+
+/// Lights on a twelve-step meter, from the HUI table.
+pub(crate) fn level(db: f32) -> u8 {
+    const STEPS: [f32; 12] = [
+        -60., -50., -40., -30., -20., -14., -10., -8., -6., -4., -2., 0.,
+    ];
+    STEPS.iter().filter(|s| db >= **s).count() as u8
+}

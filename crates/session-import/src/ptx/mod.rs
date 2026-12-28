@@ -1,4 +1,5 @@
 //! Independent PTX session import. The source document is never modified.
+mod clips;
 mod container;
 mod desk;
 mod document;
@@ -314,7 +315,28 @@ impl Clock {
         }
         Ok(frame.max(0.).round() as u64)
     }
+    /// The plainest musical position that lands on this sample.
+    fn tick(&self, frame: u64) -> Option<i64> {
+        let at = |tick| self.frame(Position::Ticks(tick)).ok();
+        let (mut low, mut high) = (0, 1i64 << 52);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.exact(middle) < frame as f64 {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let grid = GRID.iter().map(|step| (low + step / 2) / step * step);
+        grid.chain([low, low - 1])
+            .find(|&t| t >= 0 && at(t) == Some(frame))
+    }
 }
+/// Divisions of a quarter note that edits snap to, and finally the smallest
+/// step Pro Tools shows.
+const GRID: [i64; 8] = [
+    960_000, 480_000, 320_000, 240_000, 160_000, 120_000, 60_000, 1_000,
+];
 fn beats(ticks: i64) -> f64 {
     ticks as f64 / TICKS_PER_QUARTER as f64
 }
@@ -465,42 +487,77 @@ fn local_audio(folder: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
 /// Samples by which independently rounded edges may miss each other.
 const TOUCH: u64 = 2;
 struct Ramp {
+    event: usize,
     at: u64,
+    /// Switched off in the original, so it only gets looked up.
+    inactive: bool,
     fade: Fade,
+}
+
+/// A fade of a playlist and the clips it was found to touch.
+struct Held {
+    event: usize,
+    kind: FadeKind,
+    inactive: bool,
+    clips: Vec<usize>,
+    applied: bool,
+}
+/// Which events of a playlist the clips of a track came from.
+struct Placed {
+    list: usize,
+    channel: usize,
+    /// Channels of the whole track.
+    width: usize,
+    origin: u64,
+    /// The event behind each clip.
+    events: Vec<usize>,
+    /// Sample position of every event.
+    starts: Vec<u64>,
+    ramps: Vec<Held>,
 }
 
 /// Place clips, then attach ramps to the edges they anchor to.
 fn lane(
-    list: &Playlist,
-    channel: usize,
-    width: usize,
+    origin: u64,
+    place: usize,
+    (channel, width): (usize, usize),
     clock: &Clock,
     sources: &mut Sources,
     warnings: &mut Warnings,
     budget: &mut usize,
-) -> Result<Vec<Clip>> {
+) -> Result<(Vec<Clip>, Placed)> {
     let doc = sources.doc;
+    let list = &doc.playlists[place];
+    let mut placed = Placed {
+        list: place,
+        channel,
+        width,
+        origin,
+        events: vec![],
+        starts: Vec::with_capacity(list.events.len()),
+        ramps: vec![],
+    };
     let mut clips = Vec::new();
     let mut limits = Vec::new();
     let mut ramps = Vec::new();
     let (mut empty, mut inactive) = (0u64, 0u64);
-    for Placement {
-        index,
-        fade,
-        muted,
-        at,
-    } in &list.events
-    {
+    for (event, row) in list.events.iter().enumerate() {
+        let Placement {
+            index,
+            fade,
+            muted,
+            at,
+        } = row;
         let start = clock
             .frame(*at)
             .map_err(|e| format!("{}: {e}", list.name))?;
+        placed.starts.push(start);
         spend(budget, 1)?;
-        if *fade && *muted {
-            inactive += 1;
-            continue;
-        }
         if *fade {
+            inactive += u64::from(*muted);
             ramps.push(Ramp {
+                event,
+                inactive: *muted,
                 at: start,
                 fade: doc.fades[*index],
             });
@@ -527,10 +584,12 @@ fn lane(
             return Err(format!("clip {} lies beyond the supported timeline", source.name).into());
         }
         limits.push(doc.media[source.media].frames);
+        placed.events.push(event);
         clips.push(Clip {
             muted: *muted,
             sha256: None,
             media: sources.resolve(source.media, warnings)?,
+            right: None,
             start,
             offset: source.offset,
             frames: source.frames,
@@ -571,13 +630,30 @@ fn lane(
         }
         best.map(|b| b.1)
     };
-    for Ramp { at, fade } in ramps {
+    for Ramp {
+        event,
+        at,
+        inactive,
+        fade,
+    } in ramps
+    {
         let incoming = matches!(fade.kind, FadeKind::In | FadeKind::Cross)
             .then(|| nearest(&starts, at))
             .flatten();
         let outgoing = matches!(fade.kind, FadeKind::Out | FadeKind::Cross)
             .then(|| nearest(&ends, at))
             .flatten();
+        let mut held = Held {
+            event,
+            kind: fade.kind,
+            inactive,
+            clips: incoming.into_iter().chain(outgoing).collect(),
+            applied: false,
+        };
+        if inactive {
+            placed.ramps.push(held);
+            continue;
+        }
         let expected = match fade.kind {
             FadeKind::In => incoming.is_some(),
             FadeKind::Out => outgoing.is_some(),
@@ -592,6 +668,8 @@ fn lane(
                 (FadeKind::Out, _, Some(o)) => ramp(&mut clips[o], fade.length, false),
                 _ => false,
             };
+        held.applied = applied;
+        placed.ramps.push(held);
         if !applied || fade.curve != 2 {
             warnings.push(json!({
                 "track": list.name, "channel": channel, "fade": fade.kind, "at": at,
@@ -607,7 +685,7 @@ fn lane(
             f.end = clip.offset + clip.frames;
         }
     }
-    Ok(clips)
+    Ok((clips, placed))
 }
 
 /// Give both clips the full ramp, or leave both untouched. Handles extend the
@@ -674,6 +752,7 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        origin: None,
         pan_points: Default::default(),
         inserts: vec![],
         midi: None,
@@ -860,7 +939,7 @@ fn locations(doc: &Document, clock: &Clock, warnings: &mut Warnings) -> Vec<Loca
     out
 }
 
-use save::Homes;
+use save::{Homes, Origin};
 
 /// Read a session against its original recordings without writing anything.
 pub(super) fn open(
@@ -897,8 +976,11 @@ pub(super) fn save(
         Ok((doc, out))
     };
     let (doc, before) = read(raw)?;
-    let mixer = doc.mixer.as_ref().ok().and_then(Option::as_ref);
-    let bytes = save::rewrite(raw, mixer, &before.homes, &before.session, now)?;
+    // The document keeps the sides of a stereo track apart.
+    let now = &now.part_sides(&before.session);
+    let clock = Clock::new(doc.rate, &doc.tempos);
+    let from = (&before.homes, before.lanes.as_slice());
+    let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
     let (_, after) = read(&bytes)?;
     Ok((bytes, save::unwritten(now, &after.session)))
 }
@@ -912,6 +994,8 @@ pub(super) fn import(input: &Path, folder: &Path, root: &Path) -> Result<Session
         warnings,
         ..
     } = assemble(&doc, folder, true, Place::Copy(root))?;
+    // A converted session stands on its own.
+    session.tracks.iter_mut().for_each(|t| t.origin = None);
     session.bind_media(&root.join("Session.brotools"))?;
     File::create_new(root.join("Source.ptx"))?.write_all(&bytes)?;
     let report = json!({
@@ -996,6 +1080,7 @@ struct Assembled {
     media: BTreeMap<usize, PathBuf>,
     warnings: Vec<Value>,
     homes: Homes,
+    lanes: Vec<Placed>,
 }
 fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result<Assembled> {
     let clock = Clock::new(doc.rate, &doc.tempos);
@@ -1057,6 +1142,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     let mut used = BTreeSet::new();
     let mut audio = Vec::new();
     let mut placed_tracks = 0usize;
+    let mut origins = Vec::new();
     for row in &doc.tracks {
         let width = row.channels.len();
         if width > 2 {
@@ -1068,10 +1154,10 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         let mut lanes = Vec::with_capacity(width);
         for (channel, &index) in row.channels.iter().enumerate() {
             used.insert(index);
-            let clips = lane(
-                &doc.playlists[index],
-                channel,
-                width,
+            let (clips, placed) = lane(
+                save::origin(Origin::Audio, origins.len()),
+                index,
+                (channel, width),
                 &clock,
                 &mut sources,
                 &mut warnings,
@@ -1083,7 +1169,10 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
                 (1, _) => (row.name.clone(), 0.),
                 _ => (format!("{} · {}", row.name, channel + 1), 0.),
             };
-            lanes.push(track(name, balance, clips));
+            let mut lane = track(name, balance, clips);
+            lane.origin = Some(placed.origin);
+            origins.push(placed);
+            lanes.push(lane);
         }
         if width == 2 {
             let (l, r) = (&lanes[0].clips, &lanes[1].clips);
@@ -1118,7 +1207,8 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     }
     let mut score = Vec::new();
     for (i, list) in doc.midi_playlists.iter().enumerate() {
-        let track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
+        let mut track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
+        track.origin = Some(save::origin(Origin::Midi, i));
         score.push(desk::Source::Midi(Box::new(track)));
     }
     let homes;
@@ -1142,5 +1232,6 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         media: sources.mapped,
         warnings: warnings.finish(),
         homes,
+        lanes: origins,
     })
 }

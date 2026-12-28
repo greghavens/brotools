@@ -47,11 +47,12 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>> {
     let mut files = BTreeMap::new();
     let clips = doc.tracks.iter().flat_map(|t| &t.clips);
-    let clips = clips.map(|c| (&c.media, &c.sha256));
+    let clips = clips.flat_map(|c| c.files());
     let sounds = doc.tracks.iter().flat_map(|t| &t.inserts);
     let sounds = sounds.filter_map(|i| i.impulse.as_ref());
-    for (media, sha256) in clips.chain(sounds.map(|i| (&i.media, &i.sha256))) {
-        if let Some(hash) = sha256
+    let sounds = sounds.map(|i| (i.media.as_path(), i.sha256.as_deref()));
+    for (media, identity) in clips.chain(sounds) {
+        if let Some(hash) = identity
             && (hash.len() != 64
                 || !hash
                     .bytes()
@@ -59,12 +60,12 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
         {
             return Err(format!("invalid SHA-256 on {}", media.display()).into());
         }
-        let entry = files.entry(media.clone()).or_insert(None);
-        if let Some(hash) = sha256 {
+        let entry = files.entry(media.to_owned()).or_insert(None);
+        if let Some(hash) = identity {
             if entry.as_ref().is_some_and(|previous| previous != hash) {
                 return Err(format!("conflicting identities for {}", media.display()).into());
             }
-            *entry = Some(hash.clone());
+            *entry = Some(hash.to_owned());
         }
     }
     Ok(files)
@@ -72,7 +73,7 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
 /// Every media reference of a session with its identity.
 fn references(doc: &mut Session) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
     doc.tracks.iter_mut().flat_map(|t| {
-        let clips = t.clips.iter_mut().map(|c| (&mut c.media, &mut c.sha256));
+        let clips = t.clips.iter_mut().flat_map(|c| c.files_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
     })
@@ -226,7 +227,7 @@ impl Session {
         control.prepare(&native)?;
         let mut sizes = BTreeMap::new();
         for (hash, target) in unique {
-            let audio = super::decode(&root.join(&target), next.sample_rate, Some(&hash))?;
+            let (audio, _) = super::decode(&root.join(&target), next.sample_rate, Some(&hash))?;
             if let Some(pool) = pool {
                 for record in records
                     .iter()
@@ -243,7 +244,9 @@ impl Session {
         }
         for track in &next.tracks {
             for clip in &track.clips {
-                super::validate_region(track, clip, sizes[&clip.media])?;
+                for (media, _) in clip.files() {
+                    super::validate_region(track, clip, sizes[media])?;
+                }
             }
         }
         super::publish(&native, |f| {

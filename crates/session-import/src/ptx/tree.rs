@@ -3,16 +3,79 @@
 use super::container::{Block, Container};
 use brotools_engine::Result;
 
+#[derive(Clone)]
 pub(super) enum Part {
     Bytes(Vec<u8>),
     Node(Node),
 }
+#[derive(Clone)]
 pub(super) struct Node {
     pub kind: u16,
     version: u16,
     pub parts: Vec<Part>,
 }
+impl Part {
+    pub fn is(&self, kind: u16) -> bool {
+        matches!(self, Self::Node(n) if n.kind == kind)
+    }
+}
 impl Node {
+    pub fn new(kind: u16, version: u16, body: Vec<u8>) -> Self {
+        Self {
+            kind,
+            version,
+            parts: vec![Part::Bytes(body)],
+        }
+    }
+    pub fn child(&mut self, kind: u16) -> Result<&mut Self> {
+        let own = self.kind;
+        let mut found = self.nodes().filter(|n| n.kind == kind);
+        found
+            .next()
+            .ok_or_else(|| format!("session block {own:#x} lacks {kind:#x}").into())
+    }
+    pub fn nodes(&mut self) -> impl Iterator<Item = &mut Self> {
+        self.parts.iter_mut().filter_map(|p| match p {
+            Part::Node(n) => Some(n),
+            Part::Bytes(_) => None,
+        })
+    }
+    pub fn of(&self, kind: u16) -> impl Iterator<Item = &Self> {
+        self.parts.iter().filter_map(move |p| match p {
+            Part::Node(n) if n.kind == kind => Some(n),
+            _ => None,
+        })
+    }
+    /// The bytes ahead of any child, long enough to hold `size`.
+    pub fn head(&mut self, size: usize) -> Result<&mut Vec<u8>> {
+        match self.parts.first_mut() {
+            Some(Part::Bytes(b)) if b.len() >= size => Ok(b),
+            _ => Err(format!("session block {:#x} is too short", self.kind).into()),
+        }
+    }
+    /// Adds rows to a list, or puts them in place of the ones there. The list
+    /// says how many it has at `count`, with the rows right behind.
+    pub fn refill(&mut self, count: usize, kind: u16, rows: Vec<Self>, anew: bool) -> Result<()> {
+        let start = count + 4;
+        let tail = self.head(start)?.split_off(start);
+        if !tail.is_empty() {
+            self.parts.insert(1, Part::Bytes(tail));
+        }
+        let first = 1;
+        let had = self.parts[first..]
+            .iter()
+            .take_while(|p| p.is(kind))
+            .count();
+        if had != self.of(kind).count() {
+            return Err(format!("session block {:#x} has an unknown layout", self.kind).into());
+        }
+        let total = u32::try_from(rows.len() + if anew { 0 } else { had })?;
+        let keep = if anew { first } else { first + had };
+        self.parts
+            .splice(keep..first + had, rows.into_iter().map(Part::Node));
+        self.head(start)?[count..].copy_from_slice(&total.to_le_bytes());
+        Ok(())
+    }
     fn read(data: &[u8], block: &Block) -> Self {
         let version = block.body.start - 8;
         let mut at = block.body.start;
@@ -65,6 +128,10 @@ impl Document {
             head: raw[..super::container::HEADER].to_vec(),
             tables: c.blocks.iter().map(read).collect(),
         })
+    }
+    pub fn table(&mut self, kind: u16) -> Result<&mut Node> {
+        let table = self.tables.iter_mut().find(|t| t.kind == kind);
+        table.ok_or_else(|| format!("the session has no block {kind:#x}").into())
     }
     pub fn write(&self) -> Result<Vec<u8>> {
         let mut out = self.head.clone();

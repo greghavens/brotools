@@ -1,21 +1,97 @@
 //! Control-side CPAL device selection and buffer negotiation.
 use super::*;
-use cpal::{BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
+use cpal::{
+    BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
+    SupportedStreamConfigRange,
+};
 
-type ScanResult = std::result::Result<(Vec<Endpoint>, usize), String>;
+type ScanResult = std::result::Result<Found, String>;
+
+/// Most channels offered for selection. ALSA plug-ins claim thousands.
+const WIDEST: u16 = 256;
+
+/// The channels in use on a device, counted from zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pick {
+    pub first: u16,
+    pub stereo: bool,
+}
+impl Pick {
+    pub const MAIN: Self = Self {
+        first: 0,
+        stereo: true,
+    };
+    pub fn last(self) -> u16 {
+        self.first.saturating_add(u16::from(self.stereo))
+    }
+    /// Every single channel and every odd-even pair of a device this wide.
+    pub fn all(channels: u16, mono: bool) -> impl Iterator<Item = Self> {
+        let pairs = (0..channels.saturating_sub(1)).step_by(2);
+        let singles = 0..if mono { channels } else { 0 };
+        let pair = |first| Self {
+            first,
+            stereo: true,
+        };
+        let single = |first| Self {
+            first,
+            stereo: false,
+        };
+        pairs.map(pair).chain(singles.map(single))
+    }
+}
+impl std::fmt::Display for Pick {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", u32::from(self.first) + 1)?;
+        if self.stereo {
+            write!(f, "–{}", u32::from(self.first) + 2)?;
+        }
+        Ok(())
+    }
+}
+
+/// Channel counts of a device. Zero where it has no such direction.
+#[derive(Clone, Copy, Default)]
+pub struct Width {
+    pub input: u16,
+    pub output: u16,
+}
+impl Width {
+    fn of(d: &cpal::Device) -> Self {
+        let widest = |c: &mut dyn Iterator<Item = u16>| c.max().unwrap_or(0).min(WIDEST);
+        Self {
+            input: d
+                .supported_input_configs()
+                .map_or(0, |c| widest(&mut c.map(|c| c.channels()))),
+            output: d
+                .supported_output_configs()
+                .map_or(0, |c| widest(&mut c.map(|c| c.channels()))),
+        }
+    }
+}
 
 pub struct Endpoint {
     pub id: String,
     pub name: String,
     pub input: bool,
     pub output: bool,
+    pub width: Width,
+}
+pub struct Found {
+    pub endpoints: Vec<Endpoint>,
+    /// What the system would use when nothing is selected.
+    pub defaults: Width,
+    pub skipped: usize,
 }
 
 #[derive(Default)]
 pub struct Setup {
     pub input: Option<String>,
     pub output: Option<String>,
+    /// None leaves the choice to `choose_input` and to the first pair.
+    pub input_pick: Option<Pick>,
+    pub output_pick: Option<Pick>,
     pub block: Option<u32>,
+    pub defaults: Width,
     pub endpoints: Vec<Endpoint>,
     pub status: String,
     pub pending: Option<thread::JoinHandle<ScanResult>>,
@@ -24,7 +100,8 @@ pub struct Setup {
 fn enumerate() -> ScanResult {
     let mut entries = vec![];
     let mut skipped = 0;
-    for d in cpal::default_host().devices().map_err(|e| e.to_string())? {
+    let host = cpal::default_host();
+    for d in host.devices().map_err(|e| e.to_string())? {
         let Ok(id) = d.id() else {
             skipped += 1;
             continue;
@@ -38,11 +115,32 @@ fn enumerate() -> ScanResult {
             name,
             input: d.supports_input(),
             output: d.supports_output(),
+            width: Width::of(&d),
         });
     }
-    Ok((entries, skipped))
+    let width = |d: Option<cpal::Device>| d.map_or(Width::default(), |d| Width::of(&d));
+    Ok(Found {
+        endpoints: entries,
+        defaults: Width {
+            input: width(host.default_input_device()).input,
+            output: width(host.default_output_device()).output,
+        },
+        skipped,
+    })
 }
 impl Setup {
+    /// Channels of the selected device, zero until a scan has seen it.
+    pub fn channels(&self, input: bool) -> u16 {
+        let id = if input { &self.input } else { &self.output };
+        let width = match id {
+            None => Some(self.defaults),
+            Some(id) => {
+                let mut all = self.endpoints.iter();
+                all.find(|e| e.id == *id).map(|e| e.width)
+            }
+        };
+        width.map_or(0, |w| if input { w.input } else { w.output })
+    }
     pub fn scan(&mut self) {
         if self.pending.is_some() {
             return;
@@ -63,10 +161,11 @@ impl Setup {
             && let Some(worker) = self.pending.take()
         {
             match worker.join() {
-                Ok(Ok((items, skipped))) => {
-                    self.status =
-                        format!("{} endpoints · {} IDs unavailable", items.len(), skipped);
-                    self.endpoints = items;
+                Ok(Ok(found)) => {
+                    let (count, skipped) = (found.endpoints.len(), found.skipped);
+                    self.status = format!("{count} endpoints · {skipped} IDs unavailable");
+                    self.endpoints = found.endpoints;
+                    self.defaults = found.defaults;
                 }
                 Ok(Err(e)) => self.status = e,
                 Err(_) => self.status = "Device scan failed".into(),
@@ -94,10 +193,89 @@ pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
 
 pub fn precision(format: SampleFormat) -> u8 {
     match format {
-        SampleFormat::F32 => 2,
-        SampleFormat::I32 => 1,
+        SampleFormat::F32 => 3,
+        SampleFormat::I32 => 2,
+        SampleFormat::I24 => 1,
         _ => 0,
     }
+}
+fn readable(format: SampleFormat) -> bool {
+    use SampleFormat::{F32, I16, I24, I32};
+    matches!(format, F32 | I32 | I24 | I16)
+}
+fn usable(
+    configs: impl Iterator<Item = SupportedStreamConfigRange>,
+    rate: u32,
+    block: Option<u32>,
+) -> impl Iterator<Item = SupportedStreamConfig> {
+    configs
+        .filter_map(move |c| c.try_with_sample_rate(rate))
+        .filter(|c| readable(c.sample_format()))
+        .filter(move |c| accepts(c, block))
+}
+/// The narrowest layout that has the picked channels. Interfaces often offer
+/// all of their channels or nothing. Without a pick, one speaker will do.
+pub fn choose_output(
+    configs: impl Iterator<Item = SupportedStreamConfigRange>,
+    rate: u32,
+    block: Option<u32>,
+    pick: Option<Pick>,
+) -> Option<SupportedStreamConfig> {
+    let last = pick.unwrap_or(Pick::MAIN).last();
+    usable(configs, rate, block)
+        .filter(|c| c.channels() > last || pick.is_none() && c.channels() == 1)
+        .max_by_key(|c| {
+            let width = c.channels();
+            let precision = precision(c.sample_format());
+            (width > last, std::cmp::Reverse(width), precision)
+        })
+}
+/// The layout to open and the channels to keep. Without a pick, a device
+/// records the way it presents itself, up to its first pair.
+pub fn choose_input(
+    configs: impl Iterator<Item = SupportedStreamConfigRange>,
+    rate: u32,
+    block: Option<u32>,
+    pick: Option<Pick>,
+    natural: u16,
+) -> Option<(SupportedStreamConfig, Pick)> {
+    let config = usable(configs, rate, block)
+        .filter(|c| c.channels() > pick.map_or(0, Pick::last))
+        .max_by_key(|c| {
+            (
+                c.channels() == natural,
+                precision(c.sample_format()),
+                std::cmp::Reverse(c.channels()),
+            )
+        })?;
+    let pick = pick.unwrap_or(Pick {
+        first: 0,
+        stereo: config.channels() > 1,
+    });
+    Some((config, pick))
+}
+/// Puts a stereo mix onto the picked channels and silences all others.
+/// Returns the loudest sample.
+pub fn place<T: SizedSample + FromSample<f32>>(
+    out: &mut [T],
+    channels: usize,
+    first: usize,
+    mix: &[[f32; 2]],
+) -> f32 {
+    let mut peak = 0f32;
+    out.fill(T::EQUILIBRIUM);
+    let clean = |x: f32| if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
+    for (frame, pair) in out.chunks_exact_mut(channels).zip(mix) {
+        peak = peak.max(pair[0].abs()).max(pair[1].abs());
+        if let [only] = frame {
+            *only = T::from_sample(clean((pair[0] + pair[1]) / 2.));
+            continue;
+        }
+        for (spot, x) in frame.iter_mut().skip(first).zip(pair) {
+            *spot = T::from_sample(clean(*x));
+        }
+    }
+    peak
 }
 
 pub fn accepts(config: &SupportedStreamConfig, block: Option<u32>) -> bool {
@@ -127,6 +305,81 @@ mod tests {
             assert_eq!(formats.into_iter().max_by_key(|f| precision(*f)), Some(I32));
         }
         assert!(precision(F32) > precision(I32));
+    }
+    fn offers(list: &[(u16, SampleFormat)]) -> std::vec::IntoIter<SupportedStreamConfigRange> {
+        let buffer = SupportedBufferSize::Unknown;
+        let make = |&(n, f): &_| SupportedStreamConfigRange::new(n, 44100, 96000, buffer, f);
+        list.iter().map(make).collect::<Vec<_>>().into_iter()
+    }
+    const OUTS_3_4: Pick = Pick {
+        first: 2,
+        stereo: true,
+    };
+    #[test]
+    fn outputs_open_at_whatever_width_reaches_the_pick() {
+        use SampleFormat::{F32, I16, I24, U8};
+        let open = |list: &[_], pick| {
+            choose_output(offers(list), 48000, None, pick)
+                .map(|c| (c.channels(), c.sample_format()))
+        };
+        // Core Audio offers the full width of an interface and nothing else.
+        assert_eq!(open(&[(18, F32)], None), Some((18, F32)));
+        assert_eq!(open(&[(32, I24)], Some(OUTS_3_4)), Some((32, I24)));
+        let many = [(2, F32), (4, I16), (4, F32), (64, F32)];
+        assert_eq!(open(&many, None), Some((2, F32)));
+        assert_eq!(open(&many, Some(OUTS_3_4)), Some((4, F32)));
+        assert_eq!(open(&many[..1], Some(OUTS_3_4)), None);
+        // One speaker plays when there is nothing better.
+        assert_eq!(open(&[(1, F32), (2, I16)], None), Some((2, I16)));
+        assert_eq!(open(&[(1, F32)], None), Some((1, F32)));
+        assert_eq!(open(&[(1, F32)], Some(Pick::MAIN)), None);
+        assert_eq!(open(&[(2, U8)], None), None);
+        assert!(choose_output(offers(&many), 192_000, None, None).is_none());
+    }
+    #[test]
+    fn inputs_keep_only_the_picked_channels() {
+        use SampleFormat::{F32, I32};
+        let open = |list: &[_], pick, natural| {
+            choose_input(offers(list), 48000, None, pick, natural).map(|(c, p)| (c.channels(), p))
+        };
+        let eight = Pick {
+            first: 7,
+            stereo: false,
+        };
+        assert_eq!(open(&[(18, I32)], None, 18), Some((18, Pick::MAIN)));
+        assert_eq!(open(&[(18, I32)], Some(eight), 18), Some((18, eight)));
+        assert_eq!(
+            open(&[(4, F32), (8, F32)], Some(eight), 2),
+            Some((8, eight))
+        );
+        assert_eq!(open(&[(4, F32)], Some(eight), 4), None);
+        let mono = Pick::default();
+        assert_eq!(open(&[(1, F32), (2, F32)], None, 1), Some((1, mono)));
+        assert_eq!(open(&[(1, F32), (2, F32)], None, 2), Some((2, Pick::MAIN)));
+    }
+    #[test]
+    fn a_mix_lands_on_its_pair_and_nowhere_else() {
+        let mix = [[0.5, -0.25], [f32::NAN, 2.]];
+        let mut out = [9f32; 8];
+        assert_eq!(place(&mut out, 4, 2, &mix), 2.);
+        assert_eq!(out, [0., 0., 0.5, -0.25, 0., 0., 0., 1.]);
+        let mut out = [1u16; 4];
+        place(&mut out, 2, 0, &[[0.; 2]; 2]);
+        assert_eq!(out, [32768; 4]);
+        let mut out = [9f32; 2];
+        place(&mut out, 1, 0, &[[0.5, -0.25], [1., 1.]]);
+        assert_eq!(out, [0.125, 1.]);
+    }
+    #[test]
+    fn every_channel_and_pair_can_be_picked() {
+        let names = |n, mono| {
+            let all = Pick::all(n, mono).map(|p| p.to_string());
+            all.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(names(5, true), "1–2 3–4 1 2 3 4 5");
+        assert_eq!(names(4, false), "1–2 3–4");
+        assert_eq!(names(1, false), "");
+        assert_eq!(names(0, true), "");
     }
     #[test]
     fn choose_only_supported_blocks_and_preserve_channels_and_rate() {
