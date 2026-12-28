@@ -104,10 +104,10 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
         });
     }
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let mut folder = parent.join(format!("{name} - Brotools"));
+    let mut folder = parent.join(format!("{name} - Bro Tools"));
     let mut copy = 2;
     while folder.try_exists()? {
-        folder = parent.join(format!("{name} - Brotools {copy}"));
+        folder = parent.join(format!("{name} - Bro Tools {copy}"));
         copy += 1;
     }
     // These formats copy recordings found by file name. Without a content hash
