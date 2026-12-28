@@ -189,18 +189,16 @@ impl Session {
         self.vcas(i).chain(basic).collect()
     }
 
-    /// After edits that put tracks under masters, whose automation adds up.
-    pub(super) fn check_mix(&self) -> Result<()> {
-        self.check_tracks()?;
-        self.heard().map(|_| ())
-    }
     /// Everything a saved document has to keep about folders, groups and VCAs.
     pub(super) fn check_tracks(&self) -> Result<()> {
         self.grouping.validate()?;
         let mut folders = BTreeSet::new();
         for t in &self.tracks {
             // Checked here, as inactive clips never reach the player.
-            let stray = |c: &Clip| c.props.channel.is_some_and(|n| n > 1 || c.right.is_some());
+            let stray = |c: &Clip| {
+                c.start.checked_add(c.frames).is_none()
+                    || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
+            };
             if t.clips.iter().any(stray) {
                 return Err(format!("invalid clip in {}", t.name).into());
             }
@@ -283,7 +281,7 @@ impl Session {
             for i in doc.strips(tracks)? {
                 doc.tracks[i].props.inactive = !on;
             }
-            doc.check_mix()
+            if on { doc.check_mix() } else { Ok(()) }
         })
     }
     /// A folder takes its members along without marking them.
@@ -338,25 +336,36 @@ impl Session {
                 Ok(())
             })?;
             doc.keep_conductor(&gone)?;
+            // One of them may hold the only identity of a file that stays.
+            let known = assets::listed(doc).unwrap_or_default();
             let mut n = 0;
             doc.tracks.retain(|_| {
                 n += 1;
                 !gone.contains(&(n - 1))
             });
+            for (media, sha256) in assets::references(doc) {
+                if let Some(hash) = known.get(media) {
+                    sha256.clone_from(hash);
+                }
+            }
             doc.arrange();
-            doc.check_tracks()
+            doc.check_mix()
         })
     }
     /// Nothing that stays may still play into these.
     fn free_of(&self, gone: &BTreeSet<usize>) -> Result<()> {
-        let names = gone.iter().map(|&i| self.tracks[i].name.as_str());
-        let names = names.collect::<BTreeSet<_>>();
+        // Only auxiliaries are buses. Keys listen to any track.
+        let gone_tracks = || gone.iter().map(|&i| &self.tracks[i]);
+        let names = gone_tracks().map(|t| &t.name).collect::<BTreeSet<_>>();
+        let buses = gone_tracks().filter(|t| t.routing.auxiliary);
+        let buses = buses.map(|t| &t.name).collect::<BTreeSet<_>>();
         for (i, t) in self.tracks.iter().enumerate() {
             let sends = t.routing.sends.iter().map(|s| &s.bus);
-            let keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
-            let mut uses = t.routing.output.iter().chain(sends).chain(keys);
+            let uses = t.routing.output.iter().chain(sends);
+            let mut keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
+            let mut uses = uses.filter(|n| buses.contains(n));
             if !gone.contains(&i)
-                && let Some(bus) = uses.find(|n| names.contains(n.as_str()))
+                && let Some(bus) = uses.next().or(keys.find(|n| names.contains(n)))
             {
                 return Err(format!("{} still uses {bus}. Disconnect it first.", t.name).into());
             }
@@ -379,7 +388,8 @@ impl Session {
             }
             return Ok(());
         };
-        let before = midi::Score::compile(self)?.tempos();
+        let old = self.clone();
+        let before = old.conductor();
         for &i in gone {
             let Some(from) = &self.tracks[i].midi else {
                 continue;
@@ -409,12 +419,25 @@ impl Session {
         for &i in gone {
             next.tracks[i].midi = None;
         }
-        if midi::Score::compile(&next)?.tempos() != before {
+        midi::Score::compile(&next)?;
+        if next.conductor() != before {
             return Err(
-                "tracks disagree on the tempo. Clear the double tempo changes first.".into(),
+                "tracks disagree on the tempo, meter or key. Clear the double changes first."
+                    .into(),
             );
         }
         Ok(())
+    }
+    /// Tempo, meter and key changes in force. Of two at one place the later
+    /// track wins.
+    pub(super) fn conductor(&self) -> BTreeMap<(u8, u64), &[u8]> {
+        let events = self.tracks.iter().filter_map(|t| t.midi.as_ref());
+        let events = events.flat_map(|m| m.events.iter());
+        let signs = events.filter_map(|e| Some((e.meta?, e.tick, e.data.as_slice())));
+        signs
+            .filter(|s| matches!(s.0, 0x51 | 0x58 | 0x59))
+            .map(|(kind, tick, data)| ((kind, tick), data))
+            .collect()
     }
 
     /// Copy tracks with what the dialog asked for. Returns the new ones.
@@ -520,13 +543,16 @@ impl Session {
         let mut take = top(takes.max()).ok_or("take group limit")?;
         let mut folder = self.free_folder()?;
         let (mut takes, mut folders) = (BTreeMap::new(), BTreeMap::new());
-        let mut renamed = BTreeMap::new();
+        let (mut renamed, mut buses) = (BTreeMap::new(), BTreeMap::new());
         let mut out = Vec::new();
         for &i in unit {
             let mut t = self.tracks[i].clone();
             t.origin = None;
             t.name = copy_name(&t.name, names);
             renamed.insert(self.tracks[i].name.clone(), t.name.clone());
+            if t.routing.auxiliary {
+                buses.insert(self.tracks[i].name.clone(), t.name.clone());
+            }
             if !what.groups {
                 if what.automation {
                     self.apply(&mut t, &self.masters(i), lanes)?;
@@ -594,9 +620,11 @@ impl Session {
             }
             // Inside a copied folder everything feeds the copies.
             let sends = t.routing.sends.iter_mut().map(|s| &mut s.bus);
+            let uses = t.routing.output.iter_mut().chain(sends);
             let keys = t.inserts.iter_mut().filter_map(|i| i.key.as_mut());
-            for name in t.routing.output.iter_mut().chain(sends).chain(keys) {
-                if let Some(new) = renamed.get(name) {
+            let uses = uses.map(|n| (n, &buses)).chain(keys.map(|n| (n, &renamed)));
+            for (name, new) in uses {
+                if let Some(new) = new.get(name) {
                     name.clone_from(new);
                 }
             }
@@ -666,6 +694,17 @@ impl Session {
                         )
                         .into());
                     }
+                    // A mono strip hears one side of each plug-in.
+                    for sound in track.inserts.iter().filter_map(|i| i.impulse.as_ref()) {
+                        let hash = sound.sha256.as_deref();
+                        if doc.is_wide(project, pool, &sound.media, hash)? {
+                            return Err(format!(
+                                "{} runs through a stereo impulse response, which a mono track cannot use. Remove it first.",
+                                track.name
+                            )
+                            .into());
+                        }
+                    }
                     one_sided(track, &files)
                 };
                 let name = made[0].name.trim_end_matches(" · L").to_owned();
@@ -680,13 +719,14 @@ impl Session {
                 done.extend(sides);
             }
             let new = doc.weave(count, &anchors);
-            doc.check_tracks()?;
+            doc.check_mix()?;
             Ok(new)
         })
     }
 }
 
-/// Both sides of a stereo track as mono tracks that sum to the same sound.
+/// Both sides of a stereo track as mono tracks. Without plug-ins they sum to
+/// the same sound. Plug-ins become their mono versions.
 fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>) -> [Track; 2] {
     [0u8, 1].map(|side| {
         let right = side == 1;
