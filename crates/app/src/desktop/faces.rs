@@ -132,6 +132,15 @@ fn groups(s: &Spec) -> Vec<Group> {
         })
         .collect()
 }
+/// How many controls make up one of several numbered things in a row, such as
+/// the pads of a drum kit.
+fn unit<'a>(ids: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let number = |id: &str| id.split('_').find_map(|w| w.parse::<u32>().ok());
+    let all = ids.map(number).collect::<Option<Vec<_>>>()?;
+    let mut runs = all.chunk_by(|a, b| a == b).map(<[u32]>::len);
+    let first = runs.next()?;
+    (first > 1 && first < all.len() && runs.all(|r| r == first)).then_some(first)
+}
 /// Place the groups side by side and below each other in this width.
 fn arrange(groups: Vec<Group>, width: f32, top: f32) -> (Vec<Panel>, f32) {
     let (left, right) = (MARGIN, width - MARGIN);
@@ -167,9 +176,14 @@ fn arrange(groups: Vec<Group>, width: f32, top: f32) -> (Vec<Panel>, f32) {
         let across = natural - 2. * PAD;
         let rows = (wides.clone().sum::<f32>() / across - 0.01).ceil().max(1.);
         let most = (group.params.len() as f32 / rows).ceil() * CELL.x;
+        // Numbered things stay whole and stand below each other.
+        let one = unit(group.params.iter().map(|p| p.0.id));
+        let one = one.map(|n| wides.clone().take(n).sum::<f32>());
+        let one = one.filter(|w| *w <= across);
+        let most = one.map_or(most, |w| ((across + 0.5) / w).floor() * w);
         let (mut at, mut cells) = (start, Vec::new());
         for ((param, label), wide) in group.params.iter().zip(wides) {
-            let full = at.x + wide > start.x + across + 0.5 || at.x - start.x >= most;
+            let full = at.x + wide > start.x + across + 0.5 || at.x - start.x >= most - 0.5;
             if at.x > start.x && full {
                 at = vec2(start.x, at.y + CELL.y);
             }
@@ -750,6 +764,13 @@ mod tests {
         assert_eq!((&*delay[0].0, &*delay[1].0), ("Left", "Right"));
         assert_eq!(delay[0].1.last().unwrap(), "Invert");
         assert_eq!(named("verb").len(), 1);
+    }
+    #[test]
+    fn numbered_controls_stay_together() {
+        let ids = |all: &[&'static str]| unit(all.iter().copied());
+        assert_eq!(ids(&["pad_1", "pad_1_pan", "pad_2", "pad_2_pan"]), Some(2));
+        assert_eq!(ids(&["er_1_time", "er_2_time"]), None);
+        assert_eq!(ids(&["pad_1", "pad_1_pan", "level"]), None);
     }
     #[test]
     fn knobs_reach_both_ends_and_figures_read_back() {
