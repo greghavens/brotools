@@ -138,10 +138,18 @@ impl Arm {
     }
     /// Between Auto Input and Input Only for every track that records.
     pub fn turn_input(&mut self) {
-        match self.on.is_subset(&self.input) {
-            true => self.input.retain(|n| !self.on.contains(n)),
-            false => self.input.extend(&self.on),
+        self.set_input(!self.on.is_subset(&self.input));
+    }
+    /// Input Only or Auto Input for every track that records.
+    pub fn set_input(&mut self, only: bool) {
+        match only {
+            true => self.input.extend(&self.on),
+            false => self.input.retain(|n| !self.on.contains(n)),
         }
+    }
+    /// Whether any track records, and whether any is in Input Only.
+    pub fn any(&self) -> [bool; 2] {
+        [!self.on.is_empty(), !self.input.is_empty()]
     }
     /// Another session starts afresh.
     pub fn reset(&mut self) {
