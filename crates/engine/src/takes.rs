@@ -61,6 +61,9 @@ impl Session {
 
     /// Branch current clips without making another recording or copying samples.
     pub fn duplicate_take(&mut self, index: usize) -> Result<()> {
+        self.staged(|doc| doc.branch_take(index))
+    }
+    fn branch_take(&mut self, index: usize) -> Result<()> {
         validate(&self.tracks)?;
         let source = self.tracks.get(index).ok_or("unknown source track")?;
         if source.routing.auxiliary || source.midi.is_some() {
@@ -103,6 +106,7 @@ impl Session {
                 copies.push(copy);
             }
         }
+        self.renew_groups(copies.iter_mut().flat_map(|t| &mut t.clips))?;
         self.tracks.extend(copies);
         Ok(())
     }
@@ -135,6 +139,9 @@ impl Session {
             let mut replacement = Vec::new();
             let mut tail = Vec::new();
             for clip in &main.clips {
+                if clip.overlaps(&range) {
+                    clip.editable()?;
+                }
                 if let Some(before) = portion(clip, 0..range.start)? {
                     replacement.push(before);
                 }
@@ -144,7 +151,10 @@ impl Session {
             }
             let kept = replacement.len();
             for clip in &track.clips {
-                if let Some(piece) = portion(clip, range.clone())? {
+                if let Some(mut piece) = portion(clip, range.clone())? {
+                    // Groups of the alternate take stay with it.
+                    piece.props.groups.clear();
+                    piece.props.ungrouped.clear();
                     replacement.push(piece);
                 }
             }

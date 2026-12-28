@@ -1,11 +1,18 @@
 //! Control-side document preparation and deterministic stereo rendering.
+mod arrange;
+pub use arrange::Snap;
 mod assets;
 pub use assets::file_sha256;
 mod automation;
 pub use automation::{GainPoint, PanPoint};
+mod clips;
+pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
+mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
+mod groups;
+pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 pub mod midi;
 mod pan;
 pub mod plugins;
@@ -14,17 +21,21 @@ pub use pan::Pan;
 mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
+mod silence;
+pub use silence::{Naming, Quiet, Silence, Strip};
 mod stems;
 mod steps;
 mod stereo;
 pub use stereo::Side;
 mod takes;
 pub use takes::Take;
+mod trim;
+pub use trim::Trim;
 mod wav;
 pub use editor::{History, MediaPool, Mixer, Step};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -121,6 +132,8 @@ pub struct Clip {
     pub gain: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fades: Option<Fades>,
+    #[serde(default, skip_serializing_if = "ClipProps::is_plain")]
+    pub props: Box<ClipProps>,
 }
 
 /// Source-anchored ramps survive clip splits without moving the gain curve.
@@ -212,6 +225,7 @@ impl Session {
                     frames: reader.duration().into(),
                     fades: None,
                     gain: 1.,
+                    props: Default::default(),
                 }],
             });
         }
@@ -307,10 +321,13 @@ impl Session {
             {
                 return Err(format!("invalid pan automation in {}", t.name).into());
             }
-            if !sends.iter().all(|s| automation::valid(&s.gain_points)) {
+            if !sends
+                .iter()
+                .all(|s| automation::valid(&s.gain_points, automation::MAX_GAIN))
+            {
                 return Err(format!("invalid send automation in {}", t.name).into());
             }
-            if !automation::valid(&t.gain_points) {
+            if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
             }
             for note in &score.notes[index] {
@@ -326,9 +343,11 @@ impl Session {
                     track: index,
                     gain: 1.,
                     fades: None,
+                    line: Default::default(),
                 });
             }
-            for c in &t.clips {
+            let layers = clips::Layers::new(&t.clips);
+            for (n, c) in t.clips.iter().enumerate() {
                 let mut load = |media| -> Result<Arc<Vec<Frame>>> {
                     if let Some(audio) = resolved.get(media) {
                         return Ok(audio.clone());
@@ -354,15 +373,18 @@ impl Session {
                     .map_or(audio.len(), |r| r.len().min(audio.len()));
                 let stop = validate_region(t, c, length as u64)?;
                 end = end.max(stop);
-                regions.push(Region {
-                    source: Source::Audio(audio, right),
-                    start: c.start,
-                    stop,
-                    offset: c.offset,
-                    track: index,
-                    gain: if c.muted { 0. } else { c.gain },
-                    fades: c.fades,
-                });
+                for part in layers.audible(n) {
+                    regions.push(Region {
+                        source: Source::Audio(audio.clone(), right.clone()),
+                        start: part.start,
+                        stop: part.end,
+                        offset: c.offset + (part.start - c.start),
+                        track: index,
+                        gain: if c.muted { 0. } else { c.gain },
+                        fades: c.fades,
+                        line: c.props.line.clone(),
+                    });
+                }
             }
         }
 
@@ -399,6 +421,7 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
     if !gain.is_finite()
         || c.frames == 0
         || c.fades.is_some_and(|f| !f.valid(len))
+        || !automation::valid(&c.props.line, MAX_CLIP_GAIN * 1.0001)
         || c.offset.checked_add(c.frames).is_none_or(|n| n > len)
     {
         return Err(format!("invalid clip in {}", t.name).into());
@@ -468,6 +491,8 @@ struct Region {
     track: usize,
     gain: f32,
     fades: Option<Fades>,
+    /// Clip gain by frame of the recording.
+    line: Arc<[GainPoint]>,
 }
 pub struct Player {
     graph: Option<routing::Graph>,
@@ -748,7 +773,7 @@ impl Player {
             let sides = audio[src..src + n].iter().zip(&right[src..src + n]);
             // Keep the common static path vectorizable. Curves, fades and
             // live fader transitions only incur per-sample work when active.
-            if r.fades.is_none() && points.is_empty() && !trim.active() {
+            if r.fades.is_none() && r.line.is_empty() && points.is_empty() && !trim.active() {
                 let gains = trim.at(0).map(|g| r.gain * g);
                 for (o, (l, r)) in out[dst..dst + n].iter_mut().zip(sides) {
                     o[0] += l[0] * gains[0];
@@ -756,8 +781,10 @@ impl Player {
                 }
                 continue;
             }
+            let mut line = automation::Curve::new(&r.line, src as u64);
             for (index, (o, (left, right))) in out[dst..dst + n].iter_mut().zip(sides).enumerate() {
                 let level = curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
+                let level = level * line.sample();
                 let gains = trim.at(index + 1);
                 o[0] += left[0] * (r.gain * gains[0]) * level;
                 o[1] += right[1] * (r.gain * gains[1]) * level;
