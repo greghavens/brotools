@@ -10,6 +10,7 @@ use std::{fs, path::Path};
 
 mod check;
 mod mixer;
+mod original;
 mod save;
 
 const ORIGIN: u64 = 1_000_000_000_000;
@@ -295,13 +296,14 @@ fn listed_sessions_match_a_separate_reading() {
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
+        original::survives_in_place(Path::new(song), Path::new(audio), &raw);
     }
 }
 
 /// Joining the sides of a real session changes neither its sound nor its file.
 fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
-    let (before, _) = super::open(song, audio, true, &project).unwrap();
+    let (before, _) = super::open(raw, audio, true, &project).unwrap();
     let mut now = before.clone();
     now.join_sides();
     let sides = |s: &Session| s.tracks.iter().filter(|t| t.balance == -1.).count();
@@ -316,7 +318,7 @@ fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
         now.part_sides(&before) == before,
         "sides differ after parting"
     );
-    let (bytes, lost) = super::save(raw, audio, true, &project, &now).unwrap();
+    let (bytes, lost) = saved(raw, audio, &project, &now);
     assert!(bytes == raw && lost.is_empty(), "{lost:?}");
     let mut pool = brotools_engine::MediaPool::default();
     let mut a = before.audition(&project, &mut pool).unwrap();
@@ -355,10 +357,15 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             moved += 1;
         }
     }
-    let (bytes, lost) = super::save(raw, audio, true, &project, &now).unwrap();
+    let (bytes, lost) = saved(raw, audio, &project, &now);
     println!("{moved} strips saved, {} differences", lost.len());
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     assert_eq!(bytes.len(), raw.len());
+}
+/// The document with these edits, and those it could not take.
+fn saved(raw: &[u8], audio: &Path, project: &Path, now: &Session) -> (Vec<u8>, Vec<String>) {
+    let out = super::save(raw, audio, true, project, now).unwrap();
+    (out.bytes, out.missing)
 }
 fn rewritten(raw: &[u8]) -> Vec<u8> {
     super::tree::Document::read(raw).unwrap().write().unwrap()
