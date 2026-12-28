@@ -106,6 +106,64 @@ fn motors_without_touch_do_not_feed_back() {
 }
 
 #[test]
+fn a_hand_on_a_motor_without_touch_stops_it() {
+    let controls = "{does={fader=1},kind=\"cc\",channel=1,number=1,feedback=true},{does={fader=2},kind=\"cc\",channel=1,number=2}";
+    let mut state = state(&[0., 0.]);
+    let mut s = ready("touch=false", controls, &state);
+    s.receive(0, &[0xb0, 1, 0], ms(1));
+    s.events();
+    s.show(&state, ms(2));
+    state.tracks[0].fader = 1.;
+    s.show(&state, ms(2000));
+    s.output(0);
+    // Caught on the way up and pushed back.
+    s.receive(0, &[0xb0, 1, 50, 1, 40], ms(2100));
+    assert_eq!(positions(&mut s), [(100, 40)]);
+    state.tracks[0].fader = 0.9;
+    s.show(&state, ms(2110));
+    assert_eq!(s.output(0), [], "fought the hand");
+    // Fader 2 is never sent anywhere, so nothing of it is an echo.
+    state.tracks[1].fader = 1.;
+    s.show(&state, ms(3000));
+    s.receive(0, &[0xb0, 2, 127, 2, 64], ms(3001));
+    assert_eq!(positions(&mut s), [(101, 127), (101, 64)]);
+}
+
+#[test]
+fn a_fixed_fader_lets_go_as_soon_as_the_session_moves() {
+    let mut state = state(&[0.8, 0.]);
+    let mut s = ready(FIXED, FADERS, &state);
+    s.receive(0, &[0xb0, 7, 102], ms(1));
+    assert_eq!(positions(&mut s), [(100, 102)]);
+    state.tracks[0].fader = 0.1;
+    s.show(&state, ms(100));
+    s.receive(0, &[0xb0, 7, 103], ms(200));
+    assert_eq!(positions(&mut s), []);
+}
+
+#[test]
+fn repeats_and_resets_leave_nothing_down() {
+    let controls = "{does={button=\"play\"},kind=\"note\",channel=1,number=1},{does=\"touch_master\",kind=\"note\",channel=1,number=2},{does=\"master\",kind=\"cc14\",channel=1,number=3,feedback=true}";
+    let mut s = ready("", controls, &state(&[0., 0.]));
+    s.receive(0, &[0x90, 1, 9, 1, 9, 2, 9, 0xb0, 3, 64], ms(1));
+    let button = Button::Play;
+    let play = |down| Event::Button { button, down };
+    let on = Target::Master;
+    let touch = |held| Event::Touch { on, held };
+    let link = |up| Event::Link { unit: 0, up };
+    assert_eq!(s.events(), [link(true), play(true), touch(true)]);
+    s.receive(0, &[0xff], ms(2));
+    assert_eq!(s.events(), [touch(false), play(false), link(false)]);
+    // The high half from before the reset is forgotten, and all is redrawn.
+    s.output(0);
+    s.receive(0, &[0x90, 2, 9, 0xb0, 0x23, 1], ms(3));
+    assert_eq!(s.events(), [link(true), touch(true)]);
+    s.receive(0, &[0x90, 2, 0], ms(4));
+    s.show(&state(&[0., 0.]), ms(4));
+    assert_eq!(s.output(0), [0xb0, 3, 0, 0xb0, 0x23, 0]);
+}
+
+#[test]
 fn every_kind_of_message_is_understood() {
     let controls = "\
         {does=\"master\",kind=\"pitch\",channel=9},\
@@ -147,8 +205,14 @@ fn every_kind_of_message_is_understood() {
         ms(4),
     );
     assert_eq!(s.events(), []);
+    // The master has no motor, so it waits at the bottom, then counts as held.
     s.receive(0, &[0xe8, 0x7f, 0x7f], ms(5));
-    assert_eq!(s.events(), [], "no touch, so the motor moved it");
+    assert_eq!(s.events(), []);
+    s.receive(0, &[0xe8, 0, 0], ms(5));
+    let on = Target::Master;
+    let position = 0.;
+    let held = Event::Touch { on, held: true };
+    assert_eq!(s.events(), [held, Event::Fader { on, position }]);
     s.show(&state, ms(6));
     s.output(0);
     state.tracks[1].mute = true;
@@ -209,6 +273,10 @@ fn contradictions_in_a_profile_are_named() {
             "14-bit",
         ),
         ("{does={turn=1},kind=\"cc\",channel=1}", "mode"),
+        (
+            "{does={mute=1},kind=\"note\",channel=1,mode=\"latch\"}",
+            "mode",
+        ),
         (
             "{does={fader=1},kind=\"cc\",channel=1,mode=\"latch\"}",
             "mode",
