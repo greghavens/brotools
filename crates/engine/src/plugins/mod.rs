@@ -4,6 +4,7 @@ mod catalog;
 mod dynamics;
 mod eq;
 mod filter;
+mod pedals;
 mod space;
 mod vintage;
 use super::{Frame, Result, routing::TILE};
