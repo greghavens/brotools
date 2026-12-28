@@ -1,4 +1,5 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
+mod audiosuite;
 mod automation;
 mod clipboard;
 mod cycle;
@@ -167,6 +168,7 @@ struct Studio {
     clipboard: Option<clipboard::Audio>,
     paste_target: Option<usize>,
     editors: midi_editor::Editors,
+    suites: audiosuite::Suites,
     tempo: Option<tempo::Editor>,
     synth: Option<notes::SynthEditor>,
     gain_editor: Option<automation::GainEditor>,
@@ -845,6 +847,7 @@ impl Studio {
                     }
                 }
                 self.retiring = None;
+                self.quiet_audiosuite();
                 self.editors.ringing.clear();
                 self.playback = Some(output(
                     p,
@@ -2224,6 +2227,7 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_collection(ctx);
         self.poll_scan(ctx);
+        self.poll_audiosuite(ctx);
         self.editors.sweep();
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.
@@ -2293,6 +2297,7 @@ impl eframe::App for Studio {
             });
             stop |= self.floats(ctx, false);
             stop |= self.midi_editors(ctx, false);
+            stop |= self.audiosuites(ctx, false);
             stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
@@ -2302,6 +2307,7 @@ impl eframe::App for Studio {
         }
         if ctx.input(|i| i.viewport().close_requested())
             && self.collection.is_none()
+            && !self.suites.busy()
             && (self.dirty()
                 || self.clip_draft_changed()
                 || self.gain_draft_changed()
@@ -2317,6 +2323,7 @@ impl eframe::App for Studio {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.confirm_close
             && self.collection.is_none()
+            && !self.suites.busy()
         {
             self.recovery.clean();
             if self.recovery.needs_cleanup() && !self.allow_close {
@@ -2387,6 +2394,8 @@ impl eframe::App for Studio {
             self.preflight_window(ctx);
         } else if self.surfaces.is_open() {
             self.peripherals(ctx);
+        } else if self.suites.busy() {
+            self.audiosuite_progress(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
         } else if self.locations.is_some() {
@@ -2504,6 +2513,7 @@ impl eframe::App for Studio {
         self.poll_recovery(ctx);
         self.floats(ctx, free);
         self.midi_editors(ctx, free);
+        self.audiosuites(ctx, free);
         if self.surfaces(ctx, free)
             && let Err(e) = self.finish_take()
         {
