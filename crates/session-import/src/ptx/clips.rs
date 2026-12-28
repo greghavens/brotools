@@ -47,7 +47,8 @@ impl Heard {
             }
         }
         let fits = fade_in.checked_add(fade_out)? <= clip.frames;
-        (clip.gain == 1. && clip.frames > 0 && fits).then_some(Self {
+        let plain = clip.gain == 1. && clip.props.is_plain();
+        (plain && clip.frames > 0 && fits).then_some(Self {
             start: clip.start,
             offset: clip.offset,
             frames: clip.frames,
