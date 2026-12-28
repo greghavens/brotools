@@ -75,7 +75,10 @@ pub(super) fn groups(p: &egui::Painter, clips: &[Clip], lane: Rect, x: impl Fn(u
         let edge = Stroke::new(1_f32, C::from_gray(230));
         p.rect_stroke(place, 1., edge, egui::StrokeKind::Inside);
         if group.pass.is_none() && seen.width() > 14. && seen.height() > 20. {
-            let name = format!("Group · {}", name(clip));
+            let name = match group.name.is_empty() {
+                true => format!("Group · {}", name(clip)),
+                false => name(clip),
+            };
             let label = p.layout_no_wrap(name, FontId::proportional(10.), C::WHITE);
             let size = label.size() + vec2(6., 0.);
             let at = pos2(seen.left() + 1., seen.bottom() - size.y - 1.);
