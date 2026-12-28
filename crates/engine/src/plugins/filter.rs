@@ -102,6 +102,10 @@ impl Section {
     }
     /// Frames until the response is sixty decibels down, from the slowest pole.
     pub fn ring(&self) -> f64 {
+        if self.mix == [1., 0., 0.] {
+            // A band at zero gain passes audio through.
+            return 0.;
+        }
         let pole = match self.order {
             Order::Flat => return 0.,
             Order::First => (1. - 2. * self.a[0]).abs(),
