@@ -479,11 +479,8 @@ impl Studio {
         }
         let place = at(o, 58., 267., 20., 31.);
         // Flashes until it records.
-        let flash = self.tape.ready && ui.input(|i| i.time).rem_euclid(1.) < 0.5;
-        if self.tape.ready {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
-        }
-        let lit = rolling || flash;
+        let color = if self.tape.ready { arm::flash(ui) } else { RED };
+        let lit = rolling || self.tape.ready;
         let press = key(
             ui,
             place,
@@ -491,7 +488,7 @@ impl Studio {
                 "Record",
                 "Record · Play then starts it · F12 or Ctrl+Space at once",
             )
-            .lit(lit, RED),
+            .lit(lit, color),
         );
         icons::mark(ui, place, "record", if lit { C::WHITE } else { RED });
         if press.clicked()
