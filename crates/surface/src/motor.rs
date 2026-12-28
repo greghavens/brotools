@@ -70,7 +70,7 @@ impl Motor {
             let at = o
                 .way
                 .map_or(position, |(low, high)| position.clamp(low, high));
-            Some(wider((at, at), o.goal))
+            wider((at, at), o.goal)
         };
         let moved = self.moved;
         let Some((order, older)) = self.orders.split_last_mut() else {
@@ -84,28 +84,25 @@ impl Motor {
             let late = |o: &Order| since(o.at) < ECHO && away(o) <= o.same;
             return stands || older.iter().any(late);
         }
-        // A motor that had not arrived needs a moment to turn round. While it
-        // may still head for an older goal, every later order starts from
-        // anywhere on that way.
-        let mut turning = false;
-        let mut ahead = (position, position);
+        // A motor needs a moment to turn round. While it may still head for an
+        // older goal, every later order starts from anywhere on that way.
+        let mut ahead = None;
         for i in 0..older.len() {
             let replaced = older.get(i + 1).map_or(order.at, |next| next.at);
             let old = &mut older[i];
-            let near = |(low, high): (f32, f32)| old.goal - low <= PULL && high - old.goal <= PULL;
-            let arrived = old.way.is_some_and(near);
-            let heading = since(replaced) < TURN && !arrived && on_way(old);
-            let way = wider(ahead, old.goal);
-            old.way = if turning { Some(way) } else { rest(old) };
+            let heading = since(replaced) < TURN && on_way(old);
+            old.way = Some(ahead.map_or(rest(old), |a| wider(a, old.goal)));
             if heading {
-                turning = true;
-                ahead = way;
+                ahead = old.way;
             }
         }
-        let echo = turning || stands || (since(order.at) < TRAVEL && on_way(order));
-        ahead = wider(ahead, order.goal);
-        order.way = if turning { Some(ahead) } else { rest(order) };
-        self.range = Some(ahead);
+        let echo = ahead.is_some() || stands || (since(order.at) < TRAVEL && on_way(order));
+        order.way = Some(ahead.map_or(rest(order), |a| wider(a, order.goal)));
+        if echo {
+            // Not from the report itself, or every order would allow another
+            // PULL.
+            self.range = order.way;
+        }
         echo
     }
     /// A hand moved it. A motor's earlier orders say nothing any more.
@@ -258,6 +255,80 @@ mod tests {
         assert!(m.echo(0.45, true, ms(1155)));
         assert!(m.echo(0.54, true, ms(1215)));
         assert!(m.echo(0.5, true, ms(1240)));
+    }
+    /// Random orders to a simulated motor that turns up to 90 ms late and takes
+    /// 400 ms from end to end. Halfway, a hand may pull it below every goal.
+    #[test]
+    fn random_travel_is_no_hand_and_a_random_pull_is_one() {
+        let mut seed = 1u32;
+        let mut random = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        for run in 0..4000 {
+            let pull = run % 2 == 1;
+            let mut m = Motor::default();
+            let mut at = 0.3 + random(70) as f32 / 100.;
+            m.hand(at, true);
+            // Where the motor heads, and what it will turn to and when.
+            let (mut heads, mut next) = (at, Vec::new());
+            let (mut lowest, mut now, mut noticed) = (at, 1000, false);
+            for tick in 0..120 {
+                let held = pull && tick >= 60;
+                let step = 5 + random(10) as u64;
+                now += step;
+                if random(6) == 0 && !held {
+                    let goal = 0.3 + random(70) as f32 / 100.;
+                    lowest = lowest.min(goal);
+                    m.order((goal, NEAR), ms(now));
+                    next.push((now + random(90) as u64, goal));
+                }
+                while let Some(&(_, goal)) = next.first().filter(|n| n.0 <= now) {
+                    heads = goal;
+                    next.remove(0);
+                }
+                let reach = step as f32 / 400.;
+                let to = if held { 0. } else { heads };
+                let before = at;
+                at += (to - at).clamp(-reach, reach);
+                if at == before {
+                    continue;
+                }
+                let report = (at * 127.).round() / 127.;
+                let echo = m.echo(report, true, ms(now));
+                if !held {
+                    assert!(echo, "run {run} tick {tick}: travel taken for a hand");
+                } else if !echo {
+                    noticed = true;
+                    break;
+                } else {
+                    let far = report < lowest - 2. * PULL;
+                    assert!(!far, "run {run} tick {tick}: a pull went unnoticed");
+                }
+            }
+            assert!(noticed || !pull, "run {run}: never noticed");
+        }
+    }
+    #[test]
+    fn a_slow_pull_is_noticed_across_orders() {
+        let step = |n: f32| n / 127.;
+        let mut m = Motor::default();
+        m.hand(0., true);
+        m.order((step(100.), NEAR), ms(1000));
+        assert!(m.echo(step(51.), true, ms(1100)));
+        m.order((step(110.), NEAR), ms(1110));
+        m.order((step(120.), NEAR), ms(1150));
+        assert!(m.echo(step(49.), true, ms(1155)));
+        assert!(!m.echo(step(47.), true, ms(1215)));
+        // The same with an order after every report.
+        let mut m = Motor::default();
+        m.hand(step(51.), true);
+        m.order((step(100.), NEAR), ms(1000));
+        assert!(m.echo(step(49.), true, ms(1010)));
+        m.order((step(101.), NEAR), ms(1020));
+        assert!(!m.echo(step(47.), true, ms(1030)));
     }
     #[test]
     fn a_pull_away_from_two_goals_ahead_is_a_hand() {
