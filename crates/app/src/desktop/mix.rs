@@ -169,6 +169,7 @@ impl Studio {
                         color: tracks::color(doc, i),
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, track),
+                        arm: self.arm.lamp(i, self.io.channels(true)),
                         picked: self.paste_target == Some(i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,
@@ -215,6 +216,8 @@ impl Studio {
                 self.solo.press(doc, i, how);
                 self.mix();
             }
+            Ask::Arm(how) => self.arm(i, how),
+            Ask::Source(choice) => self.choose_source(i, choice),
             Ask::MuteAll(mute) => {
                 self.mix_before.get_or_insert_with(|| doc.clone());
                 doc.tracks.iter_mut().for_each(|t| t.mute = mute);
@@ -312,6 +315,7 @@ struct Strip<'a> {
     color: C,
     solo: bool,
     safe: bool,
+    arm: arm::Lamp,
     picked: bool,
     meter: Meter,
     ahead: bool,
@@ -366,7 +370,8 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
     ui.painter()
         .rect_filled(at(y + 2., 3., 49., 73.), 2., SHADE);
     head(ui, y, "I / O");
-    tracks::source(ui, at(y + 14., 5., 17., 69.), track);
+    let choice = arm::source(ui, at(y + 14., 5., 17., 69.), track, look.arm.width);
+    ask = choice.map(Ask::Source).or(ask);
     ask = tracks::output(ui, at(y + 32., 5., 17., 69.), track, look.buses).or(ask);
     y += PATHS;
 
@@ -397,6 +402,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         ],
         track,
         (look.solo, look.safe),
+        look.arm,
     )
     .or(ask);
     let mut gain = track.gain;
