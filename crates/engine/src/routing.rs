@@ -20,6 +20,9 @@ pub struct Routing {
     /// None is the stereo master. Other names address unique auxiliary tracks.
     pub output: Option<String>,
     pub sends: Vec<Send>,
+    /// Plays audio of its own and takes no input. Only set for playback.
+    #[serde(skip)]
+    pub(super) frozen: bool,
 }
 impl Routing {
     pub fn direct(&self) -> bool {
@@ -58,6 +61,7 @@ impl Track {
             gain_points: Default::default(),
             inserts: vec![],
             clips: vec![],
+            frozen: None,
             routing: Routing {
                 auxiliary: true,
                 ..Default::default()
@@ -187,7 +191,7 @@ impl Graph {
             .enumerate()
             .filter(|(_, t)| t.routing.auxiliary)
         {
-            if !t.clips.is_empty() || t.midi.is_some() {
+            if !t.routing.frozen && (!t.clips.is_empty() || t.midi.is_some()) {
                 return Err(format!("auxiliary {} cannot contain source regions", t.name).into());
             }
             if t.name.trim().is_empty()
@@ -229,7 +233,7 @@ impl Graph {
                 incoming[edge.target] += 1;
             }
             nodes.push(Node {
-                auxiliary: t.routing.auxiliary,
+                auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
                 entry: Pad::new(0),
                 level: Pad::new(0),
@@ -271,6 +275,11 @@ impl Graph {
         }
         if order.len() != tracks.len() {
             return Err("feedback cycle in auxiliary outputs, sends or key inputs".into());
+        }
+        // What goes to a frozen auxiliary is in its audio already.
+        for node in &mut nodes {
+            node.edges
+                .retain(|e| e.key.is_some() || !tracks[e.target].routing.frozen);
         }
         // Delay the early arrivals so parallel paths stay in phase.
         let mut arrive = vec![0usize; tracks.len()];
