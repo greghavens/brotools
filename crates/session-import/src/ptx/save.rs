@@ -299,8 +299,106 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
                 .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
 }
 
-/// Edits that a reopened session does not show, one per line.
-pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<String> {
+/// An edit that a reopened session does not show.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Lost {
+    /// The track, or None for the session.
+    track: Option<(Option<u64>, String)>,
+    what: &'static str,
+}
+impl Lost {
+    fn of(track: &Track, what: &'static str) -> Self {
+        Self {
+            track: Some((track.origin, track.name.clone())),
+            what,
+        }
+    }
+    /// The same thing on the same track, whatever that is called by now.
+    fn meets(&self, other: &Self) -> bool {
+        let place = |l: &Self| l.track.as_ref().map(|t| t.0);
+        let named = place(self) != Some(None);
+        named && self.what == other.what && place(self) == place(other)
+    }
+}
+impl From<&'static str> for Lost {
+    fn from(what: &'static str) -> Self {
+        Self { track: None, what }
+    }
+}
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match &self.track {
+            Some((_, name)) => write!(f, "{name}: {}", self.what),
+            None => f.write_str(self.what),
+        }
+    }
+}
+/// One line for each. `undone` is what an earlier save had put in the file
+/// and this one takes out again.
+pub(super) fn lines(lost: &[Lost], undone: &[Lost]) -> Vec<String> {
+    let line = |l: &Lost| match undone.iter().any(|u| u.meets(l)) {
+        true => format!("{l}, and what was saved of it before goes back to how it was opened"),
+        false => l.to_string(),
+    };
+    lost.iter().map(line).collect()
+}
+
+/// The session with the last saved state wherever an edit cannot be written,
+/// so that a save never undoes the one before it.
+pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session {
+    let mut out = now.clone();
+    let mut used = BTreeMap::<u64, usize>::new();
+    for origin in now.tracks.iter().filter_map(|t| t.origin) {
+        *used.entry(origin).or_default() += 1;
+    }
+    for old in &last.tracks {
+        let Some(origin) = old.origin else { continue };
+        if used.get(&origin) != Some(&1) {
+            // Removed, or copied so that none of them is the original.
+            let copies = out.tracks.iter_mut().filter(|t| t.origin == Some(origin));
+            copies.for_each(|t| t.origin = None);
+            out.tracks.push(old.clone());
+            continue;
+        }
+        let mut tracks = out.tracks.iter_mut();
+        let Some(track) = tracks.find(|t| t.origin == Some(origin)) else {
+            continue;
+        };
+        let here = |l: &&Lost| matches!(&l.track, Some((Some(o), _)) if *o == origin);
+        for lost in lost.iter().filter(here) {
+            match lost.what {
+                "name" => track.name.clone_from(&old.name),
+                "fader" | "volume automation" => {
+                    (track.gain, track.gain_points) = (old.gain, old.gain_points.clone());
+                }
+                "mute" => track.mute = old.mute,
+                "pan" | "pan automation" => {
+                    (track.pan, track.balance) = (old.pan, old.balance);
+                    track.pan_points = old.pan_points.clone();
+                }
+                "clips" => (track.clips, track.take) = (old.clips.clone(), old.take),
+                "notes" => track.midi.clone_from(&old.midi),
+                "output and sends" => track.routing.clone_from(&old.routing),
+                "plug-ins" => track.inserts.clone_from(&old.inserts),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+/// Gives a reopened session the exact values it was written from, where the
+/// original format rounds them.
+pub(super) fn settle(reopened: &mut Session, written: &Session) {
+    let tracks = Tracks::of(written);
+    for track in &mut reopened.tracks {
+        if let Some(from) = track.origin.and_then(|o| tracks.get(o)) {
+            align(from, track);
+        }
+    }
+}
+
+/// Edits that a reopened session does not show.
+pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<Lost> {
     let mut out = Vec::new();
     if now.sample_rate != reopened.sample_rate {
         out.push("Sample rate".into());
@@ -321,7 +419,7 @@ pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<String> {
             a.origin == b.origin && (a.origin.is_some() || a.name == b.name)
         });
         let Some(twin) = twin else {
-            out.push(format!("{}: new track", a.name));
+            out.push(Lost::of(a, "new track"));
             continue;
         };
         left.remove(&twin);
@@ -339,13 +437,13 @@ pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<String> {
     for track in left.into_iter().map(|n| &reopened.tracks[n]) {
         // A master fader that left unity gets a second track for its inserts.
         if !track.origin.is_some_and(|o| racks.contains(&o)) {
-            out.push(format!("{}: removed track", track.name));
+            out.push(Lost::of(track, "removed track"));
         }
     }
     out
 }
-fn differences(a: &Track, b: &Track, out: &mut Vec<String>) {
-    let mut b = b.clone();
+/// Gives `b` the values of `a` that the original format cannot tell apart.
+fn align(a: &Track, b: &mut Track) {
     // The original format is coarser than ours. Half a step is no loss.
     if tenths(a.gain).is_some_and(|g| tenths(b.gain) == Some(g)) {
         b.gain = a.gain;
@@ -361,16 +459,23 @@ fn differences(a: &Track, b: &Track, out: &mut Vec<String>) {
         }
     }
     // Drawn moves are compared by what is heard.
-    if !(a.gain_points.is_empty() && b.gain_points.is_empty()) && lanes::alike(a, &b) {
+    if !(a.gain_points.is_empty() && b.gain_points.is_empty()) && lanes::alike(a, b) {
         (b.gain, b.gain_points) = (a.gain, a.gain_points.clone());
     }
     let center = |t: &Track| t.pan.map(|p| p.center);
     if !(a.pan_points.is_empty() && b.pan_points.is_empty())
-        && center(a) == center(&b)
-        && lanes::alike_pans(a, &b)
+        && center(a) == center(b)
+        && lanes::alike_pans(a, b)
     {
         (b.pan, b.pan_points) = (a.pan, a.pan_points.clone());
     }
+    if same_clips(&a.clips, &b.clips) {
+        b.clips.clone_from(&a.clips);
+    }
+}
+fn differences(a: &Track, b: &Track, out: &mut Vec<Lost>) {
+    let mut b = b.clone();
+    align(a, &mut b);
     for (what, same) in [
         ("name", a.name == b.name),
         ("fader", a.gain == b.gain),
@@ -378,13 +483,13 @@ fn differences(a: &Track, b: &Track, out: &mut Vec<String>) {
         ("pan", (a.pan, a.balance) == (b.pan, b.balance)),
         ("volume automation", a.gain_points == b.gain_points),
         ("pan automation", a.pan_points == b.pan_points),
-        ("clips", same_clips(&a.clips, &b.clips) && a.take == b.take),
+        ("clips", (&a.clips, a.take) == (&b.clips, b.take)),
         ("notes", a.midi == b.midi),
         ("output and sends", a.routing == b.routing),
         ("plug-ins", a.inserts == b.inserts),
     ] {
         if !same {
-            out.push(format!("{}: {what}", a.name));
+            out.push(Lost::of(a, what));
         }
     }
 }
