@@ -154,7 +154,7 @@ impl Clip {
 pub(super) struct Numbers {
     /// None once they have run out.
     next: Option<u32>,
-    made: BTreeMap<(Key, u64), u32>,
+    made: BTreeMap<(Key, Option<(u64, bool)>), u32>,
 }
 impl Numbers {
     pub fn new(doc: &Session) -> Self {
@@ -174,12 +174,13 @@ impl Numbers {
         self.next = id.checked_add(1);
         Ok(id)
     }
-    fn of(&mut self, key: Key, at: u64) -> Result<u32> {
-        if let Some(&id) = self.made.get(&(key, at)) {
+    /// One number per group, or per side of a cut through it.
+    fn of(&mut self, key: Key, cut: Option<(u64, bool)>) -> Result<u32> {
+        if let Some(&id) = self.made.get(&(key, cut)) {
             return Ok(id);
         }
         let id = self.take()?;
-        self.made.insert((key, at), id);
+        self.made.insert((key, cut), id);
         Ok(id)
     }
     /// Give one set of copies groups of their own.
@@ -190,9 +191,9 @@ impl Numbers {
             let mut groups = std::mem::take(&mut clip.props.groups);
             for group in &mut groups {
                 let root = group.root(clip);
-                group.id = self.of(group.key(clip), 0)?;
+                group.id = self.of(group.key(clip), None)?;
                 if let Some(from) = &mut group.cut_from {
-                    from.id = self.of(root, 0)?;
+                    from.id = self.of(root, None)?;
                 }
             }
             clip.props.groups = groups;
@@ -234,11 +235,12 @@ pub(super) fn part_groups(
             if group.pass.is_none() && across(group, clip) {
                 let (start, end) = (group.begin(clip), group.stop(clip));
                 let root = group.root(clip);
-                if clip.start >= at {
-                    group.id = numbers.of(group.key(clip), at)?;
-                    group.place(clip, edge, end)?;
-                } else {
-                    group.place(clip, start, edge)?;
+                // Both sides, as other tracks may keep the group uncut.
+                let right = clip.start >= at;
+                group.id = numbers.of(group.key(clip), Some((at, right)))?;
+                match right {
+                    true => group.place(clip, edge, end)?,
+                    false => group.place(clip, start, edge)?,
                 }
                 group.set_root(clip, root)?;
             }
@@ -343,8 +345,9 @@ pub(super) fn rejoin(
             healed.push(whole);
         }
     }
+    let mut changed = BTreeSet::new();
     for h in healed {
-        // The part that gives its number, those that never were cut first.
+        // The joined part that gives its number. Larger ones keep theirs.
         let mut lead = None;
         let mut rest = false;
         for (t, clip) in clips_of(tracks) {
@@ -364,17 +367,23 @@ pub(super) fn rejoin(
                     )
                     .into());
                 }
-                if begin >= h.start {
-                    let rank = (begin, inside, g.id);
-                    lead = Some(lead.map_or(rank, |l: (i128, bool, u32)| l.min(rank)));
+                if inside {
+                    let rank = (begin, g.id);
+                    lead = Some(lead.map_or(rank, |l: (i128, u32)| l.min(rank)));
                 }
             }
         }
-        let Some((_, _, id)) = lead else {
+        let Some((_, part)) = lead else {
             continue;
         };
-        let complete = !rest && (id, h.start) == h.root;
-        for clip in tracks.iter_mut().flat_map(|t| &mut t.clips) {
+        let complete = !rest && h.start == h.root.1;
+        let id = if complete { h.root.0 } else { part };
+        let clips = tracks.iter_mut().enumerate();
+        let clips = clips.flat_map(|(t, track)| {
+            let row = track.clips.iter_mut().enumerate();
+            row.map(move |(c, clip)| ((t, c), clip))
+        });
+        for (at, clip) in clips {
             let mut groups = clip.props.groups.clone();
             for g in groups.iter_mut().filter(|g| g.root(clip) == h.root) {
                 if g.begin(clip) < h.start || h.end < g.stop(clip) {
@@ -390,7 +399,22 @@ pub(super) fn rejoin(
             if groups != clip.props.groups {
                 clip.editable()?;
                 clip.props.groups = groups;
+                changed.insert(at);
             }
+        }
+    }
+    for (t, c) in changed {
+        let clip = &tracks[t].clips[c];
+        let nested =
+            clip.props.groups.windows(2).all(|g| {
+                g[0].begin(clip) <= g[1].begin(clip) && g[1].stop(clip) <= g[0].stop(clip)
+            });
+        if !nested {
+            let name = &tracks[t].name;
+            return Err(format!(
+                "another clip group on {name} holds only part of this one. Ungroup that first."
+            )
+            .into());
         }
     }
     Ok(())
@@ -517,7 +541,7 @@ impl Session {
                 taken.retain(|g| g.pass.is_none());
                 for group in &mut taken {
                     // Regroup finds the members by number once they moved.
-                    group.id = numbers.of(group.key(clip), 0)?;
+                    group.id = numbers.of(group.key(clip), None)?;
                 }
                 if !taken.is_empty() {
                     clip.props.ungrouped = taken;
