@@ -423,13 +423,18 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
-    fn mix(&self) {
+    fn mix(&mut self) {
+        let mut current = true;
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             for (i, t) in doc.tracks.iter().enumerate() {
                 let mut level = t.clone();
                 level.mute |= !t.routing.auxiliary && self.solo.is_some_and(|s| s != i);
-                play.mixer.set(i, &level);
+                current &= play.mixer.set(i, &level);
             }
+        }
+        if !current {
+            // The strip changed its kind of pan. Prepare again on the next play.
+            self.end_playback("Stopped to change the pan");
         }
     }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
