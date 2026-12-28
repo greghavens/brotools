@@ -60,7 +60,9 @@ pub(super) struct Feed {
     pub right: Option<i32>,
     pub volumes: Lane,
     pub mutes: Lane,
-    pub pan_moves: bool,
+    /// Left and right position over time. Empty for a side without a panner.
+    pub lefts: Lane,
+    pub rights: Lane,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Slot {
@@ -264,7 +266,6 @@ fn feed(c: &Container, b: &Block, budget: &mut usize) -> Result<Feed> {
     });
     let mut next = || sides.next().transpose().map(Option::flatten);
     let (a, b2) = (next()?, next()?);
-    let moves = |l: &Option<Lane>| l.as_ref().is_some_and(Lane::moves);
     Ok(Feed {
         to: b
             .of(0x260e)
@@ -274,9 +275,10 @@ fn feed(c: &Container, b: &Block, budget: &mut usize) -> Result<Feed> {
         volume,
         mute,
         follows,
-        pan_moves: moves(&a) || moves(&b2),
-        left: a.map(|_| left),
-        right: b2.map(|_| right),
+        left: a.as_ref().map(|_| left),
+        right: b2.as_ref().map(|_| right),
+        lefts: a.unwrap_or_default(),
+        rights: b2.unwrap_or_default(),
         volumes,
         mutes,
     })
