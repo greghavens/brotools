@@ -294,8 +294,6 @@ pub(crate) struct DigiNet {
     /// Numbers of the last frames that were carried out, and the highest.
     done: VecDeque<u32>,
     newest: Option<u32>,
-    /// A number from before the highest that was not a repetition.
-    stale: Option<u32>,
     nudge: bool,
     held: [Option<Button>; 2],
     grips: [Grip; MOST_STRIPS],
@@ -348,7 +346,6 @@ impl DigiNet {
             spoke: Duration::ZERO,
             done: VecDeque::new(),
             newest: None,
-            stale: None,
             nudge: false,
             held: [None; 2],
             grips: [Grip::default(); MOST_STRIPS],
@@ -392,8 +389,10 @@ impl DigiNet {
         flight.is_some_and(|f| f.left && f.counter == counter)
     }
     fn expire(&mut self, now: Duration, io: &mut Io) {
-        for (strip, grip) in self.grips.iter_mut().enumerate() {
-            if grip.over(now) {
+        for strip in 0..self.desk.strips {
+            if self.grips[strip].over(now) {
+                // From here on the session says where it stands.
+                self.release_motor(strip as u8);
                 io.inputs.push(Input::Touch(strip, false));
             }
         }
@@ -426,8 +425,8 @@ impl DigiNet {
             self.send(DATA, commands, now);
         }
     }
-    /// Takes back every order for a fader that a hand is now on. If its frame
-    /// has to be sent again, a lamp as it is takes the place of the order.
+    /// Takes back every order for a fader. If its frame has to be sent again, a
+    /// lamp as it is takes the place of the order.
     fn release_motor(&mut self, strip: u8) {
         self.queue.retain(|c| c.0 != Some(strip));
         let lamp = light(NUDGE.0, NUDGE.1, self.nudge);
@@ -468,24 +467,19 @@ impl DigiNet {
             }
             DATA if self.link == Link::Up => {
                 let number = word(4);
+                let known = self.done.contains(&number) || header[12..14] != [0, 0];
+                let after = |old: u32| number.wrapping_sub(old) as i32 > 0;
+                if !known && self.newest.is_some_and(|n| !after(n)) {
+                    // It counts from the start again. Without an answer it
+                    // gives us up and announces itself.
+                    return self.lose(io);
+                }
                 io.bytes.extend(frame(ACK, self.counter, number, 0, 0, &[]));
                 // It repeats what it thinks was lost.
-                if self.done.contains(&number) {
+                if self.done.contains(&number) || self.newest.is_some_and(|n| !after(n)) {
                     return;
                 }
-                let after = |old: u32| number.wrapping_sub(old) as i32 > 0;
-                if self.newest.is_some_and(|n| !after(n)) {
-                    // Two new ones in a row mean that it counts from the start
-                    // again. One can be a straggler.
-                    let first = header[12..14] == [0, 0];
-                    if !first || !self.stale.is_some_and(after) {
-                        self.stale = first.then_some(number);
-                        return;
-                    }
-                    self.done.clear();
-                    self.message(Message::Cut(0, None), now, io);
-                }
-                (self.newest, self.stale) = (Some(number), None);
+                self.newest = Some(number);
                 if self.done.len() == REMEMBERED {
                     self.done.pop_front();
                 }
@@ -497,13 +491,20 @@ impl DigiNet {
                 for b in body.iter().chain(&[0xf7]) {
                     parser.feed(*b, &mut |m| {
                         // Both halves of a position are one.
-                        let low = matches!(m, Message::Short(0xb0, 0x20..=0x3f, _));
-                        commands += u8::from(!(low && self.high.is_some()));
+                        commands += match m {
+                            Message::Short(0xb0, 0..=0x1f, _) => 0,
+                            Message::Short(0xb0, 0x20..=0x3f, _) => {
+                                usize::from(self.high.is_some())
+                            }
+                            _ => 1,
+                        };
                         self.message(m, now, io);
                     });
                 }
-                // What is missing may have been a release.
-                if body.first().is_some_and(|b| *b >= 0x80) && commands < header[15] {
+                // What is missing may have been a release. A body that starts
+                // without a status is something else.
+                let read = body.first().is_none_or(|b| *b >= 0x80);
+                if read && commands < usize::from(header[15]) {
                     self.message(Message::Cut(0, None), now, io);
                 }
             }
