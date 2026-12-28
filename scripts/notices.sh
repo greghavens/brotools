@@ -14,11 +14,15 @@ for target in "$@"; do
   platforms+=(--filter-platform "$target")
 done
 # Print a file's copyright lines that still name someone once the prefix and dates go.
-# Text in brackets that is no address is a blank to fill in, so such a line names nobody.
+# After <mail@host> and <https://site> go, any other bracket marks a blank to fill in,
+# so such a line names nobody.
 names_holder() {
-  tr -d '\r' < "$1" | LC_ALL=C awk '{ line = tolower($0) }
+  tr -d '\r' < "$1" | LC_ALL=C awk '{
+      line = tolower($0)
+      gsub(/<[^ <>]+@[^ <>]+\.[^ <>]+>|<https?:\/\/[^ <>]+>/, "", line)
+    }
     line ~ /^[^a-z]*(\(c\) *)?copyright/ && line ~ /[0-9][0-9][0-9][0-9]|\(c\)|\302\251/ &&
-      line !~ /[<{[][^]>}@:]*([]>}]|$)/ {
+      line !~ /[][<>{}]/ {
       gsub(/\(c\)|copyright|all rights reserved|present|[^a-z]/, "", line)
       if (length(line) > 2) print
     }'
