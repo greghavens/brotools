@@ -2,7 +2,7 @@
 use super::{
     Frame, GainPoint, Mixer, Result, Track,
     automation::{Curve, Trim},
-    plugins::{self, Controls, MAX_TAIL, Pad, Rack},
+    plugins::{self, Controls, MAX_TAIL, Pad, Plan, Rack},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -94,20 +94,24 @@ fn add(input: &[Frame], output: &mut [Frame], gain: Frame, send: f32) {
 
 impl Graph {
     pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
-        plugins::preflight(tracks, rate)?;
         let mut key_count = 0;
-        let (mut racks, mut wanted, mut controls) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, t) in tracks.iter().enumerate() {
-            let (rack, keys, live) = Rack::build(&t.inserts, &t.name, rate, &mut key_count)?;
-            racks.push(rack);
-            wanted.extend(keys.into_iter().map(|(name, k, ahead)| (i, name, k, ahead)));
-            controls.push(live);
-        }
-        let processed = controls.iter().flatten().any(Option::is_some);
-        let controls = Controls::new(controls);
+        let plans = tracks
+            .iter()
+            .map(|t| Plan::new(&t.inserts, &t.name, rate, &mut key_count))
+            .collect::<Result<Vec<_>>>()?;
+        let processed = plans.iter().any(|p| p.active);
+        let build = || {
+            let mut keys = 0;
+            let built = tracks
+                .iter()
+                .map(|t| Rack::build(&t.inserts, rate, &mut keys));
+            let (racks, live): (Vec<_>, Vec<_>) = built.unzip();
+            (racks, Controls::new(live))
+        };
         let direct = !processed && tracks.iter().all(|t| t.routing.direct());
         if !capture && direct {
-            return Ok((None, controls));
+            // Nothing here is processed, so this only lists absent controls.
+            return Ok((None, build().1));
         }
         let mut names = BTreeMap::new();
         for (i, t) in tracks
@@ -164,8 +168,10 @@ impl Graph {
             });
         }
         let mut ahead = vec![0; key_count];
-        for (target, name, key, before) in wanted {
-            let mut found = tracks.iter().enumerate().filter(|(_, t)| t.name == name);
+        let wanted = plans.iter().enumerate();
+        let wanted = wanted.flat_map(|(i, p)| p.keys.iter().map(move |k| (i, k)));
+        for (target, &(ref name, key, before)) in wanted {
+            let mut found = tracks.iter().enumerate().filter(|(_, t)| t.name == *name);
             let (Some((source, _)), None) = (found.next(), found.next()) else {
                 return Err(format!(
                     "key input {name:?} on {} needs exactly one track with that name",
@@ -201,7 +207,7 @@ impl Graph {
         let mut arrive = vec![0usize; tracks.len()];
         let mut late = vec![0usize; tracks.len()];
         for &i in &order {
-            late[i] = arrive[i] + racks[i].latency;
+            late[i] = arrive[i] + plans[i].latency;
             for edge in &nodes[i].edges {
                 arrive[edge.target] = arrive[edge.target].max(late[i]);
             }
@@ -211,7 +217,7 @@ impl Graph {
             .map(|i| late[i])
             .max()
             .unwrap_or(0);
-        // A long chain can make every parallel path wait. Size that first.
+        // Add up every delay line before allocating the first one.
         let mut frames = 0f64;
         for (i, node) in nodes.iter().enumerate() {
             if !node.auxiliary {
@@ -228,7 +234,9 @@ impl Graph {
                 frames += (arrive[edge.target] + extra - late[i]) as f64;
             }
         }
-        plugins::check_storage(frames * size_of::<Frame>() as f64)?;
+        let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
+        plugins::check_storage(lines + frames * size_of::<Frame>() as f64)?;
+        let (racks, controls) = build();
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
             if !node.auxiliary {
                 node.entry = Pad::new(arrive[i]);
