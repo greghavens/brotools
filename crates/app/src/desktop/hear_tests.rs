@@ -84,7 +84,7 @@ impl Room {
                 *outputs += 1;
                 Ok(playback)
             },
-            |want, _, out| {
+            |want, out| {
                 *inputs += 1;
                 if fail {
                     return Err("no such input".into());
@@ -209,7 +209,10 @@ fn a_device_that_fails_is_told_once_and_tried_after_a_change() -> Result<()> {
     room.step(5);
     assert_eq!(room.opened, [1; 2]);
     let status = &room.studio.status;
-    assert_eq!(status, "Error · inputs are not heard: no such input");
+    assert_eq!(
+        status,
+        "Error · inputs are not heard: the default input: no such input"
+    );
     assert!(room.studio.ears.idle.is_none());
     room.fail = false;
     room.press(2, arm::Press::Record);
@@ -220,7 +223,14 @@ fn a_device_that_fails_is_told_once_and_tried_after_a_change() -> Result<()> {
     ear.failed.store(true, Relaxed);
     room.step(5);
     assert_eq!(room.opened, [2; 2]);
-    assert!(room.studio.status.starts_with("Error · the device stopped"));
+    assert_eq!(
+        room.studio.status,
+        "Error · inputs are not heard: the default input stopped"
+    );
+    // Plugged in again, and the devices refreshed.
+    room.studio.io.scans += 1;
+    assert!(every(&room.step(10), [0.4, 0.5]));
+    assert_eq!(room.opened, [3; 2]);
     Ok(())
 }
 #[test]
@@ -237,5 +247,28 @@ fn another_input_or_device_opens_anew() -> Result<()> {
     room.studio.io.input = Some("other".into());
     room.step(5);
     assert_eq!(room.opened, [3; 2]);
+    Ok(())
+}
+#[test]
+fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {
+        first: 8,
+        stereo: false,
+    });
+    room.press(1, arm::Press::Record);
+    room.step(5);
+    room.studio.status.clear();
+    room.press(2, arm::Press::Input);
+    assert!(every(&room.step(10), [0.1; 2]));
+    assert_eq!(room.opened, [1; 2]);
+    let status = std::mem::take(&mut room.studio.status);
+    assert_eq!(
+        status,
+        "Error · Keys is not heard: the default input has no input 9"
+    );
+    // Said once.
+    room.step(5);
+    assert!(room.studio.status.is_empty());
     Ok(())
 }
