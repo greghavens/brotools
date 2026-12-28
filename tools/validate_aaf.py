@@ -135,6 +135,10 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
     return media, source
 
 
+def convert(*args):
+    return subprocess.run([EXE.parent / "examples" / ("convert" + EXE.suffix), *args], capture_output=True, text=True, timeout=30)
+
+
 def run(*args):
     return subprocess.run([EXE, *args], capture_output=True, text=True, timeout=30)
 
@@ -160,7 +164,7 @@ class RoundTrip(unittest.TestCase):
         dest = root / "portable"
         if not linked:
             media.unlink()
-        result = run("migrate", source, dest)
+        result = convert(source, dest)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(source.read_bytes(), original)
         self.assertEqual((dest / "Source.aaf").read_bytes(), original)
@@ -207,7 +211,7 @@ class RoundTrip(unittest.TestCase):
                         w.setparams((1, 2, 48000, 0, "NONE", "NONE"))
                         w.writeframes(bytes(8))
                 before = {p.name: p.read_bytes() for p in root.iterdir()}
-                result = run("migrate", source, root / "new")
+                result = convert(source, root / "new")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
@@ -219,7 +223,7 @@ class RoundTrip(unittest.TestCase):
                 media, source = fixture(root, False, channels=1, width=4, issue=issue)
                 media.unlink()
                 before = source.read_bytes()
-                result = run("migrate", source, root / "new")
+                result = convert(source, root / "new")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("descriptor", result.stderr)
                 self.assertEqual(source.read_bytes(), before)
@@ -233,7 +237,7 @@ class RoundTrip(unittest.TestCase):
             dest.mkdir()
             file = dest / "Session.brotools"
             file.write_bytes(b"untouched")
-            self.assertNotEqual(run("migrate", source, dest).returncode, 0)
+            self.assertNotEqual(convert(source, dest).returncode, 0)
             self.assertEqual(file.read_bytes(), b"untouched")
 
 
