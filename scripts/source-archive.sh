@@ -7,10 +7,10 @@ from pathlib import Path
 from tarfile import open as tar_open
 files = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "LICENSE", ".gitignore",
                                 ".cargo/config.toml", ".github/workflows/ci.yml",
-                                ".github/workflows/release.yml", "docs/_config.yml")]
-files += [p for p in Path(".").glob("*.md") if p.name not in {"HANDOFF.md","RESEARCH.md"}]
+                                ".github/workflows/release.yml")]
+files += [Path("README.md"), Path("AGENTS.md")]
 for root, patterns in {"crates": ["Cargo.toml","*.rs"], "scripts":["*.sh"], "tools":["*.py"],
-                       "packaging":["*.plist","*.sh","*.desktop"], "docs":["*.md"],
+                       "packaging":["*.plist","*.sh","*.desktop"], "docs":["*.html","*.css","*.jpg","*.png",".nojekyll"],
                        "assets":["*.svg","*.png","*.ico","*.json","*.md"]}.items():
     for pattern in patterns:
         files += list(Path(root).rglob(pattern))
