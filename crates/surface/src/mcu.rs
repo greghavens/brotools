@@ -194,6 +194,10 @@ impl Mcu {
                 self.greet(now, io);
                 return;
             }
+            Message::Cut => {
+                io.inputs.push(Input::Release);
+                return;
+            }
             Message::Sysex(_) => return,
         };
         let strip = usize::from(a % 8);
