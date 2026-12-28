@@ -719,3 +719,128 @@ fn unusable_rates_and_timelines_are_refused() -> Result<()> {
     assert!(error.contains("memory"), "{error}");
     Ok(())
 }
+
+fn read(path: &Path) -> Result<Vec<Frame>> {
+    let data = hound::WavReader::open(path)?
+        .into_samples::<f32>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(data.chunks(2).map(|f| [f[0], f[1]]).collect())
+}
+
+#[test]
+fn filtered_echoes_and_listened_keys_finish_sounding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(99, 100))])?;
+    for delay in [0., 1.] {
+        let set = [("l_delay", delay), ("l_mix", 100.), ("l_lpf", 100.)];
+        doc.tracks[0].inserts = vec![with("moddelay", &set)];
+        doc.minimum_frames = None;
+        let file = dir.path().join(format!("short{delay}.wav"));
+        doc.prepare(&path)?.bounce(&file)?;
+        let short = read(&file)?;
+        doc.minimum_frames = Some(48_000);
+        let long = play(&doc, &path, 48_000, 512)?;
+        assert_eq!(short[..], long[..short.len()]);
+        let left = |out: &[Frame]| out.iter().map(|f| f[0].abs()).sum::<f32>();
+        assert!(left(&long[short.len()..]) < left(&long) * 0.002, "{delay}");
+    }
+    doc.minimum_frames = None;
+
+    let files = vec![("Kick", click(49, 50)), ("Bass", vec![0.; 50])];
+    let (path, mut doc) = session(dir.path(), files)?;
+    let echo = with("moddelay", &[("l_delay", 100.), ("l_mix", 100.)]);
+    doc.tracks[0].inserts = vec![echo.clone()];
+    doc.tracks[0].gain = 0.;
+    let mut comp = with("comp", &[("key_listen", 1.)]);
+    comp.key = Some("Kick".into());
+    doc.tracks[1].inserts = vec![comp, echo];
+    let file = dir.path().join("keyed.wav");
+    doc.prepare(&path)?.bounce(&file)?;
+    assert_eq!(loud(&read(&file)?), [49 + 9600]);
+    Ok(())
+}
+
+#[test]
+fn overflow_and_bypass_are_bounded_sample_by_sample() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", vec![0.25, 1., 0.25, 0.25])])?;
+    let mut hot = doc.tracks[0].clips[0].clone();
+    (hot.start, hot.offset, hot.frames, hot.gain) = (1, 1, 1, 2e38);
+    doc.tracks[0].clips[0].frames = 1;
+    doc.tracks[0].clips.push(hot);
+    doc.tracks[0].inserts = vec![with("trim", &[("gain", 6.)])];
+    let whole = play(&doc, &path, 4, 4)?;
+    near(whole[0][0], 0.4988, 1e-3);
+    assert_eq!(whole[1][0], f32::MAX);
+    assert_eq!(whole, play(&doc, &path, 4, 1)?);
+
+    let loud = (0..400).map(|_| 1.).collect();
+    let (path, mut doc) = session(dir.path(), vec![("L", loud)])?;
+    doc.tracks[0].clips[0].gain = 2e38;
+    doc.tracks[0].inserts = vec![with("trim", &[("invert", 1.)])];
+    let mut p = doc.prepare(&path)?;
+    let live = p.controls()[0][0].clone().unwrap();
+    let mut out = [[0.; 2]; 400];
+    p.play();
+    p.render(&mut out[..10]);
+    let mut off = doc.tracks[0].inserts[0].clone();
+    off.bypass = true;
+    live.update(&off);
+    p.render(&mut out[10..]);
+    assert!(out.iter().flatten().all(|x| x.is_finite()));
+    assert_eq!(out[399][0], 2e38);
+    Ok(())
+}
+
+#[test]
+fn bounces_use_the_latest_live_settings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 2400))])?;
+    let mut echo = with("moddelay", &[("l_delay", 100.), ("l_mix", 100.)]);
+    echo.bypass = true;
+    doc.tracks[0].inserts = vec![echo.clone()];
+    let p = doc.prepare(&path)?;
+    echo.bypass = false;
+    p.controls()[0][0].as_ref().unwrap().update(&echo);
+    let file = dir.path().join("live.wav");
+    p.bounce(&file)?;
+    assert_eq!(loud(&read(&file)?), [4800]);
+    Ok(())
+}
+
+#[test]
+fn selectors_hold_whole_numbers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 100))])?;
+    let mut gate = Insert::new("gate");
+    gate.params.insert("look_ahead".into(), 0.75);
+    doc.tracks[0].inserts = vec![gate];
+    assert!(doc.prepare(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn alignment_memory_is_checked_before_use() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 100))])?;
+    let dry = doc.tracks[0].clone();
+    doc.sample_rate = 48_000;
+    // Eighty look-ahead returns in series, each with a full rack.
+    let mut chain = (0..80)
+        .map(|n| {
+            let mut t = brotools_engine::Track::auxiliary(format!("R{n}"));
+            t.inserts = vec![late(); 10];
+            t.routing.output = (n < 79).then(|| format!("R{}", n + 1));
+            t
+        })
+        .collect::<Vec<_>>();
+    chain.extend((0..3600).map(|n| {
+        let mut t = dry.clone();
+        t.name = format!("D{n}");
+        t
+    }));
+    doc.tracks = chain;
+    let error = doc.prepare(&path).err().unwrap().to_string();
+    assert!(error.contains("memory"), "{error}");
+    Ok(())
+}
