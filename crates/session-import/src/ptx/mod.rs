@@ -6,6 +6,8 @@ mod mixer;
 mod settings;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tree;
 use brotools_engine::{
     Clip, FadeShape, Fades, Location, Result, Session, Take, Track, inspect_wav,
     midi::{Event, MidiTrack},
