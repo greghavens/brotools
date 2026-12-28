@@ -564,3 +564,140 @@ fn a_track_in_input_only_is_heard_during_a_take_without_being_recorded() -> Resu
     assert!(desk.clips(2).is_empty());
     Ok(())
 }
+/// Loops over the range for this many blocks, then stops.
+fn looped(desk: &mut Desk, range: Range<u64>, blocks: usize) -> Result<()> {
+    let mut span = tools::Span::new(1, range.start);
+    span.extend(1, range.end);
+    desk.studio.span = Some(span);
+    desk.studio.tape.mode = Mode::Loop;
+    desk.record()?;
+    desk.step(blocks);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn loop_takes_leave_the_latest_on_the_track_and_the_rest_beside_it() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1, 3]);
+    let before = desk.studio.doc.clone();
+    // Two whole passes of 188 blocks, and most of a third.
+    looped(&mut desk, 0..48000, 520)?;
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    let doc = desk.studio.doc.clone().unwrap();
+    let names = doc.tracks.iter().map(|t| t.name.as_str());
+    let added = [
+        "Kick · Take 1",
+        "Keys: L/R · Take 1",
+        "Kick · Take 2",
+        "Keys: L/R · Take 2",
+    ];
+    assert!(names.skip(4).eq(added));
+    for (own, others) in [(1, [4, 6]), (3, [5, 7])] {
+        let main = doc.tracks[own].take.unwrap();
+        assert_eq!(main.lane, 0);
+        for (n, i) in others.into_iter().enumerate() {
+            let track = &doc.tracks[i];
+            let take = track.take.unwrap();
+            assert_eq!((take.group, take.lane), (main.group, n as u32 + 1));
+            assert!(track.mute && track.clips.len() == 1);
+            assert_eq!((track.clips[0].start, track.clips[0].frames), (0, 48000));
+        }
+        let last = &desk.clips(own)[0];
+        assert!(desk.clips(own).len() == 1 && last.start == 0);
+        assert!((24000..48000).contains(&last.frames));
+        // All of them share one recording.
+        assert!(
+            others
+                .iter()
+                .all(|&i| doc.tracks[i].clips[0].media == last.media)
+        );
+    }
+    // Every pass heard the same music through the cable.
+    for i in [4, 6, 1] {
+        let taken = desk.audio(&desk.clips(i)[0]);
+        let same = taken
+            .iter()
+            .zip(&desk.music)
+            .skip(500)
+            .all(|(a, b)| *a == b[0]);
+        assert!(same, "track {i}");
+    }
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(desk.studio.doc, before);
+    Ok(())
+}
+#[test]
+fn a_pass_that_ends_before_its_middle_is_given_up() -> Result<()> {
+    let mut desk = Desk::new()?;
+    split_pair(&mut desk)?;
+    desk.arm(&[1]);
+    // The loop reaches past the last clip of the session.
+    looped(&mut desk, 40000..90000, 440)?;
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    let doc = desk.studio.doc.as_ref().unwrap();
+    // Both sides have one alternate more, and the second pass.
+    assert_eq!(doc.tracks.len(), 6);
+    let take = |i: usize| doc.tracks[i].take.map(|t| (t.group, t.lane, t.side));
+    assert_eq!([4, 5].map(take), [Some((1, 1, 1)), Some((1, 1, 2))]);
+    for i in [1, 2, 4, 5] {
+        let [clip] = desk.clips(i) else { panic!() };
+        assert_eq!((clip.start, clip.frames), (40000, 50000));
+    }
+    // The only pass stays, however short.
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    looped(&mut desk, 0..48000, 40)?;
+    assert_eq!(
+        (
+            desk.clips(1).len(),
+            desk.studio.doc.as_ref().unwrap().tracks.len()
+        ),
+        (1, 4)
+    );
+    Ok(())
+}
+#[test]
+fn a_loop_needs_a_second() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.tape.mode = Mode::Loop;
+    assert!(desk.record().is_err());
+    let mut span = tools::Span::new(1, 0);
+    span.extend(1, 47999);
+    desk.studio.span = Some(span);
+    assert!(desk.record().is_err() && desk.studio.tape.live.is_none());
+    assert!(!desk.dir.path().join("Audio Files").exists());
+    Ok(())
+}
+#[test]
+fn a_cancelled_take_leaves_nothing_behind() -> Result<()> {
+    for mode in [Mode::Normal, Mode::Loop] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1, 3]);
+        desk.studio.cursor = 700;
+        let other = desk.dir.path().join("Audio Files/Kick_01.wav");
+        std::fs::create_dir_all(other.parent().unwrap())?;
+        std::fs::write(&other, "someone else's")?;
+        if mode == Mode::Loop {
+            let mut span = tools::Span::new(1, 700);
+            span.extend(1, 48700);
+            desk.studio.span = Some(span);
+        }
+        desk.studio.tape.mode = mode;
+        let before = desk.studio.doc.clone();
+        desk.record()?;
+        desk.step(250);
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+        assert_eq!(desk.studio.status, "Recording canceled");
+        assert_eq!((&desk.studio.doc, desk.studio.cursor), (&before, 700));
+        let files = std::fs::read_dir(other.parent().unwrap())?;
+        assert_eq!(files.count(), 1);
+        assert_eq!(std::fs::read_to_string(&other)?, "someone else's");
+        // There is nothing to cancel once it is over.
+        desk.studio.run(Action::Cancel)?;
+        assert_eq!(desk.studio.doc, before);
+    }
+    Ok(())
+}
