@@ -286,6 +286,10 @@ impl Studio {
     pub(super) fn arm(&mut self, i: usize, how: Press) {
         let (stopped, picked) = (self.stopped(), self.chosen());
         let Some(doc) = &self.doc else { return };
+        if self.tape.live.is_some() && !matches!(how, Press::Input(_)) {
+            self.status = format!("Error · {}", live::BUSY);
+            return;
+        }
         if let Err(e) = self.arm.press(doc, i, picked, how, stopped) {
             self.status = format!("Error · {e}");
         }
@@ -295,6 +299,9 @@ impl Studio {
             // Looking for devices can disturb the one that records.
             Choice::Scan if self.tape.live.is_some() => {}
             Choice::Scan => self.io.scan(),
+            Choice::Input(_) if self.tape.live.is_some() => {
+                self.status = format!("Error · {}", live::BUSY);
+            }
             Choice::Input(input) => {
                 let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) else {
                     return;
