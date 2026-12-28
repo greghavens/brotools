@@ -302,6 +302,7 @@ impl Session {
         let score = midi::Score::compile(self)?;
         let mut instrument = midi::Instrument::default();
         let scales = score.scales(self)?;
+        let mut room = plugins::ROOM;
         let mut parts = Vec::with_capacity(self.tracks.len());
         let mut end = self.minimum_frames.unwrap_or_default().max(score.end);
         for (index, t) in self.tracks.iter().enumerate() {
@@ -327,7 +328,7 @@ impl Session {
             if !automation::valid(&t.gain_points) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
             }
-            let notes = plugins::perform(&t.inserts, &score.notes[index], &scales);
+            let notes = plugins::perform(&t.inserts, &score.notes[index], &scales, &mut room)?;
             // An instrument on the track plays instead of the built-in voice.
             let played = t.inserts.iter().any(plugins::Insert::plays);
             parts.push(if played {
