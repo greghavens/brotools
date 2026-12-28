@@ -2,7 +2,7 @@
 # Wait for a completed autosave, kill only the editor started here, and reopen.
 set -euo pipefail
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+trap 'echo "Kept test files in $work"' EXIT
 export XDG_STATE_HOME="$work/state"
 python3 - "$work" <<'PY'
 import wave,sys,struct
