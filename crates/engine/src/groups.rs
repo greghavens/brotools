@@ -679,10 +679,13 @@ impl Session {
         let id = numbers.take()?;
         let whole = span.start..span.start + total;
         let mut added = BTreeMap::<usize, BTreeSet<usize>>::new();
+        // The first pass takes the place of its source.
+        let sources = members.iter().map(|&at| Ok((at, self.clip(at)?.clone())));
+        let sources = sources.collect::<Result<Vec<_>>>()?;
         for number in 0..passes as u32 {
             let mut pass = Vec::with_capacity(members.len());
-            for &(t, c) in members {
-                let mut copy = self.clip((t, c))?.clone();
+            for ((t, c), source) in &sources {
+                let (t, c, mut copy) = (*t, *c, source.clone());
                 // The last pass can end ahead of a clip or within it.
                 let into = copy.start - span.start;
                 let into = into.saturating_add(u64::from(number) * length);
