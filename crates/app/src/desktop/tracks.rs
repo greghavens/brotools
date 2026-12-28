@@ -646,14 +646,15 @@ impl Studio {
         let mut names = std::collections::BTreeMap::new();
         for (i, t) in doc.tracks.iter().enumerate() {
             for (j, c) in t.clips.iter().enumerate() {
-                let name = c.media.file_stem().unwrap_or_default().to_string_lossy();
-                names.entry((name, &c.media)).or_insert((i, j, c.start));
+                let right = c.right.as_ref().map(|r| &r.media);
+                let key = (title(c), &c.media, right);
+                names.entry(key).or_insert((i, j, c.start));
             }
         }
         let names = names.into_iter().collect::<Vec<_>>();
         // Recordings of the same name also show their folder.
         let label = |n: usize| {
-            let (name, media) = &names[n].0;
+            let (name, media, _) = &names[n].0;
             let twin = |m: Option<usize>| {
                 let other = m.and_then(|m| names.get(m));
                 other.is_some_and(|o| o.0.0 == *name)
@@ -661,7 +662,7 @@ impl Studio {
             let folder = media.parent().filter(|f| !f.as_os_str().is_empty());
             match folder.filter(|_| twin(n.checked_sub(1)) || twin(Some(n + 1))) {
                 Some(folder) => format!("{name} ({})", folder.display()),
-                None => name.to_string(),
+                None => name.clone(),
             }
         };
         egui::ScrollArea::vertical()
@@ -691,6 +692,34 @@ impl Studio {
             self.action(Action::Seek(start));
         }
     }
+}
+/// The name of a clip's recording, or of both when each side has its own.
+fn title(clip: &brotools_engine::Clip) -> String {
+    let stem = |p: &std::path::Path| {
+        let name = p.file_stem().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    let left = stem(&clip.media);
+    let Some(right) = clip.right.as_ref().map(|r| stem(&r.media)) else {
+        return left;
+    };
+    match (left.strip_suffix(".L"), right.strip_suffix(".R")) {
+        (Some(l), Some(r)) if l == r => format!("{l} (Stereo)"),
+        _ if left == right => left,
+        _ => format!("{left} + {right}"),
+    }
+}
+#[test]
+fn both_recordings_of_a_clip_name_it() {
+    let named = |left: &str, right: Option<&str>| {
+        let side = |r: &str| serde_json::json!({ "media": r });
+        let clip = serde_json::json!({"media": left, "right": right.map(side),
+            "start": 0, "offset": 0, "frames": 1, "gain": 1.});
+        title(&serde_json::from_value(clip).unwrap())
+    };
+    assert_eq!(named("a/Vox.L.wav", Some("a/Vox.R.wav")), "Vox (Stereo)");
+    assert_eq!(named("L.wav", Some("R1.wav")), "L + R1");
+    assert_eq!(named("Vox.L.wav", None), "Vox.L");
 }
 fn list_head(ui: &mut egui::Ui, name: &str) {
     let size = vec2(ui.available_width(), 20.);
