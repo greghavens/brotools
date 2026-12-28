@@ -165,6 +165,15 @@ impl Arm {
     }
 }
 
+/// The face of a button that is armed. Its dark half still tells it from one
+/// that is not.
+pub(super) fn flash(ui: &egui::Ui) -> C {
+    ui.ctx().request_repaint_after(Duration::from_millis(250));
+    match ui.input(|i| i.time).rem_euclid(1.) < 0.5 {
+        true => RED,
+        false => C::from_rgb(128, 30, 30),
+    }
+}
 /// The buttons left of solo and mute.
 pub(super) fn buttons(
     ui: &mut egui::Ui,
@@ -180,21 +189,17 @@ pub(super) fn buttons(
         egui::Modifiers::ALT | egui::Modifiers::SHIFT,
     ]
     .map(|held| ui.ctx().format_modifiers(held));
-    // An armed button flashes twice a second.
-    let lit = lamp.on && ui.input(|i| i.time).rem_euclid(1.) < 0.5;
-    if lamp.on {
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
-    }
     let help = format!(
         "Record Enable · {all}-click all, {picked}-click selected, {safely}-click record safe"
     );
     let face = Key::new("Record Enable", if audio { &help } else { "" });
-    let press = key(ui, record, face.lit(lit, RED).enabled(audio));
+    let color = if lamp.on { flash(ui) } else { RED };
+    let press = key(ui, record, face.lit(lamp.on, color).enabled(audio));
     let ink = match (audio, lamp.safe) {
         (false, _) => RED.gamma_multiply(0.15),
         // Safe tracks wear a grey button.
         (_, true) => LABEL.gamma_multiply(0.4),
-        _ if lit => C::WHITE,
+        _ if lamp.on => C::WHITE,
         _ => RED,
     };
     icons::mark(ui, record, "record-enable", ink);
