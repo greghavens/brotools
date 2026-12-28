@@ -157,7 +157,7 @@ struct Monitor {
     next: Vec<[f32; 2]>,
 }
 /// Everything the input callback owns.
-struct Capture {
+pub(crate) struct Capture {
     queue: Producer<f32>,
     shared: Arc<Shared>,
     /// Device channels in queue order, and the meter each one feeds.
@@ -204,7 +204,7 @@ impl Capture {
             }),
         }
     }
-    fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
+    pub(crate) fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
     where
         f32: FromSample<T>,
     {
@@ -523,7 +523,6 @@ pub struct Placement {
 /// One track's finished recording.
 #[derive(Clone, Debug)]
 pub struct TrackTake {
-    #[allow(dead_code)] // The editor arms one track.
     pub track: usize,
     pub path: PathBuf,
     /// The recording as captured, if `path` holds a copy with drift removed.
@@ -673,7 +672,6 @@ impl Multitrack {
     /// Record while `player` plays from `start`. Keep the playback open until
     /// the take is finished. A pause, stop or seek through it ends the take.
     /// With passes, first loop the player over the same range.
-    #[allow(dead_code)] // The editor still records with playback stopped.
     pub fn overdub(
         armed: &[Armed],
         mut player: Player,
@@ -758,7 +756,7 @@ impl Multitrack {
         Ok(take)
     }
     /// Everything but the device: files, queue, writer and callback state.
-    fn prepare(
+    pub(crate) fn prepare(
         armed: &[Armed],
         channels: usize,
         rate: u32,
@@ -845,7 +843,6 @@ impl Multitrack {
         })
     }
     /// Change what is heard of the nth armed track during an overdub.
-    #[allow(dead_code)] // See `overdub`.
     pub fn monitor(&self, n: usize, gains: [f32; 2]) {
         for (slot, gain) in self.shared.gains.iter().skip(2 * n).zip(gains) {
             slot.store(gain.to_bits(), Relaxed);
@@ -1077,4 +1074,4 @@ where
 
 #[cfg(test)]
 #[path = "multitrack_tests.rs"]
-mod tests;
+pub(crate) mod tests;
