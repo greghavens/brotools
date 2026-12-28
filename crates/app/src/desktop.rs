@@ -889,15 +889,7 @@ impl Studio {
                 let mut p = self.player(&doc.clone())?;
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
-                self.retiring = None;
-                // A device may allow one output stream only.
-                self.ears.close();
-                self.playback = Some(output(
-                    p,
-                    self.io.output.as_deref(),
-                    self.io.block,
-                    self.io.output_pick,
-                )?);
+                self.playback = Some(self.start(p)?);
                 self.paused = false;
                 self.prepared = self.setup();
                 self.transport_status = "Playing".into();
@@ -1161,7 +1153,7 @@ impl Studio {
         self.paused = false;
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
-            if !p.ctrl.failed.load(Relaxed) && !p.ctrl.done.load(Relaxed) {
+            if !p.failed() && !p.ctrl.done.load(Relaxed) {
                 p.ctrl.retire.store(true, Relaxed);
                 self.retiring = Some((p, Instant::now()));
             }
@@ -1174,8 +1166,7 @@ impl Studio {
         self.meters.listen(mixer, strips, self.arm.only());
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
-            self.peak = (self.peak * 0.90).max(f32::from_bits(p.ctrl.peak.swap(0, Relaxed) as u32));
-            if p.ctrl.failed.load(Relaxed) {
+            if p.failed() {
                 self.end_playback("Output stream error");
             } else if p.ctrl.done.load(Relaxed) {
                 let reason = if p.ctrl.requested_seek().is_some() {
@@ -1186,11 +1177,11 @@ impl Studio {
                 self.end_playback(reason);
             }
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else {
-            self.peak = 0.;
         }
         self.poll_live(ctx);
         self.poll_ears(ctx);
+        let fresh = self.ears.peak();
+        self.peak = fresh.map_or(0., |fresh| (self.peak * 0.90).max(fresh));
     }
     /// A selected range comes first, then the selected clip.
     fn deletion(&self) -> Action {
@@ -2355,7 +2346,7 @@ impl eframe::App for Studio {
         }
         if let Some((stream, since)) = &self.retiring {
             if stream.ctrl.done.load(Relaxed)
-                || stream.ctrl.failed.load(Relaxed)
+                || stream.failed()
                 || since.elapsed() > Duration::from_secs(1)
             {
                 self.retiring = None;
