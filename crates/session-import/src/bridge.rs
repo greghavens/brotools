@@ -1,4 +1,5 @@
 //! Read-only interchange from the optional reference-host PTSL capture tool.
+use super::Trouble;
 use brotools_engine::{Clip, Result, Session, Track, file_sha256, inspect_wav};
 use serde_json::{Value, json};
 use std::{
@@ -185,7 +186,7 @@ impl<'a> Sources<'a> {
             return Err(format!("ambiguous original paths for {leaf}").into());
         }
         let Some([src]) = self.local.get(&leaf.to_lowercase()).map(Vec::as_slice) else {
-            return Err(format!("missing or ambiguous source {leaf}").into());
+            return Err(Trouble::Audio(format!("missing or ambiguous source {leaf}")).into());
         };
         let next = self.mapped.len() + 1;
         let media = self
@@ -194,8 +195,13 @@ impl<'a> Sources<'a> {
             .or_insert_with(|| PathBuf::from(format!("Audio/{next:06}.wav")));
         let target = self.root.join(&*media);
         if !target.exists() {
+            // Problems with the recording surface here, so a later failure on
+            // the staged copy is a storage failure.
+            let unusable =
+                |e: Box<dyn std::error::Error>| Trouble::Audio(format!("{}: {e}", src.display()));
+            inspect_wav(src).map_err(unusable)?;
             let mut out = File::create_new(&target)?;
-            std::io::copy(&mut File::open(src)?, &mut out)?;
+            super::copy_recording(src, &mut out)?;
             out.sync_all()?;
         }
         if let Some(hashes) = self.hashes {
@@ -206,11 +212,16 @@ impl<'a> Sources<'a> {
             let actual = match self.verified.entry(media.clone()) {
                 std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
                 std::collections::btree_map::Entry::Vacant(empty) => {
-                    empty.insert(file_sha256(&target)?)
+                    // The staged copy failed, not the recording.
+                    empty.insert(
+                        file_sha256(&target).map_err(|e| std::io::Error::other(e.to_string()))?,
+                    )
                 }
             };
             if expected != actual {
-                return Err(format!("captured media identity mismatch for {leaf}").into());
+                return Err(
+                    Trouble::Audio(format!("captured media identity mismatch for {leaf}")).into(),
+                );
             }
         }
         let (spec, len) = inspect_wav(&target)?;
@@ -218,7 +229,9 @@ impl<'a> Sources<'a> {
             || spec.sample_rate != self.rate
             || offset.checked_add(frames).is_none_or(|n| n > len)
         {
-            return Err(format!("source format or bounds disagree for {leaf}").into());
+            return Err(
+                Trouble::Audio(format!("source format or bounds disagree for {leaf}")).into(),
+            );
         }
         let muted = item["clip_instance_attributes"]["is_muted"]
             .as_bool()
@@ -270,6 +283,7 @@ fn audio_track(name: String, mute: bool, balance: f32) -> Track {
         midi: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        inserts: vec![],
     }
 }
 
@@ -308,7 +322,8 @@ pub(super) fn import(
             }
         }
     }
-    let local = local_files(folder)?;
+    let local =
+        local_files(folder).map_err(|e| Trouble::Audio(format!("{}: {e}", folder.display())))?;
     let mut sources = Sources {
         local,
         origins: Default::default(),
@@ -445,26 +460,51 @@ pub(super) fn import(
                 }
             }
             lanes.push(json!({"track_id":id,"playlist_id":pid,"playlist_name":title,"alternate":take!=0,"muted":muted,"first_track_index":first,"track_count":doc.tracks.len()-first,"split_stereo":split}));
+            // An unusable alternate must not cost the user the main playlist.
+            let unfit = |why: String| -> Box<dyn std::error::Error> {
+                if take != 0 {
+                    Trouble::Takes(why).into()
+                } else {
+                    why.into()
+                }
+            };
             for item in items {
-                let channels_in_event = rows(item, "channel_clips")?;
+                let channels_in_event =
+                    rows(item, "channel_clips").map_err(|e| unfit(e.to_string()))?;
                 if channels_in_event.len() != if split { 2 } else { 1 } {
-                    return Err(
-                        format!("inconsistent channel layout on {name} playlist {pid}").into(),
-                    );
+                    return Err(unfit(format!(
+                        "inconsistent channel layout on {name} playlist {pid}"
+                    )));
                 }
                 let mut pair = None;
                 for channel in channels_in_event {
                     let source = sources
                         .resolve(name, item, channel, if split { 1 } else { channels })
-                        .map_err(|e| format!("{name} playlist {pid}: {e}"))?;
+                        .map_err(|e| -> Box<dyn std::error::Error> {
+                            // Storage failures are not the session's fault.
+                            let staged = matches!(
+                                e.downcast_ref::<hound::Error>(),
+                                Some(hound::Error::IoError(_))
+                            );
+                            if staged || e.is::<std::io::Error>() {
+                                return e;
+                            }
+                            let why = format!("{name} playlist {pid}: {e}");
+                            if take == 0 && e.is::<Trouble>() {
+                                Trouble::Audio(why).into()
+                            } else {
+                                unfit(why)
+                            }
+                        })?;
                     let side = if split {
-                        let (stem, side) = split_side(source.leaf)?;
+                        let (stem, side) =
+                            split_side(source.leaf).map_err(|e| unfit(e.to_string()))?;
                         if let Some((other, prior)) = pair.replace((stem.clone(), side))
                             && (other != stem || prior == side)
                         {
-                            return Err(
-                                format!("unpaired split stereo on {name} playlist {pid}").into()
-                            );
+                            return Err(unfit(format!(
+                                "unpaired split stereo on {name} playlist {pid}"
+                            )));
                         }
                         side
                     } else {
@@ -487,4 +527,13 @@ pub(super) fn import(
         "limitations":"Experimental playlist assembly. Selected alternates are muted independent tracks. Confirm split mono L/R assignments by filename. Source matches use unique local WAV basenames. Verify against prints. Session text, plug-in metadata, unselected playlists, memory locations, folders and non-audio tracks remain in Source.ptbridge. No original effects, mix automation, pan, routing or clip gain inferred. Clip mute transfers independently of gain. Signed pre-roll, unequal playback boundaries, fades, grouped clips, mixed channel layouts and rate conversion require an alternate export."});
     serde_json::to_writer_pretty(File::create_new(root.join("Import.json"))?, &report)?;
     Ok(doc)
+}
+
+/// True when the snapshot records a content hash for its recordings.
+pub(super) fn is_hashed(path: &Path) -> Result<bool> {
+    Ok(read_snapshot(path)?
+        .0
+        .get("source_media_sha256")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty()))
 }
