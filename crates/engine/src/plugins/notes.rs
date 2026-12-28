@@ -1,0 +1,141 @@
+//! Effects on notes, applied while a session is prepared for playback.
+use super::{Insert, Role, spec};
+use crate::midi::Note;
+
+/// Notes as the instrument of a track receives them. `scales` holds the scale
+/// in force from each frame on.
+pub fn perform(inserts: &[Insert], notes: &[Note], scales: &[(u64, u16)]) -> Vec<Note> {
+    let mut notes = notes.to_vec();
+    for (place, insert) in inserts.iter().enumerate() {
+        if insert.plays() {
+            break;
+        }
+        let known = spec(&insert.plugin).filter(|s| s.role == Role::Notes);
+        let Some(spec) = known.filter(|_| !insert.bypass) else {
+            continue;
+        };
+        let v = insert.values(spec);
+        let chance = |n: usize, voice: usize| chance(place, n, voice);
+        let list = std::mem::take(&mut notes);
+        for (n, note) in list.into_iter().enumerate() {
+            match spec.id {
+                "notestack" => notes.extend(stack(&v, &note, |voice| chance(n, voice))),
+                "pitchcontrol" => notes.extend(pitch(&v, note, scales)),
+                _ => notes.push(velocity(&v, note, chance(n, 0))),
+            }
+        }
+    }
+    notes
+}
+/// An even spread between zero and one, the same in every pass.
+fn chance(place: usize, note: usize, voice: usize) -> f32 {
+    let mut x = (place as u64) << 56 ^ (voice as u64) << 48 ^ note as u64;
+    for _ in 0..2 {
+        x = (x ^ x >> 30).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+    }
+    (x >> 40) as f32 / (1u32 << 24) as f32
+}
+
+pub const STACK: usize = 9;
+// per note: on, offset, velocity %, probability %
+fn stack<'a>(
+    v: &'a [f32],
+    note: &'a Note,
+    chance: impl Fn(usize) -> f32 + 'a,
+) -> impl Iterator<Item = Note> + 'a {
+    (0..STACK).filter_map(move |i| {
+        let [on, offset, level, odds] = v[i * 4..][..4] else {
+            return None;
+        };
+        if on < 0.5 || chance(i) * 100. >= odds {
+            return None;
+        }
+        moved(note, offset as i32).map(|n| at(n, f32::from(note.velocity) * level / 100.))
+    })
+}
+/// Notes beyond the keyboard fall silent.
+fn moved(note: &Note, steps: i32) -> Option<Note> {
+    let key = u8::try_from(i32::from(note.key) + steps).ok()?;
+    (key < 128).then(|| Note {
+        key,
+        ..note.clone()
+    })
+}
+fn at(note: Note, velocity: f32) -> Note {
+    Note {
+        velocity: velocity.round().clamp(1., 127.) as u8,
+        ..note
+    }
+}
+/// Pitch and velocity ranges: on, outside, low, high of each.
+fn chosen(v: &[f32], note: &Note) -> bool {
+    let inside = |r: &[f32], x: u8| {
+        let (x, low, high) = (f32::from(x), r[2], r[3]);
+        // Limits the wrong way round leave out what lies between them.
+        let within = if low <= high {
+            (low..=high).contains(&x)
+        } else {
+            x >= low || x <= high
+        };
+        r[0] < 0.5 || within != (r[1] > 0.5)
+    };
+    inside(&v[..4], note.key) && inside(&v[4..8], note.velocity)
+}
+// ranges, mode, octaves, semitones, from, to, all to, scale steps
+fn pitch(v: &[f32], note: Note, scales: &[(u64, u16)]) -> Option<Note> {
+    if !chosen(v, &note) {
+        return Some(note);
+    }
+    let steps = match v[8] as u8 {
+        0 => v[9] * 12. + v[10],
+        1 => v[12] - v[11],
+        2 => v[13] - f32::from(note.key),
+        _ => {
+            // Without a key signature there is no scale to follow.
+            let now = scales.partition_point(|s| s.0 <= note.start).checked_sub(1);
+            let Some(now) = now else {
+                return Some(note);
+            };
+            return along(note, scales[now].1, v[14] as i32);
+        }
+    };
+    moved(&note, steps as i32)
+}
+/// Moves by steps of a scale. Notes outside it first settle on the step below.
+fn along(note: Note, scale: u16, steps: i32) -> Option<Note> {
+    let member = |key: i32| scale >> key.rem_euclid(12) & 1 == 1;
+    let mut key = i32::from(note.key);
+    while !member(key) {
+        key -= 1;
+    }
+    for _ in 0..steps.abs() {
+        key += steps.signum();
+        while !member(key) {
+            key += steps.signum();
+        }
+    }
+    let from = i32::from(note.key);
+    moved(&note, key - from)
+}
+// ranges, mode, set, add, subtract, scale %, limit, low, high, randomize, amount %
+fn velocity(v: &[f32], note: Note, chance: f32) -> Note {
+    if !chosen(v, &note) || v[8] < 0.5 {
+        return note;
+    }
+    let now = f32::from(note.velocity);
+    let mut to = match v[8] as u8 {
+        1 => v[9],
+        2 => now + v[10],
+        3 => now - v[11],
+        _ => now * v[12] / 100.,
+    };
+    if v[16] > 0.5 {
+        to *= 1. + (chance * 2. - 1.) * v[17] / 100.;
+    }
+    if v[13] > 0.5 {
+        to = to.clamp(v[14].min(v[15]), v[15].max(v[14]));
+    }
+    at(note, to)
+}
