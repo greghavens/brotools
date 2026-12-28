@@ -124,6 +124,7 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
     }
 }
 
+type Prepared = (Option<std::ops::Range<u64>>, Option<String>, Option<u32>);
 type WaveTile = Arc<Vec<[f32; 2]>>;
 #[derive(Default)]
 struct Studio {
@@ -156,6 +157,10 @@ struct Studio {
     peaks: Vec<Vec<WaveTile>>,
     recording: Option<record::Recording>,
     playback: Option<Playback>,
+    /// The open stream waits with its echoes intact.
+    paused: bool,
+    /// Loop and device the open stream was prepared for.
+    prepared: Prepared,
     retiring: Option<(Playback, Instant)>,
     transport_status: String,
     playback_warning: String,
@@ -384,6 +389,12 @@ impl Studio {
     }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         self.commit_pending_mix();
+        // The plug-in window stays only while it still shows the same track.
+        let name = |d: &Session, i: usize| Some((d.tracks.len(), d.tracks.get(i)?.name.clone()));
+        let keep = self.rack.as_ref().is_some_and(|rack| {
+            let old = self.doc.as_ref().and_then(|d| name(d, rack.track()));
+            self.path == path && old.is_some() && old == name(&doc, rack.track())
+        });
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
@@ -411,6 +422,9 @@ impl Studio {
         self.drag = None;
         self.inspector = None;
         self.mix_before = None;
+        if !keep {
+            self.rack = None;
+        }
         self.solo = None;
         Ok(())
     }
@@ -625,8 +639,20 @@ impl Studio {
             Action::Play => {
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
+                    if !self.paused {
+                        play.ctrl.command.store(PAUSE, Relaxed);
+                        self.paused = true;
+                        self.transport_status = "Paused".into();
+                        return Ok(());
+                    }
+                    if self.prepared == self.setup() {
+                        play.ctrl.command.store(PLAY, Relaxed);
+                        self.paused = false;
+                        self.transport_status = "Playing".into();
+                        return Ok(());
+                    }
+                    // The loop or device changed, so prepare a new stream.
                     self.end_playback("Paused");
-                    return Ok(());
                 }
                 let Some(doc) = &self.doc else { return Ok(()) };
                 if self.end == 0 {
@@ -650,6 +676,8 @@ impl Studio {
                 }
                 self.retiring = None;
                 self.playback = Some(output(p, self.io.output.as_deref(), self.io.block)?);
+                self.paused = false;
+                self.prepared = self.setup();
                 self.transport_status = "Playing".into();
                 self.playback_warning.clear();
             }
@@ -797,7 +825,11 @@ impl Studio {
         }
         Ok(())
     }
+    fn setup(&self) -> Prepared {
+        (self.cycle.active(), self.io.output.clone(), self.io.block)
+    }
     fn end_playback(&mut self, reason: &str) {
+        self.paused = false;
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
             if !p.ctrl.failed.load(Relaxed) && !p.ctrl.done.load(Relaxed) {
@@ -1115,7 +1147,7 @@ impl Studio {
         });
         ui.separator();
         ui.horizontal(|ui| {
-            let playing = self.playback.is_some();
+            let playing = self.playback.is_some() && !self.paused;
             if ui
                 .add(icons::button(
                     ui,
@@ -1370,7 +1402,7 @@ impl Studio {
                     0.,
                     ACCENT.gamma_multiply(0.13),
                 );
-                p.hline(from..=to, r.bottom() - 1., Stroke::new(2., ACCENT));
+                p.hline(from..=to, r.bottom() - 1., Stroke::new(2_f32, ACCENT));
             }
         }
         let mut divisions = Vec::new();
@@ -1387,7 +1419,7 @@ impl Studio {
                     p.vline(
                         tx,
                         r.y_range(),
-                        Stroke::new(1., ACCENT.gamma_multiply(0.65)),
+                        Stroke::new(1_f32, ACCENT.gamma_multiply(0.65)),
                     );
                 }
                 point += 7.;
@@ -1465,12 +1497,12 @@ impl Studio {
                         p.vline(
                             tx,
                             lane.y_range(),
-                            Stroke::new(1., ACCENT.gamma_multiply(0.24)),
+                            Stroke::new(1_f32, ACCENT.gamma_multiply(0.24)),
                         );
                     }
                     for k in 0..ticks {
                         let tx = left + k as f32 * width / ticks as f32;
-                        p.vline(tx, lane.y_range(), Stroke::new(1., C::from_gray(51)));
+                        p.vline(tx, lane.y_range(), Stroke::new(1_f32, C::from_gray(51)));
                     }
                     let header = Rect::from_min_max(row.min, pos2(left - 5., row.bottom()));
                     ui.painter().rect_filled(header, 4., PANEL);
@@ -1694,7 +1726,7 @@ impl Studio {
                             rect,
                             4.,
                             Stroke::new(
-                                if selected { 2. } else { 1. },
+                                if selected { 2. } else { 1_f32 },
                                 if selected { C::WHITE } else { tint },
                             ),
                             egui::StrokeKind::Inside,
@@ -1723,7 +1755,7 @@ impl Studio {
                         cp.hline(
                             rect.x_range(),
                             mid,
-                            Stroke::new(1., tint.gamma_multiply(0.55)),
+                            Stroke::new(1_f32, tint.gamma_multiply(0.55)),
                         );
                         let bin = |px: f32| {
                             (((px - x1) / (x2 - x1) * peaks.len() as f32) as usize)
@@ -1743,7 +1775,7 @@ impl Studio {
                             cp.vline(
                                 px as f32,
                                 mid - (hi * gain).min(1.) * 34.0..=mid - (lo * gain).max(-1.) * 34.,
-                                Stroke::new(1.5, tint),
+                                Stroke::new(1.5_f32, tint),
                             );
                         }
                         if let Some((a, b, origin, anchor)) = self.drag
@@ -1758,7 +1790,7 @@ impl Studio {
                                     .round() as i64,
                             );
                             let to = snap(to);
-                            p.vline(x(to), row.y_range(), Stroke::new(2., C::WHITE));
+                            p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
                             if res.drag_stopped() {
                                 self.drag = None;
                                 action = Some(Action::Move(i, j, to));
@@ -1803,7 +1835,7 @@ impl Studio {
                                     let to = point(n);
                                     p.line_segment(
                                         [from, to],
-                                        Stroke::new(1.5, C::from_rgb(253, 224, 151)),
+                                        Stroke::new(1.5_f32, C::from_rgb(253, 224, 151)),
                                     );
                                     from = to;
                                 }
@@ -1822,7 +1854,7 @@ impl Studio {
                     p.vline(
                         x(self.cursor),
                         row.y_range(),
-                        Stroke::new(2., C::from_rgb(255, 207, 112)),
+                        Stroke::new(2_f32, C::from_rgb(255, 207, 112)),
                     );
                 }
             });
