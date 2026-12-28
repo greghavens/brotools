@@ -553,18 +553,67 @@ pub fn monitor(rate: u32) -> (MonitorIn, MonitorOut) {
     };
     (sender, receiver)
 }
+/// Lets a running output callback take in a new monitor without waiting.
+pub fn socket() -> (Plug, Socket) {
+    let (sender, fresh) = RingBuffer::new(2);
+    let (spent, old) = RingBuffer::new(4);
+    let plug = Plug { sender, old };
+    let out = None;
+    (plug, Socket { fresh, spent, out })
+}
+pub struct Plug {
+    sender: Producer<MonitorOut>,
+    old: Consumer<MonitorOut>,
+}
+impl Plug {
+    /// What is sent here is heard from the next block on, in place of what was
+    /// plugged in before.
+    pub fn insert(&mut self, rate: u32) -> Result<MonitorIn> {
+        // The callback leaves its old ones here, as it must not free memory.
+        while self.old.pop().is_ok() {}
+        let (sender, out) = monitor(rate);
+        self.sender
+            .push(out)
+            .map_err(|_| "the output has stopped answering")?;
+        Ok(sender)
+    }
+}
+pub struct Socket {
+    fresh: Consumer<MonitorOut>,
+    spent: Producer<MonitorOut>,
+    out: Option<MonitorOut>,
+}
+impl Socket {
+    pub fn begin(&mut self, count: usize) {
+        if self.spent.slots() > 0
+            && let Ok(new) = self.fresh.pop()
+            && let Some(old) = self.out.replace(new)
+        {
+            let _ = self.spent.push(old);
+        }
+        if let Some(out) = &mut self.out {
+            out.begin(count);
+        }
+    }
+    pub fn mix(&mut self, out: &mut [Frame]) {
+        if let Some(live) = &mut self.out {
+            live.mix(out);
+        }
+    }
+}
 pub struct MonitorIn {
     queue: Producer<Frame>,
     block: Arc<AtomicUsize>,
 }
 impl MonitorIn {
-    pub fn push(&mut self, count: usize, frames: impl Iterator<Item = Frame>) {
+    /// Returns how many of the frames were taken.
+    pub fn push(&mut self, count: usize, frames: impl Iterator<Item = Frame>) -> usize {
         self.block.fetch_max(count, Relaxed);
         // A stalled output loses monitoring, never the take.
         let room = count.min(self.queue.slots());
-        if let Ok(chunk) = self.queue.write_chunk_uninit(room) {
-            chunk.fill_from_iter(frames);
-        }
+        self.queue
+            .write_chunk_uninit(room)
+            .map_or(0, |chunk| chunk.fill_from_iter(frames))
     }
 }
 pub struct MonitorOut {
@@ -576,7 +625,7 @@ pub struct MonitorOut {
     flowing: bool,
 }
 impl MonitorOut {
-    fn begin(&mut self, count: usize) {
+    pub fn begin(&mut self, count: usize) {
         let block = self.block.load(Relaxed);
         let ready = self.queue.slots();
         if self.flowing && ready < count {
