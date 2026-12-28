@@ -21,7 +21,7 @@ impl Pan {
             && (-6.1..=0.0).contains(&self.center)
     }
     /// Output of the left input, then of the right.
-    pub(super) fn spread(self) -> [Frame; 2] {
+    pub fn spread(self) -> [Frame; 2] {
         if !self.valid() {
             return [[0.; 2]; 2];
         }
