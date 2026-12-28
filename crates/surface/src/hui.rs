@@ -210,8 +210,10 @@ impl Hui {
                 }
                 return;
             }
-            Message::Cut => {
-                io.inputs.push(Input::Release);
+            Message::Cut(0xb0, None | Some(0x0f | 0x2f)) => {
+                // The zone may be the part that was lost.
+                self.zone = None;
+                io.inputs.push(Input::DoubtAll);
                 return;
             }
             // Without a reply there is no end to a hold either.
