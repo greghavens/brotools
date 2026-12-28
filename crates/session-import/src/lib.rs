@@ -77,6 +77,27 @@ pub struct Opened {
     /// Edits in this session that did not come across, one per line.
     pub left_out: Vec<String>,
 }
+/// A Pro Tools document with the edits of a session that was opened from it.
+pub struct Rewritten {
+    pub bytes: Vec<u8>,
+    /// Edits the document could not take, one per line.
+    pub missing: Vec<String>,
+}
+/// Put edits back into the Pro Tools session they were made in. Nothing is
+/// written here. `original` is the document as it was opened, `project` the
+/// location its media paths are relative to.
+pub fn rewrite(
+    original: &[u8],
+    folder: &Path,
+    project: &Path,
+    choices: &Choices,
+    session: &Session,
+) -> Result<Rewritten> {
+    let picked = choices.audio.as_deref();
+    let audio = picked.unwrap_or(folder);
+    let (bytes, missing) = ptx::save(original, audio, picked.is_some(), project, session)?;
+    Ok(Rewritten { bytes, missing })
+}
 /// Open another application's session, converting whatever it needs.
 ///
 /// PTX documents open in memory against their original recordings. Formats
