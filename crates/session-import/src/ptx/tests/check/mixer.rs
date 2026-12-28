@@ -672,7 +672,7 @@ fn expected(name: &str, maker: &str, product: &str) -> &'static str {
         return own.2;
     }
     let bundled = ["AVID", "Avid", "Digi", "Wzoo", "BFD ", "TrLn"].contains(&maker);
-    let same = |n: &&str| n.to_lowercase() == name.to_lowercase();
+    let same = |n: &&str| n.eq_ignore_ascii_case(name);
     let named = NAMED.iter().find(|(_, names)| names.iter().any(same));
     named.filter(|_| bundled).map_or("", |n| n.0)
 }
@@ -712,28 +712,28 @@ fn native(insert: &Value, wired: bool) {
     }
     let state = insert["original_state"].as_str().unwrap_or_default();
     // Controls that mean the same on both sides, up to their unit.
-    let same: &[(&str, &str, f64)] = match product {
-        "mpct" => &[
+    let same: &[(&str, &str, f64)] = match (plugin, maker, product) {
+        ("bus", "Digi", "mpct") => &[
             ("d_sldC", "threshold", 1.),
             ("d_sld1", "attack", 1000.),
             ("d_sld3", "release", 1000.),
             ("d_sldD", "makeup", 1.),
         ],
-        "TpSt" => &[("d_sld3", "noise", 1.)],
-        "Elmk" => &[
+        ("tape", "Digi", "TpSt") => &[("d_sld3", "noise", 1.)],
+        ("amp", "Digi", "Elmk") => &[
             ("d_sld4", "gate_release", 1000.),
             ("d_sld7", "gain1", 1.),
             ("d_sldA", "treble", 1.),
             ("d_sldC", "bass", 1.),
         ],
-        "APan" => &[("d_temp", "tempo", 1.), ("d_wdth", "width", 1.)],
-        "NtSt" => &[
+        ("autopan", "TrLn", "APan") => &[("d_temp", "tempo", 1.), ("d_wdth", "width", 1.)],
+        ("notestack", "AVID", "NtSt") => &[
             ("l_Note_Control_2_NoteOffset", "note_2_offset", 1.),
             ("l_Note_Control_4_Enabled", "note_4", 1.),
             ("l_Note_Control_9_Enabled", "note_9", 1.),
         ],
-        "PtCt" => &[("l_PitchTrans_Type_ID", "mode", 1.)],
-        "VlCr" => &[
+        ("pitchcontrol", "AVID", "PtCt") => &[("l_PitchTrans_Type_ID", "mode", 1.)],
+        ("velocitycontrol", "AVID", "VlCr") => &[
             ("l_VelCtrl_Type_ID", "mode", 1.),
             ("l_VelSelByPitch_RangeMin_ID", "key_low", 1.),
             ("d_VelCtrl_Randomize_ID", "amount", 100.),
@@ -752,12 +752,12 @@ fn native(insert: &Value, wired: bool) {
         assert!(close, "{control} of {product}: {got} is not {want}");
     }
     // One switch and frequency for each side, or one for both and a type.
-    let filters: &[(_, _, _, Option<f64>)] = match product {
-        "dn3c" | "dn3e" => &[
+    let filters: &[(_, _, _, Option<f64>)] = match (plugin, maker, product) {
+        ("comp", "Digi", "dn3c") | ("gate", "Digi", "dn3e") => &[
             ("l_HiFE", "d_HiFF", "key_lp", None),
             ("l_LoFE", "d_LoFF", "key_hp", None),
         ],
-        "PrCm" => &[
+        ("procomp", "AVID", "PrCm") => &[
             (
                 "l_Sc Filter In/Out",
                 "d_Sc Filter Frequency",
@@ -1004,6 +1004,8 @@ mod tests {
             ("Click", "BFD ", "LA3A"),
             ("Click", "Else", "????"),
             ("Mystery", "Digi", "????"),
+            // The engine folds the case of plain letters alone.
+            ("Clic\u{212a}", "Digi", "????"),
         ];
         cases.extend(STANDS_IN.iter().map(|p| ("any", p.0, p.1)));
         let names = NAMED.iter().flat_map(|n| n.1);
@@ -1018,6 +1020,17 @@ mod tests {
         }
         assert_eq!(plugin("cLiCk iI", "Digi", "????"), "click");
         assert_eq!(plugin("Click", "BFD ", "LA3A"), "opto");
+        assert_eq!(plugin("Clic\u{212a}", "Digi", "????"), "");
+        // Another maker's codes bring none of our expectations along.
+        for product in [
+            "mpct", "TpSt", "Elmk", "APan", "NtSt", "PtCt", "VlCr", "dn3c", "PrCm",
+        ] {
+            let identity = json!({"name":"Click","manufacturer":"Wzoo","product":product});
+            native(
+                &json!({"plugin":"click","params":{},"compatibility":identity}),
+                false,
+            );
+        }
     }
     #[test]
     fn a_moved_or_inactive_master_needs_its_inserts_behind_it() {
