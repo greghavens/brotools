@@ -958,3 +958,41 @@ fn a_range_moved_away_from_a_group_is_not_a_drawn_one() -> Result<()> {
     assert!(window.studio.drawn());
     Ok(())
 }
+#[test]
+fn a_cleared_clip_is_not_restored_as_its_equal() -> Result<()> {
+    let mut window = Window::new()?;
+    let doc = window.studio.doc.as_mut().unwrap();
+    let twin = doc.tracks[0].clips[0].clone();
+    doc.tracks[0].clips.push(twin);
+    let doc = doc.clone();
+    let (path, pool) = (window.studio.path.clone(), window.studio.pool.clone());
+    window.studio.refresh(doc, path, pool)?;
+    let restore = |window: &mut Window| {
+        window.studio.action(Action::Select(Select::Restore));
+        window.studio.selection
+    };
+    // Nothing changed, so the same one comes back.
+    window.studio.selection = Some((0, 1));
+    window.frame(vec![]);
+    window.span(0..12_000, (1, 1));
+    assert_eq!(restore(&mut window), Some((0, 1)));
+    window.frame(vec![]);
+    window.studio.action(Action::Delete);
+    window.frame(vec![]);
+    assert_eq!(restore(&mut window), None);
+    window.studio.action(window.studio.deletion());
+    assert_eq!(window.clips(0), WHOLE);
+    Ok(())
+}
+#[test]
+fn drawing_the_range_of_an_edit_again_makes_it_a_drawn_one() -> Result<()> {
+    let mut window = Window::new()?;
+    window.select(0.25, 0.5, (0, 0));
+    let range = window.studio.span.clone();
+    window.studio.editing.made = range.clone();
+    assert!(!window.studio.drawn());
+    window.select(0.25, 0.5, (0, 0));
+    assert_eq!(window.studio.span, range);
+    assert!(window.studio.drawn());
+    Ok(())
+}
