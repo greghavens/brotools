@@ -10,7 +10,7 @@ files = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "LICENSE", ".gitign
                                 ".github/workflows/release.yml")]
 files += [Path("README.md"), Path("AGENTS.md")]
 for root, patterns in {"crates": ["*.toml","*.rs"], "scripts":["*.sh"], "tools":["*.py"],
-                       "packaging":["*.plist","*.sh","*.desktop"], "docs":["*.html","*.css","*.jpg","*.png","*.webp","*.svg","*.woff2","*.txt",".nojekyll"],
+                       "packaging":["*.plist","*.sh","*.desktop","*.xml","*.iss","*.ps1","*.txt","AppRun","Containerfile","DS_Store","rust-version"], "docs":["*.html","*.css","*.jpg","*.png","*.webp","*.svg","*.woff2","*.txt",".nojekyll"],
                        "assets":["*.svg","*.png","*.ico","*.json","*.md"]}.items():
     for pattern in patterns:
         files += list(Path(root).rglob(pattern))

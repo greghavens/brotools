@@ -1939,6 +1939,20 @@
     "sha256": "ecc0d93ea3ae7915368b1ca49784af0911695187f99798eadb94b76af0f2b765"
   },
   {
+    "file": "toolbar/status-input-monitor.svg",
+    "purpose": "Vector toolbar icon for status-input-monitor",
+    "width": 12,
+    "height": 12,
+    "sha256": "60a104612d7b8e8d5fdb89f1e4c12c059162b33540b46c74e77f25f64fcd4020"
+  },
+  {
+    "file": "toolbar/status-record-enabled.svg",
+    "purpose": "Vector toolbar icon for status-record-enabled",
+    "width": 12,
+    "height": 12,
+    "sha256": "d8693de8055b7633d3a23b394213efcc08ca336f1d3d10f2c36f9e3b987af55c"
+  },
+  {
     "file": "toolbar/status-solo.svg",
     "purpose": "Vector toolbar icon for status-solo",
     "width": 12,
@@ -2581,6 +2595,20 @@
     "width": 48,
     "height": 48,
     "sha256": "47a5eca335e74044820016c0847052d50dce3ec0243f83073caac0c816d54235"
+  },
+  {
+    "file": "toolbar/status-input-monitor.png",
+    "purpose": "Raster toolbar icon for status-input-monitor",
+    "width": 48,
+    "height": 48,
+    "sha256": "e3053bec87ac864072e2662a930d0e59716b06dbe35b3b8a61c1ef6fdedd824b"
+  },
+  {
+    "file": "toolbar/status-record-enabled.png",
+    "purpose": "Raster toolbar icon for status-record-enabled",
+    "width": 48,
+    "height": 48,
+    "sha256": "bf4501521c336bb90f426193471e0fb013fd7216a9739bda1d72687caf5cfeae"
   },
   {
     "file": "toolbar/status-solo.png",

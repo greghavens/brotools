@@ -1,35 +1,87 @@
 #!/usr/bin/env bash
-# Collect the license texts of everything compiled into the app.
-# Usage: scripts/notices.sh OUTPUT [FEATURES]
+# Collect the license texts of everything compiled into the app. Fails when any is missing.
+# Usage: scripts/notices.sh FOLDER [TARGET...]
+# Lists this computer's target when none is given. Set FEATURES as in the build.
 set -euo pipefail
-out=$1
-features=${2:-}
-apache=$(mktemp)
-host=$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')
-used=$(cargo tree --locked -p brotools -e normal --target "$host" --features "$features" --prefix none -f '{p}' |
-  tr -d '\r' | awk '{print $1, substr($2, 2)}' | sort -u)
+folder=$1
+shift
+out="$folder/Third-party licenses.txt"
+texts=packaging/licenses
+[ $# -gt 0 ] || set -- "$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')"
+trees=() platforms=()
+for target in "$@"; do
+  trees+=(--target "$target")
+  platforms+=(--filter-platform "$target")
+done
+rule=$(printf '=%.0s' {1..72})
+used=$(cargo tree --locked -p brotools --features "${FEATURES:-}" -e normal "${trees[@]}" --prefix none -f '{p}' |
+  tr -d '\r' | awk 'NF {print $1, substr($2, 2)}' | sort -u)
+crates=$(cargo metadata --locked --format-version 1 --all-features "${platforms[@]}" |
+  jq -r '.packages[] | select(.source) | [.name, .version, .license // "none declared", .manifest_path,
+    (.authors | join(", "))] | join("\u001f")' |
+  tr -d '\r' | sort)
 printf 'Bro Tools includes the following open-source software and fonts.\n' > "$out"
-cargo metadata --locked --format-version 1 --filter-platform "$host" --features "$features" |
-  jq -r '.packages[] | select(.source) | [.name, .version, .license // "see below", .manifest_path] | @tsv' |
-  tr -d '\r' | sort | while IFS=$'\t' read -r name version license manifest; do
+needed=
+while IFS=$'\x1f' read -r name version license manifest authors; do
   grep -qxF "$name $version" <<< "$used" || continue
-  dir=$(dirname "$(sed 's#\\\\#/#g' <<< "$manifest")")
-  printf '\n%s\n%s %s\nLicense: %s\n' "$(printf '=%.0s' {1..72})" "$name" "$version" "$license" >> "$out"
-  files=$(find "$dir" -type f \( -iname 'license*' -o -iname 'licence*' -o -iname 'copying*' -o -iname 'notice*' \
-    -o -iname 'ofl*' -o -iname 'ufl*' -o -iname 'unlicense*' \) ! -name '*.rs' | sort)
-  if [ -z "$files" ]; then
-    # Some authors leave the text out of the published crate.
-    [[ $license == *Apache-2.0* ]] || { echo "No license text for $name" >&2; exit 1; }
-    printf 'Used under the Apache License 2.0, printed at the end.\n' >> "$out"
-    continue
-  fi
+  dir=$(dirname "${manifest//\\//}")
+  printf '\n%s\n%s %s\nLicense: %s\nAuthors: %s\n' "$rule" "$name" "$version" "$license" "${authors:-not stated}" >> "$out"
+  # The fonts file Hack's license under the font's own name.
+  files=$(find "$dir" -type f \( -iname '*license*' -o -iname '*licence*' -o -iname 'copying*' -o -iname 'copyright*' \
+    -o -iname 'notice*' -o -iname 'ofl*' -o -iname 'ufl*' -o -name 'Hack-Regular.txt' \) ! -name '*.rs' | sort)
   while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    test -s "$file"
     printf '\n--- %s\n' "${file#"$dir"/}" >> "$out"
     tr -d '\r' < "$file" >> "$out"
-    # Keep one clean copy of the Apache text for the crates without one.
-    if [ "$name" = serde ] && [[ $file == *APACHE* ]]; then tr -d '\r' < "$file" > "$apache"; fi
   done <<< "$files"
-done
-test -s "$apache"
-{ printf '\n%s\nApache License 2.0\n\n' "$(printf '=%.0s' {1..72})"; cat "$apache"; } >> "$out"
-rm "$apache"
+  # Authors sometimes leave out some or all of the text. So whatever the crate holds,
+  # the complete standard text for each part joined by AND is printed at the end.
+  parts=$(tr -s ' ' <<< "${license//\// OR }")
+  parts=${parts// AND /$'\n'}
+  # Only plain lists and groups of alternatives joined by AND are understood.
+  while IFS= read -r part; do
+    if [[ $part == \(*\) ]]; then part=${part#\(}; part=${part%\)}
+    elif [[ $license == *AND* && $part == *" OR "* ]]; then part="("; fi
+    if [[ $part == *[\(\)]* ]]; then
+      echo "Cannot read the license of $name $version: $license" >&2
+      exit 1
+    fi
+  done <<< "$parts"
+  needs_holder=
+  while IFS= read -r part; do
+    ids=$(tr -d '()' <<< "$part")
+    ids=${ids// OR /$'\n'}
+    chosen=
+    # Apache-2.0 first: it asks only for notices the crate really has.
+    if grep -qxF Apache-2.0 <<< "$ids" && [ -s "$texts/Apache-2.0.txt" ]; then chosen=Apache-2.0; else needs_holder=yes; fi
+    while IFS= read -r id; do
+      if [ -z "$chosen" ] && [ -s "$texts/$id.txt" ]; then chosen=$id; fi
+    done <<< "$ids"
+    [ -n "$chosen" ] || { echo "No license text for $name $version, declared as $license" >&2; exit 1; }
+    printf 'Used under %s, printed in full at the end.\n' "$chosen" >> "$out"
+    needed+="$chosen"$'\n'
+  done <<< "$parts"
+  # Every other license needs a copyright holder. No guessing from the crate's files:
+  # name its stated authors, or the reviewed holder of a crate that states none.
+  [ -n "$needs_holder" ] || continue
+  holder=$authors
+  [ -n "$holder" ] || holder=$(sed -n "s/^$name $version: //p" "$texts/holders.txt")
+  [ -n "$holder" ] || { echo "Add the copyright holder of $name $version to $texts/holders.txt" >&2; exit 1; }
+  printf 'Copyright (c) %s\n' "$holder" >> "$out"
+done <<< "$crates"
+while IFS= read -r id; do
+  { printf '\n%s\nFull text of %s\n\n' "$rule" "$id"; cat "$texts/$id.txt"; } >> "$out"
+done <<< "$(sort -u <<< "${needed%$'\n'}")"
+
+# Every crate in the build must have its entry.
+while read -r name version; do
+  if grep -qF "$name"$'\x1f'"$version"$'\x1f' <<< "$crates"; then
+    grep -qxF "$name $version" "$out" || { echo "$name $version is not listed" >&2; exit 1; }
+  elif [ ! -f "crates/${name#brotools-}/Cargo.toml" ] && [ "$name" != brotools ]; then
+    echo "$name $version has no package data" >&2
+    exit 1
+  fi
+done <<< "$used"
+# Rust publishes the notices of its standard library as one page.
+cp "$(rustc --print sysroot | tr -d '\r')/share/doc/rust/COPYRIGHT-library.html" "$folder/Rust library licenses.html"

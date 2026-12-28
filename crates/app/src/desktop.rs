@@ -2756,6 +2756,7 @@ mod tests {
                         fade_in: 10,
                         fade_out: 10,
                     }),
+                    props: Default::default(),
                 },
             };
             let result = edit.finish()?.fades.unwrap();
@@ -2797,6 +2798,7 @@ mod tests {
                     offset,
                     gain: 1.,
                     fades: Some(parent),
+                    props: Default::default(),
                 },
             };
             let fade = edit.finish()?.fades.unwrap();
@@ -2847,6 +2849,7 @@ mod tests {
                     fade_in: 0,
                     fade_out: 2,
                 }),
+                props: Default::default(),
             },
         };
         let fade = edit.finish()?.fades.unwrap();

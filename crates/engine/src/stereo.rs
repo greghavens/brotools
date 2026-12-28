@@ -35,6 +35,10 @@ impl Clip {
         if self.right.is_some() || out != *right {
             return None;
         }
+        // One file has one identity. Joining would lose the other.
+        if self.media == right.media && self.sha256 != right.sha256 {
+            return None;
+        }
         out = self.clone();
         if self.media != right.media {
             out.right = Some(Side {
@@ -112,7 +116,11 @@ impl Session {
                         && !t.routing.auxiliary
                         && t.midi.is_none()
                 });
-            if !alike || !mixed || !wide || l.routing != r.routing {
+            // These sends leave before the balance puts the sides apart.
+            let early = l.routing.sends.iter();
+            let early =
+                early.filter(|s| s.pre_fader || s.pan.is_some() || !s.pan_points.is_empty());
+            if !alike || !mixed || !wide || l.routing != r.routing || early.count() > 0 {
                 return None;
             }
             // Someone listening to one side would lose it.
