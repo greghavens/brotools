@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<dict><key>CFBundleIconFile</key><string>Brotools</string>
+<dict><key>CFBundleIconFile</key><string>brotools</string>
   <key>CFBundleIdentifier</key><string>org.brotools.desktop</string>
-  <key>CFBundleName</key><string>Brotools</string>
+  <key>CFBundleName</key><string>Bro Tools</string>
   <key>CFBundleExecutable</key><string>brotools</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
