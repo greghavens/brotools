@@ -1,5 +1,8 @@
 //! Field decoding for the records Bro Tools understands. No conversion here.
-use super::container::{Block, Container, Cursor};
+use super::{
+    container::{Block, Container, Cursor},
+    mixer::Mixer,
+};
 use brotools_engine::Result;
 use serde::Serialize;
 
@@ -25,7 +28,7 @@ impl Position {
         }
     }
 }
-fn musical(raw: u64) -> Result<i64> {
+pub(super) fn musical(raw: u64) -> Result<i64> {
     i64::try_from(raw)
         .ok()
         .and_then(|n| n.checked_sub(TICK_ORIGIN as i64))
@@ -121,6 +124,8 @@ pub(super) struct Document {
     pub tempos: Vec<Tempo>,
     pub markers: Vec<Marker>,
     pub plugins: Vec<PluginRef>,
+    /// The reason when the mixer could not be read. Edits still open.
+    pub mixer: std::result::Result<Option<Mixer>, String>,
 }
 
 impl Document {
@@ -146,6 +151,7 @@ impl Document {
             tempos: tempos(&c)?,
             markers: markers(&c)?,
             plugins: rows(&c, 0x1018, 0x1017, plugin)?,
+            mixer: Mixer::decode(&c).map_err(|e| e.to_string()),
         };
         doc.check()?;
         Ok(doc)
@@ -265,13 +271,10 @@ fn span(r: &mut Cursor) -> Result<(String, u64, u64)> {
     let length = r.uint(usize::from(widths[2] >> 4))?;
     Ok((name, offset, length))
 }
-fn after<'a>(c: &'a Container, parent: &Block, child: &Block) -> Cursor<'a> {
-    c.cursor(child.body.end..parent.body.end)
-}
 fn audio_clip(c: &Container, b: &Block) -> Result<AudioClip> {
     let core = b.only(0x2628)?;
     let (name, offset, frames) = span(&mut c.read(core))?;
-    let mut tail = after(c, b, core);
+    let mut tail = c.after(b, core);
     Ok(AudioClip {
         name,
         offset,
@@ -287,7 +290,7 @@ fn midi_clip(c: &Container, b: &Block) -> Result<MidiClip> {
         name,
         offset: musical(offset)?,
         ticks,
-        chunk: after(c, b, core).u32()? as usize,
+        chunk: c.after(b, core).u32()? as usize,
     })
 }
 fn fade(c: &Container, b: &Block) -> Result<Fade> {
@@ -339,7 +342,7 @@ fn playlist(c: &Container, b: &Block, item: u16) -> Result<Playlist> {
             let at = Position::decode(r.u64()?)?;
             // MIDI rows end with the core record and carry no fade or mute state.
             let (fade, muted) = if item == 0x1050 {
-                let mut flags = after(c, row, core);
+                let mut flags = c.after(row, core);
                 match (flags.u8()?, flags.u8()?) {
                     (kind @ 0..=1, active @ 0..=1) => (kind == 1, active == 0),
                     _ => return Err(format!("playlist {name} has an unknown event type").into()),
