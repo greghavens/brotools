@@ -1,6 +1,6 @@
 //! Edits that go back into the session they were made in.
 use super::*;
-use brotools_engine::{Clip, FadeShape, Fades, Track};
+use brotools_engine::{Clip, FadeShape, Fades, Location, Track};
 use std::path::PathBuf;
 
 struct Desk {
@@ -434,4 +434,100 @@ fn long_playlists_are_saved_quickly() {
     assert_eq!(desk.save().1, Vec::<String>::new());
     let spent = began.elapsed();
     assert!(spent.as_secs() < 60, "{spent:?}");
+}
+
+/// A marker with all that real sessions have ahead of the unknown part.
+fn full_marker(number: u16, name: &str, position: u64, last: &[u8]) -> Vec<u8> {
+    let mut body = number.to_le_bytes().to_vec();
+    body.extend([if position & MUSICAL == 0 { 3 } else { 1 }, 9, 0, 0]);
+    body.extend(text(name));
+    body.extend(position.to_le_bytes());
+    body.extend(position.to_le_bytes());
+    body.extend((-1f64).to_le_bytes());
+    body.extend(last);
+    block(0x2077, 18, &body)
+}
+/// `copy` is what the ruler repeats of the list.
+fn marked(rows: &[Vec<u8>], copy: &[Vec<u8>]) -> Desk {
+    let mut blocks = sample();
+    blocks.pop();
+    let ruler = [block(0x2619, 1, &[0; 8]), list(0x2030, copy)].concat();
+    blocks.extend([block(0x271a, 1, &ruler), list(0x2030, rows)]);
+    Desk::new(&blocks)
+}
+fn some_markers() -> Vec<Vec<u8>> {
+    vec![
+        full_marker(1, "Intro", 0, &[1, 2, 3]),
+        full_marker(4, "Verse", 96_000, &[4, 5, 6]),
+        full_marker(7, "Hook", MUSICAL | (ORIGIN + 5 * BEAT), &[7, 8, 9]),
+        marker(100, "Layout", 0, 8),
+    ]
+}
+fn location(number: u32, name: &str, start: u64) -> Location {
+    Location {
+        number,
+        name: name.into(),
+        start,
+        end: None,
+        comments: String::new(),
+    }
+}
+
+#[test]
+fn markers_are_moved_renamed_added_and_removed() {
+    for copy in [some_markers(), vec![]] {
+        let mut desk = marked(&some_markers(), &copy);
+        let places = &mut desk.now.locations;
+        assert_eq!(places.len(), 3);
+        places.remove(0);
+        places[0].name = "Verse, longer".into();
+        places[1].start = 100_001;
+        places.push(location(5, "New", 77));
+        places.push(location(101, "Last", 200_000));
+        let saved = desk.kept();
+        let doc = Document::decode(&saved).unwrap();
+        let all = doc.markers.iter().map(|m| (m.number, m.name.as_str()));
+        assert_eq!(
+            all.collect::<Vec<_>>(),
+            [(4, "Verse, longer"), (5, "New"), (7, "Hook"), (101, "Last")]
+        );
+        // The musical one stays musical, and the layout is still there.
+        use super::super::document::Position;
+        assert!(matches!(doc.markers[2].at, Position::Ticks(_)));
+        let mut tree = super::super::tree::Document::read(&saved).unwrap();
+        let list = tree.table(0x2030).unwrap().clone();
+        assert_eq!(list.of(0x2077).count(), 5);
+        let ruler = tree.table(0x271a).unwrap().child(0x2030).unwrap();
+        assert_eq!(
+            ruler.of(0x2077).count(),
+            if copy.is_empty() { 0 } else { 5 }
+        );
+        assert!(copy.is_empty() || *ruler == list);
+    }
+}
+
+#[test]
+fn markers_without_a_place_are_named() {
+    let long = location(9, "Range", 5);
+    let refused: [fn(&mut Vec<Location>); 3] = [
+        |l| l[0].comments = "Louder".into(),
+        |l| l[0].end = Some(90),
+        // Taken by a window layout.
+        |l| l.push(location(100, "Clash", 5)),
+    ];
+    for edit in refused {
+        let mut desk = marked(&some_markers(), &[]);
+        edit(&mut desk.now.locations);
+        assert_eq!(desk.save(), (desk.raw.clone(), vec!["Markers".into()]));
+    }
+    // Nothing to copy a row from, a ruler with another list, unknown rows.
+    let other = [full_marker(1, "Other", 0, &[])];
+    for mut desk in [
+        marked(&[], &[]),
+        marked(&some_markers(), &other),
+        marked(&[marker(1, "Short", 0, 9)], &[]),
+    ] {
+        desk.now.locations.push(long.clone());
+        assert_eq!(desk.save(), (desk.raw.clone(), vec!["Markers".into()]));
+    }
 }
