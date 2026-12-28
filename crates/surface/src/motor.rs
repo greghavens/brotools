@@ -27,14 +27,18 @@ struct Order {
 /// What a control was told, and where it says it is.
 #[derive(Clone, Default)]
 pub(crate) struct Motor {
-    /// Where it rests, until an order moves it. A report on the way does not
-    /// say where it stopped.
-    last: Option<f32>,
+    /// Where it can be: from the last report to every goal since. Unknown
+    /// before the first report.
+    range: Option<(f32, f32)>,
     orders: Vec<Order>,
     /// A hand has moved it since the last order.
     moved: bool,
 }
 impl Motor {
+    fn reach(&mut self, goal: f32) {
+        let wider = |(low, high): (f32, f32)| (low.min(goal), high.max(goal));
+        self.range = self.range.map(wider);
+    }
     /// Call it for positions that were really sent.
     pub fn order(&mut self, (goal, same): (f32, f32), at: Duration) {
         self.moved = false;
@@ -43,18 +47,21 @@ impl Motor {
         if self.orders.len() == MOST_ORDERS {
             self.orders.remove(0);
         }
-        let last = self.last.take();
+        // Anywhere in the range is possible, so start from the far end.
+        let far = |(low, high): (f32, f32)| (low - goal).abs().max((high - goal).abs());
+        let nearest = self.range.map(far);
+        self.reach(goal);
         self.orders.push(Order {
             goal,
             same,
             at,
-            nearest: last.map(|l| (l - goal).abs()),
+            nearest,
         });
     }
     /// Whether a report only repeats an order or shows the way there.
     /// `travels` is set for motors, which report where they are.
     pub fn echo(&mut self, position: f32, travels: bool, now: Duration) -> bool {
-        self.last = None;
+        self.range = Some((position, position));
         let since = |at: Duration| now.saturating_sub(at);
         let away = |o: &Order| (position - o.goal).abs();
         let on_way = |o: &Order| o.nearest.is_none_or(|n| away(o) <= n + PULL);
@@ -80,17 +87,20 @@ impl Motor {
             old.nearest = Some(old.nearest.map_or(away(old), |n| n.min(away(old))));
             replaced = old.at;
         }
-        if away(order) <= PULL && !turning {
-            self.last = Some(position);
-        }
         let echo = turning || stands || (since(order.at) < TRAVEL && on_way(order));
         let nearest = order.nearest.filter(|_| !turning);
         order.nearest = Some(nearest.map_or(away(order), |n| n.min(away(order))));
+        // From here it goes on to its goal, and to the last one if it has not
+        // turned yet.
+        let goal = order.goal;
+        let last = older.last().filter(|_| turning).map(|o| o.goal);
+        self.reach(goal);
+        last.into_iter().for_each(|goal| self.reach(goal));
         echo
     }
     /// A hand moved it. A motor's earlier orders say nothing any more.
     pub fn hand(&mut self, position: f32, travels: bool) {
-        self.last = Some(position);
+        self.range = Some((position, position));
         self.moved = true;
         if travels {
             self.orders.clear();
@@ -190,6 +200,15 @@ mod tests {
         m.order((1., NEAR), ms(1000));
         m.order((0., NEAR), ms(1510));
         assert!(m.echo(0.7, true, ms(1550)));
+    }
+    #[test]
+    fn a_pull_away_from_two_goals_ahead_is_a_hand() {
+        let mut m = Motor::default();
+        m.hand(0., true);
+        m.order((0.8, NEAR), ms(1000));
+        assert!(m.echo(0.4, true, ms(1100)));
+        m.order((1., NEAR), ms(1110));
+        assert!(!m.echo(0.3, true, ms(1150)));
     }
     #[test]
     fn a_pull_back_to_the_last_goal_is_a_hand() {
