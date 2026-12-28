@@ -1,10 +1,10 @@
 //! Writes edits back into the session they came from. Only the records of
 //! what changed are touched, and the result is read again before it counts.
 use super::{
-    Clock, Placed,
+    Clock, Placed, Position,
     clips::{self, Heard},
     desk::level,
-    document,
+    document, lanes,
     mixer::{Feed, Mixer, Strip},
     tree::{Document, Node},
 };
@@ -74,7 +74,10 @@ fn hundredths(at: f32) -> i32 {
 /// Rests a lane at one value. Lanes that move belong to automation.
 fn rest(lane: &mut Node, value: i32) -> Result<()> {
     let wrong = || "a resting control has an unknown layout";
-    let head = lane.head(18)?;
+    let head = lane.flat()?;
+    if head.len() < 18 {
+        return Err(wrong().into());
+    }
     let count = u32::from_le_bytes(head[10..14].try_into()?);
     let width = usize::from(u16::from_le_bytes(head[14..16].try_into()?));
     let mut more = u16::from_le_bytes(head[16..18].try_into()?);
@@ -110,29 +113,60 @@ struct Main {
     mute: Option<bool>,
     left: Option<i32>,
     right: Option<i32>,
+    /// Volume and both sides of the panner, where they move or used to.
+    drawn: [Option<Vec<(Position, i32)>>; 3],
 }
 impl Main {
-    /// Moving controls stay as they are. Their points belong to automation.
-    fn between(before: &Track, now: &Track, strip: &Strip, feed: &Feed, pans: bool) -> Self {
+    fn between(
+        before: &Track,
+        now: &Track,
+        strip: &Strip,
+        feed: &Feed,
+        pans: bool,
+        clock: &Clock,
+    ) -> Self {
         let side = |pan: Option<Pan>, right: bool| {
             let pan = pan?;
             let at = if right { pan.right? } else { pan.left };
             (at.abs() <= 1.).then(|| hundredths(at))
         };
-        let pans = pans && !feed.lefts.moves() && !feed.rights.moves();
+        let moves = feed.lefts.moves() || feed.rights.moves();
+        let resting = pans && !moves && now.pan_points.is_empty();
         let moved =
-            |right| side(now.pan, right).filter(|p| pans && Some(*p) != side(before.pan, right));
-        let still = !feed.volumes.moves() && !feed.mutes.moves();
+            |right| side(now.pan, right).filter(|p| resting && Some(*p) != side(before.pan, right));
+        let mut drawn = [None, None, None];
+        // Our curve holds volume and mutes together. While the mutes move, the
+        // level behind them is not known.
+        let still = !feed.mutes.moves();
+        let line = feed.volumes.moves() || !now.gain_points.is_empty();
+        if still && line && (before.gain, &before.gain_points) != (now.gain, &now.gain_points) {
+            drawn[0] = lanes::volume(&feed.volumes, clock, before, now);
+        }
+        let changed = (before.pan, &before.pan_points) != (now.pan, &now.pan_points);
+        if pans && !resting && changed {
+            let points = (&*before.pan_points, &*now.pan_points);
+            let left = lanes::pan(&feed.lefts, clock, points, now.pan, |p| Some(p.left));
+            let right = match feed.right {
+                Some(_) => lanes::pan(&feed.rights, clock, points, now.pan, |p| p.right),
+                None => None,
+            };
+            // Both sides move, or neither.
+            if feed.right.is_none() || right.is_some() {
+                (drawn[1], drawn[2]) = (left, right);
+            }
+        }
         Self {
-            volume: tenths(now.gain).filter(|_| still && before.gain != now.gain),
+            volume: tenths(now.gain).filter(|_| still && !line && before.gain != now.gain),
             // An inactive strip is silent whatever its mute says.
             mute: (strip.active && !feed.mutes.moves() && before.mute != now.mute)
                 .then_some(now.mute),
             left: moved(false),
             right: moved(true),
+            drawn,
         }
     }
     fn write(&self, feed: &mut Node) -> Result<()> {
+        self.draw(feed)?;
         let values = feed.child(0x1029)?;
         for (at, value) in [
             (1, self.volume),
@@ -161,6 +195,29 @@ impl Main {
     }
 }
 
+impl Main {
+    /// Replaces whole lanes. The stored value is the one they start with.
+    fn draw(&self, feed: &mut Node) -> Result<()> {
+        let [volume, sides @ ..] = &self.drawn;
+        if let Some(points) = volume {
+            lanes::write(feed.child(0x260a)?, points)?;
+        }
+        let nodes = feed.nodes().filter(|n| n.kind == 0x260c);
+        for (node, points) in nodes.zip(sides) {
+            if let Some(points) = points {
+                lanes::write(node.child(0x260a)?, points)?;
+            }
+        }
+        let values = feed.child(0x1029)?;
+        for (at, points) in [1, 13, 41].into_iter().zip(&self.drawn) {
+            if let Some((_, first)) = points.as_ref().and_then(|p| p.first()) {
+                set(values, at, *first)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The session with these edits in it. Whatever has no record yet stays as it
 /// was, so compare the result with `unwritten`.
 pub(super) fn rewrite(
@@ -174,7 +231,7 @@ pub(super) fn rewrite(
     let mut tree = Document::read(raw)?;
     let tracks = Tracks::of(now);
     if let Ok(Some(mixer)) = &doc.mixer {
-        faders(&mut tree, mixer, homes, before, &tracks)?;
+        faders(&mut tree, mixer, homes, clock, before, &tracks)?;
     }
     clips::relay(&mut tree, doc, lanes, clock, before, &tracks)?;
     tree.write()
@@ -183,6 +240,7 @@ fn faders(
     tree: &mut Document,
     mixer: &Mixer,
     homes: &Homes,
+    clock: &Clock,
     before: &Session,
     now: &Tracks,
 ) -> Result<()> {
@@ -194,7 +252,7 @@ fn faders(
         };
         let strip = mixer.strips.get(home.strip).ok_or("unknown strip")?;
         if let Some(feed) = strip.main.as_ref().filter(|_| a != b) {
-            let edit = Main::between(a, b, strip, feed, home.pans);
+            let edit = Main::between(a, b, strip, feed, home.pans, clock);
             edits.insert(home.strip, (edit, &strip.name));
         }
     }
@@ -301,6 +359,17 @@ fn differences(a: &Track, b: &Track, out: &mut Vec<String>) {
         if same(x.left, y.left) && both && x.center == y.center {
             *y = x;
         }
+    }
+    // Drawn moves are compared by what is heard.
+    if !(a.gain_points.is_empty() && b.gain_points.is_empty()) && lanes::alike(a, &b) {
+        (b.gain, b.gain_points) = (a.gain, a.gain_points.clone());
+    }
+    let center = |t: &Track| t.pan.map(|p| p.center);
+    if !(a.pan_points.is_empty() && b.pan_points.is_empty())
+        && center(a) == center(&b)
+        && lanes::alike_pans(a, &b)
+    {
+        (b.pan, b.pan_points) = (a.pan, a.pan_points.clone());
     }
     for (what, same) in [
         ("name", a.name == b.name),
