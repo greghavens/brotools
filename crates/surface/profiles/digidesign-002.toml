@@ -1,6 +1,6 @@
 schema = 1
 name = "Digidesign Digi 002"
 status = "unverified"
-note = "Choose the console's control port. On Linux take the one marked direct: the other cannot move the faders. On a Mac the desk hears us only while its audio is running."
+note = "Choose the console's control port. On Linux only the one marked direct works. On Windows the faders do not move by themselves. On a Mac the desk hears us only while its audio is running."
 protocol = "digi002"
 units = 1
