@@ -20,11 +20,14 @@ notarize() {
 if [ "$signed" = yes ]; then
   keychain="$work/signing.keychain-db"
   password=$(uuidgen)
+  listed=$(security list-keychains -d user)
   previous=()
-  while IFS= read -r line; do previous+=("$line"); done < <(security list-keychains -d user | sed 's/^ *"//; s/"$//')
+  while IFS= read -r line; do
+    [ -z "$line" ] || previous+=("$line")
+  done <<< "$(sed 's/^ *"//; s/"$//' <<< "$listed")"
   clean() {
     rm -f "$work/certificate.p12" "$work/notary.p8" || true
-    if [ ${#previous[@]} -gt 0 ]; then security list-keychains -d user -s "${previous[@]}" || true; fi
+    security list-keychains -d user -s ${previous[@]+"${previous[@]}"} || true
     security delete-keychain "$keychain" || true
   }
   trap clean EXIT
