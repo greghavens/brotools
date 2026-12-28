@@ -434,13 +434,12 @@ fn channel_strip(r: &mut Reader) {
     r.put("mf_on", 0.);
     let filters = ["1", "2"].map(|n| r.all(["l_Filters On/Off", &format!("l_Filter {n} In/Out")]));
     for (n, on) in ["1", "2"].into_iter().zip(filters) {
-        // Neither kind we apply has a width.
-        r.skip(&[&format!("d_Filter {n} Q")]);
         if on == Some(false) {
             r.skip(&[
                 &format!("d_Filter {n} Frequency"),
                 &format!("l_Filter {n} Slope 12/24dB"),
                 &format!("l_Filter {n} Type"),
+                &format!("d_Filter {n} Q"),
             ]);
         }
     }
@@ -480,6 +479,10 @@ fn channel_strip(r: &mut Reader) {
             Some(1.) => 1,
             _ => 2,
         };
+        if side != 2 {
+            // These two have no width.
+            r.skip(&[&format!("d_Filter {n} Q")]);
+        }
         if side == 2 || std::mem::replace(&mut used[side], true) {
             r.unread.push(format!("Filter {n}"));
             continue;
@@ -1684,7 +1687,9 @@ mod tests {
         assert!(!told(&unread, "lfrg"));
         near(&eq, "lf_type", 1.);
         let mut strip = stand_in("AVID", "ChSt");
-        let unread = apply(&slot(&[("d_Filter 1 Frequency", 80.)]), &mut strip);
+        let loose = [("d_Filter 1 Frequency", 80.), ("d_Filter 1 Q", 2.)];
+        let unread = apply(&slot(&loose), &mut strip);
+        assert!(told(&unread, "Filter 1 Q"));
         for id in ["Filters On/Off", "Filter 1 In/Out", "Filter 2 In/Out"] {
             assert!(told(&unread, id), "{id}");
         }
@@ -1693,9 +1698,12 @@ mod tests {
             ("l_Filters On/Off", 1.),
             ("l_Filter 1 In/Out", 1.),
             ("l_Filter 1 Type", 0.),
+            ("d_Filter 1 Q", 2.),
             ("l_Filter 2 In/Out", 0.),
+            ("d_Filter 2 Q", 2.),
         ];
         let unread = apply(&slot(&half), &mut strip);
+        assert!(!told(&unread, "Filter 1 Q") && !told(&unread, "Filter 2 Q"));
         near(&strip, "hp_on", 1.);
         assert!(told(&unread, "d_Filter 1 Frequency") && told(&unread, "Filter 1 Slope 12/24dB"));
         assert!(!strip.params.contains_key("hp_freq"));
