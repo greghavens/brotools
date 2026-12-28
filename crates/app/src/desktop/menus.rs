@@ -103,7 +103,9 @@ impl Studio {
             ui.menu_button("View", |ui| {
                 ui.menu_button("Edit Window Views", |ui| {
                     ui.checkbox(&mut self.show.inserts, "Inserts A-E");
+                    ui.checkbox(&mut self.show.more_inserts, "Inserts F-J");
                     ui.checkbox(&mut self.show.sends, "Sends A-E");
+                    ui.checkbox(&mut self.show.more_sends, "Sends F-J");
                     ui.checkbox(&mut self.show.io, "I/O");
                     ui.checkbox(&mut self.show.color, "Track Color");
                 });
