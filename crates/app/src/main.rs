@@ -235,9 +235,20 @@ impl Control {
     fn take(&self) -> (u64, Option<(u64, u64)>) {
         let seek = self.requested_seek();
         let command = self.command.swap(0, SeqCst);
-        // A command seen now can follow a seek that arrived after the first look.
-        let seek = seek.or_else(|| (command != 0).then(|| self.requested_seek()).flatten());
-        (command, seek)
+        self.settle(command, seek)
+    }
+    /// A command can follow a seek newer than the one read ahead of it.
+    fn settle(&self, command: u64, seek: Option<(u64, u64)>) -> (u64, Option<(u64, u64)>) {
+        if command == 0 {
+            return (0, seek);
+        }
+        if self.seek_generation.load(SeqCst) % 2 == 1 {
+            // That seek is still being written. Keep the command for the next
+            // callback unless an even newer one has taken its place.
+            let _ = self.command.compare_exchange(0, command, SeqCst, SeqCst);
+            return (0, None);
+        }
+        (command, self.requested_seek().or(seek))
     }
     fn cursor(&self) -> u64 {
         self.requested_seek()
@@ -472,6 +483,17 @@ mod tests {
         p.render(&mut [[0.; 2]; 64]);
         assert_eq!(p.position(), 100);
         assert_eq!(control.take().0, 0);
+        // A newer seek and Play arrive right after the callback read the first.
+        control.seek(200);
+        let first = control.requested_seek();
+        control.seek(300);
+        let (command, seek) = control.settle(PLAY, first);
+        assert_eq!((command, seek.map(|s| s.1)), (PLAY, Some(300)));
+        // An unfinished seek holds the command back.
+        control.seek_generation.fetch_add(1, SeqCst);
+        assert_eq!(control.settle(PLAY, first), (0, None));
+        control.seek_generation.fetch_add(1, SeqCst);
+        assert_eq!(control.take().0, PLAY);
         Ok(())
     }
     #[test]
