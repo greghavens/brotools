@@ -70,7 +70,9 @@ impl Studio {
         if self.floats.undo {
             let mut act = None;
             let (open, key) = float(ctx, "Undo History", vec2(300., 340.), |ui| {
-                ui.add_enabled_ui(free, |ui| act = self.undo_list(ui).or(act.take()));
+                egui::Frame::NONE.inner_margin(6).show(ui, |ui| {
+                    ui.add_enabled_ui(free, |ui| act = self.undo_list(ui).or(act.take()));
+                });
             });
             self.floats.undo = open;
             if let Some(action) = act.or(key).filter(|_| free) {
