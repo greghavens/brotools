@@ -1391,6 +1391,12 @@ impl Studio {
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Bros before Pros")
+                        .size(18.)
+                        .italics()
+                        .color(ACCENT),
+                );
                 ui.label(RichText::new("Start a session").size(32.).strong());
                 ui.label(
                     RichText::new(
