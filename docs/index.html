@@ -5,30 +5,149 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Bro Tools · The free, open-source studio</title>
   <meta name="description" content="Record the band, comp the best take and mix the song. Free and open source for Linux, macOS and Windows.">
-  <link rel="icon" href="icon.png">
-  <link rel="stylesheet" href="style.css?v=14f3dbd5">
+  <meta name="theme-color" content="#0c0f14">
+  <meta property="og:title" content="Bro Tools · The free, open-source studio">
+  <meta property="og:description" content="Record the band, comp the best take and mix the song. Free and open source for Linux, macOS and Windows.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://greghavens.github.io/brotools/">
+  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icon.png" type="image/png" sizes="64x64">
+  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css?v=54bb325b">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header class="top">
-    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
-    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
+    <div class="top-in">
+      <a class="brand" href="./"><img src="icon.svg" alt="" width="30" height="30">Bro Tools</a>
+      <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
+    </div>
   </header>
-  <main class="home">
+  <main id="main">
     <section class="hero">
-      <p class="slogan">Bros before Pros</p>
-      <h1>Record the band.<br>Comp the best take.<br>Mix the song.</h1>
-      <p>The free, open-source studio for Linux, macOS and Windows.</p>
-      <p><a class="get" href="getting-started.html">Get started</a></p>
+      <div class="wrap">
+        <div class="hero-text">
+          <h1><span>Record the band.</span> <span>Comp the best take.</span> <span>Mix the song.</span></h1>
+          <div>
+            <p class="slogan">Bros before Pros</p>
+            <p class="pitch">The free, open-source studio for Linux, macOS and Windows.</p>
+            <p class="actions"><a class="btn main" href="getting-started.html">Get started</a><a class="btn" href="https://github.com/greghavens/brotools">View on GitHub</a></p>
+          </div>
+        </div>
+        <div class="shot"><img src="img/studio-1600.webp" srcset="img/studio-1000.webp 1000w, img/studio-1600.webp 1600w, img/studio-2400.webp 2400w, img/studio-3200.webp 3200w" sizes="(max-width: 860px) 215vw, (max-width: 1440px) 94vw, 1360px" width="3200" height="2156" alt="The Bro Tools edit window with a full song open: lead vocal, two guitars, bass, keys and drums, each in its own color, with section markers along the top." fetchpriority="high"></div>
+      </div>
     </section>
-    <section class="cards">
-      <a href="recording.html"><h2>Track</h2><p>Record singers, guitars, drums and more in mono or stereo, straight to disk.</p></a>
-      <a href="recording.html"><h2>Comp</h2><p>Loop the section, stack the takes and build the best performance.</p></a>
-      <a href="editing.html"><h2>Edit</h2><p>Fast, non-destructive editing with crossfades, grid modes and full undo.</p></a>
-      <a href="mixing.html"><h2>Mix</h2><p>EQ, dynamics, reverb and delay on every track, with buses, sends and automation.</p></a>
-      <a href="midi.html"><h2>Play</h2><p>Piano roll, tempo map and a built-in synth.</p></a>
-      <a href="open.html"><h2>Open Pro Tools sessions</h2><p>Open a .ptx and keep working. Your original stays untouched.</p></a>
+
+    <section class="band">
+      <div class="wrap">
+        <div class="split">
+          <h2>Let the player run it again and again</h2>
+          <div>
+            <p class="say">Pick your interface, hit <strong>Record</strong> and capture the performance. Set a loop and every pass lands on its own take lane, lined up and ready to audition.</p>
+            <p class="say">Choose the best moments and build the perfect comp without ever touching the original recording.</p>
+            <a class="more" href="recording.html">How recording works</a>
+          </div>
+        </div>
+        <div class="shot takes"><img src="img/takes-1600.webp" srcset="img/takes-1000.webp 1000w, img/takes-1600.webp 1600w, img/takes-2400.webp 2400w" sizes="(max-width: 860px) 215vw, (max-width: 1440px) 94vw, 1360px" width="3200" height="1484" alt="Four takes of a lead vocal stacked in lanes under the finished comp, which plays the best phrase from each." loading="lazy"></div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap">
+        <h2>Everything from first take to final mix</h2>
+        <div class="lanes">
+          <div class="ruler" aria-hidden="true"><span>First take</span><span>Final mix</span></div>
+          <ul>
+        <li>
+          <h3>Track</h3>
+          <div class="lane"><a class="clip" style="--at: 0%" href="recording.html"><span>Record singers, guitars, drums and more in mono or stereo, straight to disk.</span><svg viewBox="0 0 600 40" preserveAspectRatio="none" aria-hidden="true"><path d="M2 8V32M6 13V27M10 16V24M14 18V22M18 19V21M22 19V21M26 19V21M30 20V20M34 20V20M38 7V33M42 14V26M46 18V22M50 19V21M54 20V20M58 20V20M62 20V20M66 20V20M70 20V20M74 9V31M78 10V30M82 15V25M86 17V23M90 18V22M94 8V32M98 12V28M102 16V24M106 17V23M110 19V21M114 7V33M118 15V25M122 18V22M126 19V21M130 20V20M134 20V20M138 20V20M142 20V20M146 20V20M150 9V31M154 12V28M158 16V24M162 17V23M166 19V21M170 19V21M174 20V20M178 20V20M182 20V20M186 10V30M190 11V29M194 17V23M198 19V21M202 20V20M206 11V29M210 13V27M214 16V24M218 18V22M222 19V21M226 9V31M230 13V27M234 16V24M238 18V22M242 19V21M246 19V21M250 20V20M254 20V20M258 20V20M262 8V32M266 12V28M270 17V23M274 19V21M278 20V20M282 10V30M286 13V27M290 16V24M294 18V22M298 19V21M302 9V31M306 14V26M310 17V23M314 18V22M318 19V21M322 19V21M326 20V20M330 20V20M334 20V20M338 8V32M342 13V27M346 18V22M350 19V21M354 20V20M358 20V20M362 20V20M366 20V20M370 20V20M374 8V32M378 10V30M382 14V26M386 17V23M390 18V22M394 9V31M398 13V27M402 16V24M406 18V22M410 19V21M414 8V32M418 15V25M422 18V22M426 19V21M430 20V20M434 20V20M438 20V20M442 20V20M446 20V20M450 9V31M454 11V29M458 15V25M462 17V23M466 19V21M470 19V21M474 20V20M478 20V20M482 20V20M486 6V34M490 8V32M494 16V24M498 19V21M502 20V20M506 9V31M510 12V28M514 15V25M518 17V23M522 19V21M526 10V30M530 14V26M534 17V23M538 18V22M542 19V21M546 19V21M550 20V20M554 20V20M558 20V20M562 8V32M566 13V27M570 12V28M574 11V29M578 17V23M582 1V39M586 11V29M590 9V31M594 14V26M598 17V23"/></svg></a></div>
+        </li>
+        <li>
+          <h3>Comp</h3>
+          <div class="lane"><a class="clip" style="--at: 6%" href="recording.html#takes-and-comping"><span>Loop recording, take lanes and one-key comping.</span><svg viewBox="0 0 600 40" preserveAspectRatio="none" aria-hidden="true"><path d="M2 18V22M6 13V27M10 13V27M14 12V28M18 12V28M22 12V28M26 11V29M30 11V29M34 11V29M38 12V28M42 12V28M46 13V27M50 15V25M54 20V20M58 11V29M62 9V31M66 8V32M70 8V32M74 8V32M78 9V31M82 9V31M86 10V30M90 18V22M94 9V31M98 7V33M102 6V34M106 6V34M110 8V32M114 15V25M118 13V27M122 11V29M126 11V29M130 12V28M134 13V27M138 11V29M142 10V30M146 10V30M150 9V31M154 8V32M158 8V32M162 8V32M166 9V31M170 10V30M174 10V30M178 10V30M182 15V25M186 13V27M190 8V32M194 7V33M198 6V34M202 5V35M206 5V35M210 7V33M214 8V32M218 14V26M222 10V30M226 6V34M230 6V34M234 6V34M238 14V26M242 9V31M246 8V32M250 15V25M254 20V20M258 20V20M262 20V20M266 20V20M270 20V20M274 20V20M278 20V20M282 20V20M286 20V20M290 20V20M294 20V20M298 20V20M302 20V20M306 13V27M310 12V28M314 12V28M318 11V29M322 12V28M326 18V22M330 5V35M334 4V36M338 10V30M342 20V20M346 20V20M350 20V20M354 20V20M358 8V32M362 3V37M366 3V37M370 3V37M374 12V28M378 18V22M382 8V32M386 7V33M390 6V34M394 6V34M398 7V33M402 8V32M406 8V32M410 14V26M414 20V20M418 20V20M422 20V20M426 20V20M430 20V20M434 7V33M438 7V33M442 15V25M446 7V33M450 5V35M454 5V35M458 4V36M462 2V38M466 1V39M470 1V39M474 3V37M478 3V37M482 3V37M486 3V37M490 6V34M494 16V24M498 20V20M502 8V32M506 7V33M510 7V33M514 7V33M518 18V22M522 7V33M526 6V34M530 6V34M534 11V29M538 20V20M542 12V28M546 12V28M550 11V29M554 11V29M558 12V28M562 18V22M566 20V20M570 20V20M574 20V20M578 20V20M582 20V20M586 20V20M590 20V20M594 20V20M598 20V20"/></svg></a></div>
+        </li>
+        <li>
+          <h3>Edit</h3>
+          <div class="lane"><a class="clip" style="--at: 12%" href="editing.html"><span>Fast, non-destructive editing with crossfades, grid and shuffle modes, linked stereo and full undo.</span><svg viewBox="0 0 600 40" preserveAspectRatio="none" aria-hidden="true"><path d="M2 5V35M6 5V35M10 9V31M14 13V27M18 14V26M22 14V26M26 16V24M30 17V23M34 17V23M38 8V32M42 7V33M46 8V32M50 7V33M54 6V34M58 15V25M62 15V25M66 15V25M70 15V25M74 7V33M78 9V31M82 17V23M86 9V31M90 14V26M94 19V21M98 20V20M102 4V36M106 5V35M110 10V30M114 9V31M118 11V29M122 18V22M126 20V20M130 2V38M134 3V37M138 15V25M142 12V28M146 14V26M150 7V33M154 9V31M158 12V28M162 13V27M166 15V25M170 20V20M174 20V20M178 9V31M182 11V29M186 9V31M190 7V33M194 15V25M198 19V21M202 20V20M206 2V38M210 4V36M214 7V33M218 5V35M222 12V28M226 9V31M230 14V26M234 9V31M238 13V27M242 14V26M246 20V20M250 20V20M254 10V30M258 14V26M262 10V30M266 8V32M270 12V28M274 20V20M278 20V20M282 4V36M286 11V29M290 10V30M294 9V31M298 11V29M302 6V34M306 5V35M310 8V32M314 13V27M318 14V26M322 15V25M326 15V25M330 16V24M334 17V23M338 8V32M342 7V33M346 9V31M350 11V29M354 13V27M358 13V27M362 16V24M366 15V25M370 16V24M374 1V39M378 2V38M382 13V27M386 6V34M390 12V28M394 17V23M398 20V20M402 10V30M406 13V27M410 13V27M414 6V34M418 11V29M422 15V25M426 20V20M430 4V36M434 4V36M438 14V26M442 5V35M446 9V31M450 7V33M454 8V32M458 12V28M462 10V30M466 14V26M470 19V21M474 20V20M478 8V32M482 7V33M486 10V30M490 9V31M494 11V29M498 19V21M502 20V20M506 11V29M510 11V29M514 11V29M518 9V31M522 12V28M526 5V35M530 9V31M534 6V34M538 9V31M542 14V26M546 20V20M550 20V20M554 9V31M558 13V27M562 9V31M566 11V29M570 15V25M574 20V20M578 20V20M582 7V33M586 10V30M590 11V29M594 12V28M598 10V30"/></svg></a></div>
+        </li>
+        <li>
+          <h3>Play</h3>
+          <div class="lane"><a class="clip" style="--at: 19%" href="midi.html"><span>MIDI piano roll, tempo map and a built-in synth.</span><svg class="notes" viewBox="0 0 600 40" preserveAspectRatio="none" aria-hidden="true"><path d="M2 34h24M20 16h12M38 22h12M56 7h24M74 15h12M92 26h12M110 6h24M128 14h12M146 7h12M164 15h24M182 26h12M200 6h12M218 14h24M236 33h12M254 15h12M272 26h24M290 6h12M308 14h12M326 33h24M344 15h12M362 26h12M380 6h24M398 14h12M416 25h12M434 15h24M452 26h12M470 6h12M488 14h24M506 25h12M524 5h12M542 18h24M560 32h12M578 14h12"/></svg></a></div>
+        </li>
+        <li>
+          <h3>Mix</h3>
+          <div class="lane"><a class="clip" style="--at: 26%" href="mixing.html"><span>Buses, pre and post-fader sends, drawn volume automation and solo.</span><svg viewBox="0 0 600 40" preserveAspectRatio="none" aria-hidden="true"><path d="M2 9V31M6 12V28M10 13V27M14 13V27M18 13V27M22 13V27M26 14V26M30 16V24M34 18V22M38 13V27M42 12V28M46 12V28M50 10V30M54 9V31M58 7V33M62 9V31M66 12V28M70 14V26M74 18V22M78 13V27M82 13V27M86 9V31M90 9V31M94 11V29M98 13V27M102 11V29M106 12V28M110 13V27M114 13V27M118 13V27M122 15V25M126 17V23M130 18V22M134 18V22M138 12V28M142 11V29M146 11V29M150 13V27M154 12V28M158 11V29M162 12V28M166 14V26M170 15V25M174 11V29M178 12V28M182 13V27M186 12V28M190 10V30M194 10V30M198 13V27M202 11V29M206 13V27M210 13V27M214 13V27M218 15V25M222 14V26M226 16V24M230 18V22M234 18V22M238 11V29M242 11V29M246 12V28M250 12V28M254 12V28M258 13V27M262 13V27M266 13V27M270 13V27M274 11V29M278 9V31M282 9V31M286 15V25M290 11V29M294 11V29M298 14V26M302 10V30M306 11V29M310 12V28M314 14V26M318 16V24M322 15V25M326 16V24M330 16V24M334 18V22M338 13V27M342 10V30M346 9V31M350 11V29M354 13V27M358 13V27M362 13V27M366 16V24M370 17V23M374 9V31M378 6V34M382 11V29M386 12V28M390 7V33M394 12V28M398 14V26M402 2V38M406 10V30M410 13V27M414 15V25M418 13V27M422 13V27M426 13V27M430 13V27M434 18V22M438 10V30M442 13V27M446 11V29M450 7V33M454 9V31M458 13V27M462 14V26M466 14V26M470 14V26M474 10V30M478 10V30M482 12V28M486 1V39M490 2V38M494 9V31M498 14V26M502 13V27M506 15V25M510 16V24M514 14V26M518 14V26M522 16V24M526 16V24M530 17V23M534 18V22M538 11V29M542 11V29M546 11V29M550 11V29M554 12V28M558 13V27M562 13V27M566 14V26M570 13V27M574 11V29M578 11V29M582 13V27M586 9V31M590 9V31M594 11V29M598 14V26"/></svg></a></div>
+        </li>
+        <li>
+          <h3>Deliver</h3>
+          <div class="lane"><a class="clip" style="--at: 32%" href="mixing.html#deliver-mixes-and-stems"><span>Bounce the mix, a selection or a full set of stems.</span><svg viewBox="0 0 600 40" preserveAspectRatio="none" aria-hidden="true"><path d="M2 10V30M6 18V22M10 17V23M14 10V30M18 9V31M22 16V24M26 12V28M30 14V26M34 18V22M38 10V30M42 12V28M46 15V25M50 10V30M54 5V35M58 8V32M62 6V34M66 12V28M70 1V39M74 10V30M78 10V30M82 3V37M86 12V28M90 14V26M94 5V35M98 9V31M102 8V32M106 11V29M110 6V34M114 11V29M118 11V29M122 6V34M126 9V31M130 7V33M134 8V32M138 8V32M142 5V35M146 5V35M150 4V36M154 9V31M158 9V31M162 6V34M166 7V33M170 6V34M174 12V28M178 7V33M182 9V31M186 6V34M190 8V32M194 9V31M198 11V29M202 5V35M206 5V35M210 8V32M214 10V30M218 6V34M222 11V29M226 11V29M230 9V31M234 8V32M238 9V31M242 9V31M246 5V35M250 8V32M254 8V32M258 8V32M262 10V30M266 8V32M270 5V35M274 4V36M278 9V31M282 11V29M286 3V37M290 7V33M294 11V29M298 12V28M302 9V31M306 10V30M310 6V34M314 4V36M318 11V29M322 9V31M326 6V34M330 7V33M334 7V33M338 9V31M342 4V36M346 6V34M350 6V34M354 5V35M358 7V33M362 8V32M366 3V37M370 7V33M374 8V32M378 3V37M382 7V33M386 10V30M390 10V30M394 3V37M398 6V34M402 10V30M406 13V27M410 7V33M414 9V31M418 5V35M422 8V32M426 9V31M430 9V31M434 7V33M438 8V32M442 8V32M446 10V30M450 5V35M454 11V29M458 7V33M462 5V35M466 8V32M470 11V29M474 8V32M478 8V32M482 15V25M486 4V36M490 8V32M494 10V30M498 9V31M502 9V31M506 4V36M510 5V35M514 13V27M518 3V37M522 11V29M526 11V29M530 3V37M534 5V35M538 5V35M542 11V29M546 6V34M550 12V28M554 8V32M558 9V31M562 9V31M566 5V35M570 9V31M574 4V36M578 12V28M582 7V33M586 6V34M590 10V30M594 9V31M598 4V36"/></svg></a></div>
+        </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="band ptx">
+      <div class="wrap split">
+        <div>
+          <h2>Bring your Pro&nbsp;Tools sessions</h2>
+          <p class="say">Open a <code>.ptx</code> and get to work. Your tracks, your edits and your mix arrive in place, and your original session stays untouched.</p>
+          <p class="say">AAF, MIDI, AIFF and Broadcast WAV open too.</p>
+          <a class="more" href="open.html">Opening sessions</a>
+        </div>
+        <ul class="arrive">
+          <li>Tracks and edits</li><li>Fades</li><li>Stereo pairs</li><li>MIDI notes</li><li>Tempo map</li><li>Markers</li><li>Faders, pan and mutes</li><li>Buses and sends</li><li>Master faders</li><li>Volume and pan automation</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap duo">
+        <div>
+          <h2>A full rack on every track</h2>
+          <p class="say">Eighteen plug-ins come built in, with up to ten on each track. Channel strip, EQ, compressors, gate, de-esser, reverb, delay, chorus, flanger, tape echo and drive.</p>
+          <p class="say">Turn knobs while the song plays.</p>
+          <a class="more" href="mixing.html#plug-ins">Meet the plug-ins</a>
+        </div>
+        <div class="shot"><img src="img/plugins-1402.webp" srcset="img/plugins-700.webp 700w, img/plugins-1402.webp 1402w" sizes="(max-width: 860px) 92vw, 700px" width="1402" height="928" alt="The plug-in chain on a lead vocal: Bro EQ 7, Bro 76, Bro De-Esser and Bro Opto, with the Bro 76 controls showing." loading="lazy"></div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap duo flip">
+        <div class="shot"><img src="img/piano-roll-2000.webp" srcset="img/piano-roll-1000.webp 1000w, img/piano-roll-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 740px" width="2306" height="1236" alt="The piano roll with a synth part drawn across three octaves." loading="lazy"></div>
+        <div>
+          <h2>Write the parts nobody showed up to play</h2>
+          <p class="say">Sketch notes in the piano roll, shape the built-in synth and edit the tempo map. Your audio grid follows along.</p>
+          <a class="more" href="midi.html">Working with MIDI</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="band yours">
+      <div class="wrap">
+        <p class="nos"><span>No subscription.</span> <span>No account.</span> <span>No iLok.</span></p>
+        <div class="after">
+          <div>
+            <h2>Yours, for good</h2>
+            <p class="say">No internet connection needed. Your sessions stay on your machine, and autosave has your back.</p>
+          </div>
+          <div>
+            <h2>Install it, open it, hit record</h2>
+            <p class="say">Coming as an AppImage for Linux, a DMG for macOS and an installer for Windows.</p>
+            <p class="actions"><a class="btn main" href="getting-started.html">Get started</a><a class="btn" href="build.html">Build from source</a></p>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
-  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
+  <footer class="foot">
+    <div class="wrap">
+      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
+    </div>
+  </footer>
 </body>
 </html>
