@@ -59,6 +59,11 @@ impl Session {
             files.push(path);
         }
         let mut scratch = [[0.; 2]; routing::TILE];
+        let lanes = inputs.iter().map(|&i| {
+            let t = &self.tracks[i];
+            automation::Lane::pan(&t.pan_points, t.pan.map_or(0., |p| p.center))
+        });
+        let mut paths = lanes.collect::<Result<Vec<_>>>()?;
         // Plug-in tails depend on earlier audio, so start from the beginning.
         // Each stem then drops its own latency to stay on the common origin.
         let processed = player.processed();
@@ -83,7 +88,8 @@ impl Session {
                 player.render(&mut scratch[..count]);
             }
             let graph = player.graph.as_ref().ok_or("missing stem graph")?;
-            for ((writer, &index), &late) in writers.iter_mut().zip(&inputs).zip(&late) {
+            let feeds = writers.iter_mut().zip(&inputs).zip(&late);
+            for (slot, ((writer, &index), &late)) in feeds.enumerate() {
                 let from = (range.start + late).max(first);
                 let to = (range.end + late).min(first + count as u64);
                 if from >= to {
@@ -92,13 +98,15 @@ impl Session {
                 let [gain, _, left, right] = player.mixer.read(index);
                 let placed = self.tracks[index].pan.is_some();
                 let mut curve = automation::Curve::new(&player.curves[index], from - late);
+                let path = &mut paths[slot];
+                path.seek(from - late);
                 let span = (from - first) as usize..(to - first) as usize;
                 for frame in &graph.buffers[index][span] {
                     let scale = curve.sample();
-                    let spot = if placed {
-                        pan::place(*frame, [left, right])
-                    } else {
-                        *frame
+                    let spot = match path.sample() {
+                        Some(spot) => pan::place(*frame, spot),
+                        None if placed => pan::place(*frame, [left, right]),
+                        None => *frame,
                     };
                     for ch in 0..2 {
                         let x = if direct && !processed {
