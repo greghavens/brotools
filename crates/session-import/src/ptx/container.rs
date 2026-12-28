@@ -82,7 +82,6 @@ impl Container {
         }
         Ok(first)
     }
-    #[cfg(test)]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
