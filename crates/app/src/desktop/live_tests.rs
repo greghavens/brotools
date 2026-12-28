@@ -65,12 +65,13 @@ impl Desk {
         let kept = ends.clone();
         self.rig = Rig::new(4, RATE, 256);
         let rig = &self.rig;
-        self.studio.record_with(|armed, player, start, passes| {
-            let (take, capture, renderer) = duplex(armed, rig, player, start, passes)?;
-            let ctrl = renderer.ctrl.clone();
-            *kept.borrow_mut() = Some((capture, renderer));
-            Ok((take, None, ctrl))
-        })?;
+        self.studio
+            .record_with(|(armed, also), player, start, passes| {
+                let (take, capture, renderer) = duplex(armed, also, rig, player, start, passes)?;
+                let ctrl = renderer.ctrl.clone();
+                *kept.borrow_mut() = Some((capture, renderer));
+                Ok((take, None, ctrl))
+            })?;
         self.ends = ends.take();
         Ok(())
     }
@@ -543,5 +544,23 @@ fn a_dialog_does_not_take_the_keys_that_stop() -> Result<()> {
         assert!(desk.studio.tape.live.as_ref().unwrap().stopping.is_some());
         desk.land();
     }
+    Ok(())
+}
+#[test]
+fn a_track_in_input_only_is_heard_during_a_take_without_being_recorded() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(20);
+    assert_eq!(desk.studio.meters.strips[2].level, [[0.; 2]; 2]);
+    desk.studio.arm(2, arm::Press::Input(arm::Reach::One));
+    desk.step(20);
+    // Its strip is muted, and the input still shows.
+    let level = desk.studio.meters.strips[2].level;
+    assert!(level[0][0] > 0. && level[1] == [0.; 2]);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 1 track");
+    assert!(desk.clips(2).is_empty());
     Ok(())
 }
