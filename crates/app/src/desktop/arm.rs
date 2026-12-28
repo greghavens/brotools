@@ -74,6 +74,10 @@ impl Arm {
     pub fn has(&self, i: usize) -> bool {
         self.on.contains(&i)
     }
+    /// The tracks that hear their inputs and never their recordings.
+    pub fn only(&self) -> &BTreeSet<usize> {
+        &self.input
+    }
     pub fn lamp(&self, i: usize, width: Option<u16>) -> Lamp {
         Lamp {
             on: self.has(i),
@@ -280,7 +284,7 @@ impl Studio {
     pub(super) fn chosen(&self) -> Option<usize> {
         self.selection.map(|s| s.0).or(self.paste_target)
     }
-    fn stopped(&self) -> bool {
+    pub(super) fn stopped(&self) -> bool {
         self.tape.live.is_none() && (self.playback.is_none() || self.paused)
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
