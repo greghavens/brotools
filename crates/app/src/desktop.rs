@@ -449,6 +449,17 @@ impl Studio {
     fn dirty(&self) -> bool {
         self.doc != self.saved
     }
+    /// Choose the track that commands and pasted audio go to.
+    fn pick(&mut self, track: usize) {
+        self.span = None;
+        self.selection = self.selection.filter(|s| s.0 == track);
+        self.paste_target = Some(track);
+    }
+    /// Choose one clip in place of any selected time.
+    fn pick_clip(&mut self, track: usize, clip: usize) {
+        self.pick(track);
+        self.selection = Some((track, clip));
+    }
     fn action(&mut self, a: Action) {
         if let Err(e) = self.run(a) {
             self.status = format!("Error · {e}");
@@ -551,7 +562,6 @@ impl Studio {
                 self.status = status.into();
             }
             Action::Open(p) => {
-                self.meters.clear();
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
@@ -585,6 +595,7 @@ impl Studio {
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
                 self.left_out = left_out;
                 self.clipboard = None;
+                self.meters.clear();
                 self.cycle = cycle::Cycle::default();
                 self.cycle.resize(self.end);
                 self.playback_warning.clear();
@@ -1362,11 +1373,17 @@ impl Studio {
         let left = r.left() + head;
         let x = |frame: u64| left + ((frame as f64 - start) * scale) as f32;
         let frame = |x: f32| (start + f64::from(x - left) / scale).round().max(0.) as u64;
-        let free = self.mode != tools::Mode::Grid || ui.input(|i| i.modifiers.shift);
-        let grid = match self.grid {
-            _ if free => brotools_engine::midi::Grid::Slip,
+        let chosen = match self.grid {
             brotools_engine::midi::Grid::Slip => brotools_engine::midi::Grid::Quarter,
             value => value,
+        };
+        let gridded = self.mode == tools::Mode::Grid;
+        // Holding Shift lets go of the grid but leaves it in view.
+        let held = gridded && !ui.input(|i| i.modifiers.shift);
+        let grid = if held {
+            chosen
+        } else {
+            brotools_engine::midi::Grid::Slip
         };
         let sample_rate = doc.sample_rate;
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
@@ -1375,11 +1392,11 @@ impl Studio {
         let mut open_tempo = false;
         let p = ui.painter();
         let mut divisions = Vec::new();
-        if grid != brotools_engine::midi::Grid::Slip && scale > 0. {
+        if gridded && self.show.grid && scale > 0. {
             let mut point = left;
             // Bound work by visible pixels even on long, heavily zoomed-out projects.
             while point <= r.right() && divisions.len() < 512 {
-                let tx = x(pointer_frame(point));
+                let tx = x(self.score.snap(frame(point), sample_rate, chosen));
                 if tx >= left
                     && tx <= r.right()
                     && divisions.last().is_none_or(|last| tx - last >= 7.)
