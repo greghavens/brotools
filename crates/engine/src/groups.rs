@@ -11,8 +11,11 @@ use std::{
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ClipGroup {
-    /// Copies may share it. The place in time tells them apart.
+    /// Pasted copies can share it. The place in time tells them apart.
     pub id: u32,
+    /// The group this is a part of since a cut, for Heal Separation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_from: Option<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// Start of the group on the clock of this member's recording. It can lie
@@ -61,6 +64,7 @@ impl ClipGroup {
     fn new(id: u32, name: String, clip: &Clip, span: &Range<u64>) -> Result<Self> {
         let mut out = Self {
             id,
+            cut_from: None,
             name,
             start: 0,
             frames: 0,
@@ -68,6 +72,9 @@ impl ClipGroup {
         };
         out.place(clip, span.start.into(), span.end.into())?;
         Ok(out)
+    }
+    fn root(&self) -> u32 {
+        self.cut_from.unwrap_or(self.id)
     }
     fn begin(&self, clip: &Clip) -> i128 {
         zero(clip) + i128::from(self.start)
@@ -113,17 +120,63 @@ impl Clip {
         self.props.groups = groups;
         Ok(())
     }
-    /// Every group and loop this clip was or is in.
-    fn all_groups(&self) -> impl Iterator<Item = &ClipGroup> {
-        self.props.groups.iter().chain(&self.props.ungrouped)
+}
+
+/// Numbers for the groups that one command makes. The same group gets the same
+/// number on every track.
+pub(super) struct Numbers {
+    /// None once they have run out.
+    next: Option<u32>,
+    made: BTreeMap<(Key, u64), u32>,
+}
+impl Numbers {
+    pub fn new(doc: &Session) -> Self {
+        let clips = doc.tracks.iter().flat_map(|t| &t.clips);
+        let groups = clips.flat_map(|c| c.props.groups.iter().chain(&c.props.ungrouped));
+        let last = groups.map(|g| g.id.max(g.root())).max().unwrap_or(0);
+        Self {
+            next: last.checked_add(1),
+            made: BTreeMap::new(),
+        }
+    }
+    fn take(&mut self) -> Result<u32> {
+        let id = self.next.ok_or("clip group limit")?;
+        self.next = id.checked_add(1);
+        Ok(id)
+    }
+    fn of(&mut self, key: Key, at: u64) -> Result<u32> {
+        if let Some(&id) = self.made.get(&(key, at)) {
+            return Ok(id);
+        }
+        let id = self.take()?;
+        self.made.insert((key, at), id);
+        Ok(id)
+    }
+    /// Give one set of copies groups of their own.
+    pub fn renew<'a>(&mut self, clips: impl IntoIterator<Item = &'a mut Clip>) -> Result<()> {
+        self.made.clear();
+        for clip in clips {
+            clip.props.ungrouped.clear();
+            let mut groups = std::mem::take(&mut clip.props.groups);
+            for group in &mut groups {
+                group.id = self.of(group.key(clip), 0)?;
+            }
+            clip.props.groups = groups;
+        }
+        Ok(())
     }
 }
 
 /// Part clip groups at a place where every clip has been cut. Loops turn into
 /// single clips there if asked to, and go on behind it otherwise.
-pub(super) fn part_groups(clips: &mut [Clip], at: u64, loops: bool) -> Result<()> {
-    let at = i128::from(at);
-    let across = |g: &ClipGroup, c: &Clip| g.begin(c) < at && at < g.stop(c);
+pub(super) fn part_groups(
+    clips: &mut [Clip],
+    at: u64,
+    loops: bool,
+    numbers: &mut Numbers,
+) -> Result<()> {
+    let edge = i128::from(at);
+    let across = |g: &ClipGroup, c: &Clip| g.begin(c) < edge && edge < g.stop(c);
     let mut open = BTreeSet::new();
     for clip in clips.iter().filter(|_| loops) {
         let groups = clip.props.groups.iter();
@@ -131,16 +184,69 @@ pub(super) fn part_groups(clips: &mut [Clip], at: u64, loops: bool) -> Result<()
         open.extend(cut.map(|g| g.key(clip)));
     }
     for clip in clips {
+        let opens = |g: &ClipGroup| open.contains(&g.key(clip));
+        let parts = |g: &ClipGroup| g.pass.is_none() && across(g, clip);
+        if !clip.props.groups.iter().any(|g| opens(g) || parts(g)) {
+            continue;
+        }
+        clip.editable()?;
         let mut groups = std::mem::take(&mut clip.props.groups);
         groups.retain(|g| !open.contains(&g.key(clip)));
         for group in &mut groups {
             if group.pass.is_none() && across(group, clip) {
                 let (start, end) = (group.begin(clip), group.stop(clip));
-                if i128::from(clip.start) >= at {
-                    group.place(clip, at, end)?;
+                let root = group.root();
+                if clip.start >= at {
+                    group.id = numbers.of(group.key(clip), at)?;
+                    group.place(clip, edge, end)?;
                 } else {
-                    group.place(clip, start, at)?;
+                    group.place(clip, start, edge)?;
                 }
+                group.cut_from = Some(root);
+            }
+        }
+        clip.props.groups = groups;
+    }
+    Ok(())
+}
+/// Take over group numbers from the other side of a pair that was cut first.
+pub(super) fn match_groups(clips: &mut [Clip], other: &[Clip]) {
+    let shape = |c: &Clip| (c.start, c.frames, c.props.groups.len());
+    if !clips.iter().map(shape).eq(other.iter().map(shape)) {
+        return;
+    }
+    for (clip, other) in clips.iter_mut().zip(other) {
+        let mut groups = std::mem::take(&mut clip.props.groups);
+        for (g, o) in groups.iter_mut().zip(&other.props.groups) {
+            if (g.root(), g.begin(clip), g.stop(clip)) == (o.root(), o.begin(other), o.stop(other))
+            {
+                g.id = o.id;
+            }
+        }
+        clip.props.groups = groups;
+    }
+}
+/// Shorten the groups around a stretch of time that is taken out. Call this
+/// ahead of moving the clips from `out.end` on, which are given by `moves`.
+pub(super) fn close_groups(
+    clips: &mut [Clip],
+    out: &Range<u64>,
+    moves: impl Fn(&Clip) -> bool,
+) -> Result<()> {
+    let (first, last) = (i128::from(out.start), i128::from(out.end));
+    let around = |g: &ClipGroup, c: &Clip| g.begin(c) <= first && last <= g.stop(c);
+    for clip in clips {
+        if !clip.props.groups.iter().any(|g| around(g, clip)) {
+            continue;
+        }
+        clip.editable()?;
+        let by = if moves(clip) { last - first } else { 0 };
+        let mut groups = std::mem::take(&mut clip.props.groups);
+        for group in &mut groups {
+            if around(group, clip) {
+                let (start, end) = (group.begin(clip), group.stop(clip));
+                // The clip still has to move, and its group stays behind.
+                group.place(clip, start + by, end + by - (last - first))?;
             }
         }
         clip.props.groups = groups;
@@ -148,25 +254,40 @@ pub(super) fn part_groups(clips: &mut [Clip], at: u64, loops: bool) -> Result<()
     Ok(())
 }
 
-/// Both clips are in the same groups, or in halves of groups cut between them.
+/// Both clips are in the same groups, or in parts of groups cut between them.
 pub(super) fn rejoins(a: &Clip, b: &Clip) -> bool {
     let (left, right) = (&a.props.groups, &b.props.groups);
     left.len() == right.len()
         && left.iter().zip(right).all(|(x, y)| {
-            let same = (x.begin(a), x.stop(a)) == (y.begin(b), y.stop(b));
-            (x.id, x.pass) == (y.id, y.pass) && (same || x.stop(a) == y.begin(b))
+            let same = (x.key(a), x.stop(a)) == (y.key(b), y.stop(b));
+            let cut = x.root() == y.root() && x.stop(a) == y.begin(b);
+            x.pass == y.pass && (same || cut)
         })
 }
 /// Close the cuts that part the groups of clip `a` from those of `b`.
 pub(super) fn rejoin(clips: &mut [Clip], a: usize, b: usize) -> Result<()> {
     let (home, next) = (clips[a].clone(), clips[b].clone());
     for (x, y) in home.props.groups.iter().zip(&next.props.groups) {
-        let (start, end) = (x.begin(&home), y.stop(&next));
         let parts = [x.key(&home), y.key(&next)];
+        if parts[0] == parts[1] {
+            continue;
+        }
+        let (start, end) = (x.begin(&home), y.stop(&next));
         for clip in clips.iter_mut() {
+            if !clip
+                .props
+                .groups
+                .iter()
+                .any(|g| parts.contains(&g.key(clip)))
+            {
+                continue;
+            }
+            clip.editable()?;
             let mut groups = std::mem::take(&mut clip.props.groups);
             for group in &mut groups {
                 if parts.contains(&group.key(clip)) {
+                    group.id = x.id;
+                    group.cut_from = x.cut_from.filter(|root| *root != x.id);
                     group.place(clip, start, end)?;
                 }
             }
@@ -205,16 +326,10 @@ impl Session {
         }
         Ok(out)
     }
-    fn next_group(&self) -> Result<u32> {
-        let clips = self.tracks.iter().flat_map(|t| &t.clips);
-        let ids = clips.flat_map(Clip::all_groups).map(|g| g.id);
-        let last = ids.max().unwrap_or(0);
-        Ok(last.checked_add(1).ok_or("clip group limit")?)
-    }
     /// Give copied clips groups of their own. Do this before pasting them, or
     /// a copy at the same time on another track joins the original group.
     pub fn renew_groups<'a>(&self, clips: impl IntoIterator<Item = &'a mut Clip>) -> Result<()> {
-        renew(&mut self.next_group()?, clips)
+        Numbers::new(self).renew(clips)
     }
 
     /// Group everything in this range, cutting clips at its ends. Several
@@ -227,7 +342,7 @@ impl Session {
     ) -> Result<()> {
         self.staged(|doc| {
             doc.separate_range(tracks, range.clone())?;
-            let mut id = doc.next_group()?;
+            let mut numbers = Numbers::new(doc);
             let lanes = doc.lanes(tracks)?;
             let inside = |c: &Clip| range.start <= c.start && c.end() <= range.end;
             let label = |id: u32| match name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -239,9 +354,9 @@ impl Session {
             if count == 0 {
                 return Err("select clips to group".into());
             }
-            let outer = id;
+            let outer = numbers.take()?;
             for lane in lanes {
-                id = id.checked_add(1).ok_or("clip group limit")?;
+                let id = if count > 1 { numbers.take()? } else { outer };
                 for t in lane {
                     for clip in doc.tracks[t].clips.iter_mut().filter(|c| inside(c)) {
                         clip.editable()?;
@@ -262,9 +377,8 @@ impl Session {
     pub fn ungroup_clips(&mut self, clips: &Clips, all: bool) -> Result<()> {
         let whole = self.whole_clips(clips)?;
         self.staged(|doc| {
-            let mut id = doc.next_group()?;
+            let mut numbers = Numbers::new(doc);
             let mut found = false;
-            let mut fresh = BTreeMap::new();
             for (t, c) in whole {
                 let clip = &mut doc.tracks[t].clips[c];
                 if clip.props.groups.is_empty() {
@@ -277,7 +391,7 @@ impl Session {
                 taken.retain(|g| g.pass.is_none());
                 for group in &mut taken {
                     // Regroup finds the members by number once they moved.
-                    group.id = renumber(&mut fresh, group.key(clip), &mut id)?;
+                    group.id = numbers.of(group.key(clip), 0)?;
                 }
                 if !taken.is_empty() {
                     clip.props.ungrouped = taken;
@@ -411,15 +525,20 @@ impl Session {
                 return Err("the recording is too short ahead of the clip to crossfade".into());
             }
         }
-        let id = self.next_group()?;
+        let id = Numbers::new(self).take()?;
         let whole = span.start..span.start + total;
         let mut added = BTreeMap::<usize, BTreeSet<usize>>::new();
         for number in 0..passes as u32 {
             for &(t, c) in members {
-                let by = u64::from(number) * length;
-                let source = self.clip((t, c))?;
-                let mut copy = source.clone();
-                copy.start += by;
+                let mut copy = self.clip((t, c))?.clone();
+                // The last pass can end ahead of a clip or within it.
+                let into = copy.start - span.start;
+                let into = into.saturating_add(u64::from(number) * length);
+                let Some(room) = total.checked_sub(into).filter(|r| *r > 0) else {
+                    continue;
+                };
+                copy.start = span.start + into;
+                copy.frames = copy.frames.min(room);
                 let mut lead = 0;
                 if let Some((cross, _)) = fade.filter(|_| number > 0) {
                     lead = cross;
@@ -427,9 +546,6 @@ impl Session {
                     copy.offset -= cross;
                     copy.frames += cross;
                 }
-                let Some(mut copy) = takes::portion(&copy, whole.clone())? else {
-                    continue;
-                };
                 copy.crop_groups(&whole)?;
                 if let Some((cross, shape)) = fade {
                     if number > 0 {
@@ -507,8 +623,9 @@ impl Session {
                         continue;
                     }
                     // Crossfades with the passes that go have nothing to join.
-                    let row = members.iter().filter(|m| m.0 == t && m.1 != c);
+                    let row = members.iter().filter(|m| m.0 == t);
                     let row = row.map(|m| &old[t].clips[m.1]);
+                    let row = row.filter(|o| o.props.groups[0].pass != pass);
                     for other in row.filter(|o| joined(o, &old[t].clips[c])) {
                         release(clip, other)?;
                     }
@@ -552,30 +669,6 @@ fn release(clip: &mut Clip, other: &Clip) -> Result<()> {
         .is_some_and(|f| f.fade_in == 0 && f.fade_out == 0)
     {
         clip.fades = None;
-    }
-    Ok(())
-}
-fn renumber(fresh: &mut BTreeMap<Key, u32>, key: Key, next: &mut u32) -> Result<u32> {
-    if let Some(&id) = fresh.get(&key) {
-        return Ok(id);
-    }
-    let id = *next;
-    *next = next.checked_add(1).ok_or("clip group limit")?;
-    fresh.insert(key, id);
-    Ok(id)
-}
-pub(super) fn renew<'a>(
-    next: &mut u32,
-    clips: impl IntoIterator<Item = &'a mut Clip>,
-) -> Result<()> {
-    let mut fresh = BTreeMap::new();
-    for clip in clips {
-        clip.props.ungrouped.clear();
-        let mut groups = std::mem::take(&mut clip.props.groups);
-        for group in &mut groups {
-            group.id = renumber(&mut fresh, group.key(clip), next)?;
-        }
-        clip.props.groups = groups;
     }
     Ok(())
 }
