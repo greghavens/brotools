@@ -192,20 +192,9 @@ impl Session {
             let read = Controller::read(e);
             range.contains(&e.tick) && read.is_some_and(|r| (r.0, r.1) == (kind, channel))
         };
-        self.replace_events(track, own, |events| {
-            let made = points.iter().map(|&(t, v)| kind.write(channel, t, v));
-            // Ahead of notes at the same moment, so that they already sound with it.
-            let mut merged = Vec::with_capacity(events.len() + points.len());
-            let mut made = made.peekable();
-            for event in events.drain(..) {
-                while let Some(early) = made.next_if(|m| m.tick <= event.tick) {
-                    merged.push(early);
-                }
-                merged.push(event);
-            }
-            merged.extend(made);
-            *events = merged;
-        })
+        let made = points.iter().map(|&(t, v)| kind.write(channel, t, v));
+        let made = made.collect();
+        self.replace_events(track, own, |events| merge(events, made))
     }
 
     /// Remove pressure, controllers, programs and bends in a range.
@@ -213,6 +202,25 @@ impl Session {
     pub fn clear_controllers(&mut self, track: usize, range: Range<u64>) -> Result<()> {
         let own = |e: &Event| range.contains(&e.tick) && (0xa0..0xf0).contains(&e.status);
         self.replace_events(track, own, |_| ())
+    }
+
+    /// Pressure, controllers, programs and bends in a range, for `add_controllers`.
+    pub fn copy_controllers(&self, track: usize, range: Range<u64>) -> Vec<Event> {
+        let midi = self.tracks.get(track).and_then(|t| t.midi.as_ref());
+        let events = midi.map_or(&[][..], |m| &m.events[..]).iter();
+        let own = |e: &&Event| range.contains(&e.tick) && (0xa0..0xf0).contains(&e.status);
+        events.filter(own).cloned().collect()
+    }
+
+    /// Add events copied from a range, sorted by tick. Each goes ahead of the
+    /// notes at the same moment.
+    pub fn add_controllers(&mut self, track: usize, added: Vec<Event>) -> Result<()> {
+        if !added.is_sorted_by_key(|e| e.tick)
+            || added.iter().any(|e| !(0xa0..0xf0).contains(&e.status))
+        {
+            return Err("expected controller events in order".into());
+        }
+        self.replace_events(track, |_| false, |events| merge(events, added))
     }
 
     fn replace_events(
@@ -234,6 +242,24 @@ impl Session {
         *self = next;
         Ok(())
     }
+}
+
+/// Put sorted events into others, ahead of notes at the same moment, so that
+/// those already sound with them, and behind the controllers there.
+fn merge(events: &mut Vec<Event>, made: Vec<Event>) {
+    let mut merged = Vec::with_capacity(events.len() + made.len());
+    let mut made = made.into_iter().peekable();
+    for event in events.drain(..) {
+        let own = pitch(&event).is_none();
+        while let Some(early) =
+            made.next_if(|m| m.tick < event.tick || m.tick == event.tick && !own)
+        {
+            merged.push(early);
+        }
+        merged.push(event);
+    }
+    merged.extend(made);
+    *events = merged;
 }
 
 /// Where notes of one pitch meet, release the first before the next begins.
