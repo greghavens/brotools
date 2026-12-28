@@ -15,7 +15,7 @@ check_tag() {
     { echo "Tag $tag no longer points at $commit" >&2; exit 1; }
 }
 check_tag
-scripts/discard-drafts.sh "$tag"
+scripts/discard-drafts.sh "$tag" all
 existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$tag\") | .html_url")
 test -z "$existing" || { echo "$tag already has a release: $existing" >&2; exit 1; }
 
@@ -36,10 +36,10 @@ clean() {
 }
 trap clean EXIT
 trap 'exit 130' INT TERM
-# The marker lets discard-drafts.sh tell this draft from any other. Working by id
+# The body lets discard-drafts.sh tell this draft from any other. Working by id
 # keeps every later step on this release.
 id=$(gh api "repos/$GH_REPO/releases" -f tag_name="$tag" -f target_commitish="$commit" \
-  -f name="Bro Tools $version" -f body="<!-- release workflow draft -->" \
+  -f name="Bro Tools $version" -f body="<!-- release workflow: uploading -->" \
   -F draft=true -F prerelease="$prerelease" --jq .id)
 for file in "${files[@]}"; do
   gh api -X POST "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$file" \
@@ -53,9 +53,11 @@ actual=$(gh api "repos/$GH_REPO/releases/$id" \
   --jq '.assets[] | "\(.name) \(.state) \(.size) \(.digest)"' | sort)
 test "$actual" = "$expected" || { printf 'Expected:\n%s\nUploaded:\n%s\n' "$expected" "$actual" >&2; exit 1; }
 check_tag
+# From here on, cleanup leaves the draft alone until the publishing request has settled.
+gh api -X PATCH "repos/$GH_REPO/releases/$id" -f body="<!-- release workflow: publishing -->" --silent
 gh api -X PATCH "repos/$GH_REPO/releases/$id" -f body="$notes" -F draft=false --jq .html_url || {
-  # A lost reply does not mean a failed request. Let it settle, then see.
-  sleep "${SETTLE_DELAY:-60}"
+  # A lost reply does not mean a failed request.
+  scripts/discard-drafts.sh "$tag" all
   test "$(gh api "repos/$GH_REPO/releases/$id" --jq .draft)" = false
   echo "The release is published. Only the reply was lost."
 }
