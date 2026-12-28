@@ -41,7 +41,8 @@ Root: HKA; Subkey: "Software\Classes\BroTools.Session"; ValueType: string; Value
 Root: HKA; Subkey: "Software\Classes\BroTools.Session\DefaultIcon"; ValueType: string; ValueData: "{app}\Bro Tools.exe,0"
 Root: HKA; Subkey: "Software\Classes\BroTools.Session\shell\open\command"; ValueType: string; ValueData: """{app}\Bro Tools.exe"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\.brotools"; Flags: uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.brotools"; ValueType: string; ValueData: "BroTools.Session"; Flags: uninsdeletevalue
+; Leave another program's claim alone. The uninstaller removes only its own, below.
+Root: HKA; Subkey: "Software\Classes\.brotools"; ValueType: string; ValueData: "BroTools.Session"; Flags: createvalueifdoesntexist
 Root: HKA; Subkey: "Software\Classes\.brotools\OpenWithProgids"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.brotools\OpenWithProgids"; ValueType: string; ValueName: "BroTools.Session"; Flags: uninsdeletevalue
 ; Offer to open Pro Tools sessions, but leave the default program alone.
@@ -77,4 +78,13 @@ begin
   while Result and Running do
     Result := SuppressibleMsgBox('Bro Tools is open. Save your work and close it, then choose Retry.',
       mbError, MB_RETRYCANCEL, IDCANCEL) = IDRETRY;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Owner: String;
+begin
+  if (CurUninstallStep = usUninstall) and
+     RegQueryStringValue(HKA, 'Software\Classes\.brotools', '', Owner) and (Owner = 'BroTools.Session') then
+    RegDeleteValue(HKA, 'Software\Classes\.brotools', '');
 end;
