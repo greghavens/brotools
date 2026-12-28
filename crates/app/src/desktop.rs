@@ -1295,7 +1295,7 @@ impl Studio {
             self.pool.retain_referenced(&self.path, doc, &self.history);
         }
         self.end_playback("Stopped");
-        self.recording = Some(record::Recording::begin(
+        let take = record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),
             if passes.is_some() {
@@ -1305,7 +1305,11 @@ impl Studio {
             },
             &self.io,
             passes,
-        )?);
+        )?;
+        if let Some(doc) = &self.doc {
+            take.reserve(self.history.reserved(&self.path, doc));
+        }
+        self.recording = Some(take);
         Ok(())
     }
     fn finish_take(&mut self) -> Result<()> {
@@ -2510,8 +2514,9 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.poll_recovery(ctx);
+        // Any of these can start a take, which holds the session from then on.
         self.floats(ctx, free);
-        if self.surfaces(ctx, free)
+        if self.surfaces(ctx, free && self.recording.is_none())
             && let Err(e) = self.finish_take()
         {
             self.status = format!("Error · {e}");
