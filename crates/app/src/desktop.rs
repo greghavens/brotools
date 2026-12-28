@@ -1,9 +1,11 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod automation;
 mod clipboard;
+mod curves;
 mod cycle;
 mod devices;
 mod dialogs;
+mod faces;
 mod floats;
 mod icons;
 mod locations;
@@ -13,6 +15,7 @@ mod mix;
 mod notes;
 mod plugins;
 mod preflight;
+mod presets;
 mod recovery;
 mod routes;
 mod rulers;
@@ -23,6 +26,7 @@ mod tempo;
 mod toolbar;
 mod tools;
 mod tracks;
+mod window;
 use super::*;
 use brotools_engine::{History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
@@ -62,6 +66,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             cc.egui_ctx.set_style(style);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
+            studio.rack.shelf.load();
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -212,7 +217,7 @@ struct Studio {
     said: Option<(String, Instant)>,
     inspector: Option<ClipEdit>,
     mix_before: Option<Session>,
-    rack: Option<plugins::Rack>,
+    rack: plugins::Racks,
 }
 struct ClipEdit {
     original_bounds: (u64, u64),
@@ -521,12 +526,6 @@ impl Studio {
     }
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         self.commit_pending_mix();
-        // The plug-in window stays only while it still shows the same track.
-        let name = |d: &Session, i: usize| Some((d.tracks.len(), d.tracks.get(i)?.name.clone()));
-        let keep = self.rack.as_ref().is_some_and(|rack| {
-            let old = self.doc.as_ref().and_then(|d| name(d, rack.track()));
-            self.path == path && old.is_some() && old == name(&doc, rack.track())
-        });
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
@@ -553,9 +552,11 @@ impl Studio {
                 self.solo.follow(old, &doc);
                 let places = solo::Solo::places(old, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
+                self.rack.follow(&places);
             }
             _ => {
                 self.solo.reset();
+                self.rack.clear();
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
@@ -575,9 +576,6 @@ impl Studio {
         self.span = None;
         self.inspector = None;
         self.mix_before = None;
-        if !keep {
-            self.rack = None;
-        }
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -640,7 +638,7 @@ impl Studio {
                     self.refresh(doc, p.clone(), MediaPool::default())?;
                 }
                 self.unsaved = unsaved;
-                self.rack = None;
+                self.rack.clear();
                 // Tempo rounding alone does not warrant an interruption.
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
                 self.left_out = left_out;
@@ -2115,7 +2113,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
             self.commit_pending_mix();
         }
         if let Some(a) = action {
@@ -2456,7 +2454,6 @@ impl eframe::App for Studio {
             }
             free = true;
             self.shortcuts(ctx);
-            self.plugins_window(ctx);
         }
         self.zoom = self.zoom.max(1.);
         self.window_title(ctx);
