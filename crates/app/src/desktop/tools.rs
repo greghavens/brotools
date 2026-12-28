@@ -237,6 +237,7 @@ mod tests {
             frames: 500,
             gain: 1.,
             fades: None,
+            props: Default::default(),
         }
     }
     #[test]
