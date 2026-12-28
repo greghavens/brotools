@@ -2,6 +2,7 @@
 use crate::{
     Button, Pot, Profile, StripKey,
     codec::{Codec, Face, Holds, Input, Io, MASTER, Sent, Slot, StripFace, travel},
+    motor::NEAR,
     wire::{Message, Parser},
 };
 use serde::{Deserialize, Serialize};
@@ -103,30 +104,40 @@ fn is_button(action: Action) -> bool {
     !matches!(action, Fader(_) | Master | Pan(_) | Turn(_) | Jog)
 }
 
+/// Whether the action, the message and the mode go together.
+fn fits(c: &Control) -> bool {
+    match c.does {
+        Action::Turn(_) | Action::Jog => {
+            c.kind == Kind::Cc && !matches!(c.mode, Mode::Absolute | Mode::Latch)
+        }
+        Action::Fader(_) | Action::Master | Action::Pan(_) => {
+            c.kind != Kind::Note && c.mode == Mode::Absolute
+        }
+        // A note has a release, which would count as a press.
+        Action::Touch(_) | Action::TouchMaster => {
+            matches!(c.kind, Kind::Note | Kind::Cc) && c.mode == Mode::Absolute
+        }
+        _ => match c.mode {
+            Mode::Absolute => matches!(c.kind, Kind::Note | Kind::Cc),
+            Mode::Latch => c.kind == Kind::Cc,
+            _ => false,
+        },
+    }
+}
+
 pub(crate) fn check(controls: &[Control], strips: usize) -> Result<(), String> {
     if controls.len() > MOST_CONTROLS {
         return Err(format!("more than {MOST_CONTROLS} controls"));
     }
     for (i, c) in controls.iter().enumerate() {
-        let turns = matches!(c.does, Action::Turn(_) | Action::Jog);
-        let fits = match c.mode {
-            Mode::Absolute => !turns,
-            // A note has a release, which would count as a press.
-            Mode::Latch => {
-                is_button(c.does)
-                    && !matches!(c.does, Action::Touch(_) | Action::TouchMaster)
-                    && c.kind == Kind::Cc
-            }
-            _ => turns && c.kind == Kind::Cc,
-        };
         let wrong = if !(1..=16).contains(&c.channel) || c.number > 127 {
             "channel or number out of range"
         } else if c.kind == Kind::Cc14 && c.number > 31 {
             "14-bit controllers use numbers 0 to 31"
         } else if c.strip().is_some_and(|n| n == 0 || usize::from(n) > strips) {
             "there is no such strip"
-        } else if !fits {
-            "the mode does not suit the control"
+        } else if !fits(c) {
+            "the message or its mode does not suit the control"
         } else if controls[..i].iter().any(|b| b.overlaps(c)) {
             "another control uses the message"
         } else {
@@ -206,6 +217,12 @@ impl Generic {
                     self.up(io);
                     click(&self.holds, button, io);
                 }
+                return;
+            }
+            Message::Cut => {
+                self.high.fill(None);
+                self.holds.clear();
+                io.inputs.push(Input::Release);
                 return;
             }
             Message::Reset => {
@@ -313,6 +330,25 @@ impl Codec for Generic {
         };
         self.controls.iter().any(|c| c.feedback && driven(c))
     }
+    fn repeats(&self, slot: Slot, at: f32) -> (f32, f32) {
+        let same = |c: &&Control| {
+            let this = match c.does {
+                Action::Fader(n) => slot == Slot::Fader(usize::from(n) - 1),
+                Action::Master => slot == Slot::Fader(MASTER),
+                Action::Pan(n) => slot == Slot::Ring(usize::from(n) - 1),
+                _ => false,
+            };
+            c.feedback && this
+        };
+        let kind = self.controls.iter().find(same).map(|c| c.kind);
+        let steps = match kind {
+            Some(Kind::Cc14 | Kind::Pitch) => 16383.,
+            _ => 127.,
+        };
+        let motor = matches!(slot, Slot::Fader(_));
+        let near = if motor { NEAR } else { 0.4 / steps };
+        ((at.clamp(0., 1.) * steps).round() / steps, near)
+    }
     fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
         for (i, c) in self.controls.iter().enumerate().filter(|(_, c)| c.feedback) {
             let strip = &face.strips[usize::from(c.strip().unwrap_or(1)) - 1];
@@ -388,10 +424,21 @@ impl Learn {
         let rank =
             |((status, _), times): &((u8, u8), usize)| ((status & 0xf0 == 0x90) == button, *times);
         // The first one moved wins a draw.
-        let suits = |&&((status, _), _): &&((u8, u8), usize)| match status & 0xf0 {
-            0x90 => button && mode == Mode::Absolute,
-            0xe0 => !button && mode == Mode::Absolute,
-            _ => true,
+        let control = |status: u8, kind, number| Control {
+            does,
+            kind,
+            channel: (status & 0xf) + 1,
+            number,
+            mode,
+            feedback: false,
+        };
+        let suits = |s: &&((u8, u8), usize)| {
+            let kind = match s.0.0 & 0xf0 {
+                0x90 => Kind::Note,
+                0xe0 => Kind::Pitch,
+                _ => Kind::Cc,
+            };
+            fits(&control(s.0.0, kind, 0))
         };
         let best = self
             .seen
@@ -412,13 +459,6 @@ impl Learn {
             }
             _ => (Kind::Cc, number),
         };
-        Some(Control {
-            does,
-            kind,
-            channel: (status & 0xf) + 1,
-            number,
-            mode,
-            feedback: false,
-        })
+        Some(control(status, kind, number))
     }
 }
