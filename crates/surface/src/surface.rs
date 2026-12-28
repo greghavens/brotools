@@ -20,6 +20,8 @@ struct Hand {
     held: bool,
     /// It may have ended unheard. The motor stays off until that is settled.
     doubt: bool,
+    /// What it stood for before the doubt, as long as it still does.
+    was: Option<Target>,
     /// When an unfelt hold ends. Absent when the unit reports the release.
     until: Option<Duration>,
     /// What the fader stood for when it was taken. Cleared when the bank moves
@@ -302,7 +304,10 @@ impl Surface {
     fn regrip(&mut self) {
         for unit in 0..self.units.len() {
             for fader in 0..FADERS {
-                let on = self.units[unit].hands[fader].on;
+                let Hand { on, was, .. } = self.units[unit].hands[fader];
+                if was != self.target(unit, fader) {
+                    self.units[unit].hands[fader].was = None;
+                }
                 if let Some(on) = on.filter(|on| self.target(unit, fader) != Some(*on)) {
                     self.units[unit].hands[fader].on = None;
                     self.events.push(Event::Touch { on, held: false });
@@ -320,6 +325,7 @@ impl Surface {
         *hand = Hand {
             held: true,
             doubt: false,
+            was: None,
             until,
             on,
         };
@@ -384,11 +390,14 @@ impl Surface {
                     if echo && !(travels && (hand.held || feels)) {
                         return;
                     }
-                    motor.hand(position, travels, now);
+                    motor.hand(position, travels);
                 }
                 if hand.doubt {
-                    // The motor is off, so only a hand can have moved it.
-                    self.take(unit, fader, None);
+                    // The motor is off, so only a hand can have moved it. It
+                    // takes nothing else than it had.
+                    if hand.was.is_some() {
+                        self.take(unit, fader, None);
+                    }
                 } else if !feels && (!hand.held || hand.until.is_some()) {
                     self.take(unit, fader, Some(now + REST));
                 }
@@ -414,7 +423,7 @@ impl Surface {
                     if knob.echo(at, false, now) {
                         return;
                     }
-                    knob.hand(at, false, now);
+                    knob.hand(at, false);
                 } else if let Some(goal) = goal {
                     let on = Target::Track(track);
                     if !self.units[unit].loose_knobs[strip].accept(on, at, goal) {
@@ -462,8 +471,10 @@ impl Surface {
         let hand = &mut self.units[unit].hands[fader];
         if hand.held && hand.until.is_none() {
             hand.doubt = true;
-            let end = hand.on.take().map(|on| Event::Touch { on, held: false });
-            self.events.extend(end);
+            if let Some(on) = hand.on.take() {
+                hand.was = Some(on);
+                self.events.push(Event::Touch { on, held: false });
+            }
         }
     }
     fn let_go_buttons(&mut self, unit: usize) {
