@@ -180,6 +180,75 @@ fn vintage_processors_follow_their_panels() -> Result<()> {
 }
 
 #[test]
+fn pedals_sweep_echo_and_bend() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let run = |insert: Insert, input: Vec<f32>, frames: usize| -> Result<Vec<Frame>> {
+        let (path, mut doc) = session(dir.path(), vec![("T", input)])?;
+        doc.tracks[0].inserts = vec![insert];
+        play(&doc, &path, frames, 512)
+    };
+    let peak_near = |out: &[Frame], at: usize| {
+        let near = &out[at - 200..at + 200];
+        near.iter().map(|f| f[0].abs()).fold(0f32, f32::max)
+    };
+    // Echoes land on time and each is quieter than the last.
+    let echo = with(
+        "tapeecho",
+        &[
+            ("delay", 100.),
+            ("mix", 100.),
+            ("wow", 0.),
+            ("feedback", 5.),
+        ],
+    );
+    let step = RATE as usize / 10;
+    let out = run(echo, click(0, RATE as usize), RATE as usize)?;
+    let heights = [1, 2, 3].map(|n| peak_near(&out, n * step));
+    assert!(heights[0] > 0.1 && peak_near(&out, step / 2) < 1e-4);
+    assert!(heights[0] > heights[1] && heights[1] > heights[2] && heights[2] > 0.);
+    // The runaway end stays within the tape's limits.
+    let wild = with(
+        "tapeecho",
+        &[("delay", 20.), ("feedback", 10.), ("mix", 100.)],
+    );
+    let loud = run(wild, sine(300., 1.).collect(), RATE as usize)?;
+    assert!(loud.iter().flatten().all(|x| x.abs() < 8.));
+    // A resting flanger is a comb: half its delay cancels a matching tone.
+    let comb = |ms| {
+        with(
+            "flanger",
+            &[
+                ("depth", 0.),
+                ("feedback", 0.),
+                ("pre_delay", ms),
+                ("speed", 0.),
+            ],
+        )
+    };
+    assert!(response(comb(0.5), 1000., -10.)? < -50.);
+    near(response(comb(1.), 1000., -10.)?, -10., 0.1);
+    near(
+        response(with("chorus", &[("mix", 0.)]), 1000., -10.)?,
+        -10.,
+        0.01,
+    );
+    // Drive limits loud input and adds little to quiet input's shape.
+    for voice in [0., 1.] {
+        let hot = |level| {
+            let values = [("voice", voice), ("drive", 8.)];
+            response(with("drive", &values), 1000., level).unwrap()
+        };
+        assert!(hot(-10.) - hot(-30.) < 6., "{voice}");
+    }
+    near(
+        response(with("drive", &[("mix", 0.)]), 1000., -10.)?,
+        -10.,
+        0.01,
+    );
+    Ok(())
+}
+
+#[test]
 fn every_plugin_is_finite_block_independent_and_repeatable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut seed = 1u32;
@@ -780,6 +849,59 @@ fn read(path: &Path) -> Result<Vec<Frame>> {
         .into_samples::<f32>()
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(data.chunks(2).map(|f| [f[0], f[1]]).collect())
+}
+
+#[test]
+fn equalizers_ring_out_after_the_last_clip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bass = sine(40., 0.5).take(4_800).collect();
+    let (path, mut doc) = session(dir.path(), vec![("T", bass)])?;
+    for insert in [
+        with("program", &[("low_boost", 10.), ("low_freq", 0.)]),
+        with("eq7", &[("lf_gain", 12.), ("lf_freq", 20.)]),
+        with(
+            "eq1",
+            &[("type", 4.), ("freq", 40.), ("gain", 12.), ("q", 10.)],
+        ),
+        with("strip", &[("lf_gain", 12.), ("lf_freq", 20.)]),
+        with("drive", &[]),
+    ] {
+        let name = insert.plugin.clone();
+        doc.tracks[0].inserts = vec![insert];
+        doc.minimum_frames = None;
+        let file = dir.path().join(format!("{name}.wav"));
+        doc.prepare(&path)?.bounce(&file)?;
+        let short = read(&file)?;
+        assert!(short.len() > 4_800, "{name} stops with the clip");
+        doc.minimum_frames = Some(96_000);
+        let long = play(&doc, &path, 96_000, 512)?;
+        assert_eq!(short[..], long[..short.len()], "{name}");
+        let peak = |out: &[Frame]| out.iter().map(|f| f[0].abs()).fold(0f32, f32::max);
+        assert!(peak(&long[short.len()..]) < peak(&long) * 0.002, "{name}");
+    }
+    // Without any gain there is nothing to wait for.
+    doc.tracks[0].inserts = vec![with("eq7", &[]), with("program", &[])];
+    doc.minimum_frames = None;
+    assert_eq!(doc.prepare(&path)?.tail(), 0);
+    Ok(())
+}
+#[test]
+fn a_listened_key_is_never_blended_with_the_track() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = vec![
+        ("Bass", sine(100., 0.5).collect()),
+        ("Kick", sine(1000., 0.1).collect()),
+    ];
+    let (path, mut doc) = session(dir.path(), files)?;
+    doc.tracks[1].gain = 0.;
+    for dry in [0., 50., 100.] {
+        let mut comp = with("procomp", &[("key_listen", 1.), ("dry", dry)]);
+        comp.key = Some("Kick".into());
+        doc.tracks[0].inserts = vec![comp];
+        let out = play(&doc, &path, RATE as usize, 512)?;
+        near(level(&out), -20., 0.05);
+    }
+    Ok(())
 }
 
 #[test]
