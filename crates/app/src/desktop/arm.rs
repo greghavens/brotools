@@ -44,8 +44,8 @@ pub(super) struct Lamp {
     pub on: bool,
     pub safe: bool,
     pub input: bool,
-    /// Channels the chosen device has, zero until it has been seen.
-    pub width: u16,
+    /// Channels the chosen device has, once it has been seen.
+    pub width: Option<u16>,
 }
 
 pub(super) fn records(track: &Track) -> bool {
@@ -56,10 +56,11 @@ fn stereo(track: &Track) -> Option<bool> {
     if track.take.is_some_and(|t| t.side != 0) {
         return Some(false);
     }
-    if track.clips.iter().any(|c| c.right.is_some()) {
-        return Some(true);
-    }
-    track.pan.map(|p| p.right.is_some())
+    let both = track.clips.iter().any(|c| c.right.is_some());
+    track
+        .pan
+        .map(|p| p.right.is_some())
+        .or(both.then_some(true))
 }
 fn written(input: Input) -> String {
     let pick = Pick {
@@ -73,7 +74,7 @@ impl Arm {
     pub fn has(&self, i: usize) -> bool {
         self.on.contains(&i)
     }
-    pub fn lamp(&self, i: usize, width: u16) -> Lamp {
+    pub fn lamp(&self, i: usize, width: Option<u16>) -> Lamp {
         Lamp {
             on: self.has(i),
             safe: self.safe.contains(&i),
@@ -91,10 +92,17 @@ impl Arm {
         stopped: bool,
     ) -> Result<()> {
         let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach)) = how;
+        // The picked track, not the clicked one, says which way they all turn.
+        let i = match reach {
+            Reach::Picked => match picked {
+                Some(i) => i,
+                None => return Ok(()),
+            },
+            _ => i,
+        };
         let tracks = match reach {
             Reach::Every => (0..doc.tracks.len()).collect(),
-            Reach::Picked => doc.linked(picked),
-            Reach::One => doc.linked([i]),
+            Reach::Picked | Reach::One => doc.linked([i]),
         };
         let tracks = tracks.into_iter().filter(|&n| records(&doc.tracks[n]));
         let tracks = tracks.collect::<BTreeSet<_>>();
@@ -104,7 +112,7 @@ impl Arm {
                 if on && !stopped {
                     return Err("stop playback before enabling a track for recording".into());
                 }
-                if on && reach == Reach::One && self.safe.contains(&i) {
+                if on && reach != Reach::Every && self.safe.contains(&i) {
                     return Err("the track is record safe".into());
                 }
                 (&mut self.on, on)
@@ -204,7 +212,12 @@ pub(super) enum Choice {
     Scan,
 }
 /// The input of an audio track, chosen from the device's channels.
-pub(super) fn source(ui: &mut egui::Ui, place: Rect, track: &Track, width: u16) -> Option<Choice> {
+pub(super) fn source(
+    ui: &mut egui::Ui,
+    place: Rect,
+    track: &Track,
+    width: Option<u16>,
+) -> Option<Choice> {
     if !records(track) {
         let name = match track.midi {
             Some(_) => "All",
@@ -215,7 +228,7 @@ pub(super) fn source(ui: &mut egui::Ui, place: Rect, track: &Track, width: u16) 
     }
     let shown = track.input.map_or("no input".into(), written);
     let press = tracks::field(ui, place, "Input", &shown, track.input.is_some());
-    let mut ask = (press.clicked() && width == 0).then_some(Choice::Scan);
+    let mut ask = (press.clicked() && width.is_none()).then_some(Choice::Scan);
     egui::Popup::menu(&press).show(|ui| {
         let mut row = |ui: &mut egui::Ui, input: Option<Input>| {
             let name = input.map_or("no input".into(), written);
@@ -225,6 +238,7 @@ pub(super) fn source(ui: &mut egui::Ui, place: Rect, track: &Track, width: u16) 
             }
         };
         row(ui, None);
+        let width = width.unwrap_or(0);
         if width == 0 {
             ui.weak("No inputs found");
         }
@@ -246,11 +260,15 @@ pub(super) fn source(ui: &mut egui::Ui, place: Rect, track: &Track, width: u16) 
 }
 
 impl Studio {
+    /// The track of the picked clip, or the one picked by name.
+    pub(super) fn chosen(&self) -> Option<usize> {
+        self.selection.map(|s| s.0).or(self.paste_target)
+    }
     fn stopped(&self) -> bool {
         self.playback.is_none() || self.paused
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
-        let (stopped, picked) = (self.stopped(), self.paste_target);
+        let (stopped, picked) = (self.stopped(), self.chosen());
         let Some(doc) = &self.doc else { return };
         if let Err(e) = self.arm.press(doc, i, picked, how, stopped) {
             self.status = format!("Error · {e}");
@@ -294,7 +312,7 @@ impl Studio {
         } else {
             return false;
         };
-        if let Some(i) = self.paste_target {
+        if let Some(i) = self.chosen() {
             self.arm(i, how);
         }
         true
