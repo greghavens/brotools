@@ -21,6 +21,69 @@ pub(super) fn valid(points: &[GainPoint], most: f32) -> bool {
         && points.windows(2).all(|w| w[0].frame < w[1].frame)
 }
 
+/// Two automation lanes multiplied. Where both move, the bend between their
+/// points is followed to within 0.0001 dB of unity.
+pub(super) fn product(a: &Arc<[GainPoint]>, b: &Arc<[GainPoint]>) -> Arc<[GainPoint]> {
+    if a.is_empty() || b.is_empty() {
+        return if a.is_empty() { b.clone() } else { a.clone() };
+    }
+    let mut frames = a
+        .iter()
+        .chain(b.iter())
+        .map(|p| p.frame)
+        .collect::<Vec<_>>();
+    frames.sort_unstable();
+    frames.dedup();
+    let at = |frame| Curve::new(a, frame).sample() * Curve::new(b, frame).sample();
+    let mut out = Vec::<GainPoint>::with_capacity(frames.len());
+    let mut push = |frame, gain, step| match out.last_mut() {
+        Some(last) if last.frame == frame => last.step = step,
+        _ => out.push(GainPoint { frame, gain, step }),
+    };
+    for (n, &from) in frames.iter().enumerate() {
+        let Some(&to) = frames.get(n + 1) else {
+            push(from, at(from), false);
+            break;
+        };
+        let span = to - from;
+        let ([a0, a1], [b0, b1]) = (reach(a, from, to), reach(b, from, to));
+        let next = at(to);
+        if a0 == a1 && b0 == b1 {
+            push(from, at(from), next != at(from));
+            continue;
+        }
+        let bend = (a1 - a0).abs() * (b1 - b0).abs();
+        let count = ((bend / 4e-5).sqrt().ceil() as u64).clamp(1, span);
+        let mix = |ahead: u64| {
+            let t = ahead as f64 / span as f64;
+            ((a0 + (a1 - a0) * t) * (b0 + (b1 - b0) * t)) as f32
+        };
+        for i in 0..count {
+            let ahead = (u128::from(span) * u128::from(i) / u128::from(count)) as u64;
+            push(from + ahead, mix(ahead), false);
+        }
+        // One lane jumps at the next point. Hold the frame before it.
+        if (a1 * b1) as f32 != next {
+            push(to - 1, mix(span - 1), true);
+        }
+    }
+    out.into()
+}
+/// Gain at `from`, and what it heads for at `to` with no point in between.
+fn reach(points: &[GainPoint], from: u64, to: u64) -> [f64; 2] {
+    let next = points.partition_point(|p| p.frame <= from);
+    let start = f64::from(Curve::new(points, from).sample());
+    let Some(left) = next.checked_sub(1).map(|n| points[n]).filter(|p| !p.step) else {
+        return [start; 2];
+    };
+    let Some(right) = points.get(next) else {
+        return [start; 2];
+    };
+    let part = (to - left.frame) as f64 / (right.frame - left.frame) as f64;
+    let (a, b) = (f64::from(left.gain), f64::from(right.gain));
+    [start, a + (b - a) * part]
+}
+
 /// A seek costs one binary search. Strictly increasing frame indices mean
 /// at most one new knot per subsequent frame.
 pub(super) struct Curve<'a> {
