@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 /// Identifies tracks and signal paths across tables.
 pub(super) type Id = [u8; 8];
 /// Marks an identifier.
-const TAG: u32 = 0x2a;
+pub(super) const TAG: u32 = 0x2a;
 const NO_PATH: u16 = u16::MAX;
 /// Lanes repeat across hundreds of plug-in controls, but stay far below this.
 const MAX_POINTS: usize = 4_000_000;
@@ -81,6 +81,7 @@ impl Slot {
 }
 #[derive(Clone, Debug)]
 pub(super) struct Strip {
+    pub id: Id,
     pub kind: Kind,
     pub name: String,
     pub active: bool,
@@ -187,6 +188,7 @@ fn strip(c: &Container, block: &Block, name: String, id: Id, budget: &mut usize)
         other => return Err(format!("unknown strip kind {other:#x}").into()),
     };
     let mut out = Strip {
+        id,
         kind,
         name,
         active: true,
