@@ -407,6 +407,26 @@ fn losing_a_unit_lets_go_and_its_return_restores_everything() {
 }
 
 #[test]
+fn a_reset_lets_go_and_redraws() {
+    let state = tracks(1);
+    let mut s = ready("units=1", &state);
+    let button = Button::Rewind;
+    let press = |down| Event::Button { button, down };
+    let touch = |held| Event::Touch { on: ONE, held };
+    s.receive(0, &[0x90, 0x68, 0x7f, 0x5b, 0x7f, 0x5b, 0x7f], ms(1));
+    assert_eq!(s.events(), [touch(true), press(true)], "one press");
+    s.receive(0, &[0xff], ms(2));
+    let gone = Event::Link { unit: 0, up: false };
+    assert_eq!(s.events(), [touch(false), press(false), gone]);
+    assert_eq!(s.output(0), [0xf0, 0, 0, 0x66, 0x14, 0, 0xf7]);
+    let answer = [0xf0, 0, 0, 0x66, 0x14, 3, 1, 2, 3, 4, 5, 6, 7, 0xf7];
+    s.receive(0, &answer, ms(3));
+    s.show(&state, ms(3));
+    let out = s.output(0);
+    assert!(has(&out, &[0xe0, 0, 0]) && has(&out, b"\x12\x00Tr 0   \xf7"));
+}
+
+#[test]
 fn remapped_buttons_act_and_light_as_their_new_selves() {
     let mut state = tracks(20);
     state.lights.insert(Button::Loop);
