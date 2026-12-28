@@ -5,31 +5,61 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mixing · Bro Tools</title>
   <meta name="description" content="Plug-ins, buses, automation and delivery.">
-  <link rel="icon" href="icon.png">
+  <meta name="theme-color" content="#0c0f14">
+  <meta property="og:title" content="Mixing · Bro Tools">
+  <meta property="og:description" content="Plug-ins, buses, automation and delivery.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://greghavens.github.io/brotools/mixing.html">
+  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icon.png" type="image/png" sizes="64x64">
+  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header class="top">
-    <a class="brand" href="./"><img src="icon.png" alt="" width="28" height="28">Bro Tools</a>
-    <nav aria-label="Site"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
+    <div class="top-in">
+      <a class="brand" href="./"><img src="icon.svg" alt="" width="30" height="30">Bro Tools</a>
+      <nav aria-label="Site"><a href="getting-started.html" aria-current="true">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
+    </div>
   </header>
   <div class="docs">
     <nav class="side" aria-label="Documentation">
+      <p>Learn</p>
       <a href="getting-started.html">Getting started</a>
       <a href="recording.html">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html" aria-current="page">Mixing</a>
       <a href="midi.html">MIDI</a>
+      <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html">Projects and backups</a>
+      <p>Advanced</p>
       <a href="command-line.html">Command line</a>
       <a href="build.html">Building from source</a>
     </nav>
-    <main>
+    <details class="menu">
+      <summary>Mixing</summary>
+      <nav aria-label="Documentation">
+        <a href="getting-started.html">Getting started</a>
+        <a href="recording.html">Recording</a>
+        <a href="editing.html">Editing</a>
+        <a href="mixing.html" aria-current="page">Mixing</a>
+        <a href="midi.html">MIDI</a>
+        <a href="open.html">Opening sessions</a>
+        <a href="projects.html">Projects and backups</a>
+        <a href="command-line.html">Command line</a>
+        <a href="build.html">Building from source</a>
+      </nav>
+    </details>
+    <main class="doc" id="main">
 <h1>Mixing</h1>
 <p class="lead">Plug-ins, buses, automation and delivery.</p>
 <h2 id="plug-ins">Plug-ins</h2>
 <p>Click <strong>Plug-ins</strong> on a track, then <strong>+ Plug-in</strong>. Audio runs through the chain from top to bottom, ahead of the fader and every send. Each track holds up to ten.</p>
+<figure class="shot"><img src="img/plugins-1402.webp" srcset="img/plugins-700.webp 700w, img/plugins-1402.webp 1402w" sizes="(max-width: 860px) 92vw, 720px" width="1402" height="928" alt="The plug-in chain on a lead vocal: Bro EQ 7, Bro 76, Bro De-Esser and Bro Opto, with the Bro 76 controls showing." loading="lazy"></figure>
 <ul>
   <li><strong>Bro Strip.</strong> Expander, compressor, filters and EQ in one insert.</li>
   <li><strong>Bro EQ 7</strong> and <strong>Bro EQ 1.</strong> Full parametric EQ, or a single band.</li>
@@ -42,21 +72,47 @@
   <li><strong>Bro Drive.</strong> A warm voice and a hard one, with a dry blend.</li>
   <li><strong>Bro Lo-Fi</strong> and <strong>Bro Trim.</strong> Grit, and clean gain with polarity.</li>
 </ul>
-<p>Turn knobs while the song plays. The checkbox bypasses a plug-in without a click or a timing shift. Adding, removing or reordering plug-ins stops playback. Delays caused by look-ahead are lined up across the whole mix. Full bounces and stems keep going until echoes and reverb have faded.</p>
+<p>Turn knobs while the song plays. The checkbox bypasses a plug-in without a click or a timing shift.</p>
+<p>Adding, removing or reordering plug-ins stops playback. Delays caused by look-ahead are lined up across the whole mix. Full bounces and stems keep going until echoes and reverb have faded.</p>
 <h2 id="route-a-mix">Route a mix</h2>
-<p>Open a project and press <strong>R</strong> or choose <strong>Routing</strong>. Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path. Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and sends. Apply to stop playback and commit the graph as one undo step. Control the auxiliary level, pan and automation in its timeline lane. Source solo preserves the auxiliary path. Solo is monitor-only. Disconnect a bus before removing it.</p>
+<p>Open a project and press <kbd>R</kbd> or choose <strong>Routing</strong>.</p>
+<figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="1574" alt="The routing window with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
+<p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
+<p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and sends.</p>
+<p>Apply to stop playback and commit the graph as one undo step. Control the auxiliary level, pan and automation in its timeline lane.</p>
+<p>Source solo preserves the auxiliary path. Solo is monitor-only. Disconnect a bus before removing it.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
-<p>Click <strong>Automate</strong> below a track fader. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change. The first and last values extend to the edges. Clearing all points restores unity. Audio clips and MIDI voices follow the same automation during playback and bounce.</p>
-<p>With playback paused, open <strong>Loop</strong>. Set the in and exclusive out positions in samples or from the cursor, enable repeat and press Space. The ruler highlights the range. A seek outside this range restarts at its beginning. The temporary loop defines selection exports, comp edits and explicit pass recording. Regular recording and full-mix exports ignore it.</p>
+<p>Click <strong>Automate</strong> below a track fader. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
+<figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="692" alt="The automation window with a volume curve drawn over a lead vocal." loading="lazy"></figure>
+<p>The first and last values extend to the edges. Clearing all points restores unity. Audio clips and MIDI voices follow the same automation during playback and bounce.</p>
+<p>With playback paused, open <strong>Loop</strong>. Set the in and exclusive out positions in samples or from the cursor, enable repeat and press <kbd>Space</kbd>.</p>
+<p>The ruler highlights the range. A seek outside this range restarts at its beginning. The temporary loop defines selection exports, comp edits and explicit pass recording.</p>
+<p>Regular recording and full-mix exports ignore it.</p>
 <h2 id="deliver-mixes-and-stems">Deliver mixes and stems</h2>
-<p>Use <strong>Media → Print master stems</strong> to write a stereo float WAV per direct input to Master, including auxiliary returns. The new folder contains Audio, Stems.json with original sample bounds and source track indices, and Stems.brotools with the printed tracks aligned at frame zero. Upstream tracks are heard through their buses. Mute, automation, pan and gain are printed. Monitor solo is excluded. Keep the editable source session.</p>
+<p>Use <strong>Media → Print master stems</strong> to write a stereo float WAV per direct input to Master, including auxiliary returns. The new folder contains Audio, Stems.json with original sample bounds and source track indices, and Stems.brotools with the printed tracks aligned at frame zero.</p>
+<p>Upstream tracks are heard through their buses. Mute, automation, pan and gain are printed. Monitor solo is excluded. Keep the editable source session.</p>
 <p>Enable Loop to use <strong>Print stems in loop</strong> or <strong>Bounce WAV in loop</strong>. The main Bounce WAV button still prints the whole timeline. CLI ranges use zero-based sample frames and an exclusive end.</p>
-<pre><code>brotools render Song.brotools excerpt.wav 48000 144000
+<pre tabindex="0"><code>brotools render Song.brotools excerpt.wav 48000 144000
 brotools print-stems Song.brotools Prints
 brotools print-stems Song.brotools Selection 48000 144000</code></pre>
-<p>Printing opens one output file per stem. Allow 8 bytes per stereo frame per stem plus headers. Very large exports can exceed the OS open-file limit. Each output must fit a classic RIFF WAV. Direct tracks with overlapping clips may differ at floating-point rounding precision when recombined because their clips are summed into a track first.</p>
+<p>Printing opens one output file per stem. Allow 8 bytes per stereo frame per stem plus headers. Very large exports can exceed the OS open-file limit.</p>
+<p>Each output must fit a classic RIFF WAV.</p>
+<p>Direct tracks with overlapping clips may differ at floating-point rounding precision when recombined because their clips are summed into a track first.</p>
+<nav class="next" aria-label="More documentation"><a rel="prev" href="editing.html"><span>Previous</span>Editing</a><a rel="next" href="midi.html"><span>Next</span>MIDI</a></nav>
     </main>
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <a href="#plug-ins">Plug-ins</a>
+      <a href="#route-a-mix">Route a mix</a>
+      <a href="#automation-and-loop-playback">Automation and loop playback</a>
+      <a href="#deliver-mixes-and-stems">Deliver mixes and stems</a>
+    </nav>
   </div>
-  <footer>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</footer>
+  <footer class="foot">
+    <div class="wrap">
+      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
+    </div>
+  </footer>
 </body>
 </html>
