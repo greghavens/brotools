@@ -11,6 +11,8 @@ pub(crate) enum Message<'a> {
     Sysex(&'a [u8]),
     /// The sender has just been switched on.
     Reset,
+    /// Part of a note or controller was lost. It may have been a release.
+    Cut,
 }
 
 /// Follows running status, tolerates realtime bytes anywhere, and drops
@@ -34,13 +36,17 @@ impl Parser {
                 if let Some(body) = self.sysex.take().filter(|b| b.len() <= LONGEST) {
                     each(Message::Sysex(&body));
                 }
-                self.first = None;
+                if self.first.take().is_some() {
+                    each(Message::Cut);
+                }
             }
             0x80.. => {
                 self.sysex = (byte == 0xf0).then(Vec::new);
                 // System messages cancel running status.
                 self.status = if byte < 0xf0 { byte } else { 0 };
-                self.first = None;
+                if self.first.take().is_some() {
+                    each(Message::Cut);
+                }
             }
             _ => {
                 if let Some(body) = &mut self.sysex {
@@ -105,7 +111,7 @@ mod tests {
         // Data without status, a truncated note, a stray end, a cut sysex.
         assert_eq!(
             parse(&[5, 6, 0x90, 1, 0xb0, 7, 8, 0xf7, 0xf0, 1, 2, 0x80, 3, 4]),
-            ["Short(b0, 7, 8)", "Short(80, 3, 4)"]
+            ["Cut", "Short(b0, 7, 8)", "Short(80, 3, 4)"]
         );
         // System common ends running status, so its data is not a note.
         assert_eq!(parse(&[0x90, 1, 2, 0xf2, 3, 4, 5, 6]), ["Short(90, 1, 2)"]);
