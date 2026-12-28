@@ -129,15 +129,21 @@ impl Session {
         self.check_tracks()?;
         Ok(places[at])
     }
-    /// Buses are found by name.
+    /// Buses and keys are found by name.
     fn check_name(&self, track: &Track) -> Result<()> {
         let name = track.name.trim();
         if name.is_empty() || name != track.name {
             return Err("type a track name".into());
         }
-        if track.routing.auxiliary
-            && (name.eq_ignore_ascii_case("master") || self.tracks.iter().any(|t| t.name == name))
-        {
+        let used = |t: &Track| {
+            let sends = t.routing.sends.iter().map(|s| &s.bus);
+            let keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
+            let mut uses = t.routing.output.iter().chain(sends).chain(keys);
+            uses.any(|n| n == name)
+        };
+        let taken = self.tracks.iter().any(|t| t.name == name)
+            && (track.routing.auxiliary || self.tracks.iter().any(used));
+        if taken || track.routing.auxiliary && name.eq_ignore_ascii_case("master") {
             return Err(format!("the name {name} is taken").into());
         }
         Ok(())
@@ -240,7 +246,7 @@ impl Session {
                         doc.tracks[i].routing.output = Some(name.into());
                     }
                 }
-                routing::Graph::compile(&doc.heard().tracks, false, doc.sample_rate)?;
+                routing::Graph::compile(&doc.heard()?.tracks, false, doc.sample_rate)?;
             }
             Ok(at)
         })
@@ -255,9 +261,11 @@ impl Session {
         Ok(())
     }
     pub fn open_folders(&mut self, tracks: &BTreeSet<usize>, open: bool) -> Result<()> {
+        if tracks.iter().any(|&i| i >= self.tracks.len()) {
+            return Err("unknown track".into());
+        }
         for &i in tracks {
-            let track = self.tracks.get_mut(i).ok_or("unknown track")?;
-            if let Some(folder) = &mut track.props.folder {
+            if let Some(folder) = &mut self.tracks[i].props.folder {
                 folder.closed = !open;
             }
         }
