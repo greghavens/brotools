@@ -2,8 +2,8 @@
 //! rebuild the session until the take has its place in it.
 use super::*;
 use brotools_engine::{Clip, Track};
-use listen::Listen;
-use multitrack::{Armed, Gains, Inputs, Multitrack, TrackTake};
+use listen::Gains;
+use multitrack::{Armed, Inputs, Multitrack, TrackTake};
 use record::Passes;
 use std::{collections::BTreeSet, ops::Range};
 
@@ -31,8 +31,6 @@ struct Lane {
     /// Loudest samples of each column.
     loud: Vec<[f32; 2]>,
 }
-/// Opens the armed inputs and, next to them, those that are only heard.
-type Asked<'a> = (&'a [Armed], &'a [Listen]);
 /// Clips for one track, or why there are none.
 type Placed = (TrackTake, std::result::Result<Vec<Clip>, String>);
 type Written = (Vec<Placed>, Vec<(usize, String)>);
@@ -42,10 +40,6 @@ pub(super) struct Live {
     /// Must outlive the take, so nothing else may end it.
     ctrl: Arc<Control>,
     lanes: Vec<Lane>,
-    /// Tracks that are not recorded, but may be heard.
-    also: Vec<Listen>,
-    /// Those said to have an input the device lacks.
-    told: BTreeSet<usize>,
     pub start: u64,
     at: u64,
     rate: u32,
@@ -72,8 +66,11 @@ impl Live {
             self.stop();
         }
     }
+    pub fn records(&self, track: usize) -> bool {
+        self.lanes.iter().any(|l| l.track == track)
+    }
     /// Takes in what was captured since the last call.
-    fn follow(&mut self, meters: &mut mix::Meters, doc: &Session, solo: &solo::Solo) {
+    fn follow(&mut self) {
         let Some(take) = &self.take else { return };
         let (at, pass) = take.pass_position();
         self.at = at;
@@ -85,17 +82,9 @@ impl Live {
         }
         let column = (self.at - self.start) * u64::from(COLUMNS) / u64::from(self.rate);
         for (n, lane) in self.lanes.iter_mut().enumerate() {
-            let Some(track) = doc.tracks.get(lane.track) else {
-                continue;
-            };
             let mut peaks = take.peaks(n);
             if !lane.stereo {
                 peaks[1] = peaks[0];
-            }
-            let gains = heard(track, lane.stereo, solo.hides(lane.track, track));
-            if let Some(levels) = take.levels() {
-                levels.set(n, gains);
-                meters.feed(lane.track, [peaks, levels.take(n)[1]]);
             }
             let last = lane.loud.last().copied().unwrap_or_default();
             // A late frame leaves no hole in the picture.
@@ -107,35 +96,6 @@ impl Live {
                 None => lane.loud.push(peaks),
             }
         }
-    }
-    /// Tracks in Input Only hear their inputs, recorded or not.
-    /// Returns one that newly turned out to lack its input.
-    fn hear(
-        &mut self,
-        meters: &mut mix::Meters,
-        doc: &Session,
-        solo: &solo::Solo,
-        arm: &arm::Arm,
-    ) -> Option<usize> {
-        let take = self.take.as_ref()?;
-        let levels = take.levels()?;
-        let mut lacks = None;
-        for (n, listen) in (self.lanes.len()..).zip(&self.also) {
-            let Some(track) = doc.tracks.get(listen.track) else {
-                continue;
-            };
-            let on = arm.only().contains(&listen.track);
-            let gains = heard(track, hear::stereo(listen), solo.hides(listen.track, track));
-            levels.set(n, if on { gains } else { Gains::default() });
-            let peaks = levels.take(n);
-            if on {
-                meters.feed(listen.track, peaks);
-                if !take.reaches(listen.inputs) && self.told.insert(listen.track) {
-                    lacks = Some(listen.track);
-                }
-            }
-        }
-        lacks
     }
     /// The growing clip on one lane.
     pub fn draw(&self, p: &egui::Painter, i: usize, lane: Rect, x: impl Fn(u64) -> f32) {
@@ -304,7 +264,6 @@ pub(super) fn record_key(i: &mut egui::InputState) -> bool {
     .any(|(held, key)| i.consume_shortcut(&KeyboardShortcut::new(held, key)))
 }
 
-type Opened = (Multitrack, Option<Playback>, Arc<Control>);
 impl Studio {
     /// The Record button of the transport.
     pub(super) fn press_record(&mut self) -> Result<()> {
@@ -321,29 +280,6 @@ impl Studio {
     }
     /// Record now, at the selection or from the cursor on.
     pub(super) fn record(&mut self) -> Result<()> {
-        let setup = (
-            self.io.input.clone(),
-            self.io.output.clone(),
-            self.io.block,
-            self.io.output_pick,
-        );
-        self.record_with(|(armed, also), player, start, passes| {
-            let setup = audio_io::Setup {
-                input: setup.0,
-                output: setup.1,
-                block: setup.2,
-                output_pick: setup.3,
-                ..Default::default()
-            };
-            let (take, playback) = Multitrack::overdub(armed, also, player, start, &setup, passes)?;
-            let ctrl = playback.ctrl.clone();
-            Ok((take, Some(playback), ctrl))
-        })
-    }
-    fn record_with(
-        &mut self,
-        open: impl FnOnce(Asked, Player, u64, Option<Passes>) -> Result<Opened>,
-    ) -> Result<()> {
         self.tape.ready = false;
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
@@ -376,20 +312,9 @@ impl Studio {
             rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
         }
         self.end_playback("Stopped");
-        self.retiring = None;
-        self.ears.close();
-        let mut also = hear::all(&doc);
-        also.retain(|l| !tracks.contains(&l.track));
-        for l in also
-            .iter_mut()
-            .filter(|l| self.arm.only().contains(&l.track))
-        {
-            let track = &doc.tracks[l.track];
-            l.gains = heard(track, hear::stereo(l), self.solo.hides(l.track, track));
-        }
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
-        let (take, playback, ctrl) = open((&armed, &also), player, start, passes)?;
+        let (take, playback) = self.start_take(&armed, player, start, passes)?;
         take.reserve(self.history.reserved(&self.path, &doc));
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
@@ -398,10 +323,8 @@ impl Studio {
         });
         self.tape.live = Some(Live {
             take: Some(take),
-            ctrl,
+            ctrl: playback.ctrl.clone(),
             lanes: lanes.collect(),
-            also,
-            told: BTreeSet::new(),
             start,
             at: start,
             rate: doc.sample_rate,
@@ -411,7 +334,7 @@ impl Studio {
             pass: 1,
             written: None,
         });
-        self.playback = playback;
+        self.playback = Some(playback);
         self.paused = false;
         self.prepared = self.setup();
         self.cursor = start;
@@ -459,7 +382,6 @@ impl Studio {
                 }
                 .into(),
                 path: paths.find(free).ok_or("no take name left")?,
-                monitor: heard(track, input.stereo, self.solo.hides(i, track)),
             });
         }
         Ok(out)
@@ -499,14 +421,11 @@ impl Studio {
             self.editing.dialog = None;
             self.status = format!("Error · {BUSY}");
         }
-        let (Some(live), Some(doc)) = (&mut self.tape.live, &self.doc) else {
+        let Some(live) = &mut self.tape.live else {
             return;
         };
         ctx.request_repaint_after(Duration::from_millis(16));
-        live.follow(&mut self.meters, doc, &self.solo);
-        if let Some(i) = live.hear(&mut self.meters, doc, &self.solo, &self.arm) {
-            self.status = hear::missing(&doc.tracks[i], &self.io);
-        }
+        live.follow();
         self.cursor = live.at;
         if self.cursor >= self.end {
             // Room ahead of the take, so that the picture rarely changes scale.
@@ -558,6 +477,7 @@ impl Studio {
                 };
             }
             self.end_playback("Stopped");
+            self.ears.renew();
             self.cursor = cancelled.unwrap_or(self.cursor).min(self.end);
         }
     }
