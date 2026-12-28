@@ -290,6 +290,16 @@ pub(crate) fn check(map: &Map, strips: usize) -> Result<(), String> {
     if let Some(bad) = single.chain(map.buttons.keys()).find(|a| a.contains('{')) {
         return Err(format!("the OSC address {bad} belongs to no strip"));
     }
+    let every = map.strips().map(|(a, _)| a).into_iter();
+    let every = every.chain([&*map.name, &map.value, &map.meter, &map.lights]);
+    let every = every.chain([&*map.master, &map.jog, &map.refresh, &map.counter]);
+    let every = every.chain(map.message.iter().chain(&map.keepalive).map(|a| &**a));
+    let mut every = every.chain(map.buttons.keys().map(|a| &**a));
+    if let Some(bad) = every.find(|a| !a.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err(format!(
+            "the OSC address {bad:?} has a character it cannot have"
+        ));
+    }
     let actions = actions(map, strips)?;
     if !map.lights.is_empty() {
         let keys = map.strips().into_iter();
@@ -476,6 +486,9 @@ impl Codec for Osc {
             _ => &self.map.pan,
         };
         self.map.write && !address.is_empty()
+    }
+    fn repeats(&self, _: Slot, at: f32) -> (f32, f32) {
+        (at, 0.001)
     }
     fn draw(&mut self, face: &Face, now: Duration, sent: &mut Sent, out: &mut Vec<u8>) {
         // A console channel without a track belongs to somebody else. Send it
