@@ -491,6 +491,23 @@ impl Studio {
             .lit(lit, color),
         );
         icons::mark(ui, place, "record", if lit { C::WHITE } else { RED });
+        if self.tape.mode == live::Mode::Loop {
+            // Stands in for the loop symbol.
+            let spot = place.right_top() + vec2(-3., 2.);
+            let ink = if lit { C::WHITE } else { LABEL };
+            let font = FontId::proportional(8.);
+            ui.painter().text(spot, Align2::RIGHT_TOP, "L", font, ink);
+        }
+        if !rolling {
+            press.context_menu(|ui| {
+                for (mode, name) in [(live::Mode::Normal, "Normal"), (live::Mode::Loop, "Loop")] {
+                    if ui.radio(self.tape.mode == mode, name).clicked() {
+                        self.tape.mode = mode;
+                        ui.close();
+                    }
+                }
+            });
+        }
         if press.clicked()
             && let Err(e) = self.press_record()
         {
