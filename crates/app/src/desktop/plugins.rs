@@ -330,11 +330,14 @@ impl Studio {
             }
         }
     }
-    fn change_chain(&mut self, track: usize, change: Change) -> Result<()> {
-        if let Some(before) = self.reshape(track, change)? {
+    /// Change the chain as one operation. Returns whether there was a change.
+    fn change_chain(&mut self, track: usize, change: Change) -> Result<bool> {
+        let before = self.reshape(track, change)?;
+        let changed = before.is_some();
+        if let Some(before) = before {
             self.history.record(before);
         }
-        Ok(())
+        Ok(changed)
     }
     /// Change the chain and return the session before, which is not recorded.
     /// Two equal inserts that trade places change nothing, and neither does a
@@ -347,6 +350,7 @@ impl Studio {
         let idle = match &change {
             Change::Swap(a, b) => list[*a] == list[*b],
             Change::Replace(i, id) => list[*i] == self.rack.shelf.fresh(id),
+            Change::Sound(i, sound) => list[*i].impulse == *sound,
             _ => false,
         };
         if idle {
@@ -440,7 +444,10 @@ impl Studio {
     /// Play through this file, or through none. Trouble is told in the window.
     fn load_sound(&mut self, rack: &mut Rack, file: Option<&Path>) {
         rack.sound = Default::default();
-        let sound = file.map(|f| self.sound(f)).transpose();
+        let doc = self.doc.as_ref();
+        let now = doc.and_then(|d| d.tracks[rack.track].inserts.get(rack.slot));
+        let now = now.and_then(|i| i.impulse.as_ref());
+        let sound = file.map(|f| self.sound(now, f)).transpose();
         let done = sound.and_then(|s| self.change_chain(rack.track, Change::Sound(rack.slot, s)));
         if let Err(e) = done {
             rack.sound.refused = Some(format!("Not loaded: {e}"));
@@ -636,9 +643,15 @@ impl Studio {
                 {
                     rack.slot = to;
                 }
-                if let Err(e) = self.change_chain(at, change) {
-                    rack.slot = slot;
-                    return Err(e);
+                let changed = match self.change_chain(at, change) {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        rack.slot = slot;
+                        return Err(e);
+                    }
+                };
+                if !changed {
+                    return Ok(true);
                 }
                 if replaced {
                     rack.rest();
@@ -1770,6 +1783,15 @@ mod tests {
             seconds: 5.,
             since: 0.,
         });
+        // Choosing it once more is no replacement.
+        let mut rack = app.rack.open[0].clone();
+        app.grant(
+            &mut rack,
+            Wish::Chain(Change::Replace(0, "comp")),
+            None,
+            None,
+        )?;
+        assert!(rack.browser.as_ref().is_some_and(|b| b.step));
         app.run(Action::Undo(false))?;
         assert_eq!(desk.insert().key.as_deref(), Some("Drums"));
         let insert = desk.insert().clone();
@@ -1951,9 +1973,19 @@ mod tests {
         load(&mut desk, &broken);
         says(&mut desk, "Not loaded: this file cannot be read");
         assert_eq!(media(&desk), Some("Hall.wav".into()));
+        // The one in use keeps its identity, and choosing it again is no step.
+        let sum = brotools_engine::file_sha256(&hall)?;
+        let doc = desk.studio.doc.as_mut().unwrap();
+        doc.tracks[0].inserts[0].impulse.as_mut().unwrap().sha256 = Some(sum.clone());
+        let done = desk.studio.history.revision();
         load(&mut desk, &hall);
+        assert_eq!(desk.studio.history.revision(), done);
+        let kept = desk.insert().impulse.as_ref().unwrap().sha256.clone();
+        assert_eq!(kept, Some(sum));
+        load(&mut desk, &slow);
         fs::remove_file(&hall)?;
-        desk.studio.rack.open[0].sound = Default::default();
+        // A refused choice does not hide what becomes of the file in use.
+        desk.studio.rack.open[0].sound.look_again();
         says(
             &mut desk,
             "This file is missing. Choose another or clear it.",
