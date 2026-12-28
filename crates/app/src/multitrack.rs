@@ -39,6 +39,10 @@ impl From<audio_io::Pick> for Inputs {
     }
 }
 
+/// How loud the left and then the right input is heard on each output. A mono
+/// input is the left one.
+pub type Gains = [[f32; 2]; 2];
+
 /// One armed track.
 #[derive(Clone, Debug)]
 pub struct Armed {
@@ -47,8 +51,8 @@ pub struct Armed {
     pub inputs: Inputs,
     /// A new WAV file. A free name beside it is used if it appears meanwhile.
     pub path: PathBuf,
-    /// Left and right monitor gain. Zero leaves the input unheard.
-    pub monitor: [f32; 2],
+    /// Zero leaves the input unheard.
+    pub monitor: Gains,
 }
 
 struct Shared {
@@ -65,6 +69,9 @@ struct Shared {
     high_water: AtomicU64,
     /// Two per track.
     peaks: Vec<AtomicU32>,
+    /// What each track adds to the monitored outputs, two per track.
+    heard: Vec<AtomicU32>,
+    /// Four per track.
     gains: Vec<AtomicU32>,
     notices: Notices,
     failed: AtomicBool,
@@ -90,9 +97,10 @@ impl Shared {
             frames: AtomicU64::new(0),
             high_water: AtomicU64::new(0),
             peaks: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
+            heard: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
             gains: armed
                 .iter()
-                .flat_map(|a| a.monitor)
+                .flat_map(|a| a.monitor.into_iter().flatten())
                 .map(|g| AtomicU32::new(g.to_bits()))
                 .collect(),
             notices: Notices::default(),
@@ -153,8 +161,10 @@ impl Shared {
 struct Monitor {
     out: MonitorIn,
     /// Gains reached by the last block, ramped to the new ones over the next.
-    last: Vec<[f32; 2]>,
-    next: Vec<[f32; 2]>,
+    last: Vec<Gains>,
+    next: Vec<Gains>,
+    /// Loudest of each track in this block.
+    loud: Vec<[f32; 2]>,
 }
 /// Everything the input callback owns.
 pub(crate) struct Capture {
@@ -199,8 +209,9 @@ impl Capture {
             seen: 0,
             monitor: monitor.map(|out| Monitor {
                 out,
-                last: vec![[0.; 2]; armed.len()],
-                next: vec![[0.; 2]; armed.len()],
+                last: vec![Gains::default(); armed.len()],
+                next: vec![Gains::default(); armed.len()],
+                loud: vec![[0.; 2]; armed.len()],
             }),
         }
     }
@@ -223,13 +234,21 @@ impl Capture {
     where
         f32: FromSample<T>,
     {
-        let Some(Monitor { out, last, next }) = &mut self.monitor else {
+        let Some(Monitor {
+            out,
+            last,
+            next,
+            loud,
+        }) = &mut self.monitor
+        else {
             return;
         };
         for (i, gain) in next.iter_mut().enumerate() {
-            *gain = [0, 1].map(|s| f32::from_bits(self.shared.gains[2 * i + s].load(Relaxed)));
+            let read = |n: usize| f32::from_bits(self.shared.gains[4 * i + n].load(Relaxed));
+            *gain = [[read(0), read(1)], [read(2), read(3)]];
         }
         let count = data.len() / self.channels;
+        loud.fill([0.; 2]);
         let (pairs, from, to) = (&self.pairs, &*last, &*next);
         let mixed = data
             .chunks_exact(self.channels)
@@ -237,18 +256,25 @@ impl Capture {
             .map(|(n, frame)| {
                 let ramp = (n + 1) as f32 / count as f32;
                 let mut sum = [0.; 2];
-                for ((pair, from), to) in pairs.iter().zip(from).zip(to) {
-                    if *from == [0.; 2] && *to == [0.; 2] {
+                let tracks = pairs.iter().zip(from).zip(to).zip(&mut *loud);
+                for (((pair, from), to), loud) in tracks {
+                    if *from == Gains::default() && *to == Gains::default() {
                         continue;
                     }
+                    let input = pair.map(|c| f32::from_sample(frame[c]));
                     for side in 0..2 {
-                        let gain = from[side] + (to[side] - from[side]) * ramp;
-                        sum[side] += f32::from_sample(frame[pair[side]]) * gain;
+                        let gain = |i: usize| from[i][side] + (to[i][side] - from[i][side]) * ramp;
+                        let x = input[0] * gain(0) + input[1] * gain(1);
+                        loud[side] = loud[side].max(x.abs());
+                        sum[side] += x;
                     }
                 }
                 sum
             });
         out.push(count, mixed);
+        for (slot, loud) in self.shared.heard.iter().zip(loud.iter().flatten()) {
+            slot.fetch_max(loud.to_bits(), Relaxed);
+        }
         last.copy_from_slice(next);
     }
     fn keep<T: SizedSample>(&mut self, data: &[T])
@@ -837,14 +863,22 @@ impl Multitrack {
     }
     /// Highest left and right level of the nth armed track since the last call.
     pub fn peaks(&self, n: usize) -> [f32; 2] {
+        Self::levels(&self.shared.peaks, n)
+    }
+    /// The same for what the track adds to the outputs during an overdub.
+    pub fn heard(&self, n: usize) -> [f32; 2] {
+        Self::levels(&self.shared.heard, n)
+    }
+    fn levels(of: &[AtomicU32], n: usize) -> [f32; 2] {
         [0, 1].map(|side| {
-            let peak = self.shared.peaks.get(2 * n + side);
+            let peak = of.get(2 * n + side);
             peak.map_or(0., |p| f32::from_bits(p.swap(0, Relaxed)))
         })
     }
     /// Change what is heard of the nth armed track during an overdub.
-    pub fn monitor(&self, n: usize, gains: [f32; 2]) {
-        for (slot, gain) in self.shared.gains.iter().skip(2 * n).zip(gains) {
+    pub fn monitor(&self, n: usize, gains: Gains) {
+        let slots = self.shared.gains.iter().skip(4 * n);
+        for (slot, gain) in slots.zip(gains.into_iter().flatten()) {
             slot.store(gain.to_bits(), Relaxed);
         }
     }
