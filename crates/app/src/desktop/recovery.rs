@@ -140,7 +140,7 @@ impl Studio {
         if let Some(path) = FileDialog::new()
             .set_directory(dir)
             .set_title("Open autosave · Save As to keep a new project")
-            .add_filter("Brotools recovery", &["brotools"])
+            .add_filter("Bro Tools recovery", &["brotools"])
             .pick_file()
         {
             if !is_snapshot(&path) {
