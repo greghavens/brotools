@@ -32,9 +32,12 @@ impl Audio {
             .collect();
         Ok(Self::Clip(clips))
     }
-    pub fn range(doc: &Session, span: &tools::Span) -> Result<Self> {
-        let range = span.range();
-        let tracks = doc.linked(span.tracks());
+    pub fn range(
+        doc: &Session,
+        tracks: impl IntoIterator<Item = usize>,
+        range: std::ops::Range<u64>,
+    ) -> Result<Self> {
+        let tracks = doc.linked(tracks);
         let first = *tracks.first().ok_or("select a range on audio tracks")?;
         let lanes = tracks.iter().map(|&i| {
             Ok(Lane {
@@ -75,8 +78,10 @@ impl Audio {
             return Err("the tracks here do not match the copied ones".into());
         }
         doc.clear_range(&targets, at..end, false)?;
-        for lane in lanes {
-            let clips = lane.clips.iter().cloned().map(|mut clip| {
+        let mut copies = lanes.iter().map(|l| l.clips.clone()).collect::<Vec<_>>();
+        doc.renew_groups(copies.iter_mut().flatten())?;
+        for (lane, clips) in lanes.iter().zip(copies) {
+            let clips = clips.into_iter().map(|mut clip| {
                 clip.start += at;
                 clip
             });
