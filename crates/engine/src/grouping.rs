@@ -258,6 +258,7 @@ impl Session {
             return Err(format!("unknown group {id}").into());
         }
         self.staged(|doc| {
+            let before = doc.clone();
             doc.detach(coalesce, |doc| {
                 doc.grouping.groups.retain(|g| !ids.contains(&g.id));
                 for props in doc.tracks.iter_mut().map(|t| &mut t.props) {
@@ -268,7 +269,7 @@ impl Session {
                 }
                 Ok(())
             })?;
-            doc.check_tracks()
+            doc.check_less(&before)
         })
     }
     /// Switch a group on or off for editing, for mixing or for both.
