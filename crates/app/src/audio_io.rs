@@ -94,6 +94,8 @@ pub struct Setup {
     pub block: Option<u32>,
     pub defaults: Width,
     pub endpoints: Vec<Endpoint>,
+    /// A scan has finished, so `defaults` and `endpoints` say what there is.
+    pub scanned: bool,
     pub status: String,
     pub pending: Option<thread::JoinHandle<ScanResult>>,
 }
@@ -185,18 +187,23 @@ pub fn enumerate() -> ScanResult {
 impl Setup {
     /// Channels of the selected device, zero until a scan has seen it.
     pub fn channels(&self, input: bool) -> u16 {
+        self.width(input).unwrap_or(0)
+    }
+    /// The same, or None if no scan has seen the device.
+    pub fn width(&self, input: bool) -> Option<u16> {
         let id = if input { &self.input } else { &self.output };
         let width = match id {
-            None => Some(self.defaults),
+            None => self.scanned.then_some(self.defaults),
             Some(id) => {
                 let mut all = self.endpoints.iter();
                 all.find(|e| e.id == *id).map(|e| e.width)
             }
         };
-        width.map_or(0, |w| if input { w.input } else { w.output })
+        width.map(|w| if input { w.input } else { w.output })
     }
     pub fn scan(&mut self) {
-        if self.pending.is_some() {
+        // Listing devices can open them, which no test may do.
+        if self.pending.is_some() || cfg!(test) {
             return;
         }
         match thread::Builder::new()
@@ -220,6 +227,7 @@ impl Setup {
                     self.status = format!("{count} endpoints · {skipped} IDs unavailable");
                     self.endpoints = found.endpoints;
                     self.defaults = found.defaults;
+                    self.scanned = true;
                 }
                 Ok(Err(e)) => self.status = e,
                 Err(_) => self.status = "Device scan failed".into(),
