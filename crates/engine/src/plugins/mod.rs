@@ -604,9 +604,9 @@ impl Slot {
                 count = count.min(feed.quiet(from, count));
             }
             if self.until != u64::MAX {
-                let time = (frame + from as u64).saturating_sub(self.late);
+                let end = self.until.saturating_add(self.late);
                 self.process.ending(Ending {
-                    left: self.until.saturating_sub(time),
+                    left: end.saturating_sub(frame + from as u64),
                     fade: self.ramp,
                 });
             }
