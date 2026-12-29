@@ -900,6 +900,56 @@ fn a_chosen_impulse_file_is_checked() -> Result<()> {
     Ok(())
 }
 #[test]
+fn what_sounds_without_input_stops_at_an_early_end_and_rings_on() -> Result<()> {
+    const END: usize = 24_050;
+    let play = |samples: &[f32], chain: &[Insert], early: bool| -> Result<Vec<Frame>> {
+        let bench = Bench::at(RATE, samples, chain)?;
+        let mut p = bench.doc.prepare(&bench.dir.path().join("mix.json"))?;
+        if early {
+            p.end_at(END as u64);
+        }
+        let mut out = vec![[0.; 2]; 72_000];
+        p.play();
+        out.chunks_mut(333).for_each(|part| p.render(part));
+        Ok(out)
+    };
+    let nothing = vec![0.; 96_000];
+    let unity = play(&[1.; 96_000], &[], false)?[0][0];
+    let verb = with("verb", &[("mix", 50.)]);
+    let tone = with("signal", &[("freq", 750.)]);
+    // A delay ahead of it moves its end as well.
+    for waits in [false, true] {
+        let mut chain = vec![tone.clone(), verb.clone()];
+        if waits {
+            chain.insert(0, with("gate", &[("look_ahead", 1.), ("range", 0.)]));
+        }
+        let late = Bench::at(RATE, &nothing, &chain)?.latency()?;
+        assert_eq!(late > 0, waits);
+        // The same tone from a file, faded over 5 ms.
+        let mut file = play(&nothing, &chain[..chain.len() - 1], false)?;
+        for (n, x) in file.iter_mut().enumerate() {
+            let level = (END + late).saturating_sub(n).min(240) as f32 / 240.;
+            *x = x.map(|x| x / unity * level);
+        }
+        let file = file.iter().map(|x| x[0]).collect::<Vec<_>>();
+        let wanted = play(&file, std::slice::from_ref(&verb), false)?;
+        let got = play(&nothing, &chain, true)?;
+        let same = |(a, b): (&Frame, &Frame)| (a[0] - b[0]).abs() < 1e-5;
+        assert!(std::iter::zip(&got, &wanted).all(same), "{late}");
+        assert!(got[END + 1000..].iter().any(|x| x[0].abs() > 1e-3));
+    }
+    // The hiss of a tape, ahead of a reverb that only passes it on.
+    let chain = [
+        with("tape", &[("noise", -24.)]),
+        with("verb", &[("mix", 0.)]),
+    ];
+    let out = play(&nothing, &chain, true)?;
+    let peak = |part: &[Frame]| part.iter().fold(0f32, |most, x| most.max(x[0].abs()));
+    assert!(peak(&out[..END - 240]) > 0.01);
+    assert!(peak(&out[END + 4800..]) < 1e-6);
+    Ok(())
+}
+#[test]
 fn nothing_starts_after_an_early_end_and_held_notes_are_let_go() -> Result<()> {
     // One note ends in time, one right at the end, one goes on past it, and one
     // starts just behind.
