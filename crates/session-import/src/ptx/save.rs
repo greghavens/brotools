@@ -9,7 +9,10 @@ use super::{
     names,
     tree::{Document, Node},
 };
-use brotools_engine::{Clip, Pan, Result, Session, Track, midi::MidiTrack};
+use brotools_engine::{
+    Clip, Pan, Result, Session, Track,
+    midi::{self, MidiTrack},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a track of ours is in the original document.
@@ -242,9 +245,11 @@ pub(super) fn rewrite(
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
     let tracks = Tracks::of(now);
+    let mut reached = BTreeSet::new();
     if let Ok(Some(mixer)) = &doc.mixer {
-        refused = faders(&mut tree, mixer, homes, clock, before, &tracks)?;
+        (refused, reached) = faders(&mut tree, mixer, homes, clock, before, &tracks)?;
     }
+    refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
     clips::relay(&mut tree, doc, lanes, clock, before, &tracks)?;
     markers::write(&mut tree, clock, before, now);
@@ -257,8 +262,9 @@ fn faders(
     clock: &Clock,
     before: &Session,
     now: &Tracks,
-) -> Result<Vec<Lost>> {
+) -> Result<(Vec<Lost>, BTreeSet<u64>)> {
     let mut refused = Vec::new();
+    let mut reached = BTreeSet::new();
     let mut edits = BTreeMap::new();
     for home in homes {
         let old = find(&before.tracks, home.origin);
@@ -267,13 +273,14 @@ fn faders(
         };
         let strip = mixer.strips.get(home.strip).ok_or("unknown strip")?;
         if let Some(feed) = strip.main.as_ref().filter(|_| a != b) {
+            reached.insert(home.origin);
             let (edit, not) = Main::between(a, b, strip, feed, home.pans, clock);
             refused.extend(not.into_iter().map(|what| Lost::of(b, what)));
             edits.insert(home.strip, (edit, &strip.name));
         }
     }
     if edits.is_empty() {
-        return Ok(refused);
+        return Ok((refused, reached));
     }
     for (n, row) in tree.table(0x2624)?.nodes().enumerate() {
         let Some((edit, name)) = edits.get(&n) else {
@@ -286,7 +293,29 @@ fn faders(
         let feed = body.child(0x260d)?;
         edit.write(feed).map_err(|e| format!("{name}: {e}"))?;
     }
-    Ok(refused)
+    Ok((refused, reached))
+}
+/// Edits of faders and panners that have no strip to go to. They can be too
+/// small to notice in a comparison that allows for rounding.
+fn stranded(before: &Session, now: &Session, reached: &BTreeSet<u64>) -> Vec<Lost> {
+    let mut out = Vec::new();
+    for b in &now.tracks {
+        let place = b.origin.filter(|o| !reached.contains(o));
+        let Some(a) = place.and_then(|o| find(&before.tracks, o)) else {
+            continue;
+        };
+        for (what, same) in [
+            ("fader", a.gain == b.gain),
+            ("volume automation", a.gain_points == b.gain_points),
+            ("pan", (a.pan, a.balance) == (b.pan, b.balance)),
+            ("pan automation", a.pan_points == b.pan_points),
+        ] {
+            if !same {
+                out.push(Lost::of(b, what));
+            }
+        }
+    }
+    out
 }
 
 /// Clips by what they sound like, in the order they play.
@@ -438,19 +467,28 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session
 }
 /// Gives a reopened session the exact values it was written from, where the
 /// original format rounds them.
-pub(super) fn settle(reopened: &mut Session, written: &Session, refused: &[Lost]) {
+pub(super) fn settle(
+    reopened: &mut Session,
+    written: &Session,
+    before: &Session,
+    refused: &[Lost],
+) {
     let tracks = Tracks::of(written);
     for track in &mut reopened.tracks {
         let Some(from) = track.origin.and_then(|o| tracks.get(o)) else {
             continue;
         };
         let stored = track.clone();
-        align(from, track);
+        align(
+            from,
+            track,
+            track.origin.and_then(|o| find(&before.tracks, o)),
+        );
         let not = |what| refused.iter().any(|r| r.meets(&Lost::of(&stored, what)));
-        if not("volume automation") {
+        if not("volume automation") || not("fader") {
             (track.gain, track.gain_points) = (stored.gain, stored.gain_points.clone());
         }
-        if not("pan automation") {
+        if not("pan automation") || not("pan") {
             (track.pan, track.pan_points) = (stored.pan, stored.pan_points.clone());
         }
     }
@@ -466,7 +504,7 @@ pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
 }
 
 /// Edits that a reopened session does not show.
-pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<Lost> {
+pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> Vec<Lost> {
     let mut out = Vec::new();
     if now.sample_rate != reopened.sample_rate {
         out.push("Sample rate".into());
@@ -497,7 +535,8 @@ pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<Lost> {
         };
         left.remove(&twin);
         sorted &= last.replace(twin).is_none_or(|l| l < twin);
-        differences(a, &reopened.tracks[twin], &mut out);
+        let was = a.origin.and_then(|o| find(&before.tracks, o));
+        differences(a, &reopened.tracks[twin], was, &mut out);
     }
     if !sorted {
         out.push("Track order".into());
@@ -515,8 +554,14 @@ pub(super) fn unwritten(now: &Session, reopened: &Session) -> Vec<Lost> {
     }
     out
 }
+/// The title a MIDI track got when it was opened, and what follows it.
+fn titled(midi: &MidiTrack) -> Option<(&[u8], &[midi::Event])> {
+    let (first, rest) = midi.events.split_first()?;
+    let title = first.tick == 0 && first.meta == Some(TITLE);
+    title.then_some((&*first.data, rest))
+}
 /// Gives `b` the values of `a` that the original format cannot tell apart.
-fn align(a: &Track, b: &mut Track) {
+fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     // The original format is coarser than ours. Half a step is no loss.
     if tenths(a.gain).is_some_and(|g| tenths(b.gain) == Some(g)) {
         b.gain = a.gain;
@@ -546,21 +591,24 @@ fn align(a: &Track, b: &mut Track) {
         b.clips.clone_from(&a.clips);
     }
     if let (Some(x), Some(y)) = (&a.midi, &mut b.midi) {
-        // Our notes repeat the name the track had when they were made. The
-        // original has it only once.
-        let events = |m: &MidiTrack| {
-            let events = m.events.iter().filter(|e| e.meta != Some(TITLE));
-            events.cloned().collect::<Vec<_>>()
+        // Our notes start with the name the track had when it was opened. The
+        // original has it only once, so that one follows a new name.
+        let old = was.and_then(|t| titled(t.midi.as_ref()?)).map(|t| t.0);
+        let same = match (titled(x), titled(y)) {
+            (Some((name, x)), Some((_, y))) => {
+                (Some(name) == old || name == a.name.as_bytes()) && x == y
+            }
+            _ => false,
         };
         let set = |m: &MidiTrack| (m.patch, m.format, m.ppq);
-        if x != y && set(x) == set(y) && events(x) == events(y) {
+        if same && set(x) == set(y) {
             y.clone_from(x);
         }
     }
 }
-fn differences(a: &Track, b: &Track, out: &mut Vec<Lost>) {
+fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     let mut b = b.clone();
-    align(a, &mut b);
+    align(a, &mut b, was);
     for (what, same) in [
         ("name", a.name == b.name),
         ("fader", a.gain == b.gain),
