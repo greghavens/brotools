@@ -821,8 +821,15 @@ mod tests {
         };
         assert_eq!((lead(2), lead(10), lead(500)), (2400, 0, 0));
         // Within the plug-in delay, a gap holds up the whole timeline.
-        for (delay, whole) in [(960, true), (959, false)] {
-            let clock = Clock::new(48000, delay, false);
+        // So does one in the count-off.
+        for (delay, counted, whole) in [
+            (960, 0, true),
+            (959, 0, false),
+            (0, 960, true),
+            (0, 959, false),
+        ] {
+            let mut clock = Clock::new(48000, delay, false);
+            (clock.rolls[0], clock.counted) = (counted, counted);
             for n in 0..200 {
                 if n == 2 {
                     clock.missed_output();
