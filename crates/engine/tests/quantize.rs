@@ -180,3 +180,76 @@ fn clips_reach_the_same_lines_at_every_rate() {
         }
     }
 }
+#[test]
+fn a_protected_end_stays_where_it_is() {
+    let mut to = to(8);
+    (to.ends, to.exclude) = (true, Some(10));
+    // Twelve ticks around 240 are left alone, and the start would pass there.
+    assert_eq!(quantized(&[(220, 230, 60)], &to), [(220, 230, 60)]);
+    assert_eq!(quantized(&[(250, 260, 60)], &to), [(250, 260, 60)]);
+    (to.exclude, to.include) = (None, Some(10));
+    assert_eq!(quantized(&[(230, 250, 60)], &to), [(240, 480, 60)]);
+    assert_eq!(
+        quantized(&[(235, 238, 60), (300, 470, 60)], &to)[1],
+        (300, 480, 60)
+    );
+    (to.include, to.ends, to.keep) = (None, false, false);
+    assert_eq!(quantized(&[(200, 230, 60)], &to), [(200, 230, 60)]);
+}
+fn moved(doc: &mut Session, to: &Quantize) -> u64 {
+    doc.quantize_audio(&Clips::from([(0, 0)]), to, 1).unwrap();
+    doc.tracks[0].clips[0].start
+}
+#[test]
+fn audio_needs_no_notes_and_no_whole_ticks() {
+    // Without any clock the grid is that of 120 BPM.
+    for rate in [44_100, 48_000, 96_000, 192_000] {
+        let eighth = u64::from(rate) / 4;
+        for (at, line) in [
+            (eighth / 2 - 1, 0),
+            (eighth / 2 + 1, eighth),
+            (eighth * 5 + 9, eighth * 5),
+        ] {
+            for midi in [true, false] {
+                let mut doc = session(rate, &[at], &[]);
+                if !midi {
+                    doc.tracks.pop();
+                }
+                assert_eq!(moved(&mut doc, &to(8)), line, "{rate} {at}");
+            }
+        }
+    }
+    // Seven in the time of four sixteenths fall between the ticks.
+    let mut to = to(16);
+    to.lines.tuplet = Some((7, 4));
+    let mut doc = session(48_000, &[10_000], &[]);
+    assert_eq!(moved(&mut doc, &to), 10_286);
+}
+#[test]
+fn the_grid_goes_on_ahead_of_the_first_bar() {
+    let quarter = 24_000;
+    for (at, line) in [
+        (71_000, 72_000),
+        (100, 0),
+        (13_000, quarter),
+        (95_999, 96_000),
+    ] {
+        let mut doc = session(48_000, &[at], &[]);
+        doc.move_song_start(
+            96_000,
+            brotools_engine::Along::Bars { samples: false },
+            None,
+        )
+        .unwrap();
+        assert_eq!(moved(&mut doc, &to(4)), line);
+    }
+    let mut doc = session(48_000, &[60_000], &[]);
+    doc.move_song_start(
+        96_000,
+        brotools_engine::Along::Bars { samples: false },
+        None,
+    )
+    .unwrap();
+    doc.set_sync_point(&BTreeSet::from([0]), 60_900).unwrap();
+    assert_eq!(moved(&mut doc, &to(4)), 72_000 - 900);
+}
