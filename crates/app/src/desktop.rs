@@ -701,7 +701,15 @@ impl Studio {
         }
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
-        self.editing.trims = None;
+        // An edit that leaves the clips alone leaves those of the last trim too.
+        let alike = |old: &Session| {
+            let clips = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).collect::<Vec<_>>();
+            let mut pairs = old.tracks.iter().zip(&doc.tracks);
+            clips(old) == clips(&doc) && pairs.all(|(a, b)| a.clips == b.clips)
+        };
+        if self.path != path || !self.doc.as_ref().is_some_and(alike) {
+            self.editing.trims = None;
+        }
         self.commit_pending_mix();
         // Two tracks that differ only in color can have changed places.
         let still = |old: &Session| {
