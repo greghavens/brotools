@@ -8,6 +8,16 @@ struct Rig {
     time: f64,
     dir: tempfile::TempDir,
 }
+impl Studio {
+    /// Preview into the first window, as its button does.
+    pub(in crate::desktop) fn preview_first(&mut self, reverse: bool) -> Result<()> {
+        let mut own = self.suites.open.remove(0);
+        own.job.reverse = reverse;
+        let done = self.begin_audiosuite(&own, true);
+        self.suites.open.insert(0, own);
+        done
+    }
+}
 fn tone(n: usize) -> f32 {
     (n as f32 * 0.05).sin() * 0.25
 }
