@@ -276,7 +276,7 @@ impl Studio {
                 }
                 if ui.button("Peripherals…").clicked() {
                     ui.close();
-                    self.surfaces.open();
+                    self.surfaces.open(ui.ctx());
                 }
                 if ui.button("Preferences…").clicked() {
                     ui.close();
