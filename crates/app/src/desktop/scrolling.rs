@@ -19,6 +19,8 @@ impl Mode {
         (Self::Continuous, "Continuous"),
     ];
 }
+/// What calculating with the scroll bar can be off by, in frames.
+const ROUNDING: f64 = 0.001;
 /// A selected clip and the selected time.
 pub(super) type Chosen = (Option<(usize, usize)>, Option<Range<u64>>);
 /// What the window shows of the session, in frames.
@@ -26,7 +28,7 @@ pub(super) type Chosen = (Option<(usize, usize)>, Option<Range<u64>>);
 pub(super) struct View {
     pub zoom: f32,
     /// Position of the scroll bar, 0 to 1.
-    pub scroll: f32,
+    pub scroll: f64,
     pub visible: f64,
     /// Frames that do not fit into the window.
     pub hidden: f64,
@@ -34,34 +36,30 @@ pub(super) struct View {
     pub chosen: Chosen,
 }
 impl View {
-    fn starting(&self, at: f64) -> f32 {
+    fn starting(&self, at: f64) -> f64 {
         match self.hidden > 0. {
-            true => (at / self.hidden).clamp(0., 1.) as f32,
+            true => (at / self.hidden).clamp(0., 1.),
             false => 0.,
         }
     }
-    fn centered(&self) -> f32 {
+    fn centered(&self) -> f64 {
         self.starting(self.cursor as f64 - self.visible / 2.)
     }
-    /// The first frame in view, and how far off that can be, as the scroll bar
-    /// is too coarse for single frames in a long session.
-    fn start(&self) -> (f64, f64) {
-        let start = self.hidden * f64::from(self.scroll);
-        (start, self.hidden * f64::from(f32::EPSILON))
+    /// The first frame in view.
+    fn start(&self) -> f64 {
+        self.hidden * self.scroll
     }
     /// Whether the cursor is through with this page and there is another.
     fn through(&self) -> bool {
-        let (start, slack) = self.start();
-        let reached = self.cursor as f64 >= start + self.visible - slack;
+        let reached = self.cursor as f64 >= self.start() + self.visible - ROUNDING;
         self.away().is_some() || reached && self.scroll < 1.
     }
     /// Whether the playback cursor lies before or after the window.
     pub fn away(&self) -> Option<Side> {
-        let (start, slack) = self.start();
-        let at = self.cursor as f64;
-        if at < start - slack {
+        let (start, at) = (self.start(), self.cursor as f64);
+        if at < start - ROUNDING {
             Some(Side::Before)
-        } else if at > start + self.visible + slack {
+        } else if at > start + self.visible + ROUNDING {
             Some(Side::After)
         } else {
             None
@@ -82,7 +80,7 @@ pub(super) struct Scrolling {
     /// Playback has ended and the window was not drawn since.
     ended: bool,
     /// Zoom, scroll and selection when the window was last drawn in playback.
-    last: Option<(f32, f32, Chosen)>,
+    last: Option<(f32, f64, Chosen)>,
 }
 impl Scrolling {
     /// Follow the cursor again.
@@ -98,7 +96,7 @@ impl Scrolling {
         }
     }
     /// Where the scroll bar belongs now.
-    pub fn follow(&mut self, view: &View) -> f32 {
+    pub fn follow(&mut self, view: &View) -> f64 {
         if !self.playing {
             let ended = std::mem::take(&mut self.ended);
             let show = ended && self.mode == Mode::After && view.away().is_some();
@@ -140,8 +138,8 @@ mod tests {
             chosen: Default::default(),
         }
     }
-    fn first(scroll: f32) -> f64 {
-        (f64::from(scroll) * 9000.).round()
+    fn first(scroll: f64) -> f64 {
+        (scroll * 9000.).round()
     }
     fn with(mode: Mode) -> Scrolling {
         Scrolling {
@@ -176,6 +174,30 @@ mod tests {
         v.scroll = 0.;
         v.cursor = 1001;
         assert_eq!(v.away(), Some(Side::After));
+    }
+    #[test]
+    fn single_frames_count_in_the_longest_session() {
+        let long = |first: u64, cursor| View {
+            zoom: 65_536.,
+            scroll: first as f64 / (67_108_864. - 1024.),
+            visible: 1024.,
+            hidden: 67_108_864. - 1024.,
+            ..view(cursor)
+        };
+        for first in [0, 1, 40_000_001, 67_100_003] {
+            assert!(!long(first, first + 1023).through());
+            assert!(long(first, first + 1024).through());
+            assert_eq!(long(first, first).away(), None);
+            assert_eq!(long(first, first + 1024).away(), None);
+            assert_eq!(long(first, first + 1025).away(), Some(Side::After));
+            if first > 0 {
+                assert_eq!(long(first, first - 1).away(), Some(Side::Before));
+            }
+            // The next page starts at the cursor itself.
+            let mut v = long(first, first + 1024);
+            v.scroll = with(Mode::Page).follow(&v);
+            assert!((v.start() - v.cursor as f64).abs() < ROUNDING && !v.through());
+        }
     }
     #[test]
     fn the_cursor_stays_in_the_middle() {
@@ -266,7 +288,7 @@ mod tests {
             at.x - 6.,
             super::super::tracks::RULER / 2.,
         ));
-        let start = f64::from(window.studio.scroll) * 48_000. * 0.9;
+        let start = window.studio.scroll * 48_000. * 0.9;
         assert!((start - (40_000. - 2400.)).abs() < 2., "{start}");
         assert_eq!(window.studio.cursor, 40_000);
         assert!(!window.studio.scrolling.held);
