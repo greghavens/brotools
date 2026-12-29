@@ -1142,11 +1142,16 @@ pub(super) fn save(
             lost.push(order);
         }
     }
+    let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost);
+    let mut missing = save::lines(&save::unite(lost, &whole), &undone);
+    let edits = missing.len();
+    missing.extend(why);
     let mut reopened = parted.clone();
     reopened.join_sides();
     Ok(original::Rewritten {
         bytes,
-        missing: save::lines(&save::unite(lost, &whole), &undone),
+        missing,
+        edits,
         strips,
         reopened,
         parted,

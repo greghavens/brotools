@@ -38,6 +38,10 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
     if before.grouping != after.grouping {
         kinds.push("Groups");
     }
+    // Along with something else it only makes room for that.
+    if changed.is_empty() && before.minimum_frames != after.minimum_frames {
+        kinds.push("Session Length");
+    }
     if changed.iter().any(|(a, b)| a.clips != b.clips) {
         kinds.push(clips(&changed));
     }

@@ -101,6 +101,7 @@ impl Studio {
         let events = |t: &brotools_engine::Track| t.midi.as_ref().map(|m| m.events.clone());
         let mut pairs = old.tracks.iter().zip(&new.tracks);
         let apart = !edits::same_tracks(old, new)
+            || old.minimum_frames != new.minimum_frames
             || pairs.any(|(a, b)| a.clips != b.clips || events(a) != events(b));
         let done = self.history.done();
         let step = done.checked_sub(usize::from(!back));

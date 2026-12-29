@@ -57,6 +57,7 @@ pub use sound::Sound;
 mod start;
 pub use start::Along;
 mod stems;
+pub mod stepping;
 mod steps;
 mod stereo;
 mod stretch;

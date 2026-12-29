@@ -168,15 +168,23 @@ fn volumes(points: &[GainPoint], gain: f32) -> Option<Line> {
     Some(out)
 }
 /// All levels moved by the same amount. A ramp to or from silence keeps its
-/// slope, so it gets to the bottom sooner or stops short of it.
+/// slope, so it gets to the bottom sooner or stops short of it. None if a level is
+/// beyond the faders, where nothing tells what it means.
 fn shifted(lane: &Lane, clock: &Clock, by: i32) -> Option<Vec<(Position, i32)>> {
+    if lane
+        .points
+        .iter()
+        .any(|p| !(LOWEST..=HIGHEST).contains(&p.1))
+    {
+        return None;
+    }
     let mut out = Vec::with_capacity(lane.points.len());
     let mut last = None;
     for &(at, v) in &lane.points {
         let to = match v {
             LOWEST => LOWEST,
-            v if v + by > HIGHEST => return None,
-            v => (v + by).max(LOWEST),
+            v if v.saturating_add(by) > HIGHEST => return None,
+            v => v.saturating_add(by).max(LOWEST),
         };
         let from: Option<(Position, i32)> = last.replace((at, v));
         let Some((before, u)) = from.filter(|f| (f.1 == LOWEST) != (v == LOWEST)) else {
@@ -226,6 +234,11 @@ pub(super) fn volume(lane: &Lane, clock: &Clock, before: &Track, now: &Track) ->
         let start = start(lane, clock);
         start.and_then(|at| Some(vec![(at, tenths(now.gain)?)]))
     } else if !same && before.gain_points == now.gain_points && before.gain > 0. {
+        if now.gain == 0. {
+            // No shift leads to silence. The curve can be silent over a lane that moves,
+            // since a jump may hide a level.
+            return Err(Refused);
+        }
         // A fader on top of drawn moves shifts all of them.
         let by = 200. * (f64::from(now.gain) / f64::from(before.gain)).log10();
         shifted(lane, clock, by.round() as i32)

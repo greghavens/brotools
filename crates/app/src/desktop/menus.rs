@@ -178,7 +178,7 @@ impl Studio {
                     let pick = Some(midi_ops::Page::Pick);
                     item(ui, "Select/Split Notes…", "Alt+Y", pick);
                     later(ui, &["Input Quantize…"]);
-                    later(ui, &["Step Input…"]);
+                    item(ui, "Step Input…", "", Some(midi_ops::Page::Step));
                 });
                 later(ui, &["Beat Detective"]);
                 let identify = egui::Button::new("Identify Beat…").shortcut_text("Ctrl+I");
@@ -267,14 +267,20 @@ impl Studio {
                     ui.close();
                     self.setup.open ^= true;
                 }
-                later(ui, &["MIDI"]);
+                ui.menu_button("MIDI", |ui| {
+                    if ui.button("Input Devices…").clicked() {
+                        ui.close();
+                        self.inputs.open(ui.ctx());
+                    }
+                    later(ui, &["Input Filter…", "MIDI Beat Clock…"]);
+                });
                 if ui.button("Click/Countoff…").clicked() {
                     ui.close();
                     self.open_count();
                 }
                 if ui.button("Peripherals…").clicked() {
                     ui.close();
-                    self.surfaces.open();
+                    self.surfaces.open(ui.ctx());
                 }
                 if ui.button("Preferences…").clicked() {
                     ui.close();

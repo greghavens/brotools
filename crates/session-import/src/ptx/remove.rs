@@ -268,12 +268,11 @@ fn midi(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Result
     if stay.first() == Some(&false) || stay.len() != doc.midi_playlists.len() {
         return Err(unknown());
     }
-    let list = c.top(0x1058)?.ok_or_else(unknown)?;
-    cuts.rows(list, &c.list(list, 0x1057)?, stay)?;
-    match c.top(0x2004)? {
-        Some(list) => cuts.rows(list, &c.list(list, 0x2005)?, stay),
-        None => Ok(()),
+    if order::has_inputs(c)? {
+        return Err(unknown());
     }
+    let list = c.top(0x1058)?.ok_or_else(unknown)?;
+    cuts.rows(list, &c.list(list, 0x1057)?, stay)
 }
 /// Each track has a number in a window layout. What it stands for is unknown. In
 /// five real sessions they are those from zero up to the number of tracks, each
@@ -357,6 +356,9 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
     let count = strips.len();
+    if order::has_master(c, doc)? {
+        return Ok(BTreeSet::new());
+    }
     let mut whole = vec![false; count];
     missing.iter().for_each(|&n| whole[n] = true);
     // Lists that only some tracks are in hold no others back.
@@ -520,7 +522,7 @@ pub(super) fn tracks(
     now: &Session,
 ) -> Result<Option<(Vec<u8>, Document, Homes)>> {
     let missing = missing(doc, homes, now).unwrap_or_default();
-    if missing.is_empty() {
+    if missing.is_empty() || order::rows_stay() {
         return Ok(None);
     }
     let c = Container::parse(raw)?;

@@ -1,5 +1,8 @@
 //! Drawn moves that go back into the lanes of the session.
-use super::super::super::{Position, mixer};
+use super::super::super::{
+    Position, mixer,
+    tree::{Document as Tree, Node},
+};
 use super::*;
 use brotools_engine::{GainPoint, PanPoint};
 
@@ -16,6 +19,13 @@ impl Desk {
         let project = dir.path().join("Song.brotools");
         let (now, _) = super::super::super::open(&raw, dir.path(), true, &project).unwrap();
         Self { raw, dir, now }
+    }
+    /// Opens another file instead.
+    fn put(&mut self, tree: &mut Tree) {
+        self.raw = tree.write().unwrap();
+        let project = self.dir.path().join("Song.brotools");
+        let opened = super::super::super::open(&self.raw, self.dir.path(), true, &project);
+        self.now = opened.unwrap().0;
     }
     pub fn track(&mut self, name: &str) -> &mut Track {
         let mut tracks = self.now.tracks.iter_mut();
@@ -381,4 +391,338 @@ fn comparing_goes_up_to_the_last_sample() {
     };
     assert!(lanes::alike_pans(&pans(1.), &pans(1.)));
     assert!(!lanes::alike_pans(&pans(1.), &pans(0.5)));
+}
+
+/// Both volumes of a strip, and the points of its lane.
+fn volumes(raw: &[u8], name: &str) -> (i32, Option<i32>, Vec<i32>) {
+    let feed = feed(raw, name);
+    let points = feed.volumes.points.iter().map(|p| p.1);
+    (feed.volume, feed.own, points.collect())
+}
+#[test]
+fn a_fader_below_a_vca_master_keeps_what_the_master_adds() {
+    let level = |tenths: f32| 10f32.powf(tenths / 200.);
+    let below = |volumes| Feed {
+        volume: -60,
+        vca: -20,
+        volumes,
+        pans: &[0],
+        ..PLAIN_FEED
+    };
+    // At rest the strip shows the volume with the master.
+    let mut desk = Desk::new(&sources(vec![below(&[(0, 0)])], vec![PLAIN_FEED]));
+    assert_eq!(volumes(&desk.raw, "Mono"), (-60, Some(-40), vec![-40]));
+    desk.track("Mono").gain = level(-120.);
+    let (raw, again) = desk.kept();
+    assert_eq!(volumes(&raw, "Mono"), (-120, Some(-100), vec![-100]));
+    near(find(&again, "Mono").gain, level(-120.));
+    // Silence would hide what the master adds, and a later save could not tell.
+    desk.track("Mono").gain = 0.;
+    let (raw, lost) = desk.save();
+    assert_eq!(lost, ["Mono: fader"]);
+    assert!(raw == desk.raw);
+    // The volume without the master would be above the range of the fader.
+    desk.track("Mono").gain = level(110.);
+    let (raw, lost) = desk.save();
+    assert_eq!(lost, ["Mono: fader"]);
+    assert!(raw == desk.raw);
+    // Its lane has no place for a master, so new moves would sound different.
+    desk.track("Mono").gain = level(-60.);
+    desk.track("Mono").gain_points = vec![up(0, 1., false), up(9_000, 0.5, false)].into();
+    let (raw, lost) = desk.save();
+    assert_eq!(lost, ["Mono: volume automation"]);
+    assert!(raw == desk.raw);
+
+    // Moves are shown without the master, and stay so.
+    let moves: &[(u64, i32)] = &[(0, -40), (10_000, -100)];
+    let mut desk = Desk::new(&sources(vec![below(moves)], vec![PLAIN_FEED]));
+    desk.track("Mono").gain *= level(-30.);
+    let (raw, _) = desk.kept();
+    assert_eq!(volumes(&raw, "Mono"), (-90, Some(-70), vec![-70, -130]));
+    // Without them it rests at the level that is heard.
+    desk.track("Mono").gain_points = vec![].into();
+    desk.track("Mono").gain = level(-120.);
+    let (raw, _) = desk.kept();
+    assert_eq!(volumes(&raw, "Mono"), (-120, Some(-100), vec![-100]));
+}
+/// The values of every main output and send below a block.
+fn each_values(node: &mut Node, edit: &dyn Fn(&mut Vec<u8>)) {
+    if node.kind == 0x1029 {
+        edit(node.head(172).unwrap());
+    }
+    node.nodes().for_each(|n| each_values(n, edit));
+}
+#[test]
+fn a_strip_without_a_second_value_keeps_its_controls() {
+    let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    let mut tree = Tree::read(&desk.raw).unwrap();
+    for table in &mut tree.tables {
+        each_values(table, &|values| values.truncate(79));
+    }
+    desk.raw = tree.write().unwrap();
+    let wide = desk.track("Wide");
+    wide.gain = 0.5;
+    wide.mute = true;
+    wide.pan.as_mut().unwrap().left = -0.5;
+    let mono = desk.track("Mono");
+    mono.gain_points = vec![up(0, 1., false), up(9_000, 0.5, false)].into();
+    mono.pan_points = vec![
+        over(0, -1., Some(1.), false),
+        over(900, 0., Some(1.), false),
+    ]
+    .into();
+    let (raw, lost) = desk.save();
+    let told = lost.join("\n");
+    for part in ["Mono: volume automation", "Mono: pan automation", "Wide: "] {
+        assert!(told.contains(part), "{told}");
+    }
+    assert!(raw == desk.raw, "{told}");
+}
+#[test]
+fn both_values_of_a_control_are_written() {
+    let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    let wide = desk.track("Wide");
+    wide.mute = true;
+    wide.gain = 0.5;
+    wide.pan = Some(Pan {
+        left: -0.5,
+        right: Some(0.25),
+        ..wide.pan.unwrap()
+    });
+    // The separate reader compares the two copies.
+    desk.kept();
+}
+#[test]
+fn volumes_that_do_not_fit_together_are_told_apart() {
+    let with = |first: i32, second: i32| {
+        let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+        let mut tree = Tree::read(&desk.raw).unwrap();
+        for table in &mut tree.tables {
+            each_values(table, &|values| {
+                values[1..5].copy_from_slice(&first.to_le_bytes());
+                values[87..91].copy_from_slice(&second.to_le_bytes());
+            });
+        }
+        desk.raw = tree.write().unwrap();
+        desk.track("Mono").gain = 10f32.powf(-0.5);
+        desk
+    };
+    // An earlier version wrote the first volume and the lane, not the second.
+    let desk = with(0, -70);
+    let (raw, lost) = desk.save();
+    assert!(
+        !lost.iter().any(|l| l.starts_with("Mono: fader")),
+        "{lost:?}"
+    );
+    assert_eq!(volumes(&raw, "Mono"), (-100, Some(-100), vec![-100]));
+    // The lane holds neither of them.
+    let desk = with(-30, -70);
+    let (raw, lost) = desk.save();
+    assert!(lost.iter().any(|l| l == "Mono: fader"), "{lost:?}");
+    assert_eq!(volumes(&raw, "Mono"), (-30, Some(-70), vec![0]));
+}
+/// Changes the values of all outputs of one strip.
+fn with_values(desk: &mut Desk, strip: usize, edit: &dyn Fn(&mut Vec<u8>)) {
+    let mut tree = Tree::read(&desk.raw).unwrap();
+    let table = tree.tables.iter_mut().find(|t| t.kind == 0x2624).unwrap();
+    each_values(table.nodes().nth(strip).unwrap(), edit);
+    desk.put(&mut tree);
+}
+fn put_volumes(first: i32, second: i32) -> impl Fn(&mut Vec<u8>) {
+    move |values| {
+        values[1..5].copy_from_slice(&first.to_le_bytes());
+        values[87..91].copy_from_slice(&second.to_le_bytes());
+    }
+}
+#[test]
+fn moves_that_start_silent_do_not_hide_a_master() {
+    let below = Feed {
+        volume: -60,
+        vca: -20,
+        volumes: &[(0, -40), (10_000, -100)],
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![below], vec![PLAIN_FEED]));
+    desk.track("Mono").gain_points =
+        vec![up(0, 0., false), up(5_000, 0., true), up(9_000, 1., false)].into();
+    let (raw, lost) = desk.save();
+    assert_eq!(lost, ["Mono: volume automation"]);
+    assert!(raw == desk.raw);
+}
+#[test]
+fn volumes_that_differ_without_a_lane_are_left_alone() {
+    for (second, gone) in [(0, false), (-60, true)] {
+        let bare = Feed {
+            base: Base::Missing,
+            ..PLAIN_FEED
+        };
+        let mut desk = Desk::new(&sources(vec![bare], vec![PLAIN_FEED]));
+        with_values(&mut desk, 0, &put_volumes(0, second));
+        desk.track("Mono").gain = 0.25;
+        desk.track("Wide").gain = 0.5;
+        let (raw, lost) = desk.save();
+        assert_eq!(lost.contains(&"Mono: fader".to_owned()), gone, "{lost:?}");
+        let old = volumes(&desk.raw, "Mono");
+        let new = (-120, Some(-120), vec![]);
+        assert_eq!(volumes(&raw, "Mono"), if gone { old } else { new });
+        assert_eq!(volumes(&raw, "Wide").0, -60);
+    }
+}
+#[test]
+fn part_of_a_second_copy_stops_no_other_strip() {
+    for size in [79, 90, 91, 131, 171, 172] {
+        let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+        with_values(&mut desk, 0, &|values| values.truncate(size));
+        let old = feed(&desk.raw, "Mono");
+        // All of these are too small to see once they are rounded.
+        let mono = desk.track("Mono");
+        mono.gain = 0.999;
+        mono.pan.as_mut().unwrap().left += 0.001;
+        desk.track("Wide").gain = 0.5;
+        let (raw, lost) = desk.save();
+        let named = ["Mono: fader", "Mono: pan"];
+        let named = if size < 172 { &named[..] } else { &[] };
+        assert_eq!(lost, named, "{size}");
+        assert_eq!(feed(&raw, "Mono").volume, old.volume);
+        assert_eq!(volumes(&raw, "Wide").0, -60);
+        desk.track("Mono").mute = true;
+        let (raw, lost) = desk.save();
+        assert_eq!(lost.contains(&"Mono: mute".to_owned()), size < 172);
+        assert_eq!(feed(&raw, "Mono").mute, size == 172);
+    }
+}
+#[test]
+fn a_pan_beyond_its_range_is_named() {
+    let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    desk.track("Mono").pan.as_mut().unwrap().left = 1.0001;
+    let (raw, lost) = desk.save();
+    assert_eq!(lost, ["Mono: pan"]);
+    assert!(raw == desk.raw);
+}
+#[test]
+fn damaged_volumes_hold_only_the_fader_back() {
+    let moves = [(0, 0), (10_000, -60)];
+    for (first, second) in [
+        (-5, i32::MIN),
+        (i32::MAX, -1),
+        (-5, i32::MAX),
+        (i32::MIN, 1),
+    ] {
+        for (volumes, gain) in [
+            (&[][..], None),
+            (&[], Some(0.5)),
+            (&moves, None),
+            (&moves, Some(0.5)),
+        ] {
+            let mono = Feed {
+                volumes,
+                ..PLAIN_FEED
+            };
+            let mut desk = Desk::new(&sources(vec![mono], vec![PLAIN_FEED]));
+            with_values(&mut desk, 0, &put_volumes(first, second));
+            let mono = desk.track("Mono");
+            mono.mute = true;
+            if let Some(gain) = gain {
+                mono.gain *= gain;
+                mono.gain += 0.01;
+            }
+            let (raw, lost) = desk.save();
+            let named = ["Mono: fader", "Mono: volume automation"];
+            let named = lost.iter().any(|l| named.contains(&l.as_str()));
+            assert_eq!(named, gain.is_some(), "{lost:?}");
+            assert!(feed(&raw, "Mono").mute);
+            let feed = feed(&raw, "Mono");
+            assert_eq!((feed.volume, feed.own), (first, Some(second)));
+        }
+    }
+}
+#[test]
+fn a_silent_strip_below_a_vca_master_does_not_tell_its_share() {
+    let mut blocks = names::with(&[("Hall", 1), ("Mono", 2), ("Wide", 3), ("Keys", 4)]);
+    let one = [&1u32.to_le_bytes()[..], &order::group("Two", &[1, 3])].concat();
+    blocks.push(block(0x202b, 1, &[&one[..], &one, &[0, 0]].concat()));
+    let mut desk = Desk::of(converted(blocks, check::matches));
+    desk.track("Mono").gain = 0.;
+    desk.track("Wide").gain = 0.;
+    let silent = desk.kept().0;
+    let mixed = (-1440, Some(-1440), vec![-1440]);
+    assert_eq!(volumes(&silent, "Mono"), mixed);
+    for master in [false, true] {
+        let mut tree = Tree::read(&silent).unwrap();
+        let list = tree.tables.iter_mut().find(|t| t.kind == 0x202b).unwrap();
+        for two in list.nodes().filter(|_| master) {
+            let bytes = two.head(12).unwrap();
+            let end = bytes.len() - 2;
+            assert_eq!(bytes[end..], [0xff; 2]);
+            bytes[end..].copy_from_slice(&0u16.to_le_bytes());
+        }
+        desk.put(&mut tree);
+        desk.track("Mono").gain = 0.5;
+        desk.track("Wide").gain = 0.5;
+        let (raw, lost) = desk.save();
+        let named = ["Mono: fader"];
+        assert_eq!(lost, if master { &named[..] } else { &[] });
+        assert_eq!(feed(&raw, "Mono").volume, if master { -1440 } else { -60 });
+        assert_eq!(volumes(&raw, "Wide"), (-60, Some(-60), vec![-60]));
+    }
+}
+#[test]
+fn damaged_lane_levels_hold_only_the_fader_back() {
+    for (moves, sound) in [
+        ([(0, i32::MIN), (10_000, -1440)], false),
+        ([(0, -1440), (10_000, i32::MIN)], false),
+        ([(0, i32::MIN), (10_000, -60)], false),
+        ([(0, -60), (10_000, i32::MIN)], false),
+        ([(0, i32::MAX), (10_000, -1440)], false),
+        ([(0, -1441), (10_000, -60)], false),
+        ([(0, -60), (10_000, 121)], false),
+        ([(0, -1440), (10_000, -60)], true),
+    ] {
+        for gain in [0., 0.25, 0.5] {
+            let mono = Feed {
+                volume: -60,
+                volumes: &moves,
+                ..PLAIN_FEED
+            };
+            let mut desk = Desk::new(&sources(vec![mono], vec![PLAIN_FEED]));
+            let old = volumes(&desk.raw, "Mono");
+            assert_eq!(old.2, moves.map(|m| m.1), "the lane is not wide");
+            let mono = desk.track("Mono");
+            mono.mute = true;
+            mono.gain *= gain;
+            let (raw, lost) = desk.save();
+            assert!(feed(&raw, "Mono").mute);
+            if !sound {
+                let named = ["Mono: fader", "Mono: volume automation"];
+                let named = lost.iter().any(|l| named.contains(&l.as_str()));
+                assert!(named, "{moves:?} {gain}: {lost:?}");
+                assert_eq!(volumes(&raw, "Mono"), old);
+            }
+        }
+    }
+}
+#[test]
+fn a_level_hidden_by_a_jump_holds_only_the_fader_back() {
+    for moves in [
+        [(0, -1440), (1, 0), (1, -1440)],
+        [(0, -1440), (1, 120), (1, -1440)],
+    ] {
+        let mono = Feed {
+            volume: -60,
+            volumes: &moves,
+            ..PLAIN_FEED
+        };
+        let mut desk = Desk::new(&sources(vec![mono], vec![PLAIN_FEED]));
+        let old = volumes(&desk.raw, "Mono");
+        let mono = desk.track("Mono");
+        assert!(mono.gain > 0. && !mono.gain_points.is_empty());
+        assert!(mono.gain_points.iter().all(|p| p.gain == 0.));
+        mono.mute = true;
+        mono.gain = 0.;
+        let (raw, lost) = desk.save();
+        assert!(feed(&raw, "Mono").mute);
+        let named = ["Mono: fader", "Mono: volume automation"];
+        assert!(lost.iter().any(|l| named.contains(&l.as_str())), "{lost:?}");
+        assert_eq!(volumes(&raw, "Mono"), old);
+    }
 }

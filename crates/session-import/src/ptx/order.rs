@@ -345,22 +345,19 @@ fn own_rows(mixer: &Mixer, order: &[usize], kind: Kind) -> Vec<usize> {
 fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) -> Result<()> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
-    for (kind, table, row, list) in [
-        (Kind::Audio, 0x1015, 0x1014, true),
-        (Kind::Instrument, 0x1058, 0x1057, true),
-        (Kind::Instrument, 0x2004, 0x2005, false),
+    let instruments = own_rows(mixer, order, Kind::Instrument);
+    if !instruments.is_sorted() && has_inputs(c)? {
+        return Err(unknown());
+    }
+    for (kind, table, row) in [
+        (Kind::Audio, 0x1015, 0x1014),
+        (Kind::Instrument, 0x1058, 0x1057),
     ] {
         let order = own_rows(mixer, order, kind);
         if order.is_sorted() {
             continue;
         }
-        let Some(table) = c.top(table)? else {
-            // Only the last one is not in every session.
-            match list {
-                true => return Err(unknown()),
-                false => continue,
-            }
-        };
+        let table = c.top(table)?.ok_or_else(unknown)?;
         let rows = c.list(table, row)?;
         let count = match kind {
             Kind::Audio => doc.tracks.len(),
@@ -369,7 +366,7 @@ fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) ->
         if rows.len() != count {
             return Err(unknown());
         }
-        out.shuffle(&rows, &order, list)?;
+        out.shuffle(&rows, &order, true)?;
     }
     Ok(())
 }
@@ -425,6 +422,39 @@ pub(super) struct Group {
     pub tracks: Vec<usize>,
     /// Where the first of them is, right behind their number.
     pub start: usize,
+    /// It has a VCA master, given by the row of that track.
+    pub master: bool,
+}
+/// Whether a VCA master is in the mixer or in charge of a group. Groups name it by
+/// its row, which nothing writes yet, so no track can move or go next to it.
+pub(super) fn has_master(c: &Container, doc: &Document) -> Result<bool> {
+    let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+    let strips = &mixer.ok_or_else(unknown)?.strips;
+    // Groups that cannot be read do not hide it.
+    if strips.iter().any(|s| s.kind == Kind::Vca) {
+        return Ok(true);
+    }
+    let groups = group_tracks(c, strips.len())?;
+    Ok(groups.iter().any(|g| g.master))
+}
+/// Whether a strip can have the share of a VCA master in its volume. That goes by the
+/// groups, and any strip can if they cannot be read.
+pub(super) fn below_master(raw: &[u8], doc: &Document) -> impl Fn(usize) -> bool {
+    let read = || {
+        let c = Container::parse(raw)?;
+        let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+        group_tracks(&c, mixer.ok_or_else(unknown)?.strips.len())
+    };
+    let groups = read().ok();
+    move |strip| match &groups {
+        Some(all) => all.iter().any(|g| g.master && g.tracks.contains(&strip)),
+        None => true,
+    }
+}
+/// Whether instruments are linked to MIDI inputs. Their strips say which row of this
+/// list is theirs, in any order, and nothing writes that yet. So they stay in place.
+pub(super) fn has_inputs(c: &Container) -> Result<bool> {
+    Ok(c.top(0x2004)?.is_some_and(|list| !list.children.is_empty()))
 }
 pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
     let Some(list) = c.top(0x202b)? else {
@@ -447,7 +477,22 @@ pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
         if !tracks.is_sorted_by(|a, b| a < b) || tracks.last().is_some_and(|n| *n >= count) {
             return Err(unknown());
         }
-        out.push(Group { tracks, start });
+        // Behind the tracks are ten bytes, the row of the master or none, and a block.
+        r.skip(10)?;
+        let master = r.u16()? != u16::MAX;
+        let last = match group.children.as_slice() {
+            [last] if last.kind == 0x258e && last.body.end == group.body.end => last,
+            _ => return Err(unknown()),
+        };
+        // The kind and the size of that block are nine bytes.
+        if group.body.end - r.rest().len() + 9 != last.body.start {
+            return Err(unknown());
+        }
+        out.push(Group {
+            tracks,
+            start,
+            master,
+        });
     }
     Ok(out)
 }
@@ -522,6 +567,17 @@ fn put_folders(
     Ok(())
 }
 
+/// Blocks all over a file can name tracks by their rows. Some of them came to
+/// light only after saves had left them as they were, and the search for others is
+/// not finished. So no row moves or goes in a build, and all that writes such a
+/// change is behind this. Tests can lift it.
+pub(super) fn rows_stay() -> bool {
+    #[cfg(test)]
+    return super::tests::rows_stay();
+    #[cfg(not(test))]
+    true
+}
+
 /// The document with its tracks in this order. None if they are, and an error if
 /// they cannot be put there.
 pub(super) fn arrange(
@@ -544,6 +600,12 @@ pub(super) fn arrange(
     let order = wanted(mixer, &folders, homes, wish).ok_or_else(unknown)?;
     if order.is_sorted() {
         return Ok(None);
+    }
+    if rows_stay() {
+        return Err(unknown());
+    }
+    if has_master(&c, doc)? {
+        return Err(unknown());
     }
     let numbers = Numbers::read(&c, doc)?;
     let mut out = Moves {
