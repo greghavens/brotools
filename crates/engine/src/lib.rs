@@ -1,6 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
 mod aiff;
-pub use aiff::{AiffFormat, ending as audio_ending};
+pub use aiff::{AiffFormat, name_copy as name_audio_copy};
 mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;
@@ -645,11 +645,10 @@ fn decode_staging(
         verify(assets::drain(&file, path, &mut bytes)?)?;
         return samples(wav::stream(std::io::Cursor::new(bytes))?, hz);
     }
-    // A large one is read from the open file, and has to be the same after.
-    verify(assets::drain(&file, path, std::io::sink())?)?;
-    let decoded = samples(wav::stream(file.try_clone()?)?, hz)?;
-    verify(assets::drain(&file, path, std::io::sink())?)?;
-    Ok(decoded)
+    // A large one is read from the open file, each block verified again.
+    let (hash, verified) = assets::Verified::new(file, path)?;
+    verify(hash)?;
+    samples(wav::stream(verified)?, hz)
 }
 fn samples<R: std::io::Read>(mut r: hound::WavReader<R>, hz: u32) -> Result<(Vec<Frame>, bool)> {
     let s = r.spec();
@@ -1329,6 +1328,28 @@ mod tests {
         let read = decode_staging(&path, 48_000, Some(&hash), 0)?;
         assert_eq!((read.0.len(), read.1), (4500, true));
         assert!(read == staged);
+        // Longer than a block, and changed once it was verified.
+        let long = dir.path().join("Blocks.wav");
+        let mut wav = WavTake::new(File::create_new(&long)?, 1, 48_000)?;
+        (0..700_000).try_for_each(|n| wav.write_sample((n % 89) as f32 / 89.))?;
+        wav.finalize()?;
+        drop(wav);
+        let original = std::fs::read(&long)?;
+        for at in [None, Some(1000), Some(2_000_000), Some(original.len() - 1)] {
+            std::fs::write(&long, &original)?;
+            let (hash, verified) = assets::Verified::new(File::open(&long)?, &long)?;
+            assert_eq!(hash, file_sha256(&long)?);
+            if let Some(at) = at {
+                let mut changed = original.clone();
+                changed[at] ^= 1;
+                std::fs::write(&long, changed)?;
+            }
+            let read = wav::stream(verified).and_then(|r| samples(r, 48_000));
+            assert_eq!(read.is_ok(), at.is_none(), "{at:?}");
+            if let Ok((frames, _)) = read {
+                assert!(frames == decode(&long, 48_000, Some(&hash))?.0);
+            }
+        }
         // Another sample is another file, held or not.
         let mut bytes = std::fs::read(&path)?;
         *bytes.last_mut().unwrap() ^= 1;
