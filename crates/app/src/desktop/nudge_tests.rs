@@ -321,6 +321,14 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     score = brotools_engine::midi::Score::compile(&doc)?;
     bars = Bars::new(&doc, &score);
     assert_eq!(quarter.from(0, true, &bars), Some(85_444));
+    // One that ends half a sample on is rounded like the notes are.
+    let mut own = song(0);
+    own.events = vec![tempo(0, 500_000), tempo(10, 800_000)];
+    doc.song = Some(Box::new(own));
+    score = brotools_engine::midi::Score::compile(&doc)?;
+    bars = Bars::new(&doc, &score);
+    assert_eq!(quarter.from(0, true, &bars), Some(29_768));
+    assert_eq!(score.frame_at_tick(24)?, 29_768);
     Ok(())
 }
 /// The same range chosen again is a new selection.
@@ -341,6 +349,14 @@ fn a_range_that_moved_away_and_back_trims_all_in_it() -> Result<()> {
     minus(&mut w, Modifiers::ALT);
     plus(&mut w, Modifiers::SHIFT);
     minus(&mut w, Modifiers::SHIFT);
+    // It would take in the second clip now. So does a range drawn with the
+    // mouse, though it ends up as the same.
+    assert!(w.studio.editing.trims.is_none());
+    w.studio.editing.trims = Some((w.studio.span.clone().unwrap(), vec![]));
+    w.studio.drag = Some(tools::Drag::Select);
+    w.studio.follow_selection();
+    w.studio.drag = None;
+    assert!(w.studio.editing.trims.is_none());
     minus(&mut w, Modifiers::ALT);
     let clips = w.clips(0);
     assert!(clips.contains(&(8_500, 4_000, 2_200)), "{clips:?}");
