@@ -526,7 +526,9 @@ impl Studio {
     pub(super) fn start_audition(&mut self, player: Player) -> Result<Playback> {
         if let Some(play) = &self.playback {
             self.cursor = play.ctrl.cursor();
-            self.end_playback(if self.paused { "Paused" } else { "Stopped" });
+            let paused = self.paused;
+            self.end_playback(if paused { "Paused" } else { "Stopped" });
+            self.aside = paused;
         }
         self.start(player, None)
     }
