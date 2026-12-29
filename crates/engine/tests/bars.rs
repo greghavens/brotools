@@ -415,7 +415,7 @@ fn time_goes_in_and_comes_out_again() -> Result<()> {
             doc.tracks[0]
                 .clips
                 .iter()
-                .all(|c| c.end() <= 8 * beat || c.start >= 24 * beat)
+                .all(|c| c.start + c.frames <= 8 * beat || c.start >= 24 * beat)
         );
         doc.cut_time(at(3, 1), at(7, 1), ALL)?;
         assert_eq!(notes(&doc), notes(&was));
