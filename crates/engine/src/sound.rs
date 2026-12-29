@@ -11,7 +11,7 @@ struct Measure {
     /// Lowest and highest value.
     peaks: [Frame; 2],
     /// The sum of the squares.
-    squares: [f32; 2],
+    squares: [f64; 2],
 }
 impl Measure {
     fn of(audio: &[Frame]) -> Self {
@@ -20,7 +20,7 @@ impl Measure {
             for (c, x) in f.iter().enumerate() {
                 let [lo, hi] = out.peaks[c];
                 out.peaks[c] = [lo.min(*x), hi.max(*x)];
-                out.squares[c] += x * x;
+                out.squares[c] += f64::from(*x) * f64::from(*x);
             }
         }
         out
@@ -118,11 +118,12 @@ impl Sound {
     /// The root mean square between two frames of the clip.
     pub fn power(&self, frames: Range<usize>) -> f32 {
         let (all, count) = self.measure(frames);
-        let count = count.max(1) as f32;
-        match self.side {
-            Some(n) => (all.squares[n] / count).sqrt(),
-            None => (all.squares.iter().sum::<f32>() / count / 2.).sqrt(),
-        }
+        let count = count.max(1) as f64;
+        let mean = match self.side {
+            Some(n) => all.squares[n] / count,
+            None => all.squares.iter().sum::<f64>() / count / 2.,
+        };
+        mean.sqrt() as f32
     }
 }
 
@@ -182,14 +183,20 @@ mod tests {
         let mut audio = vec![[1.; 2]; 1 << 20];
         audio.extend([[quiet; 2]; 64]);
         let summary = Arc::new(Summary::new(&audio));
+        let audio_len = audio.len();
         let clip = serde_json::json!({"media": "a.wav", "start": 0, "offset": 0,
-            "frames": audio.len(), "gain": 1.});
+            "frames": audio_len, "gain": 1.});
         let clip = serde_json::from_value::<Clip>(clip).unwrap();
         let sound = Sound::new(&Arc::new(audio), &summary, &clip, None).unwrap();
         for part in [1 << 20..(1 << 20) + 64, (1 << 20) + 32..(1 << 20) + 64] {
             assert_eq!(sound.power(part), quiet);
         }
         assert_eq!(sound.power(0..1 << 20), 1.);
+        // Far above full scale, as float files allow.
+        let huge = Arc::new(vec![[2_f32.powi(62); 2]; audio_len]);
+        let summary = Arc::new(Summary::new(&huge));
+        let sound = Sound::new(&huge, &summary, &clip, Some(0)).unwrap();
+        assert_eq!(sound.power(0..4_096), 2_f32.powi(62));
     }
     #[test]
     fn a_clip_must_lie_in_its_recording() {
