@@ -274,13 +274,13 @@ impl Session {
 
     /// Remove pressure, controllers, programs and bends in a range.
     /// Notes, tempo and everything that is not for a channel stay.
-    pub fn clear_controllers(&mut self, track: usize, range: Range<u64>) -> Result<()> {
+    pub fn clear_events(&mut self, track: usize, range: Range<u64>) -> Result<()> {
         let own = |e: &Event| range.contains(&e.tick) && (0xa0..0xf0).contains(&e.status);
         self.replace_events(track, own, |_| ())
     }
 
-    /// Pressure, controllers, programs and bends in a range, for `add_controllers`.
-    pub fn copy_controllers(&self, track: usize, range: Range<u64>) -> Vec<Event> {
+    /// Pressure, controllers, programs and bends in a range, for `add_events`.
+    pub fn copy_events(&self, track: usize, range: Range<u64>) -> Vec<Event> {
         let midi = self.tracks.get(track).and_then(|t| t.midi.as_ref());
         let events = midi.map_or(&[][..], |m| &m.events[..]).iter();
         let own = |e: &&Event| range.contains(&e.tick) && (0xa0..0xf0).contains(&e.status);
@@ -289,7 +289,7 @@ impl Session {
 
     /// Add events copied from a range, sorted by tick. Each goes ahead of the
     /// notes at the same moment.
-    pub fn add_controllers(&mut self, track: usize, added: Vec<Event>) -> Result<()> {
+    pub fn add_events(&mut self, track: usize, added: Vec<Event>) -> Result<()> {
         if !added.is_sorted_by_key(|e| e.tick)
             || added.iter().any(|e| !(0xa0..0xf0).contains(&e.status))
         {
@@ -528,7 +528,7 @@ mod tests {
         let events = midi(&doc).events;
         let at = |status: u8| events.iter().position(|e| e.status == status);
         assert!(at(0xe0) < at(0x90));
-        doc.clear_controllers(0, 100..901).unwrap();
+        doc.clear_events(0, 100..901).unwrap();
         assert_eq!(midi(&doc).controllers(), [(wheel, 0)]);
         assert_eq!(read(&doc), [(60, 100, 100)]);
     }
