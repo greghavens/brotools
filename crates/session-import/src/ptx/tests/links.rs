@@ -298,3 +298,38 @@ fn only_a_master_has_a_track_for_its_inserts() {
     assert!(right.contains_key(rack));
     assert_eq!(known[rack], right[rack]);
 }
+
+#[test]
+fn audio_without_channels_is_not_taken_for_midi() {
+    let raw = document(&sample(), 0xc5);
+    let song = Song::new(&raw);
+    let decode = |audio: &[&str], midi: &[&str]| {
+        let mut doc = Document::decode(&raw).unwrap();
+        assert!(!matches!(doc.mixer, Ok(Some(_))));
+        doc.tracks = vec![];
+        for name in audio {
+            let mut row = Document::decode(&raw).unwrap().tracks.remove(0);
+            (row.name, row.channels) = ((*name).into(), vec![]);
+            doc.tracks.push(row);
+        }
+        doc.midi_playlists = vec![];
+        for name in midi {
+            let mut list = Document::decode(&raw).unwrap().midi_playlists.remove(0);
+            list.name = (*name).into();
+            doc.midi_playlists.push(list);
+        }
+        doc
+    };
+    let session = sides(&song, &raw);
+    let first = |a: &Document, b: &Document| {
+        let mut one = session.clone();
+        one.tracks.truncate(1);
+        one.tracks[0].origin = Some(2);
+        Links::between(a, b).carry(&mut one);
+        one.tracks[0].origin
+    };
+    // The first MIDI track is B in one file and A in the other.
+    let (a, b) = (decode(&["A"], &["B"]), decode(&[], &["A", "B"]));
+    assert_eq!(first(&a, &b), Some(2 | STRAY));
+    assert_eq!(first(&a, &decode(&["A"], &["B"])), Some(2));
+}
