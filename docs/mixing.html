@@ -98,6 +98,17 @@
 <p>Unfreeze a track to edit its clips or notes. The tempo stays as it is while any track is frozen.</p>
 <p><strong>Track → Commit</strong> or <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> puts the sound of the selected tracks on new audio tracks. Choose whether volume and pan are rendered too, and what happens to the source tracks.</p>
 <p><strong>Track → Bounce</strong> or <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> writes each selected track to a WAV file of its own.</p>
+<h2 id="audiosuite">Print a plug-in with AudioSuite</h2>
+<p>AudioSuite processes the audio you select and writes the result to new files. Select clips or a time range, choose a plug-in from the <strong>AudioSuite</strong> menu, set it up and click <strong>Render</strong>. The new clips take the place of the old ones as one undo step, and your recordings stay as they were.</p>
+<ul>
+  <li><strong>Preview</strong> loops the first selected track so you can turn the controls while you listen. Two mono tracks that are processed as a pair play together, and <strong>Mono mode</strong> plays the left side of a stereo track. With <strong>create individual files</strong> and <strong>clip by clip</strong> you hear its first clip. <strong>Bypass</strong> lets you hear the original for comparison.</li>
+  <li><strong>Create individual files</strong> keeps the clips apart. <strong>Create continuous file</strong> joins each track into one unbroken clip.</li>
+  <li><strong>Clip by clip</strong> starts the plug-in afresh for every clip. <strong>Entire selection</strong> runs it once across all of them, and mixes clips that overlap. Individual files then never overlap: a clip that overlaps the one before it gets a file only for the part beyond it, and a clip that lies wholly inside another gets none of its own. Gaps between clips stay unless a plug-in tail runs into them.</li>
+  <li><strong>Mono mode</strong> processes left and right on their own. <strong>Multi-input mode</strong> processes them together.</li>
+  <li><strong>Whole file</strong>, or a handle length in seconds, processes audio beyond the clip edges, so you can still trim the new clip outward. <strong>Whole file</strong> goes with individual files, clip by clip. Individual files made from the entire selection have no handles.</li>
+  <li><strong>Reverse</strong> gives reverbs and delays a tail that swells into the sound. After a change to the controls, click <strong>Preview</strong> again to hear it.</li>
+</ul>
+<p>The window stays open for the next selection. Click its red <strong>T</strong> off to open the next plug-in in a window of its own.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
 <p>Click <strong>Automate</strong> below a track fader. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
 <figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="692" alt="The automation window with a volume curve drawn over a lead vocal." loading="lazy"></figure>
@@ -123,6 +134,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#fit-more-strips">Fit more strips</a>
       <a href="#route-a-mix">Route a mix</a>
       <a href="#freeze-commit-and-bounce">Freeze, commit and bounce</a>
+      <a href="#audiosuite">AudioSuite</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>
       <a href="#deliver-mixes-and-stems">Deliver mixes and stems</a>
     </nav>
