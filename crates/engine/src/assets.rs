@@ -38,6 +38,95 @@ pub(super) fn drain(mut file: &File, path: &Path, mut to: impl Write) -> Result<
     }
     Ok(hex(&hash.finalize()))
 }
+/// How much of a file is verified at once.
+const BLOCK: usize = 1 << 20;
+/// Hashes every block of what is written to it.
+#[derive(Default)]
+struct Blocks {
+    done: Vec<[u8; 32]>,
+    hash: Sha256,
+    filled: usize,
+}
+impl Write for Blocks {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(BLOCK - self.filled);
+        self.hash.update(&bytes[..n]);
+        self.filled += n;
+        if self.filled == BLOCK {
+            self.flush()?;
+        }
+        Ok(n)
+    }
+    /// Ends the block, which only the last one needs from outside.
+    fn flush(&mut self) -> io::Result<()> {
+        if self.filled > 0 {
+            self.done.push(self.hash.finalize_reset().into());
+            self.filled = 0;
+        }
+        Ok(())
+    }
+}
+/// A file too large to hold. Every block read is the one that was hashed.
+pub(super) struct Verified {
+    file: File,
+    len: u64,
+    blocks: Vec<[u8; 32]>,
+    held: Vec<u8>,
+    block: Option<usize>,
+    at: u64,
+}
+impl Verified {
+    /// The identity of the file, and its contents.
+    pub fn new(file: File, path: &Path) -> Result<(String, Self)> {
+        let mut blocks = Blocks::default();
+        let hash = drain(&file, path, &mut blocks)?;
+        blocks.flush()?;
+        let verified = Self {
+            len: file.metadata()?.len(),
+            file,
+            blocks: blocks.done,
+            held: Vec::new(),
+            block: None,
+            at: 0,
+        };
+        Ok((hash, verified))
+    }
+}
+impl Read for Verified {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let block = (self.at / BLOCK as u64) as usize;
+        let Some(expected) = self.blocks.get(block) else {
+            return Ok(0);
+        };
+        if self.block != Some(block) {
+            self.block = None;
+            self.held.clear();
+            let start = (block * BLOCK) as u64;
+            self.file.seek(io::SeekFrom::Start(start))?;
+            let mut rest = (&mut self.file).take(BLOCK as u64);
+            rest.read_to_end(&mut self.held)?;
+            if Sha256::digest(&self.held)[..] != expected[..] {
+                return Err(io::Error::other("recording changed during read"));
+            }
+            self.block = Some(block);
+        }
+        let from = (self.at % BLOCK as u64) as usize;
+        let n = (&self.held[from.min(self.held.len())..]).read(out)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+impl Seek for Verified {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            io::SeekFrom::Start(n) => Some(n),
+            io::SeekFrom::End(n) => self.len.checked_add_signed(n),
+            io::SeekFrom::Current(n) => self.at.checked_add_signed(n),
+        };
+        self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
 fn hex(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -256,15 +345,16 @@ impl Session {
             let target = if let Some(existing) = unique.get(&hash) {
                 existing.clone()
             } else {
-                let ending = super::aiff::ending(&file)?;
-                let target = PathBuf::from(format!("Audio/{:06}.{ending}", unique.len() + 1));
-                let mut out = File::create_new(root.join(&target))?;
+                let copy = PathBuf::from(format!("Audio/{:06}.copy", unique.len() + 1));
+                let mut out = File::create_new(root.join(&copy))?;
                 if transfer(&file, &mut out)? != hash {
                     return Err(
                         format!("source changed during collection: {}", file.display()).into(),
                     );
                 }
                 out.sync_all()?;
+                drop(out);
+                let target = super::aiff::name_copy(root, &copy)?;
                 unique.insert(hash.clone(), target.clone());
                 target
             };
