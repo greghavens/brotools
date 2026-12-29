@@ -630,6 +630,7 @@ impl Studio {
             }
             Act::Select(id) => {
                 let all = doc.group_members(id);
+                self.picked();
                 self.choose(all);
             }
             Act::Hide(id, on) => {
