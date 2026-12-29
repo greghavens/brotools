@@ -1541,6 +1541,7 @@ impl Studio {
     pub(super) fn mark(&mut self, span: tools::Span) -> Result<()> {
         self.selection = None;
         self.editing.trims = None;
+        self.zooming.toggle.forget_span();
         let first = *span.tracks().start();
         self.paste_target = Some(first);
         self.board.pick(first);
@@ -1560,7 +1561,9 @@ impl Studio {
             && span.range().is_empty()
         {
             let at = self.cursor..self.cursor;
-            self.span = Some(tools::Span::over(span.tracks(), &at));
+            let to = tools::Span::over(span.tracks(), &at);
+            self.zooming.toggle.carry_point(span, &to);
+            self.span = Some(to);
         }
     }
     /// Copy the selection behind itself and select both.
