@@ -175,21 +175,70 @@ fn an_armed_button_never_looks_like_the_others() -> Result<()> {
         // All of a second, four frames of it.
         for _ in 0..4 {
             let out = w.frame(Modifiers::NONE, vec![]);
-            let face = |at: Pos2| {
-                let small = |r: Rect| r.contains(at) && r.width() < 30.;
-                let mut fills = out.shapes.iter().filter_map(|s| match &s.shape {
-                    Shape::Rect(r) if small(r.rect) && r.fill.a() > 0 => Some(r.fill),
-                    _ => None,
-                });
-                fills.next_back().expect("a face").to_array()
-            };
-            let [kick, snare, keys] = places.map(face);
+            let [kick, snare, keys] = places.map(|at| face(&out, at));
             assert!(kick == keys && kick != snare && snare == FACE.to_array());
             faces.insert(kick);
         }
         assert_eq!(faces.len(), 2, "it flashes");
     }
     Ok(())
+}
+#[test]
+fn track_punch_has_its_own_lights_and_menu() -> Result<()> {
+    for view in BOTH {
+        let mut w = Window::new(view)?;
+        w.key(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::T);
+        assert!(w.studio.tape.mode == live::Mode::Track);
+        // The menu makes a track ready without arming it.
+        let at = w.find("Record Enable", 0);
+        w.frame(Modifiers::NONE, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            let button = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            w.frame(Modifiers::NONE, vec![button]);
+        }
+        w.words();
+        let words = w.words();
+        let item = words.iter().find(|w| w.0 == "TrackPunch Enable");
+        let item = item.expect("the menu").1;
+        w.click(item, Modifiers::NONE);
+        assert!(w.armed().is_empty());
+        assert_eq!(w.studio.arm.punchable(), [0].into());
+        w.press("Record Enable", 1, Modifiers::NONE);
+        assert_eq!(
+            (w.armed(), w.studio.arm.punchable()),
+            (vec![1], [0, 1].into())
+        );
+        let places = [0, 1, 2].map(|i| w.find("Record Enable", i));
+        w.click(pos2(1390., 890.), Modifiers::NONE);
+        let mut faces = BTreeSet::new();
+        for _ in 0..4 {
+            let out = w.frame(Modifiers::NONE, vec![]);
+            let [kick, snare, keys] = places.map(|at| face(&out, at));
+            assert_eq!((kick, keys), (toolbar::BLUE.to_array(), FACE.to_array()));
+            faces.insert(snare);
+        }
+        assert_eq!(faces, [toolbar::BLUE, RED].map(|c| c.to_array()).into());
+        // A safe track is neither.
+        w.press("Record Enable", 0, SAFE);
+        assert_eq!(w.studio.arm.punchable(), [1].into());
+        w.key(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::T);
+        assert!(w.studio.tape.mode == live::Mode::Normal);
+    }
+    Ok(())
+}
+/// The colour of the button there.
+fn face(out: &egui::FullOutput, at: Pos2) -> [u8; 4] {
+    let small = |r: Rect| r.contains(at) && r.width() < 30.;
+    let mut fills = out.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Rect(r) if small(r.rect) && r.fill.a() > 0 => Some(r.fill),
+        _ => None,
+    });
+    fills.next_back().expect("a face").to_array()
 }
 #[test]
 fn a_safe_track_cannot_be_armed() -> Result<()> {
