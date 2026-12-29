@@ -212,12 +212,13 @@ fn edits_made_meanwhile_are_not_lost() {
     rig.wait();
     assert_eq!(rig.studio.doc.as_ref().unwrap().tracks[0].gain, 0.25);
     assert_eq!(rig.studio.history.done(), 1);
+    // Counted ahead of the render, which may write its file at once.
+    let files = rig.files();
     let own = rig.studio.suites.open.remove(0);
     rig.studio.selection = Some((0, 0));
     rig.studio.begin_audiosuite(&own, false).unwrap();
     rig.studio.suites.open.push(own);
     rig.studio.doc.as_mut().unwrap().tracks[0].clips.pop();
-    let files = rig.files();
     rig.wait();
     assert!(
         rig.studio.status.contains("changed"),
