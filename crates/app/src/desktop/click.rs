@@ -56,9 +56,13 @@ impl Click {
     pub fn heard<'a>(&self, insert: &'a Insert) -> Cow<'a, Insert> {
         quiet(insert, !self.sounds())
     }
-    /// The same in the count-off.
+    /// The same in the count-off, where nothing else makes a sound.
     pub fn counted<'a>(&self, insert: &'a Insert) -> Cow<'a, Insert> {
-        quiet(insert, !self.counts())
+        let mut insert = quiet(insert, !self.counts());
+        if insert.plugin == "signal" {
+            live::still(insert.to_mut());
+        }
+        insert
     }
     /// The session with its clicks as they are to be heard.
     pub fn apply<'a>(&self, doc: &'a Session) -> Cow<'a, Session> {
@@ -84,10 +88,14 @@ fn quiet(insert: &Insert, off: bool) -> Cow<'_, Insert> {
     insert.bypass = true;
     Cow::Owned(insert)
 }
-/// Tracks with a click that can sound.
-fn clicking(doc: &Session) -> std::collections::BTreeSet<usize> {
-    let sounds = |i: &Insert| !i.bypass && i.role() == Some(Role::Beats);
-    let own = |t: &Track| !t.props.inactive && t.frozen.is_none() && t.inserts.iter().any(sounds);
+/// Inserts at the top whose sound is frozen.
+pub(super) fn held(track: &Track) -> usize {
+    track.frozen.as_ref().map_or(0, |f| f.inserts)
+}
+/// Tracks with a click, which may be bypassed until later.
+pub(super) fn clicking(doc: &Session) -> std::collections::BTreeSet<usize> {
+    let clicks = |i: &Insert| i.role() == Some(Role::Beats);
+    let own = |t: &Track| !t.props.inactive && t.inserts.iter().skip(held(t)).any(clicks);
     let tracks = doc.tracks.iter().enumerate();
     tracks.filter(|(_, t)| own(t)).map(|(i, _)| i).collect()
 }
@@ -106,7 +114,14 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
     };
     let (beats, unit, micros) = bars.pace(at);
     let [_, tempo @ ..] = micros.to_be_bytes();
-    let mut own = doc.stripped(&tracks).0;
+    let mut live = Cow::Borrowed(doc);
+    for &i in tracks.iter().filter(|&&i| doc.tracks[i].frozen.is_some()) {
+        // Only what is not frozen goes on by itself.
+        let track = &mut live.to_mut().tracks[i];
+        track.inserts.drain(..held(track));
+        track.frozen = None;
+    }
+    let mut own = live.stripped(&tracks).0;
     own.song = Some(Box::new(Song {
         start: 0,
         ppq: doc.ppq().unwrap_or(960),
@@ -131,7 +146,7 @@ impl Studio {
     }
     /// The last count-off, all of it, with the clicks of `doc`.
     pub(super) fn counting(&mut self, doc: &Session) -> stage::Count {
-        let frames = self.counted.1;
+        let (beats, frames) = self.counted;
         let bars = Bars::new(doc, &self.score);
         let mut own = counting(doc, &bars, self.counted_from, frames);
         // It can still be turned on while the bars pass.
@@ -147,7 +162,11 @@ impl Studio {
                 None
             }
         });
-        stage::Count { frames, player }
+        stage::Count {
+            frames,
+            beats,
+            player,
+        }
     }
     fn clicker(&mut self, doc: &Session, own: &Session) -> Result<Player> {
         let player = own.metered(&self.path, &mut self.pool)?;
