@@ -613,3 +613,30 @@ fn small_moves_without_a_mixer_are_not_taken_for_saved() {
     desk.track("Mono").gain = 0.999;
     assert_eq!(desk.save().1, ["Mono: fader"]);
 }
+
+#[test]
+fn small_moves_on_a_generated_track_are_not_taken_for_saved() {
+    use brotools_engine::GainPoint;
+    let mut parts = sample();
+    parts.truncate(6);
+    let mut desk = Desk::new(&parts);
+    assert_eq!(desk.save(), (desk.raw.clone(), vec![]));
+    assert_eq!(desk.track("Tempo").origin, None);
+    let up = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    desk.track("Tempo").gain_points = vec![up(0, 1.), up(48_000, 0.99)].into();
+    desk.track("Tempo").gain = 0.999;
+    let project = Desk::at(&desk.dir);
+    let nothing = super::super::Before::Nothing;
+    let folder = desk.dir.path();
+    let out = super::super::save(&desk.raw, folder, true, &project, &desk.now, nothing).unwrap();
+    assert!(out.bytes == desk.raw);
+    assert_eq!(out.missing, ["Tempo: fader", "Tempo: volume automation"]);
+    // What counts as saved is what the file has.
+    let mut kept = out.reopened.tracks.iter();
+    let kept = kept.find(|t| t.name == "Tempo").unwrap();
+    assert!(kept.gain == 1. && kept.gain_points.is_empty());
+}
