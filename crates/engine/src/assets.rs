@@ -46,12 +46,14 @@ struct Blocks {
     done: Vec<[u8; 32]>,
     hash: Sha256,
     filled: usize,
+    len: u64,
 }
 impl Write for Blocks {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = bytes.len().min(BLOCK - self.filled);
         self.hash.update(&bytes[..n]);
         self.filled += n;
+        self.len += n as u64;
         if self.filled == BLOCK {
             self.flush()?;
         }
@@ -82,7 +84,8 @@ impl Verified {
         let hash = drain(&file, path, &mut blocks)?;
         blocks.flush()?;
         let verified = Self {
-            len: file.metadata()?.len(),
+            // As many bytes as were hashed, whatever the file grew to since.
+            len: blocks.len,
             file,
             blocks: blocks.done,
             held: Vec::new(),
