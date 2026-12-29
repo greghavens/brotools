@@ -160,7 +160,7 @@ fn repeats_copy_the_automation_and_shuffle_moves_the_rest() -> Result<()> {
     let was = session();
     for shuffle in [false, true] {
         let mut doc = was.clone();
-        doc.repeat_automation(&all(), 200..300, 300..500, shuffle)?;
+        doc.repeat_automation(&all(), 200..300, 300..500, shuffle, false)?;
         same(&was, &doc, 0..300, 0);
         same(&was, &doc, 300..400, -100);
         same(&was, &doc, 400..500, -200);
@@ -180,7 +180,7 @@ fn a_track_without_automation_gets_none() -> Result<()> {
     assert!(!doc.close_along(&all(), 100..200)?);
     assert!(!doc.open_along(&all(), 100, 50)?);
     assert!(!doc.carry_automation(&Moved::from([(0, vec![(0..100, 50)])]))?);
-    assert!(!doc.repeat_automation(&all(), 200..300, 300..500, true)?);
+    assert!(!doc.repeat_automation(&all(), 200..300, 300..500, true, false)?);
     assert!(doc.copy_automation(0, 0..100, Moves::All)?.is_empty());
     assert_eq!(doc, was);
     Ok(())
@@ -212,4 +212,80 @@ fn time_between_clips_goes_along_unless_something_plays_there() {
     assert_eq!(doc.carried(&around)[&0], [(0..100, 5), (500..600, 5)]);
     let apart = [((0, 0), 5), ((0, 1), 6)].into();
     assert_eq!(doc.carried(&apart)[&0], [(0..100, 5), (200..300, 6)]);
+}
+#[test]
+fn a_clip_over_a_locked_one_refuses_to_move_apart() -> Result<()> {
+    let mut doc = session();
+    doc.tracks[2].clips = vec![clip(0, 100), clip(400, 500), clip(500, 100)];
+    doc.toggle_time_lock(&BTreeSet::from([(2, 2)]))?;
+    let was = doc.clone();
+    let own = BTreeSet::from([2]);
+    assert!(doc.close_along(&own, 0..100).is_err());
+    assert_eq!(doc, was);
+    // Without automation there is nothing to tear apart.
+    doc.tracks[2].gain_points = Default::default();
+    doc.tracks[2].pan_points = Default::default();
+    assert!(!doc.close_along(&own, 0..100)?);
+    Ok(())
+}
+#[test]
+fn automation_stays_with_a_clip_that_plays_below_the_moved_ones() {
+    let mut doc = session();
+    doc.tracks[2].clips = vec![clip(0, 300), clip(100, 40), clip(200, 40)];
+    let both = [((2, 1), 5), ((2, 2), 5)].into();
+    assert_eq!(doc.carried(&both)[&2], [(100..140, 5), (200..240, 5)]);
+}
+#[test]
+fn the_clip_on_top_keeps_its_automation() -> Result<()> {
+    let mut doc = session();
+    doc.tracks.remove(0);
+    doc.tracks.remove(0);
+    let grid = brotools_engine::midi::Grid::Samples(100);
+    let place = |doc: &Session, start| {
+        let mut clips = doc.tracks[0].clips.iter();
+        clips.position(|c| c.start == start).unwrap()
+    };
+    for (first, second) in [(60, 120), (60, 140), (70, 130), (80, 110)] {
+        let mut doc = doc.clone();
+        doc.tracks[0].clips = vec![clip(first, 50), clip(second, 50)];
+        doc.tracks[0].clips[1].offset = 7;
+        let was = doc.clone();
+        let clips = BTreeSet::from([(0, place(&doc, first)), (0, place(&doc, second))]);
+        let moved = doc.carried(&doc.grid_moves(&clips, grid)?);
+        doc.carry_automation(&moved)?;
+        doc.quantize_clips(&clips, grid)?;
+        let top = &doc.tracks[0].clips[doc.top_clip(0, 125).unwrap()];
+        let from = if top.offset == 7 { second } else { first };
+        let points = |d: &Session, f| at(d, 0, f);
+        for n in 1..49 {
+            let gap = points(&doc, 100 + n) - points(&was, from + n);
+            assert!(gap.abs() < 1e-4, "{first} {second} at {n}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_frozen_track_keeps_its_automation_in_place() -> Result<()> {
+    let mut doc = session();
+    doc.tracks[2].clips = vec![];
+    doc.tracks[2].frozen = Some(Box::new(brotools_engine::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![clip(0, 1_000)],
+    }));
+    let was = doc.clone();
+    assert!(
+        doc.carry_automation(&[(2, vec![(100..200, 50)])].into())
+            .is_err()
+    );
+    assert_eq!(doc, was);
+    Ok(())
+}
+#[test]
+fn repeats_leave_the_other_side_of_a_pair_alone() -> Result<()> {
+    let mut doc = session();
+    doc.tracks[1].gain_points = Default::default();
+    doc.repeat_automation(&BTreeSet::from([0, 1]), 200..300, 300..500, false, false)?;
+    assert!(doc.tracks[1].gain_points.is_empty());
+    Ok(())
 }
