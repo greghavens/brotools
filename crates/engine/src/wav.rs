@@ -118,38 +118,80 @@ fn time_reference(path: &Path) -> Result<u64> {
     reference.ok_or_else(|| "missing BWF time reference".into())
 }
 
-/// Bytes that `stamp` adds to a file.
-pub const STAMP: u32 = 8 + 602;
+/// Bytes of a chunk that holds nothing but a time reference.
+const TIMED: usize = 602;
+/// Bytes ahead of the audio in a file from `WavTake`.
+pub const HEAD: u32 = 12 + 8 + TIMED as u32 + 8 + 16 + 8;
 
-/// Give a finished WAV its time reference, the timeline frame of its first
-/// sample. The audio is not touched, and the header counts the new chunk only
-/// once that is on the disk.
+/// Writes a float WAV with room ahead of the audio for a time reference. That
+/// is usually known only afterwards, when no size should change any more.
+pub struct WavTake<W: Write + Seek> {
+    out: W,
+    bytes: u32,
+}
+impl<W: Write + Seek> WavTake<W> {
+    pub fn new(mut out: W, channels: u16, rate: u32) -> Result<Self> {
+        let align = channels.checked_mul(4).filter(|a| *a > 0);
+        let align = align.ok_or("unsupported channel count")?;
+        let speed = rate.checked_mul(align.into()).ok_or("unsupported rate")?;
+        let mut head = b"RIFF\0\0\0\0WAVEJUNK".to_vec();
+        head[4..8].copy_from_slice(&(HEAD - 8).to_le_bytes());
+        head.extend((TIMED as u32).to_le_bytes());
+        head.extend([0; TIMED]);
+        head.extend(b"fmt \x10\0\0\0\x03\0");
+        head.extend(channels.to_le_bytes());
+        head.extend(rate.to_le_bytes());
+        head.extend(speed.to_le_bytes());
+        head.extend(align.to_le_bytes());
+        head.extend(b"\x20\0data\0\0\0\0");
+        out.write_all(&head)?;
+        Ok(Self { out, bytes: 0 })
+    }
+    pub fn write_sample(&mut self, x: f32) -> Result<()> {
+        let bytes = self.bytes.checked_add(4);
+        let bytes = bytes.filter(|b| b.checked_add(HEAD).is_some());
+        let bytes = bytes.ok_or("the recording exceeds one WAV")?;
+        self.out.write_all(&x.to_le_bytes())?;
+        self.bytes = bytes;
+        Ok(())
+    }
+    /// Bring the header up to date with what was written so far.
+    pub fn flush(&mut self) -> Result<()> {
+        // The audio first, so that no header counts what is not there.
+        self.out.flush()?;
+        self.out.seek(SeekFrom::Start(4))?;
+        self.out.write_all(&(HEAD - 8 + self.bytes).to_le_bytes())?;
+        self.out.seek(SeekFrom::Start(u64::from(HEAD) - 4))?;
+        self.out.write_all(&self.bytes.to_le_bytes())?;
+        self.out.seek(SeekFrom::End(0))?;
+        self.out.flush()?;
+        Ok(())
+    }
+    pub fn finalize(mut self) -> Result<()> {
+        self.flush()
+    }
+}
+
+/// Give a file from `WavTake` its time reference, the timeline frame of its
+/// first sample. Only the room kept for it is written, and it counts only once
+/// its name is there, so nothing can harm the audio.
 pub fn stamp(path: &Path, frame: u64) -> Result<()> {
     let mut file = File::options().read(true).write(true).open(path)?;
-    let mut chunks = Chunks::new(&mut file)?;
-    while let Some((tag, _)) = chunks.next(&mut file)? {
-        if &tag == b"bext" {
-            return Err("the recording already has a time reference".into());
-        }
+    let mut head = [0; 20];
+    file.read_exact(&mut head)?;
+    let mut size = (TIMED as u32).to_le_bytes().to_vec();
+    size.splice(..0, *b"WAVEJUNK");
+    if &head[..4] != b"RIFF" || head[8..] != size {
+        return Err("no room for a time reference".into());
     }
-    let end = file.seek(SeekFrom::End(0))?;
-    if end != chunks.end || !end.is_multiple_of(2) {
-        return Err("unexpected data after the recording".into());
-    }
-    let size = u32::try_from(end - 8 + u64::from(STAMP))?;
-    let mut chunk = [0; STAMP as usize];
-    chunk[..4].copy_from_slice(b"bext");
-    chunk[4..8].copy_from_slice(&(STAMP - 8).to_le_bytes());
-    chunk[346..354].copy_from_slice(&frame.to_le_bytes());
+    let mut body = [0; TIMED];
+    body[338..346].copy_from_slice(&frame.to_le_bytes());
     // Version 1 of the chunk, with an empty identifier.
-    chunk[354] = 1;
-    let added = file.write_all(&chunk).and_then(|()| file.sync_all());
-    if let Err(e) = added {
-        file.set_len(end)?;
-        return Err(e.into());
-    }
-    file.seek(SeekFrom::Start(4))?;
-    file.write_all(&size.to_le_bytes())?;
+    body[346] = 1;
+    file.write_all(&body)?;
+    file.sync_all()?;
+    file.seek(SeekFrom::Start(12))?;
+    file.write_all(b"bext")?;
     file.sync_all()?;
     Ok(())
 }
@@ -160,11 +202,16 @@ pub fn inspect(path: &Path) -> Result<(hound::WavSpec, u64)> {
     Ok((reader.spec(), u64::from(reader.duration())))
 }
 
+/// Frames in a day, which a time reference cannot reach.
+pub fn day(rate: u32) -> u64 {
+    86_400 * u64::from(rate)
+}
+
 /// Absolute frame positions require one common clock day. Keep the original
 /// unsigned value in diagnostics, including values beyond signed i64.
 pub(super) fn spot_frame(path: &Path, rate: u32) -> Result<u64> {
     let frame = time_reference(path)?;
-    if frame >= 86_400 * u64::from(rate) {
+    if frame >= day(rate) {
         return Err(format!("invalid time of day ({frame} frames at {rate} Hz)").into());
     }
     Ok(frame)
