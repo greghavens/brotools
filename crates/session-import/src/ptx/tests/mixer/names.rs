@@ -169,3 +169,34 @@ fn the_deleted_inserts_of_a_master_are_missed() {
         ["Top: output and sends", "Top inserts: removed track"]
     );
 }
+/// The mixer of a session with these tracks in this order. The identifier of
+/// each stands behind its name.
+pub(in super::super) fn with(order: &[(&str, u8)]) -> Vec<Vec<u8>> {
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let strips = order.iter().map(|(name, _)| match *name {
+        "Mono" => mono.clone(),
+        "Wide" => wide.clone(),
+        "Keys" => keys.clone(),
+        "Master" => {
+            let quiet = Feed {
+                volume: -60,
+                ..PLAIN_FEED
+            };
+            let mut master = strip(0x261d, "Master", vec![quiet]);
+            master.inserts = vec![insert(1, None, &[])];
+            master
+        }
+        name => aux(name, ("Hall", 103), vec![PLAIN_FEED]),
+    });
+    let mut all = listed(&strips.collect::<Vec<_>>());
+    // They were numbered by their place.
+    for table in &mut all {
+        for at in 0..table.len().saturating_sub(7) {
+            let n = usize::from(table[at]);
+            if (1..=order.len()).contains(&n) && table[at..at + 8] == id(n as u8) {
+                table[at] = order[n - 1].1;
+            }
+        }
+    }
+    all
+}

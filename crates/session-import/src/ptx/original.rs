@@ -1,7 +1,7 @@
 //! The Pro Tools file an open session came from, and goes back into.
 use super::{
     Before, Earlier, FileId, Place, Sources, container, document::Document, exactly, identity,
-    local_audio, read, recordings,
+    links::Links, local_audio, read, recordings,
 };
 use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
 use serde::{Deserialize, Serialize};
@@ -257,6 +257,15 @@ impl Original {
     /// Whether both know the file with the same contents.
     pub fn same_version(&self, other: &Self) -> bool {
         self.disk.is_some() && self.disk == other.disk
+    }
+    /// Gives the tracks of a session that belongs to `other` the places that they
+    /// have in this document. Both come from the same file.
+    pub fn adopt(&self, session: &mut Session, other: &Self) -> Result<()> {
+        if self.raw != other.raw {
+            let (from, to) = (Document::decode(&other.raw)?, Document::decode(&self.raw)?);
+            Links::between(&from, &to).carry(session);
+        }
+        Ok(())
     }
     fn recordings(&self) -> &Path {
         self.audio.as_deref().unwrap_or(folder(&self.path))
