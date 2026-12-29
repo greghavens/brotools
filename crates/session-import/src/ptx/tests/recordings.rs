@@ -1,0 +1,648 @@
+//! New recordings that go into the list of a session.
+use super::super::tree::{self, Node, Part};
+use super::*;
+use brotools_engine::{Clip, Track, broadcast, inspect_wav};
+use hound::SampleFormat::{self, Float, Int};
+use std::time::{Duration, UNIX_EPOCH};
+
+type Kind = (u16, u16, SampleFormat);
+const KINDS: [Kind; 5] = [
+    (1, 32, Float),
+    (2, 32, Float),
+    (1, 24, Int),
+    (2, 24, Int),
+    (1, 16, Int),
+];
+const ALONE: &str = "new recording, the session has none of the same kind to go by";
+
+fn take(path: &Path, (channels, bits, format): Kind, rate: u32, frames: u32) {
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: rate,
+        bits_per_sample: bits,
+        sample_format: format,
+    };
+    let mut wav = hound::WavWriter::create(path, spec).unwrap();
+    for n in 0..frames * u32::from(channels) {
+        match format {
+            Float => wav.write_sample((n % 100) as f32 / 200.).unwrap(),
+            Int => wav.write_sample((n % 100) as i32).unwrap(),
+        }
+    }
+    wav.finalize().unwrap();
+}
+/// Adds what other programs say about a file.
+fn describe(path: &Path, maker: &str, time: u64, umid: &[u8; 32]) {
+    let mut raw = fs::read(path).unwrap();
+    let mut about = vec![0; 602];
+    about[256..256 + maker.len()].copy_from_slice(maker.as_bytes());
+    about[338..346].copy_from_slice(&time.to_le_bytes());
+    about[346] = 1;
+    about[348..380].copy_from_slice(umid);
+    raw.extend(b"bext");
+    raw.extend(602u32.to_le_bytes());
+    raw.extend(about);
+    let size = raw.len() as u32 - 8;
+    raw[4..8].copy_from_slice(&size.to_le_bytes());
+    fs::write(path, raw).unwrap();
+}
+fn clip(media: &str, start: u64, offset: u64, frames: u64) -> Clip {
+    Clip {
+        muted: false,
+        sha256: None,
+        media: Path::new("Audio Files").join(media),
+        right: None,
+        start,
+        offset,
+        frames,
+        gain: 1.,
+        fades: None,
+        props: Default::default(),
+    }
+}
+fn records(raw: &[u8]) -> Vec<Node> {
+    let mut tree = tree::Document::read(raw).unwrap();
+    tree.table(0x1004).unwrap().of(0x1003).cloned().collect()
+}
+fn bytes(node: &Node, part: usize) -> &[u8] {
+    match &node.parts[part] {
+        Part::Bytes(b) => b,
+        Part::Node(_) => panic!("a block in place of bytes"),
+    }
+}
+/// The time of the last change in steps of 100 ns since 1601.
+fn stored_date(path: &Path) -> [u8; 8] {
+    let at = fs::metadata(path).unwrap().modified().unwrap();
+    let since = at.duration_since(UNIX_EPOCH).unwrap() + Duration::from_secs(11_644_473_600);
+    ((since.as_nanos() / 100) as u64).to_le_bytes()
+}
+
+/// Whether the user cut a clip out of a recording of this kind. Written down
+/// apart from the code that looks for one.
+fn cut(raw: &[u8], doc: &Document, files: &Path, kind: Kind) -> bool {
+    let like = |n: usize| is(&files.join(&doc.media[n].name), kind);
+    // One record of the five sessions has another flag there. What it stands for
+    // is not known.
+    let plain = |r: &Node| bytes(r.of(0x2106).next().unwrap(), 0)[39] == 0;
+    let mut all = records(raw).into_iter().enumerate();
+    if !all.any(|(n, r)| plain(&r) && like(n)) {
+        return false;
+    }
+    let mut tree = tree::Document::read(raw).unwrap();
+    let rows = tree.table(0x262a).unwrap().clone();
+    doc.clips.iter().zip(rows.of(0x2629)).any(|(c, row)| {
+        let core = row.of(0x2628).next().unwrap();
+        let fresh = bytes(core, 0)[4 + c.name.len() + 4] != 8;
+        let bent = core.parts.len() > 1 || bytes(row, 1)[39..48] != [0; 9];
+        !fresh && !bent && like(c.media)
+    })
+}
+fn is(file: &Path, kind: Kind) -> bool {
+    let found = inspect_wav(file).map(|(s, _)| (s.channels, s.bits_per_sample, s.sample_format));
+    found.is_ok_and(|k| k == kind)
+}
+/// What a record says, by its place in a whole one.
+#[derive(Debug, PartialEq)]
+struct Said {
+    number: u32,
+    form: [u8; 2],
+    frames: u64,
+    dates: [[u8; 8]; 2],
+    maker: String,
+    time: u64,
+    material: [u8; 16],
+}
+fn said(record: &Node) -> Said {
+    let form = bytes(record.of(0x1001).next().unwrap(), 0);
+    let about = record.of(0x2106).next().unwrap();
+    let (head, tail) = (bytes(about, 0), bytes(about, 2));
+    let number = |b: &[u8]| b.iter().rev().fold(0u64, |n, b| n << 8 | u64::from(*b));
+    // The name of the program stands at the same place in every record. What
+    // follows moves with its length.
+    let at = 49;
+    let size = number(&head[at..at + 4]) as usize;
+    let field = at + 4 + size;
+    assert_eq!((head[field + 33], head[field + 34] & 15), (1, 0));
+    let from = field + 38;
+    let end = from + usize::from(head[field + 34] >> 4);
+    assert_eq!(head[end], 0);
+    let label = tail.windows(4).position(|w| w == [6, 10, 43, 52]).unwrap();
+    assert_eq!(form[23..31], tail[label + 16..label + 24]);
+    let id = head.last_chunk::<16>().unwrap();
+    assert!(id[6] >> 4 == 4 && id[8] >> 6 == 2, "{id:02x?}");
+    Said {
+        number: number(&bytes(record, 0)[..4]) as u32,
+        form: form[4..6].try_into().unwrap(),
+        frames: number(&form[6..14]),
+        dates: [at - 20, end + 1].map(|at| head[at..at + 8].try_into().unwrap()),
+        maker: String::from_utf8(head[at + 4..at + 4 + size].to_vec()).unwrap(),
+        time: number(&head[from..end]),
+        material: tail[label + 16..label + 32].try_into().unwrap(),
+    }
+}
+
+/// Puts a take of every kind on the tracks of a copy of a real session.
+pub(super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("Song");
+    let files = home.join("Audio Files");
+    fs::create_dir_all(&files).unwrap();
+    for from in super::super::local_audio(audio).unwrap().values().flatten() {
+        fs::copy(from, files.join(from.file_name().unwrap())).unwrap();
+    }
+    let path = home.join(song.file_name().unwrap());
+    fs::write(&path, raw).unwrap();
+    let fresh = || open(&path, &Choices::default()).unwrap();
+    let opened = fresh();
+    let (before, mut original) = (opened.session, opened.original.unwrap());
+    let doc = Document::decode(raw).unwrap();
+    // What the records of the session say is what its files say.
+    let mut agreed = 0;
+    for (n, (media, record)) in doc.media.iter().zip(records(raw)).enumerate() {
+        let file = files.join(&media.name);
+        let Ok(Some(b)) = broadcast(&file) else {
+            continue;
+        };
+        let said = said(&record);
+        let (spec, frames) = inspect_wav(&file).unwrap();
+        assert_eq!(said.number as usize, n + 1);
+        let form = [spec.channels as u8, spec.bits_per_sample as u8];
+        assert_eq!((said.form, said.frames), (form, frames), "{}", media.name);
+        assert_eq!(said.time, b.time_reference, "{}", media.name);
+        assert_eq!(said.maker, b.originator, "{}", media.name);
+        assert_eq!(said.material, b.umid[16..32], "{}", media.name);
+        agreed += 1;
+    }
+    let end = before.tracks.iter().flat_map(|t| &t.clips);
+    let end = end.map(|c| c.start + c.frames).max().unwrap() + 1_000;
+    let mono = |c: &Clip| {
+        let file = files.join(c.media.file_name().unwrap());
+        c.right.is_none() && inspect_wav(&file).is_ok_and(|(s, _)| s.channels == 1)
+    };
+    let wide = |t: &Track| {
+        let row = doc.tracks.iter().find(|r| r.name == t.name);
+        row.is_some_and(|r| r.channels.len() == 2)
+    };
+    let mut both = Vec::new();
+    for known in [false, true] {
+        let mut now = before.clone();
+        let mut names = Vec::new();
+        for (n, kind) in (0..).zip(KINDS) {
+            if cut(raw, &doc, &files, kind) != known {
+                continue;
+            }
+            let name = format!("Bro take {n}.wav");
+            take(&files.join(&name), kind, doc.rate, 4_000);
+            let fits = |t: &&mut Track| match kind.0 {
+                2 => wide(t),
+                _ => !wide(t) && t.clips.iter().any(mono),
+            };
+            // Two files in one channel each also make a stereo clip.
+            if kind.0 == 1
+                && let Some(track) = now
+                    .tracks
+                    .iter_mut()
+                    .find(|t| !t.clips.is_empty() && wide(t))
+            {
+                let sides = ["L", "R"].map(|side| format!("Bro pair {n}.{side}.wav"));
+                sides
+                    .iter()
+                    .for_each(|s| take(&files.join(s), kind, doc.rate, 4_000));
+                let mut both = clip(&sides[0], end + n * 10_000, 0, 4_000);
+                both.right = Some(brotools_engine::Side {
+                    media: Path::new("Audio Files").join(&sides[1]),
+                    sha256: None,
+                });
+                track.clips.push(both);
+                names.extend(sides);
+            }
+            let mut tracks = now.tracks.iter_mut().filter(|t| !t.clips.is_empty());
+            let Some(track) = tracks.find(fits) else {
+                continue;
+            };
+            let at = end + n * 10_000;
+            track.clips.push(clip(&name, at, 0, 4_000));
+            track.clips.push(clip(&name, at + 5_000, 500, 700));
+            names.push(name);
+        }
+        let out = original.rewrite(&now).unwrap();
+        if !known {
+            for name in &names {
+                assert!(out.missing.contains(&format!("{name}: {ALONE}")), "{name}");
+            }
+            // Nothing else is said but that the clips are missing.
+            let mut rest = out.missing.iter().filter(|l| !l.ends_with(ALONE));
+            assert!(rest.all(|l| l.ends_with(": clips")), "{:?}", out.missing);
+            assert!(out.bytes == raw);
+        } else {
+            assert_eq!(out.missing, Vec::<String>::new());
+            let bytes = out.bytes.clone();
+            let (old, new) = (records(raw), records(&bytes));
+            assert!(new[..old.len()] == old[..] && new.len() == old.len() + names.len());
+            for (n, (name, record)) in names.iter().zip(&new[old.len()..]).enumerate() {
+                let said = said(record);
+                assert_eq!(said.number as usize, old.len() + n + 1);
+                assert_eq!(said.frames, 4_000);
+                assert_eq!(said.dates, [stored_date(&files.join(name)); 2]);
+                assert_eq!(said.maker, "Bro Tools");
+                // The first clip of a take starts where its recording did.
+                let clips = now.tracks.iter().flat_map(|t| &t.clips);
+                let first = clips.filter(|c| c.files().any(|f| f.0.ends_with(name)));
+                let first = first.map(|c| c.start);
+                assert_eq!(said.time, first.min().unwrap());
+            }
+            if !names.is_empty() {
+                original.replace(out).unwrap();
+            }
+            let count = |s: &Session| s.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+            assert_eq!(count(&fresh().session), count(&now));
+            let folder = dir.path().join("New");
+            convert(&path, &files, &folder).unwrap();
+            check::matches(&bytes, &folder, &files);
+        }
+        both.push(names.len());
+    }
+    println!(
+        "{agreed} records agree with their files, {} new recordings refused, {} saved",
+        both[0], both[1]
+    );
+}
+
+/// A record as real sessions have it, with the parts that vary in it.
+fn record(number: u32, kind: [u8; 2], frames: u64, maker: &str, time: u32, flag: u8) -> Vec<u8> {
+    let material = [number as u8, 7, 7, 7, 7, 7, 7, 0];
+    let mut form = 48_000u32.to_le_bytes().to_vec();
+    form.extend(kind);
+    form.extend(frames.to_le_bytes());
+    form.extend([3, 0, 0, 0, 0, 0, 0, 0, 0x2a]);
+    form.extend(material);
+    let date = [9, 9, 9, 9, 9, 9, 0xda, 1];
+    let mut head = vec![0; 29];
+    head.extend(date);
+    head.extend([1, 0, flag, 4, 0, 0, 0, 0, 0, 0, 0, 1]);
+    head.extend(text(maker));
+    head.extend([0; 33]);
+    head.extend([1, 0x40, 0, 0, 0]);
+    head.extend(time.to_le_bytes());
+    head.push(0);
+    head.extend(date);
+    head.extend([kind[1] / 32, 0, 0, kind[0] - 1]);
+    head.extend([0; 18]);
+    head.extend([
+        number as u8,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0x41,
+        1,
+        0x81,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+    ]);
+    let mut tail = vec![0; 17];
+    tail.push(kind[0] - 1);
+    tail.extend([6, 10, 43, 52, 1, 1, 1, 5, 1, 1, 15, 16, 19, 0, 0, 0]);
+    tail.extend(material);
+    tail.extend([5; 8]);
+    tail.extend([0; 8]);
+    let about = [head, block(0x4301, 1, &[0; 32]), tail].concat();
+    let body = [
+        number.to_le_bytes().to_vec(),
+        block(0x1001, 2, &form),
+        block(0x1033, 1, &[]),
+        block(0x2106, 3, &about),
+        vec![0; 4],
+    ];
+    block(0x1003, 9, &body.concat())
+}
+/// A clip that was cut from its recording.
+fn part(name: &str, offset: u32, frames: u32, media: u32, channel: u32) -> Vec<u8> {
+    let mut core = text(name);
+    core.extend([1, 0x40, 0x40, 0x44, 8]);
+    [offset, frames, offset, offset]
+        .iter()
+        .for_each(|n| core.extend(n.to_le_bytes()));
+    core.extend([0xff; 8]);
+    let mut body = block(0x2628, 3, &core);
+    body.extend(media.to_le_bytes());
+    body.extend(channel.to_le_bytes());
+    body.extend([0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0, 0, 0, 0, 0]);
+    body.extend([media as u8, channel as u8, 1, 1, 1, 1, 0x41, 1, 0x81]);
+    body.extend([1; 7]);
+    body.extend([0; 9]);
+    block(0x2629, 7, &body)
+}
+/// The generated session with records like that.
+fn blocks(flag: u8) -> Vec<Vec<u8>> {
+    let mut names = 5u32.to_le_bytes().to_vec();
+    let mut row = |kind: u8, parent: u32, name: &str, end: &[u8; 4]| {
+        names.push(kind);
+        names.extend(parent.to_le_bytes());
+        names.extend(text(name));
+        names.extend(end);
+    };
+    row(1, 4, "Audio Files", &[0; 4]);
+    row(2, 0, "Mono.wav", b"EVAW");
+    row(2, 0, "Wide.wav", b"EVAW");
+    row(0, u32::MAX, "Disk", &[0; 4]);
+    row(1, 3, "Song", &[0; 4]);
+    let body = [
+        2u32.to_le_bytes().to_vec(),
+        block(0x103a, 1, &names),
+        block(0x103a, 1, &[0; 4]),
+        record(1, [1, 16], 96_000, "Pro Tools", 0x1234_5678, flag),
+        record(2, [2, 16], 48_000, "Another", 0x0102_0304, flag),
+    ];
+    let mut all = sample();
+    all[0] = block(0x1004, 2, &body.concat());
+    all[1] = list(
+        0x262a,
+        &[
+            part("a", 1000, 24_000, 0, 0),
+            part("b", 40_000, 10_000, 0, 0),
+            part("w.L", 0, 48_000, 1, 0),
+            part("w.R", 0, 48_000, 1, 1),
+        ],
+    );
+    all
+}
+struct Song {
+    dir: tempfile::TempDir,
+    raw: Vec<u8>,
+    now: Session,
+    original: crate::Original,
+}
+impl Song {
+    fn new(blocks: &[Vec<u8>]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("Song/Audio Files");
+        fs::create_dir_all(&files).unwrap();
+        wav(&files.join("Mono.wav"), 1, 96_000);
+        wav(&files.join("Wide.wav"), 2, 48_000);
+        let raw = document(blocks, 0xc5);
+        let path = dir.path().join("Song/Song.ptx");
+        fs::write(&path, &raw).unwrap();
+        let opened = open(&path, &Choices::default()).unwrap();
+        Self {
+            dir,
+            raw,
+            now: opened.session,
+            original: opened.original.unwrap(),
+        }
+    }
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join("Song/Audio Files").join(name)
+    }
+    fn track(&mut self, name: &str) -> &mut Track {
+        let mut tracks = self.now.tracks.iter_mut();
+        tracks.find(|t| t.name == name).unwrap()
+    }
+    fn save(&self) -> (Vec<u8>, Vec<String>) {
+        let out = self.original.rewrite(&self.now).unwrap();
+        (out.bytes, out.missing)
+    }
+    /// Saves everything and has the separate reading confirm it.
+    fn kept(&self) -> Vec<u8> {
+        let (saved, lost) = self.save();
+        assert_eq!(lost, Vec::<String>::new());
+        let song = self.dir.path().join("Song/Again.ptx");
+        fs::write(&song, &saved).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().join("New");
+        convert(&song, song.parent().unwrap(), &folder).unwrap();
+        check::matches(&saved, &folder, &self.file(""));
+        saved
+    }
+}
+const MONO: Kind = (1, 16, Int);
+const WIDE: Kind = (2, 16, Int);
+
+#[test]
+fn takes_are_listed_with_what_their_files_say() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox_01.wav"), MONO, 48_000, 9_000);
+    take(&song.file("Room.wav"), WIDE, 48_000, 5_000);
+    let umid = |n: u8| {
+        let mut id = [n; 32];
+        id[..16].copy_from_slice(&[6, 10, 43, 52, 1, 1, 1, 5, 1, 1, 15, 16, 19, 0, 0, 0]);
+        id[23] = 0;
+        id
+    };
+    describe(&song.file("Room.wav"), "Somebody Else", 0x55_4433, &umid(9));
+    song.track("Mono")
+        .clips
+        .push(clip("Vox_01.wav", 0x20_0000, 0, 9_000));
+    song.track("Mono")
+        .clips
+        .push(clip("Vox_01.wav", 0x21_0000, 100, 700));
+    song.track("Wide")
+        .clips
+        .push(clip("Room.wav", 0x20_0000, 0, 5_000));
+    let saved = song.kept();
+    // The same session gives the same file again.
+    assert!(song.save().0 == saved);
+    let (old, new) = (records(&song.raw), records(&saved));
+    assert!(new[..2] == old[..] && new.len() == 4);
+    let [room, vox] = [said(&new[2]), said(&new[3])];
+    let date = |name: &str| [stored_date(&song.file(name)); 2];
+    let expected = Said {
+        number: 3,
+        form: [2, 16],
+        frames: 5_000,
+        dates: date("Room.wav"),
+        maker: "Somebody Else".into(),
+        time: 0x55_4433,
+        material: umid(9)[16..].try_into().unwrap(),
+    };
+    assert_eq!(room, expected);
+    let expected = Said {
+        number: 4,
+        form: [1, 16],
+        frames: 9_000,
+        dates: date("Vox_01.wav"),
+        maker: "Bro Tools".into(),
+        time: 0x20_0000,
+        ..vox
+    };
+    assert_eq!(said(&new[3]), expected);
+    assert!(vox.material != room.material && vox.material[7] == 0);
+    let ids = new.iter().map(|r| {
+        let about = bytes(r.of(0x2106).next().unwrap(), 0);
+        about[about.len() - 16..].to_vec()
+    });
+    assert_eq!(ids.collect::<std::collections::HashSet<_>>().len(), 4);
+    // The whole takes come first, then the part of one.
+    let doc = Document::decode(&saved).unwrap();
+    let rows = doc.clips[4..].iter();
+    let rows = rows.map(|c| (&*c.name, c.media, c.channel, c.offset, c.frames));
+    assert_eq!(
+        rows.collect::<Vec<_>>(),
+        [
+            ("Room.L", 2, 0, 0, 5_000),
+            ("Room.R", 2, 1, 0, 5_000),
+            ("Vox_01", 3, 0, 0, 9_000),
+            ("Vox_01-01", 3, 0, 100, 700),
+        ]
+    );
+    // Folders are named by their row, and two rows went in ahead of them.
+    let mut tree = tree::Document::read(&saved).unwrap();
+    let names = tree.table(0x1004).unwrap().child(0x103a).unwrap();
+    let names = names.flat().unwrap();
+    let (mut at, mut found) = (4, Vec::new());
+    while at < names.len() {
+        let word = |at: usize| u32::from_le_bytes(names[at..at + 4].try_into().unwrap());
+        let size = word(at + 5) as usize;
+        let name = String::from_utf8(names[at + 9..at + 9 + size].to_vec()).unwrap();
+        found.push((names[at], word(at + 1), name));
+        at += 13 + size;
+    }
+    let row = |kind, parent, name: &str| (kind, parent, name.to_owned());
+    assert_eq!(names[..4], 7u32.to_le_bytes());
+    assert_eq!(
+        found,
+        [
+            row(1, 6, "Audio Files"),
+            row(2, 0, "Mono.wav"),
+            row(2, 0, "Wide.wav"),
+            row(2, 0, "Room.wav"),
+            row(2, 0, "Vox_01.wav"),
+            row(0, u32::MAX, "Disk"),
+            row(1, 5, "Song"),
+        ]
+    );
+}
+
+#[test]
+fn a_recording_that_cannot_be_listed_is_named_with_the_reason() {
+    type Prepare = fn(&mut Song) -> Clip;
+    let cases: [(u8, Prepare, &str); 7] = [
+        (
+            0,
+            |s| {
+                take(&s.file("New.wav"), (1, 32, Float), 48_000, 900);
+                clip("New.wav", 900_000, 0, 900)
+            },
+            ALONE,
+        ),
+        // A flag nobody has seen on a plain recording.
+        (
+            0x10,
+            |s| {
+                take(&s.file("New.wav"), MONO, 48_000, 900);
+                clip("New.wav", 900_000, 0, 900)
+            },
+            ALONE,
+        ),
+        (
+            0,
+            |s| {
+                take(&s.file("New.wav"), MONO, 44_100, 900);
+                clip("New.wav", 900_000, 0, 900)
+            },
+            "new recording, at another sample rate",
+        ),
+        (
+            0,
+            |s| {
+                let far = s.dir.path().join("New.wav");
+                take(&far, MONO, 48_000, 900);
+                let mut clip = clip("New.wav", 900_000, 0, 900);
+                clip.media = far;
+                clip
+            },
+            "new recording, not in the folder with the recordings of the session",
+        ),
+        (
+            0,
+            |s| {
+                fs::hard_link(s.file("Mono.wav"), s.file("New.wav")).unwrap();
+                clip("New.wav", 900_000, 0, 900)
+            },
+            "new recording, the same file as another one",
+        ),
+        (
+            0,
+            |s| {
+                fs::write(s.file("New.wav"), b"no sound").unwrap();
+                clip("New.wav", 900_000, 0, 900)
+            },
+            "new recording, not a WAV file that can be described",
+        ),
+        (
+            0,
+            |_| clip("New.wav", 900_000, 0, 900),
+            "new recording, not in the folder with the recordings of the session",
+        ),
+    ];
+    for (n, (flag, prepare, why)) in cases.into_iter().enumerate() {
+        let mut song = Song::new(&blocks(flag));
+        let new = prepare(&mut song);
+        song.track("Mono").clips.push(new);
+        let (saved, lost) = song.save();
+        assert_eq!(
+            lost,
+            ["Mono: clips".into(), format!("New.wav: {why}")],
+            "{n}"
+        );
+        assert!(saved == song.raw, "{n}");
+    }
+}
+
+#[test]
+fn a_track_that_cannot_be_written_adds_no_recording() {
+    let mut song = Song::new(&blocks(0));
+    for name in ["One.wav", "Two.wav"] {
+        take(&song.file(name), WIDE, 48_000, 900);
+    }
+    take(&song.file("Vox.wav"), MONO, 48_000, 900);
+    // The format has no place for the gain of a clip.
+    let mut loud = clip("Vox.wav", 900_000, 0, 900);
+    loud.gain = 2.;
+    song.track("Mono").clips.push(loud);
+    song.track("Wide")
+        .clips
+        .push(clip("One.wav", 900_000, 0, 900));
+    song.track("Wide")
+        .clips
+        .push(clip("Two.wav", 950_000, 0, 900));
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["Mono: clips"]);
+    let doc = Document::decode(&saved).unwrap();
+    let names = doc.media.iter().map(|m| m.name.as_str());
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        ["Mono.wav", "Wide.wav", "One.wav", "Two.wav"]
+    );
+    assert_eq!(doc.clips.len(), 4 + 4);
+}
+
+#[test]
+fn a_save_elsewhere_takes_new_recordings_along() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox.wav"), MONO, 48_000, 900);
+    song.track("Mono")
+        .clips
+        .push(clip("Vox.wav", 900_000, 0, 900));
+    let away = song.dir.path().join("Away");
+    fs::create_dir(&away).unwrap();
+    let far = away.join("Far.ptx");
+    let out = song.original.rewrite(&song.now).unwrap();
+    assert!(out.missing.is_empty());
+    let plan = song.original.plan_copies(&far, &out).unwrap();
+    assert!(plan.absent.is_empty());
+    song.original.save_as(&far, out, &plan, &song.now).unwrap();
+    assert_eq!(
+        fs::read(away.join("Audio Files/Vox.wav")).unwrap(),
+        fs::read(song.file("Vox.wav")).unwrap()
+    );
+    let again = open(&far, &Choices::default()).unwrap().session;
+    let clips = again.tracks.iter().flat_map(|t| &t.clips);
+    assert!(clips.clone().any(|c| c.media.ends_with("Vox.wav")));
+}
