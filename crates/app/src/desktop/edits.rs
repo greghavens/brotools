@@ -44,8 +44,8 @@ pub(super) enum Command {
     Shift(i64),
     /// Move the clips that are wholly selected by this value, later or not.
     Nudge(nudge::Value, bool),
-    /// Trim their starts by it, or else their ends.
-    NudgeEnd(bool, nudge::Value, bool),
+    /// Trim their starts by it, or else their ends, or do so with these.
+    NudgeEnd(Option<Clips>, bool, nudge::Value, bool),
     Repeat(u32),
     Silence,
     Group,
@@ -129,6 +129,8 @@ pub(super) enum Select {
 pub(super) struct Editing {
     pub dialog: Option<edit_dialogs::Dialog>,
     pub strip: Option<strip::Window>,
+    /// The selection that the last trim by nudging left, and its clips.
+    pub trims: Option<(tools::Span, nudge::Held)>,
     /// The user allowed the edit under way to change locked clips.
     allow: bool,
     /// The selection as it is, and the one before it.
@@ -1053,9 +1055,15 @@ impl Studio {
                 }
                 done
             }
-            &Command::NudgeEnd(start, by, later) => {
+            &Command::NudgeEnd(ref clips, start, by, later) => {
                 let area = self.work()?;
-                let clips = area.whole()?.clone();
+                let clips = match clips {
+                    Some(clips) => clips.clone(),
+                    None => area.whole()?.clone(),
+                };
+                if hidden(doc, &clips)? {
+                    return Err(HIDDEN.into());
+                }
                 self.nudge_ends(doc, pool, &clips, (start, by, later))?;
                 let mut done = Done::from("Trimmed");
                 // The clips stay wholly selected, for the next press.
@@ -1487,7 +1495,19 @@ impl Studio {
             self.run(Action::Seek(span.range().start))?;
         }
         self.span = Some(span);
+        self.settle_point();
         Ok(())
+    }
+    /// An empty selection is the insertion point, which is where the cursor
+    /// is. While the session plays the cursor belongs to the playback.
+    pub(super) fn settle_point(&mut self) {
+        let still = self.playback.is_none() || self.paused;
+        if let Some(span) = self.span.as_ref().filter(|_| still)
+            && span.range().is_empty()
+        {
+            let at = self.cursor..self.cursor;
+            self.span = Some(tools::Span::over(span.tracks(), &at));
+        }
     }
     /// Copy the selection behind itself and select both.
     pub(super) fn duplicate_and_extend(&mut self) -> Result<()> {
