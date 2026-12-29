@@ -1149,8 +1149,7 @@ impl Studio {
                     if self.prepared == self.setup() {
                         // Auditions end where the transport begins.
                         let ctrl = play.ctrl.clone();
-                        self.quiet_audiosuite();
-                        self.editors.ringing.clear();
+                        self.quiet_auditions();
                         ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
                         self.scrolling.watch(true);
@@ -1184,8 +1183,7 @@ impl Studio {
                     Some(range) => p.approach(range.start.saturating_sub(before)),
                     None => p.seek(self.cursor.saturating_sub(before)),
                 }
-                self.quiet_audiosuite();
-                self.editors.ringing.clear();
+                self.quiet_auditions();
                 self.roll(p, None)?;
                 self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
@@ -1193,6 +1191,7 @@ impl Studio {
             }
             Action::Stop => {
                 self.tape.ready = false;
+                self.quiet_auditions();
                 self.end_playback("Stopped");
                 self.cursor = 0;
                 self.settle_point();
@@ -1804,6 +1803,7 @@ impl Studio {
             doc.compile(&self.path, &mut self.pool)?;
             self.pool.retain_referenced(&self.path, doc, &self.history);
         }
+        self.quiet_auditions();
         self.end_playback("Stopped");
         self.ears.close();
         let take = record::Recording::begin(
