@@ -319,6 +319,13 @@ impl Sheet {
     /// Those that find the events they came from take their old places.
     fn add(&mut self, notes: Vec<Held>, mut new: Vec<(Part, Option<usize>)>) {
         new.sort_by_key(|((e, _), _)| e.tick);
+        // Events from several places can meet at one tick. Their own order
+        // counts more than where each of them was among others.
+        for all in new.chunk_by_mut(|a, b| a.0.0.tick == b.0.0.tick) {
+            if !all.is_sorted_by_key(|x| x.1) || all[0].1.is_none() {
+                all.iter_mut().for_each(|x| x.1 = None);
+            }
+        }
         let ends = |(e, n): &Part| !e.on() && n.is_some_and(|n| notes[n].start < notes[n].stop);
         let last = new.iter().enumerate().filter(|(_, x)| ends(&x.0));
         let last = last
@@ -459,8 +466,7 @@ impl Session {
             for (i, spot) in new.spots.iter().enumerate() {
                 let at = range.start + n * new.frames;
                 if *spot < range.end - at {
-                    let tick = first_tick(&score, at + spot)?;
-                    placed.push((tick.min(ticks.end - 1), i));
+                    placed.push((near_tick(&score, at + spot, &ticks)?, i));
                 }
             }
         }
@@ -663,6 +669,14 @@ fn sounding(notes: &[midi::Note]) -> usize {
         Some(*now)
     });
     count.max().unwrap_or(0) as usize
+}
+/// The tick of these that is played closest to a frame.
+fn near_tick(score: &Score, frame: u64, ticks: &Range<u64>) -> Result<u64> {
+    let next = first_tick(score, frame)?.clamp(ticks.start, ticks.end - 1);
+    let last = next.saturating_sub(1).max(ticks.start);
+    let far =
+        |tick| Ok::<_, Box<dyn std::error::Error>>(score.frame_at_tick(tick)?.abs_diff(frame));
+    Ok(if far(last)? < far(next)? { last } else { next })
 }
 /// How far into a range a tick is played.
 fn first_frame(score: &Score, tick: u64, range: &Range<u64>) -> Result<u64> {
