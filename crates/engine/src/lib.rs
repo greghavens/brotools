@@ -28,7 +28,7 @@ pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
 pub mod midi;
 mod notes;
-pub use notes::{Controller, NoteChange, Release};
+pub use notes::{Controller, NoteChange, NoteWrite, Past, Release};
 mod naming;
 pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 mod pan;
