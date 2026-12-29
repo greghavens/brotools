@@ -904,20 +904,20 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         }
     }
 }
-/// The reason why tracks could not move or go, if these lines name such tracks. There
-/// is none if the file is too unfamiliar to tell.
+/// The reason why tracks could not move or go, if that is among what got lost.
+/// There is none if the file is too unfamiliar to tell.
 pub(super) fn why_tracks_stay(
     raw: &[u8],
     doc: &super::Document,
     homes: &Homes,
     now: &Session,
-    lines: &[String],
+    lost: &[Lost],
 ) -> Option<String> {
-    let named = |l: &String| l.starts_with("Track order") || l.contains("removed track");
+    let stay = |l: &Lost| l.what == "removed track" || *l == Lost::from("Track order");
     let Ok(Some(mixer)) = &doc.mixer else {
         return None;
     };
-    if !lines.iter().any(named) {
+    if !lost.iter().any(stay) {
         return None;
     }
     let c = super::container::Container::parse(raw).ok()?;
