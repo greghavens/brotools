@@ -731,9 +731,16 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
         .collect::<BTreeSet<_>>();
     for track in left.into_iter().map(|n| &reopened.tracks[n]) {
         // A master fader that left unity gets a second track for its inserts.
-        // One that was there before is missed.
-        let made = |o| racks.contains(&o) && find(&before.tracks, o).is_none();
-        if !track.origin.is_some_and(made) {
+        // Buses are made up for tracks that lead nowhere now, and those tracks
+        // are named. Either is missed if it was there before.
+        let made = match track.origin {
+            Some(o) => racks.contains(&o) && find(&before.tracks, o).is_none(),
+            None => {
+                let same = |t: &Track| t.origin.is_none() && t.name == track.name;
+                track.routing.auxiliary && !before.tracks.iter().any(same)
+            }
+        };
+        if !made {
             out.push(Lost::of(track, "removed track"));
         }
     }
