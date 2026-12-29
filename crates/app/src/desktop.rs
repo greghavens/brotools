@@ -2064,7 +2064,7 @@ impl Studio {
         let place = Rect::from_center_size(place, vec2(26., 12.));
         let on = self.board.focus == focus::Focus::Commands;
         if tracks::field(ui, place, "Commands Keyboard Focus", "a–z", on).clicked() {
-            self.board.focus.press(focus::Focus::Commands);
+            self.board.press_focus(focus::Focus::Commands);
         }
         if found {
             action = None;
