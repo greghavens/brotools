@@ -578,6 +578,7 @@ impl Studio {
         self.settle_mix();
     }
     fn settle_mix(&mut self) {
+        self.settle_early();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
