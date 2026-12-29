@@ -94,6 +94,9 @@ pub struct Session {
     /// was made when all of them were in float.
     #[serde(default, skip_serializing_if = "Depth::is_plain")]
     pub bit_depth: Depth,
+    /// New stereo recordings get a mono file for each side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_stereo: bool,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -295,6 +298,7 @@ impl Session {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            split_stereo: false,
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
