@@ -690,20 +690,26 @@ fn a_vca_master_holds_no_other_edit_back() {
 }
 #[test]
 fn a_vca_master_without_a_group_keeps_the_tracks() {
-    let mut blocks = tables(&[]);
-    let strips = find(&mut blocks, 0x2624);
-    let kind = 0x261du16.to_le_bytes();
-    let at = (7..strips.len()).find(|&n| strips[n - 7] == 0x5a && strips[n..n + 2] == kind);
-    let at = at.unwrap();
-    strips[at..at + 2].copy_from_slice(&0x261fu16.to_le_bytes());
-    let raw = document(&blocks, 0xc5);
-    assert!(has_master(&raw));
-    let song = Song::new(&raw);
-    let (mut now, original) = song.open();
-    delete(&mut now, &["Mono"]);
-    let out = original.rewrite(&now).unwrap();
-    assert_eq!(out.missing, ["Mono: removed track", MASTER]);
-    assert!(out.bytes == raw);
+    // Nor do groups that cannot be read hide the reason.
+    for odd in [false, true] {
+        let mut blocks = tables(&[]);
+        if odd {
+            *find(&mut blocks, 0x202b) = block(0x202b, 1, &group("Odd", &[3, 1]));
+        }
+        let strips = find(&mut blocks, 0x2624);
+        let kind = 0x261du16.to_le_bytes();
+        let at = (7..strips.len()).find(|&n| strips[n - 7] == 0x5a && strips[n..n + 2] == kind);
+        let at = at.unwrap();
+        strips[at..at + 2].copy_from_slice(&0x261fu16.to_le_bytes());
+        let raw = document(&blocks, 0xc5);
+        assert!(has_master(&raw));
+        let song = Song::new(&raw);
+        let (mut now, original) = song.open();
+        delete(&mut now, &["Mono"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Mono: removed track", MASTER]);
+        assert!(out.bytes == raw);
+    }
 }
 #[test]
 fn inputs_are_no_reason_for_other_tracks() {
@@ -733,4 +739,47 @@ fn two_lists_of_inputs_stop_no_other_edit() {
     let out = original.rewrite(&now).unwrap();
     assert_eq!(out.missing, ["Bass: removed track"]);
     assert!(out.bytes != raw);
+    // Instruments that keep their order need no list.
+    let (mut now, original) = song.open();
+    put(&mut now, &["Mono", "Keys", "Bass", "Wide"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
+}
+#[test]
+fn a_group_with_more_behind_it_keeps_the_tracks() {
+    // Its end looks like no master, and then a row follows.
+    let mut long = group("Long", &[1, 4])[9..].to_vec();
+    long.extend(3u16.to_le_bytes());
+    let raw = with_groups(&[], &[block(0x202a, 1, &long)]);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Hall"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Hall: removed track"]);
+    assert!(out.bytes == raw);
+    let (mut now, original) = song.open();
+    put(
+        &mut now,
+        &["Mono", "Hall", "Wide", "Room", "Keys", "Master Fader"],
+    );
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Track order"]);
+    assert!(out.bytes == raw);
+}
+#[test]
+fn a_name_is_no_reason() {
+    let raw = with_master();
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    for name in ["Track order notes", "My removed track"] {
+        now.tracks
+            .push(brotools_engine::Track::auxiliary(name.into()));
+    }
+    let out = original.rewrite(&now).unwrap();
+    let lines = [
+        "Track order notes: new track",
+        "My removed track: new track",
+    ];
+    assert_eq!(out.missing, lines);
 }
