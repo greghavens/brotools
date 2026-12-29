@@ -143,3 +143,225 @@ fn trimming_and_separating_leave_automation_alone() -> Result<()> {
     assert_eq!(w.studio.doc.as_ref().unwrap().tracks[0].gain_points, points);
     Ok(())
 }
+/// The same with both tracks as the sides of one.
+fn pair() -> Result<Window> {
+    let mut w = window(true)?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    for side in [1, 2] {
+        let take = brotools_engine::Take {
+            group: 1,
+            lane: 0,
+            side,
+        };
+        doc.tracks[usize::from(side) - 1].take = Some(take);
+    }
+    show(&mut w, doc)?;
+    Ok(w)
+}
+fn show(w: &mut Window, doc: Session) -> Result<()> {
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)
+}
+fn doc(w: &Window) -> Session {
+    w.studio.doc.clone().unwrap()
+}
+fn points(all: &[(u64, f32)]) -> std::sync::Arc<[GainPoint]> {
+    let point = |&(frame, gain): &(u64, f32)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    all.iter().map(point).collect()
+}
+/// One clip as several short ones, each from its own place in the recording.
+fn pieces(doc: &Session, track: usize, all: &[(u64, u64)]) -> Vec<brotools_engine::Clip> {
+    let clip = &doc.tracks[track].clips[0];
+    let piece = |&(start, frames): &(u64, u64)| brotools_engine::Clip {
+        start,
+        frames,
+        offset: start,
+        ..clip.clone()
+    };
+    all.iter().map(piece).collect()
+}
+
+#[test]
+fn each_side_of_a_pair_keeps_its_own_automation() -> Result<()> {
+    let mut w = pair()?;
+    let was = doc(&w);
+    assert!(was.tracks[1].gain_points.is_empty());
+    select(&mut w, 2_000..4_000);
+    w.studio.command(Command::Repeat(1))?;
+    assert_eq!(heard(&w, &[4_100]), [2_100]);
+    assert!(doc(&w).tracks[1].gain_points.is_empty());
+    let mut other = was.clone();
+    other.tracks[1].gain_points = points(&[(0, 1.), (100_000, 0.)]);
+    show(&mut w, was)?;
+    select(&mut w, 2_000..4_000);
+    run(&mut w, Action::Copy(false));
+    show(&mut w, other.clone())?;
+    select(&mut w, 8_000..8_000);
+    run(&mut w, Action::Paste);
+    assert_eq!(heard(&w, &[8_100]), [2_100], "{}", w.studio.status);
+    assert_eq!(doc(&w).tracks[1].gain_points, other.tracks[1].gain_points);
+    Ok(())
+}
+#[test]
+fn a_pair_closes_up_to_a_lock_on_either_side() -> Result<()> {
+    let mut w = pair()?;
+    let mut was = doc(&w);
+    for t in 0..2 {
+        was.tracks[t].clips = pieces(&was, t, &[(0, 100), (200, 100)]);
+    }
+    was.tracks[1].clips[1].props.lock.time = true;
+    show(&mut w, was)?;
+    w.studio.mode = tools::Mode::Shuffle;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    run(&mut w, Action::Delete);
+    let now = doc(&w);
+    let starts = |t: usize| {
+        now.tracks[t]
+            .clips
+            .iter()
+            .map(|c| c.start)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(0), [200], "{}", w.studio.status);
+    assert_eq!(starts(1), [200]);
+    assert_eq!(heard(&w, &[200, 5_000]), [200, 5_000]);
+    Ok(())
+}
+#[test]
+fn a_group_leaves_the_automation_of_a_clip_between_alone() -> Result<()> {
+    let mut w = window(true)?;
+    let mut was = doc(&w);
+    was.tracks[0].clips = pieces(&was, 0, &[(0, 1_000), (2_000, 1_000)]);
+    was.group_clips(&BTreeSet::from([0]), 0..3_000, None)?;
+    let other = pieces(&was, 0, &[(1_200, 600)]);
+    let other = other.into_iter().map(|mut c| {
+        c.props = Default::default();
+        c
+    });
+    was.tracks[0].clips.extend(other);
+    show(&mut w, was)?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    w.studio.command(Command::Repeat(1))?;
+    assert_eq!(
+        heard(&w, &[3_100, 4_500, 5_100]),
+        [100, 4_500, 2_100],
+        "{}",
+        w.studio.status
+    );
+    run(&mut w, Action::Undo(false));
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    run(&mut w, Action::Copy(true));
+    assert_eq!(doc(&w).tracks[0].clips.len(), 1, "{}", w.studio.status);
+    assert_eq!(heard(&w, &[1_300, 1_700]), [1_300, 1_700]);
+    Ok(())
+}
+#[test]
+fn a_new_start_in_the_clip_properties_moves_automation() -> Result<()> {
+    for follow in [true, false] {
+        let mut w = window(follow)?;
+        w.studio.span = None;
+        w.studio.selection = Some((0, 0));
+        let mut clip = doc(&w).tracks[0].clips[0].clone();
+        clip.start = 3_000;
+        run(&mut w, Action::Edit(clip.clone()));
+        assert_eq!(
+            doc(&w).tracks[0].clips[0].start,
+            3_000,
+            "{}",
+            w.studio.status
+        );
+        let new = if follow { 1_000 } else { 4_000 };
+        assert_eq!(heard(&w, &[4_000]), [new]);
+        // A trim of the start leaves it.
+        let old = doc(&w).tracks[0].gain_points.clone();
+        w.studio.span = None;
+        w.studio.selection = Some((0, 0));
+        (clip.start, clip.offset, clip.frames) = (3_500, 500, clip.frames - 500);
+        run(&mut w, Action::Edit(clip));
+        assert_eq!(
+            doc(&w).tracks[0].clips[0].start,
+            3_500,
+            "{}",
+            w.studio.status
+        );
+        assert_eq!(doc(&w).tracks[0].gain_points, old);
+    }
+    Ok(())
+}
+#[test]
+fn a_paste_says_that_a_send_is_missing() -> Result<()> {
+    let mut w = window(true)?;
+    let mut was = doc(&w);
+    was.tracks
+        .push(brotools_engine::Track::auxiliary("Bus".into()));
+    was.tracks[0].routing.sends = vec![brotools_engine::Send {
+        bus: "Bus".into(),
+        gain: 0.5,
+        gain_points: points(&[(0, 0.), (10_000, 1.)]),
+        ..Default::default()
+    }];
+    show(&mut w, was)?;
+    for (track, short) in [(1, true), (0, false)] {
+        select(&mut w, 2_000..4_000);
+        run(&mut w, Action::Copy(false));
+        w.studio.span = Some(tools::Span::new(track, 8_000));
+        run(&mut w, Action::Paste);
+        assert!(w.studio.status.starts_with("Pasted"), "{}", w.studio.status);
+        assert_eq!(w.studio.status.ends_with(SHORT), short);
+    }
+    Ok(())
+}
+#[test]
+fn automation_of_notes_fits_the_tempo_where_it_goes() -> Result<()> {
+    use brotools_engine::midi::{Event, MidiTrack};
+    // 60 beats a minute, and 120 from the fourth beat on.
+    let mut w = window(true)?;
+    let mut was = doc(&w);
+    let mut keys = brotools_engine::Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let event = |tick, status, data: &[u8]| Event {
+        tick,
+        status,
+        meta: (status == 0xff).then_some(0x2f),
+        data: data.to_vec(),
+    };
+    let events = vec![
+        event(0, 0x90, &[60, 100]),
+        event(480, 0x80, &[60, 0]),
+        event(480, 0xff, &[]),
+    ];
+    keys.midi = Some(MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: events.into(),
+    });
+    keys.gain_points = points(&[(0, 0.), (24_000, 0.5), (48_000, 1.)]);
+    was.tracks.insert(0, keys);
+    was.set_tempo(0, Some(1_000_000))?;
+    was.set_tempo(4 * 480, Some(500_000))?;
+    show(&mut w, was.clone())?;
+    for musical in [0u64, 1] {
+        show(&mut w, was.clone())?;
+        select(&mut w, 0..48_000);
+        if musical == 0 {
+            run(&mut w, Action::Copy(false));
+            select(&mut w, 192_000..192_000);
+            run(&mut w, Action::Paste);
+        } else {
+            w.studio.command(Command::Repeat(5))?;
+        }
+        let status = &w.studio.status;
+        // Copies four beats on and later last half as long.
+        assert_eq!(heard(&w, &[192_000 + 6_000]), [25_000], "{status}");
+        assert_eq!(heard(&w, &[192_000 + 18_000]), [75_000], "{status}");
+    }
+    Ok(())
+}
