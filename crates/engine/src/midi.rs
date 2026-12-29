@@ -24,10 +24,51 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<u8>,
     pub data: Vec<u8>,
+    /// How the note that begins here was played, once a command changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<Box<Played>>,
+}
+
+/// What Restore Performance brings back. Time and pitch say how far commands
+/// have moved the note, so that a move by hand stays.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Played {
+    /// Ticks from where the note begins to where it was played.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<u8>,
+    /// Semitones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<i16>,
+}
+impl Played {
+    fn valid(&self) -> bool {
+        self.length != Some(0)
+            && self.velocity.is_none_or(|v| (1..=127).contains(&v))
+            && self.release.is_none_or(|v| v < 128)
+    }
+    /// Nothing, once the note is as it was played.
+    pub(super) fn boxed(self) -> Option<Box<Self>> {
+        (self != Self::default()).then(|| Box::new(self))
+    }
+}
+/// The first of these values, unless it is back.
+pub(super) fn first<T: PartialEq>(was: Option<T>, old: T, new: &T) -> Option<T> {
+    Some(was.unwrap_or(old)).filter(|first| first != new)
 }
 
 impl Event {
     pub fn valid(&self) -> bool {
+        let played = |was: &Played| was.valid() && self.on();
+        self.formed() && self.was.as_deref().is_none_or(played)
+    }
+    fn formed(&self) -> bool {
         if self.data.len() > 0x0fff_ffff {
             return false;
         }
@@ -700,6 +741,17 @@ impl Session {
             let stop = edit.tick.checked_add(edit.length).ok_or("tick overflow")?;
             let off_status = events.get(b).map_or(0x80, |e| e.status & 0xf0);
             let off_velocity = events.get(b).map_or(0, |e| e.data[1]);
+            let was = events.get(a).and_then(|old| {
+                let mut was = old.was.as_deref().cloned().unwrap_or_default();
+                let long = events[b].tick - old.tick;
+                was.velocity = first(was.velocity, old.data[1], &edit.velocity);
+                if edit.length != long {
+                    // Another start is another performance.
+                    let same = edit.tick == old.tick;
+                    was.length = first(was.length, long, &edit.length).filter(|_| same && long > 0);
+                }
+                was.boxed()
+            });
             tagged.push((
                 a,
                 Event {
@@ -707,6 +759,7 @@ impl Session {
                     status: 0x90 | edit.channel,
                     data: vec![edit.key, edit.velocity],
                     meta: None,
+                    was,
                 },
             ));
             tagged.push((
