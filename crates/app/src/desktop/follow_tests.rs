@@ -365,3 +365,46 @@ fn automation_of_notes_fits_the_tempo_where_it_goes() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_picked_repeat_leaves_the_rest_of_shorter_tracks_alone() -> Result<()> {
+    for shuffle in [false, true] {
+        let mut w = window(true)?;
+        let mut was = doc(&w);
+        was.tracks[0].clips = pieces(&was, 0, &[(0, 3_000)]);
+        was.tracks[1].clips = pieces(&was, 1, &[(1_000, 1_000)]);
+        was.tracks[1].gain_points = was.tracks[0].gain_points.clone();
+        was.group_clips(&BTreeSet::from([0, 1]), 0..3_000, None)?;
+        // Only what is around the short clip belongs to the group.
+        show(&mut w, was.clone())?;
+        if shuffle {
+            w.studio.mode = tools::Mode::Shuffle;
+        }
+        w.studio.span = None;
+        w.studio.selection = Some((0, 0));
+        w.studio.command(Command::Repeat(1))?;
+        assert_eq!(
+            heard(&w, &[3_100, 5_900]),
+            [100, 2_900],
+            "{}",
+            w.studio.status
+        );
+        let later = if shuffle { 5_000 } else { 8_000 };
+        assert_eq!(heard(&w, &[8_000]), [later]);
+    }
+    Ok(())
+}
+#[test]
+fn what_a_trim_cut_off_does_not_hold_a_clip_back() -> Result<()> {
+    let mut w = window(true)?;
+    let mut was = doc(&w);
+    was.tracks[0].clips = pieces(&was, 0, &[(0, 1_000)]);
+    show(&mut w, was)?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    let mut clip = doc(&w).tracks[0].clips[0].clone();
+    (clip.start, clip.offset, clip.frames) = (100, 200, 800);
+    run(&mut w, Action::Edit(clip));
+    assert_eq!(doc(&w).tracks[0].clips[0].start, 100, "{}", w.studio.status);
+    assert_eq!(heard(&w, &[100, 800, 2_000]), [200, 900, 2_000]);
+    Ok(())
+}
