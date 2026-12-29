@@ -731,8 +731,10 @@ fn late_capture_starts_later_and_an_unheard_take_is_empty() {
         place(2, 1000, 160, 90),
     ];
     assert_eq!(take.placements(250), placed);
+    assert_eq!(take.held(250), 250);
     (take.passes, take.lead) = (None, 500);
     assert_eq!(take.placements(500), []);
+    assert_eq!(take.held(500), 0);
 }
 
 #[test]
