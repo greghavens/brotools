@@ -1001,6 +1001,12 @@ impl Multitrack {
             (self.start.saturating_add(frames), None)
         }
     }
+    /// So far only what plays before the take was heard.
+    pub fn early(&self) -> bool {
+        let heard = self.frames().saturating_add_signed(-self.shared.lead());
+        let before = self.shared.rolls()[0];
+        before > 0 && heard.min(self.shared.span()) <= before
+    }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
         let gone = self.source.as_ref().is_some_and(|s| s.lost().is_some());
