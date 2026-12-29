@@ -624,3 +624,24 @@ fn a_pedal_from_a_later_tick_stays_behind_the_release() -> Result<()> {
     assert_eq!(stop(&doc), before);
     Ok(())
 }
+#[test]
+fn ticks_that_play_together_stay_apart() -> Result<()> {
+    // At 32,000 ticks a beat a frame at 48 kHz holds more than one of them.
+    let more = [
+        event(2, 0xb0, &[1, 5]),
+        event(3, 0xb0, &[64, 127]),
+        event(4, 0xb0, &[64, 0]),
+        event(5, 0xb0, &[64, 127]),
+        event(90_000, 0xb0, &[64, 0]),
+    ];
+    let mut keys = track(&[(0, 2, 60), (3, 40, 62)], &more);
+    keys.midi.as_mut().unwrap().ppq = 32_000;
+    let doc = session(vec![keys])?;
+    for range in [0..80_000, 1..70_000, 2..9, 3..4, 0..3] {
+        let mut next = doc.clone();
+        let own = next.copy_controllers(0, range.clone(), Moves::All)?;
+        next.paste_controllers(0, range.clone(), &own)?;
+        assert_eq!(next, doc, "{range:?}");
+    }
+    Ok(())
+}
