@@ -501,7 +501,7 @@ fn strips_that_cannot_be_made_silence_only_what_changed() -> Result<()> {
     let mut doc = room.studio.doc.clone().unwrap();
     doc.tracks[2].inserts.clear();
     let player = room.studio.player(&doc)?;
-    room.studio.playback = Some(room.studio.start(player)?);
+    room.studio.playback = Some(room.studio.start(player, None)?);
     room.studio.paused = false;
     assert!(every(&room.step(12), [0.; 2]));
     room.studio.end_playback("Stopped");
@@ -764,6 +764,30 @@ fn playback_stops_where_a_nudge_ends_the_session() -> Result<()> {
     room.step(2);
     nudge(&mut room, 20_000, false);
     assert_eq!(room.studio.end, 48_000);
+    assert!(room.studio.playback.is_none());
+    assert_eq!(room.studio.cursor, 48_000);
+    Ok(())
+}
+/// The window learns of the end only later.
+#[test]
+fn a_nudge_right_after_the_end_leaves_the_cursor_there() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.pick_clip(0, 0);
+    room.studio.run(Action::Seek(46_000))?;
+    room.play()?;
+    let over = |s: &Studio| {
+        s.playback
+            .as_ref()
+            .is_none_or(|p| p.ctrl.done.load(Relaxed))
+    };
+    for _ in 0..200 {
+        if !over(&room.studio) {
+            room.step(1);
+        }
+    }
+    assert!(room.studio.playback.is_some() && over(&room.studio));
+    nudge(&mut room, 100, true);
+    assert_eq!(room.studio.end, 48_100);
     assert!(room.studio.playback.is_none());
     assert_eq!(room.studio.cursor, 48_000);
     Ok(())
