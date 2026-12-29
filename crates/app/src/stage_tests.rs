@@ -311,6 +311,36 @@ fn a_player_runs_into_its_loop_and_ends_where_told() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_cue_never_jumps_however_short_its_parts_are() {
+    for (before, own) in [
+        (1, 1),
+        (120, 24),
+        (239, 241),
+        (5000, 24),
+        (5000, 5000),
+        (0, 24),
+    ] {
+        let cue = Cue {
+            tracks: Arc::from([]),
+            open: before..before + own,
+            gone: 0,
+            fade: 240,
+        };
+        let level = |n: u64| cue.level(n as usize);
+        let steps = |range: std::ops::Range<u64>, fade: u64| {
+            let step = |n: u64| (level(n) - level(n + 1)).abs();
+            range.into_iter().all(|n| step(n) < 1.01 / fade as f32)
+        };
+        if before > 0 {
+            // Closed on the last frame before the take.
+            assert_eq!(level(before - 1), 0.);
+            assert!(steps(0..before - 1, before.min(240)));
+        }
+        assert!(steps(before..before + own + 1000, 240), "{before} {own}");
+        assert_eq!(level(before + own + 240), 0.);
+    }
+}
+#[test]
 fn a_led_player_follows_its_faders_only_when_told() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (music, mut player) = backing(dir.path(), 48000, 4000)?;
