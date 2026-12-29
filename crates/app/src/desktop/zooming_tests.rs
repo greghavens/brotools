@@ -293,10 +293,12 @@ fn a_drag_and_its_way_back_change_nothing() -> Result<()> {
             part(&mut w, vec![Event::PointerMoved(at)]);
         }
         assert!(!w.studio.sight().alike(&was));
-        // The last step comes together with the release.
+        // The last step comes together with the release, and the pointer goes
+        // on after it.
         let last = [
             Event::PointerMoved(from),
             button(from, false, Modifiers::NONE),
+            Event::PointerMoved(from.lerp(far, 0.2)),
         ];
         part(&mut w, last.into());
         assert!(w.studio.sight().alike(&was), "{:?}", w.studio.sight());
