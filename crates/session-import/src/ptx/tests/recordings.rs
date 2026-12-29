@@ -1202,6 +1202,38 @@ fn a_take_that_fits_is_not_named_for_one_that_does_not() {
 }
 
 #[test]
+fn a_take_of_the_recorder_brings_its_own_time() {
+    let mono = record(1, [1, 32], 96_000, "Pro Tools", 1, 0);
+    let wide = record(2, [2, 16], 48_000, "Another", 1, 0);
+    let mut song = Song::new(&listing([mono, wide]));
+    take(&song.file("Mono.wav"), (1, 32, Float), 48_000, 96_000);
+    let path = song.dir.path().join("Song/Song.ptx");
+    let opened = open(&path, &Choices::default()).unwrap();
+    (song.now, song.original) = (opened.session, opened.original.unwrap());
+    let vox = song.file("Vox.wav");
+    let mut file = fs::File::options();
+    let mut file = file
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&vox)
+        .unwrap();
+    let mut wav = brotools_engine::WavTake::new(&mut file, 1, 48_000).unwrap();
+    (0..900).for_each(|n| wav.write_sample(n as f32 / 1_000.).unwrap());
+    wav.finalize().unwrap();
+    drop(wav);
+    brotools_engine::stamp(&file, 123_456).unwrap();
+    drop(file);
+    // The clip went elsewhere before the first save.
+    song.track("Mono")
+        .clips
+        .push(clip("Vox.wav", 900_000, 0, 900));
+    let saved = song.kept();
+    let vox = said(&records(&saved)[2]);
+    assert_eq!((vox.time, vox.frames, &*vox.maker), (123_456, 900, ""));
+}
+
+#[test]
 fn a_date_that_changes_during_a_save_elsewhere_stops_it() {
     let mut song = Song::new(&blocks(0));
     take(&song.file("Vox.wav"), MONO, 48_000, 900);
