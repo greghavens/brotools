@@ -100,17 +100,17 @@
 <li><kbd>P</kbd>, <kbd>;</kbd>: go to the track above or below. Hold Shift to extend the selection.</li>
 </ul>
 <p>On a Mac, Control with one of these keys does the same while the button is off.</p>
-<p>With the Clip List on, type the start of a clip’s name to select it. With the Groups List on, type a group’s letter to switch it on or off.</p>
+<p>With the Clip List on, type the start of a clip’s name to select it. With the Groups List on, type a group’s letter as the list shows it, such as <kbd>b</kbd> or <kbd>2</kbd> <kbd>a</kbd>, to switch it on or off.</p>
 <h2 id="clipboard">Clipboard</h2>
 <p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste.</p>
 <p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
 <p>Opening another session or saving to a new location clears the clipboard.</p>
 <h2 id="clip-mute-and-stereo-edits">Clip mute and stereo edits</h2>
-<p>Select an audio clip and press <kbd>U</kbd> to toggle mute. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
+<p>Select an audio clip and press <kbd>Ctrl M</kbd> to toggle mute. <kbd>U</kbd> does the same while the commands do not have the Keyboard Focus. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
 <p>On linked split pairs, mute, drag, trim, split, deletion and crossfade actions apply to both members in one history entry. A source trim preserves the offset difference between the left and right recordings.</p>
 <p>Mismatched clip placement blocks linked edits until the session has matching channel rows.</p>
 <h2 id="crossfades">Crossfades</h2>
-<p>Overlap two clips on a track, select one and put the cursor in the overlap. Use <strong>Fades</strong> or <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
+<p>Overlap two clips on a track, select one and put the cursor in the overlap. Use <strong>Fades</strong> or <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear. With the commands on the <a href="#keyboard-focus">Keyboard Focus</a>, <kbd>F</kbd> is equal power and <kbd>X</kbd> cuts. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
 <p>Crossfades replace the two inner ramps and keep the outer fades and source positions.</p>
 <p>One-frame, nested and three-way overlaps are rejected. Reduce an overlapping outer ramp before retrying.</p>
 <h2 id="markers-and-memory-locations">Markers and memory locations</h2>
