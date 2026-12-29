@@ -116,8 +116,10 @@ impl Session {
             pads,
             spare: vec![[0.; 2]; most],
         }));
-        // Both follow one reading of the faders, which this keeps.
+        // Both follow one reading of the faders, which this keeps. The first
+        // counts as it is.
         player.enable_monitoring();
+        player.fresh = true;
         Ok(())
     }
 }
@@ -165,10 +167,10 @@ impl Player {
         }
         let keys = self.keys.as_mut()?;
         let count = count.min(keys.spare.len());
-        let due = count.min(due as usize);
         keys.follow(self.graph.as_ref(), self.monitor.as_deref());
         keys.player.playing = runs;
-        keys.player.render(&mut keys.spare[..due]);
+        // All of the block, to be in step if its owner goes on after all.
+        keys.player.render(&mut keys.spare[..count]);
         let tap = keys.player.tap.as_mut()?;
         if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
@@ -177,6 +179,7 @@ impl Player {
                 }
             }
         }
+        tap.end(due.min(count as u64) as usize);
         Some(tap)
     }
 }
