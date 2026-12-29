@@ -293,7 +293,11 @@ fn mono_halves_add_up_to_the_stereo_track() -> Result<()> {
             });
             doc.tracks = vec![doc.tracks[source].clone(), doc.tracks[4].clone()];
             let whole = render(&doc, &b.path, &mut b.pool)?;
+            doc.mark_tracks();
+            let source = doc.clone();
             let new = doc.split_to_mono(&b.path, &mut b.pool, &set([0]))?;
+            let marked = |i: &usize| doc.tracks[*i].props.mark.id().is_some();
+            assert!(!new.iter().any(marked) && source.tracks[0].props.mark.id().is_some());
             assert_eq!(new, set([1, 2]));
             let name = doc.tracks[0].name.clone();
             assert_eq!(doc.tracks[1].name, format!("{name}.L"));
