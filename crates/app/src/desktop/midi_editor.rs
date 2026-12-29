@@ -21,12 +21,14 @@ pub(super) struct Editors {
     pub edit: Hand,
     /// What the Pencil of the Edit window draws.
     pub shape: Shape,
+    /// How long and how loud its notes are.
+    pub entry: entry::Entry,
     pub held: Option<Held>,
     pub spot: Option<Spot>,
     /// The insertion point as a tick, and the cursor that stands for it. The
     /// cursor itself cannot leave the session, but new notes may.
     pub mark: Option<(u64, u64)>,
-    /// Notes stay quiet while they are edited.
+    /// Notes stay quiet while they are edited, in every window.
     pub silent: bool,
     /// Sounding notes and when they began.
     pub ringing: Vec<(Playback, Instant)>,
@@ -137,8 +139,7 @@ pub(super) struct Editor {
     pub shape: Shape,
     pub mode: Mode,
     pub grid: Value,
-    pub length: Value,
-    pub velocity: u8,
+    pub entry: entry::Entry,
     /// The first tick in view, and the width of a quarter note.
     from: f64,
     wide: f32,
@@ -182,8 +183,7 @@ impl Editor {
             shape: Shape::Free,
             mode: Mode::Grid,
             grid: Value::new(16),
-            length: Value::new(4),
-            velocity: 80,
+            entry: entry::Entry::default(),
             from: 0.,
             wide: 60.,
             top: 0.,
@@ -640,7 +640,7 @@ impl Studio {
                 let id = self.editors.next;
                 self.editors.next += 1;
                 let mut twin = ed.twin(id);
-                (twin.grid, twin.length, twin.velocity) = (ed.grid, ed.length, ed.velocity);
+                (twin.grid, twin.entry) = (ed.grid, ed.entry);
                 self.editors.open.push(twin);
             }
             Some(Ask::Target) => {
@@ -1026,8 +1026,8 @@ impl Studio {
             shape: ed.shape,
             snap: gridded.then_some(&nearest),
             line: &|t| grid.edges(&(t..=t), &bars).get(1).map_or(u64::MAX, |l| *l),
-            length: ed.length,
-            velocity: ed.velocity,
+            length: ed.entry.length(Some(ed.grid)),
+            velocity: ed.entry.velocity,
         };
         let press = ui.interact(notes, ui.id().with("notes"), egui::Sense::click_and_drag());
         pane.paint(&p, &ed.hand, &tint, &label);
@@ -1454,7 +1454,7 @@ impl Studio {
         if down != old {
             ui.data_mut(|d| d.insert_temp(last, down));
             if let (Some(key), Some(t)) = (down, ed.pencil.first()) {
-                did.push(Did::Sound(*t, key, ed.velocity));
+                did.push(Did::Sound(*t, key, ed.entry.velocity));
             }
         }
         // Three small switches above the keys.
@@ -1754,24 +1754,9 @@ impl Studio {
                 }
             }
         });
-        let place = at(o, 13., 298., 14., 26.);
-        let help = format!("Default note duration · {}", ed.length.name());
-        let press = popup(ui, place, "Default Note Duration", &help, "");
-        icons::mark(
-            ui,
-            place.with_max_x(place.right() - 9.),
-            ed.length.art(),
-            NUMBER,
-        );
-        egui::Popup::menu(&press)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| values(ui, &mut ed.length));
-        let place = at(o, 13., 326., 14., 24.);
-        ui.scope(|ui| {
-            tracks::numbers(ui);
-            ui.put(place, egui::DragValue::new(&mut ed.velocity).range(1..=127))
-                .on_hover_text("Default note on velocity");
-        });
+        let place = at(o, 13., 296., 14., 29.);
+        ed.entry.duration(ui, place, Some(ed.grid));
+        ed.entry.loudness(ui, at(o, 13., 326., 14., 24.));
         let place = at(o, 12., 352., 16., 21.);
         let press = key(
             ui,
@@ -1782,12 +1767,7 @@ impl Studio {
             )
             .lit(!self.editors.silent, NUMBER_DIM),
         );
-        let art = if self.editors.silent {
-            "velocity-off"
-        } else {
-            "velocity-on"
-        };
-        icons::mark(ui, place, art, LABEL);
+        icons::mark(ui, place, "tool-scrubber", LABEL);
         if press.clicked() {
             self.editors.silent = !self.editors.silent;
         }
@@ -1955,9 +1935,16 @@ fn at(o: egui::Pos2, top: f32, left: f32, high: f32, wide: f32) -> Rect {
     Rect::from_min_size(o + vec2(left, top), vec2(wide, high))
 }
 /// Green words on black with a triangle.
-fn popup(ui: &mut egui::Ui, place: Rect, name: &str, help: &str, words: &str) -> egui::Response {
+pub(super) fn popup(
+    ui: &mut egui::Ui,
+    place: Rect,
+    name: &str,
+    help: &str,
+    words: &str,
+) -> egui::Response {
     let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
-    press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, name));
+    let on = ui.is_enabled();
+    press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, on, name));
     let field = place.with_max_x(place.right() - 9.);
     ui.painter_at(field).text(
         field.left_center(),
@@ -1970,20 +1957,23 @@ fn popup(ui: &mut egui::Ui, place: Rect, name: &str, help: &str, words: &str) ->
     icons::mark(ui, arrow, "dropdown-small", LABEL);
     press.on_hover_text(help)
 }
-fn values(ui: &mut egui::Ui, value: &mut Value) {
+/// The note values. Returns whether one was chosen.
+pub(super) fn values(ui: &mut egui::Ui, value: &mut Value) -> bool {
+    let mut chosen = false;
     for (part, name) in Value::PARTS {
         if ui.selectable_label(value.part == part, name).clicked() {
-            value.part = part;
+            (value.part, chosen) = (part, true);
             ui.close();
         }
     }
     ui.separator();
     if ui.checkbox(&mut value.dotted, "Dotted").changed() {
-        value.triplet = false;
+        (value.triplet, chosen) = (false, true);
     }
     if ui.checkbox(&mut value.triplet, "Triplet").changed() {
-        value.dotted = false;
+        (value.dotted, chosen) = (false, true);
     }
+    chosen
 }
 fn shapes(ui: &mut egui::Ui, ed: &mut Editor) {
     if pencils(ui, &mut ed.shape) {
@@ -2049,7 +2039,7 @@ fn midi_grid(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
     let press = popup(ui, words, "Grid value", "Grid value", &ed.grid.name());
     egui::Popup::menu(&press)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| values(ui, &mut ed.grid));
+        .show(|ui| _ = values(ui, &mut ed.grid));
 }
 fn display_menu(ui: &mut egui::Ui, ed: &mut Editor) {
     let mut soon = false;
