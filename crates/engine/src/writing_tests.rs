@@ -497,9 +497,9 @@ fn no_strip_waits_for_the_fade_of_another() -> Result<()> {
     let mut bus = Track::auxiliary("Late".into());
     bus.gain = 0.;
     doc.tracks.push(bus);
-    for i in 1..3 {
-        doc.tracks[i].routing.output = Some("Late".into());
-        doc.tracks[i].gain_points = vec![point(0, 0.5)].into();
+    for track in &mut doc.tracks[1..3] {
+        track.routing.output = Some("Late".into());
+        track.gain_points = vec![point(0, 0.5)].into();
     }
     doc.tracks[0].gain_points = vec![point(0, 0.5)].into();
     let mut player = doc.metered(&path, &mut MediaPool::default())?;
@@ -522,8 +522,8 @@ fn no_strip_waits_for_the_fade_of_another() -> Result<()> {
     let mut next = curves([0.8, 0.8, 0.8]);
     doc.tracks[0].gain = 0.5;
     doc.tracks[1].gain = 0.5;
-    for i in 0..2 {
-        assert!(player.mixer().set(i, &doc.tracks[i]));
+    for (i, track) in doc.tracks[..2].iter().enumerate() {
+        assert!(player.mixer().set(i, track));
     }
     player.look();
     assert!(!player.turn_over(&mut next));
