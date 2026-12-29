@@ -219,6 +219,7 @@ fn only_the_recordings_that_were_reviewed_are_copied() {
     *other.last_mut().unwrap() ^= 1;
     let away = song.dir.path().join("Away");
     fs::create_dir(&away).unwrap();
+    let away = away.canonicalize().unwrap();
     let far = away.join("Song.ptx");
     let out = original.rewrite(&now).unwrap();
     let plan = original.plan_copies(&far, &out).unwrap();
@@ -421,6 +422,7 @@ fn a_replaced_recording_shows_with_the_same_size_and_time() {
     let (now, original) = song.open();
     let away = song.dir.path().join("Away");
     fs::create_dir(&away).unwrap();
+    let away = away.canonicalize().unwrap();
     let out = original.rewrite(&now).unwrap();
     let plan = original.plan_copies(&away.join("Song.ptx"), &out).unwrap();
     plan.carry_out(&away).unwrap();
