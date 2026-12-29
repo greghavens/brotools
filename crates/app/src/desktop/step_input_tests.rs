@@ -412,7 +412,7 @@ fn notes_that_begin_alike_are_nobodys() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_rest_past_the_end_ends_a_pause_and_is_not_played() -> Result<()> {
+fn a_rest_past_the_end_makes_the_session_longer() -> Result<()> {
     let mut w = window()?;
     silent(&mut w);
     let music = w.studio.end;
@@ -423,56 +423,65 @@ fn a_rest_past_the_end_ends_a_pause_and_is_not_played() -> Result<()> {
     let ctx = w.ctx.clone();
     w.studio.poll_playback(&ctx);
     w.studio.cursor = music - 100;
+    let least = |w: &Shown| w.studio.doc.as_ref().unwrap().minimum_frames;
+    let start = least(&w);
+    let mut ends = vec![];
     for _ in 0..2 {
         w.studio.step_press(Press::Next)?;
         w.studio.poll_playback(&ctx);
         w.frame(vec![]);
+        ends.push(w.studio.cursor);
     }
     assert!(w.studio.playback.is_none());
     let at = w.studio.cursor;
     assert!(at > music + 20_000, "{at}");
-    assert_eq!((w.studio.end, w.studio.music_end()), (at, music));
-    // Nothing is there to play, so it begins again, and a loop fits.
+    assert_eq!((w.studio.end, least(&w)), (at, Some(at)));
+    // All of it can be played, also as a loop.
     w.studio.cycle = Default::default();
-    w.studio.cycle.resize(w.studio.music_end());
+    w.studio.cycle.resize(at);
     w.studio.cycle.enabled = true;
-    w.studio.run(Action::Play)?;
-    assert!(w.studio.playback.is_some());
-    w.studio.end_playback("Stopped");
-    // An edit measures the session anew.
-    draw(&mut w, 2, 0, 60);
-    assert_eq!((w.studio.end, w.studio.music_end()), (music, music));
-    Ok(())
-}
-#[test]
-fn a_revert_takes_rests_at_the_end_back() -> Result<()> {
-    let mut w = window()?;
-    silent(&mut w);
-    let doc = w.studio.doc.clone().unwrap();
-    w.studio.path = w.studio.path.with_file_name("Rests.json");
-    doc.save_new(&w.studio.path)?;
-    w.studio.saved = Some(doc.clone());
-    let music = w.studio.end;
-    w.studio.action(Action::Seek(music - 100));
-    for _ in 0..2 {
-        w.studio.step_press(Press::Next)?;
-    }
-    assert!(w.studio.cursor > music && w.studio.end > music);
-    // Only a color changes, so the timeline is not measured anew.
-    let mut next = doc.clone();
-    next.tracks[0].props.color = Some([1, 2, 3]);
-    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
-    w.studio.refresh(next, path, pool)?;
-    assert!(w.studio.end > w.studio.music_end());
-    w.studio.revert()?;
-    assert_eq!((w.studio.end, w.studio.music_end()), (music, music));
-    assert!(w.studio.cursor <= music);
-    w.studio.cycle = Default::default();
-    w.studio.cycle.resize(w.studio.music_end());
-    w.studio.cycle.enabled = true;
+    w.studio.action(Action::Seek(music));
     w.studio.run(Action::Play)?;
     assert!(w.studio.playback.is_some(), "{}", w.studio.status);
     w.studio.end_playback("Stopped");
+    w.studio.cycle.enabled = false;
+    w.studio.action(Action::Seek(at));
+    // A step taken back takes its rest along.
+    w.studio.step_press(Press::Undo)?;
+    assert_eq!((w.studio.cursor, w.studio.end), (ends[0], ends[0]));
+    w.studio.step_press(Press::Undo)?;
+    assert_eq!((w.studio.end, least(&w)), (music, start));
+    Ok(())
+}
+#[test]
+fn a_note_and_the_rest_of_its_step_are_one_edit() -> Result<()> {
+    let mut w = window()?;
+    let music = w.studio.end;
+    let before = w.studio.doc.clone().unwrap();
+    w.studio.editing.steps.length = 50;
+    w.studio.action(Action::Seek(music));
+    let done = w.studio.history.done();
+    strike(&mut w, 60);
+    assert_eq!(notes(&w, 2).len(), 1, "{}", w.studio.status);
+    assert_eq!(w.studio.history.done(), done + 1);
+    let long = w.studio.end;
+    assert!(long > music && w.studio.cursor == long);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(
+        (w.studio.doc.as_ref(), w.studio.end),
+        (Some(&before), music)
+    );
+    w.studio.run(Action::Undo(true))?;
+    assert_eq!(w.studio.end, long);
+    // Longer notes need no such help.
+    w.studio.editing.steps.length = 100;
+    w.studio.action(Action::Seek(long));
+    strike(&mut w, 62);
+    w.studio.step_press(Press::Next)?;
+    strike(&mut w, 64);
+    let doc = w.studio.doc.as_ref().unwrap();
+    assert_eq!(doc.minimum_frames, None);
+    assert_eq!(w.studio.end, w.studio.cursor);
     Ok(())
 }
 #[test]
