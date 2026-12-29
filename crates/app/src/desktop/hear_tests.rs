@@ -698,3 +698,73 @@ fn a_track_that_plays_drives_the_plug_ins_of_an_input() -> Result<()> {
     assert!(left > 0. && left < 0.25, "{left}");
     Ok(())
 }
+fn nudge(room: &mut Room, by: u32, later: bool) {
+    let by = nudge::Value::Samples(by);
+    room.studio.nudge_selection(nudge::What::Clips, later, by);
+}
+fn starts(room: &Room) -> u64 {
+    room.studio.doc.as_ref().unwrap().tracks[0].clips[0].start
+}
+#[test]
+fn a_nudge_lets_the_session_play_on() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.studio.pick_clip(0, 0);
+    // As many steps as can be undone, and more.
+    for i in 0..132 {
+        nudge(&mut room, 10, i % 2 == 0);
+    }
+    room.play()?;
+    room.step(20);
+    // Punching was turned on since. A nudge starts no recording.
+    room.studio.tape.mode = live::Mode::Quick;
+    let before = room.studio.cursor;
+    assert!(before > 0);
+    nudge(&mut room, 100, true);
+    assert_eq!(starts(&room), 100);
+    assert!(room.studio.playback.is_some() && !room.studio.paused);
+    assert!(room.studio.tape.live.is_none());
+    assert!(room.studio.cursor >= before);
+    room.step(20);
+    assert!(room.studio.cursor > before);
+    // The same for a locked clip, once the user allows it.
+    room.studio.action(edits::Command::EditLock.into());
+    assert!(room.studio.playback.is_none());
+    room.studio.tape.mode = live::Mode::Normal;
+    room.play()?;
+    room.step(10);
+    nudge(&mut room, 100, true);
+    assert_eq!(starts(&room), 100);
+    let Some(edit_dialogs::Dialog::Locked(edit)) = room.studio.editing.dialog.take() else {
+        panic!("{}", room.studio.status);
+    };
+    room.step(10);
+    let before = room.studio.cursor;
+    room.studio.allow(*edit);
+    assert_eq!(starts(&room), 200);
+    assert!(room.studio.playback.is_some());
+    assert!(room.studio.cursor >= before);
+    // One that is paused stays where it is, and does not go on.
+    room.play()?;
+    assert!(room.studio.paused);
+    room.studio.action(edits::Command::EditLock.into());
+    nudge(&mut room, 100, true);
+    assert_eq!(starts(&room), 300);
+    assert!(room.studio.playback.is_none());
+    Ok(())
+}
+#[test]
+fn playback_stops_where_a_nudge_ends_the_session() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.span = Some(tools::Span::over(0..=1, &(0..RATE.into())));
+    nudge(&mut room, 20_000, true);
+    assert_eq!(room.studio.end, 68_000);
+    room.studio.run(Action::Seek(60_000))?;
+    room.play()?;
+    room.step(2);
+    nudge(&mut room, 20_000, false);
+    assert_eq!(room.studio.end, 48_000);
+    assert!(room.studio.playback.is_none());
+    assert_eq!(room.studio.cursor, 48_000);
+    Ok(())
+}
