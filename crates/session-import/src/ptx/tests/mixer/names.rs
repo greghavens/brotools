@@ -17,7 +17,8 @@ fn listed(strips: &[Strip]) -> Vec<Vec<u8>> {
             |ahead: &[u8], gap: usize| [ahead, &text(s.name), &vec![0; gap][..], &mark].concat();
         short.extend(entry(&[0, 2], 6));
         short.extend([n, 0, 0]);
-        rows.extend(block(0x251a, 1, &entry(&[0, 0], 6)));
+        let row = [entry(&[0, 0], 6), u32::from(n).to_le_bytes().to_vec()].concat();
+        rows.extend(block(0x251a, 1, &row));
         every.extend(block(0x210b, 1, &entry(&[2], 4)));
     }
     let count = (strips.len() as u32).to_le_bytes();
@@ -177,6 +178,10 @@ pub(in super::super) fn with(order: &[(&str, u8)]) -> Vec<Vec<u8>> {
         "Mono" => mono.clone(),
         "Wide" => wide.clone(),
         "Keys" => keys.clone(),
+        "Bass" => Strip {
+            name: "Bass",
+            ..keys.clone()
+        },
         "Master" => {
             let quiet = Feed {
                 volume: -60,
