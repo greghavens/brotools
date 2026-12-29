@@ -651,6 +651,23 @@ fn notes_alone_never_land_in_the_time_ahead_of_them() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_moved_note_starts_where_the_new_time_ends() -> Result<()> {
+    let mut was = session(48_000);
+    was.set_tempo(480, Some(200_000))?;
+    let only = Shifts {
+        rulers: false,
+        ..EVERY
+    };
+    // The first note is the closest to sample 20. Heard 24080 samples later it
+    // would be at tick 484, and a cut goes on to 485.
+    let mut doc = was.clone();
+    doc.insert_frames(20..24_100, only)?;
+    assert_eq!(notes(&doc)[0], (0, 485));
+    doc.cut_frames(20..24_100, only)?;
+    assert_eq!(notes(&doc), notes(&was));
+    Ok(())
+}
+#[test]
 fn what_precedes_the_place_stays_with_notes_alone() -> Result<()> {
     let only = Shifts {
         rulers: false,
