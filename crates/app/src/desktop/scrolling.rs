@@ -92,6 +92,10 @@ impl Scrolling {
     pub fn hold(&mut self) {
         self.held = true;
     }
+    /// The window was put back, which is no wish to look elsewhere.
+    pub fn moved(&mut self) {
+        self.last = None;
+    }
     #[cfg(test)]
     pub fn holds(&self) -> bool {
         self.held
