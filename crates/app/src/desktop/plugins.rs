@@ -1465,6 +1465,7 @@ mod tests {
         let session = |names: &[&str]| Session {
             grouping: Default::default(),
             timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1518,6 +1519,7 @@ mod tests {
                 tracks: tracks.into(),
                 grouping: Default::default(),
                 timecode: Default::default(),
+                pan_depth: Default::default(),
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;
