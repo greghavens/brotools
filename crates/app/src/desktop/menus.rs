@@ -160,7 +160,9 @@ impl Studio {
                         }
                     };
                     item(ui, "MIDI Operations Window", "", None);
-                    later(ui, &["Quantize…", "Restore Performance…"]);
+                    let quantize = Some(midi_ops::Page::Quantize);
+                    item(ui, "Quantize…", "Alt+0", quantize);
+                    later(ui, &["Restore Performance…"]);
                     later(ui, &["Flatten Performance…"]);
                     for (name, keys, page) in [
                         ("Change Velocity…", "", midi_ops::Page::Velocity),
