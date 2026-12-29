@@ -1132,6 +1132,11 @@ fn a_writer_held_up_across_the_punch_out_leaves_the_take_as_planned() -> Result<
         assert!(take.frames() >= 120_000);
         let take = takes(take.finish()).remove(0);
         assert!(!take.partial && take.notices.is_empty());
+        // The window places a single pass like this, so only the span ends it.
+        let take = TrackTake {
+            passes: None,
+            ..take
+        };
         let placed = take.placements(120_000);
         assert_eq!((placed[0].start, placed[0].frames), (2000, 48_000));
         let heard = replay(&take, dir.path(), 0, 60_000)?;
