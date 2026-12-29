@@ -1027,7 +1027,7 @@ impl Studio {
                     original = None;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
-                self.editing = Default::default();
+                self.start_anew();
                 self.setup.forget();
                 self.unsaved = unsaved;
                 self.original = original;
