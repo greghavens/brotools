@@ -206,6 +206,9 @@ pub struct Feed {
     ran: u64,
     entry: u64,
     idle: bool,
+    /// Nothing starts from this frame on, and what sounds is let go.
+    pub until: u64,
+    over: bool,
 }
 impl Feed {
     pub fn new(late: usize) -> Self {
@@ -224,14 +227,16 @@ impl Feed {
             ran: 0,
             entry: NONE,
             idle: false,
+            until: NONE,
+            over: false,
         }
     }
-    /// Take up what sounds at this frame.
-    fn chase(&mut self, time: u64, to: &mut dyn Process) {
+    /// Find what sounds at this frame. Returns whether there can be anything.
+    fn find(&mut self, time: u64) -> bool {
         let line = &self.cues;
         self.next = line.cues.partition_point(|c| c.frame < time);
         let Some(mark) = line.marks.get(self.next / line.stride.max(1)) else {
-            return;
+            return false;
         };
         self.held.notes.clear();
         self.held.notes.extend_from_slice(&mark.notes);
@@ -246,6 +251,13 @@ impl Feed {
         {
             self.held.take(cue.act);
             self.next += 1;
+        }
+        true
+    }
+    /// Take up what sounds at this frame.
+    fn chase(&mut self, time: u64, to: &mut dyn Process) {
+        if !self.find(time) {
+            return;
         }
         for channel in 0..16u8 {
             let i = usize::from(channel);
@@ -285,6 +297,21 @@ impl Feed {
             return;
         }
         let fresh = self.last == NONE;
+        let over = time >= self.until;
+        if over {
+            if !fresh && time != self.last + 1 {
+                to.hush();
+            } else if !self.over && self.find(self.until) {
+                for note in &self.held.notes {
+                    if let Act::On { id, .. } = *note {
+                        to.cue(Act::Off { id });
+                    }
+                }
+            }
+            (self.last, self.over) = (time, true);
+            return;
+        }
+        self.over = false;
         if fresh || time != self.last + 1 {
             if !fresh {
                 to.hush();
@@ -318,7 +345,7 @@ impl Feed {
         let mut n = 1;
         while n < most {
             let (before, time) = (self.times[at + n - 1], self.times[at + n]);
-            if time == next && time != NONE
+            if (time == next || time == self.until) && time != NONE
                 || time != before.wrapping_add(u64::from(before != NONE))
             {
                 break;
