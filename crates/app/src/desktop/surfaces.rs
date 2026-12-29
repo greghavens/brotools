@@ -463,13 +463,10 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
-        let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) else {
+        let Some(doc) = self.doc.as_ref().filter(|d| i < d.tracks.len()) else {
             return;
         };
-        let track = match self.doc.as_ref() {
-            Some(doc) if track.props.vca.is_none() => groups::shown(doc, i),
-            _ => std::borrow::Cow::Borrowed(track),
-        };
+        let track = groups::shown(doc, i);
         let mut next = track.clone().into_owned();
         change(&mut next);
         if next != *track {
@@ -498,7 +495,7 @@ impl Studio {
         };
         self.surfaces.wide.insert(id, wide);
     }
-    fn strip(&mut self, id: u64, key: StripKey) {
+    pub(super) fn strip(&mut self, id: u64, key: StripKey) {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
