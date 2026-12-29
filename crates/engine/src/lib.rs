@@ -92,6 +92,10 @@ pub struct Session {
     /// Where pans have their center. Each pan holds the level itself.
     #[serde(default, skip_serializing_if = "PanDepth::is_plain")]
     pub pan_depth: PanDepth,
+    /// What new recordings are written in. A session that does not say so
+    /// was made when all of them were in float.
+    #[serde(default, skip_serializing_if = "Depth::is_plain")]
+    pub bit_depth: Depth,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -292,6 +296,7 @@ impl Session {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
+            bit_depth: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {

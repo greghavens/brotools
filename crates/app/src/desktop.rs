@@ -51,7 +51,7 @@ mod usage;
 mod waves;
 mod window;
 use super::*;
-use brotools_engine::{History, MediaPool};
+use brotools_engine::{Depth, History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
 use rfd::FileDialog;
 
@@ -928,6 +928,7 @@ impl Studio {
                     grouping: Default::default(),
                     timecode: Default::default(),
                     pan_depth: Default::default(),
+                    bit_depth: Depth::Int24,
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -1655,6 +1656,7 @@ impl Studio {
             },
             &self.io,
             passes,
+            self.doc.as_ref().map_or(Depth::Float, |s| s.bit_depth),
         )?;
         if let Some(doc) = &self.doc {
             take.reserve(self.history.reserved(&self.path, doc));
@@ -2717,6 +2719,7 @@ fn blank() -> Session {
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3238,6 +3241,7 @@ mod tests {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
+            bit_depth: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],

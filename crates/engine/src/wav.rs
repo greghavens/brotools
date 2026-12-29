@@ -1,5 +1,5 @@
 //! Bounded RIFF chunk traversal shared by inspection, imports and playback.
-use super::Result;
+use super::{Depth, Result};
 use std::{
     fs::File,
     io::{BufReader, Cursor, Read, Seek, SeekFrom, Write},
@@ -68,6 +68,8 @@ struct Chunks {
     most: u64,
     /// The audio was passed.
     heard: bool,
+    /// Bytes of a frame, if a `WavTake` wrote this and nothing did since.
+    take: Option<u32>,
 }
 
 impl Chunks {
@@ -84,12 +86,14 @@ impl Chunks {
         }
         // If a recorder fails amid the size of the file, that is too small for
         // audio that is all there. Any other file has to keep to its size.
-        let most = if taken(file)? { held } else { end };
+        let take = taken(file)?;
+        let most = if take.is_some() { held } else { end };
         Ok(Self {
             pos: 12,
             end,
             most,
             heard: false,
+            take,
         })
     }
 
@@ -104,36 +108,49 @@ impl Chunks {
         file.seek(SeekFrom::Start(self.pos))?;
         let mut chunk = [0; 8];
         file.read_exact(&mut chunk)?;
-        let len = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
+        let mut len = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
         if self.pos + 8 + len > end {
             return Err("truncated chunk".into());
         }
         self.pos += 8 + len + len % 2;
-        self.heard |= &chunk[..4] == b"data";
+        let audio = &chunk[..4] == b"data";
+        self.heard |= audio;
+        if let Some(rest) = self.take.map(|align| len % u64::from(align))
+            && audio
+            && rest > 0
+        {
+            // The recorder failed amid this size. The frames that it counts are
+            // there, and what follows is more audio.
+            len -= rest;
+            self.end = self.pos;
+        }
         Ok(Some((chunk[..4].try_into()?, len)))
     }
 }
 
-/// The file has the very header of a `WavTake`, and whole frames. Its room is
-/// still empty, since a time is only written once both sizes are.
-fn taken(file: &mut (impl Read + Seek)) -> Result<bool> {
+/// Bytes of a frame, if the file has the very header of a `WavTake`. Its room
+/// is still empty, since a time is only written once both sizes are.
+fn taken(file: &mut (impl Read + Seek)) -> Result<Option<u32>> {
     let mut head = vec![];
     file.seek(SeekFrom::Start(0))?;
     file.take(HEAD.into()).read_to_end(&mut head)?;
-    let Some((head, size)) = head.split_last_chunk::<4>() else {
-        return Ok(false);
-    };
-    if head.len() + 4 != HEAD as usize {
-        return Ok(false);
+    if head.len() != HEAD as usize {
+        return Ok(None);
     }
+    head.truncate(HEAD as usize - 4);
     let two = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
     let four = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
     let (channels, rate) = (two(FMT + 10), four(FMT + 12));
-    let format = format(channels, rate).ok();
+    let depth = match two(FMT + 22) {
+        16 => Depth::Int16,
+        24 => Depth::Int24,
+        _ => Depth::Float,
+    };
+    let format = format(channels, rate, depth).ok();
     let empty = head[20..FMT].iter().all(|b| *b == 0);
     let room = head[8..16] == *b"WAVEJUNK" && four(16) == TIMED as u32 && empty;
-    let whole = u32::from_le_bytes(*size).checked_rem(u32::from(channels) * 4) == Some(0);
-    Ok(room && whole && format.is_some_and(|f| head[FMT..] == f))
+    let known = room && format.is_some_and(|f| head[FMT..] == f);
+    Ok(known.then(|| u32::from(channels) * depth.bytes()))
 }
 
 /// What a broadcast WAV says about itself (EBU Tech 3285).
@@ -190,20 +207,23 @@ pub const HEAD: u32 = 12 + 8 + TIMED as u32 + 8 + 16 + 8;
 /// Where the format of a `WavTake` stands, after the room.
 const FMT: usize = 12 + 8 + TIMED;
 /// The header from there to the size of the audio.
-fn format(channels: u16, rate: u32) -> Result<Vec<u8>> {
-    let align = channels.checked_mul(4).filter(|a| *a > 0);
+fn format(channels: u16, rate: u32, depth: Depth) -> Result<Vec<u8>> {
+    let size = depth.bytes() as u16;
+    let align = channels.checked_mul(size).filter(|a| *a > 0);
     let align = align.ok_or("unsupported channel count")?;
     let speed = rate.checked_mul(align.into()).ok_or("unsupported rate")?;
-    let mut bytes = b"fmt \x10\0\0\0\x03\0".to_vec();
+    let mut bytes = b"fmt \x10\0\0\0".to_vec();
+    bytes.extend(if depth == Depth::Float { 3u16 } else { 1 }.to_le_bytes());
     bytes.extend(channels.to_le_bytes());
     bytes.extend(rate.to_le_bytes());
     bytes.extend(speed.to_le_bytes());
     bytes.extend(align.to_le_bytes());
-    bytes.extend(b"\x20\0data");
+    bytes.extend((size * 8).to_le_bytes());
+    bytes.extend(b"data");
     Ok(bytes)
 }
 
-/// Writes a float WAV with room ahead of the audio for a time reference. That
+/// Writes a WAV with room ahead of the audio for a time reference. That
 /// is usually known only afterwards, when no size should change any more.
 ///
 /// It buffers by itself, so after an error it knows what `out` holds. Nothing
@@ -211,13 +231,18 @@ fn format(channels: u16, rate: u32) -> Result<Vec<u8>> {
 pub struct WavTake<W: Write + Seek> {
     out: W,
     align: u16,
+    depth: Depth,
     held: Vec<u8>,
     /// Bytes of audio in `out`.
     bytes: u32,
 }
 impl<W: Write + Seek> WavTake<W> {
-    pub fn new(mut out: W, channels: u16, rate: u32) -> Result<Self> {
-        let format = format(channels, rate)?;
+    /// In 32-bit float.
+    pub fn new(out: W, channels: u16, rate: u32) -> Result<Self> {
+        Self::with_depth(out, channels, rate, Depth::Float)
+    }
+    pub fn with_depth(mut out: W, channels: u16, rate: u32, depth: Depth) -> Result<Self> {
+        let format = format(channels, rate, depth)?;
         let mut head = b"RIFF\0\0\0\0WAVEJUNK".to_vec();
         head[4..8].copy_from_slice(&(HEAD - 8).to_le_bytes());
         head.extend((TIMED as u32).to_le_bytes());
@@ -227,17 +252,25 @@ impl<W: Write + Seek> WavTake<W> {
         out.write_all(&head)?;
         Ok(Self {
             out,
-            align: channels * 4,
+            align: channels * depth.bytes() as u16,
+            depth,
             held: Vec::with_capacity(BUFFER),
             bytes: 0,
         })
     }
     pub fn write_sample(&mut self, x: f32) -> Result<()> {
+        // Four bytes are enough for any sample with its padding.
         let whole = u64::from(HEAD) + u64::from(self.bytes) + self.held.len() as u64 + 4;
         if whole > u64::from(u32::MAX) {
             return Err("the recording exceeds one WAV".into());
         }
-        self.held.extend(x.to_le_bytes());
+        match self.depth.whole(x) {
+            Some(n) => {
+                let size = self.depth.bytes() as usize;
+                self.held.extend(&n.to_le_bytes()[..size]);
+            }
+            None => self.held.extend(x.to_le_bytes()),
+        }
         if self.held.len() >= BUFFER {
             self.pour()?;
         }
@@ -262,10 +295,22 @@ impl<W: Write + Seek> WavTake<W> {
     /// Have the header count so much audio.
     /// Wherever this fails, neither size exceeds the file, so it still opens.
     /// Failing in the first, it shows the audio counted before. Only a size of
-    /// the audio that is itself cut in two could show less than that.
-    fn count(&mut self, bytes: u32) -> Result<()> {
+    /// the audio that is itself cut in two could show less than that, and then
+    /// the reader leaves out a frame that it counts in part.
+    fn count(&mut self, bytes: u32, mending: bool) -> Result<()> {
+        // Audio of an odd length is padded. The next audio overwrites that.
+        let mut pad = bytes % 2;
+        if pad == 1 {
+            self.out.seek(SeekFrom::Start(u64::from(HEAD + bytes)))?;
+            match self.out.write_all(&[0]) {
+                // Better a file without it, which readers accept, than none.
+                Err(_) if mending => pad = 0,
+                done => done?,
+            }
+        }
         self.out.seek(SeekFrom::Start(4))?;
-        self.out.write_all(&(HEAD - 8 + bytes).to_le_bytes())?;
+        self.out
+            .write_all(&(HEAD - 8 + bytes + pad).to_le_bytes())?;
         self.out.seek(SeekFrom::Start(u64::from(HEAD) - 4))?;
         self.out.write_all(&bytes.to_le_bytes())?;
         self.out.seek(SeekFrom::Start(u64::from(HEAD + bytes)))?;
@@ -280,7 +325,7 @@ impl<W: Write + Seek> WavTake<W> {
         }
         // The audio first, so that no header counts what is not there.
         self.pour()?;
-        self.count(self.bytes)
+        self.count(self.bytes, false)
     }
     pub fn finalize(&mut self) -> Result<()> {
         self.flush()
@@ -288,7 +333,7 @@ impl<W: Write + Seek> WavTake<W> {
     /// After an error, have the header count every whole frame that was
     /// written before it.
     pub fn mend(mut self) -> Result<()> {
-        self.count(self.bytes - self.bytes % u32::from(self.align))
+        self.count(self.bytes - self.bytes % u32::from(self.align), true)
     }
 }
 

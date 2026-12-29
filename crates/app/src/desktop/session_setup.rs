@@ -1,11 +1,19 @@
 //! The Session Setup window: how the session counts time and stores audio.
 use super::*;
-use brotools_engine::PanDepth;
 use brotools_engine::timecode::{Rate, Timecode};
+use brotools_engine::{Depth, PanDepth};
 use edits::Command;
 use skin::*;
 
 pub(super) const SIZE: egui::Vec2 = vec2(647., 192.);
+
+pub(super) fn bits(depth: Depth) -> &'static str {
+    match depth {
+        Depth::Int16 => "16 Bit",
+        Depth::Int24 => "24 Bit",
+        Depth::Float => "32 Bit Float",
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Setup {
@@ -74,7 +82,6 @@ impl Studio {
         let hz = f64::from(doc.sample_rate) / 1000.;
         for (top, left, wide, spot, word, value) in [
             (36., 0., 87., 91., "Sample Rate:", Some(format!("{hz} kHz"))),
-            (60., 0., 87., 91., "Bit Depth:", Some("32 Bit Float".into())),
             (84., 0., 87., 91., "Clock Source:", None),
             (108., 0., 87., 91., "System Delay:", None),
             (
@@ -102,6 +109,18 @@ impl Studio {
         }
 
         let mut act = None;
+        name(ui, 60., 0., 87., true, "Bit Depth:");
+        let face = Key::new("Bit Depth", "What new recordings are written in");
+        let press = window::plate(ui, at(60., 91., 17., 103.), face, bits(doc.bit_depth));
+        window::choices(&press, |ui| {
+            for depth in Depth::ALL {
+                let on = depth == doc.bit_depth;
+                if ui.selectable_label(on, bits(depth)).clicked() {
+                    act = Some(Command::Bits(depth));
+                    ui.close();
+                }
+            }
+        });
         name(ui, 132., 0., 87., true, "Pan Depth:");
         let face = Key::new("Pan Depth", "Level of a sound that is panned to the center");
         let show = |depth: PanDepth| format!("{:.1} dB", depth.decibels());
@@ -318,6 +337,17 @@ mod tests {
         let doc = studio.doc.as_ref().unwrap();
         assert_eq!(doc.pan_depth, PanDepth::Power);
         assert_eq!(doc.tracks[0].pan, Some(pan));
+        Ok(())
+    }
+    #[test]
+    fn the_bit_depth_is_a_choice_that_can_be_undone() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        let ctx = egui::Context::default();
+        click(&ctx, &mut studio, "32 Bit Float");
+        click(&ctx, &mut studio, "24 Bit");
+        assert_eq!(studio.doc.as_ref().unwrap().bit_depth, Depth::Int24);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.doc.as_ref().unwrap().bit_depth, Depth::Float);
         Ok(())
     }
     #[test]

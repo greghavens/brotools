@@ -669,6 +669,7 @@ impl Studio {
                     stereo: input.stereo,
                 }
                 .into(),
+                depth: doc.bit_depth,
                 path: paths.find(free).ok_or("no take name left")?,
             });
         }
