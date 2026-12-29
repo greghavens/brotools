@@ -1287,18 +1287,20 @@ fn names_stay_taken_while_their_folder_is_gone() -> Result<()> {
     let mut b = Bench::new(48_000, &[("A", 1)])?;
     let before = b.doc.clone();
     let mut history = History::default();
-    let first = b.freeze(&[(0, None)])?;
+    // Windows moves no folder with an open file in it, and a new file stays
+    // open until its owner lets go of it.
+    let first = b.freeze(&[(0, None)])?[0].to_path_buf();
     history.record(before.clone());
     assert!(history.go(&mut b.doc, 0) && b.doc == before);
     let folder = b.dir.path().join("Rendered Files");
     std::fs::rename(&folder, b.dir.path().join("Offline"))?;
     let reserved = history.reserved(&b.project, &b.doc);
-    assert!(reserved.contains(&first[0]));
+    assert!(reserved.contains(&first));
     let watch = Watch::default();
     let made = b
         .doc
         .freeze_tracks(&b.project, &mut b.pool, &[(0, None)], &reserved, &watch)?;
-    assert_ne!(made[0].file_name(), first[0].file_name());
+    assert_ne!(made[0].file_name(), first.file_name());
     Ok(())
 }
 #[test]
