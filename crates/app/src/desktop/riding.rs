@@ -121,6 +121,10 @@ impl Riding {
     pub fn waits(&self) -> bool {
         self.holds.iter().any(|h| !h.fresh) || !self.punched.is_empty()
     }
+    /// A hand or a mode is waiting for something to be played.
+    pub fn is_early(&self) -> bool {
+        self.holds.iter().any(|h| h.fresh)
+    }
     fn mode(&self, doc: &Session, i: usize) -> AutomationMode {
         match self.punched.contains(&i) {
             true => AutomationMode::Touch,
@@ -376,18 +380,8 @@ impl Studio {
         self.riding.place = now.map(|m| (m.at, m.turns));
         self.riding.resumed = self.riding.place;
     }
-    /// Moves that end before anything was played are part of the edit that ends
-    /// with them.
-    pub(super) fn settle_early(&mut self) {
-        if self.riding.holds.iter().any(|h| h.fresh) && !self.begun() {
-            let doc = self.doc.as_ref();
-            let writes = |t: &Track| t.props.automation.mode == AutomationMode::Write;
-            let own = doc.map_or(vec![], |d| d.tracks.iter().map(writes).collect());
-            self.drop_fresh(|h| !own[h.track]);
-        }
-    }
     /// The pass never began for these. A fader without automation stays where
-    /// it was put all the same.
+    /// it was put all the same, as part of the edit that moved its group.
     fn drop_fresh(&mut self, which: impl Fn(&Hold) -> bool) {
         let Some(doc) = &mut self.doc else { return };
         let holds = std::mem::take(&mut self.riding.holds);
