@@ -4,7 +4,10 @@ use super::*;
 use brotools_engine::Strips;
 use overdub::{CHUNK, Clock, MonitorIn, MonitorOut};
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, Release},
+};
 
 /// Hands things to a callback, and frees what the callback is done with.
 pub struct Feed<T> {
@@ -55,7 +58,8 @@ impl<T> Slot<T> {
 /// What everyone knows about an open output.
 pub struct Line {
     pub failed: AtomicBool,
-    peak: AtomicU64,
+    /// Loudest sample of each side.
+    peak: [AtomicU32; 2],
     /// Highest part of the available time the audio took, in thousandths.
     load: AtomicU64,
     began: Instant,
@@ -67,7 +71,7 @@ impl Default for Line {
     fn default() -> Self {
         Self {
             failed: AtomicBool::new(false),
-            peak: AtomicU64::new(0),
+            peak: Default::default(),
             load: AtomicU64::new(0),
             began: Instant::now(),
             lost: AtomicU64::new(0),
@@ -276,7 +280,7 @@ impl Stage {
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
         }
-        let mut peak = 0f32;
+        let mut peak = [0f32; 2];
         let [mix, other, live, buses, one, two] = &mut *self.scratch;
         for chunk in out.chunks_mut(CHUNK * self.channels) {
             let count = chunk.len() / self.channels;
@@ -321,12 +325,15 @@ impl Stage {
                 x[0] += live[0] + bus[0] * own;
                 x[1] += live[1] + bus[1] * own;
             }
-            peak = peak.max(audio_io::place(chunk, self.channels, self.first, frames));
+            let fresh = audio_io::place(chunk, self.channels, self.first, frames);
+            peak = [0, 1].map(|side| peak[side].max(fresh[side]));
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
         }
-        self.line.peak.fetch_max(u64::from(peak.to_bits()), Relaxed);
+        for (shared, peak) in self.line.peak.iter().zip(peak) {
+            shared.fetch_max(peak.to_bits(), Relaxed);
+        }
     }
 }
 
@@ -458,9 +465,9 @@ impl Out {
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
     }
-    /// Loudest sample sent to the device since the last call.
-    pub fn take_peak(&self) -> f32 {
-        f32::from_bits(self.line.peak.swap(0, Relaxed) as u32)
+    /// Loudest sample of each side sent to the device since the last call.
+    pub fn take_peak(&self) -> [f32; 2] {
+        [0, 1].map(|side| f32::from_bits(self.line.peak[side].swap(0, Relaxed)))
     }
     /// The highest load since the last call, in thousandths.
     pub fn take_load(&self) -> u64 {
