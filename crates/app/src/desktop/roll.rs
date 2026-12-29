@@ -46,7 +46,7 @@ impl Shape {
     /// The value at a tick of a stroke between two points. Patterns change
     /// with every grid step.
     /// The edges are where a pattern turns, from the first tick of the stroke
-    /// to one behind its last.
+    /// to the first line behind it.
     pub fn value(self, from: (u64, f32), to: (u64, f32), edges: &[u64], tick: u64) -> f32 {
         let (first, last) = if from.0 <= to.0 {
             (from, to)
@@ -83,6 +83,9 @@ fn noise(n: u64) -> f32 {
     n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     ((n ^ (n >> 31)) >> 40) as f32 / (1u64 << 24) as f32
 }
+
+/// Far more than the finest grid has on the widest view.
+const MOST_EDGES: usize = 1 << 20;
 
 /// A note value: a bar, or a part of a whole note.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,22 +164,25 @@ impl Value {
         u64::try_from((n + d / 2) / d).unwrap_or(u64::MAX).max(1)
     }
     /// Where the grid divides a stroke: its first tick, every line inside and
-    /// the tick behind its last.
+    /// the next one behind it, so that a part never changes as it grows.
     pub fn edges(self, stroke: &std::ops::RangeInclusive<u64>, bars: &Bars) -> Vec<u64> {
         let mut out = vec![*stroke.start()];
         let mut bar = bars.measure(*stroke.start());
-        // Enough for any hand, and an end to it for any session.
-        while bar.start <= *stroke.end() && out.len() < 20_000 {
+        while out.len() < MOST_EDGES {
             let (n, d) = self.size(bars.ppq(), &bar);
             let along = u128::from(stroke.start().saturating_sub(bar.start));
             for count in along * d / n.. {
                 let line = u64::try_from((count * n + d / 2) / d).unwrap_or(u64::MAX);
                 let line = bar.start.saturating_add(line);
-                if line >= bar.end || line > *stroke.end() || out.len() >= 20_000 {
-                    break;
-                }
+                let line = line.min(bar.end);
                 if out.last().is_none_or(|last| line > *last) {
                     out.push(line);
+                    if line > *stroke.end() {
+                        return out;
+                    }
+                }
+                if line == bar.end || out.len() >= MOST_EDGES {
+                    break;
                 }
             }
             if bar.end == u64::MAX {
@@ -184,7 +190,6 @@ impl Value {
             }
             bar = bars.measure(bar.end);
         }
-        out.push(stroke.end().saturating_add(1));
         out
     }
     /// The nearest line of the grid, which begins again with every bar.
@@ -1044,10 +1049,21 @@ mod tests {
         let score = Score::compile(&doc).unwrap();
         let bars = Bars::new(&doc, &score);
         let edges = |v: u8, stroke| Value::new(v).edges(&stroke, &bars);
-        assert_eq!(edges(0, 0..=3_000), [0, 1_440, 2_880, 3_001]);
-        assert_eq!(edges(0, 100..=1_440), [100, 1_440, 1_441]);
-        assert_eq!(edges(2, 1_000..=2_900), [1_000, 1_440, 2_400, 2_880, 2_901]);
-        assert_eq!(edges(4, 7..=7), [7, 8]);
+        assert_eq!(edges(0, 0..=3_000), [0, 1_440, 2_880, 4_320]);
+        assert_eq!(edges(0, 100..=1_440), [100, 1_440, 2_880]);
+        assert_eq!(edges(2, 1_000..=2_900), [1_000, 1_440, 2_400, 2_880, 3_840]);
+        assert_eq!(edges(4, 7..=7), [7, 480]);
+        assert_eq!(edges(4, 480..=480), [480, 960]);
+        // A ramp is the same however far the stroke goes on.
+        for end in [720, 960, 1_200] {
+            let edges = edges(4, 0..=end);
+            let v = Shape::Triangle.value((0, 0.), (end, 100.), &edges, 720);
+            assert_eq!(v, 50., "{end}");
+        }
+        // The finest grid over the widest view keeps every line.
+        let long = edges(64, 0..=30 * 200_000);
+        assert_eq!(long.len(), 200_002);
+        assert!(long.windows(2).all(|w| w[1] - w[0] == 30));
     }
     #[test]
     fn places_are_written_and_read_in_bars() {
