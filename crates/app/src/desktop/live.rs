@@ -660,9 +660,8 @@ impl Studio {
             return Err("select at least one second to loop record".into());
         }
         let armed = self.armed(&doc)?;
-        let wide = armed.iter().any(|a| matches!(a.inputs, Inputs::Stereo(..)));
         let passes = range.clone().map(|r| match (looped, r.end - r.start) {
-            (true, frames) => Passes::endless(frames, 1 + u16::from(wide), 60 * second),
+            (true, frames) => Passes::endless(frames, multitrack::widest(&armed), 60 * second),
             (false, frames) => Passes { frames, count: 1 },
         });
         // The new take is heard in place of what the tracks hold there.
