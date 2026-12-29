@@ -106,11 +106,11 @@
 <p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
 <p>Opening another session or saving to a new location clears the clipboard.</p>
 <h2 id="clip-mute-and-stereo-edits">Clip mute and stereo edits</h2>
-<p>Select an audio clip and press <kbd>Ctrl M</kbd> to toggle mute. <kbd>U</kbd> does the same while the commands do not have the Keyboard Focus. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
+<p>Select an audio clip and press <kbd>Ctrl M</kbd> to toggle mute. <kbd>U</kbd> does the same while all three <a href="#keyboard-focus">Keyboard Focus</a> buttons are off. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
 <p>On linked split pairs, mute, drag, trim, split, deletion and crossfade actions apply to both members in one history entry. A source trim preserves the offset difference between the left and right recordings.</p>
 <p>Mismatched clip placement blocks linked edits until the session has matching channel rows.</p>
 <h2 id="crossfades">Crossfades</h2>
-<p>Overlap two clips on a track, select one and put the cursor in the overlap. Use <strong>Fades</strong> or <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear. With the commands on the <a href="#keyboard-focus">Keyboard Focus</a>, <kbd>F</kbd> is equal power and <kbd>X</kbd> cuts. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
+<p>Overlap two clips on a track, select one and put the cursor in the overlap. Use <strong>Fades</strong>, or <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear while all three <a href="#keyboard-focus">Keyboard Focus</a> buttons are off. With the commands on, <kbd>F</kbd> is equal power and <kbd>X</kbd> cuts. With a list on, the letters search or switch groups. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
 <p>Crossfades replace the two inner ramps and keep the outer fades and source positions.</p>
 <p>One-frame, nested and three-way overlaps are rejected. Reduce an overlapping outer ramp before retrying.</p>
 <h2 id="markers-and-memory-locations">Markers and memory locations</h2>
