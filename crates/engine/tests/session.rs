@@ -2107,6 +2107,7 @@ fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -2169,6 +2170,7 @@ fn clearing_the_middle_of_a_clip_is_not_called_an_addition() -> Result<()> {
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -2574,6 +2576,59 @@ fn imported_audio_never_reaches_past_the_file_size() -> Result<()> {
             fs::write(&wav, &other)?;
             assert!(!opens(), "{at}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn takes_keep_every_sample_at_each_bit_depth() -> Result<()> {
+    use brotools_engine::{Depth, HEAD, WavTake};
+    use std::io::{Seek, Write};
+    let dir = tempfile::tempdir()?;
+    // The last one is beyond full scale, which only float can hold.
+    let sent = [0., 0.5, -1., 0.25, -0.125, 1.5, 0.75];
+    for depth in Depth::ALL {
+        let path = dir.path().join(format!("{depth:?}.wav"));
+        let mut take = WavTake::with_depth(fs::File::create(&path)?, 1, 48000, depth)?;
+        // The checkpoint after an odd number of bytes must leave no trace.
+        for (i, x) in sent.into_iter().enumerate() {
+            take.write_sample(x)?;
+            if i < 4 {
+                take.flush()?;
+            }
+        }
+        take.finalize()?;
+        drop(take);
+        let bytes = fs::read(&path)?;
+        let audio = 7 * depth.bytes();
+        assert_eq!(bytes.len() as u32, HEAD + audio + audio % 2, "{depth:?}");
+        let size = u32::from_le_bytes(bytes[4..8].try_into()?);
+        assert_eq!(size as usize + 8, bytes.len());
+        // An independent reader sees the same.
+        let mut wav = hound::WavReader::open(&path)?;
+        let bits = wav.spec().bits_per_sample;
+        assert_eq!(u32::from(bits), 8 * depth.bytes());
+        let heard: Vec<f32> = match depth {
+            Depth::Float => wav.samples::<f32>().collect::<hound::Result<_>>()?,
+            _ => {
+                let full = (1u32 << (bits - 1)) as f32;
+                let read = wav.samples::<i32>().map(|x| Ok(x? as f32 / full));
+                read.collect::<hound::Result<_>>()?
+            }
+        };
+        for (x, y) in sent.into_iter().zip(&heard) {
+            let x = if depth == Depth::Float { x } else { x.min(1.) };
+            assert!((x - y).abs() < 1e-4, "{depth:?}: {x} {y}");
+        }
+        assert_eq!(heard.len(), 7);
+        // A recorder that failed between both sizes: the audio is all there,
+        // but the size of the file is still that of an empty take.
+        let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.seek(std::io::SeekFrom::Start(4))?;
+        file.write_all(&(HEAD - 8).to_le_bytes())?;
+        drop(file);
+        let seen = brotools_engine::inspect_wav(&path)?.1;
+        assert_eq!(seen, 7, "{depth:?}");
     }
     Ok(())
 }
