@@ -857,7 +857,6 @@ impl Studio {
         self.pool = pool;
         self.path = path;
         self.end = end;
-        self.editing.steps.music = None;
         self.cycle.resize(end);
         let carry = carry && !self.paused && self.playback.is_some();
         self.doc = Some(doc.clone());
@@ -1027,7 +1026,7 @@ impl Studio {
                     original = None;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
-                self.start_anew();
+                self.editing = Default::default();
                 self.setup.forget();
                 self.unsaved = unsaved;
                 self.original = original;
@@ -1228,10 +1227,10 @@ impl Studio {
                 let Some(doc) = self.doc.clone() else {
                     return Ok(());
                 };
-                if self.music_end() == 0 {
+                if self.end == 0 {
                     return Ok(());
                 }
-                if self.cursor >= self.music_end() {
+                if self.cursor >= self.end {
                     self.cursor = 0;
                 }
                 self.click.records = false;
@@ -1602,7 +1601,7 @@ impl Studio {
     /// Play from the cursor to the end of the session, whatever else the Play
     /// button would do now.
     fn play_on(&mut self) -> Result<()> {
-        let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.music_end()) else {
+        let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
             return Ok(());
         };
         self.click.records = false;
@@ -1681,7 +1680,7 @@ impl Studio {
     /// The part of the selection that lies inside the session.
     fn loopable(&self) -> Option<std::ops::Range<u64>> {
         let range = self.span.as_ref()?.range();
-        let range = range.start..range.end.min(self.music_end());
+        let range = range.start..range.end.min(self.end);
         (!range.is_empty()).then_some(range)
     }
     fn ranged(&self) -> bool {
