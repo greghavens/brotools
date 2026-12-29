@@ -2285,6 +2285,7 @@ impl Studio {
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
             {
+                self.editors.edit.turn += 1;
                 self.selection = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
                 self.drag = Some(tools::Drag::Select);
