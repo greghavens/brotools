@@ -760,7 +760,7 @@ fn write_all(
     }
     Ok(written)
 }
-fn take(
+pub(super) fn take(
     doc: &Session,
     score: &Score,
     tracks: &[usize],
