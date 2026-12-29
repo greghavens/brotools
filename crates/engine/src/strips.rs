@@ -203,7 +203,12 @@ impl Strips {
                 self.at..next,
                 0,
                 (&player.mixer, Some(trims)),
-                (&player.curves, None),
+                crate::automation::Moving {
+                    curves: &player.curves,
+                    fades: &player.fades,
+                    now: player.clock,
+                    length: 1,
+                },
                 Link::Give(&mut self.feed, n * TILE, bus, keys),
             );
             self.at = next;
