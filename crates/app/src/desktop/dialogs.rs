@@ -219,6 +219,7 @@ impl Studio {
         let path = folder.join(format!("{name}.brotools"));
         let doc = Session {
             grouping: Default::default(),
+            timecode: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
