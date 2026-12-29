@@ -2,7 +2,8 @@
 //!
 //! Each strip has the place of its track, from 1. Those of audio and instrument
 //! tracks also have the row of the track in the list of its kind, and the rows of
-//! all its playlists there. The others of those lie behind the rows of the tracks.
+//! all its playlists there. The others of those lie behind the rows of the tracks,
+//! and each belongs to one of them.
 //! This is how all strips of five real sessions are. Any other layout is an error,
 //! and keeps the tracks where they are.
 use super::{
@@ -50,12 +51,21 @@ fn done(r: &Cursor) -> Result<()> {
         _ => Err(unknown()),
     }
 }
-/// The bytes from a child up to the next one, and where they end.
-fn behind<'a>(c: &'a Container, parent: &Block, child: &Block) -> (Cursor<'a>, usize) {
-    let mut next = parent.children.iter().map(|b| whole(b).start);
-    let end = next.find(|at| *at >= child.body.end);
-    let end = end.unwrap_or(parent.body.end);
-    (c.cursor(child.body.end..end), end)
+/// The bytes from a child up to the next one, which has to be one of these, and
+/// where they end.
+fn behind<'a>(
+    c: &'a Container,
+    parent: &Block,
+    child: &Block,
+    next: &[Option<u16>],
+) -> Result<(Cursor<'a>, usize)> {
+    let mut all = parent.children.iter();
+    let own = all.find(|b| b.body.start > child.body.end);
+    if !next.contains(&own.map(|b| b.kind)) {
+        return Err(unknown());
+    }
+    let end = own.map_or(parent.body.end, |b| whole(b).start);
+    Ok((c.cursor(child.body.end..end), end))
 }
 fn zeros(r: &mut Cursor, count: usize) -> Result<()> {
     match r.take(count)?.iter().all(|b| *b == 0) {
@@ -113,13 +123,13 @@ fn entries(r: &mut Cursor) -> Result<()> {
 }
 fn audio(c: &Container, strip: &Block, rows: &mut Rows, out: &mut Vec<Number>) -> Result<bool> {
     let (body, last) = (strip.only(0x261b)?, strip.only(0x200b)?);
-    let (mut r, end) = behind(c, strip, body);
+    let (mut r, end) = behind(c, strip, body, &[Some(0x200b)])?;
     let more = rows.read(&mut r, end, out)?;
     if r.u16()? != u16::MAX {
         return Err(unknown());
     }
     done(&r)?;
-    let (mut r, end) = behind(c, strip, last);
+    let (mut r, end) = behind(c, strip, last, &[None])?;
     let value = r.i32()?;
     r.skip(2)?;
     entries(&mut r)?;
@@ -141,7 +151,7 @@ fn instrument(
     out: &mut Vec<Number>,
 ) -> Result<bool> {
     let feeds = strip.of(0x260d).collect::<Vec<_>>();
-    let (mut r, end) = behind(c, strip, feeds.last().ok_or_else(unknown)?);
+    let (mut r, end) = behind(c, strip, feeds.last().ok_or_else(unknown)?, &[Some(0x2010)])?;
     // The number of sends sits ahead of the first one.
     r.skip(if feeds.len() == 1 { 4 } else { 2 })?;
     let ids = r.u16()?;
@@ -152,7 +162,7 @@ fn instrument(
         return Err(unknown());
     }
     done(&r)?;
-    let (mut r, end) = behind(c, strip, strip.only(0x2611)?);
+    let (mut r, end) = behind(c, strip, strip.only(0x2611)?, &[Some(0x4856), None])?;
     if !ENDS.contains(&r.rest().len()) {
         return Err(unknown());
     }
@@ -192,7 +202,12 @@ impl Numbers {
                 Kind::Vca => 0x2515,
             };
             let holder = strip.only(holder)?.only(0x200a)?.only(0x2015)?;
-            let (mut r, end) = behind(c, holder, holder.only(0x2434)?);
+            let (mut r, end) = behind(
+                c,
+                holder,
+                holder.only(0x2434)?,
+                &[0x2038, 0x203a, 0x203b].map(Some),
+            )?;
             out.all.push(known(&mut r, end, Of::Tracks, n)?);
             done(&r)?;
             let more = match own.kind {
@@ -210,6 +225,12 @@ impl Numbers {
             };
             if more {
                 out.several.insert(n);
+            }
+        }
+        // Playlists of nobody could be left behind without a word.
+        for rows in [sound, notes] {
+            if rows.tracks + rows.taken.len() != rows.all {
+                return Err(unknown());
             }
         }
         Ok(out)
