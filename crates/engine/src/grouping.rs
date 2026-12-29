@@ -1,0 +1,646 @@
+//! Edit and mix groups, and the VCA masters that control mix groups. Tracks
+//! carry the numbers of their groups, so copies and moves need no upkeep.
+use super::*;
+use std::collections::BTreeSet;
+
+/// What the tracks of a mix group share. Inserts and sends count from zero.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Attribute {
+    Volume,
+    Mute,
+    Pan,
+    Solo,
+    Record,
+    Input,
+    AutomationMode,
+    Plugin(u8),
+    Bypass(u8),
+    SendLevel(u8),
+    SendPan(u8),
+}
+impl Attribute {
+    /// VCA masters look after these.
+    fn is_led(self) -> bool {
+        matches!(
+            self,
+            Self::Volume | Self::Mute | Self::Solo | Self::Record | Self::Input
+        )
+    }
+}
+/// A fader or knob that keeps its distance to the others of its group.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    Volume,
+    /// The left or only knob, or the balance.
+    Left,
+    Right,
+    SendLevel(u8),
+    SendLeft(u8),
+    SendRight(u8),
+}
+impl Control {
+    fn attribute(self) -> Attribute {
+        match self {
+            Self::Volume => Attribute::Volume,
+            Self::Left | Self::Right => Attribute::Pan,
+            Self::SendLevel(n) => Attribute::SendLevel(n),
+            Self::SendLeft(n) | Self::SendRight(n) => Attribute::SendPan(n),
+        }
+    }
+    fn is_level(self) -> bool {
+        matches!(self, Self::Volume | Self::SendLevel(_))
+    }
+    fn ends(self) -> (f32, f32) {
+        if self.is_level() {
+            (0., automation::MAX_GAIN)
+        } else {
+            (-1., 1.)
+        }
+    }
+    fn of(self, track: &mut Track) -> Option<&mut f32> {
+        match self {
+            Self::Volume => Some(&mut track.gain),
+            Self::Left | Self::Right if track.is_control() => None,
+            Self::Left => match &mut track.pan {
+                Some(pan) => Some(&mut pan.left),
+                None => Some(&mut track.balance),
+            },
+            Self::Right => track.pan.as_mut()?.right.as_mut(),
+            Self::SendLevel(n) => Some(&mut track.routing.sends.get_mut(usize::from(n))?.gain),
+            Self::SendLeft(n) => {
+                let send = track.routing.sends.get_mut(usize::from(n))?;
+                Some(&mut send.pan.as_mut()?.left)
+            }
+            Self::SendRight(n) => {
+                let send = track.routing.sends.get_mut(usize::from(n))?;
+                send.pan.as_mut()?.right.as_mut()
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    /// 1 to 104 for a to z, 2a to 2z and so on. Zero holds every track.
+    pub id: u8,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mix: bool,
+    /// Switched on for editing and for mixing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit_on: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mix_on: bool,
+    /// Its own attributes. Without them it follows the global ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<BTreeSet<Attribute>>,
+}
+const LAST: u8 = 104;
+impl Group {
+    /// An edit and mix group, switched on.
+    pub fn new(id: u8, name: &str) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            edit: true,
+            mix: true,
+            edit_on: true,
+            mix_on: true,
+            attributes: None,
+        }
+    }
+    fn all() -> Self {
+        Self {
+            edit_on: false,
+            mix_on: false,
+            ..Self::new(0, "All")
+        }
+    }
+    /// The letter in front of the name.
+    pub fn letter(&self) -> String {
+        let Some(n) = self.id.checked_sub(1) else {
+            return "!".into();
+        };
+        let letter = char::from(b'a' + n % 26);
+        match n / 26 {
+            0 => letter.into(),
+            bank => format!("{}{letter}", bank + 1),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Grouping {
+    /// By number. The All group is listed once it was changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    pub globals: BTreeSet<Attribute>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
+    /// Members of a VCA master also follow their group. Off is the standard.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub led_follow: bool,
+}
+impl Default for Grouping {
+    fn default() -> Self {
+        use Attribute::*;
+        Self {
+            groups: vec![],
+            globals: BTreeSet::from([Volume, Mute, Solo, AutomationMode]),
+            suspended: false,
+            led_follow: false,
+        }
+    }
+}
+impl Grouping {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+    pub(super) fn validate(&self) -> Result<()> {
+        let ordered = self.groups.windows(2).all(|w| w[0].id < w[1].id);
+        let fits = |g: &Group| {
+            let named = !g.name.trim().is_empty();
+            // Only what a group is for can be switched on.
+            let stray = g.edit_on && !g.edit || g.mix_on && !g.mix;
+            g.id <= LAST && named && (g.edit || g.mix) && !stray
+        };
+        match self.groups.iter().find(|g| !fits(g)) {
+            Some(g) => Err(format!("group {:?} is invalid", g.name).into()),
+            None if !ordered => Err("two groups share a letter".into()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Session {
+    /// A group by number. The All group always exists.
+    pub fn group(&self, id: u8) -> Option<Group> {
+        let found = self.grouping.groups.iter().find(|g| g.id == id).cloned();
+        found.or_else(|| (id == 0).then(Group::all))
+    }
+    pub(super) fn has_group(&self, id: u8) -> bool {
+        self.grouping.groups.iter().any(|g| g.id == id)
+    }
+    pub fn group_members(&self, id: u8) -> BTreeSet<usize> {
+        let all = self.tracks.iter().enumerate();
+        all.filter(|(_, t)| id == 0 || t.props.groups.contains(&id))
+            .map(|(i, _)| i)
+            .collect()
+    }
+    /// The number a new group gets.
+    pub fn free_group(&self) -> Option<u8> {
+        (1..=LAST).find(|&id| !self.has_group(id))
+    }
+
+    /// Create a group or replace the one with this number. Tracks that leave a
+    /// VCA master keep its level with `coalesce`.
+    pub fn put_group(
+        &mut self,
+        group: Group,
+        tracks: &BTreeSet<usize>,
+        vca: Option<usize>,
+        coalesce: bool,
+    ) -> Result<()> {
+        self.staged(|doc| {
+            let id = group.id;
+            let mut members = BTreeSet::new();
+            if id == 0 {
+                if vca.is_some() {
+                    return Err("the All group cannot have a VCA master".into());
+                }
+            } else if !tracks.is_empty() {
+                members = doc.strips(tracks)?;
+            }
+            doc.detach(coalesce, &BTreeSet::new(), |doc| {
+                let list = &mut doc.grouping.groups;
+                let at = list.partition_point(|g| g.id < id);
+                if list.get(at).is_some_and(|g| g.id == id) {
+                    list[at] = group;
+                } else {
+                    list.insert(at, group);
+                }
+                if id == 0 {
+                    return Ok(());
+                }
+                for (i, track) in doc.tracks.iter_mut().enumerate() {
+                    if members.contains(&i) {
+                        track.props.groups.insert(id);
+                    } else {
+                        track.props.groups.remove(&id);
+                    }
+                    if let Some(master) = &mut track.props.vca {
+                        if vca == Some(i) {
+                            master.group = Some(id);
+                        } else if master.group == Some(id) {
+                            master.group = None;
+                        }
+                    }
+                }
+                match vca.map(|v| doc.tracks.get(v).and_then(|t| t.props.vca)) {
+                    Some(None) => Err("choose a VCA master track".into()),
+                    _ => Ok(()),
+                }
+            })?;
+            doc.check_mix()
+        })
+    }
+    pub fn delete_groups(&mut self, ids: &BTreeSet<u8>, coalesce: bool) -> Result<()> {
+        if ids.contains(&0) {
+            return Err("the All group cannot be deleted".into());
+        }
+        if let Some(id) = ids.iter().find(|&&id| !self.has_group(id)) {
+            return Err(format!("unknown group {id}").into());
+        }
+        self.staged(|doc| {
+            let before = doc.clone();
+            doc.detach(coalesce, &BTreeSet::new(), |doc| {
+                doc.grouping.groups.retain(|g| !ids.contains(&g.id));
+                for props in doc.tracks.iter_mut().map(|t| &mut t.props) {
+                    props.groups.retain(|g| !ids.contains(g));
+                    if let Some(vca) = &mut props.vca {
+                        vca.group = vca.group.filter(|g| !ids.contains(g));
+                    }
+                }
+                Ok(())
+            })?;
+            doc.check_less(&before)
+        })
+    }
+    /// Switch a group on or off for editing, for mixing or for both.
+    pub fn switch_group(&mut self, id: u8, edit: Option<bool>, mix: Option<bool>) -> Result<()> {
+        let mut group = self.group(id).ok_or("unknown group")?;
+        group.edit_on = group.edit && edit.unwrap_or(group.edit_on);
+        group.mix_on = group.mix && mix.unwrap_or(group.mix_on);
+        let list = &mut self.grouping.groups;
+        let at = list.partition_point(|g| g.id < id);
+        if list.get(at).is_some_and(|g| g.id == id) {
+            list[at] = group;
+        } else {
+            list.insert(at, group);
+        }
+        Ok(())
+    }
+
+    /// The tracks an edit reaches: shown members of the edit groups that are
+    /// on, and everything in folders.
+    pub fn edit_tracks(&self, tracks: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let known = tracks.iter().copied().filter(|&i| i < self.tracks.len());
+        let mut out = known.collect::<BTreeSet<_>>();
+        if !self.grouping.suspended {
+            for i in out.clone() {
+                let on = self.groups_of(i).filter(|g| g.edit_on);
+                let others = on.flat_map(|g| self.group_peers(&g, i));
+                out.extend(others.filter(|&n| self.is_shown(n)));
+            }
+        }
+        for i in out.clone() {
+            out.extend(self.members(i));
+        }
+        out
+    }
+    fn groups_of(&self, i: usize) -> impl Iterator<Item = Group> {
+        let own = self.tracks[i].props.groups.iter().copied();
+        own.chain([0]).filter_map(|id| self.group(id))
+    }
+    fn group_peers(&self, group: &Group, i: usize) -> BTreeSet<usize> {
+        let mut out = self.group_members(group.id);
+        if group.id == 0 {
+            // All stands for all tracks of one kind.
+            let kind = self.tracks[i].kind();
+            out.retain(|&n| self.tracks[n].kind() == kind);
+        }
+        out
+    }
+    /// The tracks whose control moves with that of this one, itself included.
+    /// Of several mix groups the largest decides.
+    pub fn followers(&self, track: usize, what: Attribute) -> BTreeSet<usize> {
+        if track >= self.tracks.len() {
+            return BTreeSet::new();
+        }
+        let led = |id: u8| {
+            let mut all = self.tracks.iter().filter_map(|t| t.props.vca);
+            all.any(|v| v.group == Some(id))
+        };
+        let shares = |g: &Group| {
+            let own = g.attributes.as_ref().unwrap_or(&self.grouping.globals);
+            let free = self.grouping.led_follow || !what.is_led() || !led(g.id);
+            g.mix_on && own.contains(&what) && free
+        };
+        let groups = self.groups_of(track).filter(shares);
+        let groups = groups.map(|g| self.group_peers(&g, track));
+        let mut out = match groups.max_by_key(BTreeSet::len) {
+            Some(all) if !self.grouping.suspended => all,
+            _ => BTreeSet::new(),
+        };
+        if what == Attribute::Record {
+            out.retain(|&i| self.is_shown(i));
+        }
+        out.insert(track);
+        // The two sides of a pair have knobs of their own.
+        if !matches!(what, Attribute::Pan | Attribute::SendPan(_)) {
+            for i in out.clone() {
+                out.extend(self.sides(i));
+            }
+        }
+        out
+    }
+    /// The tracks that sound when this one is soloed.
+    pub fn solo_reach(&self, track: usize) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let mut open = vec![track];
+        while let Some(i) = open.pop() {
+            if i >= self.tracks.len() || !out.insert(i) {
+                continue;
+            }
+            open.extend(self.sides(i));
+            open.extend(self.members(i));
+            if let Some(group) = self.tracks[i].props.vca.and_then(|v| v.group) {
+                open.extend(self.group_members(group));
+            }
+        }
+        out
+    }
+
+    /// Where the fader of a track stands, with what VCA masters add to it.
+    pub fn fader(&self, track: usize) -> f32 {
+        let own = self.tracks[track].gain;
+        own * self.lift(track)
+    }
+    fn lift(&self, track: usize) -> f32 {
+        let masters = self.masters(track);
+        masters.iter().map(|&m| self.tracks[m].gain).product()
+    }
+    /// Move a fader or knob to a value, with its group. The others keep their
+    /// distance, also after one of them ran into its end. With `absolute` they
+    /// all go to the same pan. Faders count from what `fader` shows.
+    pub fn turn(
+        &mut self,
+        track: usize,
+        control: Control,
+        value: f32,
+        absolute: bool,
+    ) -> Result<()> {
+        /// Faders at the bottom still know how far apart they are.
+        const FLOOR: f32 = 1e-7;
+        let (low, high) = control.ends();
+        if !value.is_finite() {
+            return Err("invalid value".into());
+        }
+        let mut goal = value.clamp(low, high);
+        let lead = self.tracks.get_mut(track).ok_or("unknown track")?;
+        let old = *control.of(lead).ok_or("this track has no such control")?;
+        if control == Control::Volume {
+            let lift = self.lift(track);
+            if lift <= 0. {
+                return Err("its VCA master is all the way down".into());
+            }
+            goal = (goal / lift).min(high);
+        }
+        for i in self.followers(track, control.attribute()) {
+            let t = &mut self.tracks[i];
+            let Some(at) = control.of(t).map(|v| *v) else {
+                continue;
+            };
+            let place = t.props.over.iter().position(|(c, _)| *c == control);
+            let kept = place.map(|n| t.props.over.swap_remove(n).1);
+            if i == track || absolute && !control.is_level() {
+                *control.of(t).ok_or("control missing")? = goal;
+                continue;
+            }
+            // An offset counts until someone moves the control by itself.
+            let end = |v: f32| match control.is_level() {
+                true if v <= FLOOR => 0.,
+                _ => v.clamp(low, high),
+            };
+            let down = |k: f32| control.is_level() && at == 0. && k < 1.;
+            let from = kept.filter(|&k| end(k) == at || down(k)).unwrap_or(at);
+            let to = if goal == old {
+                from
+            } else if control.is_level() {
+                (if from == 0. { FLOOR } else { from }) * (goal.max(FLOOR) / old.max(FLOOR))
+            } else {
+                from + (goal - old)
+            };
+            // At the bottom the whole group is silent.
+            let shut = control.is_level() && goal == 0.;
+            let set = if shut { 0. } else { end(to) };
+            *control.of(t).ok_or("control missing")? = set;
+            if set != to {
+                t.props.over.push((control, to));
+            }
+        }
+        Ok(())
+    }
+    /// Mute a track with its group. Of several takes the main one returns.
+    pub fn set_mute(&mut self, track: usize, on: bool) -> Result<()> {
+        self.tracks.get(track).ok_or("unknown track")?;
+        let own = self.sides(track);
+        for i in self.followers(track, Attribute::Mute) {
+            let take = self.tracks[i].take;
+            let other = take.is_some_and(|mine| {
+                let mut lanes = self.tracks.iter().filter(|t| !t.mute);
+                mine.lane != 0
+                    || lanes.any(|t| {
+                        t.take
+                            .is_some_and(|t| t.group == mine.group && t.lane != mine.lane)
+                    })
+            });
+            if on || own.contains(&i) || !other {
+                self.tracks[i].mute = on;
+            }
+        }
+        Ok(())
+    }
+    /// Bypass an insert, and what its group has in the same slot.
+    pub fn set_bypass(&mut self, track: usize, slot: usize, on: bool) -> Result<()> {
+        self.staged(|doc| {
+            doc.each_insert(track, slot, Attribute::Bypass, |i| i.bypass = on)?;
+            doc.check_mix()
+        })
+    }
+    /// Set a control of a plug-in, and of the same one in its group.
+    pub fn set_param(&mut self, track: usize, slot: usize, id: &str, value: f32) -> Result<()> {
+        if !value.is_finite() {
+            return Err("invalid value".into());
+        }
+        let lead = self.tracks.get(track).and_then(|t| t.inserts.get(slot));
+        let mut lead = lead.ok_or("no plug-in in this slot")?.clone();
+        let plugin = lead.plugin.clone();
+        if plugin.is_empty() {
+            return Err("this plug-in is not available".into());
+        }
+        lead.params.insert(id.into(), value);
+        lead.validate(&self.tracks[track].name)?;
+        self.staged(|doc| {
+            doc.each_insert(track, slot, Attribute::Plugin, |i| {
+                if i.plugin == plugin {
+                    i.params.insert(id.into(), value);
+                }
+            })?;
+            doc.check_mix()
+        })
+    }
+    fn each_insert(
+        &mut self,
+        track: usize,
+        slot: usize,
+        what: fn(u8) -> Attribute,
+        mut set: impl FnMut(&mut plugins::Insert),
+    ) -> Result<()> {
+        let lead = self.tracks.get(track).ok_or("unknown track")?;
+        lead.inserts.get(slot).ok_or("no plug-in in this slot")?;
+        for i in self.followers(track, what(u8::try_from(slot)?)) {
+            if let Some(insert) = self.tracks[i].inserts.get_mut(slot) {
+                set(insert);
+            }
+        }
+        Ok(())
+    }
+
+    /// Active VCA masters whose group this track is in.
+    pub(super) fn vcas(&self, i: usize) -> impl Iterator<Item = usize> {
+        let groups = &self.tracks[i].props.groups;
+        let all = self.tracks.iter().enumerate();
+        all.filter(move |(_, t)| {
+            let group = t.props.vca.and_then(|v| v.group);
+            group.is_some_and(|g| groups.contains(&g))
+        })
+        .map(|(n, _)| n)
+        .filter(|&n| self.is_active(n))
+    }
+    /// Every master above this track, each of them once.
+    pub(super) fn masters(&self, i: usize) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let mut open = vec![i];
+        while let Some(i) = open.pop() {
+            open.extend(self.vcas(i).filter(|&n| out.insert(n)));
+        }
+        out
+    }
+    /// Inactive masters count as well, since they can return.
+    pub(super) fn controls_itself(&self, vca: usize) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut open = vec![vca];
+        while let Some(i) = open.pop() {
+            let Some(group) = self.tracks[i].props.vca.and_then(|v| v.group) else {
+                continue;
+            };
+            for n in self.group_members(group) {
+                if n == vca {
+                    return true;
+                }
+                if seen.insert(n) {
+                    open.push(n);
+                }
+            }
+        }
+        false
+    }
+    /// Give a master another group, or none.
+    pub fn assign_vca(&mut self, vca: usize, group: Option<u8>, coalesce: bool) -> Result<()> {
+        self.staged(|doc| {
+            doc.detach(coalesce, &BTreeSet::new(), |doc| {
+                let track = doc.tracks.get_mut(vca).ok_or("unknown track")?;
+                let master = track.props.vca.as_mut();
+                master.ok_or("choose a VCA master track")?.group = group;
+                Ok(())
+            })?;
+            doc.check_mix()
+        })
+    }
+    /// Write the level, automation and mute of a master into its members, and
+    /// set it back to unity.
+    pub fn coalesce_vca(&mut self, vca: usize) -> Result<()> {
+        let track = self.tracks.get(vca).ok_or("unknown track")?;
+        track.props.vca.ok_or("choose a VCA master track")?;
+        self.staged(|doc| {
+            let before = doc.clone();
+            let lost = |i| before.masters(i).contains(&vca);
+            let lost = (0..doc.tracks.len()).map(|i| match lost(i) {
+                true => BTreeSet::from([vca]),
+                false => BTreeSet::new(),
+            });
+            let lost = lost.collect::<Vec<_>>();
+            let track = &mut doc.tracks[vca];
+            track.gain = 1.;
+            track.mute = false;
+            track.gain_points = Default::default();
+            doc.bake(&before, lost, &BTreeSet::from([vca]))?;
+            doc.check_less(&before)
+        })
+    }
+    /// Run an edit that can take tracks away from their masters. With
+    /// `coalesce` they sound as before, but for those that are `gone` next. The
+    /// edit moves no tracks.
+    pub(super) fn detach(
+        &mut self,
+        coalesce: bool,
+        gone: &BTreeSet<usize>,
+        edit: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let before = self.clone();
+        edit(self)?;
+        if !coalesce {
+            return Ok(());
+        }
+        let lost = (0..self.tracks.len()).map(|i| &before.masters(i) - &self.masters(i));
+        let lost = lost.collect::<Vec<_>>();
+        self.bake(&before, lost, gone)
+    }
+    /// Write what each track lost into it, unless a master that lost the same
+    /// already passes it on. What was silent stays so. Nothing is written
+    /// into the tracks of `skip`.
+    fn bake(
+        &mut self,
+        before: &Self,
+        mut lost: Vec<BTreeSet<usize>>,
+        skip: &BTreeSet<usize>,
+    ) -> Result<()> {
+        skip.iter().for_each(|&i| lost[i].clear());
+        let above = (0..lost.len()).map(|i| self.masters(i));
+        let above = above.collect::<Vec<_>>();
+        let all = &lost;
+        let own = lost.iter().zip(&above).map(|(lost, above)| {
+            let passed = above.iter().flat_map(|&m| &all[m]);
+            lost - &passed.copied().collect()
+        });
+        let own = own.collect::<Vec<_>>();
+        for (i, track) in self.tracks.iter().enumerate() {
+            let twice = |m| above[i].iter().filter(|&&a| own[a].contains(m)).count() > 1;
+            if lost[i].iter().any(twice) {
+                return Err(format!(
+                    "{} is under several masters that follow the same one. Remove it from one of them first.",
+                    track.name
+                )
+                .into());
+            }
+        }
+        let mut made = automation::Products::default();
+        for (track, own) in self.tracks.iter_mut().zip(&own) {
+            before.apply(track, own, &mut made)?;
+        }
+        // Mutes also come from the folders that masters are in.
+        let quiet = |doc: &Self, i| &before.muters(i) - &doc.muters(i);
+        let mut quiet = (0..lost.len()).map(|i| quiet(self, i)).collect::<Vec<_>>();
+        skip.iter().for_each(|&i| quiet[i].clear());
+        let own = quiet.iter().enumerate().filter(|(i, own)| {
+            let passed = self.mutes(*i).into_iter().flat_map(|n| &quiet[n]);
+            !own.is_subset(&passed.copied().collect())
+        });
+        let own = own.map(|(i, _)| i).collect::<Vec<_>>();
+        for i in own {
+            self.tracks[i].mute = true;
+        }
+        // Masters and folders around each other pass everything in a ring.
+        for (i, quiet) in quiet.iter().enumerate() {
+            self.tracks[i].mute |= !quiet.is_empty() && !self.is_muted(i);
+        }
+        Ok(())
+    }
+}

@@ -63,6 +63,7 @@ impl Roll {
 impl Studio {
     pub(super) fn add_midi(&mut self, path: Option<PathBuf>) -> Result<()> {
         let mut next = self.doc.clone().unwrap_or(Session {
+            grouping: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -90,6 +91,7 @@ impl Studio {
             }
             let name = format!("Instrument {}", first + 1);
             next.tracks.push(Track {
+                props: Default::default(),
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),

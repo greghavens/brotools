@@ -2096,6 +2096,7 @@ fn joining_keeps_sends_and_identities() -> Result<()> {
 fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
     use brotools_engine::Track;
     let base = Session {
+        grouping: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -2155,6 +2156,7 @@ fn clearing_the_middle_of_a_clip_is_not_called_an_addition() -> Result<()> {
         }))?)
     };
     let mut before = Session {
+        grouping: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -2222,6 +2224,28 @@ fn many_take_lanes_cost_no_plugins_until_one_is_chosen() -> Result<()> {
     doc.select_take(40)?;
     assert_eq!(play(&doc)?, main);
     assert!(doc.prepare(&path)?.controls()[40][0].is_some());
+    Ok(())
+}
+#[test]
+fn passes_join_their_track_in_its_folder() -> Result<()> {
+    let (_dir, _, mut doc) = fixture()?;
+    let folder = doc.add_folder("Folder", 0, false)?;
+    doc.tracks[1].props.within = doc.tracks[folder].props.folder.map(|f| f.id);
+    let old = doc.clone();
+    let clips = |i: usize| (i, old.tracks[i].clips.clone());
+    doc.add_takes(&vec![vec![clips(1), clips(2)]; 2])?;
+    // The members of the folder, then its neighbour and the takes of that.
+    let within = doc.tracks.iter().map(|t| t.props.within.is_some());
+    assert!(within.eq([false, true, true, true, false, false, false]));
+    let lanes = doc.tracks[1..].iter().map(|t| t.take.unwrap());
+    let lanes = lanes.map(|t| (t.group, t.lane)).collect::<Vec<_>>();
+    assert_eq!(lanes, [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
+    for (track, from) in doc.tracks[1..].iter().zip([1, 1, 1, 2, 2, 2]) {
+        assert_eq!(track.clips.len(), old.tracks[from].clips.len());
+    }
+    let mut one = old;
+    one.duplicate_take(1)?;
+    assert!(one.tracks[2].props.within.is_some() && one.tracks[2].take.is_some());
     Ok(())
 }
 #[test]

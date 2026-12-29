@@ -286,6 +286,49 @@ fn transport_command(p: &mut Player, playing: &mut bool, cmd: u64) {
         }
     }
 }
+/// How much of the time that the audio lasts is spent on it. Callbacks can be
+/// as short as one frame, where any interruption would look like an overload,
+/// so they are taken together until they last long enough.
+#[derive(Default)]
+struct Gauge {
+    spent: Duration,
+    samples: u64,
+}
+impl Gauge {
+    const SPAN: u64 = 100;
+    /// Thousandths, each time a hundredth of a second is complete. A stream
+    /// has `second` samples in a second.
+    fn add(&mut self, spent: Duration, samples: usize, second: u64) -> Option<u64> {
+        self.spent = self.spent.saturating_add(spent);
+        self.samples = self.samples.saturating_add(samples as u64);
+        if self.samples.saturating_mul(Self::SPAN) < second {
+            return None;
+        }
+        let done = std::mem::take(self);
+        let spent = done.spent.as_micros().saturating_mul(second.into());
+        let load = spent / u128::from(done.samples).saturating_mul(1000).max(1);
+        Some(u64::try_from(load).unwrap_or(u64::MAX))
+    }
+}
+#[test]
+fn callbacks_are_measured_against_the_time_they_have() {
+    let mut gauge = Gauge::default();
+    let ms = Duration::from_millis;
+    // 480 stereo frames at 48 kHz last 10 ms.
+    assert_eq!(gauge.add(ms(5), 960, 96_000), Some(500));
+    assert_eq!(gauge.add(ms(20), 960, 96_000), Some(2000));
+    // Rates that are no whole thousands count in full.
+    let spent = Duration::from_micros(9010);
+    assert_eq!(gauge.add(spent, 882, 88_200), Some(901));
+    // One slow frame among many quick ones is no overload.
+    let mut heard = vec![];
+    for n in 0..480 {
+        let spent = Duration::from_micros(if n == 7 { 1000 } else { 2 });
+        heard.extend(gauge.add(spent, 2, 96_000));
+    }
+    assert_eq!(heard, [195]);
+    assert!(gauge.add(Duration::MAX, 0, 0).is_some());
+}
 /// One player on the output stage.
 struct Renderer {
     player: Player,
@@ -507,6 +550,7 @@ mod tests {
     fn pause_and_seek_apply_before_the_next_sample() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc = Session {
+            grouping: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
@@ -604,6 +648,7 @@ mod tests {
     fn seek_after_last_sample_resumes_until_explicit_pause() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc = Session {
+            grouping: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],

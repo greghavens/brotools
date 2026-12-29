@@ -20,6 +20,7 @@ mod media;
 mod menus;
 mod mix;
 mod notes;
+mod palette;
 mod plugins;
 mod preflight;
 mod presets;
@@ -31,10 +32,12 @@ mod solo;
 mod sounds;
 mod strip;
 mod surfaces;
+mod templates;
 mod tempo;
 mod toolbar;
 mod tools;
 mod tracks;
+mod usage;
 mod window;
 use super::*;
 use brotools_engine::{History, MediaPool};
@@ -88,7 +91,15 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
 }
 
 fn openable() -> Vec<&'static str> {
-    let mut all = vec!["brotools", "json", "mid", "midi", "wav", "bwf"];
+    let mut all = vec![
+        "brotools",
+        templates::SUFFIX,
+        "json",
+        "mid",
+        "midi",
+        "wav",
+        "bwf",
+    ];
     all.extend(brotools_session_import::FOREIGN);
     all
 }
@@ -207,6 +218,8 @@ struct Studio {
     solo: solo::Solo,
     arm: arm::Arm,
     floats: floats::Floats,
+    palette: palette::Palette,
+    usage: usage::Usage,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
     zoom: f32,
@@ -599,6 +612,16 @@ impl Studio {
         }
         let steady = std::mem::take(&mut self.editing.steady);
         self.commit_pending_mix();
+        if self.path == path && self.doc.as_ref().is_some_and(|old| old.recolored(&doc)) {
+            // Nothing that is playing or selected has changed.
+            // Going through several steps can still have moved the windows.
+            if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
+                self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
+            }
+            self.doc = Some(doc);
+            self.recovery.changed();
+            return Ok(());
+        }
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
@@ -734,6 +757,10 @@ impl Studio {
                 if self.dirty() {
                     return Err("save changes before opening another project".into());
                 }
+                if templates::is_template(&p) {
+                    self.new_from(p);
+                    return Ok(());
+                }
                 let snapshot = recovery::is_snapshot(&p);
                 let foreign = brotools_session_import::is_foreign(&p);
                 let mut unsaved = false;
@@ -798,6 +825,7 @@ impl Studio {
                     Session::stems(&path, &files)?
                 };
                 let mut next = self.doc.clone().unwrap_or_else(|| Session {
+                    grouping: Default::default(),
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -1204,6 +1232,7 @@ impl Studio {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
         self.meters.listen(mixer, strips, self.arm.only());
+        self.hear_load();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
             if p.failed() {
@@ -2005,9 +2034,11 @@ impl Studio {
                     {
                         let hit = find(from);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
-                        self.paste_target = Some(i);
-                        self.selection = hit.map(|h| (i, h.0));
-                        self.span = None;
+                        if zone != tools::Zone::Zoom {
+                            self.paste_target = Some(i);
+                            self.selection = hit.map(|h| (i, h.0));
+                            self.span = None;
+                        }
                         self.drag = match (zone, hit) {
                             (tools::Zone::Zoom, _) => None,
                             (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
@@ -2032,11 +2063,12 @@ impl Studio {
                     {
                         let hit = find(at);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
-                        self.paste_target = Some(i);
-                        self.span = None;
                         if zone == tools::Zone::Zoom {
+                            // Looking closer selects nothing.
                             zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
                         } else {
+                            self.paste_target = Some(i);
+                            self.span = None;
                             self.selection = hit.map(|h| (i, h.0));
                             action = Some(Action::Seek(pointer_frame(at.x)));
                             if self.mode == tools::Mode::Spot && zone == tools::Zone::Grab {
@@ -2052,6 +2084,7 @@ impl Studio {
                     }
                     for &j in &order {
                         let clip = &track.clips[j];
+                        let color = tracks::clip_color(doc, i, j);
                         let selected = chosen_clips.contains(&(i, j));
                         let whole = place(clip);
                         let (x1, x2) = (whole.left(), whole.right());
@@ -2380,6 +2413,7 @@ impl Studio {
 }
 fn blank() -> Session {
     Session {
+        grouping: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -2453,6 +2487,8 @@ impl eframe::App for Studio {
                     stop |= ui.button("Stop and keep take   [Space]").clicked();
                 });
             });
+            // The playback has ended, and its load with it.
+            self.hear_load();
             stop |= self.floats(ctx, false);
             stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
@@ -2873,6 +2909,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("next.brotools");
         Session {
+            grouping: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],

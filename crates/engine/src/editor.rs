@@ -224,6 +224,10 @@ impl MediaPool {
             }
         }
     }
+    pub(super) fn is_wide(&self, path: PathBuf, rate: u32) -> Result<bool> {
+        let held = self.files.get(&(path, rate));
+        Ok(held.ok_or("source not present in open project cache")?.wide)
+    }
     pub(super) fn matches_source(&self, path: &Path, rate: u32, frames: &[Frame]) -> Result<()> {
         let cached = self
             .files
@@ -253,7 +257,8 @@ impl MediaPool {
             let sides = self.peak_tiles(path, hz, clip, bins)?;
             return self.hold(key, range, widest(&sides[0], &sides[1]));
         }
-        self.tile(path, hz, clip, &clip.media, bins, None)
+        let side = clip.props.channel.map(usize::from);
+        self.tile(path, hz, clip, &clip.media, bins, side)
     }
     /// One tile per side of the clip, so a mono clip has one and stereo two.
     pub fn peak_tiles(
@@ -267,7 +272,7 @@ impl MediaPool {
         let wide = self.files.get(&key).ok_or("unprepared media")?.wide;
         let right = match &clip.right {
             Some(right) => &right.media,
-            None if wide => &clip.media,
+            None if wide && clip.props.channel.is_none() => &clip.media,
             None => return Ok(vec![self.peak_tile(path, hz, clip, bins)?]),
         };
         Ok(vec![
@@ -348,7 +353,7 @@ impl MediaPool {
                 &of(&clip.media, Some(0))?,
                 &of(&right.media, Some(1))?,
             )),
-            None => of(&clip.media, None),
+            None => of(&clip.media, clip.props.channel.map(usize::from)),
         }
     }
 }
@@ -365,6 +370,9 @@ fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Resu
     let samples = audio
         .get(clip.offset as usize..end as usize)
         .ok_or("invalid source range")?;
+    if side.is_some_and(|n| n > 1) {
+        return Err("invalid source channel".into());
+    }
     let n = bins.min(samples.len());
     let mut peaks = Vec::with_capacity(n);
     for i in 0..n {

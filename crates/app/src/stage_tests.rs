@@ -39,11 +39,12 @@ impl Desk {
             version: 1,
             tracks: tracks.clone(),
             locations: vec![],
+            grouping: Default::default(),
             minimum_frames: None,
         };
         let all = (0..list.len()).collect();
         let strips = doc.stripped(&all).0;
-        let strips = strips.strips(dir.path(), &mut MediaPool::default(), &all, CHUNK)?;
+        let strips = strips.live_strips(dir.path(), &mut MediaPool::default(), &all, CHUNK)?;
         let mixer = strips.mixer();
         let sides = |i: &Inputs| match *i {
             Inputs::Mono(n) => [n.into(); 2],
@@ -72,7 +73,7 @@ impl Desk {
     fn tune(&mut self, doc: &Session) -> Result<()> {
         let heard = [0].into_iter().collect();
         let bare = doc.stripped(&heard).0;
-        let strips = bare.strips(self.dir.path(), &mut MediaPool::default(), &heard, CHUNK)?;
+        let strips = bare.live_strips(self.dir.path(), &mut MediaPool::default(), &heard, CHUNK)?;
         let gates = [AtomicBool::new(true)].into_iter().collect();
         let routes = vec![(0, [1; 2])];
         self.out.tune(strips, routes, gates, self.ear.way)
@@ -104,6 +105,7 @@ impl Desk {
             version: 1,
             tracks: vec![],
             locations: vec![],
+            grouping: Default::default(),
             minimum_frames: Some(frames),
         };
         doc.prepare(&self.dir.path().join("Silence.brotools"))
@@ -435,6 +437,7 @@ fn bused() -> Result<(Desk, Session)> {
         version: 1,
         tracks: vec![track, bus],
         locations: vec![],
+        grouping: Default::default(),
         minimum_frames: Some(4800),
     };
     desk.tune(&doc)?;

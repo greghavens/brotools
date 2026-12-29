@@ -1128,3 +1128,15 @@ fn undo_gives_up_remembered_clips() -> Result<()> {
     assert_eq!(restored(&mut window), None);
     Ok(())
 }
+#[test]
+fn zooming_selects_nothing() -> Result<()> {
+    let mut w = Window::new()?;
+    w.pick(0.5, 0);
+    let before = (w.studio.paste_target, w.studio.selection);
+    let zoom = w.studio.zoom;
+    w.studio.tool = tools::Tool::Zoom;
+    w.pick(0.5, 1);
+    assert_ne!(w.studio.zoom, zoom);
+    assert_eq!((w.studio.paste_target, w.studio.selection), before);
+    Ok(())
+}

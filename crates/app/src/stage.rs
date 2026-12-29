@@ -56,6 +56,8 @@ impl<T> Slot<T> {
 pub struct Line {
     pub failed: AtomicBool,
     peak: AtomicU64,
+    /// Highest part of the available time the audio took, in thousandths.
+    load: AtomicU64,
     began: Instant,
     /// When it failed, in nanoseconds since then.
     lost: AtomicU64,
@@ -66,6 +68,7 @@ impl Default for Line {
         Self {
             failed: AtomicBool::new(false),
             peak: AtomicU64::new(0),
+            load: AtomicU64::new(0),
             began: Instant::now(),
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
@@ -453,6 +456,10 @@ impl Out {
     pub fn take_peak(&self) -> f32 {
         f32::from_bits(self.line.peak.swap(0, Relaxed) as u32)
     }
+    /// The highest load since the last call, in thousandths.
+    pub fn take_load(&self) -> u64 {
+        self.line.load.swap(0, Relaxed)
+    }
     /// Frees players that have ended. Call it now and then.
     pub fn sweep(&mut self) {
         self.programs.sweep();
@@ -470,10 +477,16 @@ fn stream<T: SizedSample + FromSample<f32>>(
     mut stage: Stage,
     line: Arc<Line>,
 ) -> Result<cpal::Stream> {
+    let second = u64::from(config.channels) * u64::from(config.sample_rate);
+    let mut gauge = Gauge::default();
     Ok(device.build_output_stream(
         config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
-            stage.render(out, info.timestamp(), Instant::now())
+            let begun = Instant::now();
+            stage.render(out, info.timestamp(), begun);
+            if let Some(load) = gauge.add(begun.elapsed(), out.len(), second) {
+                stage.line.load.fetch_max(load, Relaxed);
+            }
         },
         move |error| line.report(error.kind()),
         None,

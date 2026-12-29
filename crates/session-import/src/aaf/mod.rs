@@ -196,6 +196,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
             return Err("mixed AAF edit rates".into());
         }
         let mut track = Track {
+            props: Default::default(),
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
@@ -275,6 +276,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         return Err("no playable AAF audio events".into());
     }
     let mut session = Session {
+        grouping: Default::default(),
         version: 1,
         sample_rate: rate.ok_or("no audio rate")?,
         locations: vec![],

@@ -1,5 +1,5 @@
 //! Editable take lanes. All changes operate on native clip references.
-use super::{Clip, Result, Session, Track, groups::Numbers};
+use super::{Clip, Kind, Result, Session, Track, groups::Numbers};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -80,7 +80,7 @@ impl Branches {
         clips: Option<&[(usize, Vec<Clip>)]>,
     ) -> Result<()> {
         let source = doc.tracks.get(index).ok_or("unknown source track")?;
-        if source.routing.auxiliary || source.midi.is_some() {
+        if source.kind() != Kind::Audio {
             return Err("choose an audio track".into());
         }
         let last = self.lanes.last_key_value().map_or(0, |(g, _)| *g);
@@ -154,7 +154,9 @@ impl Session {
     pub fn duplicate_take(&mut self, index: usize) -> Result<()> {
         self.staged(|doc| {
             validate(&doc.tracks)?;
-            Branches::new(doc).add(doc, index, None)
+            Branches::new(doc).add(doc, index, None)?;
+            doc.arrange();
+            Ok(())
         })
     }
     /// The same with other clips, many at once. Each pass names every track it
@@ -171,6 +173,8 @@ impl Session {
                     }
                 }
             }
+            // The passes name tracks by their old places until here.
+            doc.arrange();
             Ok(())
         })
     }

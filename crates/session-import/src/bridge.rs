@@ -276,6 +276,7 @@ fn split_side(leaf: &str) -> Result<(String, usize)> {
 
 fn audio_track(name: String, mute: bool, balance: f32) -> Track {
     Track {
+        props: Default::default(),
         take: None,
         name,
         clips: vec![],
@@ -342,6 +343,7 @@ pub(super) fn import(
         rate,
     };
     let mut doc = Session {
+        grouping: Default::default(),
         version: 1,
         sample_rate: rate,
         locations: vec![],

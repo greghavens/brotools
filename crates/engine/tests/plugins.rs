@@ -1210,7 +1210,7 @@ fn a_live_input_sounds_like_its_recording_played_back() -> Result<()> {
     assert!(reached.into_iter().eq(0..4));
     assert!(bare.tracks[4].inserts.is_empty() && !bare.tracks[1].inserts.is_empty());
     assert!(bare.tracks[0].clips.is_empty());
-    let mut strips = bare.strips(&project, &mut MediaPool::default(), &heard, 1024)?;
+    let mut strips = bare.live_strips(&project, &mut MediaPool::default(), &heard, 1024)?;
     let mut live = vec![[0.; 2]; audio.len()];
     let mut at = 0;
     // Any size of block.
@@ -1257,7 +1257,7 @@ fn live_mix(
     let heard = [0].into_iter().collect();
     let mut pool = MediaPool::default();
     let bare = doc.stripped(&heard).0;
-    let mut strips = bare.strips(project, &mut pool, &heard, 1024)?;
+    let mut strips = bare.live_strips(project, &mut pool, &heard, 1024)?;
     strips.start(open);
     let mut rest = doc.clone();
     rest.tracks[0].clips.clear();

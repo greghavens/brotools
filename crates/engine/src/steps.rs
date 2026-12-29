@@ -15,16 +15,34 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
     if before.sample_rate != after.sample_rate {
         return "Sample Rate".into();
     }
+    if old != new {
+        let mut rest = new.iter().collect::<Vec<_>>();
+        let plain = |t: &Track| {
+            let mut t = t.clone();
+            t.props.within = None;
+            t
+        };
+        let moved = |t: &Track| {
+            let at = rest.iter().position(|n| plain(n) == plain(t));
+            at.map(|n| rest.swap_remove(n)).is_some()
+        };
+        if old.iter().zip(new).any(|(a, b)| plain(a) != plain(b)) && old.iter().all(moved) {
+            return "Move Tracks".into();
+        }
+    }
     let changed: Vec<_> = old.iter().zip(new).filter(|(a, b)| a != b).collect();
     let mut kinds = Vec::new();
     if before.locations != after.locations {
         kinds.push("Memory Locations");
     }
+    if before.grouping != after.grouping {
+        kinds.push("Groups");
+    }
     if changed.iter().any(|(a, b)| a.clips != b.clips) {
         kinds.push(clips(&changed));
     }
     type Differs = fn(&Track, &Track) -> bool;
-    let fields: [(&str, Differs); 9] = [
+    let fields: [(&str, Differs); 14] = [
         ("Rename Track", |a, b| a.name != b.name),
         ("Volume", |a, b| a.gain != b.gain),
         ("Pan", |a, b| a.balance != b.balance || a.pan != b.pan),
@@ -34,12 +52,26 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         ("Inserts", |a, b| a.inserts != b.inserts),
         ("Routing", |a, b| a.routing != b.routing),
         ("MIDI", |a, b| a.midi != b.midi),
+        ("Make Active or Inactive", |a, b| {
+            a.props.inactive != b.props.inactive
+        }),
+        ("Show or Hide Tracks", |a, b| {
+            a.props.hidden != b.props.hidden
+        }),
+        ("Track Color", |a, b| a.props.color != b.props.color),
+        ("Folders", |a, b| {
+            (a.props.folder, a.props.within) != (b.props.folder, b.props.within)
+        }),
+        ("Groups", |a, b| {
+            (&a.props.groups, a.props.vca) != (&b.props.groups, b.props.vca)
+        }),
     ];
     for (name, differs) in fields {
         if changed.iter().any(|(a, b)| differs(a, b)) {
             kinds.push(name);
         }
     }
+    kinds.dedup();
     let what = match kinds[..] {
         [] => "Edit",
         [only] => only,
@@ -109,7 +141,10 @@ fn clip(a: &Clip, b: &Clip) -> &'static str {
         fades: b.fades,
         ..a.clone()
     };
+    let mut colored = a.clone();
+    colored.props.color = b.props.color;
     for (made, name) in [
+        (colored, "Clip Color"),
         (moved, "Move Clips"),
         (muted, "Mute Clips"),
         (louder, "Clip Gain"),

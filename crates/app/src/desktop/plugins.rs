@@ -1433,6 +1433,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let track = |name: &str| brotools_engine::Track::auxiliary(name.into());
         let session = |names: &[&str]| Session {
+            grouping: Default::default(),
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1484,6 +1485,7 @@ mod tests {
                 locations: vec![],
                 minimum_frames: Some(100),
                 tracks: tracks.into(),
+                grouping: Default::default(),
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;
@@ -1698,6 +1700,23 @@ mod tests {
         desk.studio.answer(1, tracks::Ask::Another(0));
         assert_eq!(desk.studio.rack.open.len(), 3);
         assert_eq!(desk.studio.rack.target, target);
+        Ok(())
+    }
+    #[test]
+    fn windows_still_follow_after_the_undo_of_a_color() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let app = &mut desk.studio;
+        let color = edits::Command::Color(edits::Paint::Tracks, Some([1, 2, 3]));
+        app.pick(0);
+        app.run(Action::Command(color))?;
+        app.run(Action::Undo(false))?;
+        assert!(app.rack.plan.is_none());
+        let mut next = app.doc.clone().unwrap();
+        let first = brotools_engine::Track::auxiliary("First".into());
+        next.tracks.insert(0, first);
+        let (path, pool) = (app.path.clone(), app.pool.clone());
+        app.refresh(next, path, pool)?;
+        assert_eq!(app.rack.open[0].track, 1);
         Ok(())
     }
     #[test]

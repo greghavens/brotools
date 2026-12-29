@@ -442,3 +442,60 @@ fn a_picked_track_that_cannot_record_asks_nothing_during_playback() -> Result<()
     assert!(!arm.has(0) && !arm.has(3));
     Ok(())
 }
+#[test]
+fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
+    for view in BOTH {
+        let mut w = Window::new(view)?;
+        let doc = w.studio.doc.as_mut().unwrap();
+        // Behind the tracks: 4 folder, 5 the inactive one in it, 6 VCA, 7 routing folder.
+        let folder = doc.add_folder("Drums", 4, false)?;
+        let mut idle = doc.tracks[0].clone();
+        idle.name = "Tom".into();
+        idle.props.within = doc.tracks[folder].props.folder.map(|f| f.id);
+        doc.tracks.push(idle);
+        doc.add_vca("VCA", 6)?;
+        doc.add_folder("Bus", 7, true)?;
+        doc.tracks[folder].props.inactive = true;
+        for i in 4..8 {
+            let size = 60.;
+            w.studio.heights.insert(i, size);
+        }
+        let record = "Record Enable";
+        w.press(record, 0, Modifiers::ALT);
+        assert_eq!(w.armed(), [0, 1, 2]);
+        w.press("Input Monitor", 0, Modifiers::ALT);
+        w.press(record, 0, SAFE | Modifiers::ALT);
+        let lamp = |w: &Window, i| w.studio.arm.lamp(i, None);
+        assert!((0..3).all(|i| lamp(&w, i).input && lamp(&w, i).safe));
+        assert!((3..8).all(|i| !lamp(&w, i).input && !lamp(&w, i).safe));
+        for i in 3..8 {
+            w.studio.paste_target = Some(i);
+            w.key(Modifiers::SHIFT, egui::Key::R);
+            w.key(Modifiers::SHIFT, egui::Key::I);
+            w.studio.arm(i, Press::Record(Reach::One));
+        }
+        assert!(w.armed().is_empty() && !lamp(&w, 5).input);
+        // Folders and VCAs have no such buttons. Those of the others are here.
+        w.find("Solo", 7);
+        w.find(record, 4);
+        let shown = w.ctx.viewport(|v| {
+            let all = &v.prev_pass.widgets;
+            let rects = all.layers().flat_map(|(_, rects)| rects);
+            let names = rects.filter_map(|r| all.info(r.id)?.label.clone());
+            let names = names.collect::<Vec<_>>();
+            let named = |n: &str| names.iter().filter(|l| *l == n).count();
+            [named(record), named("Input Monitor"), named("Solo")]
+        });
+        assert_eq!(shown, [5, 5, 8]);
+        // One that is made inactive is put out.
+        w.press(record, 1, SAFE | Modifiers::ALT);
+        w.press(record, 0, Modifiers::NONE);
+        assert_eq!(w.armed(), [0]);
+        let mut next = w.studio.doc.clone().unwrap();
+        next.tracks[0].props.inactive = true;
+        let places = (0..8).map(Some).collect::<Vec<_>>();
+        w.studio.arm.follow(&places, &next);
+        assert!(w.armed().is_empty());
+    }
+    Ok(())
+}

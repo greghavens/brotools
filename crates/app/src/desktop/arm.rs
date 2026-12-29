@@ -2,7 +2,7 @@
 //! saved or undone. The choice of input belongs to the track.
 use super::*;
 use audio_io::Pick;
-use brotools_engine::{Input, Track};
+use brotools_engine::{Input, Kind, Track};
 use skin::*;
 use std::collections::BTreeSet;
 
@@ -49,7 +49,11 @@ pub(super) struct Lamp {
 }
 
 pub(super) fn records(track: &Track) -> bool {
-    !track.routing.auxiliary && track.midi.is_none()
+    track.kind() == Kind::Audio
+}
+/// Whether the track can take a recording as things are.
+pub(super) fn able(doc: &Session, i: usize) -> bool {
+    doc.tracks.get(i).is_some_and(records) && doc.is_active(i)
 }
 /// None where the track itself does not tell.
 fn stereo(track: &Track) -> Option<bool> {
@@ -108,7 +112,7 @@ impl Arm {
             Reach::Every => (0..doc.tracks.len()).collect(),
             Reach::Picked | Reach::One => doc.linked([i]),
         };
-        let tracks = tracks.into_iter().filter(|&n| records(&doc.tracks[n]));
+        let tracks = tracks.into_iter().filter(|&n| able(doc, n));
         let tracks = tracks.collect::<BTreeSet<_>>();
         if tracks.is_empty() {
             return Ok(());
@@ -163,7 +167,7 @@ impl Arm {
     pub fn follow(&mut self, places: &[Option<usize>], after: &Session) {
         for set in [&mut self.on, &mut self.safe, &mut self.input] {
             let moved = set.iter().filter_map(|&i| places.get(i).copied().flatten());
-            let fit = moved.filter(|&n| after.tracks.get(n).is_some_and(records));
+            let fit = moved.filter(|&n| able(after, n));
             *set = fit.collect();
         }
     }
@@ -185,6 +189,9 @@ pub(super) fn buttons(
     track: &Track,
     lamp: Lamp,
 ) -> Option<Press> {
+    if matches!(track.kind(), Kind::Folder | Kind::RoutingFolder | Kind::Vca) {
+        return None;
+    }
     let audio = records(track);
     let keys = ui.input(|i| i.modifiers);
     let [safely, all, picked] = [

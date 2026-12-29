@@ -161,6 +161,8 @@ impl Ears {
             return;
         };
         let mixer = &sound.live.0;
+        // With the masters and folders above each track.
+        let Ok(doc) = doc.heard() else { return };
         for &i in &sound.reached {
             let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) else {
                 continue;
@@ -189,6 +191,10 @@ impl Ears {
     /// Loudest sample since the last call, if an output is open.
     pub fn peak(&self) -> Option<f32> {
         self.out.as_ref().map(|o| o.1.take_peak())
+    }
+    /// How much of its time the open output takes, in thousandths.
+    pub fn load(&self) -> Option<u64> {
+        self.out.as_ref().map(|o| o.1.take_load())
     }
     #[cfg(not(test))]
     fn output(&self, route: &Route) -> Result<Out> {
@@ -224,7 +230,7 @@ impl Ears {
 /// Every track with an input, so that arming one opens nothing anew.
 fn all(doc: &Session) -> Vec<Listen> {
     let tracks = doc.tracks.iter().enumerate();
-    let tracks = tracks.filter(|(_, t)| arm::records(t));
+    let tracks = tracks.filter(|(i, _)| arm::able(doc, *i));
     let list = tracks.filter_map(|(track, t)| {
         let input = t.input?;
         let pick = audio_io::Pick {
@@ -332,7 +338,7 @@ impl Studio {
             return Ok(());
         }
         let (made, reached) = made.unwrap_or_else(|| doc.stripped(&ready));
-        let strips = match made.strips(&self.path, &mut self.pool, &ready, overdub::CHUNK) {
+        let strips = match made.live_strips(&self.path, &mut self.pool, &ready, overdub::CHUNK) {
             Ok(strips) => strips,
             Err(e) => {
                 // Those in use go on for as much as they are still right for.

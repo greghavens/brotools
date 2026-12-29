@@ -534,6 +534,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
         }
     }
     let mut session = Session {
+        grouping: Default::default(),
         version: 1,
         locations: report.markers.clone(),
         minimum_frames: None,
@@ -545,6 +546,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
     let mut origins = BTreeMap::new();
     for playlist in &report.tracks {
         let mut track = Track {
+            props: Default::default(),
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),

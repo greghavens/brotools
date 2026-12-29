@@ -6,6 +6,7 @@ use super::{
     routing::{Link, TILE},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
@@ -24,13 +25,15 @@ impl Session {
     /// The same session with nothing but what these tracks sound through, and
     /// the numbers of all that takes part. Every track keeps its number.
     pub fn stripped(&self, heard: &BTreeSet<usize>) -> (Self, BTreeSet<usize>) {
-        let named = self.tracks.iter().enumerate();
+        // With the masters and folders above each track, as far as they are sound.
+        let all = self.heard().unwrap_or(Cow::Borrowed(self));
+        let named = all.tracks.iter().enumerate();
         let named = named.filter(|(_, t)| t.routing.auxiliary);
         let buses = named.map(|(i, t)| (&t.name, i)).collect::<BTreeMap<_, _>>();
         let mut reached = heard.clone();
         let mut next = heard.iter().copied().collect::<Vec<_>>();
         while let Some(i) = next.pop() {
-            let Some(routing) = self.tracks.get(i).map(|t| &t.routing) else {
+            let Some(routing) = all.tracks.get(i).map(|t| &t.routing) else {
                 continue;
             };
             let names = routing.sends.iter().map(|s| &s.bus);
@@ -62,13 +65,14 @@ impl Session {
             sample_rate: self.sample_rate,
             minimum_frames: None,
             locations: vec![],
-            tracks: self.tracks.iter().enumerate().map(strip).collect(),
+            grouping: Default::default(),
+            tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)
     }
     /// Prepares what `stripped` returned, for inputs on these tracks and blocks
     /// of `most` frames.
-    pub fn strips(
+    pub fn live_strips(
         &self,
         path: &Path,
         pool: &mut MediaPool,

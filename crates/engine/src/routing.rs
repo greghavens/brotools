@@ -58,6 +58,7 @@ impl Track {
             gain_points: Default::default(),
             input: None,
             inserts: vec![],
+            props: Default::default(),
             clips: vec![],
             routing: Routing {
                 auxiliary: true,
@@ -238,8 +239,28 @@ fn lay(input: &[Frame], output: &mut [Frame], spot: Option<[Frame; 2]>, gain: Fr
     }
 }
 
+/// Rendering runs past the end by the latency and the longest tail.
+pub fn fits(end: u64, latency: usize, rate: u32) -> Result<()> {
+    let extra = latency as u64 + (f64::from(rate) * MAX_TAIL) as u64;
+    end.checked_add(extra).ok_or("timeline overflow")?;
+    Ok(())
+}
+
 impl Graph {
     pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
+        let made = Self::assemble(tracks, capture, rate, None)?;
+        Ok(made.ok_or("missing routing graph")?)
+    }
+    /// Whether these tracks can play up to this end, without the memory for it.
+    pub fn check(tracks: &[Track], rate: u32, end: u64) -> Result<()> {
+        Self::assemble(tracks, false, rate, Some(end)).map(|_| ())
+    }
+    fn assemble(
+        tracks: &[Track],
+        capture: bool,
+        rate: u32,
+        dry: Option<u64>,
+    ) -> Result<Option<(Option<Self>, Controls)>> {
         let mut key_count = 0;
         let asleep = crate::takes::asleep(tracks);
         let plan = |(t, asleep): (&Track, &bool)| {
@@ -268,8 +289,11 @@ impl Graph {
         };
         let direct = !processed && tracks.iter().all(|t| t.routing.direct() && t.pan.is_none());
         if !capture && direct {
+            if dry.is_some() {
+                return Ok(None);
+            }
             // Nothing here is processed, so this only lists absent controls.
-            return Ok((None, build(&vec![0; tracks.len()]).1));
+            return Ok(Some((None, build(&vec![0; tracks.len()]).1)));
         }
         let mut names = BTreeMap::new();
         for (i, t) in tracks
@@ -403,6 +427,12 @@ impl Graph {
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
         plugins::check_storage(lines + frames * size_of::<Frame>() as f64)?;
+        if let Some(end) = dry {
+            if processed {
+                fits(end, latency, rate)?;
+            }
+            return Ok(None);
+        }
         let (racks, controls) = build(&arrive);
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
             node.arrive = arrive[i];
@@ -423,7 +453,7 @@ impl Graph {
                 edge.pad = Pad::new(arrive[edge.target] + extra - late);
             }
         }
-        Ok((
+        Ok(Some((
             Some(Self {
                 direct_capture: capture && direct,
                 processed,
@@ -438,7 +468,7 @@ impl Graph {
                 reach: vec![0.; tracks.len()],
             }),
             controls,
-        ))
+        )))
     }
     /// Notes of each strip and the beats of the session.
     pub fn attach(&mut self, notes: &[Cues], beats: &Cues) {

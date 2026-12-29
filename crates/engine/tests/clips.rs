@@ -73,6 +73,7 @@ fn bench(rate: u32, spans: &[(u64, u64, u64)]) -> Result<Bench> {
     let mut mono = track("M", 0, 0);
     mono.clips = vec![clip("M.wav", 0, 0, LONG)];
     let doc = Session {
+        grouping: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: Some(2 * LONG),
@@ -1665,5 +1666,36 @@ fn copied_takes_have_names_of_their_own() -> Result<()> {
     let all = names.clone().collect::<BTreeSet<_>>();
     assert_eq!(all.len(), 3);
     assert_eq!(names.next(), Some("Kick · Take 1"));
+    Ok(())
+}
+#[test]
+fn colors_go_to_whole_groups_and_locked_clips_and_change_no_sound() -> Result<()> {
+    let mut b = bench(48_000, &[(100, 0, 100), (200, 100, 100), (400, 500, 100)])?;
+    let plain = b.doc.clone();
+    assert!(!serde_json::to_string(&plain)?.contains("color"));
+    b.doc.toggle_edit_lock(&at(&[0]))?;
+    let locked = b.doc.clone();
+    b.doc.color_clips(&at(&[0, 2]), Some([9, 80, 200]))?;
+    let colors = |d: &Session| {
+        let clips = d.tracks[0].clips.iter();
+        clips.map(|c| c.props.color.is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!(colors(&b.doc), [true, false, true]);
+    assert!(locked.recolored(&b.doc) && b.doc.recolored(&locked));
+    assert!(!locked.recolored(&locked));
+    let mut moved = b.doc.clone();
+    moved.tracks[0].clips[1].muted = true;
+    assert!(!locked.recolored(&moved));
+    let read: Session = serde_json::from_str(&serde_json::to_string(&b.doc)?)?;
+    assert_eq!(read, b.doc);
+    b.doc.color_clips(&at(&[0, 2]), None)?;
+    assert_eq!(b.doc, locked);
+    // Both halves of a split clip keep the color, and can be healed.
+    let mut doc = plain.clone();
+    doc.color_clips(&at(&[2]), Some([1; 3]))?;
+    let pair = b.pair();
+    doc.clear_range(&pair, 440..460, false)?;
+    assert_eq!(colors(&doc), [false, false, true, true]);
+    assert!(doc.color_clips(&at(&[99]), None).is_err());
     Ok(())
 }

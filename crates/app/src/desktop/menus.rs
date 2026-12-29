@@ -39,7 +39,11 @@ impl Studio {
                 item(ui, open, "Save", "Ctrl+S", Action::Save(false));
                 item(ui, open, "Save As…", "Ctrl+Shift+S", Action::Save(true));
                 item(ui, open, "Save Copy In…", "", Action::RecoveryCopy);
-                later(ui, &["Save As Template…"]);
+                let template = egui::Button::new("Save As Template…");
+                if ui.add_enabled(open, template).clicked() {
+                    ui.close();
+                    self.save_as_template();
+                }
                 if ui
                     .add_enabled(
                         self.revertible(),
@@ -251,7 +255,16 @@ impl Studio {
                     ui.close();
                     self.floats.undo ^= true;
                 }
-                later(ui, &["System Usage", "Color Palette"]);
+                let usage = egui::Button::new("System Usage").selected(self.usage.open);
+                if ui.add(usage).clicked() {
+                    ui.close();
+                    self.usage.open ^= true;
+                }
+                let colors = egui::Button::new("Color Palette").selected(self.palette.open);
+                if ui.add(colors).clicked() {
+                    ui.close();
+                    self.palette.open ^= true;
+                }
             });
             ui.menu_button("Help", |ui| {
                 ui.hyperlink_to("Bro Tools Help", "https://greghavens.github.io/brotools/");

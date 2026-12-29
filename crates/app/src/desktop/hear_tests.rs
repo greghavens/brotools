@@ -618,3 +618,36 @@ fn a_channel_never_asked_for_is_tried() -> Result<()> {
     assert_eq!([set(&mut room, 5), set(&mut room, 3)], [2, 2]);
     Ok(())
 }
+#[test]
+fn an_input_follows_its_vca_and_the_folder_around_it() -> Result<()> {
+    use brotools_engine::Group;
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    let folder = doc.add_folder("Folder", 3, false)?;
+    doc.tracks[2].props.within = doc.tracks[folder].props.folder.map(|f| f.id);
+    doc.add_vca("VCA", 4)?;
+    let at = |doc: &Session, name: &str| doc.tracks.iter().position(|t| t.name == name).unwrap();
+    let [keys, folder, vca] = ["Keys", "Folder", "VCA"].map(|n| at(doc, n));
+    let members = [keys].into_iter().collect();
+    doc.put_group(Group::new(1, "Band"), &members, Some(vca), false)?;
+    doc.tracks[vca].gain = 0.5;
+    room.studio.ears.stale();
+    room.press(keys, arm::Press::Input);
+    assert!(every(&room.step(12), [0.15, 0.2]));
+    let turn = |room: &mut Room, i: usize, change: fn(&mut Track)| {
+        let mut next = room.studio.doc.as_ref().unwrap().tracks[i].clone();
+        change(&mut next);
+        room.studio.answer(i, tracks::Ask::Mix(Box::new(next)));
+        room.step(12)
+    };
+    assert!(every(
+        &turn(&mut room, vca, |t| t.gain = 0.25),
+        [0.075, 0.1]
+    ));
+    assert!(every(&turn(&mut room, folder, |t| t.mute = true), [0.; 2]));
+    assert!(every(
+        &turn(&mut room, folder, |t| t.mute = false),
+        [0.075, 0.1]
+    ));
+    Ok(())
+}
