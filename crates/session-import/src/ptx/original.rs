@@ -1,7 +1,7 @@
 //! The Pro Tools file an open session came from, and goes back into.
 use super::{
     Before, FileId, Place, Sources, container, document::Document, exactly, identity, local_audio,
-    read,
+    read, recordings,
 };
 use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ pub struct Copies {
     pub absent: Vec<String>,
 }
 struct Recording {
+    /// As the document has it.
+    name: String,
     from: PathBuf,
     to: PathBuf,
     sha256: String,
@@ -154,7 +156,10 @@ pub(super) fn publish(
 impl Copies {
     /// Copies what is not there yet.
     pub(super) fn carry_out(&self, home: &Path) -> Result<()> {
-        for Recording { from, to, sha256 } in &self.files {
+        for Recording {
+            from, to, sha256, ..
+        } in &self.files
+        {
             if !to.starts_with(home) {
                 return Err("the copies were planned for another folder".into());
             }
@@ -163,7 +168,10 @@ impl Copies {
                     fs::create_dir(folder(to))?;
                 }
                 let write = |file: &mut NamedTempFile| {
+                    let changed = fs::metadata(from)?.modified()?;
                     crate::copy_recording(from, file)?;
+                    // The document holds the date of the recording.
+                    file.as_file().set_modified(changed)?;
                     match file_sha256(file.path())? == *sha256 {
                         true => Ok(()),
                         false => Err(format!("{} changed, save again", from.display()).into()),
@@ -262,7 +270,9 @@ impl Original {
             _ => Before::Nothing,
         };
         let audio = self.recordings();
-        super::save(&self.raw, audio, picked, &self.project, session, last)
+        let disk = self.disk.as_ref().filter(|d| **d != self.raw);
+        let disk = disk.map(|d| d.as_slice());
+        super::save(&self.raw, audio, picked, &self.project, session, last, disk)
     }
     /// Replaces the file, if it still is what it was. Returns the backup of it,
     /// or nothing if the file already holds these bytes.
@@ -301,7 +311,7 @@ impl Original {
         let project = path.with_extension("brotools");
         let mut session = session.clone();
         let Rewritten {
-            bytes,
+            mut bytes,
             mut reopened,
             mut parted,
             ..
@@ -313,6 +323,9 @@ impl Original {
             plan.carry_out(&home)?;
             plan.look(&home)?;
             copies = plan.places();
+            // Files that were there already have dates of their own.
+            let files = plan.files.iter().map(|r| (r.name.as_str(), r.to.as_path()));
+            bytes = recordings::redate(bytes, &self.raw, &files.collect())?;
             away = Some((folder(&self.project).canonicalize()?, home.clone()));
             for session in [&mut session, &mut reopened, &mut parted] {
                 *session = session.rebase(&self.project, &project)?;
@@ -406,7 +419,13 @@ impl Original {
                     return Err(format!("another {name} is in {}", home.display()).into());
                 }
             };
-            plan.files.push(Recording { from, to, sha256 });
+            let name = media.name.clone();
+            plan.files.push(Recording {
+                name,
+                from,
+                to,
+                sha256,
+            });
         }
         let there = plan.files.iter().map(|r| r.to.as_path());
         apart(there.filter(|to| to.exists()))?;
