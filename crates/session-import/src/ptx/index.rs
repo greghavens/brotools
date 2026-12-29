@@ -43,12 +43,16 @@ struct Level {
     around: Option<Spot>,
     /// The row that the next level is in.
     row: Option<u32>,
+    /// Place of its number in the document.
+    row_at: usize,
 }
 pub(super) struct Entry {
     levels: Vec<Level>,
     /// The last level is a list, with one block for itself and one for each row.
     list: bool,
     blocks: Vec<Spot>,
+    /// Its bytes in the document.
+    span: Range<usize>,
 }
 impl Entry {
     pub fn spots(&self) -> impl Iterator<Item = &Spot> {
@@ -75,6 +79,7 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
     };
     let mut out = Vec::new();
     for _ in 0..r.u32()? {
+        let first = table.body.end - r.rest().len();
         let levels = r.u32()?;
         if !(1..=MAX_LEVELS).contains(&levels) {
             return Err(unknown());
@@ -83,6 +88,7 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
             levels: vec![],
             list: false,
             blocks: vec![],
+            span: first..first,
         };
         for level in 1..=levels {
             let kind = r.u16()?;
@@ -90,6 +96,7 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
             if (level == 1) != (around.old == NOWHERE) {
                 return Err(unknown());
             }
+            let row_at = table.body.end - r.rest().len() + 1;
             let row = match (r.u8()?, r.u32()?) {
                 (0, 0) => None,
                 (1, row) => Some(row),
@@ -105,6 +112,7 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
                 kind,
                 around: (level > 1).then_some(around),
                 row,
+                row_at,
             });
         }
         for _ in 0..r.u32()? {
@@ -123,6 +131,7 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
         if entry.blocks.is_empty() {
             return Err(unknown());
         }
+        entry.span.end = table.body.end - r.rest().len();
         out.push(entry);
     }
     match r.rest() {
@@ -346,4 +355,74 @@ pub(super) fn refresh(data: Vec<u8>, pointed: Option<u32>) -> Result<Vec<u8>> {
     }
     data[POINTER].copy_from_slice(&own.to_le_bytes());
     Ok(data)
+}
+
+/// Follows rows that moved in a document of the same size. `place` says where a
+/// block is that started somewhere else, and `rows` has the new number of each
+/// row by its old start.
+pub(super) fn follow(
+    data: &mut [u8],
+    table: &Block,
+    place: impl Fn(u32) -> Result<u32>,
+    rows: &BTreeMap<u32, u32>,
+) -> Result<()> {
+    let entries = entries(data, table)?;
+    let mut new = Vec::new();
+    for entry in &entries {
+        let mut bytes = data[entry.span.clone()].to_vec();
+        let mut put = |at: usize, value: u32| {
+            let at = at - entry.span.start;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let last = entry.blocks.last().ok_or_else(unknown)?.old;
+        let mut numbers = Vec::new();
+        let mut moves = false;
+        for (n, level) in entry.levels.iter().enumerate() {
+            if let Some(around) = &level.around {
+                put(around.at, place(around.old)?);
+            }
+            let Some(row) = level.row.filter(|_| n + 1 < entry.levels.len()) else {
+                continue;
+            };
+            // Blocks behind the rows have the number of the last one.
+            let inner = entry.levels.get(n + 2).and_then(|l| l.around);
+            let moved = rows.get(&inner.map_or(last, |s| s.old));
+            let to = moved.copied().unwrap_or(row);
+            moves |= moved.is_some();
+            put(level.row_at, to);
+            numbers.push((row, to));
+        }
+        // A list has its rows in their order, and so do other entries.
+        let blocks = entry.blocks.iter().map(|s| place(s.old));
+        let mut blocks = blocks.collect::<Result<Vec<_>>>()?;
+        blocks.sort_unstable();
+        for (spot, to) in entry.blocks.iter().zip(blocks) {
+            put(spot.at, to);
+        }
+        new.push((entry, moves.then_some(numbers), bytes));
+    }
+    // The entries of all rows of a table are in the order of the rows, whatever
+    // kind they are. The others keep their places.
+    let table_of = |e: &Entry| e.levels[0].kind;
+    for same in new.chunk_by_mut(|a, b| table_of(a.0) == table_of(b.0)) {
+        let slots = (0..same.len()).filter(|&n| same[n].1.is_some());
+        let slots = slots.collect::<Vec<_>>();
+        let key = |n: &usize, new: bool| {
+            let all = same[*n].1.iter().flatten();
+            all.map(|r| if new { r.1 } else { r.0 }).collect::<Vec<_>>()
+        };
+        if !slots.is_sorted_by_key(|n| key(n, false)) {
+            return Err(unknown());
+        }
+        let mut order = slots.clone();
+        order.sort_by_key(|n| key(n, true));
+        let bytes = order.iter().map(|&n| same[n].2.clone());
+        let bytes = bytes.collect::<Vec<_>>();
+        for (slot, bytes) in slots.into_iter().zip(bytes) {
+            same[slot].2 = bytes;
+        }
+    }
+    let all = new.into_iter().flat_map(|e| e.2).collect::<Vec<_>>();
+    data[table.body.start + 4..table.body.end].copy_from_slice(&all);
+    Ok(())
 }
