@@ -246,6 +246,39 @@ fn alone_it_begins_bars_right_on_a_tick() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_closest_bar_is_told_without_rounding() -> Result<()> {
+    let refused = |doc: &Session, to| {
+        let error = doc.clone().move_song_start(to, Along::Nothing, None);
+        assert!(error.unwrap_err().to_string().contains("no tick"), "{to}");
+    };
+    let begins = |doc: &Session, to| -> Result<u64> {
+        let mut doc = doc.clone();
+        doc.move_song_start(to, Along::Nothing, None)?;
+        Ok(doc.song.as_ref().unwrap().start)
+    };
+    // Bars of 151.5 ticks. The third ends at tick 454.5 and the fourth at 606,
+    // and halfway between them is sample 222352.956.
+    let mut doc = session(48_000);
+    midi(&mut doc).ppq = 101;
+    put(&mut doc, 0, 0x51, 882_353u32.to_be_bytes()[1..].to_vec());
+    put(&mut doc, 0, 0x58, vec![3, 3, 24, 8]);
+    refused(&doc, 222_352);
+    assert_eq!(begins(&doc, 222_353)?, 254_118);
+    // A bar of 75.75 ticks to sample 18000, then a new meter at tick 76, which
+    // is sample 18059.4. What is closer counts, wherever the nearest tick is.
+    let mut doc = session(48_000);
+    midi(&mut doc).ppq = 101;
+    put(&mut doc, 0, 0x58, vec![3, 4, 24, 8]);
+    put(&mut doc, 76, 0x58, vec![4, 2, 24, 8]);
+    for to in [17_900, 17_964, 18_000, 18_029] {
+        refused(&doc, to);
+    }
+    for to in [18_030, 18_059, 18_100] {
+        assert_eq!(begins(&doc, to)?, 18_059);
+    }
+    Ok(())
+}
+#[test]
 fn the_closest_bar_may_follow_one_cut_short() -> Result<()> {
     let mut doc = session(48_000);
     // Four beats to the bar, and a new meter one beat in.
