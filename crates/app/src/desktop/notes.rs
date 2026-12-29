@@ -64,6 +64,7 @@ impl Studio {
     pub(super) fn add_midi(&mut self, path: Option<PathBuf>) -> Result<()> {
         let mut next = self.doc.clone().unwrap_or(Session {
             grouping: Default::default(),
+            timecode: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
