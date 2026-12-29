@@ -321,7 +321,10 @@ impl Studio {
                     for (n, (name, value)) in rows.into_iter().enumerate() {
                         let y = 17. + 26. * n as f32;
                         label(ui, at(ui, y, 16., 18., 90.), Align2::LEFT_CENTER, name);
-                        let value = egui::DragValue::new(value).range(-999_999..=999_999);
+                        let value = egui::DragValue::new(value).range(match n {
+                            0 => bars.number(1)..=bars.number(999_999),
+                            _ => -999_999..=999_999,
+                        });
                         let edit = ui.put(at(ui, y, 111., 17., 60.), value);
                         if n == 0 {
                             first(ui, &edit);
