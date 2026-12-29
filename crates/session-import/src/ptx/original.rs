@@ -1,7 +1,7 @@
 //! The Pro Tools file an open session came from, and goes back into.
 use super::{
-    Before, FileId, Place, Sources, container, document::Document, exactly, identity, local_audio,
-    read, recordings,
+    Before, Earlier, FileId, Place, Sources, container, document::Document, exactly, identity,
+    local_audio, read, recordings,
 };
 use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
 use serde::{Deserialize, Serialize};
@@ -271,8 +271,11 @@ impl Original {
         };
         let audio = self.recordings();
         let disk = self.disk.as_ref().filter(|d| **d != self.raw);
-        let disk = disk.map(|d| d.as_slice());
-        super::save(&self.raw, audio, picked, &self.project, session, last, disk)
+        let earlier = Earlier {
+            disk: disk.map(|d| d.as_slice()),
+            ..last.into()
+        };
+        super::save(&self.raw, audio, picked, &self.project, session, earlier)
     }
     /// Replaces the file, if it still is what it was. Returns the backup of it,
     /// or nothing if the file already holds these bytes.
@@ -304,6 +307,18 @@ impl Original {
         plan: &Copies,
         session: &Session,
     ) -> Result<Moved> {
+        self.save_as_while(path, out, plan, session, || ())
+    }
+    /// `meanwhile` runs between the last change to the document and the check of
+    /// the files it lists.
+    pub(super) fn save_as_while(
+        &self,
+        path: &Path,
+        out: Rewritten,
+        plan: &Copies,
+        session: &Session,
+        meanwhile: impl FnOnce(),
+    ) -> Result<Moved> {
         if path.symlink_metadata().is_ok() {
             return Err(format!("{} exists already, choose a new name", path.display()).into());
         }
@@ -321,12 +336,13 @@ impl Original {
         let mut audio = self.audio.clone();
         if !self.stays(&home) {
             plan.carry_out(&home)?;
-            plan.look(&home)?;
+            // The dates in the document are not older than these stamps.
+            let seen = plan.look(&home)?;
             copies = plan.places();
             // Files that were there already have dates of their own.
             let files = plan.files.iter().map(|r| (r.name.as_str(), r.to.as_path()));
             bytes = recordings::redate(bytes, &self.raw, &files.collect())?;
-            away = Some((folder(&self.project).canonicalize()?, home.clone()));
+            away = Some((folder(&self.project).canonicalize()?, home.clone(), seen));
             for session in [&mut session, &mut reopened, &mut parted] {
                 *session = session.rebase(&self.project, &project)?;
                 let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
@@ -339,8 +355,12 @@ impl Original {
             audio = None;
         }
         let write = |file: &mut NamedTempFile| Ok(file.write_all(&bytes)?);
-        publish(path, write, || match away {
-            Some(_) => plan.confirm(&home).map(drop),
+        meanwhile();
+        publish(path, write, || match &away {
+            Some((.., seen)) => {
+                plan.confirm(&home)?;
+                plan.unchanged(&home, seen)
+            }
             None => Ok(()),
         })?;
         let original = Self {
@@ -355,7 +375,7 @@ impl Original {
             original,
             session,
             reopened,
-            away,
+            away: away.map(|(from, to, _)| (from, to)),
             copies,
         })
     }
