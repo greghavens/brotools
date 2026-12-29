@@ -432,6 +432,26 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn an_aiff_joins_the_open_session_as_it_is() -> Result<()> {
+        let (mut studio, dir) = studio()?;
+        // One channel at 48 kHz in 16 bits, and three frames.
+        let mut file = b"FORM\0\0\0\x34AIFFCOMM\0\0\0\x12\0\x01\0\0\0\x03\0\x10".to_vec();
+        file.extend(b"\x40\x0e\xbb\x80\0\0\0\0\0\0");
+        file.extend(b"SSND\0\0\0\x0e\0\0\0\0\0\0\0\0\x40\0\xc0\0\x20\0");
+        let path = dir.path().join("Horn.AIF");
+        std::fs::write(&path, &file)?;
+        let before = studio.doc.clone().unwrap().tracks.len();
+        // Neither asks to save first, nor opens a session of its own.
+        studio.run(Action::Open(path.clone()))?;
+        let doc = studio.doc.clone().unwrap();
+        assert_eq!(doc.tracks.len(), before + 1);
+        let track = doc.tracks.last().unwrap();
+        assert_eq!((track.name.as_str(), track.clips[0].frames), ("Horn", 3));
+        assert!(track.clips[0].media.ends_with("Horn.AIF"));
+        assert_eq!(std::fs::read(path)?, file);
+        Ok(())
+    }
+    #[test]
     fn an_earlier_start_asks_what_the_clips_keep() -> Result<()> {
         let ctx = egui::Context::default();
         for (choice, start, clip) in [
