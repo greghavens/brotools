@@ -395,25 +395,20 @@ impl Clock {
     pub fn still(&self, fit: &Fit) -> bool {
         self.view(|v| v.origins()) == Some(fit.runs)
     }
-    /// Captured frames that hold `span` timeline frames by these estimates, with
-    /// nothing to spare.
-    pub fn least(&self, span: u64, lead: i64, warp: Option<Warp>) -> u64 {
-        let end = span.saturating_add_signed(lead);
-        let last = warp.map_or(0, |w| (w.origin + span as f64 * w.step).ceil() as u64);
-        end.max(last)
-    }
     /// Captured frames to wait for, so that they hold `span` timeline frames.
     pub fn reach(&self, span: u64, lead: i64, warp: Option<Warp>) -> u64 {
-        let end = self.least(span, lead, warp);
+        let end = span.saturating_add_signed(lead);
         if !self.independent {
             return end;
         }
         // Before drift is measured, allow for the most that would be corrected.
-        let drift = warp.map_or(span / 500, |_| 0);
+        let last = match warp {
+            Some(w) => (w.origin + span as f64 * w.step).ceil() as u64,
+            None => end.saturating_add(span / 500),
+        };
         // A corrected copy must reach the last frame, by an estimate that
         // can still shift a little.
-        end.saturating_add(drift)
-            .saturating_add(u64::from(self.rate / 200))
+        end.max(last).saturating_add(u64::from(self.rate / 200))
     }
     /// The output has been given the first `span` timeline frames. Until then
     /// a gap could still delay them.
