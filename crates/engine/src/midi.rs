@@ -248,6 +248,31 @@ impl Clock {
             false => Ok(Some(self.start.checked_add(past).ok_or(FAR)?)),
         }
     }
+    /// The first place that comes to this frame or a later one.
+    pub(super) fn first_at(&self, frame: u64, parts: u128) -> Result<i128> {
+        let fits = |place| -> Result<bool> {
+            Ok(self.frame_at(place, parts)?.is_some_and(|f| f >= frame))
+        };
+        let (mut late, mut far) = (self.place(frame, parts)?, 1);
+        // Rounded towards the first bar, which can be later.
+        while !fits(late)? {
+            late += far;
+            far *= 2;
+        }
+        far = 1;
+        while fits(late - far)? {
+            far *= 2;
+        }
+        let mut early = late - far;
+        while late - early > 1 {
+            let middle = early + (late - early) / 2;
+            match fits(middle)? {
+                true => late = middle,
+                false => early = middle,
+            }
+        }
+        Ok(late)
+    }
     fn frame(&self, tick: u64) -> Result<u64> {
         let index = self.segments.partition_point(|s| s.0 <= tick) - 1;
         let (at, base, tempo) = self.segments[index];

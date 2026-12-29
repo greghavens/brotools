@@ -335,3 +335,14 @@ fn a_clip_just_outside_the_window_is_outside() {
         }
     }
 }
+#[test]
+fn a_line_counts_where_it_rounds_to() {
+    // A sixteenth takes 5512.5 frames, which come to 5513.
+    for (ahead, line) in [(5_512, 5_513), (5_513, 5_513), (5_514, 11_025)] {
+        let mut doc = session(44_100, &[100], &[]);
+        doc.tracks[0].clips[0].frames = 6_000;
+        doc.set_sync_point(&BTreeSet::from([0]), 100 + ahead)
+            .unwrap();
+        assert_eq!(moved(&mut doc, &to(16)), line - ahead);
+    }
+}
