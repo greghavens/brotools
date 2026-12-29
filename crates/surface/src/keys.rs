@@ -9,8 +9,9 @@ use std::{
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -22,6 +23,8 @@ const WAITING: usize = 2048;
 const HEARD: usize = 8192;
 /// midir reports no removals. A cable that is out for less can go unnoticed.
 const CHECK: Duration = Duration::from_millis(250);
+/// A system that says nothing for this long hangs, so the notes end.
+const SILENT: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_secs(1);
 /// How soon a thread sees that it shall end.
 const SLICE: Duration = Duration::from_millis(50);
@@ -65,7 +68,8 @@ pub struct Gate {
     full: Arc<AtomicBool>,
 }
 impl Gate {
-    /// Takes one message with the port's own time in microseconds. Never waits.
+    /// Takes one message with the port's own time in microseconds. Never waits
+    /// for room, but for a moment for the thread it wakes.
     pub fn arrive(&self, stamp: u64, now: Instant, bytes: &[u8]) {
         let Some(bytes) = channel(bytes) else { return };
         if let Err(TrySendError::Full(_)) = self.to.try_send((stamp, now, bytes)) {
@@ -84,9 +88,11 @@ pub trait Source: Send + Sync + 'static {
 }
 /// An open port. It closes when dropped.
 pub trait Line {
-    /// Whether the port is still there.
-    fn check(&mut self) -> Result<(), String>;
+    /// Tells whether the port is still there. Runs on another thread, because
+    /// a system that lost a device can hang for a while.
+    fn watch(&self) -> Watch;
 }
+pub type Watch = Box<dyn FnMut() -> Result<(), String> + Send>;
 
 /// Turns a port's time into this computer's.
 ///
@@ -141,8 +147,11 @@ struct Out {
     port: Arc<str>,
     to: SyncSender<Message>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    held: [u128; 16],
+    /// How often each key was struck and not let go. Two can overlap.
+    held: [[u8; 128]; 16],
     pedals: [u8; 16],
+    /// The time of the last message, before which no other can be.
+    last: Option<Instant>,
     /// Something was lost, so all that is held has to end first.
     owed: bool,
     /// Nobody listens any more.
@@ -151,8 +160,12 @@ struct Out {
 impl Out {
     fn send(&mut self, at: Instant, bytes: [u8; 3]) -> bool {
         let port = self.port.clone();
+        let at = self.last.map_or(at, |last| last.max(at));
         let sent = self.to.try_send(Message { port, at, bytes });
         self.gone |= matches!(sent, Err(TrySendError::Disconnected(_)));
+        if sent.is_ok() {
+            self.last = Some(at);
+        }
         sent.is_ok()
     }
     fn pass(&mut self, at: Instant, bytes: [u8; 3]) {
@@ -160,15 +173,20 @@ impl Out {
         if self.owed {
             return;
         }
+        let [status, key, value] = bytes;
+        let on = usize::from(status & 15);
+        let held = self.held[on][usize::from(key)];
+        // More could not be counted, and no hand plays that.
+        if status >> 4 == 9 && value > 0 && held == u8::MAX {
+            return;
+        }
         if !self.send(at, bytes) {
             self.owed = true;
             return;
         }
-        let [status, key, value] = bytes;
-        let on = usize::from(status & 15);
         match status >> 4 {
-            9 if value > 0 => self.held[on] |= 1 << key,
-            8 | 9 => self.held[on] &= !(1 << key),
+            9 if value > 0 => self.held[on][usize::from(key)] = held + 1,
+            8 | 9 => self.held[on][usize::from(key)] = held.saturating_sub(1),
             0xb => {
                 if let Some(n) = PEDALS.iter().position(|p| *p == key) {
                     let bit = 1 << n;
@@ -191,12 +209,13 @@ impl Out {
         }
         for on in 0..16 {
             let channel = on as u8;
-            while self.held[on] != 0 {
-                let key = self.held[on].trailing_zeros() as u8;
-                if !self.send(at, [0x80 | channel, key, 64]) {
-                    return;
+            for key in 0..128 {
+                while self.held[on][key] > 0 {
+                    if !self.send(at, [0x80 | channel, key as u8, 64]) {
+                        return;
+                    }
+                    self.held[on][key] -= 1;
                 }
-                self.held[on] &= !(1 << key);
             }
             for (n, pedal) in PEDALS.into_iter().enumerate() {
                 if self.pedals[on] & 1 << n == 0 {
@@ -238,9 +257,68 @@ fn guarded<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let failed = |_| Err("the MIDI system failed".into());
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(failed)
 }
+/// Asks on another thread whether a port is still there.
+struct Checks {
+    ask: SyncSender<()>,
+    answer: Receiver<Result<(), String>>,
+    asked: Option<Instant>,
+    next: Instant,
+}
+impl Checks {
+    fn new(mut watch: Watch) -> Result<(Self, JoinHandle<()>), String> {
+        let (ask, asked) = sync_channel(1);
+        let (to, answer) = sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("MIDI check".into())
+            .spawn(move || while asked.recv().is_ok() && to.send(guarded(&mut watch)).is_ok() {})
+            .map_err(|e| e.to_string())?;
+        let checks = Self {
+            ask,
+            answer,
+            asked: None,
+            next: Instant::now() + CHECK,
+        };
+        Ok((checks, thread))
+    }
+    /// The last answer, if there is a new one. Never waits.
+    fn poll(&mut self) -> Result<(), String> {
+        match self.answer.try_recv() {
+            Ok(said) => {
+                (self.asked, self.next) = (None, Instant::now() + CHECK);
+                return said;
+            }
+            Err(TryRecvError::Disconnected) => return Err("the MIDI system failed".into()),
+            Err(TryRecvError::Empty) => {}
+        }
+        match self.asked {
+            Some(at) if at.elapsed() >= SILENT => return Err(HANGS.into()),
+            None if Instant::now() >= self.next => {
+                self.asked = Some(Instant::now());
+                let _ = self.ask.try_send(());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+const HANGS: &str = "the MIDI system does not answer";
+
 fn run(source: &dyn Source, shared: &Shared, mut out: Out) {
     let name = out.port.clone();
+    let mut checker: Option<JoinHandle<()>> = None;
+    let rest = || {
+        let again = Instant::now() + RETRY;
+        while !shared.stopped() && Instant::now() < again {
+            std::thread::sleep(SLICE);
+        }
+    };
     while !shared.stopped() {
+        // One that hangs has to come back first, so they never pile up.
+        if checker.as_ref().is_some_and(|c| !c.is_finished()) {
+            shared.set(Status::Lost(HANGS.into()));
+            rest();
+            continue;
+        }
         let (to, from) = sync_channel(WAITING);
         let full = Arc::new(AtomicBool::new(false));
         let gate = Gate {
@@ -248,35 +326,30 @@ fn run(source: &dyn Source, shared: &Shared, mut out: Out) {
             full: full.clone(),
         };
         match guarded(|| source.open(&name, gate)) {
-            Ok(line) => {
-                shared.set(Status::Open);
-                let trouble = play(line, &from, &full, shared, &mut out);
-                shared.set(Status::Lost(trouble));
-            }
+            Ok(line) => match Checks::new(line.watch()) {
+                Ok((checks, thread)) => {
+                    checker = Some(thread);
+                    shared.set(Status::Open);
+                    let trouble = play(line, checks, &from, &full, shared, &mut out);
+                    shared.set(Status::Lost(trouble));
+                }
+                Err(e) => shared.set(Status::Lost(e)),
+            },
             Err(e) => shared.set(Status::Lost(e)),
         }
-        let again = Instant::now() + RETRY;
-        while !shared.stopped() && Instant::now() < again {
-            out.settle(Instant::now());
-            std::thread::sleep(SLICE);
-        }
-    }
-    // Notes end even if the application has not listened for a while.
-    while out.owed && !out.gone {
-        std::thread::sleep(SLICE);
-        out.settle(Instant::now());
+        rest();
     }
 }
 /// Plays until the port is gone or no longer wanted, and tells why.
 fn play(
-    mut line: Box<dyn Line>,
+    line: Box<dyn Line>,
+    mut checks: Checks,
     from: &Receiver<Raw>,
     full: &AtomicBool,
     shared: &Shared,
     out: &mut Out,
 ) -> String {
     let mut clock = Clock::default();
-    let mut next = Instant::now() + CHECK;
     let trouble = loop {
         if shared.stopped() {
             break String::new();
@@ -293,18 +366,20 @@ fn play(
             }
             out.end();
         }
-        if Instant::now() >= next {
-            if let Err(e) = guarded(|| line.check()) {
-                break e;
-            }
-            next = Instant::now() + CHECK;
+        if let Err(e) = checks.poll() {
+            break e;
         }
     };
     for (stamp, arrived, bytes) in from.try_iter().take(WAITING) {
         out.pass(clock.at(stamp, arrived), bytes);
     }
-    // Before the port closes, because that can take its time.
+    // Before the port closes, because that can take its time. The application
+    // makes room as soon as it listens again.
     out.end();
+    while out.owed && !out.gone {
+        std::thread::sleep(SLICE);
+        out.settle(Instant::now());
+    }
     let _ = guarded(|| {
         drop(line);
         Ok(())
@@ -323,6 +398,12 @@ impl Drop for Keyboard {
     }
 }
 
+type Work = Box<dyn FnOnce() + Send>;
+fn spawn(work: Work) -> std::io::Result<()> {
+    let thread = std::thread::Builder::new().name("MIDI input".into());
+    thread.spawn(work).map(drop)
+}
+
 /// The keyboards that are switched on, and what they play.
 pub struct Keyboards {
     source: Arc<dyn Source>,
@@ -330,6 +411,7 @@ pub struct Keyboards {
     on: Vec<Keyboard>,
     to: SyncSender<Message>,
     from: Receiver<Message>,
+    spawn: fn(Work) -> std::io::Result<()>,
 }
 impl Keyboards {
     /// `wake` is called on other threads when there is something to hear.
@@ -341,6 +423,7 @@ impl Keyboards {
             on: vec![],
             to,
             from,
+            spawn,
         }
     }
     /// Asks for the names of all inputs. The answer comes later, because a
@@ -357,13 +440,13 @@ impl Keyboards {
             });
         from
     }
-    /// The keyboards to play from now on. Those already open stay open.
+    /// The keyboards to play from now on. Those already open stay open. If it
+    /// fails, nothing changes.
     pub fn choose(&mut self, names: &[String]) -> Result<(), String> {
         if names.len() > MOST {
             return Err(format!("At most {MOST} MIDI inputs can be used at once"));
         }
-        self.source.expect(names);
-        self.on.retain(|k| names.contains(&k.name));
+        let mut new = vec![];
         for name in names {
             if self.status(name).is_some() {
                 continue;
@@ -376,18 +459,29 @@ impl Keyboards {
                 port: name.as_str().into(),
                 to: self.to.clone(),
                 wake: self.wake.clone(),
-                held: [0; 16],
+                held: [[0; 128]; 16],
                 pedals: [0; 16],
+                last: None,
                 owed: false,
                 gone: false,
             };
             let (source, theirs) = (self.source.clone(), shared.clone());
-            std::thread::Builder::new()
-                .name("MIDI input".into())
-                .spawn(move || run(&*source, &theirs, out))
-                .map_err(|e| e.to_string())?;
+            // It begins once all the others are there too.
+            let (go, begin) = sync_channel::<()>(1);
+            let work = move || {
+                if begin.recv().is_ok() {
+                    run(&*source, &theirs, out);
+                }
+            };
+            (self.spawn)(Box::new(work)).map_err(|e| e.to_string())?;
             let name = name.clone();
-            self.on.push(Keyboard { name, shared });
+            new.push((Keyboard { name, shared }, go));
+        }
+        self.source.expect(names);
+        self.on.retain(|k| names.contains(&k.name));
+        for (keyboard, go) in new {
+            self.on.push(keyboard);
+            let _ = go.send(());
         }
         Ok(())
     }
@@ -407,6 +501,74 @@ impl Keyboards {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Still;
+    impl Source for Still {
+        fn names(&self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn expect(&self, names: &[String]) {
+            assert!(!names.contains(&"C".to_owned()));
+        }
+        fn open(&self, _: &str, _: Gate) -> Result<Box<dyn Line>, String> {
+            Err("away".into())
+        }
+    }
+    #[test]
+    fn a_choice_works_as_a_whole_or_not_at_all() {
+        use std::sync::atomic::AtomicUsize;
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let mut keys = Keyboards::new(Still, || {});
+        keys.spawn = |work| match STARTED.fetch_add(1, Ordering::Relaxed) {
+            2.. => Err(std::io::Error::other("no more threads")),
+            _ => spawn(work),
+        };
+        keys.choose(&["A".into()]).unwrap();
+        let all = ["B".to_owned(), "C".to_owned()];
+        assert!(keys.choose(&all).unwrap_err().contains("no more threads"));
+        assert!(keys.status("A").is_some());
+        assert!(keys.status("B").is_none() && keys.status("C").is_none());
+    }
+    fn out(room: usize) -> (Out, Receiver<Message>) {
+        let (to, from) = sync_channel(room);
+        let out = Out {
+            port: "A".into(),
+            to,
+            wake: Arc::new(|| {}),
+            held: [[0; 128]; 16],
+            pedals: [0; 16],
+            last: None,
+            owed: false,
+            gone: false,
+        };
+        (out, from)
+    }
+    #[test]
+    fn every_stroke_of_a_key_ends_and_time_never_goes_back() {
+        let (mut out, from) = out(600);
+        let start = Instant::now();
+        for bytes in [[0x90, 60, 9], [0x90, 60, 9], [0x90, 60, 0], [0x90, 60, 9]] {
+            out.pass(start, bytes);
+        }
+        out.settle(start);
+        assert_eq!(from.try_iter().count(), 4);
+        out.end();
+        let ends: Vec<_> = from.try_iter().collect();
+        assert_eq!(ends.len(), 2);
+        assert!(ends.iter().all(|m| m.bytes() == [0x80, 60, 64]));
+        // One that was played before the ends but passed on after them.
+        out.pass(start, [0x90, 61, 9]);
+        assert!(from.try_recv().unwrap().at >= ends[1].at);
+        out.end();
+        // Strokes beyond the count are not heard, so each heard one ends.
+        for _ in 0..300 {
+            out.pass(start, [0x90, 62, 9]);
+        }
+        out.end();
+        let heard: Vec<_> = from.try_iter().skip(1).collect();
+        let on = heard.iter().filter(|m| m.bytes()[0] == 0x90).count();
+        assert_eq!((on, heard.len()), (255, 510));
+    }
 
     struct Chance(u64);
     impl Chance {
