@@ -4,7 +4,7 @@
 use super::*;
 use midi::{Event, Score};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
 };
 
@@ -185,7 +185,15 @@ impl Held {
         was.release = midi::first(was.release, old.off.1, &self.off.1);
         self.was = was.boxed();
     }
-    fn on(&self) -> Event {
+    /// End it earlier. The length it was played with no longer says anything.
+    pub fn shorten(&mut self, stop: u64) {
+        self.stop = stop;
+        if let Some(mut was) = self.was.take() {
+            was.length = None;
+            self.was = was.boxed();
+        }
+    }
+    pub fn on(&self) -> Event {
         Event {
             tick: self.start,
             status: 0x90 | self.key.0,
@@ -194,7 +202,7 @@ impl Held {
             was: self.was.clone(),
         }
     }
-    fn end(&self) -> Event {
+    pub fn end(&self) -> Event {
         Event {
             tick: self.stop,
             status: self.off.0 | self.key.0,
@@ -227,7 +235,7 @@ pub enum Close {
 type Place = Option<(u64, u64)>;
 
 /// The channel and kind of an event, with the number of a controller or key.
-fn kind(e: &Event) -> (u8, Option<u8>) {
+pub(super) fn kind(e: &Event) -> (u8, Option<u8>) {
     let numbered = matches!(e.status >> 4, 0xa | 0xb);
     (e.status, e.data.first().copied().filter(|_| numbered))
 }
@@ -263,6 +271,9 @@ const MOST: u64 = 1_000_000;
 const BYTES: u64 = 1 << 26;
 /// Notes of one track that an edit may let sound at once.
 const CHORD: usize = 1_000;
+
+/// Ticks from one event of a file to the next.
+const STEP: u64 = 0x0fff_ffff;
 
 /// Where a new event goes among those that a track has at the same tick.
 #[derive(Clone, Copy)]
@@ -315,7 +326,7 @@ impl Sheet {
         event.meta.is_none()
     }
     /// Whether an event goes with this range, as its note does.
-    fn within(&self, (e, n): &Part, range: &Range<u64>) -> bool {
+    pub fn within(&self, (e, n): &Part, range: &Range<u64>) -> bool {
         match n {
             Some(n) => range.contains(&self.notes[*n].start),
             None => Self::plays(e) && range.contains(&e.tick),
@@ -480,19 +491,43 @@ impl Sheet {
     }
     /// The first end of a key is that of its first note. Where several of a key
     /// begin or end at one tick, put them in the order that says so.
-    fn pair(&mut self, notes: &BTreeSet<usize>) {
-        self.order(notes, true);
-        self.order(notes, false);
+    pub fn pair(&mut self, notes: &BTreeSet<usize>) {
+        self.order(notes, true, &BTreeSet::new());
+        self.order(notes, false, &BTreeSet::new());
     }
-    /// The same for beginnings or for ends. Only these notes give way: others
+    /// Give the ends of these keys to their notes in the order a file is read,
+    /// and move none.
+    pub fn read_ends(&mut self, keys: &BTreeSet<(u8, u8)>) {
+        let mut open = BTreeMap::<_, VecDeque<usize>>::new();
+        for (e, n) in &mut self.events {
+            let Some(id) = n.as_mut() else { continue };
+            let key = self.notes[*id].key;
+            if !keys.contains(&key) {
+                continue;
+            }
+            let open = open.entry(key).or_default();
+            if e.on() {
+                open.push_back(*id);
+            } else if let Some(first) = open.pop_front().filter(|first| first != id) {
+                let note = &mut self.notes[first];
+                if note.stop != e.tick {
+                    note.shorten(e.tick);
+                }
+                note.off = (e.status & 0xf0, e.data[1]);
+                *id = first;
+            }
+        }
+    }
+    /// The same for beginnings or for ends, but for those that stay apart. Only these notes give way: others
     /// stay where they are among pedals and programs.
-    fn order(&mut self, notes: &BTreeSet<usize>, on: bool) {
+    pub fn order(&mut self, notes: &BTreeSet<usize>, on: bool, apart: &BTreeSet<usize>) {
         let keys = notes.iter().map(|&n| self.notes[n].key);
         let keys = keys.collect::<BTreeSet<_>>();
         let mut rank = self.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
         let mut all = BTreeMap::<_, Vec<(usize, usize)>>::new();
         for (i, (e, n)) in self.events.iter().enumerate() {
-            let Some(n) = n.filter(|n| keys.contains(&self.notes[*n].key)) else {
+            let meant = |n: &usize| keys.contains(&self.notes[*n].key) && !apart.contains(n);
+            let Some(n) = n.filter(meant) else {
                 continue;
             };
             if !on && e.on() {
@@ -548,7 +583,7 @@ impl Sheet {
     /// Add events that keep their own order too. At one tick, those up to the
     /// last end of a note go ahead of what was there and the rest behind it.
     /// Those that find the events they came from take their old places.
-    fn add(&mut self, notes: Vec<Held>, mut new: Vec<(Part, Option<usize>)>) {
+    pub fn add(&mut self, notes: Vec<Held>, mut new: Vec<(Part, Option<usize>)>) {
         new.sort_by_key(|((e, _), _)| e.tick);
         // Events from several places can meet at one tick. Their own order
         // counts more than where each of them was among others.
@@ -574,6 +609,29 @@ impl Sheet {
         let new = new.collect();
         self.merge(new);
         self.notes.extend(notes);
+    }
+    /// Give notes without an end one each, which `pair` puts in order: the
+    /// events that begin them, and where they stop.
+    pub fn finish(&mut self, open: Vec<(usize, u64)>) -> BTreeSet<usize> {
+        let first = self.notes.len();
+        let mut ends = Vec::with_capacity(open.len());
+        for (i, stop) in open {
+            let id = self.notes.len();
+            let (on, n) = &mut self.events[i];
+            *n = Some(id);
+            let note = Held {
+                start: on.tick,
+                stop,
+                key: (on.status & 15, on.data[0]),
+                velocity: on.data[1],
+                off: (0x80, 64),
+                was: on.was.clone(),
+            };
+            ends.push((Among::Before, (note.end(), Some(id))));
+            self.notes.push(note);
+        }
+        self.merge(ends);
+        (first..self.notes.len()).collect()
     }
     /// Cut the notes that sound across any of these ticks.
     fn cut(&mut self, at: &BTreeSet<u64>) -> Result<()> {
@@ -629,11 +687,23 @@ impl Sheet {
         self.end.tick = self.end.tick.max(last);
         let mut left = BTreeSet::new();
         let mut events = Vec::with_capacity(self.events.len() + 1);
-        for (event, note) in self.events {
+        let mut previous = 0;
+        for (event, note) in self.events.into_iter().chain([(self.end, None)]) {
             left.extend(note);
+            // A file can only count so far from one event to the next. Empty
+            // text bridges what was taken out.
+            let steps = (event.tick - previous).saturating_sub(1) / STEP;
+            let steps = 1..=if steps <= MOST { steps } else { 0 };
+            events.extend(steps.map(|i| Event {
+                tick: previous + i * STEP,
+                status: 0xff,
+                meta: Some(1),
+                data: vec![],
+                was: None,
+            }));
+            previous = event.tick;
             events.push(event);
         }
-        events.push(self.end);
         let midi = doc.tracks[track].midi.as_mut().ok_or("not a MIDI track")?;
         if *midi.events != events {
             midi.events = Arc::new(events);
