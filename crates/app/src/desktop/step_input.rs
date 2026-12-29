@@ -34,8 +34,18 @@ const PRESSES: [Press; 3] = [Press::Undo, Press::Next, Press::Redo];
 /// Where the steps are, for as long as nobody goes elsewhere.
 struct Walk {
     steps: Stepper,
+    /// The number that stays with the track, and its place. The walk ends when
+    /// that changes.
     track: u64,
+    at: usize,
     cursor: u64,
+    /// Beginnings of the notes that were entered and have been there since.
+    own: BTreeSet<Begin>,
+}
+/// Tick, channel, key and velocity.
+type Begin = (u64, u8, u8, u8);
+fn begin(n: &Entered) -> Begin {
+    (n.tick, n.channel, n.key, n.velocity)
 }
 pub(super) struct StepInput {
     on: bool,
@@ -82,7 +92,7 @@ impl Default for StepInput {
 fn trigger(bytes: &[u8]) -> Option<Vec<u8>> {
     match (bytes[0] >> 4, bytes) {
         (9, [status, key, 1..=127]) => Some(vec![*status, *key]),
-        (0xb..=0xe, _) => Some(bytes.to_vec()),
+        (0xa..=0xe, _) => Some(bytes.to_vec()),
         _ => None,
     }
 }
@@ -90,6 +100,7 @@ fn told(trigger: &[u8]) -> String {
     let channel = (trigger[0] & 15) + 1;
     let what = match (trigger[0] >> 4, trigger) {
         (9, [_, key]) => midi_ops::key_name(*key),
+        (0xa, [_, key, value]) => format!("{} pressure {value}", midi_ops::key_name(*key)),
         (0xb, [_, number, value]) => format!("CC {number} = {value}"),
         (0xc, [_, number]) => format!("Program {}", number + 1),
         (0xd, [_, value]) => format!("Pressure {value}"),
@@ -104,6 +115,30 @@ impl StepInput {
         self.played = played;
         if !std::mem::take(&mut self.seen) {
             self.let_go();
+        }
+    }
+    /// The tracks are others or in another order.
+    pub fn forget(&mut self) {
+        self.walk = None;
+    }
+    /// The session has changed. A note that has gone is not ours any more, even
+    /// if one like it comes later.
+    pub fn follow(&mut self, old: &Session, doc: &Session) {
+        let Some(walk) = &mut self.walk else { return };
+        let events = |d: &Session| Some(d.tracks.get(walk.at)?.midi.as_ref()?.events.clone());
+        let (Some(old), Some(new)) = (events(old), events(doc)) else {
+            self.walk = None;
+            return;
+        };
+        if !Arc::ptr_eq(&old, &new) && !walk.own.is_empty() {
+            let on = new
+                .iter()
+                .filter_map(|e| match (e.status >> 4, &e.data[..]) {
+                    (9, &[key, hard @ 1..]) => Some((e.tick, e.status & 15, key, hard)),
+                    _ => None,
+                });
+            let there: BTreeSet<Begin> = on.filter(|b| walk.own.contains(b)).collect();
+            walk.own = there;
         }
     }
     fn step(&self) -> Step {
@@ -258,6 +293,7 @@ impl Studio {
         let ids = self.surfaces.ids.iter().copied();
         let all = ids.zip(&doc.tracks).filter(|(_, t)| t.midi.is_some());
         let tracks: Vec<_> = all.map(|(id, t)| (id, t.name.clone())).collect();
+        let cursor = self.cursor;
         let steps = &mut self.editing.steps;
         steps.to = steps.to.filter(|to| tracks.iter().any(|t| t.0 == *to));
         if steps.to.is_none() {
@@ -268,6 +304,12 @@ impl Studio {
             let first = own.next().copied().or(tracks.first().map(|t| t.0));
             self.editing.steps.to = first;
         }
+        // Somewhere else the steps begin anew, also for Undo Step.
+        let steps = &mut self.editing.steps;
+        let to = steps.to;
+        steps
+            .walk
+            .take_if(|w| Some(w.track) != to || w.cursor != cursor);
         let press = self.editing.steps.rows(ui, &tracks)?;
         PRESSES.iter().position(|p| *p == press)
     }
@@ -275,7 +317,8 @@ impl Studio {
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
         self.editing.steps.seen = true;
-        if !self.editing.steps.on {
+        // What is held then is not entered later either.
+        if !self.editing.steps.on || wrong || !self.stopped() {
             self.editing.steps.let_go();
         }
         let mut presses = self.editing.steps.keys(ctx);
@@ -293,7 +336,9 @@ impl Studio {
             if let (8 | 9, &[_, key, hard]) = (status, bytes)
                 && (status == 8 || hard == 0)
             {
-                self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
+                if self.editing.steps.holds() {
+                    self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
+                }
                 continue;
             }
             if let Some((_, waiting)) = &mut steps.learning {
@@ -325,6 +370,7 @@ impl Studio {
     fn step_said(&mut self, wrong: bool, act: impl FnOnce(&mut Self) -> Result<()>) {
         let done = match wrong {
             true => Err("correct the value that is marked first".into()),
+            false if !self.stopped() => Err("stop playback to enter steps".into()),
             false => act(self),
         };
         if let Err(e) = done {
@@ -352,24 +398,19 @@ impl Studio {
     /// Begins at the cursor, unless the steps have left it there.
     fn step_start(&mut self) -> Result<()> {
         let track = self.editing.steps.to.ok_or("choose a destination first")?;
-        if !self.stopped() {
-            return Err("stop playback to enter steps".into());
-        }
         let at = self.surfaces.ids.iter().position(|id| *id == track);
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let midi = at.and_then(|t| doc.tracks.get(t)?.midi.as_ref());
         let ppq = midi.ok_or("choose a destination first")?.ppq;
-        let same = |w: &&Walk| w.track == track && w.cursor == self.cursor;
-        let walk = self.editing.steps.walk.as_ref();
-        if walk.filter(same).is_none() {
-            if walk.is_some_and(|w| w.steps.holds()) {
-                return Err("let go of all keys first".into());
-            }
+        let same = |w: &Walk| w.track == track && w.cursor == self.cursor;
+        if !self.editing.steps.walk.as_ref().is_some_and(same) {
             let tick = self.score.tick_at_frame(self.cursor)?;
             self.editing.steps.walk = Some(Walk {
                 steps: Stepper::new(ppq, tick)?,
                 track,
+                at: at.unwrap_or_default(),
                 cursor: self.cursor,
+                own: BTreeSet::new(),
             });
         }
         Ok(())
@@ -385,21 +426,21 @@ impl Studio {
             return Ok(());
         };
         let before = walk.steps.place()?;
-        let mut steps = walk.steps.clone();
-        let change = go(&mut steps, &step)?;
-        let after = steps.place()?;
+        let change = go(&mut walk.steps, &step)?;
+        let after = walk.steps.place()?;
         if let Some(change) = change
             && let Err(e) = self.step_write(change)
         {
-            self.editing.steps.let_go();
+            if let Some(walk) = &mut self.editing.steps.walk {
+                walk.steps.cancel();
+                walk.steps.let_go();
+            }
             return Err(e);
         }
-        let Some(walk) = &mut self.editing.steps.walk else {
-            return Ok(());
-        };
-        walk.steps = steps;
         if after != before {
             let frame = self.score.frame_at_tick(after)?;
+            // A rest at the end is part of the timeline while steps go on.
+            self.end = self.end.max(frame);
             self.action(Action::Seek(frame));
             if let Some(walk) = &mut self.editing.steps.walk {
                 walk.cursor = self.cursor;
@@ -409,13 +450,14 @@ impl Studio {
     }
     fn step_write(&mut self, change: Change) -> Result<()> {
         let walk = self.editing.steps.walk.as_ref().ok_or("no step")?;
-        let track = self.surfaces.ids.iter().position(|id| *id == walk.track);
-        let track = track.ok_or("the destination is not there any more")?;
+        let (track, own) = (walk.at, &walk.own);
+        let mut begun = vec![];
         let edits = match change {
-            Change::Write(notes) => notes
-                .iter()
-                .map(|n| (track, (None, Some(edit(n)))))
-                .collect(),
+            Change::Write(notes) => {
+                begun.extend(notes.iter().map(begin));
+                let new = notes.iter().map(|n| (track, (None, Some(edit(n)))));
+                new.collect()
+            }
             Change::Remove(notes) => {
                 let doc = self.doc.as_ref().ok_or("open a session")?;
                 let all = self.score.notes.get(track).ok_or("unknown track")?;
@@ -426,10 +468,15 @@ impl Studio {
                     on.map(|on| (track, (Some(on), None)))
                 };
                 // Notes that were changed or taken back since are left alone.
-                notes.iter().filter_map(find).collect()
+                let ours = notes.iter().filter(|n| own.contains(&begin(n)));
+                ours.filter_map(find).collect()
             }
         };
-        self.edit_midi(|doc| midi_edit::write(doc, edits)).map(drop)
+        self.edit_midi(|doc| midi_edit::write(doc, edits))?;
+        if let Some(walk) = &mut self.editing.steps.walk {
+            walk.own.extend(begun);
+        }
+        Ok(())
     }
 }
 
