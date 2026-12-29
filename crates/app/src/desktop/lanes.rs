@@ -6,6 +6,7 @@ use brotools_engine::{
 };
 use egui::Pos2;
 use roll::{Edits, Hand, Id, Kit, Shape};
+use rulers::Bars;
 use skin::*;
 use std::{collections::BTreeSet, ops::Range};
 
@@ -85,7 +86,8 @@ pub(super) struct Sight<'a> {
     pub x: &'a dyn Fn(u64) -> f32,
     pub tick: &'a dyn Fn(f32) -> u64,
     pub snap: &'a dyn Fn(u64) -> u64,
-    pub grid: u64,
+    pub grid: roll::Value,
+    pub bars: &'a Bars<'a>,
     pub kit: Kit,
     pub shape: Shape,
     pub hand: &'a Hand,
@@ -292,6 +294,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
             }
             (Way::Draw, What::Velocity) => {
                 let reach = reach(&pull.path);
+                let edges = sight.grid.edges(&reach, sight.bars);
                 for p in points.iter().filter(|p| reach.contains(&p.1)) {
                     let id = p.3;
                     let only = &sight.hand.chosen;
@@ -301,7 +304,9 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
                     let Some(note) = roll::read(sight.doc, sight.score, id) else {
                         continue;
                     };
-                    let v = stroke(sight, &pull.path, p.1).round().clamp(1., 127.) as u8;
+                    let v = stroke(sight, &pull.path, &edges, p.1)
+                        .round()
+                        .clamp(1., 127.) as u8;
                     if v != note.velocity {
                         let new = brotools_engine::midi::NoteEdit {
                             velocity: v,
@@ -518,15 +523,15 @@ fn reach(path: &[(u64, f32)]) -> std::ops::RangeInclusive<u64> {
     ticks.clone().min().unwrap_or(0)..=ticks.max().unwrap_or(0)
 }
 /// The value of the pencil's stroke at a tick.
-fn stroke(sight: &Sight, path: &[(u64, f32)], tick: u64) -> f32 {
+fn stroke(sight: &Sight, path: &[(u64, f32)], edges: &[u64], tick: u64) -> f32 {
     let (first, last) = (path[0], path[path.len() - 1]);
     if sight.shape != Shape::Free {
-        return sight.shape.value(first, last, sight.grid, tick);
+        return sight.shape.value(first, last, edges, tick);
     }
     // The last time the hand passed this place counts.
     let passed = |w: &&[(u64, f32)]| (w[0].0.min(w[1].0)..=w[0].0.max(w[1].0)).contains(&tick);
     let part = path.windows(2).rev().find(passed);
-    part.map_or(last.1, |w| Shape::Line.value(w[0], w[1], 1, tick))
+    part.map_or(last.1, |w| Shape::Line.value(w[0], w[1], &[], tick))
 }
 /// A stroke as steps close enough for the ear, without repeats.
 fn strokes(sight: &Sight, path: &[(u64, f32)]) -> Drawn {
@@ -535,17 +540,24 @@ fn strokes(sight: &Sight, path: &[(u64, f32)]) -> Drawn {
     // Ten milliseconds at 120 beats, or coarser on very long strokes.
     let fine = ppq.map_or(10, |m| u64::from(m.ppq) / 50).max(1);
     let step = fine.max((reach.end() - reach.start()) / 20_000);
+    let edges = sight.grid.edges(&reach, sight.bars);
+    let mut turns = edges.iter().copied().peekable();
+    let turning = !matches!(sight.shape, Shape::Free | Shape::Line);
     let mut out: Vec<(u64, u16)> = Vec::new();
     let mut at = *reach.start();
     loop {
-        let v = stroke(sight, path, at).round().max(0.) as u16;
+        let v = stroke(sight, path, &edges, at).round().max(0.) as u16;
         if out.last().is_none_or(|l| l.1 != v) {
             out.push((at, v));
         }
         if at >= *reach.end() {
             break;
         }
-        at = at.saturating_add(step).min(*reach.end());
+        while turns.next_if(|t| *t <= at).is_some() {}
+        // Patterns turn on the line itself, not on the next step.
+        let turn = turns.peek().filter(|_| turning).copied();
+        let turn = turn.unwrap_or(u64::MAX);
+        at = at.saturating_add(step).min(turn).min(*reach.end());
     }
     (*reach.start()..reach.end().saturating_add(1), out)
 }
