@@ -56,7 +56,14 @@ fn layout(rows: &[u8]) -> Vec<u8> {
 /// A session with everything that knows the order of its tracks. Hall and Room
 /// are folders here if the list says so.
 pub(super) fn tables(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut blocks = tables_with(mixer::names::with(&ORDER));
+    tables_of(mixer::names::with(&ORDER), folders)
+}
+/// The same with Mono playing into Hall and Room alone.
+pub(super) fn bused() -> Vec<Vec<u8>> {
+    tables_of(mixer::names::with_bus(&ORDER), &[])
+}
+fn tables_of(mixer: Vec<Vec<u8>>, folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut blocks = tables_with(mixer);
     let count = ORDER.len();
     let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("Two", &[1, 4])];
     let half = [&2u32.to_le_bytes()[..], &groups.concat()].concat();
