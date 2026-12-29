@@ -401,10 +401,12 @@ impl Studio {
             }
             Do::HideOff => {
                 let tracks = some()?;
-                self.rework("Hidden and made inactive", |d, _, _| {
-                    d.set_active(&tracks, false)?;
-                    d.set_hidden(&tracks, true)?;
-                    Ok(tracks)
+                self.noting(|s| {
+                    s.rework("Hidden and made inactive", |d, _, _| {
+                        d.set_active(&tracks, false)?;
+                        d.set_hidden(&tracks, true)?;
+                        Ok(tracks)
+                    })
                 })?;
             }
             Do::Delete => {
@@ -580,13 +582,17 @@ impl Studio {
         Ok(())
     }
     pub(super) fn hide(&mut self, edit: impl FnOnce(&mut Session) -> Result<()>) -> Result<()> {
+        self.noting(|s| s.arrange("Changed which tracks show", edit))
+    }
+    /// Remember which tracks were hidden if this changes it.
+    fn noting(&mut self, edit: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let hidden = |s: &Self| {
             let tracks = s.doc.iter().flat_map(|d| &d.tracks);
             let hidden = tracks.filter(|t| t.props.hidden);
             hidden.map(|t| t.props.mark.id()).collect::<BTreeSet<_>>()
         };
         let before = hidden(self);
-        self.arrange("Changed which tracks show", edit)?;
+        edit(self)?;
         if hidden(self) != before {
             self.board.hidden = Some(before);
         }
