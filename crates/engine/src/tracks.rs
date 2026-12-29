@@ -793,6 +793,7 @@ impl Session {
                     t.name = free_name(&format!("{name}.{side}"), &mut names);
                     t.take = None;
                     t.origin = None;
+                    t.props.mark = Mark::default();
                 }
                 anchors.extend([sides.last().copied().unwrap_or(i); 2]);
                 doc.tracks.extend(made);
