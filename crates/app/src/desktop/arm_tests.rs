@@ -526,6 +526,28 @@ fn a_mix_group_can_share_the_buttons() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_inactive_track_does_not_arm_its_group() -> Result<()> {
+    use brotools_engine::Group;
+    let mut w = Window::new(mix::View::Edit)?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    let mut group = Group::new(1, "Kit");
+    group.attributes = Some([Attribute::Record, Attribute::Input].into());
+    doc.put_group(group, &[0, 1].into(), None, false)?;
+    doc.tracks[0].props.inactive = true;
+    for how in [Press::Record(Reach::One), Press::Input(Reach::One)] {
+        w.studio.arm(0, how);
+        assert_eq!(w.studio.arm.any(), [false; 2]);
+        // From the other one it works, and leaves out the inactive one.
+        w.studio.arm(1, how);
+        let lamp = |i| w.studio.arm.lamp(i, None);
+        assert!((lamp(1).on || lamp(1).input) && !lamp(0).on && !lamp(0).input);
+        w.studio.arm(0, how);
+        w.studio.arm(1, how);
+        assert_eq!(w.studio.arm.any(), [false; 2]);
+    }
+    Ok(())
+}
+#[test]
 fn a_pair_with_an_inactive_side_is_not_armed() -> Result<()> {
     let mut w = Window::new(mix::View::Edit)?;
     let doc = w.studio.doc.as_mut().unwrap();
