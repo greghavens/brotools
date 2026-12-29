@@ -273,6 +273,7 @@ impl AudioSuite {
         let mut pieces = work.pieces(lane)?;
         let mut span = target.range.clone();
         let mut bus = Track::auxiliary("AudioSuite".into());
+        let mut behind = Vec::new();
         // In mono mode only the first channel is played.
         let first =
             !self.multi && lane.tracks()[0].1.is_none() && work.wide(&pieces[0].clips[0])?;
@@ -282,7 +283,7 @@ impl AudioSuite {
             let piece = &mut pieces[0];
             span = piece.start - room.grow[0]..piece.end + room.grow[1];
             if !self.reverse {
-                after(&mut bus, &mut piece.clips, &span, room.grow != [0; 2]);
+                behind = after(&mut bus, &mut piece.clips, &span, room.grow != [0; 2]);
             }
         }
         // What goes in, in the session and from the start of the preview.
@@ -347,6 +348,8 @@ impl AudioSuite {
             insert.key = None;
         }
         bus.inserts = vec![insert];
+        list.extend(behind);
+        // Whoever plays it finds the plug-in at the end.
         list.push(bus);
         Ok(Session {
             grouping: Default::default(),
@@ -385,29 +388,68 @@ fn prepared(doc: &Session, target: &Target) -> Result<Session> {
     }
     Ok(next)
 }
-/// Move the gain that a print leaves on its clip behind the plug-in. Louder than
-/// a fader goes, or not the same on both sides, it stays ahead of it.
-fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) {
-    let line = |c: &Clip| {
-        let from = i128::from(c.start) - i128::from(span.start) - i128::from(c.offset);
-        shifted(&c.props.line, from)
-    };
-    let (gain, points) = (clips[0].gain, line(&clips[0]));
-    let same = clips.iter().all(|c| c.gain == gain && line(c) == points);
-    let fits = automation::valid(&points, automation::MAX_GAIN);
-    if !same || gain > automation::MAX_GAIN || !fits && !printed {
-        return;
-    }
-    bus.gain = gain;
-    if !printed {
-        bus.gain_points = points;
-    }
+/// Move the gain that a print leaves on its clip behind the plug-in. The result
+/// holds the buses that takes besides the one with the plug-in.
+fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) -> Vec<Track> {
+    let mut sides = Vec::new();
     for clip in clips {
-        clip.gain = 1.;
+        let mut points = Arc::default();
         if !printed {
+            let from = i128::from(clip.start) - i128::from(span.start) - i128::from(clip.offset);
+            points = shifted(&clip.props.line, from);
             clip.props.line = Default::default();
         }
+        // The line of a bus does not go as high as that of a clip.
+        let peak = points.iter().map(|p| p.gain).fold(1., f32::max);
+        let lower = points.iter().map(|p| GainPoint {
+            gain: p.gain / peak,
+            ..*p
+        });
+        sides.push((clip.gain * peak, lower.collect::<Arc<[_]>>()));
+        clip.gain = 1.;
     }
+    if sides.iter().all(|s| *s == sides[0]) {
+        let (gain, points) = sides.swap_remove(0);
+        return louder(bus, gain, points);
+    }
+    let mut out = Vec::new();
+    for (n, (gain, points)) in sides.into_iter().enumerate() {
+        let mut side = Track::auxiliary(format!("Side {}", n + 1));
+        side.balance = if n == 0 { -1. } else { 1. };
+        if n == 0 {
+            bus.routing.output = Some(side.name.clone());
+        } else {
+            bus.routing.sends.push(Send {
+                bus: side.name.clone(),
+                gain: 1.,
+                pre_fader: false,
+                pan: None,
+                gain_points: Arc::default(),
+                pan_points: Arc::default(),
+            });
+        }
+        let more = louder(&mut side, gain, points);
+        out.push(side);
+        out.extend(more);
+    }
+    out
+}
+/// Set the gain of a bus. What is more than one fader gives comes from others
+/// behind it.
+fn louder(bus: &mut Track, gain: f32, points: Arc<[GainPoint]>) -> Vec<Track> {
+    bus.gain = gain.min(automation::MAX_GAIN);
+    bus.gain_points = points;
+    let mut out = Vec::<Track>::new();
+    let mut left = gain / automation::MAX_GAIN;
+    while left > 1. {
+        let mut next = Track::auxiliary(format!("{} gain {}", bus.name, out.len() + 1));
+        next.gain = left.min(automation::MAX_GAIN);
+        let last = out.last_mut().unwrap_or(&mut *bus);
+        last.routing.output = Some(next.name.clone());
+        out.push(next);
+        left /= automation::MAX_GAIN;
+    }
+    out
 }
 
 /// A plain audio track.
@@ -881,13 +923,14 @@ impl<'a> Work<'a> {
                 if pieces.len() == 1 {
                     rebase(&mut new, clip)?;
                 } else {
-                    // Names, groups and sync points belong to one clip each.
+                    // Names and sync points belong to one clip each.
                     new.props = Box::new(ClipProps {
                         layer: clip.props.layer,
                         color: clip.props.color,
                         lock: clip.props.lock,
                         ..Default::default()
                     });
+                    new.props.groups = shared(&new, pieces, n)?;
                 }
                 attach(&mut new, file, self.project)?;
                 made.push(new);
@@ -1162,6 +1205,31 @@ fn rebase(new: &mut Clip, old: &Clip) -> Result<()> {
         }
     }
     Ok(())
+}
+/// The groups that all of these pieces are in and that reach over the clip made
+/// from them, the outermost first.
+fn shared(new: &Clip, pieces: &[Piece], side: usize) -> Result<Vec<ClipGroup>> {
+    let mut common: Option<Vec<ClipGroup>> = None;
+    for piece in pieces {
+        let old = &piece.clips[side];
+        let mut one = new.clone();
+        one.props.groups.clone_from(&old.props.groups);
+        rebase(&mut one, old)?;
+        let mut groups = one.props.groups;
+        if let Some(common) = &common {
+            let same = groups.iter().zip(common).take_while(|(a, b)| a == b);
+            groups.truncate(same.count());
+        }
+        common = Some(groups);
+    }
+    let mut groups = common.unwrap_or_default();
+    let first = i128::from(new.offset);
+    let covers = |g: &&ClipGroup| {
+        let start = i128::from(g.start);
+        start <= first && first + i128::from(new.frames) <= start + i128::from(g.frames)
+    };
+    groups.truncate(groups.iter().take_while(covers).count());
+    Ok(groups)
 }
 /// The same line on a clock that starts this many frames earlier.
 fn shifted(line: &[GainPoint], by: i128) -> Arc<[GainPoint]> {
