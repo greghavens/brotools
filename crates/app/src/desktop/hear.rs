@@ -162,17 +162,20 @@ impl Ears {
         };
         let mixer = &sound.live.0;
         // With the masters and folders above each track.
-        let Ok(doc) = doc.heard() else { return };
+        let Ok(heard) = doc.heard() else { return };
         for &i in &sound.reached {
-            let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) else {
+            let (Some(t), Some(made)) = (heard.tracks.get(i), sound.made.tracks.get_mut(i)) else {
                 continue;
             };
             if !mixer.fits(i, t) {
                 (sound.stale, self.unmade) = (true, None);
                 continue;
             }
-            (made.gain, made.balance, made.pan, made.mute) = (t.gain, t.balance, t.pan, t.mute);
             let mut level = t.clone();
+            // An input does not follow automation, nor what that did to the fader.
+            level.gain = doc.fader(i);
+            (made.gain, made.balance, made.pan) = (level.gain, t.balance, t.pan);
+            made.mute = t.mute;
             level.mute |= solo.hides(i, t);
             mixer.set(i, &level);
         }

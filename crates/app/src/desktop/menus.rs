@@ -119,45 +119,7 @@ impl Studio {
                 });
                 later(ui, &["Clip", "Waveforms", "Transport"]);
             });
-            ui.menu_button("Track", |ui| {
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("New…").shortcut_text("Ctrl+Shift+N"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.new_tracks();
-                }
-                if ui.button("New Instrument Track").clicked() {
-                    ui.close();
-                    if let Err(e) = self.add_midi(None) {
-                        self.status = format!("Error · {e}");
-                    }
-                }
-                later(ui, &["Group…", "Duplicate…", "Split Into Mono"]);
-                later(ui, &["Make Inactive", "Delete…", "Freeze", "Commit…"]);
-                later(ui, &["Bounce…"]);
-                for (name, only) in [("Input Only", true), ("Auto Input", false)] {
-                    let name = format!("Set Record Tracks to {name}");
-                    let button = egui::Button::new(name).shortcut_text("Alt+K");
-                    if ui.add_enabled(self.arm.any()[0], button).clicked() {
-                        ui.close();
-                        self.arm.set_input(only);
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.scroll_to_track();
-                }
-            });
+            ui.menu_button("Track", |ui| self.track_menu(ui));
             ui.menu_button("Clip", |ui| self.clip_menu(ui));
             ui.menu_button("Event", |ui| {
                 if ui
@@ -201,7 +163,13 @@ impl Studio {
                 later(ui, &["QuickPunch"]);
                 later(ui, &["Pre/Post-Roll", "Dynamic Transport", "Click"]);
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
-                later(ui, &["Edit Window Scrolling", "Delay Compensation"]);
+                ui.menu_button("Edit Window Scrolling", |ui| {
+                    for (mode, name) in scrolling::Mode::ALL {
+                        ui.radio_value(&mut self.scrolling.mode, mode, name);
+                    }
+                    later(ui, &["Center Playhead"]);
+                });
+                later(ui, &["Delay Compensation"]);
             });
             ui.menu_button("Setup", |ui| {
                 later(ui, &["Hardware…"]);

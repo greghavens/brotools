@@ -1,7 +1,7 @@
 //! What stands to the left of every track, and the lists at the window's sides.
 use super::*;
 use brotools_engine::{
-    Pan, Track,
+    Kind, Pan, Track,
     plugins::{CATALOG, Insert, spec},
 };
 use skin::*;
@@ -108,7 +108,11 @@ pub(super) enum Ask {
     Routes,
     High(f32),
     Every(f32),
-    Pick,
+    /// A click on the name, with the keys held.
+    Pick(egui::Modifiers),
+    /// The name is being dragged.
+    Drag,
+    Track(board::Do),
 }
 pub(super) struct Look<'a> {
     pub show: &'a Show,
@@ -116,6 +120,9 @@ pub(super) struct Look<'a> {
     pub safe: bool,
     pub arm: arm::Lamp,
     pub picked: bool,
+    pub doc: &'a Session,
+    pub track: usize,
+    pub folders: &'a board::Folders,
     pub color: C,
     pub buses: &'a [String],
     pub level: [f32; 2],
@@ -155,12 +162,13 @@ pub(super) fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) 
 }
 
 pub(super) fn art(track: &Track) -> &'static str {
-    if track.routing.auxiliary {
-        "track-aux"
-    } else if track.midi.is_some() {
-        "track-instrument"
-    } else {
-        "track-audio"
+    match track.kind() {
+        Kind::Audio => "track-audio",
+        Kind::Auxiliary => "track-aux",
+        Kind::Instrument => "track-instrument",
+        Kind::Folder => "track-folder",
+        Kind::RoutingFolder => "track-routing-folder",
+        Kind::Vca => "track-vca",
     }
 }
 
@@ -178,16 +186,22 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     p.rect_filled(strip, 0., shade.gamma_multiply(0.8));
     let low = high < 40.;
     let line = if low { 15. } else { 16. };
+    // Tracks in folders are set in.
+    let inset = look.doc.depth(look.track).min(5) as f32 * 7.;
     let place = at(
         if low { 4. } else { 1. },
-        15.,
+        15. + inset,
         line,
-        if low { 59. } else { 98. },
+        if low { 59. } else { 98. } - inset,
     );
     let press = name(ui, place, track, look.picked);
     if press.clicked() {
-        ask = Some(Ask::Pick);
+        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+    } else if press.drag_started() {
+        ask = Some(Ask::Drag);
     }
+    let kind = track.kind();
+    let sounds = !matches!(kind, Kind::Folder | Kind::Vca);
     let sizes = |ui: &mut egui::Ui, ask: &mut Option<Ask>| {
         for (name, size) in HEIGHTS {
             if ui.selectable_label(high == size, name).clicked() {
@@ -201,12 +215,15 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         ui.weak("Alt sets every track");
     };
     egui::Popup::context_menu(&press).show(|ui| {
-        sizes(ui, &mut ask);
+        ask = board::menu(ui, track, look.folders)
+            .map(Ask::Track)
+            .or(ask.take());
+        ui.menu_button("Track Height", |ui| sizes(ui, &mut ask));
         if track.midi.is_some() && ui.button("Open in MIDI Editor").clicked() {
             ask = Some(Ask::Roll);
         }
     });
-    let audio = !track.routing.auxiliary && track.midi.is_none();
+    let audio = kind == Kind::Audio;
     let place = at(
         if low { 4. } else { 1. },
         if low { 74. } else { 113. },
@@ -240,10 +257,18 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     let none = Rect::NOTHING;
     let places = match low {
         true => [none, none, button(0.), button(1.)],
+        false if !sounds || track.props.folder.is_some() => [none, none, button(2.), button(3.)],
         false => [0., 1., 2., 3.].map(button),
     };
     ask = switches(ui, places, track, (look.solo, look.safe), look.arm).or(ask);
-    if high >= 60. {
+    if track.props.folder.is_some() {
+        let place = match low {
+            true => at(4., 74., 15., 13.),
+            false => at(19., 21., 20., 20.),
+        };
+        ask = disclosure(ui, place, track, look.track).or(ask);
+    }
+    if high >= 60. && kind != Kind::Folder {
         let (name, other) = match track.midi {
             Some(_) => ("notes", Some("MIDI Editor")),
             None if audio => ("waveform", None),
@@ -263,7 +288,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             }
         });
     }
-    if high >= 90. {
+    if high >= 90. && kind != Kind::Folder {
         let place = at(58., 17., 17., 13.);
         let ink = LABEL.gamma_multiply(0.45);
         key(ui, place, Key::new("Freeze", "").enabled(false));
@@ -296,7 +321,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         if !on {
             continue;
         }
-        for n in 0..slots {
+        for n in 0..if sounds { slots } else { 0 } {
             let place = at(4. + 18. * n as f32, x + 3., 17., 69.);
             let slot = n + column % 2 * 5;
             ask = match column {
@@ -307,7 +332,16 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         }
         x += RACK;
     }
-    if look.show.io {
+    if look.show.io && kind == Kind::Vca {
+        if slots > 0 {
+            let place = at(4., x + 3., 17., 79.);
+            let act = groups::assignment(ui, place, look.doc, look.track);
+            ask = act.map(Ask::Track).or(ask);
+        }
+        if slots > 3 {
+            ask = levels(ui, at(46., x + 4., 36., 77.), track).or(ask);
+        }
+    } else if look.show.io && sounds {
         if slots > 0 {
             let place = at(4., x + 3., 17., 79.);
             let choice = arm::source(ui, place, track, look.arm.width);
@@ -324,11 +358,47 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     p.hline(area.x_range(), area.top() + 0.5, (1., C::from_gray(37)));
     p.hline(area.x_range(), area.bottom() - 0.5, (1., RIM));
     p.vline(area.right() - 1., area.y_range(), (1., EDGE));
+    if !look.doc.is_active(look.track) {
+        p.rect_filled(area, 0., BAR.gamma_multiply(0.55));
+    }
+    ask
+}
+/// Opens and closes a folder.
+pub(super) fn disclosure(ui: &mut egui::Ui, place: Rect, track: &Track, i: usize) -> Option<Ask> {
+    let closed = track.props.folder?.closed;
+    let (name, art) = match closed {
+        true => ("Open Folder", "disclose-closed"),
+        false => ("Close Folder", "disclose-open"),
+    };
+    let press = key(ui, place, Key::new(name, name));
+    icons::mark(ui, place, art, LABEL);
+    press
+        .clicked()
+        .then_some(Ask::Track(board::Do::FoldThis(i)))
+}
+/// What clicks, drags and the menu on a track's name ask for.
+pub(super) fn named(
+    ui: &egui::Ui,
+    press: &egui::Response,
+    track: &Track,
+    folders: &board::Folders,
+) -> Option<Ask> {
+    let mut ask = None;
+    if press.double_clicked() {
+        ask = Some(Ask::Track(board::Do::Rename));
+    } else if press.clicked() {
+        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+    } else if press.drag_started() {
+        ask = Some(Ask::Drag);
+    }
+    egui::Popup::context_menu(press).show(|ui| {
+        ask = board::menu(ui, track, folders).map(Ask::Track);
+    });
     ask
 }
 /// The track's name on its plate.
 pub(super) fn name(ui: &mut egui::Ui, place: Rect, track: &Track, picked: bool) -> egui::Response {
-    let press = ui.interact(place, ui.id().with("name"), egui::Sense::click());
+    let press = ui.interact(place, ui.id().with("name"), egui::Sense::click_and_drag());
     press.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, picked, &track.name)
     });
@@ -554,7 +624,13 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
             vec2(place.width() - 24., 17.),
         )
     };
-    for (n, name) in ["vol", "pan"].into_iter().enumerate() {
+    let whole_strip = track.props.vca.is_none();
+    let names = if whole_strip {
+        &["vol", "pan"][..]
+    } else {
+        &["vol"]
+    };
+    for (n, &name) in names.iter().enumerate() {
         let y = row(n as f32).center().y;
         text(
             ui,
@@ -569,6 +645,9 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
         numbers(ui);
         ui.put(row(0.), mix::decibel_field(&mut gain))
             .on_hover_text("Volume");
+        if !whole_strip {
+            return;
+        }
         let mut split = Pan {
             left: balance,
             right: None,
@@ -633,36 +712,100 @@ pub(super) fn pan_field(value: &mut f32) -> egui::DragValue<'_> {
 impl Studio {
     /// The tracks of the session. A dot shows which are audible.
     pub(super) fn track_list(&mut self, ui: &mut egui::Ui) {
-        list_head(ui, "TRACKS");
+        let head = list_head(ui, "TRACKS");
         let Some(doc) = &self.doc else { return };
-        let mut pick = None;
+        let mut act = None;
+        let place = Rect::from_min_max(pos2(head.right() - 18., head.top()), head.max);
+        let press = ui.interact(place, ui.id().with("tracks menu"), egui::Sense::click());
+        press.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Track List menu")
+        });
+        icons::mark(ui, place, "menu-round", LABEL);
+        egui::Popup::menu(&press).show(|ui| act = self.list_menu(ui));
+        let (chosen, folders) = (self.chosen(), board::Folders::new(doc));
+        let (mut asked, mut rows) = (None, Vec::new());
+        // Over the heading is ahead of all tracks.
+        let view = ui.available_rect_before_wrap().union(head);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 for (i, t) in doc.tracks.iter().enumerate() {
-                    let on = self.chosen() == Some(i);
+                    if doc.is_folded(i) {
+                        continue;
+                    }
+                    let on = chosen.contains(&i);
                     let (r, press) = row(ui, i, on);
+                    rows.push((i, r));
+                    let ink = |c: C| c.gamma_multiply(if doc.is_active(i) { 1. } else { 0.5 });
                     let dot = Rect::from_min_size(r.min, vec2(14., r.height()));
-                    let shown = if t.mute { "hide-dot" } else { "show-dot" };
+                    let shows = doc.is_shown(i);
+                    let shown = if shows { "show-dot" } else { "hide-dot" };
                     icons::mark(ui, dot, shown, LABEL);
+                    let eye = ui.interact(dot, ui.id().with(("show", i)), egui::Sense::click());
+                    eye.widget_info(|| {
+                        let name = format!("Show {}", t.name);
+                        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, shows, name)
+                    });
+                    if eye.clicked() {
+                        use board::Do;
+                        asked = Some(match ui.input(|i| (i.modifiers.alt, i.modifiers.shift)) {
+                            (true, true) => (i, Ask::Track(Do::ShowOnly)),
+                            (true, _) if shows => (i, Ask::Track(Do::HideAll)),
+                            (true, _) => (i, Ask::Track(Do::ShowAll)),
+                            _ => (i, Ask::Track(Do::Eye(i))),
+                        });
+                    }
                     let bar = Rect::from_min_size(r.min + vec2(15., 2.), vec2(4., r.height() - 4.));
                     ui.painter().rect_filled(bar, 0., color(doc, i));
-                    let icon = Rect::from_min_size(r.min + vec2(21., 0.), vec2(14., r.height()));
-                    icons::mark(ui, icon, art(t), LABEL);
-                    let name = Rect::from_min_max(r.min + vec2(38., 0.), r.max);
-                    fitted(ui, name, 11., C::WHITE, &t.name);
+                    let mut left = 21. + doc.depth(i) as f32 * 9.;
+                    if let Some(folder) = t.props.folder {
+                        let place = Rect::from_min_size(r.min + vec2(left, 0.), vec2(11., 16.));
+                        let sense = egui::Sense::click();
+                        let fold = ui.interact(place, ui.id().with(("fold", i)), sense);
+                        let art = match folder.closed {
+                            true => "disclose-closed",
+                            false => "disclose-open",
+                        };
+                        icons::mark(ui, place, art, LABEL);
+                        fold.widget_info(|| {
+                            let name = format!("Open {}", t.name);
+                            let kind = egui::WidgetType::CollapsingHeader;
+                            egui::WidgetInfo::selected(kind, true, !folder.closed, name)
+                        });
+                        if fold.clicked() {
+                            asked = Some((i, Ask::Track(board::Do::FoldThis(i))));
+                        }
+                        left += 12.;
+                    }
+                    let icon = Rect::from_min_size(r.min + vec2(left, 0.), vec2(14., r.height()));
+                    icons::mark(ui, icon, art(t), ink(LABEL));
+                    let name = Rect::from_min_max(r.min + vec2(left + 17., 0.), r.max);
+                    fitted(ui, name, 11., ink(C::WHITE), &t.name);
                     press.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &t.name)
                     });
-                    if press.clicked() {
-                        pick = Some(i);
+                    if let Some(ask) = named(ui, &press, t, &folders) {
+                        asked = Some((i, ask));
                     }
                 }
             });
-        if let Some(i) = pick {
-            self.pick(i);
-            self.reveal = pick;
+        self.drop_tracks(ui, view, &rows, false);
+        if let Some(what) = act {
+            self.track_do(what);
+        }
+        match asked {
+            // The marks at the side work without choosing the track.
+            Some((_, Ask::Track(what @ (board::Do::FoldThis(_) | board::Do::Eye(_))))) => {
+                self.track_do(what);
+            }
+            Some((i, ask)) => {
+                if matches!(ask, Ask::Pick(_)) {
+                    self.reveal = Some(i);
+                }
+                self.answer(i, ask);
+            }
+            None => {}
         }
     }
     /// Every recording the session uses. Click one to go to it.
@@ -721,8 +864,12 @@ impl Studio {
                 }
             });
         if let Some((i, j, start)) = go {
-            self.pick_clip(i, j);
-            self.reveal = Some(i);
+            if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
+                self.pick_clip(i, j);
+                self.reveal = Some(i);
+            } else {
+                self.status = "This clip is on a hidden track".into();
+            }
             self.action(Action::Seek(start));
         }
     }
@@ -759,7 +906,7 @@ fn both_recordings_of_a_clip_name_it() {
     assert_eq!(named("L.wav", Some("R1.wav")), "L + R1");
     assert_eq!(named("Vox.L.wav", None), "Vox.L");
 }
-fn list_head(ui: &mut egui::Ui, name: &str) {
+pub(super) fn list_head(ui: &mut egui::Ui, name: &str) -> Rect {
     let size = vec2(ui.available_width(), 20.);
     let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(r, 0., FACE);
@@ -771,11 +918,12 @@ fn list_head(ui: &mut egui::Ui, name: &str) {
         HEAD,
         name,
     );
+    r
 }
-fn row(ui: &mut egui::Ui, n: usize, on: bool) -> (Rect, egui::Response) {
+pub(super) fn row(ui: &mut egui::Ui, n: impl std::hash::Hash, on: bool) -> (Rect, egui::Response) {
     let size = vec2(ui.available_width(), 16.);
     let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let press = ui.interact(r, ui.id().with(("row", n)), egui::Sense::click());
+    let press = ui.interact(r, ui.id().with(("row", n)), egui::Sense::click_and_drag());
     if on {
         ui.painter().rect_filled(r, 0., PICKED);
     }
@@ -801,6 +949,8 @@ pub(super) fn color(doc: &Session, i: usize) -> C {
     match doc.tracks.get(i).map(art) {
         Some("track-aux") => C::from_rgb(110, 160, 84),
         Some("track-instrument") => C::from_rgb(168, 112, 190),
+        Some("track-folder" | "track-routing-folder") => C::from_rgb(184, 156, 92),
+        Some("track-vca") => C::from_rgb(196, 104, 104),
         _ => AUDIO[i % AUDIO.len()],
     }
 }

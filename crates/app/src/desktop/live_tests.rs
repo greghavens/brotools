@@ -651,6 +651,69 @@ fn loop_takes_leave_the_lights_of_tracks_with_one_name() -> Result<()> {
     Ok(())
 }
 #[test]
+fn takes_in_a_folder_leave_the_lights_where_they_are() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let mut doc = desk.studio.doc.clone().unwrap();
+    let folder = doc.add_folder("Drums", 0, false)?;
+    doc.tracks[2].props.within = doc.tracks[folder].props.folder.map(|f| f.id);
+    for i in [2, 3] {
+        doc.tracks[i].name = "Kick".into();
+    }
+    // Folder, the Kick in it, music, the other Kick, Keys.
+    doc.move_tracks(&[1].into(), 3, None)?;
+    let (path, pool) = (desk.studio.path.clone(), desk.studio.pool.clone());
+    desk.studio.refresh(doc, path, pool)?;
+    let find = |desk: &Desk| {
+        let doc = desk.studio.doc.as_ref().unwrap();
+        let named = |n: &str| {
+            let all = doc.tracks.iter().enumerate();
+            let all = all.filter(|(_, t)| t.name == n);
+            all.map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        [named("Kick"), named("Keys: L/R")].concat()
+    };
+    let [inside, other, keys] = find(&desk)[..] else {
+        panic!("{:?}", find(&desk))
+    };
+    desk.arm(&[inside]);
+    desk.studio.arm(other, arm::Press::Safe(arm::Reach::One));
+    desk.studio.arm(keys, arm::Press::Input(arm::Reach::One));
+    looped(&mut desk, 0..48000, 520)?;
+    assert_eq!(desk.studio.status, "Recorded 1 track");
+    let lit = |desk: &Desk| {
+        let [a, b, c] = find(desk)[..] else { panic!() };
+        let arm = &desk.studio.arm;
+        assert!(arm.has(a) && arm.lamp(b, None).safe && arm.only().contains(&c));
+        [a, b, c]
+    };
+    // Two lanes came between them.
+    assert_eq!(lit(&desk), [inside, other + 2, keys + 2]);
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(lit(&desk), [inside, other, keys]);
+    desk.studio.run(Action::Undo(true))?;
+    assert_eq!(lit(&desk), [inside, other + 2, keys + 2]);
+    Ok(())
+}
+#[test]
+fn a_take_counts_as_playback_for_scrolling() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.record()?;
+    // Over before the window was drawn.
+    desk.studio.scrolling.mode = scrolling::Mode::After;
+    desk.studio.scrolling.watch(false);
+    let view = scrolling::View {
+        zoom: 10.,
+        scroll: 0.,
+        visible: 1000.,
+        hidden: 9000.,
+        cursor: 5000,
+        chosen: Default::default(),
+    };
+    assert_eq!(desk.studio.scrolling.follow(&view), 0.5);
+    Ok(())
+}
+#[test]
 fn a_pass_that_ends_before_its_middle_is_given_up() -> Result<()> {
     let mut desk = Desk::new()?;
     split_pair(&mut desk)?;
@@ -817,6 +880,39 @@ fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
     desk.studio.answer(0, tracks::Ask::MuteAll(false));
     assert_eq!(muted(&desk), [false, false, false, false, true]);
     assert!(desk.studio.tape.live.is_some() && desk.studio.playback.is_some());
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_folder_cannot_wake_a_take_lane_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let take = |lane| {
+        let (group, side) = (1, 0);
+        Some(brotools_engine::Take { group, lane, side })
+    };
+    doc.tracks[0].take = take(0);
+    let mut lane = doc.tracks[0].clone();
+    lane.name = "Old take".into();
+    lane.inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    lane.take = take(1);
+    doc.tracks.push(lane);
+    let folder = doc.add_folder("Folder", 5, false)?;
+    doc.tracks[folder].mute = true;
+    let id = doc.tracks[folder].props.folder.map(|f| f.id);
+    doc.tracks[4].props.within = id;
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(10);
+    let mut next = desk.studio.doc.as_ref().unwrap().tracks[folder].clone();
+    next.mute = false;
+    desk.studio.answer(folder, tracks::Ask::Mix(Box::new(next)));
+    let doc = desk.studio.doc.as_ref().unwrap();
+    // The folder stays as it was, and the lane is not muted in its place.
+    assert!(doc.tracks[folder].mute && !doc.tracks[4].mute);
+    let told = "Error · Old take can only be heard after the recording";
+    assert_eq!(desk.studio.status, told);
     desk.studio.run(Action::Stop)?;
     desk.land();
     Ok(())

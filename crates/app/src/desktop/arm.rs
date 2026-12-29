@@ -2,7 +2,7 @@
 //! saved or undone. The choice of input belongs to the track.
 use super::*;
 use audio_io::Pick;
-use brotools_engine::{Input, Kind, Track};
+use brotools_engine::{Attribute, Input, Kind, Track};
 use skin::*;
 use std::collections::BTreeSet;
 
@@ -51,9 +51,11 @@ pub(super) struct Lamp {
 pub(super) fn records(track: &Track) -> bool {
     track.kind() == Kind::Audio
 }
-/// Whether the track can take a recording as things are.
+/// Whether the track can take a recording as things are, and with it the other
+/// side of its pair.
 pub(super) fn able(doc: &Session, i: usize) -> bool {
-    doc.tracks.get(i).is_some_and(records) && doc.is_active(i)
+    let mut sides = doc.linked([i]).into_iter();
+    doc.tracks.get(i).is_some_and(records) && sides.all(|n| doc.is_active(n))
 }
 /// None where the track itself does not tell.
 fn stereo(track: &Track) -> Option<bool> {
@@ -90,19 +92,20 @@ impl Arm {
             width,
         }
     }
-    /// `picked` is the chosen track. Audio tracks arm only while `stopped`.
+    /// `picked` are the chosen tracks. Audio tracks arm only while `stopped`.
     pub fn press(
         &mut self,
         doc: &Session,
         i: usize,
-        picked: Option<usize>,
+        picked: &BTreeSet<usize>,
         how: Press,
         stopped: bool,
     ) -> Result<()> {
         let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach)) = how;
-        // The picked track, not the clicked one, says which way they all turn.
+        // The first picked track, not the clicked one, says which way they turn.
+        let mut first = picked.iter().copied().filter(|&n| able(doc, n));
         let i = match reach {
-            Reach::Picked => match picked {
+            Reach::Picked => match first.next() {
                 Some(i) => i,
                 None => return Ok(()),
             },
@@ -110,7 +113,13 @@ impl Arm {
         };
         let tracks = match reach {
             Reach::Every => (0..doc.tracks.len()).collect(),
-            Reach::Picked | Reach::One => doc.linked([i]),
+            Reach::Picked => doc.linked(picked.iter().copied()),
+            // Mix groups can share these buttons.
+            Reach::One => match how {
+                Press::Record(_) => doc.followers(i, Attribute::Record),
+                Press::Input(_) => doc.followers(i, Attribute::Input),
+                Press::Safe(_) => doc.linked([i]),
+            },
         };
         let tracks = tracks.into_iter().filter(|&n| able(doc, n));
         let tracks = tracks.collect::<BTreeSet<_>>();
@@ -287,10 +296,6 @@ pub(super) fn source(
 }
 
 impl Studio {
-    /// The track of the picked clip, or the one picked by name.
-    pub(super) fn chosen(&self) -> Option<usize> {
-        self.selection.map(|s| s.0).or(self.paste_target)
-    }
     pub(super) fn stopped(&self) -> bool {
         self.tape.live.is_none() && (self.playback.is_none() || self.paused)
     }
@@ -301,7 +306,7 @@ impl Studio {
             self.status = format!("Error · {}", live::BUSY);
             return;
         }
-        if let Err(e) = self.arm.press(doc, i, picked, how, stopped) {
+        if let Err(e) = self.arm.press(doc, i, &picked, how, stopped) {
             self.status = format!("Error · {e}");
         }
     }
@@ -314,14 +319,12 @@ impl Studio {
                 self.status = format!("Error · {}", live::BUSY);
             }
             Choice::Input(input) => {
-                let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) else {
+                let Some(doc) = self.doc.as_mut().filter(|d| i < d.tracks.len()) else {
                     return;
                 };
-                let next = Track {
-                    input,
-                    ..track.clone()
-                };
-                self.answer(i, tracks::Ask::Mix(Box::new(next)));
+                self.mix_before.get_or_insert_with(|| doc.clone());
+                doc.tracks[i].input = input;
+                self.recovery.changed();
             }
         }
     }
@@ -348,7 +351,7 @@ impl Studio {
         } else {
             return false;
         };
-        if let Some(i) = self.chosen() {
+        if let Some(&i) = self.chosen().first() {
             self.arm(i, how);
         }
         true

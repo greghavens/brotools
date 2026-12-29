@@ -12,7 +12,7 @@ impl Window {
         let at = self.at(second, track, 0.7);
         self.click(at);
     }
-    fn click(&mut self, at: egui::Pos2) {
+    pub fn click(&mut self, at: egui::Pos2) {
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,

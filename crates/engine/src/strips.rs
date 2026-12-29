@@ -43,7 +43,8 @@ impl Session {
         let strip = |(i, track): (usize, &Track)| {
             let mut strip = Track {
                 routing: track.routing.clone(),
-                gain: track.gain,
+                // Without the automation that heard() may have put into it.
+                gain: self.fader(i),
                 balance: track.balance,
                 pan: track.pan,
                 mute: track.mute,

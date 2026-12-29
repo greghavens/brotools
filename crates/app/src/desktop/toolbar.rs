@@ -116,7 +116,7 @@ impl Studio {
         let hidden = self.end as f64 - visible;
         let first = center as f64 - visible / 2.;
         self.scroll = match hidden > 0. {
-            true => (first / hidden).clamp(0., 1.) as f32,
+            true => (first / hidden).clamp(0., 1.),
             false => 0.,
         };
     }

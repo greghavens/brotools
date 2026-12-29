@@ -97,6 +97,13 @@ impl Editor {
         self.name.clear();
         self.error.clear();
     }
+    fn turn(&mut self, (i, n): (usize, usize), send: BusSend) {
+        // The same click may have removed it.
+        let known = n < self.draft.tracks[i].routing.sends.len();
+        if known && let Err(e) = groups::set_send(&mut self.draft, i, n, send) {
+            self.error = e.to_string();
+        }
+    }
     fn strips(&mut self, ui: &mut egui::Ui) {
         let names: Vec<_> = self
             .draft
@@ -105,7 +112,7 @@ impl Editor {
             .filter(|t| t.routing.auxiliary)
             .map(|t| t.name.clone())
             .collect();
-        let mut remove = None;
+        let (mut remove, mut turned) = (None, None);
         for (i, t) in self.draft.tracks.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 let possible = || {
@@ -170,6 +177,7 @@ impl Editor {
                 // A send starts where its track sits.
                 let place = t.pan.unwrap_or(WIDE);
                 for (index, send) in t.routing.sends.iter_mut().enumerate() {
+                    let mut next = send.clone();
                     ui.horizontal(|ui| {
                         ui.add_space(38.);
                         ui.colored_label(DIM, format!("Send {}", index + 1));
@@ -182,7 +190,7 @@ impl Editor {
                                 }
                             });
                         ui.add(
-                            egui::Slider::new(&mut send.gain, 0.0..=4.0)
+                            egui::Slider::new(&mut next.gain, 0.0..=4.0)
                                 .text("Gain")
                                 .fixed_decimals(3)
                                 .clamping(egui::SliderClamping::Edits),
@@ -197,7 +205,7 @@ impl Editor {
                             send.pan = own.then_some(place);
                             send.pan_points = Default::default();
                         }
-                        if let Some(pan) = &mut send.pan {
+                        if let Some(pan) = next.pan.as_mut().filter(|_| send.pan.is_some()) {
                             pan_dials(ui, pan, !send.pan_points.is_empty());
                         }
                         let moving = !send.gain_points.is_empty() || !send.pan_points.is_empty();
@@ -214,12 +222,28 @@ impl Editor {
                             drop_send = Some(index);
                         }
                     });
+                    let still = next.pan.is_none() || send.pan.is_none() || next.pan == send.pan;
+                    if next.gain != send.gain || !still {
+                        let (gain, pan) = (next.gain, if still { send.pan } else { next.pan });
+                        turned = Some((
+                            (i, index),
+                            BusSend {
+                                gain,
+                                pan,
+                                ..send.clone()
+                            },
+                        ));
+                    }
                 }
                 if let Some(index) = drop_send {
                     t.routing.sends.remove(index);
                 }
                 ui.separator();
             });
+        }
+        // Levels and pans move their group.
+        if let Some((at, send)) = turned {
+            self.turn(at, send);
         }
         if let Some(i) = remove {
             let name = &self.draft.tracks[i].name;
@@ -234,4 +258,34 @@ impl Editor {
             }
         }
     }
+}
+
+#[test]
+fn sends_move_their_group_here_too() {
+    use brotools_engine::{Attribute, Group};
+    let mut draft = blank();
+    for name in ["A", "B", "Bus"] {
+        let mut track = Track::auxiliary(name.into());
+        if name != "Bus" {
+            track.routing.sends.push(BusSend {
+                bus: "Bus".into(),
+                gain: 1.,
+                ..Default::default()
+            });
+        }
+        draft.tracks.push(track);
+    }
+    let mut group = Group::new(1, "G");
+    group.attributes = Some([Attribute::SendLevel(0)].into());
+    draft.put_group(group, &[0, 1].into(), None, true).unwrap();
+    let mut editor = Editor {
+        draft,
+        name: String::new(),
+        error: String::new(),
+    };
+    let mut send = editor.draft.tracks[0].routing.sends[0].clone();
+    send.gain = 0.5;
+    editor.turn((0, 0), send);
+    let gain = |i: usize| editor.draft.tracks[i].routing.sends[0].gain;
+    assert_eq!((gain(0), gain(1), editor.error.as_str()), (0.5, 0.5, ""));
 }

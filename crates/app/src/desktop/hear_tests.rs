@@ -644,6 +644,17 @@ fn an_input_follows_its_vca_and_the_folder_around_it() -> Result<()> {
         &turn(&mut room, vca, |t| t.gain = 0.25),
         [0.075, 0.1]
     ));
+    // Automation moves recordings only, also where it is louder than a lane allows.
+    let doc = room.studio.doc.as_mut().unwrap();
+    for i in [keys, vca] {
+        let point = serde_json::json!([{"frame": 0, "gain": 4.0}]);
+        doc.tracks[i].gain_points = serde_json::from_value(point)?;
+    }
+    assert!(doc.heard()?.tracks[keys].gain > 0.25);
+    room.studio.mix();
+    assert!(every(&room.step(12), [0.075, 0.1]));
+    room.studio.ears.stale();
+    assert!(every(&room.step(12), [0.075, 0.1]));
     assert!(every(&turn(&mut room, folder, |t| t.mute = true), [0.; 2]));
     assert!(every(
         &turn(&mut room, folder, |t| t.mute = false),

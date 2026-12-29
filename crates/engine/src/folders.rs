@@ -79,7 +79,7 @@ impl Session {
         places
     }
 
-    fn reorder(&mut self, order: &[usize]) {
+    pub(super) fn reorder(&mut self, order: &[usize]) {
         let old = std::mem::take(&mut self.tracks).into_iter();
         let mut old = old.map(Some).collect::<Vec<_>>();
         self.tracks = order.iter().filter_map(|&i| old[i].take()).collect();

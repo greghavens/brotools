@@ -319,10 +319,13 @@ fn the_picked_track_decides_which_way_a_click_turns() -> Result<()> {
     let doc = w.studio.doc.unwrap();
     let mut arm = Arm::default();
     let one = Press::Record(Reach::Picked);
-    arm.press(&doc, 0, Some(1), one, true)?;
-    arm.press(&doc, 0, Some(1), one, false)?;
+    arm.press(&doc, 0, &BTreeSet::from([1]), one, true)?;
+    arm.press(&doc, 0, &BTreeSet::from([1]), one, false)?;
     assert!(!arm.has(1));
-    assert!(arm.press(&doc, 0, Some(1), one, false).is_err());
+    assert!(
+        arm.press(&doc, 0, &BTreeSet::from([1]), one, false)
+            .is_err()
+    );
     Ok(())
 }
 #[test]
@@ -385,9 +388,9 @@ fn the_menu_sets_what_the_key_turns() -> Result<()> {
     let doc = w.studio.doc.as_ref().unwrap();
     let mut arm = Arm::default();
     assert_eq!(arm.any(), [false; 2]);
-    arm.press(doc, 0, None, Press::Record(Reach::One), true)?;
-    arm.press(doc, 1, None, Press::Record(Reach::One), true)?;
-    arm.press(doc, 1, None, Press::Input(Reach::One), true)?;
+    arm.press(doc, 0, &BTreeSet::new(), Press::Record(Reach::One), true)?;
+    arm.press(doc, 1, &BTreeSet::new(), Press::Record(Reach::One), true)?;
+    arm.press(doc, 1, &BTreeSet::new(), Press::Input(Reach::One), true)?;
     for (only, any) in [(true, true), (true, true), (false, false)] {
         arm.set_input(only);
         assert_eq!(arm.any(), [true, any]);
@@ -438,7 +441,13 @@ fn a_picked_track_that_cannot_record_asks_nothing_during_playback() -> Result<()
     let doc = w.studio.doc.as_ref().unwrap();
     let mut arm = Arm::default();
     // The fourth track is an effect return.
-    arm.press(doc, 0, Some(3), Press::Record(Reach::Picked), false)?;
+    arm.press(
+        doc,
+        0,
+        &BTreeSet::from([3]),
+        Press::Record(Reach::Picked),
+        false,
+    )?;
     assert!(!arm.has(0) && !arm.has(3));
     Ok(())
 }
@@ -497,5 +506,49 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
         w.studio.arm.follow(&places, &next);
         assert!(w.armed().is_empty());
     }
+    Ok(())
+}
+#[test]
+fn a_mix_group_can_share_the_buttons() -> Result<()> {
+    use brotools_engine::Group;
+    let mut w = Window::new(mix::View::Edit)?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    let mut group = Group::new(1, "Kit");
+    group.attributes = Some([Attribute::Record].into());
+    doc.put_group(group, &[0, 1].into(), None, false)?;
+    w.press("Record Enable", 0, Modifiers::NONE);
+    assert_eq!(w.armed(), [0, 1]);
+    // Input was not among what they share.
+    w.press("Input Monitor", 0, Modifiers::NONE);
+    assert_eq!(w.studio.arm.only(), &[0].into());
+    w.press("Record Enable", 1, Modifiers::NONE);
+    assert!(w.armed().is_empty());
+    Ok(())
+}
+#[test]
+fn a_pair_with_an_inactive_side_is_not_armed() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    for (i, side) in [(0, 1), (1, 2)] {
+        doc.tracks[i].take = Some(brotools_engine::Take {
+            group: 1,
+            lane: 0,
+            side,
+        });
+    }
+    let record = "Record Enable";
+    w.press(record, 0, Modifiers::NONE);
+    assert_eq!(w.armed(), [0, 1]);
+    // Out together, once either goes.
+    let mut next = w.studio.doc.clone().unwrap();
+    next.tracks[1].props.inactive = true;
+    w.studio
+        .arm
+        .follow(&(0..4).map(Some).collect::<Vec<_>>(), &next);
+    assert!(w.armed().is_empty());
+    w.studio.doc = Some(next);
+    w.press(record, 0, Modifiers::NONE);
+    w.press(record, 0, Modifiers::ALT);
+    assert_eq!(w.armed(), [2]);
     Ok(())
 }

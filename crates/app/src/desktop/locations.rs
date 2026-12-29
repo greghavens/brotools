@@ -84,7 +84,7 @@ impl Studio {
             let visible = self.end as f64 / self.zoom as f64;
             self.scroll = ((location.start as f64 - visible / 2.)
                 / (self.end as f64 - visible).max(1.))
-            .clamp(0., 1.) as f32;
+            .clamp(0., 1.);
         }
     }
     pub(super) fn location_editor(&mut self, ctx: &egui::Context) {

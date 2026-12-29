@@ -318,6 +318,8 @@ impl Studio {
         });
         self.playback = Some(playback);
         self.paused = false;
+        // It can be over before the next frame.
+        self.scrolling.watch(true);
         self.prepared = self.setup();
         self.cursor = start;
         self.playback_warning.clear();
@@ -329,6 +331,10 @@ impl Studio {
         let tracks = doc.linked((0..doc.tracks.len()).filter(|&i| self.arm.has(i)));
         if tracks.is_empty() {
             return Err("record-enable a track first".into());
+        }
+        if let Some(&i) = tracks.iter().find(|&&i| !arm::able(doc, i)) {
+            let name = &doc.tracks[i].name;
+            return Err(format!("{name} is inactive and cannot be recorded").into());
         }
         let folder = self
             .path

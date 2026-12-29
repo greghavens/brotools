@@ -28,6 +28,31 @@ pub struct TrackProps {
     /// Red, green and blue, once one was chosen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub comments: String,
+    #[serde(skip)]
+    pub mark: Mark,
+}
+/// Tells which track this is while the program runs, whatever its name and
+/// place. Copies of a session keep it, so undo does too. It is never saved, and
+/// all marks are equal, as they are no part of what a session holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Mark(Option<std::num::NonZeroU64>);
+impl PartialEq for Mark {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Mark {
+    fn fresh() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(std::num::NonZeroU64::new(next))
+    }
+    /// None for a track that nobody has marked yet.
+    pub fn id(self) -> Option<u64> {
+        self.0.map(Into::into)
+    }
 }
 impl TrackProps {
     pub fn is_plain(&self) -> bool {
@@ -35,10 +60,11 @@ impl TrackProps {
     }
     /// Nothing here has to do with the sound.
     fn is_silent(&self) -> bool {
-        let color = self.color;
         *self
             == Self {
-                color,
+                color: self.color,
+                comments: self.comments.clone(),
+                mark: self.mark,
                 ..Self::default()
             }
     }
@@ -130,6 +156,28 @@ fn defaults(e: &midi::Event) -> bool {
 }
 
 impl Session {
+    /// Mark the tracks that are new. Of several with one mark the first is the
+    /// one that had it.
+    pub fn mark_tracks(&mut self) {
+        let mut seen = BTreeSet::new();
+        for t in &mut self.tracks {
+            if t.props.mark.id().is_none_or(|id| !seen.insert(id)) {
+                t.props.mark = Mark::fresh();
+            }
+        }
+    }
+    /// Where each marked track of the session before is now. None if nothing
+    /// tells, as nobody has marked these tracks.
+    pub fn places_since(&self, before: &Self) -> Option<Vec<Option<usize>>> {
+        let ids = |d: &Self| {
+            let ids = d.tracks.iter().map(|t| t.props.mark.id());
+            ids.collect::<Vec<_>>()
+        };
+        let now = ids(self);
+        let known = before.tracks.is_empty() || now.iter().any(Option::is_some);
+        let place = |id: Option<u64>| now.iter().position(|n| id.is_some() && *n == id);
+        known.then(|| ids(before).into_iter().map(place).collect())
+    }
     /// The tracks as they play, in the same order: without what is inactive,
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
@@ -581,6 +629,7 @@ impl Session {
         for &i in unit {
             let mut t = self.tracks[i].clone();
             t.origin = None;
+            t.props.mark = Mark::default();
             t.name = copy_name(&t.name, names);
             renamed.insert(self.tracks[i].name.clone(), t.name.clone());
             if t.routing.auxiliary {
@@ -744,6 +793,7 @@ impl Session {
                     t.name = free_name(&format!("{name}.{side}"), &mut names);
                     t.take = None;
                     t.origin = None;
+                    t.props.mark = Mark::default();
                 }
                 anchors.extend([sides.last().copied().unwrap_or(i); 2]);
                 doc.tracks.extend(made);

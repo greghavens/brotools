@@ -115,8 +115,11 @@ impl Branches {
                 let name = names.find(|n| !self.names.contains(n));
                 let name = name.ok_or("track name limit")?;
                 self.names.insert(name.clone());
+                let mut props = track.props.clone();
+                props.mark = Default::default();
                 copies.push(Track {
                     name,
+                    props,
                     clips: own.clone(),
                     mute: true,
                     take: Some(Take { lane, ..take }),
