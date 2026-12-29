@@ -1,6 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
 mod aiff;
-pub use aiff::{AiffFormat, name_copy as name_audio_copy};
+pub use aiff::{AiffFormat, name_copy as name_audio_copy, taken as aiff_take};
 mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;
@@ -70,7 +70,7 @@ use std::{
     sync::Arc,
 };
 pub use wav::{
-    Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day,
+    Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
     inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
 
