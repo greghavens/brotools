@@ -92,6 +92,10 @@ impl Scrolling {
     pub fn hold(&mut self) {
         self.held = true;
     }
+    #[cfg(test)]
+    pub fn holds(&self) -> bool {
+        self.held
+    }
     /// Every frame, whichever window shows.
     pub fn watch(&mut self, playing: bool) {
         if playing != self.playing {
