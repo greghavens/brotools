@@ -1018,7 +1018,7 @@ impl Studio {
         let over = live
             .take
             .as_ref()
-            .is_some_and(|t| t.failed() || t.reached_out() || live.stopping.is_some_and(overdue));
+            .is_some_and(|t| t.broken() || t.reached_out() || live.stopping.is_some_and(overdue));
         let ending = over || live.stopping.is_some();
         // A pass that was never punched leaves nothing.
         if over {
