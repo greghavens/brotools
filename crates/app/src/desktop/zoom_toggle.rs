@@ -65,17 +65,19 @@ impl Default for Choices {
 struct Kept {
     visible: f64,
     high: Option<f32>,
-    grid: Grid,
+    /// Only if this view had a grid of its own.
+    grid: Option<Grid>,
 }
 /// What to go back to.
 #[derive(Debug)]
 struct Inside {
     view: View,
-    grid: Grid,
+    /// Only if the closer view has a grid of its own.
+    grid: Option<Grid>,
     /// The tracks that were made higher, with the heights they had.
     rows: BTreeMap<usize, Option<f32>>,
     /// The selection that was taken away, and what took its place.
-    span: Option<(tools::Span, u64)>,
+    span: Option<(tools::Span, tools::Span)>,
 }
 #[derive(Default)]
 pub(super) struct Toggle {
@@ -84,6 +86,8 @@ pub(super) struct Toggle {
     pub draft: Option<Choices>,
     kept: Option<Kept>,
     inside: Option<Inside>,
+    /// The tracks that come into view go to the top of the window.
+    pub top: bool,
 }
 impl Toggle {
     pub fn on(&self) -> bool {
@@ -100,16 +104,26 @@ impl Toggle {
             inside.span = None;
         }
     }
-    /// The tracks to go back to, for when they move to other places.
-    pub fn rows(&self) -> BTreeMap<usize, Option<f32>> {
-        self.inside
-            .as_ref()
-            .map(|i| i.rows.clone())
-            .unwrap_or_default()
-    }
-    pub fn set_rows(&mut self, rows: BTreeMap<usize, Option<f32>>) {
+    /// The tracks have moved to other places, or are gone.
+    pub fn move_rows(&mut self, places: &[Option<usize>]) {
         if let Some(inside) = &mut self.inside {
-            inside.rows = rows;
+            let rows = std::mem::take(&mut inside.rows).into_iter();
+            let place = |(i, high)| Some((places.get(i).copied().flatten()?, high));
+            inside.rows = rows.filter_map(place).collect();
+        }
+    }
+    /// Something else is selected now, so the earlier selection stays away.
+    pub fn forget_span(&mut self) {
+        if let Some(inside) = &mut self.inside {
+            inside.span = None;
+        }
+    }
+    /// The transport took the insertion point along, which selects nothing.
+    pub fn carry_point(&mut self, from: &tools::Span, to: &tools::Span) {
+        if let Some((_, point)) = self.inside.as_mut().and_then(|i| i.span.as_mut())
+            && point == from
+        {
+            *point = to.clone();
         }
     }
 }
@@ -120,13 +134,17 @@ impl Studio {
         let Some(doc) = &self.doc else {
             return BTreeSet::new();
         };
+        // With all that a pair or a group selects along.
         let own = match (&self.span, self.selection) {
-            (Some(span), _) => span.tracks(),
-            (None, Some((track, _))) => track..=track,
-            _ => return BTreeSet::new(),
+            (Some(span), _) => board::reach(doc, span.tracks()),
+            (None, Some((track, _))) => match self.area() {
+                Ok(area) => area.clips.iter().map(|c| c.0).collect(),
+                Err(_) => BTreeSet::from([track]),
+            },
+            _ => self.paste_target.into_iter().collect(),
         };
-        own.filter(|&t| t < doc.tracks.len() && board::seen(doc, t))
-            .collect()
+        let known = own.into_iter().filter(|&t| t < doc.tracks.len());
+        known.filter(|&t| board::seen(doc, t)).collect()
     }
     fn set_height(&mut self, track: usize, high: Option<f32>) {
         match high {
@@ -161,7 +179,7 @@ impl Studio {
         }
         let mut inside = Inside {
             view: self.sight(),
-            grid: self.grid,
+            grid: choices.own_grid.then_some(self.grid),
             rows: BTreeMap::new(),
             span: None,
         };
@@ -187,18 +205,27 @@ impl Studio {
             }
         }
         self.reveal = rows.first().copied();
+        self.zooming.toggle.top = choices.high == High::Window;
         if choices.own_grid
-            && let Some(kept) = kept
+            && let Some(grid) = kept.and_then(|k| k.grid)
         {
-            self.grid = kept.grid;
+            self.grid = grid;
         }
         if choices.collapse
-            && let (Some(span), Some(range)) = (self.span.clone(), range)
+            && let Some(range) = range
         {
+            let drawn = self.span.clone().filter(|s| !s.range().is_empty());
+            let span = drawn.or_else(|| Some(self.area().ok()?.span()));
             let at = range.start;
-            let own = span.tracks();
-            self.span = Some(tools::Span::over(own, &(at..at)));
-            inside.span = Some((span, at));
+            // The cursor goes there too, unless the session plays.
+            if let Some(span) = span
+                && self
+                    .mark(tools::Span::over(span.tracks(), &(at..at)))
+                    .is_ok()
+                && let Some(point) = self.span.clone()
+            {
+                inside.span = Some((span, point));
+            }
         }
         self.zooming.toggle.inside = Some(inside);
     }
@@ -207,6 +234,9 @@ impl Studio {
     fn toggle_out(&mut self, keep: bool) {
         let now = self.sight();
         let Some(inside) = self.zooming.toggle.inside.take() else {
+            if !keep {
+                self.zooming.toggle.kept = None;
+            }
             return;
         };
         let high = inside.rows.keys().next();
@@ -214,10 +244,10 @@ impl Studio {
         self.zooming.toggle.kept = keep.then_some(Kept {
             visible: now.visible(),
             high,
-            grid: self.grid,
+            grid: inside.grid.map(|_| self.grid),
         });
-        if self.zooming.toggle.choices.own_grid {
-            self.grid = inside.grid;
+        if let Some(grid) = inside.grid {
+            self.grid = grid;
         }
         for (track, high) in inside.rows {
             self.set_height(track, high);
@@ -225,14 +255,12 @@ impl Studio {
         self.show_view(inside.view);
         self.reveal = self.selected_rows().first().copied();
         // Only if nothing else has been selected since.
-        if let Some((span, at)) = inside.span
+        if let Some((span, point)) = inside.span
             && self.selection.is_none()
-            && self
-                .span
-                .as_ref()
-                .is_some_and(|s| s.range() == (at..at) && s.tracks() == span.tracks())
+            && self.span.as_ref() == Some(&point)
+            && let Err(e) = self.mark(span)
         {
-            self.span = Some(span);
+            self.status = format!("Error · {e}");
         }
     }
     /// Stay in this view and forget the other one.
@@ -241,15 +269,23 @@ impl Studio {
     }
     /// Another session has its own view and keeps the usual grid.
     pub(super) fn forget_zoom(&mut self) {
-        if let Some(inside) = self.zooming.toggle.inside.take()
-            && self.zooming.toggle.choices.own_grid
-        {
-            self.grid = inside.grid;
+        if let Some(inside) = self.zooming.toggle.inside.take() {
+            self.grid = inside.grid.unwrap_or(self.grid);
+            // The same session, opened again, still has these tracks.
+            for (track, high) in inside.rows {
+                self.set_height(track, high);
+            }
         }
         self.zooming.reset();
     }
     /// The heights go along when another track is selected.
     pub(super) fn follow_zoom(&mut self) {
+        let span = self.span.as_ref().filter(|_| self.selection.is_none());
+        let point = self.zooming.toggle.inside.as_ref();
+        let point = point.and_then(|i| i.span.as_ref()).map(|s| &s.1);
+        if point.is_some() && point != span {
+            self.zooming.toggle.forget_span();
+        }
         let Toggle {
             choices, inside, ..
         } = &self.zooming.toggle;
@@ -280,7 +316,9 @@ impl Studio {
             next.insert(track, was);
             self.set_height(track, high);
         }
-        self.zooming.toggle.set_rows(next);
+        if let Some(inside) = &mut self.zooming.toggle.inside {
+            inside.rows = next;
+        }
         self.reveal = rows.first().copied();
     }
     pub(super) fn toggle_button(&mut self, ui: &mut egui::Ui, place: Rect) {
