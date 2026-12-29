@@ -438,8 +438,8 @@ pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
         let all = r.u32()? as usize;
         let start = group.body.end - r.rest().len();
         let bytes = r.take(all.checked_mul(2).ok_or_else(unknown)?)?;
-        let tracks = bytes.chunks_exact(2);
-        let tracks = tracks.map(|n| usize::from(u16::from_le_bytes([n[0], n[1]])));
+        let tracks = bytes.as_chunks().0.iter();
+        let tracks = tracks.map(|n| usize::from(u16::from_le_bytes(*n)));
         let tracks = tracks.collect::<Vec<_>>();
         if !tracks.is_sorted_by(|a, b| a < b) || tracks.last().is_some_and(|n| *n >= count) {
             return Err(unknown());
