@@ -4,6 +4,7 @@ use super::*;
 use midi::Score;
 use performance::{Dice, Notes};
 use song::{Meter, meters};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shape {
@@ -63,7 +64,7 @@ impl Quantize {
 }
 
 /// A session's bars, with the lines in them. Places are in parts of a tick that
-/// hold every line exactly.
+/// hold every line exactly, all on even ones.
 struct Ruler {
     meters: BTreeMap<u64, Meter>,
     ppq: u16,
@@ -87,15 +88,15 @@ impl Ruler {
         // A step is this many ticks, divided by `parts`.
         let long = 4 * ppq * more * i128::from(of);
         let parts = i128::from(lines.note) * less * i128::from(notes);
-        let fine = parts * 300 * 960;
+        let fine = parts * 600 * 960;
         Self {
             meters: meters(&song),
             ppq: song.ppq,
             tick: fine * 64,
             fine,
-            step: long * 64 * 300 * 960,
-            swing: long * 64 * 960 * i128::from(lines.swing),
-            offset: i128::from(lines.offset) * ppq * 64 * parts * 300,
+            step: long * 64 * 600 * 960,
+            swing: long * 64 * 2 * 960 * i128::from(lines.swing),
+            offset: i128::from(lines.offset) * ppq * 64 * parts * 600,
         }
     }
     /// The bar around a place, which a new meter can cut short. Ahead of the
@@ -196,51 +197,92 @@ impl Session {
         let ruler = Ruler::new(self, &to.lines);
         let mut dice = Dice(seed);
         self.perform_on(notes, |_, _, sheet, all| {
+            // The line, the place on the way to it and where chance puts that.
             let mut moved = |tick: u64| {
                 let line = ruler.aim_tick(tick, to)?;
                 let by = ruler.chance(to, &mut dice) as f64 / ruler.tick as f64;
-                Some(toward(tick, line, to.strength).saturating_add_signed(by.round() as i64))
+                let place = toward(tick, line, to.strength);
+                Some((line, place, place.saturating_add_signed(by.round() as i64)))
             };
+            let old = sheet.notes.iter().map(|n| (n.start, n.stop));
+            let old = old.collect::<Vec<_>>();
+            // Notes whose ends can give way to others.
+            let mut free = BTreeSet::new();
             for &n in all {
                 let note = &mut sheet.notes[n];
                 let long = note.stop - note.start;
                 let start = to.starts.then(|| moved(note.start)).flatten();
                 let stop = to.ends.then(|| moved(note.stop)).flatten();
                 let far = "a note would go past the end of time";
-                (note.start, note.stop) = match (start, stop) {
-                    (Some(start), None) if to.keep && !to.ends => {
-                        (start, start.checked_add(long).ok_or(far)?)
+                let (new, gives) = match (start, stop) {
+                    (Some((_, _, start)), None) if to.keep && !to.ends => {
+                        ((start, start.checked_add(long).ok_or(far)?), true)
                     }
-                    (None, Some(stop)) if to.keep && !to.starts => {
+                    (None, Some((_, _, stop))) if to.keep && !to.starts => {
                         let stop = stop.max(long);
-                        (stop - long, stop)
+                        ((stop - long, stop), true)
                     }
-                    // Both ends on one line would leave nothing to hear.
-                    (Some(start), Some(stop)) if stop <= start => {
-                        (start, start.checked_add(ruler.ticks()).ok_or(far)?)
+                    (Some(start), Some(stop)) => {
+                        let new = match stop.2 > start.2 {
+                            true => (start.2, stop.2),
+                            // Both ends on one line would leave nothing to hear.
+                            false if start.0 == stop.0 => {
+                                (start.2, start.2.checked_add(ruler.ticks()).ok_or(far)?)
+                            }
+                            // Chance does not turn a note around.
+                            false => (start.1, stop.1.max(start.1 + 1)),
+                        };
+                        (new, true)
                     }
-                    (Some(start), Some(stop)) => (start, stop),
                     // An end that is not meant to move does not make way.
-                    (Some(start), None) if start < note.stop => (start, note.stop),
-                    (None, Some(stop)) if stop > note.start => (note.start, stop),
-                    _ => (note.start, note.stop),
+                    (Some((_, _, start)), None) if start < note.stop => ((start, note.stop), false),
+                    (None, Some((_, _, stop))) if stop > note.start => ((note.start, stop), true),
+                    _ => ((note.start, note.stop), false),
                 };
-            }
-            // The first end of a key is that of its first note, so none can
-            // outlast the next one.
-            let mut order = (0..sheet.notes.len()).collect::<Vec<_>>();
-            order.sort_by_key(|&n| {
-                let note = &sheet.notes[n];
-                (note.key, note.start, note.stop)
-            });
-            for pair in order.windows(2).rev() {
-                let (key, stop) = (sheet.notes[pair[1]].key, sheet.notes[pair[1]].stop);
-                let note = &mut sheet.notes[pair[0]];
-                if note.key == key && all.contains(&pair[0]) {
-                    note.stop = note.stop.min(stop);
+                (note.start, note.stop) = new;
+                if gives {
+                    free.insert(n);
                 }
             }
-            Ok(())
+            // The first end of a key is that of its first note, so none can
+            // outlast a later one.
+            loop {
+                let mut order = (0..sheet.notes.len()).collect::<Vec<_>>();
+                order.sort_by_key(|&n| {
+                    let note = &sheet.notes[n];
+                    (note.key, note.start, note.stop)
+                });
+                // The first end of the notes behind, and whose it is.
+                let mut next: Option<((u8, u8), u64, usize)> = None;
+                let mut stops = vec![];
+                let mut back = BTreeSet::new();
+                for &n in order.iter().rev() {
+                    let note = &sheet.notes[n];
+                    let behind = next.filter(|x| x.0 == note.key && x.1 < note.stop);
+                    match behind {
+                        Some((_, stop, _)) if free.contains(&n) => stops.push((n, stop)),
+                        // One of the two keeps its place for this end to stay.
+                        Some((_, _, other)) => {
+                            let moved = |n: &usize| {
+                                let note = &sheet.notes[*n];
+                                (note.start, note.stop) != old[*n]
+                            };
+                            back.extend([n, other].into_iter().find(moved));
+                        }
+                        None => next = Some((note.key, note.stop, n)),
+                    }
+                }
+                if back.is_empty() {
+                    for (n, stop) in stops {
+                        sheet.notes[n].stop = stop;
+                    }
+                    return Ok(());
+                }
+                for n in back {
+                    (sheet.notes[n].start, sheet.notes[n].stop) = old[n];
+                    free.remove(&n);
+                }
+            }
         })
     }
     /// How far each clip goes to the lines of a grid, by its sync point if it
@@ -251,8 +293,9 @@ impl Session {
         let mut dice = Dice(seed);
         let clock = Score::compile(self)?.timing(self.sample_rate);
         let parts = ruler.tick.unsigned_abs();
-        let first = clock.place(0, parts)?;
-        self.moves_to(clips, |at| {
+        self.moves_to(clips, |at, ahead| {
+            // A line that leaves room for what is ahead of a sync point.
+            let first = clock.place(ahead, parts)?;
             let Some(line) = ruler.aim(clock.place(at, parts)?, first, to) else {
                 return Ok(at);
             };
@@ -261,7 +304,7 @@ impl Session {
             let beside = clock.frame_at(line + by, parts)?.unwrap_or(0);
             let new = i128::from(toward(at, frame, to.strength));
             let new = new + i128::from(beside) - i128::from(frame);
-            Ok(u64::try_from(new.max(0))?)
+            Ok(u64::try_from(new.max(ahead.into()))?)
         })
     }
     pub fn quantize_audio(&mut self, clips: &Clips, to: &Quantize, seed: u64) -> Result<()> {

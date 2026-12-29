@@ -844,8 +844,14 @@ impl Studio {
                 status.as_str().into()
             }
             Command::Notes(midi_ops::Change::Quantize(how)) => {
-                let audio = how.audio.then(|| self.work());
-                let audio = audio.transpose();
+                // The selection that comes out keeps to the clips of this one,
+                // whether they are meant or not.
+                let area = self.work();
+                let beside = area
+                    .as_ref()
+                    .ok()
+                    .map(|a| (a.tracks.clone(), a.clips.clone()));
+                let audio = how.audio.then_some(area).transpose();
                 // Either may be missing from a selection that has the other.
                 let notes = how.notes().then(|| self.picked_notes()).transpose();
                 let (notes, audio) = match (notes, audio) {
@@ -878,8 +884,8 @@ impl Studio {
                 if let Some(notes) = &notes {
                     let now = doc.quantize_notes(notes, &how.to, how.seed)?;
                     said.push(count(now.len(), "note"));
-                    let audio = audio.as_ref().map(|a| (&a.tracks, &a.clips));
-                    range = Some(self.around(doc, &now, audio)?);
+                    let beside = beside.as_ref().map(|(tracks, clips)| (tracks, clips));
+                    range = Some(self.around(doc, &now, beside)?);
                 }
                 let mut done = Done::from(format!("Quantized {}", said.join(" and ")).as_str());
                 done.range = range;

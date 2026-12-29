@@ -728,7 +728,7 @@ impl Studio {
         for at in starts {
             (from, to) = (from.min(at), to.max(at + 1));
         }
-        if let Some((_, clips)) = audio {
+        if let Some((_, clips)) = audio.filter(|a| !a.1.is_empty()) {
             let own = doc.clip_range(clips)?;
             (from, to) = (from.min(own.start), to.max(own.end));
         }
