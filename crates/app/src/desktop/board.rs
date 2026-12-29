@@ -16,8 +16,10 @@ pub(super) struct Board {
     /// The selection from before a dialog, for when nothing comes of it.
     pub before: Option<Choice>,
     pub kept: groups::Kept,
-    /// Letters switch groups.
-    pub keys: bool,
+    /// What takes the letters.
+    pub focus: focus::Focus,
+    /// The start of a clip's name as typed, and when that was.
+    pub typed: (String, f64),
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
