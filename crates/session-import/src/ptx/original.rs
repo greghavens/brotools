@@ -19,11 +19,18 @@ pub struct Rewritten {
     pub bytes: Vec<u8>,
     /// Edits the document could not take, one per line.
     pub missing: Vec<String>,
+    /// A fault that the file has and keeps.
+    pub wrong: Option<&'static str>,
+    /// A fault of the file on disk that these bytes do not have.
+    pub repaired: Option<&'static str>,
     /// What opening the document shows.
     pub reopened: Session,
     /// The same with the sides of stereo tracks apart, as the document has them.
     pub(super) parted: Session,
 }
+pub(super) const WRONG: &str = "Mixer strips: track numbers are wrong and were not repaired. \
+    The brotools-backup-….ptx from before the first moved or deleted track has the right ones";
+pub(super) const REPAIRED: &str = "Mixer strips: wrong track numbers were repaired";
 /// The recordings that a save to another folder takes along.
 #[derive(Default)]
 pub struct Copies {
