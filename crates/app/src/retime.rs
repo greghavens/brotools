@@ -27,9 +27,10 @@ impl Warp {
     pub fn begun(&self) -> i64 {
         (self.origin / self.step).round() as i64
     }
-    /// The first captured frame read for the frame at `lead`.
-    pub fn first(&self) -> i64 {
-        self.origin.floor() as i64 - (TAPS / 2 - 1) as i64
+    /// The first captured frame read for the one `ahead` after `lead`.
+    pub fn first(&self, ahead: u64) -> i64 {
+        let at = self.origin + ahead as f64 * self.step;
+        at.floor() as i64 - (TAPS / 2 - 1) as i64
     }
     /// Captured frames read for `span` frames after `lead`.
     pub fn needed(&self, span: u64) -> u64 {
