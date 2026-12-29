@@ -322,6 +322,24 @@ fn the_print_stays_selected_among_clips_of_one_start() {
     }
 }
 #[test]
+fn the_print_stays_selected_among_clips_that_are_all_alike() {
+    let mut rig = Rig::new("trim");
+    let doc = rig.studio.doc.as_mut().unwrap();
+    let clips = &mut doc.tracks[0].clips;
+    clips.truncate(1);
+    clips.push(clips[0].clone());
+    rig.studio.selection = Some((0, 1));
+    for n in 1..=2 {
+        rig.render();
+        let (_, at) = rig.studio.selection.unwrap();
+        let clips = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        let media = clips[at].media.to_string_lossy();
+        assert!(media.contains("BroTrim"), "render {n}: {media}");
+        assert_eq!(clips[1 - at].media.file_name().unwrap(), "Voice.wav");
+    }
+}
+#[test]
 fn bypass_brings_back_the_sound_ahead_of_a_reversed_print() {
     let mut rig = Rig::new("verb");
     rig.studio.selection = Some((0, 0));
