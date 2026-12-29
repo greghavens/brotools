@@ -19,7 +19,7 @@ fn listed(strips: &[Strip]) -> Vec<Vec<u8>> {
         short.extend([n, 0, 0]);
         let row = [entry(&[0, 0], 6), u32::from(n).to_le_bytes().to_vec()].concat();
         rows.extend(block(0x251a, 1, &row));
-        every.extend(block(0x210b, 1, &entry(&[2], 4)));
+        every.extend(block(0x210b, 1, &entry(&[0, 0, 0, 2], 4)));
     }
     let count = (strips.len() as u32).to_le_bytes();
     all[2] = block(0x2519, 1, &[&short[..], &rows, &count, &rows].concat());
