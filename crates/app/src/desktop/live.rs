@@ -748,6 +748,7 @@ impl Studio {
             // The loop may reach past the last clip.
             rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
         }
+        self.quiet_auditions();
         self.end_playback("Stopped");
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
