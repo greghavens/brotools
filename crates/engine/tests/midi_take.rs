@@ -795,26 +795,39 @@ fn a_gap_can_need_many_events() {
     }
 }
 #[test]
-fn a_pedal_that_waits_for_a_note_holds_up_no_other() {
-    // Ticks of 1000 frames. The pedal comes back at the end of the first note,
-    // and what is struck meanwhile keeps its place and rings on by it.
+fn a_channel_waits_with_its_pedal() {
+    // Ticks of 1000 frames. The pedal comes back at the end of the first note.
+    // What is let go or struck meanwhile rings on by it, and what another
+    // channel plays keeps its place.
     let mut doc = session(48_000, 24, &[]);
     let played = [
         (1000, [0xb0, 64, 127]),
+        (2000, [0x90, 64, 9]),
         (5000, [0x90, 60, 9]),
         (5010, [0x80, 60, 0]),
         (5020, [0xb0, 64, 0]),
         (5030, [0xb0, 64, 127]),
+        (5040, [0x80, 64, 0]),
         (5040, [0x90, 62, 9]),
         (5050, [0x80, 62, 0]),
+        (5060, [0x91, 70, 9]),
+        (5070, [0xb1, 7, 9]),
+        (7000, [0x81, 70, 0]),
         (9000, [0xb0, 64, 0]),
     ];
     let done = doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace);
-    assert_eq!(done.unwrap().notes, 2);
+    assert_eq!(done.unwrap().notes, 4);
     let score = Score::compile(&doc).unwrap();
     let all = score.notes[0].iter().map(|n| (n.key, n.start, n.stop));
-    let all = all.collect::<Vec<_>>();
-    assert_eq!(all, [(60, 5000, 6000), (62, 5000, 9000)]);
+    let mut all = all.collect::<Vec<_>>();
+    all.sort();
+    let want = [
+        (60, 5000, 6000),
+        (62, 6000, 9000),
+        (64, 2000, 9000),
+        (70, 5000, 7000),
+    ];
+    assert_eq!(all, want);
 }
 #[test]
 fn a_take_can_leave_any_gap() {
