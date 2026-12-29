@@ -590,7 +590,13 @@ impl Studio {
         for &i in &held {
             let track = &mut doc.tracks[i];
             match old.and_then(|d| d.tracks.get(i)) {
-                Some(old) => (track.mute, track.pan) = (old.mute, old.pan),
+                Some(old) => {
+                    track.mute = old.mute;
+                    // Only another kind of pan does not fit. A move does.
+                    if track.pan.is_some() != old.pan.is_some() {
+                        track.pan = old.pan;
+                    }
+                }
                 None => track.mute = true,
             }
         }
