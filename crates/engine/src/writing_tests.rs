@@ -311,8 +311,12 @@ fn a_fader_and_its_points_can_be_louder_than_either() -> Result<()> {
     doc.set_automation(0, AutomationMode::Off, 0)?;
     doc.check_strips()?;
     let heard = doc.heard()?;
-    let now = &heard.tracks[0];
-    assert_eq!((now.gain, now.routing.sends[0].gain), (6., 16.));
+    let (now, send) = (&heard.tracks[0], &heard.tracks[0].routing.sends[0]);
+    // A send control goes up to 4, and a point makes up for the rest.
+    assert_eq!(
+        (now.gain, send.gain, send.gain_points[0].gain),
+        (6., 4., 4.)
+    );
     Ok(())
 }
 #[test]
@@ -406,14 +410,9 @@ fn hand_on(player: &mut crate::Player, doc: &Session) -> Result<()> {
         assert!(player.mixer().set(i, track));
     }
     let curves = heard.tracks.iter().map(|t| t.gain_points.clone());
-    assert!(player.ready());
     player.look();
     player.accept();
-    assert!(
-        player
-            .turn_over(crate::Curves::new(curves.collect()))
-            .is_none()
-    );
+    assert!(player.turn_over(&mut crate::Curves::new(curves.collect())));
     Ok(())
 }
 #[test]
@@ -443,13 +442,12 @@ fn a_fader_changes_over_from_one_curve_to_another_without_a_jump() -> Result<()>
         let mut player = doc.metered(&path, &mut MediaPool::default())?;
         assert_eq!(player.latency() > 0, late > 0);
         player.lead();
+        player.expect_curves()?;
         player.play();
         let mut last = None;
-        let mut spent = 0;
         let mut block = |player: &mut crate::Player, want: Option<f32>, n: usize| {
             let mut out = vec![[0.; 2]; n];
             player.render(&mut out);
-            spent += usize::from(player.spent().is_some());
             let before = last;
             for x in out.iter().skip(if last.is_none() { 1_000 } else { 0 }) {
                 let step = (x[1] - last.unwrap_or(x[1])).abs();
@@ -486,8 +484,107 @@ fn a_fader_changes_over_from_one_curve_to_another_without_a_jump() -> Result<()>
         hand_on(&mut player, &doc)?;
         block(&mut player, Some(0.), 2_048);
         doc.tracks[0].mute = false;
-        assert_eq!(spent, 3);
     }
+    Ok(())
+}
+#[test]
+fn no_strip_waits_for_the_fade_of_another() -> Result<()> {
+    let (_dir, path, mut doc) = steady(3);
+    // The first one looks ahead, the others do not.
+    let mut limiter = crate::plugins::Insert::new("limiter");
+    limiter.bypass = true;
+    doc.tracks[0].inserts = vec![limiter];
+    let mut bus = Track::auxiliary("Late".into());
+    bus.gain = 0.;
+    doc.tracks.push(bus);
+    for i in 1..3 {
+        doc.tracks[i].routing.output = Some("Late".into());
+        doc.tracks[i].gain_points = vec![point(0, 0.5)].into();
+    }
+    doc.tracks[0].gain_points = vec![point(0, 0.5)].into();
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    let late = player.latency();
+    assert!(late > 0);
+    player.lead();
+    player.expect_curves()?;
+    player.play();
+    let mut out = vec![[0.; 2]; 4_096];
+    player.render(&mut out);
+    let curves = |levels: [f32; 3]| {
+        let line = |level| vec![point(0, level)].into();
+        let mut all = levels.map(line).to_vec();
+        all.push(vec![].into());
+        crate::Curves::new(all)
+    };
+    assert!(player.turn_over(&mut curves([0.2, 0.2, 0.2])));
+    // Longer than the fade alone, but not until the late one is through.
+    player.render(&mut out[..240]);
+    let mut next = curves([0.8, 0.8, 0.8]);
+    doc.tracks[0].gain = 0.5;
+    doc.tracks[1].gain = 0.5;
+    for i in 0..2 {
+        assert!(player.mixer().set(i, &doc.tracks[i]));
+    }
+    player.look();
+    assert!(!player.turn_over(&mut next));
+    assert_eq!(next.own.waits, [true, false, false, false]);
+    player.accept_with(Some(&next));
+    let seen = player.seen.as_ref().unwrap();
+    // The fader of the one that waits does too.
+    assert_eq!([0, 1].map(|i| seen.now[i][1][1]), [1., 0.5]);
+    player.render(&mut out[..late + 240]);
+    assert!(player.turn_over(&mut next));
+    player.accept_with(Some(&next));
+    let seen = player.seen.as_ref().unwrap();
+    assert_eq!(seen.now[0][1][1], 0.5);
+    Ok(())
+}
+#[test]
+fn room_for_curves_counts_as_delay() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    doc.tracks[0].inserts = vec![crate::plugins::Insert::new("limiter")];
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    let before = player.graph.as_ref().unwrap().storage;
+    player.expect_curves()?;
+    let graph = player.graph.as_mut().unwrap();
+    let more = (graph.late[0] * size_of::<crate::Frame>()) as f64;
+    assert!(more > 0. && graph.storage == before + more);
+    // Nothing is made twice, and too much is refused.
+    graph.expect_curves()?;
+    assert_eq!(graph.storage, before + more);
+    graph.storage = 2e9 + 1.;
+    assert!(graph.expect_curves().is_err());
+    Ok(())
+}
+#[test]
+fn a_loud_send_plays_saves_and_loads_while_off() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    doc.tracks[0].gain = 0.;
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Verb".into(),
+        gain: 4.,
+        pre_fader: true,
+        gain_points: vec![point(0, 4.)].into(),
+        ..Default::default()
+    }];
+    doc.tracks.push(Track::auxiliary("Verb".into()));
+    let play = |doc: &Session| -> Result<f32> {
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        player.play();
+        let mut out = vec![[0.; 2]; 1_024];
+        player.render(&mut out);
+        Ok(out[1_023][0])
+    };
+    let on = play(&doc)?;
+    assert!((on - 16.).abs() < 1e-3, "{on}");
+    doc.set_automation(0, AutomationMode::Off, 100)?;
+    assert!((play(&doc)? - 16.).abs() < 1e-3);
+    doc.save_new(&path)?;
+    let mut doc = Session::load(&path)?;
+    assert!((play(&doc)? - 16.).abs() < 1e-3);
+    doc.set_automation(0, AutomationMode::Read, 100)?;
+    assert_eq!(doc.tracks[0].routing.sends[0].gain, 4.);
+    assert!((play(&doc)? - 16.).abs() < 1e-3);
     Ok(())
 }
 #[test]
@@ -508,6 +605,7 @@ fn new_curves_reach_the_sends_and_loops() -> Result<()> {
         let mut player = doc.metered(&path, &mut MediaPool::default())?;
         player.set_loop(Some(100..100 + frames))?;
         player.lead();
+        player.expect_curves()?;
         player.play();
         let mut out = vec![[0.; 2]; 512];
         player.render(&mut out);
