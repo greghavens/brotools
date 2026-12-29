@@ -387,7 +387,7 @@ fn keys_beside_the_mixer_need_no_midi_editor() -> Result<()> {
     w.studio.editors.edit.choose(&doc, first.clone());
     w.frame(vec![]);
     w.studio.view = mix::View::Mix;
-    let mut key = |w: &mut Window, key| {
+    let key = |w: &mut Window, key| {
         let ctx = w.ctx.clone();
         let event = egui::Event::Key {
             key,
