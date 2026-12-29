@@ -42,6 +42,8 @@ struct Walk {
     cursor: u64,
     /// Beginnings of the notes that were entered and have been there since.
     own: BTreeSet<Begin>,
+    /// The least length of the session that rests gave it, and the one before.
+    least: Option<(u64, Option<u64>)>,
 }
 /// Tick, channel, key and velocity.
 type Begin = (u64, u8, u8, u8);
@@ -66,8 +68,6 @@ pub(super) struct StepInput {
     walk: Option<Walk>,
     /// What came since the last frame.
     played: Vec<Message>,
-    /// Where the music ends while rests make the timeline longer.
-    pub music: Option<u64>,
     /// The page took part in this frame. Behind a dialog it does not.
     seen: bool,
 }
@@ -87,7 +87,6 @@ impl Default for StepInput {
             learning: None,
             walk: None,
             played: vec![],
-            music: None,
             seen: false,
         }
     }
@@ -330,18 +329,6 @@ impl Studio {
         let press = self.editing.steps.rows(ui, &tracks)?;
         PRESSES.iter().position(|p| *p == press)
     }
-    /// The end of what can be played, without rests that were only entered.
-    pub(super) fn music_end(&self) -> u64 {
-        self.editing.steps.music.unwrap_or(self.end)
-    }
-    /// Forget all about editing the session so far, and with the steps the
-    /// rests that only they put at its end.
-    pub(super) fn start_anew(&mut self) {
-        self.end = self.music_end();
-        self.cursor = self.cursor.min(self.end);
-        self.cycle.resize(self.end);
-        self.editing = Default::default();
-    }
     /// Enters what came from the keyboards, the buttons and the keypad. The
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
@@ -442,6 +429,7 @@ impl Studio {
                 at: at.unwrap_or_default(),
                 cursor: self.cursor,
                 own: BTreeSet::new(),
+                least: None,
             });
         }
         Ok(())
@@ -459,8 +447,16 @@ impl Studio {
         let before = walk.steps.place()?;
         let change = go(&mut walk.steps, &step)?;
         let after = walk.steps.place()?;
-        if let Some(change) = change
-            && let Err(e) = self.step_write(change)
+        let frame = match after == before {
+            true => self.cursor,
+            false => self.score.frame_at_tick(after)?,
+        };
+        // A paused player would put the cursor back.
+        if after != before && self.playback.is_some() {
+            self.end_playback("Stopped");
+        }
+        if (change.is_some() || after != before)
+            && let Err(e) = self.step_write(change, frame)
         {
             if let Some(walk) = &mut self.editing.steps.walk {
                 walk.steps.cancel();
@@ -469,16 +465,6 @@ impl Studio {
             return Err(e);
         }
         if after != before {
-            let frame = self.score.frame_at_tick(after)?;
-            // A paused player knows nothing of the new end.
-            if self.playback.is_some() {
-                self.end_playback("Stopped");
-            }
-            // A rest at the end is part of the timeline while steps go on.
-            if frame > self.end {
-                self.editing.steps.music.get_or_insert(self.end);
-                self.end = frame;
-            }
             self.action(Action::Seek(frame));
             if let Some(walk) = &mut self.editing.steps.walk {
                 walk.cursor = self.cursor;
@@ -486,17 +472,20 @@ impl Studio {
         }
         Ok(())
     }
-    fn step_write(&mut self, change: Change) -> Result<()> {
+    /// Writes or removes notes and makes the session last up to the cursor, so
+    /// that a rest at the end is part of it.
+    fn step_write(&mut self, change: Option<Change>, until: u64) -> Result<()> {
         let walk = self.editing.steps.walk.as_ref().ok_or("no step")?;
         let (track, own) = (walk.at, &walk.own);
         let mut begun = vec![];
         let edits = match change {
-            Change::Write(notes) => {
+            None => vec![],
+            Some(Change::Write(notes)) => {
                 begun.extend(notes.iter().map(begin));
                 let new = notes.iter().map(|n| (track, (None, Some(edit(n)))));
                 new.collect()
             }
-            Change::Remove(notes) => {
+            Some(Change::Remove(notes)) => {
                 let doc = self.doc.as_ref().ok_or("open a session")?;
                 let all = self.score.notes.get(track).ok_or("unknown track")?;
                 let find = |n: &Entered| {
@@ -510,7 +499,21 @@ impl Studio {
                 ours.filter_map(find).collect()
             }
         };
-        self.edit_midi(|doc| midi_edit::write(doc, edits))?;
+        let now = self.doc.as_ref().and_then(|d| d.minimum_frames);
+        // What earlier steps added goes, unless this one needs it.
+        let own = walk.least.filter(|l| now == Some(l.0));
+        let before = own.map_or(now, |l| l.1);
+        self.edit_midi(|doc| {
+            let written = match edits.is_empty() {
+                true => BTreeSet::new(),
+                false => midi_edit::write(doc, edits)?,
+            };
+            doc.minimum_frames = before;
+            if doc.end()? < until {
+                doc.minimum_frames = Some(until);
+            }
+            Ok(written)
+        })?;
         // One that begins like another cannot be told from it later.
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let events = doc.tracks.get(track).and_then(|t| t.midi.as_ref());
@@ -521,8 +524,10 @@ impl Studio {
             };
             events.iter().filter(same).count() == 1
         });
+        let now = doc.minimum_frames;
         if let Some(walk) = &mut self.editing.steps.walk {
             walk.own.extend(begun);
+            walk.least = now.filter(|_| now != before).map(|n| (n, before));
         }
         Ok(())
     }
