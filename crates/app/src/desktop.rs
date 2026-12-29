@@ -737,10 +737,22 @@ impl Studio {
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
         if !same {
-            // Lights and heights belong to tracks that may have moved.
+            // Lights belong to tracks that may have moved.
             self.meters.clear();
-            self.heights.clear();
-            self.zooming.toggle.forget_rows();
+        }
+        // Heights go along with their tracks.
+        match self.doc.as_ref().filter(|_| self.path == path) {
+            Some(old) => {
+                let places = solo::Solo::places(old, &doc);
+                let place = |(i, high)| Some((places.get(i).copied().flatten()?, high));
+                let heights = std::mem::take(&mut self.heights).into_iter();
+                self.heights = heights.filter_map(place).collect();
+                self.zooming.toggle.move_rows(&places);
+            }
+            None => {
+                self.heights.clear();
+                self.zooming.toggle.forget_rows();
+            }
         }
         let kept = |d: &Session| edits::same_tracks(d, &doc);
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
@@ -2261,7 +2273,8 @@ impl Studio {
                 if self.reveal == Some(i) {
                     self.reveal = None;
                     // One that fills the window shows nothing of the others.
-                    let full = high >= self.zooming.deep - 1.;
+                    let top = std::mem::take(&mut self.zooming.toggle.top);
+                    let full = top || high >= self.zooming.deep - 1.;
                     ui.scroll_to_rect(row, full.then_some(egui::Align::Min));
                 }
                 if !ui.is_rect_visible(row) {
