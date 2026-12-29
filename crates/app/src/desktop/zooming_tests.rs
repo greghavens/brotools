@@ -382,6 +382,47 @@ fn playback_scrolls_on_after_escape() -> Result<()> {
     Ok(())
 }
 #[test]
+fn escape_finds_the_place_again_at_the_closest_zoom() -> Result<()> {
+    for playing in [false, true] {
+        let mut w = Window::new()?;
+        w.studio.end = 60 * 48_000;
+        w.studio.look(Look::Closer(f32::MAX));
+        let visible = w.studio.sight().visible;
+        w.studio.cursor = 40 * 48_000;
+        w.studio.show_from(480_000., visible);
+        let was = w.studio.sight();
+        w.studio.scrolling.mode = scrolling::Mode::Continuous;
+        w.studio.scrolling.watch(playing);
+        let (from, far) = (pos2(89., 29.), pos2(150., 29.));
+        let escape = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [
+            Event::PointerMoved(from),
+            button(from, true, Modifiers::NONE),
+            Event::PointerMoved(from.lerp(far, 0.5)),
+            Event::PointerMoved(far),
+            escape,
+        ] {
+            part(&mut w, vec![event]);
+            follow(&mut w.studio);
+        }
+        assert!(!w.studio.scrolling.holds());
+        // Playback has the cursor in the middle.
+        let first = match playing {
+            true => w.studio.cursor as f64 - visible / 2.,
+            false => was.first,
+        };
+        let view = w.studio.sight();
+        assert!((view.first - first).abs() < 1., "{view:?} {first}");
+    }
+    Ok(())
+}
+#[test]
 fn zooming_out_does_not_lower_the_limit() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.end = 172_800_000;
