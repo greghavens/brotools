@@ -71,23 +71,28 @@ pub(super) fn meter_fields(ui: &mut egui::Ui, meter: &mut Meter, n: usize) {
             });
     });
 }
+/// Bars, beats and ticks as they were typed. The rest stands for what is left
+/// out.
+pub(super) fn parts(text: &str, rest: [u64; 3]) -> Result<[u64; 3]> {
+    let error = "type bar|beat|tick";
+    let parts = text.split('|').map(|p| p.trim().parse::<u64>());
+    let mut parts = parts
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| error)?;
+    if parts.len() < 3 {
+        parts.extend(&rest[parts.len()..]);
+    }
+    Ok(parts.try_into().map_err(|_| error)?)
+}
+pub(super) fn place(text: &str) -> Result<Place> {
+    let [bar, beat, tick] = parts(text, [1, 1, 0])?;
+    let (beat, tick) = (u32::try_from(beat)?, u32::try_from(tick)?);
+    Ok(Place { bar, beat, tick })
+}
 impl End {
     fn read(&self) -> Result<Beat> {
-        let error = "type the location as bar|beat|tick";
-        let parts = self.place.split('|').map(|p| p.trim().parse::<u64>());
-        let mut parts = parts.collect::<std::result::Result<Vec<_>, _>>();
-        let parts = parts.as_mut().map_err(|_| error)?;
-        if parts.len() < 3 {
-            // What is left out is the start of it.
-            let rest = [1, 1, 0];
-            parts.extend(&rest[parts.len()..]);
-        }
-        let &mut [bar, beat, tick] = parts.as_mut_slice() else {
-            return Err(error.into());
-        };
-        let (beat, tick) = (u32::try_from(beat)?, u32::try_from(tick)?);
         Ok(Beat {
-            place: Place { bar, beat, tick },
+            place: place(&self.place)?,
             meter: self.meter,
         })
     }
