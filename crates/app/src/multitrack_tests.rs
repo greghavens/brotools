@@ -1034,6 +1034,17 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
         let now = Duration::from_secs_f64(from / 48000.);
         renderer.render(&mut out, [2, 0], time, epoch + now);
         thread::sleep(Duration::from_micros(200));
+        // In real time the writer keeps the queue near empty, and sets the end
+        // long before capture gets there. It may have hardly run yet here.
+        let since = Instant::now();
+        let room = capture.queue.buffer().capacity() / 2;
+        let ending = passes.is_some() && n >= 1010;
+        while capture.queue.slots() < room
+            || ending && take.shared.limit.load(Acquire) == take.shared.ceiling
+        {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(1));
+        }
     }
     assert_eq!(take.reached_out(), passes.is_some());
     let takes = takes(take.finish());
