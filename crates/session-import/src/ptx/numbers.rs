@@ -8,9 +8,9 @@
 //! and keeps the tracks where they are.
 //!
 //! For some hours Bro Tools moved and deleted tracks without writing these numbers.
-//! A save puts them right again in a file like that. It cannot if a track went and
-//! left another playlist of its own behind, and then it says so. Numbers that differ
-//! in any other way are not from that, and stay as they are without a word.
+//! A save can put them right again in a file like that, if the user wants it. It
+//! cannot if a track went and left another playlist of its own behind. Numbers that
+//! differ in any other way are not from that, and nothing is said about them.
 use super::{
     container::{Block, Container, Cursor, unmask},
     desk,
@@ -367,11 +367,15 @@ impl Numbers {
 pub(super) enum State {
     /// Right, or not like anything known here.
     Fine,
-    /// Wrong in the way that Bro Tools once left them. This is the document with
-    /// the right ones.
+    /// Like Bro Tools once left them, as far as anyone can tell. This is the
+    /// document with numbers that follow the strips.
     Mended(Vec<u8>),
     /// Wrong in the same way, but the right ones cannot be told.
     Wrong,
+}
+/// Whether all numbers are known and right.
+pub(super) fn right(raw: &[u8], doc: &Document) -> bool {
+    Container::parse(raw).is_ok_and(|c| Numbers::read(&c, doc).is_ok())
 }
 pub(super) fn state(raw: &[u8], doc: &Document) -> State {
     let Ok(c) = Container::parse(raw) else {
