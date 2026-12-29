@@ -64,39 +64,21 @@ impl Value {
                 let long = code.rate.sample_of(many * 1000, hz);
                 move_by((u64::from(n) * long + many * 50_000) / (many * 100_000))
             }
-            Self::Note(..) | Self::Bars(_) => {
-                let tick = bars.tick(at);
-                let to = match self {
-                    Self::Bars(n) => bars.bars_from(tick, n.into(), later)?,
-                    _ => {
-                        let by = self.ticks(bars.ppq())?;
-                        match later {
-                            true => tick.checked_add(by)?,
-                            false => tick.checked_sub(by)?,
-                        }
-                    }
+            Self::Bars(n) => {
+                let away = bars.bars_away(at, n.into(), later);
+                bars.along(at, away, later)
+            }
+            Self::Note(part, feel) => {
+                let times = match feel {
+                    Feel::Straight => 1.,
+                    Feel::Dotted => 1.5,
+                    Feel::Triplet => 2. / 3.,
                 };
-                let (from, to) = (bars.frame(tick), bars.frame(to));
-                match later {
-                    true => at.checked_add(to.checked_sub(from)?),
-                    false => at.checked_sub(from.checked_sub(to)?),
-                }
+                bars.along(at, 4. * times / f64::from(part), later)
             }
         }
     }
-    fn ticks(self, ppq: u64) -> Option<u64> {
-        let Self::Note(part, feel) = self else {
-            return None;
-        };
-        let (times, over) = match feel {
-            Feel::Straight => (1, 1),
-            Feel::Dotted => (3, 2),
-            Feel::Triplet => (2, 3),
-        };
-        let over = u64::from(part) * over;
-        Some(((ppq * 4 * times + over / 2) / over).max(1))
-    }
-    /// The next larger one of its scale. The largest stays.
+    /// The next larger one in the menu of its scale. The largest stays.
     pub fn larger(self, code: Timecode) -> Self {
         let all = values(self.units(), code, self.feel());
         let bigger = |v: &&Self| v.size() > self.size();
@@ -183,6 +165,9 @@ impl Nudge {
     }
 }
 
+/// Clips and what they were.
+pub(super) type Held = Vec<((usize, usize), brotools_engine::Clip)>;
+
 /// What a key nudges.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum What {
@@ -255,21 +240,58 @@ impl Studio {
         if self.doc.is_none() {
             return;
         }
-        let trims = match what {
+        let command = match what {
             What::Clips => {
                 let clips = self.area().is_ok_and(|a| !a.clips.is_empty());
                 clips.then_some(Command::Nudge(by, later))
             }
-            What::TrimStart => Some(Command::NudgeEnd(true, by, later)),
-            What::TrimEnd => Some(Command::NudgeEnd(false, by, later)),
+            What::TrimStart | What::TrimEnd => {
+                let start = what == What::TrimStart;
+                Some(Command::NudgeEnd(self.trimmed(), start, by, later))
+            }
             _ => None,
         };
-        if let Some(command) = trims {
-            return self.action(command.into());
+        let Some(command) = command else {
+            if let Err(e) = self.nudge_range(what, later, by) {
+                self.status = format!("Error · {e}");
+            }
+            return;
+        };
+        let playing = self.tape.live.is_none() && !self.paused;
+        let playing = playing && self.playback.is_some();
+        if let Some(p) = &self.playback {
+            self.cursor = p.ctrl.cursor();
         }
-        if let Err(e) = self.nudge_range(what, later, by) {
-            self.status = format!("Error · {e}");
+        let steps = self.history.done();
+        self.action(command.clone().into());
+        if self.history.done() == steps {
+            return;
         }
+        if let Command::NudgeEnd(clips, ..) = command {
+            self.editing.trims = self.span.clone().zip(self.held(clips));
+        }
+        // The change stopped it, so it goes on from there.
+        if playing && self.playback.is_none() {
+            self.action(Action::Play);
+        }
+    }
+    /// These clips as they are, or the ones that are wholly selected.
+    fn held(&self, clips: Option<Clips>) -> Option<Held> {
+        let clips = clips.or_else(|| Some(self.area().ok()?.clips))?;
+        let doc = self.doc.as_ref()?;
+        let own = |(t, c): (usize, usize)| Some(((t, c), doc.tracks.get(t)?.clips.get(c)?.clone()));
+        clips.into_iter().map(own).collect()
+    }
+    /// The clips of the last trim, while they and the selection are as it left
+    /// them. The longer range could take in others by now.
+    fn trimmed(&self) -> Option<Clips> {
+        let (span, clips) = self.editing.trims.as_ref()?;
+        let doc = self.doc.as_ref()?;
+        let same = |((t, c), was): &((usize, usize), brotools_engine::Clip)| {
+            doc.tracks.get(*t).and_then(|t| t.clips.get(*c)) == Some(was)
+        };
+        let still = self.span.as_ref() == Some(span) && clips.iter().all(same);
+        still.then(|| clips.iter().map(|c| c.0).collect())
     }
     /// Move the selection or one end of it, or the insertion point.
     fn nudge_range(&mut self, what: What, later: bool, by: Value) -> Result<()> {
@@ -312,23 +334,43 @@ impl Studio {
         (start, by, later): (bool, Value, bool),
     ) -> Result<()> {
         let rate = doc.sample_rate;
+        let (zone, edge): (_, fn(&brotools_engine::Clip) -> u64) = match start {
+            true => (tools::Zone::TrimStart, |c| c.start),
+            false => (tools::Zone::TrimEnd, |c| c.start + c.frames),
+        };
+        let mut made = Vec::new();
         for &(t, c) in clips {
-            clip_members(doc, t, c)?;
+            let sides = clip_members(doc, t, c)?;
             if doc.tracks[t].frozen.is_some() {
                 let name = &doc.tracks[t].name;
                 return Err(format!("{name} is frozen. Unfreeze it to edit it.").into());
             }
-            let old = &doc.tracks[t].clips[c];
-            let (zone, at) = match start {
-                true => (tools::Zone::TrimStart, old.start),
-                false => (tools::Zone::TrimEnd, old.start + old.frames),
+            // Both sides of a pair change together, with the first.
+            if sides.iter().any(|&n| n < t && clips.contains(&(n, c))) {
+                continue;
+            }
+            let from = edge(&doc.tracks[t].clips[c]);
+            let to = from.checked_add_signed(self.nudge_by(doc, from, by, later)?);
+            let drag = |to| {
+                let one = |&n: &usize| {
+                    let old = &doc.tracks[n].clips[c];
+                    let media = pool.length(&self.path, rate, old);
+                    let media = media.unwrap_or(old.offset + old.frames);
+                    tools::drag_edge(old, zone, to, Some(media))
+                };
+                sides.iter().map(one).collect::<Result<Vec<_>>>()
             };
-            let to = at.checked_add_signed(self.nudge_by(doc, at, by, later)?);
-            let media = pool.length(&self.path, rate, old);
-            let media = media.unwrap_or(old.offset + old.frames);
-            let new = tools::drag_edge(old, zone, to.unwrap_or(0), Some(media))?;
+            // As far as both recordings reach.
+            let to = to.unwrap_or(0);
+            let ends = drag(to)?;
+            let least = ends.iter().map(edge).min_by_key(|e| e.abs_diff(from));
+            let new = drag(least.unwrap_or(to))?;
+            made.extend(sides.iter().map(|&n| (n, c)).zip(new));
+        }
+        for ((t, c), new) in made {
+            let old = &mut doc.tracks[t].clips[c];
             edits::may_change(old, &new, self.allowed())?;
-            doc.tracks[t].clips[c] = new;
+            *old = new;
         }
         Ok(())
     }
