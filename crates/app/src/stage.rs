@@ -237,12 +237,16 @@ pub struct Stage {
     now: Option<Box<Renderer>>,
     /// Fades while the next one starts.
     leaving: Option<Box<Renderer>>,
+    /// Starts once its faders were read together with all others.
+    coming: Option<Box<Renderer>>,
     inputs: Slot<MonitorOut>,
     heard: Option<MonitorOut>,
     voices: Slot<Box<Voice>>,
     voice: Option<Box<Voice>>,
     /// Fades while the new one starts, on the same inputs.
     before: Option<Box<Voice>>,
+    /// Starts like `coming`.
+    fresh: Option<Box<Voice>>,
     line: Arc<Line>,
     channels: usize,
     /// First of the picked outputs.
@@ -256,7 +260,7 @@ pub struct Stage {
     meddle: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Stage {
-    /// Between two blocks.
+    /// Between two blocks. What is new is taken in, but does not start yet.
     fn turn(&mut self) {
         for place in [&mut self.now, &mut self.leaving] {
             let done = |p: &mut Box<Renderer>| p.ctrl.done.load(Relaxed);
@@ -264,10 +268,22 @@ impl Stage {
                 self.programs.give_back(old);
             }
         }
-        if self.leaving.as_ref().is_some_and(|p| !p.faded()) {
-            return;
+        let room = self.leaving.as_ref().is_none_or(|p| p.faded());
+        if room && self.coming.is_none() {
+            self.coming = self.programs.next();
         }
-        if let Some(new) = self.programs.next() {
+        if let Some(old) = self.before.take_if(|v| v.fade[1] == 0) {
+            self.voices.give_back(old);
+        }
+        // One that still comes in is not told to leave.
+        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
+        if self.before.is_none() && settled && self.fresh.is_none() {
+            self.fresh = self.voices.next();
+        }
+    }
+    /// Changes over to what is new.
+    fn start(&mut self) {
+        if let Some(new) = self.coming.take() {
             if let Some(old) = self.leaving.take() {
                 old.ctrl.done.store(true, Relaxed);
                 self.programs.give_back(old);
@@ -277,12 +293,21 @@ impl Stage {
                 old.ctrl.retire.store(true, Relaxed);
             }
         }
+        if let Some(mut new) = self.fresh.take() {
+            // The gates may have moved while it waited.
+            new.start();
+            self.before = self.voice.replace(new);
+            if let Some(old) = &mut self.before {
+                old.fade[1] = old.fade[0];
+            }
+        }
     }
     /// Reads all faders and gates for the block. If a change runs into that,
-    /// the block keeps those of the last one, for playback and inputs alike.
+    /// the block keeps those of the last one, for playback and inputs alike, and
+    /// nothing new starts.
     fn look(&mut self) {
-        let mut players = [&mut self.now, &mut self.leaving];
-        let mut voices = [&mut self.voice, &mut self.before];
+        let mut players = [&mut self.now, &mut self.leaving, &mut self.coming];
+        let mut voices = [&mut self.voice, &mut self.before, &mut self.fresh];
         let whole = self.line.whole(|| {
             for p in players.iter_mut().filter_map(|p| p.as_mut()) {
                 p.player.look();
@@ -302,6 +327,7 @@ impl Stage {
             for voice in voices.into_iter().flatten() {
                 voice.strips.accept();
             }
+            self.start();
         }
     }
     pub fn render<T: SizedSample + FromSample<f32>>(
@@ -323,27 +349,7 @@ impl Stage {
         {
             self.inputs.give_back(old);
         }
-        if let Some(old) = self.before.take_if(|v| v.fade[1] == 0) {
-            self.voices.give_back(old);
-        }
-        // One that still comes in is not told to leave.
-        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
-        let mut entered = false;
-        if self.before.is_none()
-            && settled
-            && let Some(new) = self.voices.next()
-        {
-            entered = true;
-            self.before = self.voice.replace(new);
-            if let Some(old) = &mut self.before {
-                old.fade[1] = old.fade[0];
-            }
-        }
         self.look();
-        if entered && let Some(new) = &mut self.voice {
-            // The gates may have moved while it waited.
-            new.start();
-        }
         let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.begin(count, time, now);
@@ -461,11 +467,13 @@ impl Out {
             programs: next,
             now: None,
             leaving: None,
+            coming: None,
             inputs: heard,
             heard: None,
             voices: voice,
             voice: None,
             before: None,
+            fresh: None,
             line: line.clone(),
             channels,
             first,
