@@ -245,6 +245,22 @@ fn time_on_the_ruler_copies_notes_with_controllers() {
     assert_eq!((rig.notes(0).len(), rig.steps()), (3, done + 1));
 }
 #[test]
+fn escape_on_the_ruler_leaves_the_cursor() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 1920, 240)]);
+    let (from, to) = (pos2(rig.x(480), 45.), pos2(rig.x(1440), 45.));
+    let before = rig.studio.cursor;
+    rig.frame(vec![Event::PointerMoved(from)]);
+    rig.button(from, true);
+    rig.frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+    rig.frame(vec![Event::PointerMoved(to)]);
+    assert!(rig.ed.hand.span.is_some());
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.button(to, false);
+    rig.frame(vec![]);
+    assert_eq!(rig.studio.cursor, before);
+    assert!(rig.ed.hand.span.is_none());
+}
+#[test]
 fn pasting_on_another_track_uses_its_pencil() {
     let mut rig = Rig::new(&[note(60, 0, 240)]);
     let place = rig.at(100, 60);
