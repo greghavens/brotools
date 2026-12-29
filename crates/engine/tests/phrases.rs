@@ -971,3 +971,41 @@ fn a_copy_at_the_start_of_the_session_moves_back() -> Result<()> {
     assert_eq!(notes(&doc, 0), [(97, 5, 60), (199, 5, 60)]);
     Ok(())
 }
+#[test]
+fn no_note_overtakes_another_across_changes_of_tempo() -> Result<()> {
+    let tune = [(0, 1, 60), (4, 1, 62), (5, 1, 64)];
+    let mut doc = session(vec![track(&tune, &[pace(4, 150), pace(9, 70)])])?;
+    let new = doc.copy_notes(0, 0..351)?;
+    doc.paste_once(&[(0, &new)], 801..1_152, Paste::Replace)?;
+    let made = notes(&doc, 0).split_off(3);
+    assert_eq!(made, [(9, 1, 60), (13, 1, 62), (14, 1, 64)]);
+    // At any tempos, copies keep the order of their starts on two tracks.
+    for seed in 0..10_000 {
+        let mut dice = Dice(seed);
+        let more = (0..6).map(|n| pace(n * dice.roll(8), 20 + dice.roll(150) as u32));
+        let more = more.collect::<Vec<_>>();
+        let starts = [60, 62, 64, 65].map(|key| (dice.roll(12), 1, key));
+        let mut doc = session(vec![track(&starts[..2], &more), track(&starts[2..], &[])])?;
+        let from = dice.roll(200);
+        let range = from..from + 200 + dice.roll(900);
+        let copies = [
+            doc.copy_notes(0, range.clone())?,
+            doc.copy_notes(1, range.clone())?,
+        ];
+        let score = Score::compile(&doc)?;
+        let at = score.frame_at_tick(40)? + dice.roll(400);
+        let rows = [(0, &copies[0]), (1, &copies[1])];
+        doc.paste_once(&rows, at..at + (range.end - range.start), Paste::Replace)?;
+        let made = [notes(&doc, 0), notes(&doc, 1)].concat().into_iter();
+        let made = made.filter(|n| n.0 >= 30).collect::<Vec<_>>();
+        let was = |key| starts.iter().find(|s| s.2 == key).unwrap().0;
+        for a in &made {
+            for b in &made {
+                let (old, new) = (was(a.2).cmp(&was(b.2)), a.0.cmp(&b.0));
+                // Two can meet on the last tick, but never cross or part.
+                assert!(new == old || old.is_ne() && new.is_eq(), "{seed}");
+            }
+        }
+    }
+    Ok(())
+}
