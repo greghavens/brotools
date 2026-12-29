@@ -28,7 +28,7 @@ pub(super) struct Editors {
     /// The insertion point as a tick, and the cursor that stands for it. The
     /// cursor itself cannot leave the session, but new notes may.
     pub mark: Option<(u64, u64)>,
-    /// Notes stay quiet while they are edited.
+    /// Notes stay quiet while they are edited, in every window.
     pub silent: bool,
     /// Sounding notes and when they began.
     pub ringing: Vec<(Playback, Instant)>,
@@ -1721,7 +1721,7 @@ impl Studio {
                 }
             }
         });
-        let place = at(o, 13., 298., 14., 26.);
+        let place = at(o, 13., 296., 14., 29.);
         ed.entry.duration(ui, place, Some(ed.grid));
         ed.entry.loudness(ui, at(o, 13., 326., 14., 24.));
         let place = at(o, 12., 352., 16., 21.);
