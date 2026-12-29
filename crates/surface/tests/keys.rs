@@ -1,5 +1,5 @@
 //! Keyboards made of memory, and on Linux one made by the system.
-use brotools_surface::keys::{Gate, Keyboards, Line, MOST, Message, Source, Status, Watch};
+use brotools_surface::keys::{Found, Gate, Keyboards, Line, MOST, Message, Source, Status, Watch};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -15,16 +15,22 @@ struct Rack {
     broken: bool,
     /// The list of ports does not come.
     hangs: bool,
+    /// Threads that ask for it now.
+    watching: usize,
 }
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Rack>>);
 struct Cable(Fake, String);
 
 impl Source for Fake {
-    fn names(&self) -> Result<Vec<String>, String> {
-        Ok(self.0.lock().unwrap().here.clone())
+    fn names(&self) -> Result<Vec<Found>, String> {
+        let found = |name: &String| Found {
+            name: name.clone(),
+            port: (name.clone(), "1".into()),
+        };
+        Ok(self.0.lock().unwrap().here.iter().map(found).collect())
     }
-    fn expect(&self, _: &[String]) {}
+    fn expect(&self, _: &[String], _: &[Found]) {}
     fn open(&self, name: &str, gate: Gate) -> Result<Box<dyn Line>, String> {
         let mut rack = self.0.lock().unwrap();
         if rack.broken {
@@ -42,9 +48,11 @@ impl Line for Cable {
     fn watch(&self) -> Watch {
         let (fake, name) = (self.0.clone(), self.1.clone());
         Box::new(move || {
+            fake.0.lock().unwrap().watching += 1;
             while fake.0.lock().unwrap().hangs {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            fake.0.lock().unwrap().watching -= 1;
             let here = fake.0.lock().unwrap().here.contains(&name);
             here.then_some(()).ok_or("disconnected".into())
         })
@@ -82,7 +90,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 fn started(fake: &Fake, names: &[&str]) -> Keyboards {
     let mut keys = Keyboards::new(fake.clone(), || {});
     let names: Vec<_> = names.iter().map(|n| n.to_string()).collect();
-    keys.choose(&names).unwrap();
+    keys.choose(&names, &[]).unwrap();
     for name in &names {
         until("open", || keys.status(name) == Some(Status::Open));
     }
@@ -157,7 +165,7 @@ fn switching_a_keyboard_off_ends_its_notes() {
     fake.play("Upper", &[0x90, 60, 100]);
     fake.play("Lower", &[0x90, 61, 100]);
     heard(&keys, 2);
-    keys.choose(&["Lower".into()]).unwrap();
+    keys.choose(&["Lower".into()], &[]).unwrap();
     assert_eq!(keys.status("Upper"), None);
     let ends = heard(&keys, 1);
     assert_eq!(from(&ends, "Upper"), [[0x80, 60, 64]]);
@@ -211,10 +219,21 @@ fn notes_end_although_the_system_hangs() {
     heard(&keys, 1);
     fake.0.lock().unwrap().hangs = true;
     std::thread::sleep(Duration::from_millis(400));
-    keys.choose(&[]).unwrap();
+    keys.choose(&[], &[]).unwrap();
     assert_eq!(heard(&keys, 1)[0].bytes(), [0x80, 61, 64]);
     until("closed", || fake.0.lock().unwrap().open.is_empty());
+    // Nor do threads pile up when somebody tries again and again.
+    for _ in 0..5 {
+        keys.choose(&["Upper".into()], &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(fake.0.lock().unwrap().open.is_empty());
+        keys.choose(&[], &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fake.0.lock().unwrap().watching, 1);
+    keys.choose(&["Upper".into()], &[]).unwrap();
     fake.0.lock().unwrap().hangs = false;
+    until("on again", || keys.status("Upper") == Some(Status::Open));
 }
 #[test]
 fn a_full_queue_and_a_stuck_port_leave_no_note() {
@@ -248,11 +267,11 @@ fn a_failing_system_is_reported() {
     let fake = Fake::with(&["Upper"]);
     fake.0.lock().unwrap().broken = true;
     let mut keys = Keyboards::new(fake.clone(), || {});
-    keys.choose(&["Upper".into()]).unwrap();
+    keys.choose(&["Upper".into()], &[]).unwrap();
     let failed = |s| matches!(s, Some(Status::Lost(why)) if why.contains("failed"));
     until("failed", || failed(keys.status("Upper")));
     let many: Vec<_> = (0..=MOST).map(|n| n.to_string()).collect();
-    assert!(keys.choose(&many).unwrap_err().contains("At most"));
+    assert!(keys.choose(&many, &[]).unwrap_err().contains("At most"));
     assert!(keys.status("Upper").is_some());
 }
 
@@ -273,11 +292,9 @@ fn a_virtual_port_is_heard_and_missed() {
     };
     let mut keys = Keyboards::new(brotools_surface::MidiKeys::default(), || {});
     let names = keys.names().recv().unwrap().unwrap();
-    let name = names
-        .iter()
-        .find(|n| n.contains("Keys under test"))
-        .unwrap();
-    keys.choose(std::slice::from_ref(name)).unwrap();
+    let own = |n: &&Found| n.name.contains("Keys under test");
+    let name = &names.iter().find(own).unwrap().name;
+    keys.choose(std::slice::from_ref(name), &names).unwrap();
     until("open", || keys.status(name) == Some(Status::Open));
     let sent = Instant::now();
     port.send(&[0x90, 60, 100]).unwrap();
