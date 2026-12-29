@@ -138,7 +138,8 @@ impl Studio {
             key(ui, place, Key::new(name, name).enabled(false));
             icons::mark(ui, place, art, LABEL.gamma_multiply(0.4));
         }
-        let place = at(o, 55., 6., 20., 31.);
+        self.toggle_button(ui, at(o, 55., 6., 20., 31.));
+        let place = at(o, 55., 114., 20., 31.);
         let on = self.view == mix::View::Mix;
         let press = key(
             ui,
