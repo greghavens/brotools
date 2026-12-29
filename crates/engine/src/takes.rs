@@ -93,6 +93,7 @@ impl Session {
             lane: 0,
             side: 0,
         });
+        let mut stamp = self.free_stamp()?;
         self.tracks[index].take = Some(origin);
         let mut copies = Vec::<Track>::new();
         for track in &self.tracks {
@@ -108,6 +109,7 @@ impl Session {
                 copy.name = names.find(|n| !taken(n)).ok_or("track name limit")?;
                 copy.mute = true;
                 copy.props.mark = Default::default();
+                copy.restamp(&mut stamp)?;
                 copy.take = Some(Take { lane, ..take });
                 copies.push(copy);
             }
@@ -173,9 +175,7 @@ impl Session {
             replacement.extend(tail);
             edits.push((target, replacement));
         }
-        for (target, clips) in edits {
-            self.tracks[target].clips = clips;
-        }
+        self.put_clips(edits)?;
         Ok(())
     }
 }
