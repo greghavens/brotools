@@ -507,6 +507,10 @@ impl Studio {
         }
     }
     fn mix(&mut self) {
+        self.hold_strips();
+        if let Some(doc) = &self.doc {
+            self.ears.level(doc, &self.solo);
+        }
         let mut current = true;
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             for (i, t) in doc.tracks.iter().enumerate() {
@@ -519,6 +523,29 @@ impl Studio {
             // The strip was built for another kind of pan, or as a silent take.
             // Prepare again on the next play.
             self.end_playback("Stopped to prepare the track again");
+        }
+    }
+    /// A running take cannot stop to prepare a track again, so such a change is
+    /// taken back. The buttons then show what is heard.
+    fn hold_strips(&mut self) {
+        let (Some(_), Some(play), Some(doc)) = (&self.tape.live, &self.playback, &mut self.doc)
+        else {
+            return;
+        };
+        let mut held = Vec::new();
+        for (i, t) in doc.tracks.iter_mut().enumerate() {
+            if play.mixer.fits(i, t) {
+                continue;
+            }
+            match self.mix_before.as_ref().and_then(|d| d.tracks.get(i)) {
+                Some(old) => (t.mute, t.pan) = (old.mute, old.pan),
+                None => t.mute = true,
+            }
+            held.push(t.name.clone());
+        }
+        if !held.is_empty() {
+            let names = held.join(", ");
+            self.status = format!("Error · {names} can only be heard after the recording");
         }
     }
     fn travel(&mut self, done: usize) -> Result<()> {
@@ -630,6 +657,7 @@ impl Studio {
         self.pool = pool;
         self.path = path;
         self.doc = Some(doc);
+        self.ears.stale();
         self.recovery.changed();
         self.end = end;
         self.cycle.resize(end);
