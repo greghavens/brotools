@@ -1,6 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
 mod aiff;
-pub use aiff::AiffFormat;
+pub use aiff::{AiffFormat, ending as audio_ending};
 mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;

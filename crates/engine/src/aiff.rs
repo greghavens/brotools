@@ -99,6 +99,16 @@ pub fn begins(head: &[u8; 12]) -> bool {
     &head[..4] == b"FORM" && matches!(&head[8..], b"AIFF" | b"AIFC")
 }
 
+/// How the name of a copy of this file ends: what it holds counts, and not
+/// what it is called.
+pub fn ending(path: &std::path::Path) -> Result<&'static str> {
+    let mut head = Vec::new();
+    let file = std::fs::File::open(path)?;
+    file.take(12).read_to_end(&mut head)?;
+    let aiff = head.try_into().is_ok_and(|h| begins(&h));
+    Ok(if aiff { "aif" } else { "wav" })
+}
+
 /// Read as a WAV, byte by byte the same audio.
 pub fn stream(mut file: impl Read + Seek + 'static) -> Result<Box<dyn Read>> {
     file.seek(SeekFrom::Start(0))?;
