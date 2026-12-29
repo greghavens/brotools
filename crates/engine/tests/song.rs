@@ -20,6 +20,7 @@ fn session(rate: u32) -> Session {
         bit_depth: Default::default(),
         song: None,
         split_stereo: false,
+        container: Default::default(),
     }
 }
 fn bar(bar: u64) -> Beat {

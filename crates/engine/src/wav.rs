@@ -1,5 +1,6 @@
 //! Bounded RIFF chunk traversal shared by inspection, imports and playback.
 use super::{Depth, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{BufReader, Cursor, Read, Seek, SeekFrom, Write},
@@ -69,9 +70,15 @@ pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
 /// reader to refuse.
 fn aiff(file: &mut (impl Read + Seek)) -> Result<bool> {
     let mut head = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
     file.take(12).read_to_end(&mut head)?;
     file.seek(SeekFrom::Start(0))?;
     Ok(head.try_into().is_ok_and(|h| super::aiff::begins(&h)))
+}
+
+/// Whether a file is an AIFF, whatever it is called.
+pub fn holds_aiff(path: &Path) -> Result<bool> {
+    aiff(&mut File::open(path)?)
 }
 
 struct Chunks {
@@ -175,7 +182,7 @@ pub struct Broadcast {
     /// SMPTE 330M material number. All zero if there is none.
     pub umid: [u8; 64],
 }
-/// None for a WAV without this chunk, and for an AIFF.
+/// None for a WAV without this chunk, and for an AIFF, which has a time at most.
 pub fn broadcast(path: &Path) -> Result<Option<Broadcast>> {
     let mut file = File::open(path)?;
     if aiff(&mut file)? {
@@ -209,15 +216,19 @@ pub fn broadcast(path: &Path) -> Result<Option<Broadcast>> {
     }
     Ok(found)
 }
-fn time_reference(path: &Path) -> Result<u64> {
-    let found = broadcast(path)?.ok_or("missing BWF time reference")?;
-    Ok(found.time_reference)
+/// Source frames since midnight, from a broadcast WAV or a recorded AIFF.
+pub fn time_reference(path: &Path) -> Result<Option<u64>> {
+    let mut file = File::open(path)?;
+    if aiff(&mut file)? {
+        return super::aiff::time_reference(&mut file);
+    }
+    Ok(broadcast(path)?.map(|found| found.time_reference))
 }
 
 /// Bytes of a chunk that holds nothing but a time reference.
 const TIMED: usize = 602;
 const BUFFER: usize = 1 << 16;
-/// Bytes ahead of the audio in a file from `WavTake`.
+/// Bytes ahead of the audio in a WAV from `WavTake`. An AIFF has fewer.
 pub const HEAD: u32 = 12 + 8 + TIMED as u32 + 8 + 16 + 8;
 
 /// Where the format of a `WavTake` stands, after the room.
@@ -239,7 +250,39 @@ fn format(channels: u16, rate: u32, depth: Depth) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Writes a WAV with room ahead of the audio for a time reference. That
+/// What new recordings are written as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Container {
+    #[default]
+    Wav,
+    Aiff,
+}
+impl Container {
+    pub const ALL: [Self; 2] = [Self::Wav, Self::Aiff];
+
+    pub(super) fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+    /// How the names of its files end.
+    pub fn ending(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Aiff => "aif",
+        }
+    }
+    /// By the ending of a name. None if it tells of neither.
+    pub fn of(path: &Path) -> Option<Self> {
+        let ending = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ending.as_str() {
+            "wav" => Some(Self::Wav),
+            "aif" | "aiff" | "aifc" => Some(Self::Aiff),
+            _ => None,
+        }
+    }
+}
+
+/// Writes a WAV or AIFF with room ahead of the audio for a time reference. That
 /// is usually known only afterwards, when no size should change any more.
 ///
 /// It buffers by itself, so after an error it knows what `out` holds. Nothing
@@ -248,6 +291,10 @@ pub struct WavTake<W: Write + Seek> {
     out: W,
     align: u16,
     depth: Depth,
+    /// Bytes ahead of the audio.
+    head: u32,
+    /// Where an AIFF counts its frames. A WAV does not.
+    frames: Option<u32>,
     held: Vec<u8>,
     /// Bytes of audio in `out`.
     bytes: u32,
@@ -257,35 +304,54 @@ impl<W: Write + Seek> WavTake<W> {
     pub fn new(out: W, channels: u16, rate: u32) -> Result<Self> {
         Self::with_depth(out, channels, rate, Depth::Float)
     }
-    pub fn with_depth(mut out: W, channels: u16, rate: u32, depth: Depth) -> Result<Self> {
+    pub fn with_depth(out: W, channels: u16, rate: u32, depth: Depth) -> Result<Self> {
+        Self::within(Container::Wav, out, channels, rate, depth)
+    }
+    pub fn within(
+        container: Container,
+        mut out: W,
+        channels: u16,
+        rate: u32,
+        depth: Depth,
+    ) -> Result<Self> {
         let format = format(channels, rate, depth)?;
-        let mut head = b"RIFF\0\0\0\0WAVEJUNK".to_vec();
-        head[4..8].copy_from_slice(&(HEAD - 8).to_le_bytes());
-        head.extend((TIMED as u32).to_le_bytes());
-        head.extend([0; TIMED]);
-        head.extend(format);
-        head.extend([0; 4]);
+        let (head, frames) = match container {
+            Container::Aiff => {
+                let (head, frames) = super::aiff::head(channels, rate, depth)?;
+                (head, Some(frames))
+            }
+            Container::Wav => {
+                let mut head = b"RIFF\0\0\0\0WAVEJUNK".to_vec();
+                head[4..8].copy_from_slice(&(HEAD - 8).to_le_bytes());
+                head.extend((TIMED as u32).to_le_bytes());
+                head.extend([0; TIMED]);
+                head.extend(format);
+                head.extend([0; 4]);
+                (head, None)
+            }
+        };
         out.write_all(&head)?;
         Ok(Self {
             out,
             align: channels * depth.bytes() as u16,
             depth,
+            head: head.len() as u32,
+            frames,
             held: Vec::with_capacity(BUFFER),
             bytes: 0,
         })
     }
     pub fn write_sample(&mut self, x: f32) -> Result<()> {
         // Four bytes are enough for any sample with its padding.
-        let whole = u64::from(HEAD) + u64::from(self.bytes) + self.held.len() as u64 + 4;
+        let whole = u64::from(self.head) + u64::from(self.bytes) + self.held.len() as u64 + 4;
         if whole > u64::from(u32::MAX) {
-            return Err("the recording exceeds one WAV".into());
+            return Err("the recording exceeds one file".into());
         }
-        match self.depth.whole(x) {
-            Some(n) => {
-                let size = self.depth.bytes() as usize;
-                self.held.extend(&n.to_le_bytes()[..size]);
-            }
-            None => self.held.extend(x.to_le_bytes()),
+        let bits = self.depth.whole(x).map_or(x.to_bits(), |n| n as u32);
+        let size = self.depth.bytes() as usize;
+        match self.frames {
+            Some(_) => self.held.extend(&bits.to_be_bytes()[4 - size..]),
+            None => self.held.extend(&bits.to_le_bytes()[..size]),
         }
         if self.held.len() >= BUFFER {
             self.pour()?;
@@ -312,26 +378,40 @@ impl<W: Write + Seek> WavTake<W> {
     /// Wherever this fails, neither size exceeds the file, so it still opens.
     /// Failing in the first, it shows the audio counted before. Only a size of
     /// the audio that is itself cut in two could show less than that, and then
-    /// the reader leaves out a frame that it counts in part.
+    /// the reader leaves out a frame that it counts in part. An AIFF counts its
+    /// audio twice, and there the reader goes by the smaller of both.
     fn count(&mut self, bytes: u32, mending: bool) -> Result<()> {
         // Audio of an odd length is padded. The next audio overwrites that.
         let mut pad = bytes % 2;
         if pad == 1 {
-            self.out.seek(SeekFrom::Start(u64::from(HEAD + bytes)))?;
+            self.out
+                .seek(SeekFrom::Start(u64::from(self.head + bytes)))?;
             match self.out.write_all(&[0]) {
                 // Better a file without it, which readers accept, than none.
                 Err(_) if mending => pad = 0,
                 done => done?,
             }
         }
-        self.out.seek(SeekFrom::Start(4))?;
+        let whole = self.head - 8 + bytes + pad;
+        match self.frames {
+            Some(frames) => {
+                self.put(4, whole.to_be_bytes())?;
+                self.put(frames, (bytes / u32::from(self.align)).to_be_bytes())?;
+                self.put(self.head - super::aiff::TAIL, (8 + bytes).to_be_bytes())?;
+            }
+            None => {
+                self.put(4, whole.to_le_bytes())?;
+                self.put(self.head - 4, bytes.to_le_bytes())?;
+            }
+        }
         self.out
-            .write_all(&(HEAD - 8 + bytes + pad).to_le_bytes())?;
-        self.out.seek(SeekFrom::Start(u64::from(HEAD) - 4))?;
-        self.out.write_all(&bytes.to_le_bytes())?;
-        self.out.seek(SeekFrom::Start(u64::from(HEAD + bytes)))?;
+            .seek(SeekFrom::Start(u64::from(self.head + bytes)))?;
         self.out.flush()?;
         Ok(())
+    }
+    fn put(&mut self, at: u32, size: [u8; 4]) -> Result<()> {
+        self.out.seek(SeekFrom::Start(at.into()))?;
+        Ok(self.out.write_all(&size)?)
     }
     /// Bring the file up to date with what was written so far.
     pub fn flush(&mut self) -> Result<()> {
@@ -357,6 +437,9 @@ impl<W: Write + Seek> WavTake<W> {
 /// first sample. Only the room kept for it is written, and it counts only once
 /// its name is there, so nothing can harm the audio.
 pub fn stamp(mut file: &File, frame: u64) -> Result<()> {
+    if aiff(&mut file)? {
+        return super::aiff::stamp(file, frame);
+    }
     file.seek(SeekFrom::Start(0))?;
     let mut head = [0; 20];
     file.read_exact(&mut head)?;
@@ -391,7 +474,7 @@ pub fn day(rate: u32) -> u64 {
 /// Absolute frame positions require one common clock day. Keep the original
 /// unsigned value in diagnostics, including values beyond signed i64.
 pub(super) fn spot_frame(path: &Path, rate: u32) -> Result<u64> {
-    let frame = time_reference(path)?;
+    let frame = time_reference(path)?.ok_or("missing BWF time reference")?;
     if frame >= day(rate) {
         return Err(format!("invalid time of day ({frame} frames at {rate} Hz)").into());
     }
@@ -399,7 +482,7 @@ pub(super) fn spot_frame(path: &Path, rate: u32) -> Result<u64> {
 }
 
 /// Read-only header preflight. Decoding and identity checks still run at import.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Serialize)]
 pub struct WavInspection {
     pub path: std::path::PathBuf,
     pub rate: Option<u32>,
@@ -412,7 +495,7 @@ pub struct WavInspection {
     pub spot_error: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Serialize)]
 pub struct WavBatch {
     pub files: Vec<WavInspection>,
     pub rates: std::collections::BTreeSet<u32>,

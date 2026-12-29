@@ -1,7 +1,7 @@
 //! Portable AIFF conversion. Read big-endian IFF lengths, honor SSND offsets,
 //! preserve the full original and emit a native project with a bound WAV.
 use super::*;
-use brotools_engine::{AiffFormat, Location};
+use brotools_engine::{AiffFormat, Location, aiff_take};
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Seek, SeekFrom},
@@ -85,16 +85,17 @@ fn markers(r: &mut impl Read, len: u64) -> Result<Vec<Location>> {
     Ok(out)
 }
 
-pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
-    let source = root.join("Source.aiff");
-    let mut copy = File::create_new(&source)?;
-    let length = std::io::copy(
-        &mut File::open(info)?.take(u64::from(u32::MAX) + 9),
-        &mut copy,
-    )?;
-    copy.sync_all()?;
-    drop(copy);
-    let mut input = BufReader::new(File::open(&source)?);
+/// What a file holds, with its audio by place and length.
+struct Parts {
+    format: AiffFormat,
+    start: u64,
+    bytes: u64,
+    locations: Vec<Location>,
+    ignored: std::collections::BTreeSet<String>,
+}
+
+/// By the letter of the standard, every size being right.
+fn read(input: &mut (impl Read + Seek), length: u64) -> Result<Parts> {
     let mut header = [0; 12];
     input.read_exact(&mut header)?;
     let compressed = &header[8..] == b"AIFC";
@@ -119,9 +120,7 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
             return Err("truncated AIFF chunk".into());
         }
         match &chunk[..4] {
-            b"COMM" if format.is_none() => {
-                format = Some(AiffFormat::read(&mut input, len, compressed)?)
-            }
+            b"COMM" if format.is_none() => format = Some(AiffFormat::read(input, len, compressed)?),
             b"SSND" if payload.is_none() && len >= 8 => {
                 let mut spec = [0; 8];
                 input.read_exact(&mut spec)?;
@@ -131,7 +130,7 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
                 }
                 payload = Some((input.stream_position()? + offset, len - 8 - offset));
             }
-            b"MARK" if locations.is_none() => locations = Some(markers(&mut input, len)?),
+            b"MARK" if locations.is_none() => locations = Some(markers(input, len)?),
             b"MARK" | b"COMM" | b"SSND" => return Err("duplicate or invalid AIFF chunk".into()),
             id => {
                 if ignored.len() < 128 {
@@ -142,6 +141,50 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
     }
     let format = format.ok_or("missing AIFF COMM")?;
     let (start, bytes) = payload.ok_or("missing AIFF SSND")?;
+    let align = u64::from(format.channels) * u64::from(format.bits / 8);
+    if u64::from(format.frames) * align != bytes {
+        return Err("sample count and AIFF audio extent disagree".into());
+    }
+    Ok(Parts {
+        format,
+        start,
+        bytes,
+        locations: locations.unwrap_or_default(),
+        ignored,
+    })
+}
+
+pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
+    let source = root.join("Source.aiff");
+    let mut copy = File::create_new(&source)?;
+    let length = std::io::copy(
+        &mut File::open(info)?.take(u64::from(u32::MAX) + 9),
+        &mut copy,
+    )?;
+    copy.sync_all()?;
+    drop(copy);
+    let mut input = BufReader::new(File::open(&source)?);
+    let parts = match read(&mut input, length) {
+        Ok(parts) => parts,
+        // The sizes of a recording that broke off can disagree.
+        Err(e) => match aiff_take(&mut input)? {
+            Some((format, start, bytes)) if bytes > 0 && start + bytes <= length => Parts {
+                format,
+                start,
+                bytes,
+                locations: vec![],
+                ignored: Default::default(),
+            },
+            _ => return Err(e),
+        },
+    };
+    let Parts {
+        format,
+        start,
+        bytes,
+        locations,
+        ignored,
+    } = parts;
     let wav = root.join("Audio/000001.wav");
     input.seek(SeekFrom::Start(start))?;
     convert(&format, &mut input, &wav, bytes)?;
@@ -152,7 +195,7 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    doc.locations = locations.unwrap_or_default();
+    doc.locations = locations;
     if doc
         .locations
         .iter()
