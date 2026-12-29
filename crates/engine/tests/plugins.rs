@@ -1072,6 +1072,37 @@ fn delay_and_alignment_memory_share_one_limit() -> Result<()> {
 }
 
 #[test]
+fn both_lines_of_a_key_count_against_the_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", click(0, 100))])?;
+    let dry = doc.tracks[0].clone();
+    doc.sample_rate = 48_000;
+    let mut tracks = (0..80)
+        .map(|n| {
+            let mut t = brotools_engine::Track::auxiliary(format!("R{n}"));
+            t.inserts = vec![late(); 10];
+            t.routing.output = (n < 79).then(|| format!("R{}", n + 1));
+            t
+        })
+        .collect::<Vec<_>>();
+    // Just enough for one line of each of the keys below.
+    tracks.extend((0..3235).map(|n| {
+        let mut t = dry.clone();
+        t.name = format!("D{n}");
+        t
+    }));
+    doc.tracks = tracks;
+    doc.prepare(&path)?;
+    // Keys of the last return wait for all of the others.
+    for insert in &mut doc.tracks[79].inserts {
+        insert.key = Some("D0".into());
+    }
+    let error = doc.prepare(&path).err().unwrap().to_string();
+    assert!(error.contains("memory"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn high_cutoffs_ring_out_too() -> Result<()> {
     for rate in [8_000u32, 44_100, 48_000] {
         let dir = tempfile::tempdir()?;
@@ -1548,11 +1579,13 @@ struct Both(
 );
 impl Both {
     /// Set a plug-in of a track, as the window does.
-    fn turn(&self, (track, place): (usize, usize), insert: &Insert) {
-        for controls in &self.1 {
-            if let Some(Some(live)) = controls[track].get(place) {
-                live.update(insert);
-            }
+    fn turn(&self, at: (usize, usize), insert: &Insert) {
+        (0..2).for_each(|side| self.turn_one(side, at, insert));
+    }
+    /// The same for the player or for the strips alone.
+    fn turn_one(&self, side: usize, (track, place): (usize, usize), insert: &Insert) {
+        if let Some(Some(live)) = self.1[side][track].get(place) {
+            live.update(insert);
         }
     }
 }
@@ -1683,6 +1716,105 @@ fn passes(waits: bool) -> Result<()> {
     }
     let loud = |n: usize| all[n][1].iter().any(|x| x[0].abs() > 0.5);
     assert!(!loud(5) && loud(15) && !loud(25) && loud(35) && !loud(45) && loud(55));
+    Ok(())
+}
+/// A bus whose plug-in looks ahead by itself, with the switch read by the
+/// player and by the live strips in different blocks.
+#[test]
+fn a_switch_read_at_two_moments_counts_a_key_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let quiet = || vec![0f32; 48000];
+    let band = sine(90., 0.7).collect();
+    let files = vec![("Voice", quiet()), ("Other", quiet()), ("Band", band)];
+    let (project, mut doc) = session(dir.path(), files)?;
+    doc.tracks
+        .push(brotools_engine::Track::auxiliary("Bus".into()));
+    doc.tracks[0].routing.output = Some("Bus".into());
+    doc.tracks[1].inserts = keyed("comp", "Bus", &[("key_listen", 1.)]);
+    doc.tracks[2].gain = 0.;
+    let ahead = [("key_listen", 0.), ("look_ahead", 1.), ("key_hpf", 60.)];
+    for (id, ahead) in [
+        ("comp", &ahead[..1]),
+        ("gate", &ahead),
+        ("expander", &ahead),
+    ] {
+        let known = spec(id).unwrap().params;
+        let ahead = ahead.iter().filter(|a| known.iter().any(|p| p.id == a.0));
+        let ahead = ahead.copied().collect::<Vec<_>>();
+        doc.tracks[3].inserts = keyed(id, "Band", &ahead);
+        let listen = known.iter().find(|p| p.id == "key_listen").unwrap();
+        for first in [0, 1] {
+            let mut insert = doc.tracks[3].inserts[0].clone();
+            let act = |n: usize, amid: bool, both: &mut Both| {
+                // Every tenth block, and the other side a block later.
+                let side = match n % 10 {
+                    0 => first,
+                    1 => 1 - first,
+                    _ => return,
+                };
+                if n < 10 || amid {
+                    return;
+                }
+                insert.set(listen, (n / 10 % 2) as f32);
+                both.turn_one(side, (3, 0), &insert);
+            };
+            let all = beside((&project, &doc), (&[0, 1], true), |_| 0., 80, act)?;
+            for (n, [own, out]) in all.iter().enumerate() {
+                let off = furthest(own, out);
+                assert!(off < 1e-4, "{id} {first} block {n}: {off}");
+            }
+            let loud = |n: usize| all[n][1].iter().any(|x| x[0].abs() > 0.3);
+            assert!(!loud(5) && loud(15) && !loud(25) && loud(35), "{id}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn an_old_key_does_not_wait_for_the_next_player() -> Result<()> {
+    const MOST: usize = 512;
+    let dir = tempfile::tempdir()?;
+    let files = vec![("Voice", vec![0.; 1024]), ("Hit", vec![0.8; 1024])];
+    let (project, mut doc) = session(dir.path(), files)?;
+    doc.tracks[0].inserts = keyed("comp", "Hit", &[("key_listen", 1.)]);
+    doc.tracks[0].inserts.insert(0, with("limiter", &[]));
+    let heard = [0].into();
+    let mut pool = brotools_engine::MediaPool::default();
+    let bare = doc.stripped(&heard).0;
+    let mut strips = bare.live_strips(&project, &mut pool, &heard, MOST)?;
+    strips.start(|_| true);
+    let mut player = doc.metered(&project, &mut pool)?;
+    doc.add_keys(&mut player, &project, &mut pool, &[1].into(), MOST)?;
+    player.play();
+    let mut loud = vec![];
+    for n in 0..8 {
+        let [mut own, mut buses, mut out] = [(); 3].map(|()| vec![[0.; 2]; MOST]);
+        // Two blocks of the hit, then nothing at all, then a silent player.
+        if n == 5 {
+            doc.tracks[1].clips.clear();
+            doc.minimum_frames = Some(9000);
+            player = doc.metered(&project, &mut pool)?;
+            doc.add_keys(&mut player, &project, &mut pool, &[1].into(), MOST)?;
+            player.play();
+        }
+        let plays = !(2..5).contains(&n);
+        let keys = plays.then(|| player.render_keys(MOST, true)).flatten();
+        assert_eq!(keys.is_some(), plays);
+        strips.render(
+            &mut own,
+            &mut buses,
+            keys,
+            |_| true,
+            |_, _, x| {
+                x.fill([0.; 2]);
+            },
+        );
+        if plays {
+            player.render(&mut out);
+        }
+        loud.push(own.iter().any(|x| x[0].abs() > 0.1));
+    }
+    // What waited for the limiter sounds right after, and not with the next.
+    assert!(loud[1] && loud[2] && !loud[3..].contains(&true), "{loud:?}");
     Ok(())
 }
 #[test]
@@ -1840,7 +1972,11 @@ fn a_reverb_opened_by_the_last_frames_still_rings() -> Result<()> {
     let files = vec![("Voice", vec![0.; 5000]), ("Hit", hit)];
     let (project, mut doc) = session(dir.path(), files)?;
     doc.tracks[0].inserts = keyed("comp", "Hit", &[("key_listen", 1.)]);
-    doc.tracks[1].inserts = vec![with("hall", &[("mix", 0.)])];
+    // The first reflection comes in the block with the end.
+    doc.tracks[1].inserts = vec![with(
+        "hall",
+        &[("mix", 0.), ("pre_delay", 0.), ("er_1_time", 2.)],
+    )];
     let mut insert = doc.tracks[1].inserts[0].clone();
     let hall = spec("hall").unwrap();
     let mix = hall.params.iter().find(|p| p.id == "mix").unwrap();
@@ -1853,8 +1989,8 @@ fn a_reverb_opened_by_the_last_frames_still_rings() -> Result<()> {
     let all = beside((&project, &doc), (&[0], false), |_| 0., 40, act)?;
     let loud = |block: &[Frame]| block.iter().any(|x| x[0].abs() > 1e-4);
     assert!(loud(&all[20][1]) && loud(&all[30][1]));
-    // Only what is left of the block with the end may be missing in the key.
-    for (n, [own, out]) in all.iter().enumerate().filter(|(n, _)| *n != 9) {
+    assert!(loud(&all[9][1][5000 - 9 * 512..]));
+    for (n, [own, out]) in all.iter().enumerate() {
         let off = furthest(own, out);
         assert!(off < 1e-4, "block {n}: {off}");
     }
