@@ -16,6 +16,9 @@ struct Strip {
     level: AtomicU64,
     /// Where the left and right inputs go.
     places: [AtomicU64; 2],
+    /// A fader that is held, and whether it takes the place of what the
+    /// automation and the plain fader make together. In one word too.
+    held: AtomicU64,
     /// Loudest samples since the last look, ahead of the fader and behind it.
     peaks: [[AtomicU32; 2]; 2],
 }
@@ -38,6 +41,7 @@ impl Mixer {
             asleep,
             level: Default::default(),
             places: Default::default(),
+            held: Default::default(),
             peaks: Default::default(),
         };
         let m = Self(tracks.iter().zip(asleep).map(strip).collect());
@@ -72,6 +76,14 @@ impl Mixer {
         strip.level.store(level, Relaxed);
         true
     }
+    /// While `held`, this is the volume of the strip whatever its automation
+    /// says. Tell it the level ahead of that too, so it can start there.
+    pub fn hold(&self, i: usize, level: f32, held: bool) {
+        if let Some(strip) = self.0.get(i).filter(|_| level.is_finite()) {
+            let on = if held { 1. } else { 0. };
+            strip.held.store(pack([level, on]), Relaxed);
+        }
+    }
     /// Called while the device plays. Peaks are magnitudes, and the bits of
     /// those sort like the numbers.
     pub(super) fn meter(&self, i: usize, peaks: [Frame; 2]) {
@@ -88,18 +100,17 @@ impl Mixer {
         let take = |p: &AtomicU32| f32::from_bits(p.swap(0, Relaxed));
         strip.peaks.each_ref().map(|p| p.each_ref().map(take))
     }
-    /// Fader pair with balance, then the mute gate next to the plain fader, and
-    /// the placement of the left and right inputs.
-    pub(super) fn read(&self, i: usize) -> [Frame; 4] {
+    pub(super) fn read(&self, i: usize) -> automation::Levels {
         let strip = &self.0[i];
         let [left, right] = strip.places.each_ref().map(|p| unpack(p.load(Relaxed)));
         let level = strip.level.load(Relaxed);
+        let [held, on] = unpack(strip.held.load(Relaxed));
         if level == MUTED {
-            return [[0.; 2], [0.; 2], left, right];
+            return [[0.; 2], [0.; 2], left, right, [0.; 2], [0., on]];
         }
         let [gain, balance] = unpack(level);
-        let pair = [gain * (1. - balance.max(0.)), gain * (1. + balance.min(0.))];
-        [pair, [1., gain], left, right]
+        let pair = |gain: f32| [gain * (1. - balance.max(0.)), gain * (1. + balance.min(0.))];
+        [pair(gain), [1., gain], left, right, pair(held), [held, on]]
     }
 }
 
