@@ -144,8 +144,19 @@ fn a_recording_that_broke_off_opens_by_itself() -> Result<()> {
         (0..40).try_for_each(|n| take.write_sample(n as f32 / 64.))?;
         take.finalize()?;
         drop(take);
-        // More audio than any size counts, and the first size cut in two.
+        // Another program adds a marker, and this is an ordinary file again.
         let mut bytes = fs::read(&path)?;
+        let marker = [0, 1, 0, 5, 0, 0, 0, 7, 2, b'I', b'n', 0];
+        let marked = [&bytes[8..], &chunk(b"MARK", &marker)].concat();
+        let marked = chunk(b"FORM", &marked);
+        let with = temp.path().join(format!("{depth:?} with cue.aif"));
+        fs::write(&with, marked)?;
+        let root = temp.path().join(format!("{depth:?} with cue"));
+        let doc = Session::load(&convert(&with, temp.path(), &root)?)?;
+        assert_eq!(doc.tracks[0].clips[0].frames, 40);
+        assert_eq!((doc.locations.len(), doc.locations[0].start), (1, 7));
+        assert_eq!(doc.locations[0].name, "In");
+        // More audio than any size counts, and the first size cut in two.
         bytes.extend([1; 24]);
         bytes[6] = 0xff;
         fs::write(&path, &bytes)?;
