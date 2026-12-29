@@ -188,6 +188,10 @@ impl Live {
     pub fn button(&self) -> bool {
         self.button == Some(true)
     }
+    /// Whether the track is recorded, wanted or not.
+    pub fn holds(&self, track: usize) -> bool {
+        self.lanes.iter().any(|l| l.track == track)
+    }
     /// Whether what is played now goes into the session.
     pub fn records_now(&self) -> bool {
         self.button.is_none() || self.lanes.iter().any(|l| l.punches.open.is_some())
@@ -415,10 +419,9 @@ fn lay(doc: &mut Session, new: &New) -> Result<()> {
 }
 /// Cuts the punches out of clips that hold a whole pass, numbered from one.
 /// They are given in captured frames, and `takes` tell where those lie.
-/// Returns the most of one track that no audio was recorded for, and how many
-/// that track has.
-fn cut(new: &mut New, takes: &[TrackTake], punches: &Cuts) -> (usize, usize) {
-    let mut missed = (0, 0);
+/// Returns the numbers of those that no audio was recorded for.
+fn cut(new: &mut New, takes: &[TrackTake], punches: &Cuts) -> BTreeMap<usize, Vec<usize>> {
+    let mut missed = BTreeMap::<_, Vec<_>>::new();
     for (track, clips) in new {
         let take = takes.iter().find(|t| t.track == *track);
         let (Some(take), Some(whole)) = (take, clips.pop()) else {
@@ -435,6 +438,7 @@ fn cut(new: &mut New, takes: &[TrackTake], punches: &Cuts) -> (usize, usize) {
             };
             let (from, to) = (place(part.start), place(part.end));
             if from >= to {
+                missed.entry(*track).or_default().push(n + 1);
                 continue;
             }
             let mut clip = whole.clone();
@@ -443,7 +447,6 @@ fn cut(new: &mut New, takes: &[TrackTake], punches: &Cuts) -> (usize, usize) {
             clip.props.name = Some(format!("{stem}-{:02}", n + 1));
             clips.push(clip);
         }
-        missed = missed.max((punches.len() - clips.len(), punches.len()));
     }
     missed
 }
@@ -532,13 +535,35 @@ pub(super) fn cancel_key(i: &mut egui::InputState) -> bool {
 }
 /// The keys that record at once, and stop a running take.
 pub(super) fn record_key(i: &mut egui::InputState) -> bool {
-    use egui::{Key, KeyboardShortcut, Modifiers};
-    [
+    use egui::{Key, Modifiers};
+    let own = [
         (Modifiers::NONE, Key::F12),
         (Modifiers::COMMAND, Key::Space),
-    ]
-    .into_iter()
-    .any(|(held, key)| i.consume_shortcut(&KeyboardShortcut::new(held, key)))
+    ];
+    own.map(|(held, key)| went_down(i, held, key))
+        .contains(&true)
+}
+/// Space alone, which plays and stops.
+pub(super) fn play_key(i: &mut egui::InputState) -> bool {
+    went_down(i, egui::Modifiers::NONE, egui::Key::Space)
+}
+/// Consumes the key. One that is held down repeats itself, and counts once.
+fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) -> bool {
+    let mut down = false;
+    i.events.retain(|event| match event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if *key == own && modifiers.matches_logically(held) => {
+            down |= !repeat;
+            false
+        }
+        _ => true,
+    });
+    down
 }
 
 impl Studio {
@@ -561,8 +586,7 @@ impl Studio {
         if let Some(live) = &mut self.tape.live {
             live.press(&armed)?;
             self.transport_status = live.told().into();
-            // The recordings of the tracks fall silent, or come back.
-            self.mix();
+            self.trade();
         }
         Ok(())
     }
@@ -572,9 +596,15 @@ impl Studio {
         if let Some(live) = &mut self.tape.live {
             live.turn(live.button(), &armed)?;
             self.transport_status = live.told().into();
-            self.mix();
+            self.trade();
         }
         Ok(())
+    }
+    /// The recordings of the punched tracks fall silent as their inputs open,
+    /// or come back as those close, without waiting for the next frame.
+    fn trade(&mut self) {
+        self.mix();
+        self.open_inputs();
     }
     /// The armed tracks, each with the other side of its pair.
     fn armed_lanes(&self) -> BTreeSet<usize> {
@@ -593,13 +623,16 @@ impl Studio {
     }
     /// Plays from the cursor and records in the background, for punches.
     pub(super) fn begin_punches(&mut self) -> Result<()> {
-        let at_once = std::mem::take(&mut self.tape.ready);
-        self.take(at_once)
+        self.take(self.tape.ready)?;
+        self.tape.ready = false;
+        Ok(())
     }
     /// Record now, at the selection or from the cursor on.
     pub(super) fn record(&mut self) -> Result<()> {
+        self.take(true)?;
+        // Until then another try still records.
         self.tape.ready = false;
-        self.take(true)
+        Ok(())
     }
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
@@ -775,15 +808,13 @@ impl Studio {
             return;
         };
         let typing = ctx.wants_keyboard_input();
-        let space =
-            |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
         if ctx.input_mut(cancel_key) {
             live.cancel();
         } else if ctx.input_mut(record_key) {
             if let Err(e) = self.press_live() {
                 self.status = format!("Error · {e}");
             }
-        } else if !typing && ctx.input_mut(space) {
+        } else if !typing && ctx.input_mut(play_key) {
             live.stop();
         }
     }
@@ -924,9 +955,14 @@ impl Studio {
                 let files = files.collect::<Vec<_>>();
                 let earlier = match &punches {
                     Some(punches) => {
-                        let (missed, all) = cut(&mut new, &kept, punches);
-                        if missed > 0 {
-                            trouble.push(format!("{missed} of {all} punches hold no audio"));
+                        for (track, missed) in cut(&mut new, &kept, punches) {
+                            // Both sides of a pair miss the same ones.
+                            if before.linked([track]).first() == Some(&track) {
+                                let name = &before.tracks[track].name;
+                                let missed = missed.iter().map(usize::to_string);
+                                let missed = missed.collect::<Vec<_>>().join(", ");
+                                trouble.push(format!("{name}: no audio in punch {missed}"));
+                            }
                         }
                         // What cannot be placed at all is kept beside the session.
                         let empty =
