@@ -449,7 +449,7 @@ fn quantized_notes_do_not_bring_other_clips_into_the_selection() -> Result<()> {
         let mut w = window()?;
         let mut doc = w.studio.doc.clone().unwrap();
         let clip = &mut doc.tracks[0].clips[0];
-        (clip.start, clip.offset, clip.frames) = (23_000, 0, 900);
+        (clip.start, clip.offset, clip.frames) = (18_100, 0, 800);
         let midi = doc.tracks[2].midi.as_mut().unwrap();
         let events = std::sync::Arc::make_mut(&mut midi.events);
         (events[2].tick, events[3].tick) = (400, 470);
@@ -457,10 +457,12 @@ fn quantized_notes_do_not_bring_other_clips_into_the_selection() -> Result<()> {
         w.studio.refresh(doc, path, pool)?;
         mark(&mut w, 19_000..23_000, (0, 2));
         press(&mut w, Page::Quantize, |o| {
-            o.settings.note = Some((4, Shape::Straight));
+            o.settings.note = Some((16, Shape::Straight));
             o.settings.audio = audio;
         });
         assert_eq!(w.studio.status, "Quantized 1 note");
+        // The note went ahead of the clip, to 18,000.
+        assert_eq!(w.studio.picked_notes()?.len(), 1);
         let picked = w.studio.work().map_or(0, |a| a.clips.len());
         assert_eq!(picked, 0, "{:?}", w.studio.span);
     }
