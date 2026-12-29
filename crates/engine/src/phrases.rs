@@ -436,6 +436,7 @@ impl Sheet {
     /// and begin them behind it.
     pub fn renew(&mut self, notes: &BTreeSet<usize>) {
         let mut moved = Vec::new();
+        let mut changed = BTreeSet::new();
         self.events.retain_mut(|(e, n)| {
             let Some(n) = n.filter(|n| notes.contains(n)) else {
                 return true;
@@ -443,7 +444,12 @@ impl Sheet {
             let on = e.on();
             let note = &self.notes[n];
             let old = e.tick;
-            *e = if on { note.on() } else { note.end() };
+            let new = if on { note.on() } else { note.end() };
+            let key = |e: &Event| (e.tick, e.status & 15, e.data[0]);
+            if key(e) != key(&new) {
+                changed.insert(n);
+            }
+            *e = new;
             if e.tick != old {
                 let among = if on { Among::After } else { Among::Before };
                 moved.push((among, (e.clone(), Some(n))));
@@ -451,7 +457,7 @@ impl Sheet {
             e.tick == old
         });
         self.merge(moved);
-        self.pair(notes);
+        self.pair(&changed);
     }
     /// The first end of a key is that of its first note. Where several of a key
     /// begin or end at one tick, put them in the order that says so.
