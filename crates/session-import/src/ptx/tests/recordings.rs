@@ -1078,6 +1078,47 @@ fn a_take_that_has_no_room_leaves_it_to_the_others() {
 }
 
 #[test]
+fn a_track_that_cannot_be_written_costs_the_others_nothing() {
+    let mono = padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, 8_000);
+    let wide = record(2, [2, 16], 48_000, "Another", 1, 0);
+    let mut song = Song::new(&listing([mono, wide]));
+    take(&song.file("A.wav"), MONO, 48_000, 900);
+    take(&song.file("B.wav"), WIDE, 48_000, 900);
+    let mut faded = clip("A.wav", 900_000, 0, 900);
+    faded.fades = Some(brotools_engine::Fades {
+        in_shape: Default::default(),
+        out_shape: Default::default(),
+        first: 0,
+        end: 900,
+        fade_in: 10,
+        fade_out: 10,
+    });
+    let mut loud = clip("A.wav", 910_000, 0, 900);
+    loud.gain = 2.;
+    song.track("Mono").clips.extend([faded, loud]);
+    song.track("Wide")
+        .clips
+        .push(clip("B.wav", 900_000, 0, 900));
+    let folder = song.file("");
+    let project = song.original.project();
+    let mut fits = false;
+    // Once there is room for the take that can be written, it stays.
+    for more in (0..12_000).step_by(50) {
+        let earlier = Earlier {
+            most: song.raw.len() + more,
+            ..Before::Nothing.into()
+        };
+        let out = super::super::save(&song.raw, &folder, false, project, &song.now, earlier);
+        let there = listed(&out.unwrap().bytes);
+        assert!(!there.contains(&"A.wav".into()));
+        let now = there.contains(&"B.wav".into());
+        assert!(now || !fits, "{more}");
+        fits = now;
+    }
+    assert!(fits);
+}
+
+#[test]
 fn a_date_that_changes_during_a_save_elsewhere_stops_it() {
     let mut song = Song::new(&blocks(0));
     take(&song.file("Vox.wav"), MONO, 48_000, 900);
