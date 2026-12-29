@@ -1,6 +1,8 @@
 //! AIFF files are media like any other.
-use brotools_engine::{Result, Session, broadcast, inspect_wav};
-use std::fs;
+use brotools_engine::{
+    Container, Depth, Result, Session, WavTake, broadcast, inspect_wav, stamp, time_reference,
+};
+use std::{fs, path::Path};
 
 fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut buf = [&id[..], &(data.len() as u32).to_be_bytes(), data].concat();
@@ -156,5 +158,113 @@ fn a_broken_one_is_refused() -> Result<()> {
     let compressed = file(Some(b"ulaw"), 16, 1, 0, &[0; 8]);
     fs::write(&path, compressed)?;
     assert!(inspect_wav(&path).is_err());
+    Ok(())
+}
+
+/// Two of these in every frame.
+const SENT: [f32; 14] = [
+    0., 0.5, -1., 0.25, -0.125, 0.75, 0.5, -0.5, 0.25, 0.125, -0.25, 0., 0.5, -0.75,
+];
+fn heard(path: &Path) -> Result<Vec<f32>> {
+    let mut wav = brotools_engine::open_audio(path)?;
+    let spec = wav.spec();
+    let full = (1u64 << (spec.bits_per_sample - 1)) as f32;
+    Ok(match spec.sample_format {
+        hound::SampleFormat::Float => wav.samples::<f32>().collect::<hound::Result<_>>()?,
+        hound::SampleFormat::Int => {
+            let read = wav.samples::<i32>().map(|x| Ok(x? as f32 / full));
+            read.collect::<hound::Result<_>>()?
+        }
+    })
+}
+
+#[test]
+fn a_recording_is_an_aiff_at_each_bit_depth_and_can_be_timed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (depth, channels) in Depth::ALL.into_iter().flat_map(|d| [(d, 1), (d, 2)]) {
+        let path = dir.path().join(format!("{depth:?}{channels}.aif"));
+        let out = fs::File::create(&path)?;
+        let mut take = WavTake::within(Container::Aiff, out, channels, 44_100, depth)?;
+        // The checkpoint after an odd number of bytes must leave no trace.
+        for (i, x) in SENT[..12 + usize::from(channels)].iter().enumerate() {
+            take.write_sample(*x)?;
+            if i % 2 == 1 {
+                take.flush()?;
+            }
+        }
+        take.finalize()?;
+        drop(take);
+        let sent = &SENT[..12 + usize::from(channels)];
+        assert_eq!(heard(&path)?, sent, "{depth:?} {channels}");
+        let plain = fs::read(&path)?;
+        let size = u32::from_be_bytes(plain[4..8].try_into()?);
+        assert_eq!(size as usize + 8, plain.len());
+        assert_eq!(
+            &plain[8..12],
+            if depth == Depth::Float {
+                b"AIFC"
+            } else {
+                b"AIFF"
+            }
+        );
+        assert_eq!(time_reference(&path)?, None);
+        // Cut short, it is no recording any more.
+        let cut = dir.path().join("cut.aif");
+        fs::write(&cut, &plain[..plain.len() - 2])?;
+        assert!(inspect_wav(&cut).is_err());
+
+        let file = fs::File::options().read(true).write(true).open(&path)?;
+        stamp(&file, 4_147_199_999)?;
+        assert_eq!(time_reference(&path)?, Some(4_147_199_999));
+        // Now it is read like the AIFF of any other program.
+        assert_eq!(heard(&path)?, sent);
+        let timed = fs::read(&path)?;
+        assert_eq!(timed.len(), plain.len());
+        assert!(stamp(&file, 5).is_err());
+        assert_eq!(fs::read(&path)?, timed);
+        // Wherever writing it stops, no wrong time shows.
+        let from = plain.iter().zip(&timed).position(|(a, b)| a != b).unwrap() - 3;
+        for end in 0..8 {
+            let mut part = plain.clone();
+            part[from + 4..][..end].copy_from_slice(&timed[from + 4..][..end]);
+            fs::write(&cut, &part)?;
+            assert_eq!(time_reference(&cut)?, None);
+            assert_eq!(heard(&cut)?, sent);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_recorder_that_fails_amid_a_size_leaves_an_aiff_that_opens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("take.aif");
+    for depth in Depth::ALL {
+        // From a size that ends in high bytes to one that carries over.
+        let align = 2 * depth.bytes();
+        let (few, many) = (65_400 / align, 65_400 / align + 40);
+        let write = |frames: u32| -> Result<Vec<u8>> {
+            let out = fs::File::create(&path)?;
+            let mut take = WavTake::within(Container::Aiff, out, 2, 48_000, depth)?;
+            (0..2 * frames).try_for_each(|n| take.write_sample((n % 64) as f32 / 64.))?;
+            take.finalize()?;
+            Ok(fs::read(&path)?)
+        };
+        let (before, after) = (write(few)?, write(many)?);
+        let head = after.len() - (many * align) as usize;
+        let sizes = (0..head).filter(|&at| before[at] != after[at]);
+        let sizes = sizes.map(|at| at + 1).collect::<Vec<_>>();
+        assert!(sizes.len() >= 6);
+        for end in [&[0][..], &sizes].concat() {
+            let mut part = after.clone();
+            part[end..head].copy_from_slice(&before[end..head]);
+            fs::write(&path, &part)?;
+            let frames = inspect_wav(&path)?.1;
+            assert!(
+                (few.into()..=many.into()).contains(&frames),
+                "{depth:?} {end}: {frames}"
+            );
+        }
+    }
     Ok(())
 }
