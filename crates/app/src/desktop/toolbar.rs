@@ -31,7 +31,7 @@ enum Part {
 }
 const PARTS: [(Part, f32); 6] = [
     (Part::Modes, 130.),
-    (Part::Zoom, 60.),
+    (Part::Zoom, 108.),
     (Part::Tools, 245.),
     (Part::Counters, 334.),
     (Part::Grid, 166.),
@@ -99,36 +99,6 @@ impl Studio {
             }
         }
     }
-    fn zooms(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
-        for (left, name, help, factor) in [
-            (6., "zoom-out-h", "Zoom out", 0.5),
-            (30., "zoom-in-h", "Zoom in", 2.),
-        ] {
-            let place = at(o, 13., left, 33., 22.);
-            let press = key(ui, place, Key::new(help, help));
-            icons::mark(ui, place, name, LABEL);
-            if press.clicked() {
-                self.magnify(self.cursor, factor);
-            }
-        }
-        let place = at(o, 50., 6., 20., 46.);
-        let press = key(ui, place, Key::new("Fit", "Show the whole session · Alt+A"));
-        text(ui, place.center(), Align2::CENTER_CENTER, 10., LABEL, "all");
-        if press.clicked() {
-            (self.zoom, self.scroll) = (1., 0.);
-        }
-    }
-    /// Zooms and keeps this moment in the middle of the window.
-    pub(super) fn magnify(&mut self, center: u64, factor: f32) {
-        self.zoom = (self.zoom * factor).clamp(1., 65_536.);
-        let visible = self.end.max(1) as f64 / f64::from(self.zoom);
-        let hidden = self.end as f64 - visible;
-        let first = center as f64 - visible / 2.;
-        self.scroll = match hidden > 0. {
-            true => (first / hidden).clamp(0., 1.),
-            false => 0.,
-        };
-    }
     fn tools(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         use tools::Tool;
         let help = |t: Tool| Tool::ALL.iter().find(|e| e.0 == t).map_or("", |e| e.2);
@@ -153,6 +123,9 @@ impl Studio {
             let on = self.tool == tool || smart && tool != Tool::Zoom;
             let press = key(ui, place, Key::new(name, help(tool)).lit(on, BLUE));
             icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+            if tool == Tool::Zoom {
+                self.zoomer_pressed(&press);
+            }
             if press.clicked() {
                 self.tool = tool;
             }
