@@ -1031,3 +1031,52 @@ fn a_count_off_leaves_keys_and_live_buses_in_step() -> Result<()> {
     assert!(off.fold(0., f32::max) < 1e-4);
     Ok(())
 }
+#[test]
+fn a_change_within_another_ends_with_that() -> Result<()> {
+    let desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    let before = desk.out.changes();
+    let whole = desk.out.change();
+    for _ in 0..2 {
+        drop(desk.out.change());
+        // Blocks still keep to what they had.
+        assert_eq!(desk.out.changes(), before + 1);
+    }
+    drop(whole);
+    assert_eq!(desk.out.changes(), before + 2);
+    Ok(())
+}
+#[test]
+fn curves_wait_until_the_last_ones_have_faded() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    desk.constant = Some(0.);
+    let [path, wav] = ["Steady.brotools", "Steady.wav"].map(|f| desk.dir.path().join(f));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut file = hound::WavWriter::create(&wav, spec)?;
+    (0..48_000).try_for_each(|_| file.write_sample(1f32))?;
+    file.finalize()?;
+    let doc = Session::stems(&path, &[wav])?;
+    let player = doc.metered(&path, &mut MediaPool::default())?;
+    let playing = desk.out.play(player, None)?;
+    let mut last = desk.steps(40)[1];
+    // The second and the third come within the fade of the one before.
+    for (gain, blocks) in [(0.2, 1), (0.8, 1), (0.4, 20)] {
+        let point = brotools_engine::GainPoint {
+            frame: 0,
+            gain,
+            step: false,
+        };
+        let curves = brotools_engine::Curves::new(vec![vec![point].into()]);
+        desk.out.turn(&playing, curves)?;
+        for f in desk.steps(blocks).as_chunks::<4>().0 {
+            assert!((f[1] - last).abs() < 0.02, "from {last} to {}", f[1]);
+            last = f[1];
+        }
+    }
+    assert!((last - 0.4).abs() < 1e-4, "{last}");
+    Ok(())
+}
