@@ -223,7 +223,7 @@ impl Studio {
             let (beats, unit) = bars.signature(self.cursor);
             let micros = self.score.tempo_at_tick(bars.tick(self.cursor));
             let tempo = 60_000_000. / f64::from(micros.max(1));
-            let count = self.count_shown(&bars);
+            let count = self.count_shown();
             let rows = [
                 (34., "Meter", format!("{beats}/{unit}"), C::WHITE),
                 (45., "Tempo", format!("{tempo:.4}"), C::WHITE),
