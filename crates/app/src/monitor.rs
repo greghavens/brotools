@@ -18,6 +18,11 @@ impl Transition {
         self.remaining == 0
     }
 
+    /// How much of what was before is in this frame from now.
+    pub fn left(&self, frame: usize) -> f32 {
+        self.remaining.saturating_sub(frame + 1) as f32 / self.length.max(1) as f32
+    }
+
     pub fn apply(&mut self, frames: &mut [[f32; 2]]) {
         for sample in frames.iter_mut().take(self.remaining) {
             self.remaining -= 1;
