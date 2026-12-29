@@ -420,6 +420,17 @@ fn a_step_stays_with_the_first_note_of_every_copy() -> Result<()> {
         assert_eq!(at(&doc, 0, frame), 1., "{frame}");
     }
     assert_eq!(at(&doc, 0, 299), 0.);
+    // Its first tick lies one frame in.
+    let mut doc = notes(&[(0, 1_000_000)])?;
+    doc.tracks[0].gain_points = [(0, 0., true), (100, 1., true)]
+        .map(|(frame, gain, step)| GainPoint { frame, gain, step })
+        .into();
+    let after = doc.repeat_notes(&own, 99..299, 2, false, false)?;
+    assert_eq!(after, 299..700);
+    doc.repeat_automation(&own, 99..299, after, false, Some(2))?;
+    for frame in [300, 499, 500, 501, 699] {
+        assert_eq!(at(&doc, 0, frame), 1., "{frame}");
+    }
     Ok(())
 }
 #[test]
