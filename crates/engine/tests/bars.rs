@@ -3,7 +3,7 @@ use brotools_engine::{
     Beat, Clip, GainPoint, Location, Meter, Place, Reach, Realign, Result, Session, Shifts, Track,
     midi::{Event, MidiTrack, Score},
 };
-use std::{ops::Range, sync::Arc};
+use std::sync::Arc;
 
 const ALL: Realign = Realign::Bars { samples: true };
 const THREE: Meter = Meter { beats: 3, unit: 4 };
@@ -718,13 +718,13 @@ fn a_cut_right_behind_a_new_tempo_spares_the_note_at_it() -> Result<()> {
     Ok(())
 }
 /// The only notes of a very finely timed track.
-fn fine(all: &[Range<u64>]) -> Session {
+fn fine(all: &[(u64, u64)]) -> Session {
     let mut doc = session(48_000);
     let midi = doc.tracks[1].midi.as_mut().unwrap();
     midi.ppq = 32_000;
     let events = Arc::make_mut(&mut midi.events);
     events.retain(|e| e.status == 0xff);
-    for (tick, status) in all.iter().flat_map(|n| [(n.start, 0x90), (n.end, 0x80)]) {
+    for (tick, status) in all.iter().flat_map(|n| [(n.0, 0x90), (n.1, 0x80)]) {
         let event = Event {
             tick,
             status,
@@ -749,15 +749,15 @@ fn no_note_loses_its_sound() -> Result<()> {
         assert_eq!(doc, was);
     };
     // It would play from sample 2 to 2.
-    let doc = fine(&[4..5]);
+    let doc = fine(&[(4, 5)]);
     assert_eq!(heard(&doc)?, [(3, 4)]);
     refused(doc, 1..2, EVERY);
     // Another note that would be heard for the first time makes up for nothing.
-    let doc = fine(&[4..5, 6..7]);
+    let doc = fine(&[(4, 5), (6, 7)]);
     assert_eq!(heard(&doc)?, [(3, 4), (5, 5)]);
     refused(doc, 1..2, EVERY);
     // A faster tempo reaches a note that stays where it is.
-    let mut doc = fine(&[2..3]);
+    let mut doc = fine(&[(2, 3)]);
     doc.set_tempo(0, Some(1_000_000))?;
     doc.set_tempo(8, Some(500_000))?;
     assert_eq!(heard(&doc)?, [(3, 5)]);
@@ -768,7 +768,7 @@ fn no_note_loses_its_sound() -> Result<()> {
     };
     refused(doc, 0..12, rulers);
     // A note that was silent before stops no edit.
-    let mut doc = fine(&[6..7]);
+    let mut doc = fine(&[(6, 7)]);
     doc.cut_frames(100..200, EVERY)?;
     Ok(())
 }
