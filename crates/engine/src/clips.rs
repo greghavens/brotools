@@ -96,6 +96,10 @@ impl Clip {
         let into = self.props.sync?.checked_sub(self.offset)?;
         (into < self.frames).then(|| self.start + into)
     }
+    /// One of the two hands over to the other in a crossfade.
+    pub fn crossfades(&self, other: &Self) -> bool {
+        joined(self, other)
+    }
     pub(super) fn end(&self) -> u64 {
         self.start.saturating_add(self.frames)
     }

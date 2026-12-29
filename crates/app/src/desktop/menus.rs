@@ -122,7 +122,9 @@ impl Studio {
                     }
                     later(ui, &["MIDI Editor", "Clip Effects"]);
                 });
-                later(ui, &["Clip", "Waveforms", "Transport"]);
+                later(ui, &["Clip"]);
+                ui.menu_button("Waveforms", |ui| self.waves_menu(ui));
+                later(ui, &["Transport"]);
             });
             ui.menu_button("Track", |ui| self.track_menu(ui));
             ui.menu_button("Clip", |ui| self.clip_menu(ui));

@@ -138,6 +138,7 @@ struct Cached {
     /// The file has two channels of its own.
     wide: bool,
     audio: Arc<Vec<Frame>>,
+    summary: std::sync::OnceLock<Arc<sound::Summary>>,
 }
 #[derive(Default, Clone)]
 pub struct MediaPool {
@@ -218,6 +219,7 @@ impl MediaPool {
                     stamp,
                     wide,
                     audio: Arc::new(data),
+                    summary: Default::default(),
                 })
                 .audio
                 .clone())
@@ -237,6 +239,26 @@ impl MediaPool {
             return Err(format!("media changed since opening: {}", path.display()).into());
         }
         Ok(())
+    }
+    /// What to draw for every side of the clip, so a mono clip has one and
+    /// stereo two.
+    pub fn sounds(&self, path: &Path, hz: u32, clip: &Clip) -> Result<Vec<Sound>> {
+        let entry = |media: &Path| -> Result<&Cached> {
+            let key = (parent(path).join(media).canonicalize()?, hz);
+            Ok(self.files.get(&key).ok_or("unprepared media")?)
+        };
+        let of = |from: &Cached, side| {
+            let summary = || Arc::new(sound::Summary::new(&from.audio));
+            Sound::new(&from.audio, from.summary.get_or_init(summary), clip, side)
+        };
+        let left = entry(&clip.media)?;
+        match &clip.right {
+            Some(right) => Ok(vec![of(left, Some(0))?, of(entry(&right.media)?, Some(1))?]),
+            None if left.wide && clip.props.channel.is_none() => {
+                Ok(vec![of(left, Some(0))?, of(left, Some(1))?])
+            }
+            None => Ok(vec![of(left, clip.props.channel.map(usize::from))?]),
+        }
     }
     /// The visible document owns the tiles. Weak references allow every
     /// unchanged interval to be reused without retaining old waveform data.

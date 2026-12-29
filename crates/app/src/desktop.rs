@@ -46,6 +46,7 @@ mod tools;
 mod tracks;
 mod universe;
 mod usage;
+mod waves;
 mod window;
 use super::*;
 use brotools_engine::{History, MediaPool};
@@ -173,7 +174,6 @@ type Prepared = (
     Option<u32>,
     Option<audio_io::Pick>,
 );
-type WaveTile = Arc<Vec<[f32; 2]>>;
 #[derive(Default)]
 struct Studio {
     scan: Option<preflight::Scan>,
@@ -212,7 +212,8 @@ struct Studio {
     path: PathBuf,
     history: History,
     pool: MediaPool,
-    peaks: Vec<Vec<Vec<WaveTile>>>,
+    peaks: waves::Sounds,
+    waves: waves::Waves,
     recording: Option<record::Recording>,
     tape: live::Tape,
     playback: Option<Playback>,
@@ -701,18 +702,7 @@ impl Studio {
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
-        let mut peaks = Vec::new();
-        for (i, t) in doc.tracks.iter().enumerate() {
-            let own = t.sounding().iter().map(|c| {
-                let tiles = pool.peak_tiles(&path, doc.sample_rate, c, 8192);
-                // What does not play may be missing.
-                match doc.is_active(i) {
-                    true => tiles,
-                    false => Ok(tiles.unwrap_or_default()),
-                }
-            });
-            peaks.push(own.collect::<Result<Vec<_>>>()?);
-        }
+        let peaks = waves::load(&doc, &path, &pool)?;
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
         if !same {
@@ -1769,6 +1759,7 @@ impl Studio {
             egui::Sense::click_and_drag(),
         );
         let left = r.left() + head;
+        let drawing = waves::Sight { start, left, scale };
         let x = |frame: u64| left + ((frame as f64 - start) * scale) as f32;
         let frame = |x: f32| (start + f64::from(x - left) / scale).round().max(0.) as u64;
         let chosen = match self.grid {
@@ -2291,12 +2282,15 @@ impl Studio {
                         .and_then(find)
                         .map(|h| (i, h.0));
                 }
+                let crossings = match self.waves.overlapped {
+                    true => waves::crossings(shown, &order, drawing.frames(lane)),
+                    false => Default::default(),
+                };
                 for &j in &order {
                     let clip = &shown[j];
                     let color = tracks::clip_color(doc, i, j);
                     let selected = !frozen && chosen_clips.contains(&(i, j));
                     let whole = place(clip);
-                    let (x1, x2) = (whole.left(), whole.right());
                     let rect = whole.intersect(lane);
                     if !rect.is_positive() {
                         continue;
@@ -2323,39 +2317,22 @@ impl Studio {
                         p.rect_filled(rect, 1., face);
                     }
                     let cp = p.with_clip_rect(rect.shrink(1.));
-                    // Left lies above right.
-                    let sides = &self.peaks[i][j];
-                    let tall = rect.height() / sides.len().max(1) as f32;
-                    for (n, peaks) in sides.iter().enumerate() {
-                        let mid = rect.top() + (n as f32 + 0.5) * tall;
-                        let reach = tall / 2. - 2.;
-                        cp.hline(rect.x_range(), mid, Stroke::new(1_f32, ink));
-                        let bin = |px: f32| {
-                            (((px - x1) / (x2 - x1) * peaks.len() as f32) as usize)
-                                .min(peaks.len() - 1)
-                        };
-                        for px in rect.left() as i32..rect.right().ceil() as i32 {
-                            let a = bin(px as f32);
-                            let b = bin(px as f32 + 1.);
-                            let [lo, hi] = peaks[a..=b]
-                                .iter()
-                                .fold([0f32; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])]);
-                            let source = clip.offset
-                                + frame(px as f32)
-                                    .saturating_sub(clip.start)
-                                    .min(clip.frames - 1);
-                            let gain = clip.gain.abs()
-                                * clip_view::line(&clip.props.line, source)
-                                * clip.fades.map_or(1., |f| f.level(source));
-                            cp.vline(
-                                px as f32,
-                                mid - (hi * gain).min(1.) * reach
-                                    ..=mid - (lo * gain).max(-1.) * reach,
-                                Stroke::new(1_f32, ink),
-                            );
+                    let wave = |j: usize, ink| waves::Wave {
+                        clip: &shown[j],
+                        sides: &self.peaks[i][j],
+                        ink,
+                    };
+                    let own = wave(j, ink);
+                    own.paint(&cp, rect, self.waves, &drawing);
+                    for &k in crossings.get(&j).into_iter().flatten() {
+                        // What lies under this clip shows where they cross.
+                        let both = place(&shown[k]).intersect(rect);
+                        if both.is_positive() {
+                            let p = cp.with_clip_rect(both);
+                            wave(k, ink.gamma_multiply(0.6)).paint(&p, both, self.waves, &drawing);
                         }
                     }
-                    if sides.is_empty() {
+                    if own.sides.is_empty() {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }

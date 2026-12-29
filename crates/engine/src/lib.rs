@@ -36,6 +36,8 @@ pub use routing::{Routing, Send};
 mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
+mod sound;
+pub use sound::Sound;
 mod stems;
 mod steps;
 mod stereo;

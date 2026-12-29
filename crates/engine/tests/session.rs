@@ -1915,6 +1915,14 @@ fn joined_sides_sound_the_same_and_come_apart_again() -> Result<()> {
     let clip = &doc.tracks[0].clips[0];
     let tiles = pool.peak_tiles(&path, 48000, clip, 8)?;
     assert!(tiles.len() == 2 && tiles[0] != tiles[1]);
+    // Each has a sound of its own, which agrees with it.
+    let sounds = pool.sounds(&path, 48000, clip)?;
+    assert_eq!(sounds.len(), 2);
+    for (sound, tile) in sounds.iter().zip(&tiles) {
+        let all = tile.iter();
+        let all = all.fold([0_f32; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])]);
+        assert_eq!(sound.peak(0..clip.frames as usize), all);
+    }
     let whole = pool.peak_tile(&path, 48000, clip, 8)?;
     assert_eq!(*whole, pool.peaks(&path, 48000, clip, 8)?);
     let again = pool.peak_tile(&path, 48000, clip, 8)?;
