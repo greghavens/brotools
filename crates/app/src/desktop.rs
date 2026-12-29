@@ -213,6 +213,7 @@ struct Studio {
     pool: MediaPool,
     peaks: waves::Sounds,
     waves: waves::Waves,
+    clip_show: clip_view::Shows,
     recording: Option<record::Recording>,
     tape: live::Tape,
     playback: Option<Playback>,
@@ -2280,6 +2281,15 @@ impl Studio {
                     true => waves::crossings(shown, &order, drawing.frames(lane)),
                     false => Default::default(),
                 };
+                let shadows = match self.clip_show.shadows {
+                    true => waves::overlaps(shown, &order, drawing.frames(lane)),
+                    false => Vec::new(),
+                };
+                let look = clip_view::Look {
+                    show: self.clip_show,
+                    sight: &drawing,
+                    time: &|at| rulers::show(self.units, at, &bars),
+                };
                 for &j in &order {
                     let clip = &shown[j];
                     let color = tracks::clip_color(doc, i, j);
@@ -2330,7 +2340,13 @@ impl Studio {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }
-                    clip_view::overlay(ui, &cp, clip, rect, x);
+                    look.paint(ui, &cp, clip, rect, (ink, own.sides.len()));
+                    // Clips above this one cover the rest of the shadow.
+                    for &(above, _) in shadows.iter().filter(|s| s.1 == j) {
+                        if !shown[above].crossfades(clip) {
+                            clip_view::shadow(&cp, place(&shown[above]), rect);
+                        }
+                    }
                     let edge = if selected { C::WHITE } else { C::BLACK };
                     p.rect_stroke(rect, 1., Stroke::new(1_f32, edge), egui::StrokeKind::Inside);
                 }
@@ -2445,9 +2461,25 @@ impl Studio {
                 }
                 p.vline(x(self.cursor), row.y_range(), Stroke::new(1_f32, C::WHITE));
             }
-            let p = ui.painter().with_clip_rect(r.with_min_x(left));
+            // The tracks in view, without their names.
+            let p = ui.painter_at(ui.clip_rect().with_min_x(left));
             for (t, clip) in &ghosts {
                 if let Some((_, row)) = rows.iter().find(|row| row.0 == *t) {
+                    let whole = Rect::from_x_y_ranges(
+                        x(clip.start)..=x(clip.start + clip.frames),
+                        row.y_range(),
+                    );
+                    let rect = whole.shrink2(vec2(0., 1.)).intersect(p.clip_rect());
+                    if self.clip_show.transparent && rect.is_positive() {
+                        let sides = self.pool.sounds(&self.path, doc.sample_rate, clip);
+                        p.rect_filled(rect, 1., C::from_white_alpha(28));
+                        let wave = waves::Wave {
+                            clip,
+                            sides: &sides.unwrap_or_default(),
+                            ink: C::from_white_alpha(150),
+                        };
+                        wave.paint(&p, rect, self.waves, &drawing);
+                    }
                     ghost(&p, *row, clip, x);
                 }
             }
