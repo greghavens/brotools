@@ -267,6 +267,21 @@ impl Studio {
         let span = span.map(|s| (s.tracks().into_inner(), s.range()));
         (span, self.selection, self.editors.edit.turn)
     }
+    /// The window that notes were chosen in after anything else.
+    pub(super) fn last_window(&self) -> Option<u64> {
+        let (id, then) = self.editors.recent.as_ref()?;
+        (*then == self.elsewhere()).then_some(*id)
+    }
+    /// Let the program select something by itself. If notes in a window were
+    /// the last choice of the user, they still are.
+    pub(super) fn aside<T>(&mut self, act: impl FnOnce(&mut Self) -> T) -> T {
+        let last = self.last_window();
+        let out = act(self);
+        if let Some(id) = last {
+            self.editors.recent = Some((id, self.elsewhere()));
+        }
+        out
+    }
     /// Remember the window that notes were chosen in last.
     pub(super) fn note_turn(&mut self, ed: &mut Editor) {
         let turned = std::mem::replace(&mut ed.turned, ed.hand.turn) != ed.hand.turn;
