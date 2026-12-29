@@ -103,6 +103,16 @@ fn moves(points: &Points) -> bool {
 fn feed(s: &Source, span: Span) -> Feed {
     let values = s.kids(span, 0x1029)[0].0;
     let lanes = s.kids(span, 0x260a);
+    // Every value is there twice. Only the volume may differ, by what VCA masters add,
+    // and a lane that rests holds the second one.
+    for at in [5, 13, 41] {
+        let both = [at, at + 86].map(|at| s.i32(values + at));
+        assert_eq!(both[0], both[1], "second value at {at}");
+    }
+    let first = lanes.first().map(|&l| lane(s, l)).unwrap_or_default();
+    if !first.is_empty() && !moves(&first) {
+        assert_eq!(first[0].1, s.i32(values + 87), "second volume");
+    }
     let still = |n: usize, stored: i32| {
         let lane = lanes.get(n).map(|&l| lane(s, l)).unwrap_or_default();
         if moves(&lane) {
