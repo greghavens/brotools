@@ -98,7 +98,7 @@ impl Phrase {
             // Both places in time are rounded to a frame.
             let same = place - range.start <= spot + late + 2;
             let inside = place - late < range.end;
-            Ok(if near && (inside || same) {
+            Ok(if same || near && inside {
                 tick - last
             } else {
                 0
@@ -137,24 +137,11 @@ impl Phrase {
         let own = self.events.iter().map(|x| self.begins(x));
         let own = own.collect::<Vec<_>>();
         let moves = self.early(score, range)?;
-        // The start of the same key can meet the end of the note before it.
-        let meets = |note: Option<usize>, back: u64| {
-            let note = note.map(|n| &self.notes[n]);
-            note.is_some_and(|n| {
-                let same = self.notes.iter().filter(|o| o.key == n.key);
-                same.clone()
-                    .any(|o| o.start < n.start && o.stop > n.start - back)
-            })
-        };
         let mut out = Vec::with_capacity(own.len());
         let mut starts = vec![None; self.notes.len()];
         for (i, (_, note)) in self.events.iter().enumerate() {
             let tick = at.checked_add(own[i]).ok_or(FAR)?;
-            let back = match (together, moves[i]) {
-                (Some(back), _) => back,
-                (None, back) if back > 0 && meets(*note, back) => 0,
-                (None, back) => back,
-            };
+            let back = together.unwrap_or(moves[i]);
             // The start of a note, which comes first, stands for all of it.
             let spot = match note {
                 Some(n) => *starts[*n].get_or_insert(self.spots[i]),
