@@ -679,7 +679,8 @@ impl Studio {
     /// the next frame.
     fn trade(&mut self) {
         let _together = self.ears.change();
-        self.mix();
+        // A take cannot stop for what does not fit.
+        self.set_faders();
         self.open_inputs();
     }
     /// The armed tracks, each with the other side of its pair.
@@ -759,6 +760,7 @@ impl Studio {
         // The loop may reach past the last clip, and so may the click.
         let clicks = !click::clicking(&doc).is_empty();
         let least = rest.minimum_frames;
+        let own = rest.end()?;
         if looped || clicks {
             let most = record::riff_limit(multitrack::widest(&armed));
             let far = length.map_or(start.saturating_add(most), |_| end.saturating_add(after));
@@ -777,6 +779,10 @@ impl Studio {
         player.set_loop(range.filter(|_| looped))?;
         if rolled && !looped && length.is_some() {
             player.end_at(end.saturating_add(after));
+        }
+        if clicks && !looped {
+            // Nothing else goes on for that.
+            player.rest_at(own);
         }
         // Whether the devices share a clock shows later, so none is assumed.
         let delay = player.latency() as u64;
