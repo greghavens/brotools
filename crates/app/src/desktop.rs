@@ -1711,12 +1711,14 @@ impl Studio {
                     self.mode = mode;
                 }
             }
-            let again = ctx.input(window::repeats);
             for (tool, _, _, key) in tools::Tool::ALL {
                 if plain(key) {
                     // The same key goes through the kinds of a tool.
-                    if tool == tools::Tool::Pencil && self.tool == tool && !again {
-                        self.editors.shape = self.editors.shape.next();
+                    for _ in 0..ctx.input(|i| window::presses(i, key)) {
+                        if tool == tools::Tool::Pencil && self.tool == tool {
+                            self.editors.shape = self.editors.shape.next();
+                        }
+                        self.tool = tool;
                     }
                     self.tool = tool;
                 }
