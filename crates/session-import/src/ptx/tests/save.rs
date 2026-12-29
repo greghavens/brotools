@@ -592,7 +592,7 @@ fn marked(rows: &[Vec<u8>], copy: &[Vec<u8>]) -> Desk {
     blocks.extend([block(0x271a, 1, &ruler), list(0x2030, rows)]);
     Desk::new(&blocks)
 }
-fn some_markers() -> Vec<Vec<u8>> {
+pub(super) fn some_markers() -> Vec<Vec<u8>> {
     vec![
         full_marker(1, "Intro", 0, &[1, 2, 3]),
         full_marker(4, "Verse", 96_000, &[4, 5, 6]),

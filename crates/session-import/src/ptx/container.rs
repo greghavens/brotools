@@ -56,7 +56,10 @@ impl Container {
         if raw[17] != 0 || raw[18] != 5 {
             return Err("unsupported session generation. Only little-endian PTX (version 10 and later) is readable".into());
         }
-        let data = unmask(raw);
+        Self::plain(unmask(raw))
+    }
+    /// A document without its mask. The first page never has one.
+    pub fn plain(data: Vec<u8>) -> Result<Self> {
         let mut blocks = Vec::new();
         let mut at = HEADER;
         let mut budget = MAX_BLOCKS;
@@ -71,6 +74,13 @@ impl Container {
             at = block.body.end;
             blocks.push(block);
         }
+        // The first block holds the place of the last one instead of a kind.
+        if let Some(first) = blocks
+            .first_mut()
+            .filter(|b| b.body.end == HEADER + PREFIX + 4)
+        {
+            first.kind = 0;
+        }
         Ok(Self { data, blocks })
     }
     /// The only table of this kind. A second one would mean edits we cannot place.
@@ -84,6 +94,9 @@ impl Container {
     }
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
     }
     pub fn cursor(&self, range: Range<usize>) -> Cursor<'_> {
         Cursor {

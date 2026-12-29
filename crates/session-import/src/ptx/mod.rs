@@ -3,6 +3,7 @@ mod clips;
 mod container;
 mod desk;
 mod document;
+mod index;
 mod lanes;
 mod markers;
 mod mixer;
