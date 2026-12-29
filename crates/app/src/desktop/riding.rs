@@ -1,9 +1,10 @@
 //! Faders that are moved while the session plays, and what that writes.
 //!
 //! What a hand does is kept apart as moves over the volume that a track has.
-//! With every frame of the window the session gets them, unless a dialog or a
-//! render has it to itself. Then they wait. The stream plays by curves without
-//! the held faders, whose levels are put on top.
+//! With every frame of the window the session gets them. The stream plays by
+//! curves without the held faders, whose levels are put on top. A pass belongs
+//! to one playback, and goes on in a stream that takes its place. It ends when
+//! a dialog or a render has the session to itself.
 use super::*;
 use brotools_engine::{
     Attribute, AutomationMode, Control as Knob, Kind, Points, Ride, Track, Volume, level_at, write,
@@ -26,6 +27,7 @@ pub(super) enum Hand {
 type Hands = BTreeMap<Hand, Option<Instant>>;
 
 /// A fader that is being written, or was and waits for the session.
+#[derive(Clone)]
 struct Hold {
     track: usize,
     /// Without the VCA masters above it.
@@ -33,6 +35,8 @@ struct Hold {
     ride: Ride,
     hands: Hands,
     open: bool,
+    /// It was made ready for a pass that has not begun. Nothing is written yet.
+    fresh: bool,
     /// What the session had before the moves, and has with them.
     wrote: Option<(Volume, Volume)>,
 }
@@ -56,8 +60,12 @@ impl Hold {
         Ok((base, ride, done))
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Riding {
+    /// The playback that can be written.
+    of: Option<Arc<Control>>,
+    /// An undo ended the pass. Tracks in write mode wait for the next one.
+    spent: bool,
     /// In the order they began. A track has at most one that is open.
     holds: Vec<Hold>,
     /// How far the pass has been followed, and the turns of the loop by then.
@@ -69,8 +77,6 @@ pub(super) struct Riding {
     sent: Vec<Points>,
     /// It could not take others yet.
     late: bool,
-    /// An edit takes over. What is still to be noted goes into its step.
-    pub joins: bool,
     /// Whose controls are being moved.
     pub hand: Hand,
 }
@@ -80,10 +86,11 @@ impl Riding {
         self.sent = curves(&heard.tracks);
         self.late = false;
     }
-    /// It goes on in place of another one, and counts anew.
-    pub fn goes_on(&mut self) {
-        if let Some(place) = &mut self.place {
-            place.1 = 0;
+    /// This stream plays, in place of another one if that `goes_on` in it.
+    pub fn begin(&mut self, ctrl: &Arc<Control>, goes_on: bool) {
+        self.of = Some(ctrl.clone());
+        if !goes_on {
+            (self.place, self.spent) = (None, false);
         }
     }
     /// The session has other tracks. `places` has the new place of each.
@@ -98,12 +105,12 @@ impl Riding {
     }
     /// Another session.
     pub fn forget(&mut self) {
-        (self.holds, self.place) = Default::default();
+        (self.of, self.holds, self.place) = Default::default();
         self.punched.clear();
     }
     /// There are moves that the session does not have yet.
     pub fn waits(&self) -> bool {
-        !self.holds.is_empty() || !self.punched.is_empty()
+        self.holds.iter().any(|h| !h.fresh) || !self.punched.is_empty()
     }
     fn mode(&self, doc: &Session, i: usize) -> AutomationMode {
         match self.punched.contains(&i) {
@@ -197,11 +204,16 @@ fn brief(mode: AutomationMode) -> bool {
 
 impl Studio {
     /// Automation is written while the session plays. A take has its own plans
-    /// for the session, so nothing is written during one.
+    /// for the session, so nothing is written during one, nor behind a dialog.
     fn rides(&self) -> bool {
-        let counting = |p: &Playback| p.ctrl.waits.load(Relaxed) > 0;
-        let plays = self.playback.as_ref().is_some_and(|p| !counting(p));
-        plays && !self.paused && self.tape.live.is_none()
+        let counts = |p: &&Playback| p.ctrl.waits.load(Relaxed) > 0;
+        let plays = self.ridden().is_some_and(|p| !counts(&p));
+        plays && !self.paused && !self.taken()
+    }
+    /// The playback if it can be written, and is not that of a take.
+    fn ridden(&self) -> Option<&Playback> {
+        let of = self.riding.of.as_ref()?;
+        self.playback.as_ref().filter(|p| Arc::ptr_eq(&p.ctrl, of))
     }
     /// Whether a fader can be moved now. One that follows its automation can
     /// only be written.
@@ -263,7 +275,7 @@ impl Studio {
             }
         }
         if over {
-            self.write_rides(false);
+            self.write_rides();
             self.mix();
         }
     }
@@ -290,6 +302,10 @@ impl Studio {
             if let Some(hold) = open.find(|h| h.track == n) {
                 hold.level = level;
                 hold.note(self.cursor);
+                if hold.fresh && !doc.tracks[n].is_ridden() {
+                    // It stays there even if the pass never begins.
+                    doc.tracks[n].set_level(level);
+                }
             } else if doc.tracks[n].is_ridden() {
                 kept = kept.or((level != doc.tracks[n].level_at(self.cursor)).then_some(n));
                 continue;
@@ -320,24 +336,36 @@ impl Studio {
         self.advance();
         let now = Instant::now();
         self.let_go(|_, until| until.is_some_and(|until| now >= until));
-        self.write_rides(false);
+        self.write_rides();
         if self.riding.late {
             self.mix();
         }
     }
     /// Notes all that the transport went through since the last time.
     fn advance(&mut self) {
-        let play = self.playback.as_ref().filter(|_| self.rides());
-        let Some(now) = play.and_then(|p| p.ctrl.moment()) else {
+        let Some(now) = self.ridden().and_then(|p| p.ctrl.moment()) else {
             return;
         };
+        if self.asked() {
+            // The session stays as the dialog or the render has found it.
+            if self.give_up() {
+                self.end_step();
+                self.mix();
+            }
+            // What it plays meanwhile is not written later either.
+            self.riding.place = Some((now.at, now.turns));
+            return;
+        }
+        if !self.rides() {
+            return;
+        }
         let (from, before) = *self.riding.place.get_or_insert((now.began, 0));
         let mut changed = self.begin_writes(from);
-        let turns = match now.turns.saturating_sub(before) {
-            // It changed over to another stream right there.
-            0 if now.at < from => 1,
-            turns => turns,
-        };
+        let turns = now.turns.saturating_sub(before);
+        if turns > 0 || now.at != from {
+            // What was made ready has begun.
+            self.riding.holds.iter_mut().for_each(|h| h.fresh = false);
+        }
         if turns > 0
             && let Some(range) = self.prepared.0.clone()
         {
@@ -362,14 +390,21 @@ impl Studio {
     }
     /// Tracks in write mode are written from here on.
     fn begin_writes(&mut self, from: u64) -> bool {
-        let Some(doc) = &self.doc else { return false };
+        let Some(doc) = self.doc.as_ref().filter(|_| !self.riding.spent) else {
+            return false;
+        };
         let mut began = false;
         for (i, track) in doc.tracks.iter().enumerate() {
             // Only a basic folder has no fader.
             let writes = self.riding.mode(doc, i) == AutomationMode::Write;
             if writes && track.kind() != Kind::Folder && self.riding.open(i).is_none() {
                 let level = self.riding.own(doc, i, from);
-                self.riding.holds.push(new(i, level, from));
+                // It begins once something was played.
+                let fresh = true;
+                self.riding.holds.push(Hold {
+                    fresh,
+                    ..new(i, level, from)
+                });
                 began = true;
             }
         }
@@ -380,6 +415,8 @@ impl Studio {
     fn close_all(&mut self, at: u64) -> Vec<(usize, f32, Hands)> {
         let mut held = Vec::new();
         let Some(doc) = &self.doc else { return held };
+        // These have not begun.
+        self.riding.holds.retain(|h| !h.fresh);
         for hold in self.riding.holds.iter_mut().filter(|h| h.open) {
             hold.note(at);
             hold.open = false;
@@ -403,26 +440,110 @@ impl Studio {
     pub(super) fn finish_pass(&mut self) -> bool {
         self.advance();
         self.riding.place = None;
-        if self.riding.holds.is_empty() {
-            self.end_step();
-            return false;
+        let held = !self.riding.holds.is_empty();
+        if held {
+            let at = self.ridden().and_then(|p| p.ctrl.moment());
+            self.close_all(at.map_or(self.cursor, |m| m.at));
         }
-        let at = self.playback.as_ref().and_then(|p| p.ctrl.moment());
-        self.close_all(at.map_or(self.cursor, |m| m.at));
         self.end_step();
-        true
+        held
     }
-    /// Ends what is being written, but not the pass. An undo comes next.
+    /// Nothing more is written, and what was so far stays. Returns whether
+    /// anything was held.
+    pub(super) fn give_up(&mut self) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        let held = !self.riding.holds.is_empty();
+        for hold in self.riding.holds.drain(..).filter(|h| h.open && !h.fresh) {
+            if doc.tracks[hold.track].props.automation.mode == AutomationMode::Write {
+                self.riding.punched.insert(hold.track);
+            }
+        }
+        held
+    }
+    /// Ends what is being written, as an undo comes next. What is played after
+    /// that belongs to another state, so no track goes on by itself.
     pub(super) fn break_rides(&mut self) {
         for hold in &mut self.riding.holds {
             hold.open = false;
         }
-        self.write_rides(true);
+        self.write_rides();
+        self.riding.spent = true;
+        if let Some(doc) = &self.doc {
+            self.history.close(doc);
+        }
+    }
+    /// An edit made `next` of the session as it was a moment ago. Whatever was
+    /// written since goes into both, so that it is no part of the edit. The
+    /// pass ends here unless it `goes_on` in another stream.
+    pub(super) fn carry_rides(&mut self, next: &mut Session, goes_on: bool) {
+        let Some(from) = self.doc.clone() else { return };
+        if self.ridden().is_none() && !self.riding.waits() {
+            return;
+        }
+        match goes_on {
+            true => {
+                self.advance();
+                self.write_rides();
+            }
+            false => {
+                self.finish_pass();
+                self.riding.of = None;
+            }
+        }
+        let Some(to) = self.doc.as_ref().filter(|to| **to != from) else {
+            return;
+        };
+        let places = solo::Solo::places(&from, next);
+        let pairs = from.tracks.iter().zip(&to.tracks).zip(places);
+        for ((was, is), place) in pairs {
+            let Some(track) = place.and_then(|n| next.tracks.get_mut(n)) else {
+                continue;
+            };
+            // What the edit has set itself stays.
+            if track.volume() == was.volume() {
+                (track.gain, track.gain_points) = is.volume();
+            }
+            if track.props.automation.mode == was.props.automation.mode {
+                track.props.automation.mode = is.props.automation.mode;
+            }
+        }
+        self.history.amend(from, to.clone());
+    }
+    /// Tracks in write mode are heard as they will be written from the very
+    /// first frame of this player on, and faders that are held stay there.
+    pub(super) fn arm_rides(&mut self, player: &mut Player, goes_on: bool) -> Result<()> {
+        if !goes_on && !self.taken() {
+            self.riding.spent = false;
+            self.begin_writes(player.position());
+        }
+        let Some(doc) = self.doc.as_ref().filter(|_| !self.riding.holds.is_empty()) else {
+            return Ok(());
+        };
+        let levels = self.strips(doc)?;
+        let mixer = player.mixer();
+        for (i, level) in levels.iter().enumerate() {
+            mixer.set(i, level);
+        }
+        self.riding.sent = curves(&levels);
+        player.turn_over(&mut brotools_engine::Curves::new(self.riding.sent.clone()));
+        Ok(())
+    }
+    /// They were made ready for nothing.
+    pub(super) fn disarm_rides(&mut self) {
+        self.riding.holds.retain(|h| !h.fresh);
+    }
+    /// Each strip as the stream should play it.
+    fn strips(&self, doc: &Session) -> Result<Vec<Track>> {
+        let mut levels = groups::levels(&self.riding.staged(doc), &self.solo)?;
+        for (i, level) in levels.iter_mut().enumerate() {
+            level.mute |= self.silent(i, &doc.tracks[i]);
+        }
+        Ok(levels)
     }
     /// What was written so far is one step.
-    fn end_step(&mut self) {
-        self.write_rides(false);
-        if self.riding.waits() {
+    pub(super) fn end_step(&mut self) {
+        self.write_rides();
+        if self.riding.holds.iter().any(|h| !h.fresh) {
             return;
         }
         if let Some(doc) = &self.doc
@@ -432,20 +553,19 @@ impl Studio {
         }
     }
     /// The session gets all moves so far, and those still going on go on. A
-    /// dialog or a render has the session as it was, so they wait for its end
-    /// unless this is `forced`.
-    pub(super) fn write_rides(&mut self, forced: bool) {
-        if !self.riding.waits() || !forced && self.asked() {
+    /// dialog or a render has the session as it was, so they wait for its end.
+    pub(super) fn write_rides(&mut self) {
+        if !self.riding.waits() || self.asked() {
             return;
         }
         let Some(doc) = &mut self.doc else { return };
         // A move of the mixer that goes on has a step already.
-        if self.mix_before.is_none() && !self.riding.joins {
+        if self.mix_before.is_none() {
             self.history.open(|| doc.clone());
         }
         let back = back(doc);
         let mut changed = false;
-        for hold in &mut self.riding.holds {
+        for hold in self.riding.holds.iter_mut().filter(|h| !h.fresh) {
             let track = &mut doc.tracks[hold.track];
             let now = track.volume();
             match hold.over(&now, back) {
@@ -482,7 +602,7 @@ impl Studio {
         let (Some(play), Some(doc)) = (&self.playback, &self.doc) else {
             return true;
         };
-        let Ok(mut levels) = groups::levels(&self.riding.staged(doc), &self.solo) else {
+        let Ok(levels) = self.strips(doc) else {
             return false;
         };
         let curves = self.riding.changed(&levels);
@@ -500,8 +620,7 @@ impl Studio {
             }
         }
         let mut fits = true;
-        for (i, level) in levels.iter_mut().enumerate() {
-            level.mute |= self.silent(i, &doc.tracks[i]);
+        for (i, level) in levels.iter().enumerate() {
             fits &= play.mixer.set(i, level);
         }
         if let Some((mixer, _)) = &play.count {
@@ -515,19 +634,17 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let own = doc.followers(i, Attribute::AutomationMode);
         let own = own.into_iter().collect::<BTreeSet<_>>();
-        // Only these end what is being written.
-        for hold in &mut self.riding.holds {
-            let other = self.riding.punched.contains(&hold.track)
-                || doc.tracks[hold.track].props.automation.mode != mode;
-            if hold.open && own.contains(&hold.track) && other {
-                hold.note(self.cursor);
-                hold.open = false;
-            }
-        }
+        self.advance();
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
         next.set_automation(i, mode, self.cursor)?;
+        // Only these end what is being written, once they have the new mode.
+        let kept = self.riding.clone();
+        self.riding.holds.retain(|h| {
+            let now = before.tracks[h.track].props.automation.mode;
+            !own.contains(&h.track) || now == mode
+        });
         if next == before {
             self.mix();
             return Ok(());
@@ -542,12 +659,15 @@ impl Studio {
         let mut pairs = before.tracks.iter().zip(&next.tracks);
         let heard = pairs.any(|(a, b)| a.is_automation_off() != b.is_automation_off() && moves(a));
         if heard {
-            let kept = (self.selection, self.span.clone(), self.paste_target);
+            let choice = (self.selection, self.span.clone(), self.paste_target);
             self.editing.carry = true;
             let done = self.refresh(next, self.path.clone(), self.pool.clone());
             self.editing.carry = false;
-            done?;
-            (self.selection, self.span, self.paste_target) = kept;
+            if let Err(e) = done {
+                self.riding = kept;
+                return Err(e);
+            }
+            (self.selection, self.span, self.paste_target) = choice;
             if let Some(track) = self.selection.map(|s| s.0).or(self.paste_target) {
                 self.board.pick(track);
             }
@@ -568,6 +688,7 @@ fn new(track: usize, level: f32, at: u64) -> Hold {
         ride: Ride::default(),
         hands: Hands::new(),
         open: true,
+        fresh: false,
         wrote: None,
     };
     hold.note(at);
