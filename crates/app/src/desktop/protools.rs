@@ -1,6 +1,10 @@
 //! A session opened from a Pro Tools file is saved back into that file.
 use super::*;
-use brotools_session_import::{Choices, Copies, Original, Rewritten};
+use brotools_session_import::{Choices, Copies, Original, Rewritten, Strips};
+
+const WRONG: &str = "Mixer strips: track numbers are wrong and were not repaired. \
+    A copy from before the first moved or deleted track can have the right ones: \
+    a brotools-backup-….ptx next to the file, or the original after Save As";
 
 /// A save that would lose something and waits for an answer.
 pub(super) struct Unwritten {
@@ -10,6 +14,11 @@ pub(super) struct Unwritten {
     to: Option<Target>,
     /// Everything that will be missing, one per line.
     lines: Vec<String>,
+}
+impl Unwritten {
+    fn wrong(&self) -> Option<&'static str> {
+        (self.out.strips == Strips::Wrong).then_some(WRONG)
+    }
 }
 struct Target {
     path: PathBuf,
@@ -164,6 +173,10 @@ impl Studio {
     }
     /// Writes the edits, or asks first if some of them cannot be written.
     fn write_pro_tools(&mut self, to: Option<PathBuf>) -> Result<()> {
+        self.write_strips(to, false)
+    }
+    /// The same after the user decided about track numbers that look wrong.
+    fn write_strips(&mut self, to: Option<PathBuf>, repair: bool) -> Result<()> {
         let doc = self.doc.clone().ok_or("open a session")?;
         let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
         // Choosing the open file again is a plain save.
@@ -172,7 +185,10 @@ impl Studio {
             there.is_some() && there == original.path().canonicalize().ok()
         };
         let to = to.filter(|p| !same(p));
-        let out = original.rewrite(&doc)?;
+        let out = match repair {
+            true => original.rewrite_repaired(&doc)?,
+            false => original.rewrite(&doc)?,
+        };
         let mut lines = out.missing.clone();
         let to = match to {
             Some(path) => {
@@ -182,25 +198,80 @@ impl Studio {
             }
             None => None,
         };
-        self.offer(Unwritten {
+        let asked = Unwritten {
             doc,
             out,
             to,
             lines,
-        })
-    }
-    fn offer(&mut self, asked: Unwritten) -> Result<()> {
-        if asked.lines.is_empty() && asked.out.wrong.is_none() {
+        };
+        let numbers = self.asks_numbers(&asked);
+        if asked.lines.is_empty() && asked.wrong().is_none() && !numbers {
             return self.finish_pro_tools(asked);
         }
-        let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
         let file = name(asked.to.as_ref().map_or(original.path(), |t| &t.path));
         self.status = match asked.lines.len() {
+            _ if numbers => format!("Not saved yet · Track numbers in {file} look wrong"),
             0 => format!("Not saved yet · Track numbers in {file} are wrong"),
             n => format!("Not saved yet · {n} things cannot go into {file}"),
         };
         self.unwritten = Some(asked);
         Ok(())
+    }
+    /// Whether the question is what to do with track numbers that look wrong. It
+    /// comes ahead of the lost edits, which depend on the answer.
+    fn asks_numbers(&self, asked: &Unwritten) -> bool {
+        let kept = self.original.as_ref().is_some_and(Original::numbers_kept);
+        asked.out.strips == Strips::Repairable && !kept
+    }
+    /// Repairs them or not, and saves. None does neither.
+    fn answer_numbers(&mut self, repair: Option<bool>) -> Result<()> {
+        let Some(asked) = self.unwritten.take() else {
+            return Ok(());
+        };
+        let Some(repair) = repair else {
+            self.status = "Nothing was saved".into();
+            return Ok(());
+        };
+        if let (Some(original), false) = (&mut self.original, repair) {
+            original.keep_numbers();
+        }
+        self.commit_pending_mix();
+        self.write_strips(asked.to.map(|t| t.path), repair)
+    }
+    fn numbers_window(&mut self, ctx: &egui::Context, file: &str) {
+        let mut answer = None;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(None);
+        }
+        egui::Modal::new("strip numbers".into()).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
+            ui.heading("Track numbers look wrong");
+            ui.label(format!(
+                "The track numbers in the mixer strips of {file} do not follow the order of \
+                 the strips. An earlier version of Bro Tools left them like this when tracks \
+                 were moved or deleted, but another program can have meant them."
+            ));
+            ui.label(
+                "Repair gives the strips new numbers in their order. Without it the numbers \
+                 stay as they are, and moved or deleted tracks cannot be saved. Nothing is \
+                 saved yet.",
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                for (label, with) in [
+                    ("Cancel", None),
+                    ("Repair and save", Some(true)),
+                    ("Save without repairing", Some(false)),
+                ] {
+                    if ui.button(label).clicked() {
+                        answer = Some(with);
+                    }
+                }
+            });
+        });
+        if let Some(Err(e)) = answer.map(|a| self.answer_numbers(a)) {
+            self.status = format!("Error · {e}");
+        }
     }
     fn finish_pro_tools(&mut self, asked: Unwritten) -> Result<()> {
         let Unwritten { doc, out, to, .. } = asked;
@@ -210,9 +281,12 @@ impl Studio {
             0 => "Saved".to_owned(),
             n => format!("Saved without {n} edits, which are still open here"),
         };
-        for note in [out.wrong, out.repaired].into_iter().flatten() {
-            said += &format!(" · {note}");
-        }
+        said += &match out.strips {
+            Strips::Fine => String::new(),
+            Strips::Repaired => " · Track numbers in the mixer strips were repaired".into(),
+            Strips::Repairable => " · Track numbers in the mixer strips were not repaired".into(),
+            Strips::Wrong => format!(" · {WRONG}"),
+        };
         let (doc, mut reopened) = match to {
             None => {
                 let reopened = out.reopened.clone();
@@ -282,7 +356,7 @@ impl Studio {
 
     pub(super) fn unwritten_window(&mut self, ctx: &egui::Context) {
         let Some(asked) = &self.unwritten else { return };
-        let (lines, wrong) = (&asked.lines, asked.out.wrong);
+        let (lines, wrong) = (&asked.lines, asked.wrong());
         let open = self.original.as_ref().map(|o| o.path());
         let file = asked
             .to
@@ -291,6 +365,9 @@ impl Studio {
             .or(open)
             .map(name)
             .unwrap_or_default();
+        if self.asks_numbers(asked) {
+            return self.numbers_window(ctx, &file);
+        }
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut save, mut native) = (false, false);
         egui::Modal::new("unwritten".into()).show(ctx, |ui| {
@@ -358,7 +435,9 @@ impl Studio {
         };
         self.commit_pending_mix();
         if self.doc.as_ref() != Some(&asked.doc) {
-            return self.write_pro_tools(asked.to.map(|t| t.path));
+            // What was decided about the track numbers stays decided.
+            let repair = asked.out.strips == Strips::Repaired;
+            return self.write_strips(asked.to.map(|t| t.path), repair);
         }
         self.finish_pro_tools(asked)
     }
@@ -762,44 +841,185 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn wrong_track_numbers_are_named_on_every_save() -> Result<()> {
-        let Song {
-            dir: _dir,
-            path,
-            raw,
-            mut studio,
-        } = song()?;
-        let offer = |studio: &mut Studio, wrong, repaired| {
-            let doc = studio.doc.clone().unwrap();
-            let mut out = studio.original.as_ref().unwrap().rewrite(&doc)?;
-            assert!(out.missing.is_empty() && out.wrong.is_none() && out.repaired.is_none());
-            (out.wrong, out.repaired) = (wrong, repaired);
-            studio.offer(Unwritten {
-                doc,
-                out,
-                to: None,
-                lines: vec![],
-            })
-        };
-        // Without an edit, then with one, which is saved.
-        for start in [2000, 3000] {
-            if start != 2000 {
-                studio.run(Action::Move(0, 0, start))?;
+    /// Sessions of the importer's tests. In the first, tracks moved without the
+    /// numbers in their strips. The second also has a playlist of a deleted track.
+    const OLD: &[u8] = include_bytes!("../../../session-import/src/ptx/tests/old-numbers.dat");
+    const LOST: &[u8] = include_bytes!("../../../session-import/src/ptx/tests/lost-numbers.dat");
+    fn numbered(raw: &[u8]) -> Result<Song> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("Song");
+        std::fs::create_dir_all(home.join("Audio Files"))?;
+        for (name, channels, frames) in [("Mono", 1, 96_000), ("Wide", 2, 48_000)] {
+            let spec = hound::WavSpec {
+                channels,
+                sample_rate: 48_000,
+                bits_per_sample: 24,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let path = home.join(format!("Audio Files/{name}.wav"));
+            let mut wav = hound::WavWriter::create(path, spec)?;
+            for _ in 0..frames * u32::from(channels) {
+                wav.write_sample(0)?;
             }
-            offer(&mut studio, Some("wrong numbers"), None)?;
-            assert!(studio.unwritten.is_some() && std::fs::read(&path)? == raw);
+            wav.finalize()?;
+        }
+        let path = home.join("Song.ptx");
+        std::fs::write(&path, raw)?;
+        let mut studio = Studio::default();
+        studio.run(Action::Open(path.clone()))?;
+        Ok(Song {
+            dir,
+            path,
+            raw: raw.to_vec(),
+            studio,
+        })
+    }
+    /// What a fresh window finds: the first name and the numbers in the strips.
+    fn found(path: &Path) -> Result<(String, Strips)> {
+        let mut other = Studio::default();
+        other.run(Action::Open(path.to_owned()))?;
+        let doc = other.doc.as_ref().unwrap();
+        let strips = other.original.as_ref().unwrap().rewrite(doc)?.strips;
+        Ok((doc.tracks[0].name.clone(), strips))
+    }
+    fn rename(studio: &mut Studio, name: &str) {
+        studio.doc.as_mut().unwrap().tracks[0].name = name.into();
+    }
+    fn asked(studio: &Studio) -> bool {
+        let asked = studio.unwritten.as_ref();
+        asked.is_some_and(|asked| studio.asks_numbers(asked))
+    }
+
+    #[test]
+    fn old_track_numbers_are_repaired_if_the_user_says_so() -> Result<()> {
+        let mut song = numbered(OLD)?;
+        let studio = &mut song.studio;
+        studio.run(Action::Save(false))?;
+        assert!(asked(studio) && std::fs::read(&song.path)? == song.raw);
+        // Enter chooses nothing.
+        let ctx = egui::Context::default();
+        for pressed in [false, true, false, true] {
+            let enter = egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            let input = egui::RawInput {
+                events: vec![enter],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| studio.unwritten_window(ctx));
+        }
+        assert!(asked(studio) && std::fs::read(&song.path)? == song.raw);
+        studio.answer_numbers(Some(true))?;
+        assert!(studio.unwritten.is_none() && !studio.dirty());
+        assert!(studio.status.contains("strips were repaired"));
+        assert_eq!(found(&song.path)?.1, Strips::Fine);
+        // Tracks can move now, and nothing is asked or told again.
+        studio.doc.as_mut().unwrap().tracks.rotate_left(1);
+        rename(studio, "New");
+        studio.run(Action::Save(false))?;
+        assert!(studio.unwritten.is_none() && !studio.status.contains("numbers"));
+        assert_eq!(found(&song.path)?, ("New".into(), Strips::Fine));
+        Ok(())
+    }
+
+    #[test]
+    fn old_track_numbers_stay_if_the_user_says_so() -> Result<()> {
+        let mut song = numbered(OLD)?;
+        let studio = &mut song.studio;
+        studio.run(Action::Save(false))?;
+        studio.answer_numbers(Some(false))?;
+        assert!(studio.unwritten.is_none() && std::fs::read(&song.path)? == song.raw);
+        assert!(studio.status.contains("strips were not repaired"));
+        // Other edits are saved, and the question does not come again.
+        rename(studio, "New");
+        studio.run(Action::Save(false))?;
+        assert!(studio.unwritten.is_none() && !studio.dirty());
+        assert!(studio.status.contains("strips were not repaired"));
+        assert_eq!(found(&song.path)?, ("New".into(), Strips::Repairable));
+        let copy = song.path.with_file_name("Copy.ptx");
+        studio.save_pro_tools_as(copy.clone())?;
+        assert!(studio.unwritten.is_none());
+        assert_eq!(found(&copy)?.1, Strips::Repairable);
+        // Tracks cannot move.
+        studio.doc.as_mut().unwrap().tracks.rotate_left(1);
+        studio.run(Action::Save(false))?;
+        assert!(!asked(studio));
+        let lines = &studio.unwritten.as_ref().unwrap().lines;
+        assert_eq!(*lines, ["Track order"]);
+        studio.unwritten = None;
+        // Opened again, it is asked again.
+        studio.revert()?;
+        studio.run(Action::Save(false))?;
+        assert!(asked(studio));
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_saved_without_an_answer_about_track_numbers() -> Result<()> {
+        let mut song = numbered(OLD)?;
+        let studio = &mut song.studio;
+        rename(studio, "New");
+        for _ in 0..2 {
+            studio.run(Action::Save(false))?;
+            assert!(asked(studio));
+            studio.answer_numbers(None)?;
+            assert!(studio.unwritten.is_none() && studio.dirty());
+            assert_eq!(studio.status, "Nothing was saved");
+            assert!(std::fs::read(&song.path)? == song.raw);
+        }
+        // The answer goes for the file that was chosen.
+        let copy = song.path.with_file_name("Copy.ptx");
+        studio.save_pro_tools_as(copy.clone())?;
+        assert!(asked(studio) && !copy.exists());
+        studio.answer_numbers(Some(true))?;
+        assert_eq!(found(&copy)?, ("New".into(), Strips::Fine));
+        assert!(std::fs::read(&song.path)? == song.raw);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_stays_chosen_while_lost_edits_are_asked_about() -> Result<()> {
+        let mut song = numbered(OLD)?;
+        let studio = &mut song.studio;
+        let tracks = &mut studio.doc.as_mut().unwrap().tracks;
+        let first = tracks.iter().position(|t| !t.clips.is_empty()).unwrap();
+        tracks.swap(0, first);
+        lose(studio)?;
+        studio.run(Action::Save(false))?;
+        assert!(asked(studio));
+        studio.answer_numbers(Some(true))?;
+        assert!(!asked(studio) && !studio.unwritten.as_ref().unwrap().lines.is_empty());
+        assert!(std::fs::read(&song.path)? == song.raw);
+        // An edit from a surface makes the save start again.
+        rename(studio, "New");
+        studio.save_without()?;
+        assert!(!asked(studio) && studio.unwritten.is_some());
+        studio.save_without()?;
+        assert_eq!(found(&song.path)?, ("New".into(), Strips::Fine));
+        Ok(())
+    }
+
+    #[test]
+    fn track_numbers_that_cannot_be_told_are_named_on_every_save() -> Result<()> {
+        let mut song = numbered(LOST)?;
+        let studio = &mut song.studio;
+        for name in ["One", "Two"] {
+            rename(studio, name);
+            let before = std::fs::read(&song.path)?;
+            studio.run(Action::Save(false))?;
+            assert!(studio.unwritten.is_some() && !asked(studio));
+            assert!(std::fs::read(&song.path)? == before);
             assert!(studio.status.contains("numbers in Song.ptx are wrong"));
             let ctx = egui::Context::default();
             let _ = ctx.run(Default::default(), |ctx| studio.unwritten_window(ctx));
-            let asked = studio.unwritten.take().unwrap();
-            studio.finish_pro_tools(asked)?;
-            assert!(!studio.dirty() && studio.status.contains("wrong numbers"));
-            assert_eq!(stored(&path)?, start);
+            studio.save_without()?;
+            assert!(!studio.dirty() && studio.status.contains(WRONG));
+            assert_eq!(found(&song.path)?, (name.into(), Strips::Wrong));
         }
-        // A repair asks nothing.
-        offer(&mut studio, None, Some("now right"))?;
-        assert!(studio.unwritten.is_none() && studio.status.contains("now right"));
         Ok(())
     }
 
