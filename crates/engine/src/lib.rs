@@ -42,6 +42,8 @@ mod render;
 pub use render::{Cancelled, Depth, NewFile, Watch, discard};
 mod routing;
 pub use routing::{Routing, Send};
+mod restore;
+pub use restore::Performed;
 mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
