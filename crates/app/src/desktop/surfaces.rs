@@ -645,9 +645,11 @@ impl Studio {
         let rate = doc.sample_rate.max(1);
         state.counter = match self.units {
             rulers::Units::Bars => {
-                let (bar, beat, tick) = rulers::Bars::new(doc, &self.score).place(self.cursor);
+                let bars = rulers::Bars::new(doc, &self.score);
+                let (bar, beat, tick) = bars.place(self.cursor);
                 Counter::Bars {
-                    bar: bar as u32,
+                    // Surfaces show no numbers below zero.
+                    bar: bars.number(bar).max(0) as u32,
                     beat: beat as u32,
                     tick: tick as u32,
                 }
