@@ -273,6 +273,26 @@ fn midi(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Result
         None => Ok(()),
     }
 }
+/// Each track has a number in a window layout. What it stands for is unknown. In
+/// five real sessions they are those from zero up to the number of tracks, each
+/// once and in no order that shows. So those that are left close ranks, and any
+/// others keep the tracks.
+fn layout(c: &Container, rows: &[&Block], stay: &[bool], cuts: &mut Cuts) -> Result<()> {
+    let number = |row: &&Block| c.read(row).u16().map(usize::from);
+    let numbers = rows.iter().map(number).collect::<Result<Vec<_>>>()?;
+    let mut tracks = vec![None; rows.len()];
+    for (track, &number) in numbers.iter().enumerate() {
+        let place = tracks.get_mut(number).ok_or_else(unknown)?;
+        if place.replace(track).is_some() {
+            return Err(unknown());
+        }
+    }
+    let left = tracks.into_iter().flatten().filter(|&t| stay[t]);
+    for (new, track) in left.enumerate() {
+        cuts.put(rows[track].body.start, &u16::try_from(new)?.to_le_bytes());
+    }
+    Ok(())
+}
 /// Groups can lose tracks, but none was ever seen without any.
 fn groups(c: &Container, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
     for group in order::group_tracks(c, stay.len())? {
@@ -429,6 +449,9 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
         midi(c, doc, &own, &mut cuts)?;
     }
     for (list, rows) in order::marks_and_layouts(c, ids.len())? {
+        if rows.iter().any(|r| r.kind == order::LAYOUT) {
+            layout(c, &rows, &stay, &mut cuts)?;
+        }
         cuts.rows(list, &rows, &stay)?;
     }
     groups(c, &stay, &mut cuts)?;
