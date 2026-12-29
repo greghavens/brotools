@@ -132,23 +132,21 @@ impl Ports for Midi {
         let (from, to) = (input()?, output()?);
         let sources = list(&from, MidiInputPort::id);
         let sinks = list(&to, MidiOutputPort::id);
-        let (inputs, outputs) = called(|c| {
-            (
-                c.0.look(sources.asked, &sources.listed),
-                c.1.names(sinks.asked, &sinks.listed),
-            )
-        });
-        if !inputs.1 || !outputs.1 {
-            return Err(PASSED.into());
-        }
-        let mut known = lock(&self.known);
-        let at = known.0.locate(&pair.input, &sources.listed, &inputs.0)?;
-        let claim = Claim::new(&sources.listed[at], "by a control surface")?;
-        let out = known.1.locate(&pair.output, &sinks.listed, &outputs.0)?;
-        called(|c| {
+        // In one go, so no other list comes between finding and naming.
+        let (at, out, claim) = called(|c| {
+            let inputs = c.0.look(sources.asked, &sources.listed);
+            let outputs = c.1.names(sinks.asked, &sinks.listed);
+            if !inputs.1 || !outputs.1 {
+                return Err(PASSED.to_owned());
+            }
+            let mut known = lock(&self.known);
+            let at = known.0.locate(&pair.input, &sources.listed, &inputs.0)?;
+            let claim = Claim::new(&sources.listed[at], "by a control surface")?;
+            let out = known.1.locate(&pair.output, &sinks.listed, &outputs.0)?;
             c.0.called.rename(&sources.listed[at], &pair.input);
             c.1.rename(&sinks.listed[out], &pair.output);
-        });
+            Ok((at, out, claim))
+        })?;
         let (source, sink) = (&sources.ports[at], &sinks.ports[out]);
         let ids = (source.id(), sink.id());
         let (sender, received) = sync_channel(WAITING);
