@@ -1064,6 +1064,18 @@ fn a_revert_knows_the_tracks_that_were_saved() -> Result<()> {
     assert_eq!(w.studio.status, "Reverted to the saved session");
     assert_eq!(names(&w), ["one", "two"]);
     assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
+    // A file from elsewhere holds other tracks, even under the same names.
+    let path = w.studio.path.clone();
+    let mut other = doc(&w).clone();
+    other.tracks[0].clips[0].frames = 1_000;
+    std::fs::write(&path, serde_json::to_vec(&other)?)?;
+    w.studio.arrange("", |d| d.set_mute(1, true))?;
+    w.studio.dialog = Some(dialogs::Dialog::Revert);
+    w.frame(vec![]);
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    assert_eq!(w.studio.status, "Reverted to the saved session");
+    assert_eq!(w.clips(0)[0].2, 1_000);
+    assert!(!w.studio.solo.any());
     Ok(())
 }
 #[test]
