@@ -474,6 +474,32 @@ fn notes_chosen_by_hand_are_quantized_without_clips() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_clip_that_cannot_be_quantized_does_not_fall_back_on_older_notes() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    doc.group_clips(&std::collections::BTreeSet::from([0, 1]), 0..48_000, None)?;
+    doc.tracks[1].props.hidden = true;
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc.clone(), path, pool)?;
+    (w.studio.span, w.studio.selection) = (None, None);
+    w.studio.open_midi_editor(2);
+    let mut ed = w.studio.editors.open.pop().unwrap();
+    ed.hand.choose(&doc, Notes::from([(2, 2)]));
+    w.studio.note_turn(&mut ed);
+    w.studio.editors.open.push(ed);
+    assert_eq!(w.studio.picked_notes()?.len(), 1);
+    // The clip is chosen after the note.
+    w.studio.selection = Some((0, 0));
+    let before = times(&w);
+    press(&mut w, Page::Quantize, |o| {
+        o.settings.note = Some((4, Shape::Straight));
+        o.settings.audio = true;
+    });
+    assert_eq!((times(&w), w.studio.history.done()), (before, 0));
+    assert!(w.studio.status.contains("hidden"), "{}", w.studio.status);
+    Ok(())
+}
+#[test]
 fn quantized_notes_do_not_bring_other_clips_into_the_selection() -> Result<()> {
     for audio in [true, false] {
         let mut w = window()?;
