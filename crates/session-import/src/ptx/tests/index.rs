@@ -241,7 +241,9 @@ fn starts_that_contradict_the_document_stop_the_save() {
     assert!(rewritten(&moved(&raw, |_| ())) == raw);
     let odd = "unknown layout";
     assert!(refused(&moved(&raw, |s| s.swap(0, 1))).contains(odd));
-    assert!(refused(&moved(&raw, |s| s[1] = s[0])).contains(odd));
+    // One table twice and another not at all.
+    let twice = refused(&moved(&raw, |s| s[1] = s[0]));
+    assert!(twice.contains("does not have all"), "{twice}");
     // In order, but behind the index itself.
     let beyond = moved(&raw, |s| *s.iter_mut().max().unwrap() = u32::MAX - 5);
     assert!(refused(&beyond).contains(odd));
@@ -271,6 +273,152 @@ fn blocks_the_index_cannot_place_stop_the_save() {
         list.parts.insert(second, tree::Part::Bytes(vec![0; 3]));
     });
     assert!(apart.contains("does not have all tracks"), "{apart}");
+}
+
+/// The document with other entries in its index.
+fn relisted(raw: &[u8], change: impl FnOnce(&mut Vec<Vec<u8>>)) -> Vec<u8> {
+    let mut plain = unmask(raw);
+    let table = table(&plain);
+    let word = |at: usize| u32::from_le_bytes(plain[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = table.start + 4;
+    let mut entries = Vec::new();
+    for _ in 0..word(table.start) {
+        let first = at;
+        at += 4 + 11 * word(at);
+        let items = word(at);
+        at += 4;
+        for _ in 0..items {
+            let starts = u16::from_le_bytes(plain[at + 3..at + 5].try_into().unwrap());
+            at += 11 + 4 * usize::from(starts);
+        }
+        entries.push(plain[first..at].to_vec());
+    }
+    assert_eq!(at, plain.len());
+    change(&mut entries);
+    plain.truncate(table.start - 9);
+    plain.extend(list(2, &entries));
+    unmask(&plain)
+}
+/// Neither the writer nor the separate reading takes it.
+fn wrong(raw: &[u8]) {
+    let error = refused(raw);
+    assert!(error.contains("cannot be saved"), "{error}");
+    assert!(check::indexed(raw).is_err());
+}
+
+#[test]
+fn every_table_needs_one_entry() {
+    let raw = session();
+    assert!(rewritten(&relisted(&raw, |_| ())) == raw);
+    let mut count = 0;
+    relisted(&raw, |e| count = e.len());
+    let single = |e: &[u8]| e[0] == 1;
+    for n in 0..count {
+        let mut table = false;
+        let fewer = relisted(&raw, |e| table = single(&e.remove(n)));
+        if table {
+            wrong(&fewer);
+        }
+        let twice = relisted(&raw, |e| e.push(e[n].clone()));
+        if table {
+            wrong(&twice);
+        }
+    }
+    wrong(&relisted(&raw, Vec::clear));
+}
+
+#[test]
+fn an_entry_that_names_another_row_stops_the_save() {
+    let raw = session();
+    // A block in a row of the mixer. The row is the last number of a level.
+    let strip = |e: &Vec<u8>| e[0] == 3 && e[4..6] == [0x24, 0x26] && e[11..15] == [1, 0, 0, 0];
+    for row in [0, 2, 4, 5] {
+        wrong(&relisted(&raw, |e| {
+            e.iter_mut().find(|e| strip(e)).unwrap()[11] = row;
+        }));
+    }
+    // A row in a level that is no list, and a list that is said to be none.
+    wrong(&relisted(&raw, |e| {
+        e.iter_mut().find(|e| strip(e)).unwrap()[21] = 1;
+    }));
+    wrong(&relisted(&raw, |e| {
+        e.iter_mut().find(|e| strip(e)).unwrap()[10..12].fill(0);
+    }));
+}
+
+#[test]
+fn starts_inside_a_row_stand_for_one_block() {
+    let raw = session();
+    let strip = |e: &Vec<u8>| e[0] == 3 && e[4..6] == [0x24, 0x26];
+    // Two starts, of which only one can be in the row.
+    let two = relisted(&raw, |e| {
+        let e = e.iter_mut().find(|e| strip(e)).unwrap();
+        e[42..46].copy_from_slice(&[8, 0, 2, 0]);
+        let start = e[46..50].to_vec();
+        e.splice(50..50, start);
+    });
+    assert!(refused(&two).contains("unknown layout"));
+    // The number of the row is also that of the block in it.
+    let same = relisted(&raw, |e| {
+        let e = e.iter_mut().find(|e| strip(e)).unwrap();
+        e.copy_within(28..32, 46);
+    });
+    assert!(refused(&same).contains("unknown layout"));
+    // One more block of a kind than the index has.
+    let mut tree = tree::Document::read(&raw).unwrap();
+    let row = tree.table(0x2624).unwrap().nodes().last().unwrap();
+    let first = row.parts.iter().find(|p| matches!(p, tree::Part::Node(_)));
+    let first = first.unwrap().clone();
+    row.parts.push(first);
+    let error = tree.write().err().unwrap().to_string();
+    assert!(error.contains("unknown layout"), "{error}");
+}
+
+#[test]
+fn rows_can_end_in_what_looks_like_their_number() {
+    let mut blocks = sample();
+    let mut first = track("Mono", &[0]);
+    let end = first.len();
+    first[end - 4..].copy_from_slice(&2u32.to_le_bytes());
+    blocks[4] = list(0x1015, &[first, track("Wide", &[1, 2])]);
+    let raw = document(&blocks, 0xc5);
+    assert!(rewritten(&raw) == raw);
+    // With one row in the index, the end of the first must not pass for that.
+    let mut first = track("Mono", &[0]);
+    first[end - 4..].copy_from_slice(&1u32.to_le_bytes());
+    blocks[4] = list(0x1015, &[first, track("Wide", &[1, 2])]);
+    let raw = document(&blocks, 0xc5);
+    wrong(&relisted(&raw, |e| {
+        let tracks = |e: &&mut Vec<u8>| e[0] == 1 && e[4..6] == [0x15, 0x10];
+        let e = e.iter_mut().find(tracks).unwrap();
+        assert_eq!(e[15], 3);
+        e[15] = 2;
+        e.truncate(19 + 2 * 15);
+    }));
+}
+
+#[test]
+fn a_huge_index_is_refused_at_once() {
+    let raw = session();
+    let start = std::time::Instant::now();
+    let huge = relisted(&raw, |e| {
+        // One start again and again.
+        let mut item = vec![1];
+        item.extend(65_532u16.to_le_bytes());
+        item.extend(16_383u16.to_le_bytes());
+        item.extend(e[0][24..28].repeat(16_383));
+        item.extend([0; 6]);
+        e[0].splice(15..19, 101u32.to_le_bytes());
+        e[0].extend(item.repeat(100));
+    });
+    assert!(refused(&huge).contains("unknown layout"));
+    // One list again and again.
+    let again = relisted(&raw, |e| {
+        let list = e.iter().find(|e| e[0] == 1 && e[10] == 1).unwrap().clone();
+        e.extend(vec![list; 20_000]);
+    });
+    assert!(refused(&again).contains("unknown layout"));
+    assert!(start.elapsed().as_secs() < 20);
 }
 
 /// Real sessions have entries that generated ones lack.
