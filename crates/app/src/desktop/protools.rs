@@ -390,6 +390,7 @@ impl Studio {
             keep_marks(&mut opened.session, &saved);
         }
         opened.session.mark_tracks();
+        self.editing.replaces = true;
         self.take_up(opened.session, opened.project, MediaPool::default())?;
         self.original = opened.original;
         self.left_out = opened.left_out;
