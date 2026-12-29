@@ -1660,3 +1660,109 @@ fn a_dialog_before_anything_plays_keeps_the_early_move() -> Result<()> {
     assert_eq!(doc(&room), &before);
     Ok(())
 }
+#[test]
+fn a_jump_in_a_new_stream_does_not_begin_in_the_old_one() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+        points(&[(0, 0.2, false), (47_000, 1., false)]);
+    mode(&mut room, 0, TOUCH);
+    let before = doc(&room).tracks[0].clone();
+    room.play()?;
+    room.step(8);
+    // Playback goes on in another stream, which has not begun yet.
+    room.studio.editing.carry = true;
+    change(&mut room, |doc| doc.tracks[1].clips[0].start += 100)?;
+    assert!(room.studio.playback.is_some());
+    room.studio.run(Action::Seek(24_000))?;
+    nudge(&mut room, 0, 0.5);
+    room.step(8);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    for at in [1_000, 3_000, 12_000, 23_900] {
+        near(track.level_at(at), before.level_at(at));
+    }
+    near(track.level_at(25_000), 0.5);
+    Ok(())
+}
+#[test]
+fn a_jump_out_of_the_loop_writes_only_what_is_played() -> Result<()> {
+    for how in [TOUCH, WRITE] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.2, false), (47_000, 1., false)]);
+        mode(&mut room, 0, how);
+        let before = doc(&room).tracks[0].clone();
+        room.studio.cycle.recall(Some(8_000..24_000));
+        room.studio.cursor = 12_000;
+        room.play()?;
+        room.studio.run(Action::Seek(0))?;
+        nudge(&mut room, 0, 0.9);
+        room.step(8);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        for at in [0, 4_000, 7_900] {
+            near(track.level_at(at), before.level_at(at));
+        }
+        near(track.level_at(9_000), 0.9);
+    }
+    Ok(())
+}
+#[test]
+fn a_write_pass_is_heard_as_written_from_a_jump_on() -> Result<()> {
+    // A jump, and a mode that is chosen in the middle of a pass.
+    for jump in [true, false] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0., false), (47_000, 1., false)]);
+        if jump {
+            mode(&mut room, 0, WRITE);
+        }
+        room.play()?;
+        if jump {
+            room.studio.run(Action::Seek(24_000))?;
+        } else {
+            room.step(8);
+            room.studio.set_automation(0, WRITE)?;
+        }
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        // The window sees none of this. Strips need a moment to settle.
+        room.stall(4);
+        room.studio.meters.clear();
+        room.stall(20);
+        room.step(1);
+        let [before, after] = room.level(0);
+        let level = after[0] / before[0];
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        for at in [from + 1_100, from + 5_000] {
+            near(track.level_at(at), level);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_track_that_comes_in_write_mode_is_not_written_before_it_is_seen() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+        points(&[(0, 0.2, false), (47_000, 1., false)]);
+    let before = doc(&room).tracks[0].clone();
+    room.play()?;
+    room.step(8);
+    // An edit brings the mode along, and playback goes on through it.
+    room.studio.editing.carry = true;
+    change(&mut room, |doc| {
+        doc.tracks[0].props.automation.mode = WRITE;
+        doc.tracks[1].clips[0].start += 100;
+    })?;
+    // What plays now follows the curve, as nobody has made it ready.
+    room.stall(20);
+    let seen = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    for at in [1_000, seen - 2_000, seen - 300] {
+        near(track.level_at(at), before.level_at(at));
+    }
+    near(track.level_at(seen + 4_000), before.level_at(seen));
+    Ok(())
+}
