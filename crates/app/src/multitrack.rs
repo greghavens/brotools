@@ -124,6 +124,9 @@ pub struct Shared {
     /// It does so now.
     #[cfg(test)]
     waits: AtomicBool,
+    /// The lead and drift that set the end. Estimates go on moving, but the
+    /// take is placed by these, as it holds no more. The callback never looks.
+    ended: OnceLock<(i64, retime::Warp)>,
     /// The output that the session plays on.
     output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
@@ -155,6 +158,7 @@ impl Shared {
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            ended: OnceLock::new(),
             output: OnceLock::new(),
             reserved: OnceLock::new(),
             code: OnceLock::new(),
@@ -227,19 +231,31 @@ impl Shared {
             return;
         }
         let span = self.span();
-        if span != u64::MAX
-            && clock.given(span)
-            && let Some(mut end) = clock.captured_by(span)
-        {
+        if span == u64::MAX || !clock.given(span) {
+            return;
+        }
+        // Once settled, only hearing less than planned moves the end.
+        let end = if let Some((lead, warp)) = self.ended.get() {
+            clock.reach(span, *lead, Some(*warp))
+        } else {
+            let Some((end, by)) = clock.ending(span) else {
+                return;
+            };
             if !clock.settled() {
                 // Allow for the first estimates being off.
-                end = end.saturating_add(u64::from(self.rate / 10));
+                end.saturating_add(u64::from(self.rate / 10))
+            } else {
+                if let Some(by) = by.filter(|_| end <= self.limit.load(Relaxed)) {
+                    let _ = self.ended.set(by);
+                }
+                end
             }
-            if end < self.ceiling {
-                self.open.store(false, Release);
-            }
-            self.limit.store(end.min(self.ceiling), Release);
+        };
+        if end < self.ceiling {
+            self.open.store(false, Release);
         }
+        // Capture may have stopped there by now, so it is never put off.
+        self.limit.fetch_min(end, Release);
     }
 }
 
@@ -1161,7 +1177,11 @@ impl Multitrack {
         if clock.is_some_and(|c| c.lead().is_none()) {
             add(&mut notices, "latency not measured");
         }
-        let fit = clock.and_then(|c| c.warp());
+        // What set the end of the take also places it.
+        let ended = self.shared.ended.get().filter(|_| self.reached_out());
+        let fit = ended.map(|e| e.1);
+        let fit = fit.or_else(|| clock.and_then(|c| c.warp()));
+        let lead = ended.map_or_else(|| self.shared.lead(), |e| e.0);
         // Under half a millisecond may be nothing but timing noise.
         let warp = fit.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
         let mut fixed = None;
@@ -1195,7 +1215,7 @@ impl Multitrack {
                     original: None,
                     warp: None,
                     start: self.start,
-                    lead: self.shared.lead(),
+                    lead,
                     span: self.shared.needed(),
                     rate: self.rate,
                     passes: self.shared.passes,
