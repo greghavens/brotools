@@ -4,6 +4,7 @@ use super::*;
 use bars::{FAR, by, narrow, widen};
 use midi::Score;
 use song::{METER, meters};
+use std::ops::Bound;
 
 /// The numbers that the first bar can have.
 const NUMBERS: std::ops::RangeInclusive<i64> = -999_999..=999_999;
@@ -91,7 +92,8 @@ impl Session {
         let (from, long) = (u128::from(from) * 64, u128::from(meter.bar(song.ppq)));
         let here = from + (place - from) / long * long;
         // A new meter begins a bar, however short the one ahead of it is.
-        let next = all.range(tick + 1..).next().map(|m| u128::from(*m.0) * 64);
+        let later = (Bound::Excluded(tick), Bound::Unbounded);
+        let next = all.range(later).next().map(|m| u128::from(*m.0) * 64);
         let next = (here + long).min(next.unwrap_or(u128::MAX));
         let there = match time(next) - now <= now - time(here) {
             true => next,
