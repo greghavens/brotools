@@ -221,6 +221,10 @@ impl Control {
     /// None while a seek is on its way. Until it goes on from another one, that
     /// of the other.
     fn moment(&self) -> Option<Moment> {
+        if self.requested_seek().is_some() {
+            // It begins there, and not where the other one is.
+            return None;
+        }
         if let Some(prior) = &self.prior
             && !self.begun.load(Acquire)
         {
