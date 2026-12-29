@@ -199,8 +199,51 @@ struct Control {
     heartbeat: AtomicU64,
     /// Frames of the count-off that are left.
     waits: AtomicU64,
+    /// Where it last began, and how often a loop has come round since. Odd
+    /// while the callback changes them and the position.
+    moment: AtomicU64,
+    began: AtomicU64,
+    turns: AtomicU64,
+}
+/// Where a stream is, and how it got there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Moment {
+    /// Its first frame since the last command.
+    began: u64,
+    at: u64,
+    /// How often the loop came round in between.
+    turns: u64,
 }
 impl Control {
+    /// None while a seek is on its way.
+    fn moment(&self) -> Option<Moment> {
+        // The callback is done within a few instructions.
+        (0..1_000)
+            .find_map(|_| {
+                let before = self.moment.load(Acquire);
+                let now = Moment {
+                    began: self.began.load(Relaxed),
+                    at: self.position.load(Relaxed),
+                    turns: self.turns.load(Relaxed),
+                };
+                std::sync::atomic::fence(Acquire);
+                let whole = before.is_multiple_of(2) && self.moment.load(Relaxed) == before;
+                if !whole {
+                    std::hint::spin_loop();
+                }
+                whole.then_some(now)
+            })
+            .filter(|_| self.requested_seek().is_none())
+    }
+    /// The callback's end.
+    fn publish(&self, now: Moment, applied: Option<u64>) {
+        self.moment.fetch_add(1, Relaxed);
+        std::sync::atomic::fence(Release);
+        self.began.store(now.began, Relaxed);
+        self.turns.store(now.turns, Relaxed);
+        self.publish_position(now.at, applied);
+        self.moment.fetch_add(1, Release);
+    }
     /// Ends the playback, whichever of its players is heard by now.
     fn end(&self) {
         self.retire.store(true, Relaxed);
@@ -372,12 +415,22 @@ struct Renderer {
     cue: Option<stage::Cue>,
     /// Frames of silence before the player starts.
     wait: u64,
+    /// Where it last began, and the turns of its player by then.
+    began: (u64, u64),
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
         player.enable_monitoring();
-        ctrl.position.store(player.position(), Relaxed);
         player.play();
+        let began = (player.position(), player.turns());
+        ctrl.publish(
+            Moment {
+                began: began.0,
+                at: began.0,
+                turns: 0,
+            },
+            None,
+        );
         Self {
             player,
             ctrl,
@@ -393,17 +446,30 @@ impl Renderer {
             share: [0.; 2],
             cue: None,
             wait: 0,
+            began,
         }
     }
     /// Between two blocks, before its first one.
     fn catch_up(&mut self) {
-        if let Some(old) = &self.follows {
+        if let Some(old) = self.follows.clone() {
             self.player.go_on(old.reached());
             self.player.play();
-            self.ctrl.position.store(self.player.position(), Relaxed);
+            self.begins();
+            self.publish(None);
             self.wait = old.waits.load(Relaxed);
             self.ctrl.waits.store(self.wait, Relaxed);
         }
+    }
+    fn begins(&mut self) {
+        self.began = (self.player.position(), self.player.turns());
+    }
+    fn publish(&self, applied: Option<u64>) {
+        let now = Moment {
+            began: self.began.0,
+            at: self.player.position(),
+            turns: self.player.turns() - self.began.1,
+        };
+        self.ctrl.publish(now, applied);
     }
     /// Asked to end, and silent by now.
     fn faded(&self) -> bool {
@@ -447,8 +513,13 @@ impl Renderer {
             self.change();
             self.drain_until = None;
         }
+        let was = self.playing;
         for command in commands {
             transport_command(&mut self.player, &mut self.playing, command);
+        }
+        // Playing on does not begin anything.
+        if commands != [0; 2] && !(commands == [PLAY, 0] && was) {
+            self.begins();
         }
         if self.wait > 0 && (self.retiring || !self.playing) {
             self.wait = 0;
@@ -527,8 +598,7 @@ impl Renderer {
     }
     /// After the last sample of the block.
     fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {
-        self.ctrl
-            .publish_position(self.player.position(), self.applied);
+        self.publish(self.applied);
         // An overdub may run past the last clip, so only retiring ends it.
         let ended = self.clock.is_none() && self.playing && self.player.finished();
         if (self.retiring || ended && !self.fed)
