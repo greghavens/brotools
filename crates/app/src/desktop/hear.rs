@@ -493,7 +493,7 @@ impl Studio {
     ) -> Result<Playback> {
         let out = self.open_out(player.sample_rate())?;
         match last {
-            Some(last) => out.follow(player, last, count),
+            Some(last) => out.follow(player, last),
             None => out.play_cued(player, None, None, count),
         }
     }
