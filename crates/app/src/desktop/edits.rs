@@ -492,6 +492,7 @@ fn repeat_pieces(doc: &mut Session, area: &Area, times: u32, shuffle: bool) -> R
     let all = length.checked_mul(times.into());
     let all = all.filter(|n| area.range.end.checked_add(*n).is_some());
     let all = all.ok_or("the copies exceed the timeline")?;
+    held.fits(times)?;
     if shuffle {
         doc.open_along(&area.tracks, area.range.end, all)?;
     }
