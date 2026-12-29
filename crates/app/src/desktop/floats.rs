@@ -755,6 +755,40 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn a_key_winds_one_step_whatever_the_other_buttons_do() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        studio.end = 48_000 * 60;
+        studio.units = rulers::Units::Minutes;
+        let ctx = egui::Context::default();
+        let on = egui::pos2(136., 26.);
+        let _ = face(&ctx, &mut studio, 0., vec![]);
+        let _ = face(&ctx, &mut studio, 0.1, vec![]);
+        let id = ctx.viewport(|v| {
+            let mut rects = v.prev_pass.widgets.layers().flat_map(|(_, all)| all);
+            let button = rects.find(|r| r.rect.contains(on) && r.rect.width() < 40.);
+            button.expect("Fast Forward").id
+        });
+        ctx.memory_mut(|m| m.request_focus(id));
+        let _ = face(&ctx, &mut studio, 0.2, vec![egui::Event::PointerMoved(on)]);
+        let other = |pressed| egui::Event::PointerButton {
+            pos: on,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let _ = face(&ctx, &mut studio, 0.3, vec![other(true)]);
+        let _ = face(&ctx, &mut studio, 0.4, vec![other(false), enter]);
+        assert_eq!(studio.cursor, 48_000);
+        Ok(())
+    }
+    #[test]
     fn the_output_meter_falls_and_its_light_waits_for_a_click() -> Result<()> {
         let (mut studio, _dir) = studio()?;
         studio.floats.parts.meters = true;
