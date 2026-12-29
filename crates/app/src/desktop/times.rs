@@ -105,10 +105,14 @@ impl Default for Window {
 impl Window {
     fn follow(&mut self, doc: &Session, bars: &Bars, range: std::ops::Range<u64>, units: Units) {
         let seen = Seen::new(doc, bars, range);
-        if self.seen.as_ref() != Some(&seen) || self.units != units {
+        let moved = self.seen.as_ref() != Some(&seen);
+        if moved {
+            self.bar = self.next.take().unwrap_or(seen.bars.0);
+            self.old = seen.bars.1.saturating_sub(seen.bars.0).max(1);
+            self.fitted = None;
+        }
+        if moved || self.units != units {
             self.units = units;
-            self.bar = seen.bars.0;
-            self.old = seen.bars.1.saturating_sub(self.bar).max(1);
             let (from, mut to) = (seen.range.start, seen.range.end);
             if from == to {
                 to = bars.turned(from, true);
@@ -117,8 +121,7 @@ impl Window {
             (self.from, self.until) = (show(from), show(to));
             self.length = rulers::show_length(units, from, to, bars);
             self.frames = Some(from..to);
-            (self.seen, self.fitted) = (Some(seen), None);
-            self.bar = self.next.take().unwrap_or(self.bar);
+            self.seen = Some(seen);
         }
         let new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
         let now = (self.bar, self.old, self.meter, new);
@@ -441,6 +444,10 @@ mod tests {
         open(&mut w);
         let mut held = 0;
         for bar in 3..40 {
+            // Other units in the main counter change no bar.
+            w.studio.units = Units::Samples;
+            w.frame(vec![]);
+            w.studio.units = Units::Bars;
             press(&mut w, |t| {
                 (t.meter, t.to, t.samples) = (THREE, To::Next, false);
             });
