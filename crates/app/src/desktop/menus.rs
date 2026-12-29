@@ -39,7 +39,11 @@ impl Studio {
                 item(ui, open, "Save", "Ctrl+S", Action::Save(false));
                 item(ui, open, "Save As…", "Ctrl+Shift+S", Action::Save(true));
                 item(ui, open, "Save Copy In…", "", Action::RecoveryCopy);
-                later(ui, &["Save As Template…"]);
+                let template = egui::Button::new("Save As Template…");
+                if ui.add_enabled(open, template).clicked() {
+                    ui.close();
+                    self.save_as_template();
+                }
                 if ui
                     .add_enabled(
                         self.revertible(),
