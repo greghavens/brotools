@@ -242,6 +242,12 @@ impl Session {
         seen.retain(|&n| self.tracks[n].mute);
         seen
     }
+    /// Silent by a VCA master, and not only by a folder both are in.
+    pub(super) fn is_led_mute(&self, i: usize) -> bool {
+        let own = self.folder_chain(i).unwrap_or_default();
+        let mut by = self.vcas(i).flat_map(|v| self.muters(v));
+        by.any(|m| !own.contains(&m))
+    }
     /// The masters and basic folders whose mute reaches this track. Routing
     /// folders mute what plays through them, not what is in them.
     pub(super) fn mutes(&self, i: usize) -> BTreeSet<usize> {
@@ -663,10 +669,7 @@ impl Session {
                 t.inserts.clear();
                 t.frozen = None;
             }
-            if let Some(frozen) = &mut t.frozen {
-                frozen.made = stamp;
-                stamp += 1;
-            }
+            t.restamp(&mut stamp)?;
             if !what.sends {
                 t.routing.sends.clear();
             }
