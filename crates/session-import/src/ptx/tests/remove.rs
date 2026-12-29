@@ -2,8 +2,8 @@
 use super::super::mixer::Kind;
 use super::index::{Song, tables_with};
 use super::order::{
-    bused, folder, group, indexed, instruments, layout_with, names, numbered, odd_layouts, put,
-    tables,
+    bused, folder, group, indexed, instruments, layout_with, names, numbered, odd_layouts,
+    over_both, put, tables,
 };
 use super::*;
 
@@ -593,6 +593,37 @@ fn no_row_moves_or_goes_in_a_build() {
     let out = save(&both);
     assert_eq!(out.missing, ["Track order", "Room: removed track"]);
     assert!(out.bytes == named.bytes);
+}
+/// A track that has to stay keeps its saved name, whoever wants it now.
+#[test]
+fn a_kept_track_keeps_its_saved_name() {
+    let raw = document(&tables(&[]), 0xc5);
+    let song = Song::new(&raw);
+    let name = |now: &mut Session, from: &str, to: &str| {
+        let mut tracks = now.tracks.iter_mut();
+        tracks.find(|t| t.name == from).unwrap().name = to.into();
+    };
+    let all = ["Hall", "Mono", "Wide", "Room", "Keys", "Master Fader"];
+    let first = |now: &mut Session| name(now, "Hall", "Lead");
+    for (more, named) in [
+        (false, &["Lead: name", "Lead: removed track"][..]),
+        // Room wants the name that Mono gets back.
+        (true, &["Lead: name", "Lead: removed track", "Mono: name"]),
+    ] {
+        let mut left = as_built(|| {
+            over_both(&song, &raw, &all, first, |now| {
+                now.tracks.retain(|t| t.name != "Lead");
+                name(now, "Mono", "Lead");
+                if more {
+                    name(now, "Room", "Mono");
+                }
+            })
+        });
+        let saved = ["Lead", "Mono", "Wide", "Room", "Keys", "Master Fader"];
+        assert_eq!(left[..6], saved);
+        left[6..].sort_unstable();
+        assert_eq!(left[6..], *named);
+    }
 }
 /// The same with the tracks of a real session, each way on its own.
 pub(super) fn rows_stay(song: &Path, audio: &Path, raw: &[u8]) {
