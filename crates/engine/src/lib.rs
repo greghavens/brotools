@@ -1335,6 +1335,11 @@ mod tests {
         wav.finalize()?;
         drop(wav);
         let original = std::fs::read(&long)?;
+        // It ends where the hashed bytes end, whatever is added to the file.
+        let (_, mut verified) = assets::Verified::new(File::open(&long)?, &long)?;
+        std::fs::write(&long, [&original[..], &[0; 9]].concat())?;
+        let end = std::io::Seek::seek(&mut verified, std::io::SeekFrom::End(0))?;
+        assert_eq!(end, original.len() as u64);
         for at in [None, Some(1000), Some(2_000_000), Some(original.len() - 1)] {
             std::fs::write(&long, &original)?;
             let (hash, verified) = assets::Verified::new(File::open(&long)?, &long)?;
