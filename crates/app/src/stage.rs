@@ -296,7 +296,8 @@ impl Stage {
                 let (width, way) = (h.channels, h.way);
                 h.read(count).map(|all| (all, width, way))
             });
-            let keys = self.now.as_mut().and_then(|p| p.keys(count));
+            let some = self.voice.is_some() || self.before.is_some();
+            let keys = self.now.as_mut().and_then(|p| p.keys(count, some));
             let mut feeds = [None; 2];
             let voices = [(&mut self.voice, true), (&mut self.before, false)];
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
