@@ -383,7 +383,9 @@ pub(super) mod tests {
             let studio = &mut self.studio;
             let _ = self.ctx.run(input, |ctx| {
                 // As the window does, with one dialog at a time.
-                if studio.board.dialog.is_some() {
+                if studio.dialog.is_some() {
+                    studio.dialog_window(ctx);
+                } else if studio.board.dialog.is_some() {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
                     studio.edit_dialog(ctx);
