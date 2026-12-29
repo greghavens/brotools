@@ -38,6 +38,10 @@ impl Multitrack {
     }
 }
 impl Shared {
+    /// The writer waits, as for a slow disk.
+    pub(crate) fn hold(&self, held: bool) {
+        self.held.store(held, Release);
+    }
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(Acquire)
     }
@@ -705,6 +709,8 @@ fn late_capture_starts_later_and_an_unheard_take_is_empty() {
         rate: 48000,
         passes: None,
         partial: false,
+        cause: "",
+        kept: 0,
         notices: String::new(),
     };
     let place = |pass, start, offset, frames| Placement {
@@ -949,6 +955,8 @@ fn a_lost_output_ends_an_overdub_as_partial() -> Result<()> {
     }
     let take = takes(take.finish()).remove(0);
     assert!(take.partial && take.notices.contains("playback device failed"));
+    // That says it already.
+    assert_eq!((take.cause, take.kept), ("", (lost - rig.late[1]) as u64));
     let placed = take.placements(samples(&take.path).len() as u64);
     // Playback was heard `late` frames after each block was asked for.
     assert_eq!(placed[0].frames, (lost - rig.late[1]) as u64);
@@ -1814,6 +1822,106 @@ fn a_lost_output_is_seen_after_the_limit() -> Result<()> {
 }
 
 #[test]
+fn every_track_tells_what_ended_the_take() -> Result<()> {
+    type End = fn(&mut Capture);
+    let cases: [(&str, u64, End); 5] = [
+        ("largest size", 1500, |c| {
+            c.shared.limit.store(1500, Release);
+            push(c, &block(4, 1000..2000));
+        }),
+        ("disk was too slow", 1000, |c| {
+            c.shared.held.store(true, Release);
+            while !c.shared.waits.load(Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            // More than the queue holds.
+            push(c, &vec![0.; 4 * 480_001]);
+            c.shared.held.store(false, Release);
+        }),
+        ("device stopped", 1000, |c| {
+            c.shared.fault(ErrorKind::DeviceNotAvailable)
+        }),
+        ("incomplete block", 1000, |c| push(c, &[0.; 3])),
+        ("no sound", 1001, |c| {
+            let mut data = block(4, 1000..1010);
+            data[4 + 1] = f32::NAN;
+            push(c, &data);
+        }),
+    ];
+    for (cause, kept, end) in cases {
+        for inputs in [
+            vec![Inputs::Mono(1)],
+            vec![Inputs::Mono(0), Inputs::Stereo(1, 2)],
+        ] {
+            let dir = tempfile::tempdir()?;
+            let armed = arm(dir.path(), &inputs);
+            let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, None, None)?;
+            push(&mut capture, &block(4, 0..1000));
+            end(&mut capture);
+            assert!(take.failed() && take.trouble().contains(cause));
+            // Only the first cause counts.
+            capture.shared.fail(Cause::File);
+            let takes = takes(take.finish());
+            assert_eq!(takes.len(), inputs.len());
+            for (take, inputs) in takes.iter().zip(inputs) {
+                assert!(take.partial && take.cause.contains(cause), "{}", take.cause);
+                assert_eq!(take.kept, kept);
+                check(&take.path, inputs, 0..kept as usize);
+            }
+        }
+    }
+    // Without any audio the message still says why.
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, None, None)?;
+    push(&mut capture, &[f32::NAN; 2]);
+    let told = &take.finish().errors[0].1;
+    assert!(
+        told.starts_with("capture stopped") && told.ends_with("no sound"),
+        "{told}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_queue_that_fills_behind_the_end_leaves_a_whole_take() -> Result<()> {
+    // With two seconds planned it does, with twenty it does not.
+    // What comes before the start is not part of what was kept.
+    for (before, own, whole) in [
+        (0, 96_000, true),
+        (48_000, 96_000, true),
+        (48_000, 960_000, false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut run = Ended::start(dir.path(), before, own, 30)?;
+        for _ in 0..20 {
+            run.step(0., true);
+        }
+        run.drain();
+        run.hold();
+        while !run.take.failed() {
+            assert!(run.n < 1100);
+            run.step(0., true);
+        }
+        let shared = run.take.shared();
+        assert!(shared.why().contains("disk") && run.take.frames() > 480_000);
+        // The rest plays, as the take has to have been heard.
+        while !shared.clock.as_ref().unwrap().given(before + own) {
+            run.step(0., false);
+        }
+        shared.held.store(false, Release);
+        let take = takes(run.take.finish()).remove(0);
+        assert_eq!(take.partial, !whole);
+        assert_eq!(take.cause.contains("disk"), !whole);
+        let kept = if whole { 96_000 } else { take.kept };
+        assert!(take.kept == kept && (whole || (470_000..490_000).contains(&(kept + before))));
+        let file = samples(&take.path).len() as u64;
+        assert_eq!(take.placements(file)[0].frames, kept);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_planned_take_that_came_up_short_is_partial() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0)]);
@@ -1832,7 +1940,9 @@ fn a_planned_take_that_came_up_short_is_partial() -> Result<()> {
         take.shared.limit.store(limit, Release);
         push(&mut capture, &block(2, 0..1200));
         assert!(take.reached_out() && !take.failed());
-        assert_eq!(takes(take.finish())[0].partial, limit == 900);
+        let take = takes(take.finish()).remove(0);
+        assert_eq!((take.partial, take.kept), (limit == 900, limit));
+        assert_eq!(take.cause.contains("timing"), limit == 900);
     }
     Ok(())
 }
@@ -1914,6 +2024,7 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
         assert_eq!(take.reached_out(), resumes);
         let take = takes(take.finish()).remove(0);
         assert_eq!(take.partial, !resumes);
+        assert_eq!(take.cause.contains("playback stopped"), !resumes);
         assert_eq!(take.lead, if resumes { 2400 } else { 0 });
         let held = samples(&take.path).len() as u64;
         assert_eq!(take.placements(held)[0].frames, 2400);
