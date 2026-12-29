@@ -66,7 +66,7 @@ impl Studio {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
-            bit_depth: Default::default(),
+            bit_depth: brotools_engine::Depth::Int24,
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -497,5 +497,27 @@ mod tests {
         assert!(!roll.changed());
         roll.baseline = None;
         assert!(roll.changed());
+    }
+    #[test]
+    fn midi_begins_a_24_bit_session_and_leaves_others_alone() -> Result<()> {
+        use brotools_engine::Depth;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("one.mid");
+        let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0c".to_vec();
+        bytes.extend(b"\0\x90\x3c\x40\x60\x80\x3c\0\0\xff\x2f\0");
+        std::fs::write(&path, bytes)?;
+        let depth = |studio: &Studio| studio.doc.as_ref().unwrap().bit_depth;
+        for input in [Some(path.clone()), None] {
+            let mut studio = Studio::default();
+            studio.add_midi(input)?;
+            assert_eq!(depth(&studio), Depth::Int24);
+        }
+        let mut studio = Studio {
+            doc: Some(blank()),
+            ..Default::default()
+        };
+        studio.add_midi(Some(path))?;
+        assert_eq!(depth(&studio), Depth::Float);
+        Ok(())
     }
 }
