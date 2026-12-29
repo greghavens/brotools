@@ -55,6 +55,7 @@ mod universe;
 mod usage;
 mod waves;
 mod window;
+mod zooming;
 use super::*;
 use brotools_engine::{Depth, History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
@@ -254,6 +255,7 @@ struct Studio {
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
     zoom: f32,
+    zooming: zooming::Zooming,
     /// Position of the scroll bar, 0 to 1.
     scroll: f64,
     /// Level of the input during a plain take.
@@ -966,6 +968,7 @@ impl Studio {
                 self.cursor = 0;
                 self.zoom = 1.;
                 self.scroll = 0.;
+                self.zooming.reset();
                 self.status = if snapshot {
                     note
                 } else if foreign {
@@ -1576,6 +1579,7 @@ impl Studio {
             if self.render_keys(ctx)
                 || self.focus_keys(ctx)
                 || self.nudge_keys(ctx)
+                || self.zoom_keys(ctx)
                 || self.track_shortcuts(ctx)
                 || self.edit_shortcuts(ctx)
             {
@@ -1641,15 +1645,6 @@ impl Studio {
             }
             if pressed(all, Key::Q) {
                 return ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            if pressed(Modifiers::ALT, Key::A) {
-                (self.zoom, self.scroll) = (1., 0.);
-                return;
-            }
-            for (key, factor) in [(Key::OpenBracket, 0.5), (Key::CloseBracket, 2.)] {
-                if pressed(all, key) {
-                    return self.magnify(self.cursor, factor);
-                }
             }
             if ctx.input_mut(live::record_key) {
                 return self.action(Action::Record);
@@ -1917,6 +1912,7 @@ impl Studio {
         let visible = self.end.max(1) as f64 / self.zoom as f64;
         let head = self.show.header();
         let width = (ui.available_width() - head - GUTTER).max(50.);
+        self.zooming.width = width;
         let scale = width as f64 / visible;
         let hidden = (self.end as f64 - visible).max(0.);
         if hidden > 0. && ui.rect_contains_pointer(ui.max_rect()) {
@@ -2532,6 +2528,7 @@ impl Studio {
                         clip: &shown[j],
                         sides: &self.peaks[i][j],
                         ink,
+                        tall: self.zooming.tall,
                     };
                     let own = wave(j, ink);
                     own.paint(&cp, rect, self.waves, &drawing);
@@ -2685,6 +2682,7 @@ impl Studio {
                             clip,
                             sides: &sides.unwrap_or_default(),
                             ink: C::from_white_alpha(150),
+                            tall: self.zooming.tall,
                         };
                         wave.paint(&p, rect, self.waves, &drawing);
                     }
@@ -2724,6 +2722,7 @@ impl Studio {
             self.open_tempo();
         }
         if let Some((center, factor)) = zoom_to {
+            self.remember_view();
             self.magnify(center, factor);
         }
         if let Some((i, j)) = spot
