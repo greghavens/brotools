@@ -2,10 +2,7 @@
 //! inside the document whose root supplied them.
 use super::*;
 use brotools_engine::{Automation, Beats, Clip, Clips, Close, Kind, Moves, Paste, Phrase};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::{collections::BTreeSet, ops::Range};
 
 pub(super) enum Audio {
     /// One clip, or both sides of a stereo clip, with their automation.
@@ -362,30 +359,35 @@ fn curves(
     all.collect()
 }
 /// Put copied automation on these tracks, for as long as it is and no longer
-/// than this range. Returns whether any was for sends they do not have.
+/// than this range, and as many copies as told, each this far behind the last.
+/// Returns whether any was for sends they do not have.
 fn lay(
     doc: &mut Session,
     tracks: impl IntoIterator<Item = usize>,
     curves: &[Curves],
     range: &Range<u64>,
+    (times, step): (u64, u64),
 ) -> Result<bool> {
-    // Pieces of the same time go in together. A side of a pair that has none
-    // counts too, or it would take the other's.
-    let mut pieces = BTreeMap::<_, Vec<_>>::new();
+    // A side of a pair that has none counts too, or it would take the other's.
+    let mut rows = Vec::new();
     for (i, own) in tracks.into_iter().zip(curves) {
         for (at, new) in own {
-            pieces.entry((*at, new.frames)).or_default().push((i, new));
+            for n in 0..times {
+                let start = n.checked_mul(step).and_then(|n| n.checked_add(*at));
+                let start = start.and_then(|n| n.checked_add(range.start));
+                let start = start.ok_or("the copies exceed the timeline")?;
+                let end = range.end.min(start.saturating_add(new.frames));
+                if start < end {
+                    rows.push((i, start..end, new));
+                }
+            }
         }
     }
-    let mut short = false;
-    for ((at, frames), rows) in pieces {
-        let start = range.start.saturating_add(at);
-        let end = range.end.min(start.saturating_add(frames));
-        if start < end && rows.iter().any(|r| !r.1.is_empty()) {
-            short |= rows.iter().any(|(i, new)| new.misses(&doc.tracks[*i]));
-            doc.paste_automation(&rows, start..end)?;
-        }
+    if rows.iter().all(|r| r.2.is_empty()) {
+        return Ok(false);
     }
+    let short = rows.iter().any(|(i, _, new)| new.misses(&doc.tracks[*i]));
+    doc.paste_pieces(&rows)?;
     Ok(short)
 }
 
@@ -573,14 +575,14 @@ impl Audio {
         if follow {
             let rows = targets.iter().copied().chain(notes.iter().map(|n| n.0));
             short = match beats {
-                None => lay(doc, rows, curves, &range)?,
+                None => lay(doc, rows, curves, &range, (1, 0))?,
                 Some(beats) => {
                     let fit = |(at, new): &(u64, Automation)| {
                         Ok((*at, new.fitted(doc, beats, range.clone())?))
                     };
                     let all = curves.iter().map(|own| own.iter().map(fit).collect());
                     let all = all.collect::<Result<Vec<Curves>>>()?;
-                    lay(doc, rows, &all, &range)?
+                    lay(doc, rows, &all, &range, (1, 0))?
                 }
             };
         }
@@ -590,11 +592,18 @@ impl Audio {
             short,
         })
     }
-    /// Lay the automation of audio alone, from this position on.
-    pub fn lay(&self, doc: &mut Session, targets: &[usize], at: u64) -> Result<bool> {
+    /// Lay copies of the automation of audio alone, from this position on.
+    pub fn lay(&self, doc: &mut Session, targets: &[usize], at: u64, times: u32) -> Result<bool> {
         match self {
-            Self::Range { curves, .. } => {
-                lay(doc, targets.iter().copied(), curves, &(at..u64::MAX))
+            Self::Range { curves, frames, .. } => {
+                let copies = (times.into(), *frames);
+                lay(
+                    doc,
+                    targets.iter().copied(),
+                    curves,
+                    &(at..u64::MAX),
+                    copies,
+                )
             }
             _ => Ok(false),
         }
@@ -676,7 +685,7 @@ impl Audio {
             made.insert((i, doc.tracks[i].clips.len()));
             doc.tracks[i].clips.push(clip);
         }
-        let short = follow && lay(doc, tracks, curves, &(at..u64::MAX))?;
+        let short = follow && lay(doc, tracks, curves, &(at..u64::MAX), (1, 0))?;
         Ok((selected, made, short))
     }
 }
