@@ -14,6 +14,7 @@ pub(super) struct Strip<'a> {
     pub color: C,
     pub tool: tools::Tool,
     pub shape: Shape,
+    pub entry: entry::Entry,
     pub mode: tools::Mode,
     pub grid: Grid,
     pub x: &'a dyn Fn(u64) -> f32,
@@ -58,8 +59,8 @@ impl Strip<'_> {
             shape: self.shape,
             snap: gridded.then_some(&nearest),
             line: &|tick| after(self.grid, tick, self.score, self.bars, rate),
-            length: Value::new(4),
-            velocity: 80,
+            length: self.entry.length(note_value(self.grid)),
+            velocity: self.entry.velocity,
         };
         let p = ui.painter_at(self.lane);
         if notes.is_empty() {
@@ -127,9 +128,13 @@ fn fit(keys: impl Iterator<Item = u8> + Clone, lane: Rect) -> Rows {
         keys,
     }
 }
-/// The note value of the Edit window's grid. Samples have none.
+/// What stands in for a grid without a note value.
 fn value(grid: Grid) -> Value {
-    match grid {
+    note_value(grid).unwrap_or(Value::new(16))
+}
+/// The note value of the Edit window's grid. One that counts time has none.
+pub(super) fn note_value(grid: Grid) -> Option<Value> {
+    Some(match grid {
         // Nothing picked yet shows as a quarter note.
         Grid::Quarter | Grid::Slip => Value::new(4),
         Grid::Eighth => Value::new(8),
@@ -138,8 +143,9 @@ fn value(grid: Grid) -> Value {
             ..Value::new(8)
         },
         Grid::ThirtySecond => Value::new(32),
-        Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) | Grid::Sixteenth => Value::new(16),
-    }
+        Grid::Sixteenth => Value::new(16),
+        Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) => return None,
+    })
 }
 /// The first tick behind a place that a line of the Edit window's grid falls
 /// on. Its lines run through every bar, as `Score::snap` has them.
