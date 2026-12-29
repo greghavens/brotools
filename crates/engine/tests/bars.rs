@@ -342,6 +342,77 @@ fn a_bar_behind_a_short_one_keeps_its_place() -> Result<()> {
     assert_eq!(doc, was);
     Ok(())
 }
+fn at(bar: u64, beat: u32) -> Place {
+    let tick = 0;
+    Place { bar, beat, tick }
+}
+#[test]
+fn time_goes_in_and_comes_out_again() -> Result<()> {
+    for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+        let was = session(rate);
+        let mut doc = was.clone();
+        let beat = u64::from(rate) / 2;
+        assert_eq!(
+            doc.insert_time(at(3, 1), at(7, 1), None, ALL)?,
+            3840..11_520
+        );
+        assert_eq!(notes(&doc)[7], (7, 7 * 480));
+        assert_eq!(notes(&doc)[8], (8, 24 * 480));
+        assert_eq!(doc.tracks[0].clips[8].start, 24 * beat);
+        assert_eq!(doc.locations[1].start, 24 * beat);
+        assert!(
+            doc.tracks[0]
+                .clips
+                .iter()
+                .all(|c| c.end() <= 8 * beat || c.start >= 24 * beat)
+        );
+        doc.cut_time(at(3, 1), at(7, 1), ALL)?;
+        assert_eq!(notes(&doc), notes(&was));
+        assert_eq!(doc.tracks[0].clips, was.tracks[0].clips);
+        assert_eq!(doc.locations, was.locations);
+        aligned(&doc, 0)?;
+        // Two beats from within a bar, with what is in them.
+        doc.cut_time(at(1, 3), at(2, 1), ALL)?;
+        assert_eq!(notes(&doc)[2], (4, 2 * 480));
+        assert_eq!(doc.tracks[0].clips.len(), 30);
+        aligned(&doc, 0)?;
+    }
+    Ok(())
+}
+#[test]
+fn new_time_gets_a_meter_of_its_own() -> Result<()> {
+    let mut doc = session(48_000);
+    // Closest to bars 3 and 5, and two bars of four are three of three.
+    let new = doc.insert_time(at(2, 4), at(5, 1), Some(THREE), ALL)?;
+    assert_eq!(new, 3840..3840 + 9 * 480);
+    assert_eq!(meters(&doc), [(8 * 480, 3, 4), (17 * 480, 4, 4)]);
+    assert_eq!(notes(&doc)[8], (8, 17 * 480));
+    // Time ahead of a change is counted as the bars behind it.
+    let mut doc = session(48_000);
+    doc.change_meter(3, THREE, Reach::End, ALL)?;
+    doc.insert_time(at(3, 1), at(5, 1), None, ALL)?;
+    assert_eq!(meters(&doc), [(8 * 480, 3, 4), (14 * 480, 3, 4)]);
+    Ok(())
+}
+#[test]
+fn time_that_cannot_change_refuses_all_of_it() -> Result<()> {
+    let mut doc = session(48_000);
+    let was = doc.clone();
+    let error = doc.cut_time(at(3, 1), at(3, 1), ALL).unwrap_err();
+    assert!(error.to_string().contains("later place"), "{error}");
+    let zero = Meter { beats: 0, unit: 4 };
+    assert!(
+        doc.insert_time(at(1, 1), at(2, 1), Some(zero), ALL)
+            .is_err()
+    );
+    assert_eq!(doc, was);
+    doc.tracks[0].clips[20].props.lock.time = true;
+    let was = doc.clone();
+    assert!(doc.insert_time(at(1, 1), at(2, 1), None, ALL).is_err());
+    assert!(doc.cut_time(at(1, 1), at(2, 1), ALL).is_err());
+    assert_eq!(doc, was);
+    Ok(())
+}
 const THREE_BYTES: [u8; 4] = [3, 2, 24, 8];
 struct Dice(u64);
 impl Dice {
