@@ -2,7 +2,7 @@
 use super::super::tools::tests::Window;
 use super::*;
 use brotools_engine::{
-    GainPoint, Track,
+    Frozen, GainPoint, Group, Track,
     midi::{Event, MidiTrack},
 };
 use egui::{Key, Modifiers};
@@ -199,5 +199,93 @@ fn hidden_tracks_are_left_alone() -> Result<()> {
     let now = w.now();
     assert_ne!(now.tracks[0], doc.tracks[0]);
     assert_eq!(now.tracks[2], doc.tracks[2]);
+    Ok(())
+}
+fn set(w: &mut Window, change: impl FnOnce(&mut Session)) -> Result<Session> {
+    let mut doc = w.now();
+    change(&mut doc);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc.clone(), path, pool)?;
+    Ok(doc)
+}
+#[test]
+fn a_picked_clip_never_reaches_hidden_tracks() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.now();
+    doc.group_clips(&BTreeSet::from([0, 1]), 0..48_000, None)?;
+    doc.tracks[1].gain_points = gains(&[(0, 1.), (9_000, 0.3), (18_000, 1.)]);
+    doc.tracks[1].props.hidden = true;
+    let doc = set(&mut w, |d| *d = doc)?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    assert!(w.studio.copy_special(Moves::All, true).is_err());
+    w.studio.action(do_(Special::Clear(Moves::All)));
+    assert!(w.studio.status.contains("hidden"), "{}", w.studio.status);
+    assert_eq!(w.now(), doc);
+    Ok(())
+}
+#[test]
+fn a_picked_clip_takes_its_edit_group_along() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.now();
+    let both = BTreeSet::from([0, 3]);
+    doc.put_group(Group::new(1, "Band"), &both, None, false)?;
+    let doc = set(&mut w, |d| *d = doc)?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    w.studio.copy_special(Moves::All, true)?;
+    let events = |d: &Session| d.tracks[3].midi.as_ref().unwrap().events.len();
+    assert_eq!(events(&w.now()), events(&doc) - 1);
+    Ok(())
+}
+#[test]
+fn a_cut_that_changes_nothing_keeps_the_clipboard() -> Result<()> {
+    let mut w = window()?;
+    w.mark(8_000..12_000, (0, 0));
+    w.studio.copy_special(Moves::All, false)?;
+    // Two points with nothing in between.
+    w.mark(10_000..20_000, (0, 0));
+    let before = w.now();
+    w.studio.copy_special(Moves::All, true)?;
+    assert!(w.studio.status.starts_with("No automation"));
+    assert_eq!((w.now(), w.studio.history.done()), (before, 0));
+    w.mark(30_000..30_000, (1, 1));
+    w.studio.action(Action::Paste);
+    assert_eq!(level(&w.now(), 1, 32_000), 0.2);
+    Ok(())
+}
+#[test]
+fn a_frozen_track_without_controllers_is_no_obstacle() -> Result<()> {
+    let mut w = window()?;
+    let freeze = |d: &mut Session| {
+        d.tracks[3].frozen = Some(Box::new(Frozen {
+            made: 1,
+            inserts: 0,
+            clips: vec![],
+        }));
+    };
+    let doc = set(&mut w, freeze)?;
+    // The one controller is at 10,000.
+    w.mark(9_000..15_000, (0, 3));
+    w.studio.action(do_(Special::Clear(Moves::All)));
+    assert!(w.studio.status.contains("frozen"), "{}", w.studio.status);
+    assert_eq!(w.now(), doc);
+    w.mark(10_001..20_001, (0, 3));
+    w.studio.action(do_(Special::Clear(Moves::All)));
+    w.fine();
+    assert_ne!(w.now().tracks[0], doc.tracks[0]);
+    assert_eq!(w.now().tracks[3], doc.tracks[3]);
+    Ok(())
+}
+#[test]
+fn the_system_learns_that_something_was_copied() -> Result<()> {
+    let mut w = window()?;
+    w.mark(8_000..12_000, (0, 0));
+    assert!(!w.labels());
+    w.studio.copy_special(Moves::All, false)?;
+    assert!(w.labels() && !w.labels());
+    // The ordinary command of the menu does so too.
+    w.studio.action(Action::Copy(false));
+    assert!(w.labels() && !w.labels());
     Ok(())
 }
