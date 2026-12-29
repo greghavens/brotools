@@ -1162,6 +1162,28 @@ fn a_color_goes_to_the_chosen_tracks_that_show() -> Result<()> {
     span(&mut w, [0, 2], 1_000..2_000);
     paint(&mut w, red)?;
     assert_eq!(colors(&w), [true, false, true]);
+    // Another take of a colored lane keeps its own when it is out of sight.
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| {
+        d.duplicate_take(0)?;
+        d.mark_tracks();
+        let other = d
+            .tracks
+            .iter()
+            .position(|t| t.take.is_some_and(|t| t.lane == 1));
+        let other = &mut d.tracks[other.unwrap()].props;
+        (other.color, other.hidden) = (Some([0, 0, 200]), true);
+        Ok(())
+    })?;
+    let main = |d: &Session, lane| {
+        let is = |t: &brotools_engine::Track| t.take.is_some_and(|t| t.lane == lane);
+        d.tracks.iter().position(is).unwrap()
+    };
+    let (own, other) = (main(doc(&w), 0), main(doc(&w), 1));
+    span(&mut w, [own, own], 1_000..2_000);
+    paint(&mut w, red)?;
+    assert_eq!(doc(&w).tracks[own].props.color, red);
+    assert_eq!(doc(&w).tracks[other].props.color, Some([0, 0, 200]));
     Ok(())
 }
 #[test]
@@ -1180,5 +1202,29 @@ fn tracks_that_differ_only_in_color_are_told_apart() -> Result<()> {
     assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
     undo(&mut w);
     assert!(w.studio.solo.has(1) && !w.studio.solo.has(0));
+    Ok(())
+}
+#[test]
+fn a_closer_look_leaves_the_chosen_tracks() -> Result<()> {
+    let mut w = Window::new()?;
+    let (from, to) = (w.at(0.3, 1, 0.5), w.at(0.6, 1, 0.5));
+    let click = |w: &mut Window| {
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.frame(vec![button(from, true)]);
+        w.frame(vec![button(from, false)]);
+        w.frame(vec![]);
+    };
+    w.studio.tool = tools::Tool::Zoom;
+    w.studio.choose(set([0]));
+    let zoom = w.studio.zoom;
+    click(&mut w);
+    assert!(w.studio.zoom > zoom);
+    assert_eq!(w.studio.chosen(), set([0]));
+    w.drag(from, to);
+    assert_eq!(w.studio.chosen(), set([0]));
+    // Any other tool chooses the track.
+    w.studio.tool = tools::Tool::Grab;
+    click(&mut w);
+    assert_eq!(w.studio.chosen(), set([1]));
     Ok(())
 }
