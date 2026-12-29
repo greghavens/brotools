@@ -140,13 +140,14 @@ fn value(grid: Grid) -> Value {
 /// The first tick behind a place that a line of the Edit window's grid falls
 /// on. Its lines run through every bar, as `Score::snap` has them.
 fn after(grid: Grid, tick: u64, score: &Score, bars: &Bars, rate: u32) -> u64 {
-    let parts = match grid {
-        Grid::Slip | Grid::Quarter => 1,
-        Grid::Eighth => 2,
-        Grid::EighthTriplet => 3,
-        Grid::Sixteenth => 4,
-        Grid::ThirtySecond => 8,
-        Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) => {
+    // Without a grid a row has one note for each quarter.
+    let lines = match grid {
+        Grid::Slip => Grid::Quarter,
+        _ => grid,
+    };
+    let parts = match lines.parts() {
+        Some(parts) => parts,
+        None => {
             let from = bars.frame(tick);
             // Half way to the next tick is where that one begins to count.
             let half = from.midpoint(bars.frame(tick.saturating_add(1)));
@@ -162,20 +163,20 @@ fn after(grid: Grid, tick: u64, score: &Score, bars: &Bars, rate: u32) -> u64 {
         }
     };
     let ppq = u128::from(bars.ppq());
-    let mut count = u128::from(tick) * parts / ppq;
-    loop {
-        let there = (count * ppq * 2 + parts) / (parts * 2);
-        let Ok(there) = u64::try_from(there) else {
-            return u64::MAX;
-        };
-        // A stroke begins on a tick that was found by way of its sample, so
-        // the lines behind it are found the same way.
-        let there = bars.tick(score.snap(bars.frame(there), rate, grid));
+    let mut count = u64::try_from(u128::from(tick) * parts / ppq).unwrap_or(u64::MAX);
+    // A stroke begins on a tick that was found by way of its sample, so the
+    // lines behind it are found the same way.
+    while let Some(place) = score.grid_line(count, rate, lines) {
+        let there = bars.tick(place);
         if there > tick {
             return there;
         }
-        count += 1;
+        let Some(next) = count.checked_add(1) else {
+            break;
+        };
+        count = next;
     }
+    u64::MAX
 }
 /// The first line behind a frame, of a grid that counts time.
 fn line(grid: Grid, frame: u64, rate: u32) -> Option<u64> {
@@ -332,5 +333,30 @@ mod tests {
         assert_eq!(first, 240);
         assert_eq!(after(grid, 0, &score, &bars, 48_000), first);
         assert_eq!(after(grid, first, &score, &bars, 48_000), 481);
+    }
+    #[test]
+    fn a_row_keeps_every_line_across_a_change_of_tempo() {
+        let mut studio = Studio::default();
+        studio.add_midi(None).unwrap();
+        let mut doc = studio.doc.take().unwrap();
+        doc.sample_rate = 48_000;
+        let song = doc.tracks[0].midi.as_mut().unwrap();
+        song.ppq = 3;
+        // 300 BPM from the second of three ticks on.
+        let faster = Event {
+            tick: 2,
+            status: 0xff,
+            meta: Some(0x51),
+            data: vec![0x03, 0x0d, 0x40],
+        };
+        let events = Arc::make_mut(&mut song.events);
+        // The end of the track stays last.
+        let mut end = events.pop().unwrap();
+        end.tick = end.tick.max(3);
+        events.extend([faster, end]);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let next = |tick| after(Grid::Eighth, tick, &score, &bars, 48_000);
+        assert_eq!((next(0), next(2)), (2, 3));
     }
 }
