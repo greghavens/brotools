@@ -968,7 +968,7 @@ fn first_frame(score: &Score, tick: u64, range: &Range<u64>) -> Result<u64> {
     Ok(score.frame_at_tick(tick)? - range.start)
 }
 /// The first tick that is played at this frame or later.
-fn first_tick(score: &Score, frame: u64) -> Result<u64> {
+pub(super) fn first_tick(score: &Score, frame: u64) -> Result<u64> {
     let (mut low, mut high) = (0, score.tick_at_frame(frame)?.checked_add(1).ok_or(FAR)?);
     while low < high {
         let middle = low + (high - low) / 2;
