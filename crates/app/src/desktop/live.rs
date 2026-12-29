@@ -430,10 +430,11 @@ fn cut_short<'a>(
     let mut takes = takes.filter(|t| t.partial).peekable();
     // All tracks of a take end together.
     let one = *takes.peek()?;
-    // Both sides of a pair go by the first.
-    let first = |t: &usize| doc.is_some_and(|d| d.linked([*t]).first() == Some(t));
-    let name = |t: usize| doc.and_then(|d| Some(d.tracks.get(t)?.name.clone()));
-    let names = takes.map(|t| t.track).filter(first).filter_map(name);
+    // Both sides of a pair go by the first, even if only the other is here.
+    let first = |t: &TrackTake| doc?.linked([t.track]).first().copied();
+    let tracks = takes.filter_map(first).collect::<BTreeSet<_>>();
+    let name = |t: usize| Some(doc?.tracks.get(t)?.name.as_str());
+    let names = tracks.into_iter().filter_map(name);
     let names = names.collect::<Vec<_>>().join(", ");
     let planned = one.passes.map(|p| clock(p.total(), one.rate));
     let planned = planned.map_or(String::new(), |p| format!(" of {p}"));
@@ -1102,7 +1103,9 @@ impl Studio {
     /// Says what became of the take. No audio is given up here.
     fn place_live(&mut self, (takes, errors): Written, punches: Option<Cuts>) -> String {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
-        let short = cut_short(self.doc.as_ref(), takes.iter().map(|t| &t.0));
+        // Told of every take, wherever it ends up.
+        let mut notes = Vec::from_iter(cut_short(self.doc.as_ref(), takes.iter().map(|t| &t.0)));
+        notes.extend(takes.iter().map(|t| t.0.notices.clone()));
         let mut kept = Vec::new();
         let mut new = Vec::new();
         let mut lost = Vec::new();
@@ -1189,8 +1192,6 @@ impl Studio {
                 format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
-        let mut notes = short.iter().map(String::as_str).collect::<Vec<_>>();
-        notes.extend(kept.iter().map(|t| t.notices.as_str()));
         notes.retain(|n| !n.is_empty());
         notes.dedup();
         let count = kept.len();
