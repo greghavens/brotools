@@ -1541,15 +1541,31 @@ fn only_what_a_key_needs_is_played_twice() -> Result<()> {
     assert!(doc.key_sources(&heard).iter().eq(&[1, 2]));
     Ok(())
 }
+/// The faders of the player, and the plug-ins of it and of the live strips.
+struct Both(
+    brotools_engine::Mixer,
+    [brotools_engine::plugins::Controls; 2],
+);
+impl Both {
+    /// Set the first plug-in of a track, as the window does.
+    fn turn(&self, track: usize, insert: &Insert) {
+        for controls in &self.1 {
+            if let Some(Some(live)) = controls[track].first() {
+                live.update(insert);
+            }
+        }
+    }
+}
 /// Blocks of a session whose tracks in `heard` are live and get `input`. Each
-/// gives what the live tracks and what the player let out. `act` comes before
+/// gives what the live tracks and what the player let out. The player gets what
+/// they send to its buses if it is `sent`. `act` comes before
 /// the keys of a block are played, and again before the rest of it.
 fn beside(
     (project, doc): (&std::path::Path, &Session),
-    heard: &[usize],
+    (heard, sent): (&[usize], bool),
     input: impl Fn(usize) -> f32,
     blocks: usize,
-    mut act: impl FnMut(usize, bool, &mut brotools_engine::Player),
+    mut act: impl FnMut(usize, bool, &mut Both),
 ) -> Result<Vec<[Vec<Frame>; 2]>> {
     const MOST: usize = 512;
     let heard = heard.iter().copied().collect();
@@ -1558,6 +1574,12 @@ fn beside(
     let mut strips = bare.live_strips(project, &mut pool, &heard, MOST)?;
     strips.start(|_| true);
     let mut player = doc.metered(project, &mut pool)?;
+    let mixer = player.mixer();
+    for &i in &heard {
+        let mut own = doc.tracks[i].clone();
+        own.mute = true;
+        mixer.set(i, &own);
+    }
     doc.add_keys(
         &mut player,
         project,
@@ -1565,19 +1587,13 @@ fn beside(
         &doc.key_sources(&heard),
         MOST,
     )?;
-    let mixer = player.mixer();
-    for &i in &heard {
-        let mut own = doc.tracks[i].clone();
-        own.mute = true;
-        mixer.set(i, &own);
-    }
-    player.enable_monitoring();
     player.play();
+    let mut both = Both(player.mixer(), [player.controls(), strips.controls()]);
     let mut all = vec![];
     for n in 0..blocks {
-        act(n, false, &mut player);
+        act(n, false, &mut both);
         let [mut own, mut buses, mut out] = [(); 3].map(|()| vec![[0.; 2]; MOST]);
-        let keys = player.render_keys(MOST, false);
+        let keys = player.render_keys(MOST, sent);
         strips.render(
             &mut own,
             &mut buses,
@@ -1587,8 +1603,9 @@ fn beside(
                 x.fill([input(track); 2]);
             },
         );
-        act(n, true, &mut player);
-        player.render_with(&mut out, &[&strips.feed]);
+        act(n, true, &mut both);
+        let feeds = [&strips.feed];
+        player.render_with(&mut out, if sent { &feeds } else { &[] });
         all.push([own, out]);
     }
     Ok(all)
@@ -1614,13 +1631,49 @@ fn a_bus_that_passes_a_key_on_counts_it_once() -> Result<()> {
     doc.tracks[0].routing.output = Some("Bus".into());
     let mut loudest = |key: &str| -> Result<f32> {
         doc.tracks[1].inserts = keyed("comp", key, &[("key_listen", 1.)]);
-        let all = beside((&project, &doc), &[0, 1], |_| 0., 90, |_, _, _| ())?;
+        let all = beside((&project, &doc), (&[0, 1], true), |_| 0., 90, |_, _, _| ())?;
         let own = all.iter().skip(20).flat_map(|b| &b[0]).flatten();
         Ok(own.fold(0., |a: f32, x| a.max(x.abs())))
     };
     let (direct, through) = (loudest("Band")?, loudest("Bus")?);
     assert!(direct > 0.3, "{direct}");
     assert!((through / direct - 1.).abs() < 0.02, "{direct} {through}");
+    Ok(())
+}
+#[test]
+fn a_bus_that_starts_to_pass_a_key_on_counts_it_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let quiet = || vec![0f32; 48000];
+    let band = sine(90., 0.7).collect();
+    let files = vec![("Voice", quiet()), ("Other", quiet()), ("Band", band)];
+    let (project, mut doc) = session(dir.path(), files)?;
+    let mut bus = brotools_engine::Track::auxiliary("Bus".into());
+    bus.inserts = keyed("comp", "Band", &[("key_listen", 0.)]);
+    doc.tracks.push(bus);
+    doc.tracks[0].routing.output = Some("Bus".into());
+    doc.tracks[1].inserts = keyed("comp", "Bus", &[("key_listen", 1.)]);
+    // Only the bus is heard, so the other track has to pass on the same.
+    doc.tracks[2].gain = 0.;
+    let mut insert = doc.tracks[3].inserts[0].clone();
+    let listen = spec("comp").unwrap();
+    let listen = listen.params.iter().find(|p| p.id == "key_listen").unwrap();
+    let act = |n: usize, amid: bool, player: &mut Both| {
+        match (n, amid) {
+            (10, false) | (31, true) => insert.set(listen, 1.),
+            (20, true) => insert.set(listen, 0.),
+            (40, false) | (60, true) => insert.bypass = true,
+            (50, true) | (70, false) => insert.bypass = false,
+            _ => return,
+        }
+        player.turn(3, &insert);
+    };
+    let all = beside((&project, &doc), (&[0, 1], true), |_| 0., 80, act)?;
+    for (n, [own, out]) in all.iter().enumerate() {
+        let off = furthest(own, out);
+        assert!(off < 1e-4, "block {n}: {off}");
+    }
+    let loud = |n: usize| all[n][1].iter().any(|x| x[0].abs() > 0.5);
+    assert!(!loud(5) && loud(15) && !loud(25) && loud(35) && !loud(45) && loud(55));
     Ok(())
 }
 #[test]
@@ -1633,14 +1686,30 @@ fn a_key_lasts_as_long_as_its_track_is_heard() -> Result<()> {
     doc.tracks[1].inserts = vec![with("signal", &[])];
     // Rings on after the end, which the tone does not know of.
     doc.tracks[2].inserts = vec![with("hall", &[])];
-    let all = beside((&project, &doc), &[0], |_| 0., 200, |_, _, _| ())?;
-    let mut late = 0;
-    for (n, [own, out]) in all.iter().enumerate() {
-        let off = furthest(own, out);
-        assert!(off < 1e-4, "block {n}: {off}");
-        late += usize::from(n > 12 && out.iter().any(|x| x[0].abs() > 0.01));
+    // The end lies in block 9. The hall comes or goes just before that block,
+    // or amid it.
+    let turns = [None, Some((9, false)), Some((9, true)), Some((10, false))];
+    for (turn, starts) in turns.into_iter().flat_map(|t| [(t, true), (t, false)]) {
+        for sent in [true, false] {
+            doc.tracks[2].inserts[0].bypass = !starts;
+            let mut insert = doc.tracks[2].inserts[0].clone();
+            let act = |n: usize, amid: bool, player: &mut Both| {
+                if turn == Some((n, amid)) {
+                    insert.bypass ^= true;
+                    player.turn(2, &insert);
+                }
+            };
+            let all = beside((&project, &doc), (&[0], sent), |_| 0., 60, act)?;
+            for (n, [own, out]) in all.iter().enumerate() {
+                let off = furthest(own, out);
+                assert!(off < 1e-4, "{turn:?} {starts} {sent} block {n}: {off}");
+            }
+            let late = all.iter().skip(13).filter(|b| b[1][0][0].abs() > 0.);
+            // Live inputs keep it going. Otherwise the hall does.
+            let rings = starts && turn.is_none() || !starts && turn == Some((9, false));
+            assert_eq!(late.count() > 20, sent || rings, "{turn:?} {starts} {sent}");
+        }
     }
-    assert!(late > 20, "{late}");
     Ok(())
 }
 #[test]
@@ -1655,7 +1724,7 @@ fn a_change_amid_a_block_reaches_a_key_when_it_is_heard() -> Result<()> {
     let gain = spec.params.iter().find(|p| p.id == "output").unwrap();
     let all = beside(
         (&project, &doc),
-        &[0],
+        (&[0], true),
         |_| 0.,
         80,
         |n, amid, player| {
@@ -1665,21 +1734,15 @@ fn a_change_amid_a_block_reaches_a_key_when_it_is_heard() -> Result<()> {
             match n {
                 3 | 5 => {
                     band.mute ^= true;
-                    player.mixer().set(1, &band);
+                    player.0.set(1, &band);
                 }
                 26 => {
                     band.inserts[0].set(gain, -12.);
-                    player.controls()[1][0]
-                        .as_ref()
-                        .unwrap()
-                        .update(&band.inserts[0]);
+                    player.turn(1, &band.inserts[0]);
                 }
                 30 => {
                     band.inserts[0].bypass = true;
-                    player.controls()[1][0]
-                        .as_ref()
-                        .unwrap()
-                        .update(&band.inserts[0]);
+                    player.turn(1, &band.inserts[0]);
                 }
                 _ => {}
             }
@@ -1710,11 +1773,11 @@ fn only_what_is_heard_moves_a_reduction_meter() -> Result<()> {
         let mut most = 0f32;
         beside(
             (&project, &doc),
-            &[0, 1],
+            (&[0, 1], true),
             |i| if i == 0 { level } else { 0. },
             60,
             |n, _, player| {
-                let part = player.controls()[2][0].as_ref().unwrap().take_reduction();
+                let part = player.1[0][2][0].as_ref().unwrap().take_reduction();
                 if n > 20 {
                     most = most.min(part);
                 }
@@ -1749,7 +1812,7 @@ fn a_sleeping_lane_or_a_stale_track_leaves_the_keys_alone() -> Result<()> {
     doc.tracks[2].mute = true;
     doc.tracks[2].routing.output = Some("Bus".into());
     doc.tracks[2].inserts = keyed("comp", "Bus", &[]);
-    let all = beside((&project, &doc), &[0], |_| 0., 40, |_, _, _| ())?;
+    let all = beside((&project, &doc), (&[0], true), |_| 0., 40, |_, _, _| ())?;
     assert!(all.iter().flat_map(|b| &b[0]).any(|x| x[0].abs() > 0.1));
     let mut pool = brotools_engine::MediaPool::default();
     let mut player = doc.metered(&project, &mut pool)?;
