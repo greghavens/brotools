@@ -78,9 +78,15 @@ fn press(key: Key, shift: bool) -> Option<Press> {
     })
 }
 
+/// Whether a key writes something, unlike the arrows.
+fn types(key: Key) -> bool {
+    use Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    !matches!(key, ArrowDown | ArrowLeft | ArrowRight | ArrowUp)
+}
+
 impl Studio {
-    /// Takes the keys of the part that has the focus, and the combinations
-    /// that move it. Returns whether a key was used up.
+    /// Takes the keys of the part that has the focus out of the input, which
+    /// leaves the others to the rest. Returns whether the focus has moved.
     pub(super) fn focus_keys(&mut self, ctx: &egui::Context) -> bool {
         let ask = Modifiers::COMMAND | Modifiers::ALT;
         for (key, to) in [
@@ -97,17 +103,18 @@ impl Studio {
         match self.board.focus {
             Focus::Off => self.command_keys(ctx, edit_menus::START),
             Focus::Commands => {
-                self.command_keys(ctx, Some(Modifiers::NONE))
-                    || self.command_keys(ctx, edit_menus::START)
+                self.command_keys(ctx, Some(Modifiers::NONE));
+                self.command_keys(ctx, edit_menus::START);
             }
             Focus::Clips => self.clip_keys(ctx),
             Focus::Groups => self.group_keys(ctx),
         }
+        false
     }
     /// The single keys, while this is held with them. A Mac also has them on
     /// Control without the focus.
-    fn command_keys(&mut self, ctx: &egui::Context, held: Option<Modifiers>) -> bool {
-        let Some(held) = held else { return false };
+    fn command_keys(&mut self, ctx: &egui::Context, held: Option<Modifiers>) {
+        let Some(held) = held else { return };
         let struck = ctx.input_mut(|i| {
             let find = |e: &egui::Event| match e {
                 egui::Event::Key {
@@ -131,14 +138,13 @@ impl Studio {
             i.events.retain(|e| find(e).is_none());
             all
         });
-        for &(what, repeat) in &struck {
+        for (what, repeat) in struck {
             // Held down, only a key that goes somewhere keeps going.
             let moves = matches!(what, Press::Zoom(_) | Press::Track(_) | Press::Edit(_));
             if self.doc.is_some() && (moves || !repeat) {
                 self.strike(what);
             }
         }
-        !struck.is_empty()
     }
     fn strike(&mut self, what: Press) {
         let action = match what {
@@ -173,43 +179,41 @@ impl Studio {
         self.action(action);
     }
     /// Typing the first letters of a name selects that clip.
-    fn clip_keys(&mut self, ctx: &egui::Context) -> bool {
+    fn clip_keys(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        let typed = ctx.input_mut(|i| {
-            let mut typed = String::new();
-            let mut used = false;
+        self.board.forget_typed(now);
+        let (word, last) = &mut self.board.typed;
+        let before = word.len();
+        ctx.input_mut(|i| {
             i.events.retain(|e| match e {
+                // Space plays, unless it is part of a name.
+                egui::Event::Text(text) if text == " " && word.is_empty() => true,
                 egui::Event::Text(text) => {
-                    // Space plays, unless it is part of a name.
-                    let space = text == " " && self.board.typed.0.is_empty();
-                    if !space {
-                        typed.push_str(text);
-                    }
-                    space
+                    word.push_str(&text.to_lowercase());
+                    false
                 }
-                egui::Event::Key { key, modifiers, .. } => {
-                    let name = modifiers.is_none() || modifiers.matches_exact(Modifiers::SHIFT);
-                    let own = name && key.name().chars().count() == 1;
-                    used |= own;
-                    !own
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let plain = modifiers.is_none() || modifiers.matches_exact(Modifiers::SHIFT);
+                    let part = match key {
+                        Key::Space => !word.is_empty(),
+                        key => key.symbol_or_name().chars().count() == 1 && types(*key),
+                    };
+                    !(plain && part)
                 }
                 _ => true,
             });
-            (used || !typed.is_empty()).then_some(typed)
         });
-        let Some(typed) = typed else { return false };
-        if typed.is_empty() {
-            return true;
-        }
-        let (word, last) = &mut self.board.typed;
-        // A pause starts another name.
-        if now - *last > 1. {
-            word.clear();
+        if word.len() == before {
+            return;
         }
         *last = now;
-        word.push_str(&typed.to_lowercase());
         let word = word.clone();
-        let Some(doc) = &self.doc else { return true };
+        let Some(doc) = &self.doc else { return };
         let mut found: Option<(String, (usize, usize))> = None;
         for (t, track) in doc.tracks.iter().enumerate() {
             for (c, clip) in track.clips.iter().enumerate() {
@@ -226,7 +230,6 @@ impl Studio {
             self.reveal = Some(t);
             self.action(Action::Seek(start));
         }
-        true
     }
     /// Move the insertion point to the nearest start, end or sync point of a
     /// clip on its tracks.
