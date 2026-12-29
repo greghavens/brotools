@@ -917,3 +917,62 @@ fn every_paste_goes_to_the_track_clicked_last() {
     edit_window(&mut rig, vec![Event::Paste("notes".into())]);
     assert_eq!(rig.notes(1).len(), 2);
 }
+#[test]
+fn an_alt_click_among_notes_sets_the_pre_roll_and_a_drag_still_selects() {
+    let mut rig = Rig::new(&[note(60, 960, 960)]);
+    let whole = |rig: &mut Rig, events| {
+        rig.time += 0.5;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 640.))),
+            time: Some(rig.time),
+            modifiers: Modifiers::ALT,
+            events,
+            ..Default::default()
+        };
+        let studio = &mut rig.studio;
+        rig.ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| studio.timeline(ui));
+        })
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::ALT,
+    };
+    rig.studio.tool = tools::Tool::Select;
+    whole(&mut rig, vec![]);
+    let left = rig.studio.show.header();
+    let wide = 1130. - left - GUTTER;
+    let end = rig.studio.end as f32;
+    // Half a second is a quarter note.
+    let x = |tick: f32| left + tick / PPQ as f32 * 24_000. / end * wide;
+    let y = rig.studio.show.rulers() + tracks::MEDIUM / 2.;
+    let range = 48_000..72_000;
+    rig.studio.span = Some(tools::Span::over(0..=0, &range));
+    rig.studio.cursor = range.start;
+    let at = pos2(x(480.), y);
+    whole(&mut rig, vec![Event::PointerMoved(at)]);
+    whole(&mut rig, vec![press(at, true)]);
+    whole(&mut rig, vec![press(at, false)]);
+    let rolls = &rig.studio.rolls;
+    assert_eq!(rolls.on, [true, false]);
+    assert!(
+        rolls.amounts[0].abs_diff(24_000) < 400,
+        "{:?}",
+        rolls.amounts
+    );
+    assert_eq!(rig.studio.rolled(), range);
+    assert_eq!(rig.studio.cursor, range.start);
+    // Dragged across the note it chooses notes, and the amounts stay.
+    let amounts = rig.studio.rolls.amounts;
+    let to = pos2(x(2100.), y);
+    whole(&mut rig, vec![press(at, true)]);
+    whole(&mut rig, vec![Event::PointerMoved(at.lerp(to, 0.5))]);
+    whole(&mut rig, vec![Event::PointerMoved(to)]);
+    whole(&mut rig, vec![press(to, false)]);
+    assert_eq!(rig.studio.editors.edit.chosen.len(), 1);
+    assert_eq!(rig.studio.rolls.amounts, amounts);
+}
