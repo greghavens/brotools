@@ -110,6 +110,10 @@ enum Cause {
 const GONE: u32 = 1 << 8;
 /// The input had, with more of the take to come.
 const DRY: u32 = 1 << 9;
+/// Nobody had stopped the take, so any pause came after the cause.
+const EARLY: u32 = 1 << 10;
+/// All that is beside it.
+const BESIDE: u32 = GONE | DRY | EARLY;
 const OUTPUT: &str = "the playback device failed";
 const WHY: [&str; 8] = [
     "",
@@ -140,8 +144,10 @@ pub struct Shared {
     peaks: Vec<AtomicU32>,
     notices: Notices,
     failed: AtomicBool,
-    /// A `Cause`, perhaps with `GONE` and `DRY`, or zero.
+    /// A `Cause`, perhaps with some of `BESIDE`, or zero.
     cause: AtomicU32,
+    /// A stop was asked for, which playback may not have heard of yet.
+    leaving: AtomicBool,
     stop: AtomicBool,
     /// The callback is adding a block. It adds none once it sees `stop`.
     busy: AtomicBool,
@@ -176,7 +182,10 @@ impl Shared {
         let gone =
             self.output.get().is_some_and(lost) || self.clock.as_ref().is_some_and(|c| c.lost());
         let dry = self.input.get().is_some_and(lost) && self.frames.load(Acquire) < self.limit();
-        let cause = cause as u32 | if gone { GONE } else { 0 } | if dry { DRY } else { 0 };
+        let left = self.leaving.load(Acquire) || self.clock.as_ref().is_some_and(|c| c.left());
+        let beside = [(gone, GONE), (dry, DRY), (!left, EARLY)];
+        let beside = beside.iter().filter(|b| b.0).fold(0, |all, b| all | b.1);
+        let cause = cause as u32 | beside;
         let _ = self.cause.compare_exchange(0, cause, Relaxed, Relaxed);
         self.failed.store(true, Release);
     }
@@ -197,7 +206,11 @@ impl Shared {
         if cause & DRY != 0 {
             return WHY[Cause::Input as usize];
         }
-        WHY[(cause & !GONE) as usize]
+        WHY[(cause & !BESIDE) as usize]
+    }
+    /// The take ended by its cause, and not by a stop.
+    fn broke(&self) -> bool {
+        self.failed.load(Acquire) && self.cause.load(Relaxed) & EARLY != 0
     }
     /// The output was lost inside the take itself. Never for a callback.
     fn cut(&self) -> bool {
@@ -234,6 +247,7 @@ impl Shared {
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             cause: AtomicU32::new(0),
+            leaving: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             ended: Mutex::default(),
             input: OnceLock::new(),
@@ -1255,6 +1269,10 @@ impl Multitrack {
         parts.retain(|p| !p.is_empty());
         parts.join(" · ")
     }
+    /// The take is stopped on purpose. Tell it before the transport.
+    pub fn leave(&self) {
+        self.shared.leaving.store(true, Release);
+    }
     /// Everything known of why the take ended early.
     pub fn trouble(&self) -> String {
         let parts = [self.shared.why().to_owned(), self.notices()];
@@ -1423,7 +1441,9 @@ impl Multitrack {
                 let goal = clock.map_or(take.span, |c| take.span.min(c.asked()));
                 let short = held < i128::from(goal);
                 let cut = clock.is_some_and(|c| c.cut(self.shared.planned()));
-                let cause = if self.failed() && (short || open || cut) {
+                // The pause that follows a failure is no end that was wanted.
+                let broke = self.shared.broke() && held < i128::from(self.shared.planned());
+                let cause = if self.failed() && (short || open || cut || broke) {
                     Some(self.shared.why())
                 } else if short && self.reached_out() {
                     // It ended itself, but must hold all that was heard.
