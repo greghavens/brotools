@@ -16,15 +16,21 @@ pub(super) fn order(clips: &[Clip]) -> Vec<usize> {
     out.sort_by_key(|&j| clips[j].props.layer);
     out
 }
+/// The clip gain, unless a line changes it all along.
 fn decibels(clip: &Clip) -> Option<String> {
     let still = clip.props.line.is_empty();
-    match clip.gain {
-        // A line changes the level all along, so one number says nothing.
-        _ if !still => Some("clip gain".into()),
-        1. => None,
-        gain if gain.abs() < 1e-7 => Some("−∞ dB".into()),
-        gain => Some(format!("{:+.1} dB", 20. * gain.abs().log10())),
-    }
+    still.then(|| match clip.gain.abs() {
+        gain if gain < 1e-7 => "−∞ dB".into(),
+        1. => "0 dB".into(),
+        gain => format!("{:+.1} dB", 20. * gain.log10()),
+    })
+}
+/// How high a gain lies on the clip gain line: 0 dB in the middle, +36 dB at
+/// the top and −144 dB at the bottom, with the most room around 0 dB.
+fn height(gain: f32) -> f32 {
+    let db = 20. * gain.abs().max(1e-8).log10();
+    let far = (db / if db > 0. { 36. } else { -144. }).min(1.);
+    0.5 + far.powf(0.7).copysign(db) / 2.
 }
 /// The clip gain line at a frame of the recording.
 pub(super) fn line(points: &[GainPoint], frame: u64) -> f32 {
@@ -99,56 +105,215 @@ fn marks(clip: &Clip) -> Vec<(&'static str, bool)> {
     out
 }
 
-/// Name, gain, locks and sync point. `rect` is the part of the clip in view.
-pub(super) fn overlay(
-    ui: &egui::Ui,
-    p: &egui::Painter,
-    clip: &Clip,
-    rect: Rect,
-    x: impl Fn(u64) -> f32,
-) {
-    if let Some(at) = clip.sync_point() {
-        let line = Stroke::new(1_f32, C::from_gray(190));
-        p.vline(x(at), rect.y_range(), line);
-    }
-    if rect.width() <= 14. || rect.height() <= 20. {
-        return;
-    }
-    let plate = C::from_black_alpha(150);
-    let write = |s: String| p.layout_no_wrap(s, FontId::proportional(10.), C::WHITE);
-    // A clip group carries one name for all of its clips.
-    let alone = clip.props.groups.iter().all(|g| g.pass.is_some());
-    let mut left = rect.left() + 1.;
-    let shown = alone.then(|| name(clip)).into_iter().chain(decibels(clip));
-    for text in shown {
-        let label = write(text);
-        let size = label.size() + vec2(6., 0.);
-        let place = Rect::from_min_size(pos2(left, rect.bottom() - size.y - 1.), size);
-        p.rect_filled(place, 1., plate);
-        p.galley(place.min + vec2(3., 0.), label, C::WHITE);
-        left = place.right() + 2.;
-    }
-    let mut right = rect.right() - 2.;
-    for (mark, icon) in marks(clip) {
-        let label = write(if icon { String::new() } else { mark.into() });
-        let wide = if icon { 14. } else { label.size().x + 6. };
-        let size = vec2(wide, 12.);
-        if right - wide < left {
-            break;
+/// The choices of View > Clip.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Shows {
+    pub name: bool,
+    /// Start and end of the clip.
+    pub times: bool,
+    pub sync: bool,
+    pub shadows: bool,
+    /// A clip that is being moved shows its waveform.
+    pub transparent: bool,
+    pub gain_line: bool,
+    pub gain_info: bool,
+    /// Everything appears on the right side of a stereo clip too.
+    pub all_channels: bool,
+}
+impl Default for Shows {
+    fn default() -> Self {
+        Self {
+            name: true,
+            times: false,
+            sync: true,
+            shadows: true,
+            transparent: true,
+            gain_line: false,
+            gain_info: true,
+            all_channels: false,
         }
-        let place = Rect::from_min_size(pos2(right - wide, rect.bottom() - 13.), size);
-        p.rect_filled(place, 1., plate);
-        if icon {
-            icons::mark(ui, place, mark, C::WHITE);
+    }
+}
+impl Studio {
+    pub(super) fn clip_shows(&mut self, ui: &mut egui::Ui) {
+        let show = &mut self.clip_show;
+        ui.checkbox(&mut show.name, "Name");
+        ui.checkbox(&mut show.sync, "Sync Point");
+        menus::later(ui, &["Processing State", "Rating"]);
+        ui.checkbox(&mut show.shadows, "Overlap Shadows");
+        ui.checkbox(&mut show.transparent, "Transparency");
+        ui.checkbox(&mut show.gain_line, "Clip Gain Line");
+        ui.checkbox(&mut show.gain_info, "Clip Gain Info");
+        menus::later(ui, &["Clip Effects Status"]);
+        ui.checkbox(&mut show.all_channels, "Display on All Channels");
+        ui.separator();
+        ui.radio_value(&mut show.times, false, "No Time");
+        ui.radio_value(&mut show.times, true, "Current Time");
+        menus::later(ui, &["Original Time Stamp", "User Time Stamp"]);
+    }
+}
+
+/// The lowest track that still shows the clip gain line.
+const SMALL: f32 = 43.;
+/// What the clips of a row have in common.
+pub(super) struct Look<'a> {
+    pub show: Shows,
+    pub sight: &'a waves::Sight,
+    /// A place on the timeline in the units of the main counter.
+    pub time: &'a dyn Fn(u64) -> String,
+}
+impl Look<'_> {
+    /// Names, times, gain, locks and sync point. `rect` is the part of the
+    /// clip in view.
+    pub fn paint(
+        &self,
+        ui: &egui::Ui,
+        p: &egui::Painter,
+        clip: &Clip,
+        rect: Rect,
+        (ink, sides): (C, usize),
+    ) {
+        if let Some(at) = clip.sync_point().filter(|_| self.show.sync) {
+            let line = Stroke::new(1_f32, C::from_gray(190));
+            p.vline(self.sight.x(at), rect.y_range(), line);
+        }
+        let parts = if self.show.all_channels {
+            sides.max(1)
         } else {
-            p.galley(place.min + vec2(3., 0.), label, C::WHITE);
+            1
+        };
+        let tall = rect.height() / parts as f32;
+        for n in 0..parts {
+            let top = rect.top() + n as f32 * tall;
+            let part = Rect::from_x_y_ranges(rect.x_range(), top..=top + tall);
+            // The row stands out a point above and below its clips.
+            if self.show.gain_line && rect.height() + 2. >= SMALL {
+                self.gain_line(p, clip, part, ink);
+            }
+            if part.width() > 14. && part.height() > 20. {
+                self.labels(
+                    ui,
+                    &p.with_clip_rect(part.intersect(p.clip_rect())),
+                    clip,
+                    part,
+                );
+            }
         }
-        right = place.left() - 2.;
+    }
+    fn gain_line(&self, p: &egui::Painter, clip: &Clip, part: Rect, ink: C) {
+        let stroke = Stroke::new(1.5_f32, ink);
+        let y = |gain: f32| part.bottom() - 2. - height(gain * clip.gain) * (part.height() - 4.);
+        let points = &clip.props.line;
+        if points.is_empty() {
+            p.hline(part.x_range(), y(1.), stroke);
+            let start = self.sight.x(clip.start);
+            if start >= part.left() {
+                p.circle_filled(pos2(start, y(1.)), 2., ink);
+            }
+            return;
+        }
+        let end = clip.offset + clip.frames - 1;
+        let gain = |x: f32| {
+            let into = self.sight.frame(x) - clip.start as f64;
+            let at = clip.offset + into.max(0.) as u64;
+            y(line(points, at.min(end)))
+        };
+        let steps = part.width().ceil() as usize;
+        let across = (0..=steps).map(|n| (part.left() + n as f32).min(part.right()));
+        p.line(across.map(|x| pos2(x, gain(x))).collect(), stroke);
+        let own = points.partition_point(|p| p.frame < clip.offset);
+        let own = points[own..].iter().take_while(|p| p.frame <= end);
+        for point in own {
+            let x = self.sight.x(clip.start + (point.frame - clip.offset));
+            if part.x_range().contains(x) {
+                p.circle_filled(pos2(x, y(point.gain)), 2., ink);
+            }
+        }
+    }
+    fn labels(&self, ui: &egui::Ui, p: &egui::Painter, clip: &Clip, part: Rect) {
+        let plate = C::from_black_alpha(150);
+        let write = |s: String| p.layout_no_wrap(s, FontId::proportional(10.), C::WHITE);
+        // The lower edge belongs to gain and locks, unless there is one line.
+        let single = part.height() < 28.;
+        let lower = part.bottom() - 1.;
+        let floor = if single { lower } else { lower - 13. };
+        // A clip group carries one name for all of its clips.
+        let alone = clip.props.groups.iter().all(|g| g.pass.is_some());
+        let named = (self.show.name && alone).then(|| name(clip));
+        let times = self.show.times.then(|| {
+            let end = clip.start.saturating_add(clip.frames);
+            [(self.time)(clip.start), (self.time)(end)]
+        });
+        let mut at = part.left_top() + vec2(1., 1.);
+        let mut left = at.x;
+        for text in named.into_iter().chain(times.into_iter().flatten()) {
+            let label = write(text);
+            let size = label.size() + vec2(6., 0.);
+            if at.y + size.y > floor + 1. {
+                break;
+            }
+            let place = Rect::from_min_size(at, size);
+            p.rect_filled(place, 1., plate);
+            p.galley(place.min + vec2(3., 0.), label, C::WHITE);
+            at.y += size.y + 1.;
+            if single {
+                left = place.right() + 2.;
+            }
+        }
+        if self.show.gain_info {
+            let label = decibels(clip).map(write);
+            let wide = label.as_ref().map_or(0., |l| l.size().x + 4.);
+            let place = Rect::from_min_size(pos2(left, lower - 12.), vec2(13. + wide, 12.));
+            p.rect_filled(place, 1., plate);
+            let icon = Rect::from_min_size(place.min, vec2(12., 12.));
+            icons::mark(ui, icon, "clip-gain", C::WHITE);
+            if let Some(label) = label {
+                p.galley(pos2(icon.right() + 1., place.top()), label, C::WHITE);
+            }
+            left = place.right() + 2.;
+        }
+        let mut right = part.right() - 2.;
+        for (mark, icon) in marks(clip) {
+            let label = write(if icon { String::new() } else { mark.into() });
+            let wide = if icon { 14. } else { label.size().x + 6. };
+            if right - wide < left {
+                break;
+            }
+            let place = Rect::from_min_size(pos2(right - wide, lower - 12.), vec2(wide, 12.));
+            p.rect_filled(place, 1., plate);
+            if icon {
+                icons::mark(ui, place, mark, C::WHITE);
+            } else {
+                p.galley(place.min + vec2(3., 0.), label, C::WHITE);
+            }
+            right = place.left() - 2.;
+        }
+    }
+}
+
+/// The shadow that a clip casts to both sides, on the clip in `on`.
+pub(super) fn shadow(p: &egui::Painter, caster: Rect, on: Rect) {
+    const WIDE: f32 = 9.;
+    let p = p.with_clip_rect(on.intersect(p.clip_rect()));
+    for (edge, away) in [(caster.left(), -WIDE), (caster.right(), WIDE)] {
+        if !(on.left()..=on.right()).contains(&edge) {
+            continue;
+        }
+        let mut mesh = egui::Mesh::default();
+        for (x, dark) in [(edge, 150), (edge + away, 0)] {
+            for y in [on.top(), on.bottom()] {
+                mesh.colored_vertex(pos2(x, y), C::from_black_alpha(dark));
+            }
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 2, 3);
+        p.add(mesh);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tools::tests::Window;
     use super::*;
     fn clip() -> Clip {
         let clip = serde_json::json!({"media": "a/Vox.wav", "start": 0, "offset": 0,
@@ -160,7 +325,7 @@ mod tests {
         let mut one = clip();
         assert_eq!(
             (name(&one), decibels(&one), marks(&one)),
-            ("Vox".into(), None, vec![])
+            ("Vox".into(), Some("0 dB".into()), vec![])
         );
         one.props.name = Some("Verse".into());
         one.props.lock.edit = true;
@@ -170,6 +335,12 @@ mod tests {
         assert_eq!(marks(&one), [("Edit Lock", false)]);
         one.gain = 0.;
         assert_eq!(decibels(&one).as_deref(), Some("−∞ dB"));
+        one.props.line = Arc::new([GainPoint {
+            frame: 0,
+            gain: 2.,
+            step: false,
+        }]);
+        assert_eq!(decibels(&one), None);
         let mut two = clip();
         two.props.layer = -1;
         let point = |frame, gain| GainPoint {
@@ -183,5 +354,189 @@ mod tests {
         two.props.sync = Some(40);
         assert_eq!((lead(&one), lead(&two)), (0, 40));
         assert_eq!(order(&[one, two]), [1, 0]);
+    }
+    #[test]
+    fn the_gain_line_has_its_scale() {
+        let at = |db: f32| height(10_f32.powf(db / 20.));
+        for (db, high) in [(0., 0.5), (36., 1.), (60., 1.), (-144., 0.), (4., 0.607)] {
+            assert!((at(db) - high).abs() < 0.001, "{db} {}", at(db));
+        }
+        assert_eq!((height(0.), height(-1.)), (0., 0.5));
+    }
+    fn texts(shapes: &[egui::Shape]) -> Vec<String> {
+        let text = |s: &egui::Shape| match s {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        };
+        shapes.iter().filter_map(text).collect()
+    }
+    #[test]
+    fn clips_show_what_the_menu_says() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.show.clips = false;
+        window.studio.units = rulers::Units::Samples;
+        let clip = &mut window.studio.doc.as_mut().unwrap().tracks[0].clips[0];
+        clip.props.name = Some("Lead take".into());
+        clip.gain = 2.;
+        clip.start = 1_234;
+        let end = (clip.start + clip.frames).to_string();
+        let mut count = |show: Shows, what: &str| {
+            window.studio.clip_show = show;
+            window.shapes(vec![]);
+            let all = texts(&window.shapes(vec![]));
+            all.iter().filter(|t| *t == what).count()
+        };
+        let all = Shows {
+            times: true,
+            ..Default::default()
+        };
+        for what in ["Lead take", "+6.0 dB", "1234", &end] {
+            assert_eq!(count(all, what), 1, "{what}");
+        }
+        let none = Shows {
+            name: false,
+            gain_info: false,
+            ..Default::default()
+        };
+        for what in ["Lead take", "+6.0 dB", "1234", &end] {
+            assert_eq!(count(none, what), 0, "{what}");
+        }
+        Ok(())
+    }
+    /// What a clip of 100 by `tall` points draws.
+    fn drawn(clip: &Clip, show: Shows, tall: f32, sides: usize) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let sight = waves::Sight {
+                    start: 0.,
+                    left: 0.,
+                    scale: 1.,
+                };
+                let look = Look {
+                    show,
+                    sight: &sight,
+                    time: &|at| at.to_string(),
+                };
+                let rect = Rect::from_min_size(pos2(0., 0.), vec2(100., tall));
+                look.paint(ui, &ctx.debug_painter(), clip, rect, (C::RED, sides));
+            });
+        });
+        out.shapes.into_iter().map(|s| s.shape).collect()
+    }
+    #[test]
+    fn every_channel_can_show_the_clip() {
+        let mut clip = clip();
+        clip.gain = 2.;
+        let mut show = Shows {
+            gain_line: true,
+            ..Default::default()
+        };
+        let lines = |shapes: &[egui::Shape]| {
+            let level = |s: &egui::Shape| match s {
+                egui::Shape::LineSegment { points: [a, b], .. } if a.y == b.y => Some(a.y),
+                _ => None,
+            };
+            shapes.iter().filter_map(level).collect::<Vec<_>>()
+        };
+        let once = drawn(&clip, show, 100., 2);
+        assert_eq!(texts(&once), ["Vox", "+6.0 dB"]);
+        let high = height(2.);
+        assert_eq!(lines(&once), [98. - 96. * high]);
+        show.all_channels = true;
+        let twice = drawn(&clip, show, 100., 2);
+        assert_eq!(texts(&twice), ["Vox", "+6.0 dB", "Vox", "+6.0 dB"]);
+        assert_eq!(lines(&twice), [48. - 46. * high, 98. - 46. * high]);
+        // The lowest tracks have no room for the line.
+        assert!(lines(&drawn(&clip, show, 21., 1)).is_empty());
+    }
+    #[test]
+    fn a_moving_gain_line_bends_at_its_points() {
+        let mut clip = clip();
+        clip.offset = 50;
+        let point = |frame, gain, step| GainPoint { frame, gain, step };
+        clip.props.line = Arc::new([
+            point(20, 9., false),
+            point(80, 1., true),
+            point(120, 4., false),
+        ]);
+        let show = Shows {
+            gain_line: true,
+            ..Default::default()
+        };
+        let shapes = drawn(&clip, show, 100., 1);
+        let path = shapes.iter().find_map(|s| match s {
+            egui::Shape::Path(p) => Some(&p.points),
+            _ => None,
+        });
+        let path = path.unwrap();
+        let y = |gain: f32| 98. - 96. * height(gain);
+        assert_eq!(
+            (path.len(), path[0], path[69].y),
+            (101, pos2(0., y(5.)), y(1.))
+        );
+        assert_eq!((path[70].y, path[100].y), (y(4.), y(4.)));
+        // Only points inside the clip have a handle.
+        let handles = shapes.iter().filter_map(|s| match s {
+            egui::Shape::Circle(c) => Some(c.center),
+            _ => None,
+        });
+        let handles = handles.collect::<Vec<_>>();
+        assert_eq!(handles, [pos2(30., y(1.)), pos2(70., y(4.))]);
+        assert!(!texts(&shapes).iter().any(|t| t.contains("dB")));
+    }
+    #[test]
+    fn a_clip_on_top_casts_a_shadow() -> Result<()> {
+        let mut window = Window::new()?;
+        let doc = window.studio.doc.as_mut().unwrap();
+        let mut top = doc.tracks[0].clips[0].clone();
+        top.start = doc.tracks[0].clips[0].start + 12_000;
+        top.frames = 12_000;
+        top.props.layer = 1;
+        doc.tracks[0].clips.push(top);
+        window.studio.peaks[0].push(Vec::new());
+        let mut shadows = |on| {
+            window.studio.clip_show.shadows = on;
+            window.shapes(vec![]);
+            let dark = C::from_black_alpha(150);
+            let all = window.shapes(vec![]);
+            let shade = |s: &&egui::Shape| match s {
+                egui::Shape::Mesh(m) => m.vertices.len() == 4 && m.vertices[0].color == dark,
+                _ => false,
+            };
+            all.iter().filter(shade).count()
+        };
+        assert_eq!((shadows(true), shadows(false)), (2, 0));
+        Ok(())
+    }
+    #[test]
+    fn a_clip_on_the_move_shows_its_waveform() -> Result<()> {
+        let mut window = Window::new()?;
+        for on in [true, false] {
+            window.studio.clip_show.transparent = on;
+            let (from, to) = (window.at(0.5, 0, 0.8), window.at(0.6, 0, 0.8));
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.frame(vec![press(from, true)]);
+            window.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+            let all = window.shapes(vec![egui::Event::PointerMoved(to)]);
+            assert!(window.studio.drag.is_some());
+            let ink = C::from_white_alpha(150);
+            let wave = |s: &&egui::Shape| match s {
+                egui::Shape::LineSegment { stroke, .. } => stroke.color == ink,
+                _ => false,
+            };
+            assert_eq!(all.iter().filter(wave).count() > 100, on);
+            // Back where it was, so nothing moves.
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.frame(vec![press(from, false)]);
+            window.frame(vec![]);
+        }
+        Ok(())
     }
 }
