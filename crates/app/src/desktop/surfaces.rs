@@ -648,8 +648,7 @@ impl Studio {
                 let bars = rulers::Bars::new(doc, &self.score);
                 let (bar, beat, tick) = bars.place(self.cursor);
                 Counter::Bars {
-                    // Surfaces show no numbers below zero.
-                    bar: bars.number(bar).max(0) as u32,
+                    bar: bars.number(bar),
                     beat: beat as u32,
                     tick: tick as u32,
                 }
@@ -932,6 +931,7 @@ mod tests {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            bar_offset: 0,
             container: Default::default(),
             version: 1,
             locations: vec![],
