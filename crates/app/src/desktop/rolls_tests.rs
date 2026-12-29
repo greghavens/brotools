@@ -336,7 +336,8 @@ fn an_empty_selection_does_not_hold_them_where_it_was() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.tool = tools::Tool::Select;
     select(&mut w, 19_200..19_200);
-    w.studio.run(Action::Seek(38_400))?;
+    // During playback the cursor runs on without it.
+    w.studio.cursor = 38_400;
     assert_eq!(w.studio.rolled(), 38_400..38_400);
     let at = w.at(0.7, 0, 0.7);
     click(&mut w, at, Modifiers::ALT);
