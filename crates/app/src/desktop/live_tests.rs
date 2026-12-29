@@ -2099,11 +2099,40 @@ fn a_long_pre_roll_leaves_room_for_fewer_passes() -> Result<()> {
     let count = u64::from(pass.unwrap().1);
     let fits = |count: u64| {
         let own = count * length;
-        own + before + overdub::spare(RATE, 0, true, own) <= record::riff_limit(1)
+        own + overdub::spare(RATE, 0, true, own, [before, 0]) <= record::riff_limit(1)
     };
     assert!(fits(count) && !fits(count + 1), "{count}");
     desk.studio.run(Action::Cancel)?;
     desk.land();
+    Ok(())
+}
+#[test]
+fn a_stop_right_at_the_punch_in_leaves_nothing() -> Result<()> {
+    // Of a loop there is a whole pass by then, though it stands there again.
+    for looped in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        let range = if looped {
+            10_240..58_368
+        } else {
+            10_240..20_480
+        };
+        if looped {
+            desk.studio.tape.mode = Mode::Loop;
+        }
+        let end = range.end;
+        rolled(&mut desk, range, [1024, 0])?;
+        let blocks = if looped { 4 + (end - 10_240) / 256 } else { 4 };
+        desk.step(blocks as usize);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        let folder = desk.dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), usize::from(looped));
+        assert_eq!(desk.clips(1).len(), usize::from(looped));
+        if !looped {
+            assert_eq!(desk.studio.status, "Stopped before the take began");
+        }
+    }
     Ok(())
 }
 #[test]
