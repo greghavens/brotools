@@ -553,6 +553,17 @@ fn put_folders(
     Ok(())
 }
 
+/// Blocks all over a file can name tracks by their rows. Some of them came to
+/// light only after saves had left them as they were, and the search for others is
+/// not finished. So no row moves or goes in a build, and all that writes such a
+/// change is behind this. Tests can lift it.
+pub(super) fn rows_stay() -> bool {
+    #[cfg(test)]
+    return super::tests::rows_stay();
+    #[cfg(not(test))]
+    true
+}
+
 /// The document with its tracks in this order. None if they are, and an error if
 /// they cannot be put there.
 pub(super) fn arrange(
@@ -575,6 +586,9 @@ pub(super) fn arrange(
     let order = wanted(mixer, &folders, homes, wish).ok_or_else(unknown)?;
     if order.is_sorted() {
         return Ok(None);
+    }
+    if rows_stay() {
+        return Err(unknown());
     }
     if has_master(&c, doc)? {
         return Err(unknown());
