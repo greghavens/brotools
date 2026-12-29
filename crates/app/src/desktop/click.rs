@@ -1,0 +1,178 @@
+//! The click: when the click tracks sound, and how they count off.
+use super::*;
+use brotools_engine::{
+    Song, Track,
+    midi::Event,
+    plugins::{Insert, Role},
+};
+use rulers::Bars;
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum When {
+    #[default]
+    Always,
+    Recording,
+    CountOff,
+}
+impl When {
+    pub const ALL: [(Self, &str); 3] = [
+        (Self::Always, "During Play and Record"),
+        (Self::Recording, "Only During Record"),
+        (Self::CountOff, "Only During Countoff"),
+    ];
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Click {
+    pub on: bool,
+    pub when: When,
+    /// The running playback is a take.
+    pub records: bool,
+}
+impl Default for Click {
+    fn default() -> Self {
+        Self {
+            on: true,
+            when: When::default(),
+            records: false,
+        }
+    }
+}
+impl Click {
+    /// Whether it sounds while the timeline runs.
+    fn sounds(&self) -> bool {
+        self.on
+            && match self.when {
+                When::Always => true,
+                When::Recording => self.records,
+                When::CountOff => false,
+            }
+    }
+    /// Whether it sounds in a count-off.
+    fn counts(&self) -> bool {
+        self.on && (self.records || self.when != When::Recording)
+    }
+    /// An insert as it is to be heard in playback.
+    pub fn heard<'a>(&self, insert: &'a Insert) -> Cow<'a, Insert> {
+        quiet(insert, !self.sounds())
+    }
+    /// The same in the count-off.
+    pub fn counted<'a>(&self, insert: &'a Insert) -> Cow<'a, Insert> {
+        quiet(insert, !self.counts())
+    }
+    /// The session with its clicks as they are to be heard.
+    pub fn apply<'a>(&self, doc: &'a Session) -> Cow<'a, Session> {
+        let changes = |i: &Insert| matches!(self.heard(i), Cow::Owned(_));
+        if !doc.tracks.iter().flat_map(|t| &t.inserts).any(changes) {
+            return Cow::Borrowed(doc);
+        }
+        let mut doc = doc.clone();
+        for insert in doc.tracks.iter_mut().flat_map(|t| &mut t.inserts) {
+            if let Cow::Owned(quiet) = self.heard(insert) {
+                *insert = quiet;
+            }
+        }
+        Cow::Owned(doc)
+    }
+}
+/// Without its click, if `off`.
+fn quiet(insert: &Insert, off: bool) -> Cow<'_, Insert> {
+    if !off || insert.bypass || insert.role() != Some(Role::Beats) {
+        return Cow::Borrowed(insert);
+    }
+    let mut insert = insert.clone();
+    insert.bypass = true;
+    Cow::Owned(insert)
+}
+/// Tracks with a click that can sound.
+fn clicking(doc: &Session) -> std::collections::BTreeSet<usize> {
+    let sounds = |i: &Insert| !i.bypass && i.role() == Some(Role::Beats);
+    let own = |t: &Track| !t.props.inactive && t.frozen.is_none() && t.inserts.iter().any(sounds);
+    let tracks = doc.tracks.iter().enumerate();
+    tracks.filter(|(_, t)| own(t)).map(|(i, _)| i).collect()
+}
+/// The click tracks alone, with what they sound through, over a count-off of
+/// `frames` in the meter and the tempo that hold at `at`.
+fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session> {
+    let tracks = clicking(doc);
+    if tracks.is_empty() || frames == 0 {
+        return None;
+    }
+    let sign = |kind, data| Event {
+        tick: 0,
+        status: 0xff,
+        meta: Some(kind),
+        data,
+    };
+    let (beats, unit, micros) = bars.pace(at);
+    let [_, tempo @ ..] = micros.to_be_bytes();
+    let mut own = doc.stripped(&tracks).0;
+    own.song = Some(Box::new(Song {
+        start: 0,
+        ppq: doc.ppq().unwrap_or(960),
+        events: vec![
+            sign(0x51, tempo.to_vec()),
+            sign(0x58, vec![beats, unit.max(1).ilog2() as u8, 24, 8]),
+        ],
+        spread: vec![],
+    }));
+    // The beat behind the last bar is the first of the session.
+    own.minimum_frames = Some(frames - 1);
+    Some(own)
+}
+
+impl Studio {
+    /// What passes before the session plays from `at`.
+    pub(super) fn count_in(&mut self, doc: &Session, at: u64) -> stage::Count {
+        let bars = Bars::new(doc, &self.score);
+        self.counted = self.count.beats(at, self.click.records, &bars);
+        self.counted_from = at;
+        self.counting(doc)
+    }
+    /// The last count-off, all of it, with the clicks of `doc`.
+    pub(super) fn counting(&mut self, doc: &Session) -> stage::Count {
+        let frames = self.counted.1;
+        let bars = Bars::new(doc, &self.score);
+        let mut own = counting(doc, &bars, self.counted_from, frames);
+        // It can still be turned on while the bars pass.
+        for track in own.iter_mut().flat_map(|own| &mut own.tracks) {
+            for insert in &mut track.inserts {
+                *insert = self.click.counted(insert).into_owned();
+            }
+        }
+        let player = own.and_then(|own| match self.clicker(doc, &own) {
+            Ok(player) => Some(player),
+            Err(e) => {
+                self.status = format!("Error · the count-off is silent: {e}");
+                None
+            }
+        });
+        stage::Count { frames, player }
+    }
+    fn clicker(&mut self, doc: &Session, own: &Session) -> Result<Player> {
+        let player = own.metered(&self.path, &mut self.pool)?;
+        let mixer = player.mixer();
+        for (i, mut level) in groups::levels(doc, &self.solo)?.into_iter().enumerate() {
+            level.mute |= self.silent(i, &doc.tracks[i]);
+            mixer.set(i, &level);
+        }
+        Ok(player)
+    }
+    /// The Metronome Click button, and Options > Click.
+    pub(super) fn turn_click(&mut self) {
+        self.click.on ^= true;
+        self.update_inserts();
+    }
+}
+/// The first half of the Click/Countoff Options.
+pub(super) fn form(click: &mut Click, ui: &mut egui::Ui) {
+    ui.label("Click");
+    for (when, name) in When::ALL {
+        ui.radio_value(&mut click.when, when, name);
+    }
+    ui.horizontal(|ui| {
+        ui.label("Output:");
+        ui.add_enabled(false, egui::Button::new("None"))
+            .on_disabled_hover_text("Clicks come from the Bro Click plug-in on a click track");
+    });
+}
