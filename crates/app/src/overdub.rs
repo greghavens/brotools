@@ -11,7 +11,6 @@ use std::sync::{
     },
 };
 
-type Frame = [f32; 2];
 const ANCHORS: usize = 64;
 /// Runs remembered. Only a gap at every callback for seconds makes more, and
 /// then the latest takes the place of the one before it.
@@ -523,72 +522,89 @@ fn nanos(latency: Duration) -> i64 {
     latency.min(LATENCY).as_nanos() as i64
 }
 
-/// Monitored inputs, mixed to stereo by the input callback.
-pub fn monitor(rate: u32) -> (MonitorIn, MonitorOut) {
-    let (sender, queue) = RingBuffer::new(rate as usize);
+/// A way for every channel of an open input from its callback to the output's,
+/// with room for so many frames.
+pub fn monitor(frames: usize, channels: usize) -> (MonitorIn, MonitorOut) {
+    static WAYS: AtomicU64 = AtomicU64::new(0);
+    let channels = channels.max(1);
+    let (sender, queue) = RingBuffer::new(frames * channels);
     let block = Arc::new(AtomicUsize::new(0));
     let sender = MonitorIn {
         queue: sender,
         block: block.clone(),
+        channels,
     };
     let receiver = MonitorOut {
         queue,
         block,
         cushion: 0,
         flowing: false,
+        channels,
+        way: WAYS.fetch_add(1, Relaxed),
+        held: vec![0.; CHUNK * channels],
     };
     (sender, receiver)
 }
+/// Most frames read at a time.
+pub const CHUNK: usize = 1024;
 pub struct MonitorIn {
-    queue: Producer<Frame>,
+    queue: Producer<f32>,
     block: Arc<AtomicUsize>,
+    channels: usize,
 }
 impl MonitorIn {
-    /// Returns how many of the frames were taken.
-    pub fn push(&mut self, count: usize, frames: impl Iterator<Item = Frame>) -> usize {
+    /// Takes `count` whole frames, as far as there is room.
+    pub fn push(&mut self, count: usize, samples: impl Iterator<Item = f32>) {
         self.block.fetch_max(count, Relaxed);
         // A stalled output loses monitoring, never the take.
-        let room = count.min(self.queue.slots());
-        self.queue
-            .write_chunk_uninit(room)
-            .map_or(0, |chunk| chunk.fill_from_iter(frames))
+        let room = count.min(self.queue.slots() / self.channels);
+        if let Ok(chunk) = self.queue.write_chunk_uninit(room * self.channels) {
+            chunk.fill_from_iter(samples);
+        }
     }
 }
 pub struct MonitorOut {
-    queue: Consumer<Frame>,
+    queue: Consumer<f32>,
     block: Arc<AtomicUsize>,
     /// Extra frames held back, grown one input block per dropout. A driver
     /// that runs both directions in step never needs any.
     cushion: usize,
     flowing: bool,
+    pub channels: usize,
+    /// Tells this way from every other one.
+    pub way: u64,
+    held: Vec<f32>,
 }
 impl MonitorOut {
     pub fn begin(&mut self, count: usize) {
         let block = self.block.load(Relaxed);
-        let ready = self.queue.slots();
+        let ready = self.queue.slots() / self.channels;
         if self.flowing && ready < count {
             self.flowing = false;
-            self.cushion = (self.cushion + block).min(self.queue.buffer().capacity() / 4);
+            let most = self.queue.buffer().capacity() / self.channels / 4;
+            self.cushion = (self.cushion + block).min(most);
         }
         if !self.flowing {
             self.flowing = ready >= count + self.cushion && ready > 0;
         }
         let most = count + self.cushion + if self.flowing { block } else { 2 * block };
         if ready > most
-            && let Ok(stale) = self.queue.read_chunk(ready - most)
+            && let Ok(stale) = self.queue.read_chunk((ready - most) * self.channels)
         {
             stale.commit_all();
         }
     }
-    pub fn mix(&mut self, out: &mut [Frame]) {
-        if !self.flowing {
-            return;
-        }
-        for frame in out {
-            let Ok(live) = self.queue.pop() else { return };
-            frame[0] += live[0];
-            frame[1] += live[1];
-        }
+    /// The next whole frames, up to `CHUNK`, or none while too few
+    /// have arrived.
+    pub fn read(&mut self, count: usize) -> Option<&[f32]> {
+        let held = &mut self.held[..count * self.channels];
+        let chunk = self.queue.read_chunk(held.len()).ok();
+        let chunk = chunk.filter(|_| self.flowing)?;
+        let (first, second) = chunk.as_slices();
+        held[..first.len()].copy_from_slice(first);
+        held[first.len()..].copy_from_slice(second);
+        chunk.commit_all();
+        Some(held)
     }
 }
 
@@ -1423,17 +1439,19 @@ mod tests {
     }
     #[test]
     fn monitoring_adds_no_delay_in_step_and_recovers_from_a_dropout() {
-        let (mut input, mut output) = monitor(48000);
+        let (mut input, mut output) = monitor(48000, 1);
         let mut next = 0f32;
         let mut send = |input: &mut MonitorIn, count: usize| {
             let from = next;
             next += count as f32;
-            input.push(count, (0..count).map(|i| [from + i as f32 + 1.; 2]));
+            input.push(count, (0..count).map(|i| from + i as f32 + 1.));
         };
         let take = |output: &mut MonitorOut| {
             let mut block = [[0.; 2]; 64];
             output.begin(64);
-            output.mix(&mut block);
+            if let Some(all) = output.read(64) {
+                block = std::array::from_fn(|n| [all[n]; 2]);
+            }
             block
         };
         send(&mut input, 64);
