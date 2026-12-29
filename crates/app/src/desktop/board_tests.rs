@@ -404,3 +404,369 @@ fn selections_step_over_hidden_tracks() -> Result<()> {
     assert!(w.studio.run(Action::Select(Up)).is_err());
     Ok(())
 }
+/// "one", "one.dup1" and "two", the outer ones in an edit group.
+fn outer() -> Result<Window> {
+    let mut w = Window::new()?;
+    let what = Duplicate::default();
+    w.studio
+        .rework("", |d, _, _| d.duplicate_tracks(&set([0]), &what))?;
+    let group = Group::new(1, "Outer");
+    w.studio
+        .arrange("", |d| d.put_group(group, &set([0, 2]), None, true))?;
+    w.studio.pick(0);
+    w.studio.selection = None;
+    Ok(w)
+}
+fn span(w: &mut Window, tracks: [usize; 2], range: std::ops::Range<u64>) {
+    let mut span = tools::Span::new(tracks[0], range.start);
+    span.extend(tracks[1], range.end);
+    w.studio.selection = None;
+    w.studio.span = Some(span);
+}
+#[test]
+fn a_grouped_range_is_pasted_into_its_group_or_not_at_all() -> Result<()> {
+    let mut w = outer()?;
+    span(&mut w, [0, 0], 1_000..2_000);
+    w.studio.run(Action::Copy(false))?;
+    let paste = |w: &mut Window, track: usize| {
+        w.studio.pick(track);
+        w.studio.selection = None;
+        w.studio.cursor = 10_000;
+        w.studio.run(Action::Paste)
+    };
+    // The track between is empty here, and still never selected.
+    w.studio.arrange("", |d| {
+        d.tracks[1].clips.clear();
+        Ok(())
+    })?;
+    paste(&mut w, 0)?;
+    assert_eq!((w.clips(0).len(), w.clips(2).len()), (3, 3));
+    assert_eq!(w.studio.span.as_ref().unwrap().tracks(), 0..=0);
+    w.studio.run(Action::ClearRange)?;
+    assert_eq!(w.clips(1), []);
+    undo(&mut w);
+    undo(&mut w);
+    undo(&mut w);
+    // The group is found wherever its tracks are.
+    w.studio
+        .rework("", |d, _, _| d.move_tracks(&set([2]), 1, None))?;
+    assert_eq!(names(&w), ["one", "two", "one.dup1"]);
+    paste(&mut w, 0)?;
+    assert_eq!((w.clips(1).len(), w.clips(2).len()), (3, 1));
+    undo(&mut w);
+    // Hidden it takes nothing, and no other track stands in for it.
+    act(&mut w, Do::Eye(1));
+    let before = doc(&w).clone();
+    assert!(paste(&mut w, 0).is_err());
+    assert_eq!(*doc(&w), before);
+    Ok(())
+}
+#[test]
+fn a_copied_block_is_pasted_past_hidden_tracks() -> Result<()> {
+    let mut w = outer()?;
+    act(&mut w, Do::Group(groups::Act::Delete(1)));
+    span(&mut w, [0, 1], 1_000..2_000);
+    w.studio.run(Action::Copy(false))?;
+    act(&mut w, Do::Eye(1));
+    w.studio.pick(0);
+    w.studio.cursor = 10_000;
+    w.studio.run(Action::Paste)?;
+    assert_eq!([0, 1, 2].map(|i| w.clips(i).len()), [3, 1, 3]);
+    assert_eq!(w.studio.area()?.tracks, set([0, 2]));
+    Ok(())
+}
+#[test]
+fn clips_on_hidden_tracks_cannot_be_edited() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.pick_clip(1, 0);
+    act(&mut w, Do::Eye(1));
+    assert_eq!(w.studio.selection, None);
+    w.studio.selection = Some((1, 0));
+    let before = doc(&w).clone();
+    assert!(w.studio.run(Action::Delete).is_err());
+    assert_eq!(*doc(&w), before);
+    // Nor through a clip group that goes on in one.
+    act(&mut w, Do::ShowAll);
+    span(&mut w, [0, 1], 0..48_000);
+    w.studio.run(Action::Command(edits::Command::Group))?;
+    act(&mut w, Do::Eye(1));
+    w.studio.pick_clip(0, 0);
+    let before = doc(&w).clone();
+    for (n, edit) in [
+        Action::Delete,
+        Action::Move(0, 0, 500),
+        Action::Command(edits::Command::Mute),
+        Action::Command(edits::Command::Split),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.studio.cursor = 9_000;
+        assert!(w.studio.run(edit).is_err(), "{n}");
+        assert_eq!(*doc(&w), before);
+    }
+    Ok(())
+}
+#[test]
+fn hidden_tracks_in_a_folder_keep_their_audio() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        Ok(set([d.move_to_new_folder(
+            &set([0, 1]),
+            "F",
+            false,
+            false,
+        )?]))
+    })?;
+    act(&mut w, Do::Eye(2));
+    span(&mut w, [0, 0], 1_000..2_000);
+    w.studio.run(Action::ClearRange)?;
+    assert_eq!((w.clips(1).len(), w.clips(2).len()), (2, 1));
+    // Folded ones still go with their folder.
+    act(&mut w, Do::FoldThis(0));
+    span(&mut w, [0, 0], 3_000..4_000);
+    w.studio.run(Action::ClearRange)?;
+    assert_eq!((w.clips(1).len(), w.clips(2).len()), (3, 1));
+    Ok(())
+}
+#[test]
+fn an_undo_lets_go_of_the_chosen_tracks() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| d.set_mute(0, true))?;
+    w.studio.choose(set([0, 1]));
+    undo(&mut w);
+    assert_eq!(w.studio.chosen(), set([]));
+    w.studio.paste_target = Some(0);
+    assert_eq!(w.studio.chosen(), set([0]));
+    // Clicks in a lane choose its track alone.
+    w.studio.choose(set([0, 1]));
+    let at = w.at(0.5, 0, 0.7);
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(at, true)],
+        vec![button(at, false)],
+        vec![],
+    ] {
+        w.frame(events);
+    }
+    assert_eq!(w.studio.chosen(), set([0]));
+    // Clip commands keep the tracks that were chosen.
+    w.studio.choose(set([0, 1]));
+    span(&mut w, [0, 1], 0..48_000);
+    w.studio.run(Action::Command(edits::Command::Mute))?;
+    assert_eq!(w.studio.chosen(), set([0, 1]));
+    Ok(())
+}
+#[test]
+fn a_picked_clip_is_separated_with_its_group() -> Result<()> {
+    let mut w = outer()?;
+    w.studio.pick_clip(0, 0);
+    w.studio.cursor = 9_000;
+    w.studio.run(Action::Command(edits::Command::Split))?;
+    assert_eq!([0, 1, 2].map(|i| w.clips(i).len()), [2, 1, 2]);
+    Ok(())
+}
+#[test]
+fn either_answer_counts_when_the_other_cannot_be_given() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.either("Tried", |d, keep| match keep {
+        true => Err("not this one".into()),
+        false => d.set_mute(0, true),
+    })?;
+    // Return stands for the answer that is not there.
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    assert!(!doc(&w).tracks[0].mute);
+    let Some(Dialog::Either(e)) = &w.studio.board.dialog else {
+        panic!("no question was asked");
+    };
+    assert!(e.kept.is_err() && e.lost.as_ref().is_ok_and(|d| d.tracks[0].mute));
+    w.frame(key(Key::Escape, Modifiers::NONE));
+    let refused = w
+        .studio
+        .either("", |_, keep| Err(format!("no {keep}").into()));
+    assert_eq!(refused.unwrap_err().to_string(), "no true");
+    Ok(())
+}
+#[test]
+fn an_inactive_track_opens_without_its_recording() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.choose(set([1]));
+    act(&mut w, Do::Active(false));
+    w.studio.run(Action::Save(false))?;
+    let path = w.studio.path.clone();
+    std::fs::remove_file(path.with_file_name("two.wav"))?;
+    let mut studio = Studio::default();
+    studio.run(Action::Open(path))?;
+    w.studio = studio;
+    w.frame(vec![]);
+    assert!(w.studio.peaks[1][0].is_empty() && !w.studio.peaks[0][0].is_empty());
+    w.studio.choose(set([1]));
+    w.studio.track_do(Do::Active(true));
+    assert!(w.studio.status.starts_with("Error"));
+    assert!(!doc(&w).is_active(1));
+    Ok(())
+}
+#[test]
+fn solos_follow_tracks_of_one_name() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| {
+        d.tracks[1].name = "one".into();
+        d.tracks[1].gain = 0.5;
+        Ok(())
+    })?;
+    w.studio.answer(0, tracks::Ask::Solo(solo::Press::Toggle));
+    w.studio
+        .rework("", |d, _, _| d.move_tracks(&set([0]), 2, None))?;
+    assert_eq!(doc(&w).tracks[1].gain, 1.);
+    assert!(w.studio.solo.has(1) && !w.studio.solo.has(0));
+    undo(&mut w);
+    assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
+    // An edit of both leaves them where they are.
+    w.studio.arrange("", |d| {
+        d.tracks.iter_mut().for_each(|t| t.gain = 0.25);
+        Ok(())
+    })?;
+    undo(&mut w);
+    assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
+    Ok(())
+}
+#[test]
+fn restore_knows_tracks_and_not_names() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| {
+        d.tracks[1].name = "one".into();
+        Ok(())
+    })?;
+    act(&mut w, Do::Eye(1));
+    act(&mut w, Do::ShowAll);
+    w.studio
+        .rework("", |d, _, _| d.move_tracks(&set([1]), 0, None))?;
+    act(&mut w, Do::Restore);
+    let hidden = doc(&w).tracks.iter().map(|t| t.props.hidden);
+    assert_eq!(hidden.collect::<Vec<_>>(), [true, false]);
+    w.studio.run(Action::Save(false))?;
+    let path = w.studio.path.clone();
+    w.studio.run(Action::Open(path))?;
+    assert!(w.studio.board.hidden.is_none());
+    Ok(())
+}
+#[test]
+fn refused_commands_leave_the_selection() -> Result<()> {
+    let mut w = Window::new()?;
+    span(&mut w, [0, 0], 1_000..2_000);
+    w.studio.paste_target = Some(0);
+    let kept = w.studio.span.clone();
+    w.studio.track_do_on(1, Do::Convert);
+    assert!(w.studio.status.starts_with("Error"));
+    assert_eq!(w.studio.span, kept);
+    assert_eq!(w.studio.chosen(), set([0]));
+    Ok(())
+}
+#[test]
+fn a_surface_moves_a_master_from_where_it_shows() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        let inner = d.add_vca("Inner", 9)?;
+        d.put_group(Group::new(1, "G"), &set([inner]), None, true)?;
+        let outer = d.add_vca("Outer", 9)?;
+        d.assign_vca(outer, Some(1), true)?;
+        d.tracks[outer].gain = 0.5;
+        Ok(set([inner]))
+    })?;
+    assert_eq!((doc(&w).tracks[2].gain, doc(&w).fader(2)), (1., 0.5));
+    let id = w.studio.surfaces.ids[2];
+    w.studio.strip(id, brotools_surface::StripKey::Mute);
+    assert!(doc(&w).tracks[2].mute);
+    assert_eq!(doc(&w).tracks[2].gain, 1.);
+    Ok(())
+}
+#[test]
+fn track_names_are_typed_one_after_the_other() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| {
+        d.tracks[1].routing.output = None;
+        Ok(())
+    })?;
+    let steps = w.studio.history.done();
+    w.studio.choose(set([0]));
+    act(&mut w, Do::Rename);
+    w.frame(key(Key::A, Modifiers::COMMAND));
+    w.frame(vec![Event::Text("Kick".into())]);
+    w.frame(key(Key::ArrowDown, Modifiers::COMMAND));
+    w.frame(vec![]);
+    w.frame(key(Key::A, Modifiers::COMMAND));
+    w.frame(vec![Event::Text("Kick".into())]);
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    // Two of one name are refused, and can be put right.
+    assert_eq!(names(&w), ["one", "two"]);
+    assert!(matches!(w.studio.board.dialog, Some(Dialog::Name(_))));
+    w.frame(vec![]);
+    w.frame(vec![Event::Text(" 2".into())]);
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    assert_eq!(names(&w), ["Kick", "Kick 2"]);
+    assert_eq!(w.studio.history.done(), steps + 1);
+    undo(&mut w);
+    assert_eq!(names(&w), ["one", "two"]);
+    Ok(())
+}
+#[test]
+fn batches_and_sorting_keep_what_belongs_to_a_track() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.answer(0, tracks::Ask::Solo(solo::Press::Toggle));
+    w.studio.choose(set([0, 1]));
+    w.frame(key(Key::R, Modifiers::ALT | Modifiers::SHIFT));
+    let Some(Dialog::Batch(how)) = &mut w.studio.board.dialog else {
+        panic!("no dialog");
+    };
+    (how.replace.on, how.replace.clear) = (true, true);
+    how.replace.with = "B".into();
+    how.numbers.on = true;
+    how.numbers.start = 2;
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    assert_eq!(names(&w), ["B2", "B3"]);
+    assert!(w.studio.solo.has(0));
+    w.studio.arrange("", |d| {
+        d.rename_tracks(&std::collections::BTreeMap::from([(0, "Z".into())]))
+    })?;
+    w.studio.choose(set([0]));
+    act(&mut w, Do::Sort(SortBy::Name));
+    assert_eq!(names(&w), ["B3", "Z"]);
+    assert_eq!(w.studio.chosen(), set([1]));
+    assert!(w.studio.solo.has(1) && !w.studio.solo.has(0));
+    for _ in 0..3 {
+        undo(&mut w);
+    }
+    assert_eq!(names(&w), ["one", "two"]);
+    assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
+    Ok(())
+}
+#[test]
+fn letters_switch_groups_only_with_the_keyboard_on_them() -> Result<()> {
+    let mut w = outer()?;
+    let on = |w: &Window| doc(w).group(1).unwrap().edit_on;
+    w.frame(key(Key::A, Modifiers::NONE));
+    assert!(on(&w));
+    // Let go, or the next press would only repeat this one.
+    w.frame(vec![Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    w.frame(key(Key::Num3, Modifiers::COMMAND | Modifiers::ALT));
+    w.frame(key(Key::A, Modifiers::NONE));
+    assert!(!on(&w));
+    // Other letters do nothing, and no command either.
+    let steps = w.studio.history.done();
+    w.studio.pick_clip(0, 0);
+    w.studio.cursor = 9_000;
+    w.frame(key(Key::S, Modifiers::NONE));
+    assert_eq!(w.studio.history.done(), steps);
+    w.frame(key(Key::B, Modifiers::NONE));
+    assert_eq!(w.studio.history.done(), steps);
+    w.frame(key(Key::Num1, Modifiers::COMMAND | Modifiers::ALT));
+    w.frame(key(Key::B, Modifiers::NONE));
+    assert_eq!(w.studio.history.done(), steps + 1);
+    Ok(())
+}
