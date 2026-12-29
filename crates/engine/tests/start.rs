@@ -34,6 +34,7 @@ fn session(rate: u32) -> Session {
         status,
         meta: None,
         data,
+        was: None,
     };
     let note = |n: u64| {
         let (on, off) = (vec![60, 100], vec![60, 0]);
@@ -186,6 +187,7 @@ fn put(doc: &mut Session, tick: u64, meta: u8, data: Vec<u8>) {
         status: 0xff,
         meta: Some(meta),
         data,
+        was: None,
     };
     events.insert(events.partition_point(|e| e.tick <= tick), event);
 }
