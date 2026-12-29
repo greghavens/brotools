@@ -1,0 +1,299 @@
+//! The Session Setup window: how the session counts time and stores audio.
+use super::*;
+use brotools_engine::timecode::{Rate, Timecode};
+use edits::Command;
+use skin::*;
+
+pub(super) const SIZE: egui::Vec2 = vec2(647., 192.);
+
+#[derive(Default)]
+pub(super) struct Setup {
+    pub open: bool,
+    /// A session start under way, as typed.
+    typed: Option<String>,
+    /// An earlier start that waits for what the clips should keep.
+    ask: Option<Timecode>,
+}
+
+impl Studio {
+    /// Draw the window. Returns a key meant for the session and a change to it.
+    pub(super) fn setup_window(
+        &mut self,
+        ctx: &egui::Context,
+        free: bool,
+    ) -> (Option<Action>, Option<Action>) {
+        if !self.setup.open || self.doc.is_none() {
+            self.setup = Setup::default();
+            return (None, None);
+        }
+        let mut act = None;
+        let shell = window::Shell {
+            id: egui::Id::new("Session Setup"),
+            title: "Session Setup",
+            size: SIZE,
+            least: SIZE,
+        };
+        let (open, key) = window::show(ctx, &shell, |ui| {
+            ui.add_enabled_ui(free, |ui| act = self.setup_face(ui).or(act.take()));
+        });
+        self.setup.open = open;
+        (key, act)
+    }
+    fn setup_face(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let doc = self.doc.as_ref()?;
+        let code = doc.timecode;
+        let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
+        let at = |top: f32, left: f32, h: f32, w: f32| {
+            Rect::from_min_size(all.min + vec2(left + 5., top + 5.), vec2(w, h))
+        };
+        ui.painter().rect_filled(all, 0., FACE);
+        let head = at(0., 0., 22., 637.);
+        ui.painter().rect_filled(head, 0., BAR);
+        let place = head.left_center() + vec2(8., 0.);
+        text(ui, place, Align2::LEFT_CENTER, 11., HEAD, "Session Format");
+        let name = |ui: &egui::Ui, top: f32, left: f32, wide: f32, on: bool, word: &str| {
+            let place = at(top, left, 16., wide).right_center();
+            let ink = if on {
+                LABEL
+            } else {
+                LABEL.gamma_multiply(0.45)
+            };
+            text(ui, place, Align2::RIGHT_CENTER, 10., ink, word);
+        };
+
+        let hz = f64::from(doc.sample_rate) / 1000.;
+        for (top, left, wide, spot, word, value) in [
+            (36., 0., 87., 91., "Sample Rate:", Some(format!("{hz} kHz"))),
+            (60., 0., 87., 91., "Bit Depth:", Some("32 Bit Float".into())),
+            (84., 0., 87., 91., "Clock Source:", None),
+            (108., 0., 87., 91., "System Delay:", None),
+            (132., 0., 87., 91., "Pan Depth:", None),
+            (
+                36.,
+                200.,
+                93.,
+                297.,
+                "Audio Format:",
+                Some("BWF (.WAV)".into()),
+            ),
+            (60., 200., 93., 297., "Interleaved:", None),
+            (84., 200., 93., 297., "Ch 1-2 Input:", None),
+            (60., 415., 110., 529., "Session Length:", None),
+            (84., 415., 110., 529., "Incoming Time:", None),
+            (132., 415., 110., 529., "Feet+Frames Rate:", None),
+            (156., 415., 110., 529., "Timecode 2 Rate:", None),
+        ] {
+            name(ui, top, left, wide, value.is_some(), word);
+            let place = at(top, spot, 17., if left > 400. { 93. } else { 103. });
+            well(ui, place);
+            if let Some(value) = value {
+                let place = place.left_center() + vec2(5., 0.);
+                text(ui, place, Align2::LEFT_CENTER, 10., NUMBER, &value);
+            }
+        }
+
+        let mut act = None;
+        name(ui, 108., 415., 110., true, "Timecode Rate:");
+        let face = Key::new("Timecode Rate", "Frames per second of the session");
+        let word = format!("{} fps", code.rate.name());
+        let press = window::plate(ui, at(108., 529., 17., 93.), face, &word);
+        window::choices(&press, |ui| {
+            for (rate, name) in Rate::ALL {
+                let on = rate == code.rate;
+                if ui.selectable_label(on, format!("{name} fps")).clicked() {
+                    // What was typed may not exist at the new rate.
+                    self.setup.typed = None;
+                    act = Some(Command::Clock(code.at_rate(rate), false));
+                    ui.close();
+                }
+            }
+        });
+
+        name(ui, 36., 415., 110., true, "Session Start:");
+        let shown = code.rate.show(code.start);
+        let mut typed = self.setup.typed.clone().unwrap_or_else(|| shown.clone());
+        let read = code.rate.read(&typed);
+        let edit = egui::TextEdit::singleline(&mut typed)
+            .id_salt("Session Start")
+            .text_color(if read.is_some() { NUMBER } else { RED })
+            .font(FontId::proportional(11.));
+        let edit = ui.put(at(36., 528., 17., 94.), edit);
+        if edit.changed() {
+            self.setup.typed = Some(typed);
+        } else if edit.lost_focus() {
+            let given_up = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            // What cannot be read stays, in red, unless it is given up.
+            if let Some(start) = read.filter(|_| !given_up) {
+                self.setup.typed = None;
+                let to = Timecode { start, ..code };
+                if start < code.start && !doc.tracks.is_empty() {
+                    self.setup.ask = Some(to);
+                } else if to != code {
+                    act = Some(Command::Clock(to, false));
+                }
+            } else if given_up {
+                self.setup.typed = None;
+            }
+        }
+        if let Some(to) = self.setup.ask {
+            let mut done = false;
+            let modal = egui::Modal::new(egui::Id::new("start choice")).show(ui.ctx(), |ui| {
+                ui.set_width(420.);
+                ui.label("The new start adds time ahead of the clips. What should they keep?");
+                ui.horizontal(|ui| {
+                    for (name, keep) in [
+                        ("Maintain Timecode", true),
+                        ("Maintain Relative Position", false),
+                    ] {
+                        if ui.button(name).clicked() {
+                            act = Some(Command::Clock(to, keep));
+                            done = true;
+                        }
+                    }
+                    done |= ui.button("Cancel").clicked();
+                });
+            });
+            if done || modal.should_close() {
+                self.setup.ask = None;
+            }
+        }
+        act.map(Action::Command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn studio() -> Result<(Studio, tempfile::TempDir)> {
+        let dir = tempfile::tempdir()?;
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let file = dir.path().join("Kick.wav");
+        let mut wav = hound::WavWriter::create(&file, spec)?;
+        (0..9600).try_for_each(|n| wav.write_sample((n % 90) as i16))?;
+        wav.finalize()?;
+        let mut studio = Studio::default();
+        let path = dir.path().join("setup.brotools");
+        Session::stems(&path, &[file])?.save_new(&path)?;
+        studio.run(Action::Open(path))?;
+        studio.setup.open = true;
+        Ok((studio, dir))
+    }
+    /// Draw once. Returns all words with their places.
+    fn frame(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 700.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| _ = studio.floats(ctx, true));
+        let words = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((
+                t.galley.text().to_owned(),
+                t.visual_bounding_rect().center(),
+            )),
+            _ => None,
+        });
+        words.collect()
+    }
+    fn click(ctx: &egui::Context, studio: &mut Studio, word: &str) {
+        frame(ctx, studio, vec![]);
+        let words = frame(ctx, studio, vec![]);
+        let found = words.iter().rev().find(|w| w.0 == word);
+        let pos = found.unwrap_or_else(|| panic!("{word}: {words:?}")).1;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(ctx, studio, vec![egui::Event::PointerMoved(pos)]);
+        frame(ctx, studio, vec![button(true)]);
+        frame(ctx, studio, vec![button(false)]);
+        frame(ctx, studio, vec![]);
+    }
+    fn press(ctx: &egui::Context, studio: &mut Studio, key: egui::Key, held: egui::Modifiers) {
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: held,
+        };
+        frame(ctx, studio, vec![event]);
+        frame(ctx, studio, vec![]);
+    }
+    fn write(ctx: &egui::Context, studio: &mut Studio, from: &str, to: &str) {
+        click(ctx, studio, from);
+        press(ctx, studio, egui::Key::A, egui::Modifiers::COMMAND);
+        frame(ctx, studio, vec![egui::Event::Text(to.into())]);
+    }
+    fn code(studio: &Studio) -> String {
+        let doc = studio.doc.as_ref().unwrap();
+        format!("{} {}", doc.timecode.rate.name(), doc.timecode.show(0, 1))
+    }
+
+    #[test]
+    fn the_rate_and_the_start_change_and_undo_takes_them_back() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        let ctx = egui::Context::default();
+        let enter = (egui::Key::Enter, egui::Modifiers::NONE);
+        studio.transport_status = "Playing".into();
+        let peaks = studio.peaks.as_ptr();
+        click(&ctx, &mut studio, "30 fps");
+        click(&ctx, &mut studio, "29.97 drop fps");
+        assert_eq!(code(&studio), "29.97 drop 00:00:00;00");
+        // A later start asks nothing, and the clips stay.
+        write(&ctx, &mut studio, "00:00:00;00", "1:00:00:00");
+        assert_eq!(code(&studio), "29.97 drop 00:00:00;00");
+        press(&ctx, &mut studio, enter.0, enter.1);
+        assert_eq!(code(&studio), "29.97 drop 01:00:00;00");
+        assert_eq!(studio.doc.as_ref().unwrap().tracks[0].clips[0].start, 0);
+        // None of it loads anything again or stops the transport.
+        assert_eq!(studio.peaks.as_ptr(), peaks);
+        assert_eq!(studio.transport_status, "Playing");
+        // A number that drop frame skips is no start.
+        write(&ctx, &mut studio, "01:00:00;00", "01:01:00;00");
+        press(&ctx, &mut studio, enter.0, enter.1);
+        assert_eq!(code(&studio), "29.97 drop 01:00:00;00");
+        press(&ctx, &mut studio, egui::Key::Escape, enter.1);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(code(&studio), "29.97 drop 00:00:00;00");
+        studio.run(Action::Undo(false))?;
+        assert_eq!(code(&studio), "30 00:00:00:00");
+        Ok(())
+    }
+    #[test]
+    fn an_earlier_start_asks_what_the_clips_keep() -> Result<()> {
+        let ctx = egui::Context::default();
+        for (choice, start, clip) in [
+            ("Maintain Timecode", "00:59:50:00", 480_000),
+            ("Maintain Relative Position", "00:59:50:00", 0),
+            ("Cancel", "01:00:00:00", 0),
+        ] {
+            let (mut studio, _dir) = studio()?;
+            let code = Timecode {
+                start: 108_000,
+                ..Default::default()
+            };
+            studio.run(Action::Command(Command::Clock(code, false)))?;
+            write(&ctx, &mut studio, "01:00:00:00", "00:59:50:00");
+            press(&ctx, &mut studio, egui::Key::Enter, Default::default());
+            click(&ctx, &mut studio, choice);
+            let doc = studio.doc.as_ref().unwrap();
+            assert_eq!(doc.timecode.show(0, 48_000), start, "{choice}");
+            assert_eq!(doc.tracks[0].clips[0].start, clip, "{choice}");
+            assert!(studio.setup.ask.is_none());
+        }
+        Ok(())
+    }
+}
