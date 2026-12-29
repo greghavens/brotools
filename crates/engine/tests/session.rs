@@ -2295,3 +2295,57 @@ fn passes_are_added_in_one_step_or_not_at_all() -> Result<()> {
     assert_eq!(doc, pair);
     Ok(())
 }
+
+#[test]
+fn a_stamped_recording_keeps_its_audio_and_tells_its_time() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let time = 4_147_199_999u64;
+    let wav = dir.path().join("take.wav");
+    let mut writer = hound::WavWriter::create(&wav, spec)?;
+    for n in 0..100 {
+        writer.write_sample(n as f32 / 100.)?;
+    }
+    writer.finalize()?;
+    let plain = fs::read(&wav)?;
+    brotools_engine::stamp(&wav, time)?;
+    let bytes = fs::read(&wav)?;
+    assert_eq!(bytes.len(), plain.len() + brotools_engine::STAMP as usize);
+    assert_eq!(
+        (&bytes[..4], &bytes[8..plain.len()]),
+        (&plain[..4], &plain[8..])
+    );
+    let project = dir.path().join("mix.json");
+    let doc = Session::broadcast_stems(&project, std::slice::from_ref(&wav))?;
+    assert_eq!(
+        (doc.tracks[0].clips[0].start, doc.tracks[0].clips[0].frames),
+        (time, 100)
+    );
+    let read = hound::WavReader::open(&wav)?.into_samples::<f32>();
+    assert!(
+        read.map(|x| x.unwrap())
+            .eq((0..100).map(|n| n as f32 / 100.))
+    );
+    // It is written once, and nothing changes if it cannot be.
+    assert!(brotools_engine::stamp(&wav, 5).is_err());
+    assert_eq!(fs::read(&wav)?, bytes);
+    // Cut off before the header is updated, the file is as good as before.
+    let torn = [&plain[..], &bytes[plain.len()..plain.len() + 300]].concat();
+    fs::write(&wav, &torn)?;
+    assert_eq!(
+        Session::stems(&project, std::slice::from_ref(&wav))?.tracks[0].clips[0].frames,
+        100
+    );
+    assert_eq!(
+        hound::WavReader::open(&wav)?.into_samples::<f32>().count(),
+        100
+    );
+    assert!(brotools_engine::stamp(&wav, 5).is_err());
+    assert_eq!(fs::read(&wav)?, torn);
+    Ok(())
+}
