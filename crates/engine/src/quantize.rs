@@ -124,10 +124,15 @@ impl Ruler {
             let all = (n - 2).max(0)..=(n + 2).min(last);
             all.map(move |n| self.line(start, n))
         };
-        let mut all = around((start, end), place - self.offset).collect::<Vec<_>>();
+        let at = place - self.offset;
+        let mut all = around((start, end), at).collect::<Vec<_>>();
         all.extend(around(self.bar(end), end));
-        if start > 0 {
-            all.extend(around(self.bar(start - 1), start - 1));
+        // Swung lines can pass the end of their bar, and short bars behind it.
+        let mut back = start;
+        while back > 0 && back + self.swing > at - (end - start).max(self.step) {
+            let bar = self.bar(back - 1);
+            all.extend(around(bar, back - 1));
+            back = bar.0;
         }
         let all = all.into_iter().filter(|line| *line >= 0);
         all.min_by_key(|line| ((line - place).abs(), -line))
@@ -210,6 +215,20 @@ impl Session {
                         true => note.start.saturating_add(least),
                         false => note.start + 1,
                     };
+                }
+            }
+            // The first end of a key is that of its first note, so none can
+            // outlast the next one.
+            let mut order = (0..sheet.notes.len()).collect::<Vec<_>>();
+            order.sort_by_key(|&n| {
+                let note = &sheet.notes[n];
+                (note.key, note.start, note.stop)
+            });
+            for pair in order.windows(2).rev() {
+                let (key, stop) = (sheet.notes[pair[1]].key, sheet.notes[pair[1]].stop);
+                let note = &mut sheet.notes[pair[0]];
+                if note.key == key && all.contains(&pair[0]) {
+                    note.stop = note.stop.min(stop);
                 }
             }
             Ok(())
