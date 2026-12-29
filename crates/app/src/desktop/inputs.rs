@@ -23,8 +23,9 @@ struct Panel {
     /// Why there is no list, and why the choice did not work.
     unlisted: String,
     error: String,
-    /// What was on when it opened, for Cancel.
-    before: Vec<String>,
+    /// OK was clicked, but the choice cannot be saved. The next one uses it
+    /// all the same.
+    unsaved: bool,
 }
 
 #[derive(Default)]
@@ -47,7 +48,7 @@ impl Inputs {
     }
     fn keys(&mut self, ctx: &egui::Context) -> &mut Keyboards {
         let ctx = ctx.clone();
-        let new = || Keyboards::new(MidiKeys::default(), move || ctx.request_repaint());
+        let new = || Keyboards::new(MidiKeys, move || ctx.request_repaint());
         self.keys.get_or_insert_with(new)
     }
     /// Opens the keyboards chosen before, without those `used` elsewhere now.
@@ -75,7 +76,7 @@ impl Inputs {
             looked: Instant::now(),
             unlisted: String::new(),
             error: String::new(),
-            before: self.on.clone(),
+            unsaved: false,
         });
     }
     /// Takes what was played, so the keyboards never wait for a reader.
@@ -105,12 +106,48 @@ impl Inputs {
         self.on = on;
         Ok(())
     }
-    fn keep(&self) -> Result<()> {
-        let file = self.file.as_ref().ok_or("no settings folder".into());
-        file.and_then(|f| surfaces::keep(f, &json!(self.on)))
-            .map_err(|e| format!("This choice will not be remembered: {e}").into())
+    /// Saves a choice and then uses it, or does neither. `anyway` uses it even
+    /// if it cannot be saved.
+    fn settle(
+        &mut self,
+        ctx: &egui::Context,
+        on: Vec<String>,
+        seen: &[Found],
+        anyway: bool,
+    ) -> Result<()> {
+        let file = self.file.clone();
+        let before = file.as_ref().and_then(|f| std::fs::read(f).ok());
+        let saved = file.ok_or("no settings folder".into());
+        let saved = saved.and_then(|f| surfaces::keep(&f, &json!(on)).map(|()| f));
+        let file = match saved {
+            Ok(file) => Some(file),
+            Err(_) if anyway => None,
+            Err(e) => return Err(Unsaved(e.to_string()).into()),
+        };
+        self.choose(ctx, on, seen).inspect_err(|_| {
+            // The file goes on saying what is on. It can name more than that.
+            if let Some(file) = file {
+                let _ = match before {
+                    Some(bytes) => std::fs::write(file, bytes),
+                    None => std::fs::remove_file(file),
+                };
+            }
+        })
     }
 }
+#[derive(Debug)]
+struct Unsaved(String);
+impl std::fmt::Display for Unsaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let why = &self.0;
+        write!(
+            f,
+            "This choice cannot be saved: {why}. Click OK again to use it until you quit"
+        )
+    }
+}
+impl std::error::Error for Unsaved {}
+
 impl Panel {
     /// A new list. What was ticked means a port, not its name in the last one.
     fn follow(&mut self, names: Vec<Found>, on: &[String]) {
@@ -202,20 +239,14 @@ impl Studio {
             });
         });
         drop(area);
-        if close && self.inputs.on != panel.before {
-            // The choice worked, but could not be saved. The file still has
-            // what it had, which can be more than what was on.
-            let before = panel.before.clone();
-            if let Err(e) = self.inputs.choose(ctx, before, &panel.names) {
-                panel.error = e.to_string();
-                close = false;
-            }
-        } else if enter && !close {
+        if enter && !close {
             let on = panel.on.iter().cloned().collect();
-            let chosen = self.inputs.choose(ctx, on, &panel.names);
-            match chosen.and_then(|()| self.inputs.keep()) {
+            match self.inputs.settle(ctx, on, &panel.names, panel.unsaved) {
                 Ok(()) => close = true,
-                Err(e) => panel.error = e.to_string(),
+                Err(e) => {
+                    panel.unsaved = e.is::<Unsaved>();
+                    panel.error = e.to_string();
+                }
             }
         }
         if !close {
@@ -374,38 +405,51 @@ mod tests {
         }
     }
     #[test]
-    fn a_choice_that_was_not_saved_says_so_until_it_is_settled() {
+    fn a_choice_is_saved_before_it_is_used() {
         let mut rig = Rig::new();
         // A file where the folder should be.
         let folder = rig.folder.path().join("settings");
         std::fs::write(&folder, "").unwrap();
         rig.studio.inputs.file = Some(folder.join(FILE));
-        rig.studio.inputs.open(&rig.ctx.clone());
-        rig.click("Upper");
-        rig.click("OK");
-        assert_eq!(rig.studio.inputs.on(), ["Upper"]);
         let warned = |rig: &mut Rig| {
             let shown = rig.frame(vec![]);
-            shown.iter().any(|(t, _)| t.contains("not be remembered"))
+            shown.iter().any(|(t, _)| t.contains("cannot be saved"))
         };
-        assert!(warned(&mut rig));
-        // Lists keep coming.
-        let end = Instant::now() + LOOK * 2;
-        while Instant::now() < end {
-            assert!(warned(&mut rig));
-            std::thread::sleep(Duration::from_millis(20));
+        for cancel in [true, false] {
+            rig.studio.inputs.open(&rig.ctx.clone());
+            rig.click("Upper");
+            rig.click("OK");
+            assert!(rig.studio.inputs.on().is_empty() && rig.opened().is_empty());
+            // It stays there while lists keep coming.
+            let end = Instant::now() + LOOK * 2;
+            while Instant::now() < end {
+                assert!(warned(&mut rig));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            rig.click(if cancel { "Cancel" } else { "OK" });
+            assert!(!rig.studio.inputs.is_open());
         }
-        rig.click("Cancel");
-        assert!(!rig.studio.inputs.is_open() && rig.studio.inputs.on().is_empty());
-        // Cancel writes nothing, even if it could by now.
-        rig.studio.inputs.open(&rig.ctx.clone());
-        rig.click("Upper");
-        rig.click("OK");
-        assert!(warned(&mut rig));
-        std::fs::remove_file(&folder).unwrap();
-        std::fs::create_dir(&folder).unwrap();
-        rig.click("Cancel");
-        assert!(!folder.join(FILE).exists() && rig.studio.inputs.on().is_empty());
+        assert_eq!(rig.studio.inputs.on(), ["Upper"]);
+    }
+    #[test]
+    fn a_choice_that_does_not_work_leaves_the_file_alone() {
+        let mut rig = Rig::new();
+        let file = rig.studio.inputs.file.clone().unwrap();
+        let many: Vec<_> = (0..=brotools_surface::keys::MOST)
+            .map(|n| n.to_string())
+            .collect();
+        let ctx = rig.ctx.clone();
+        assert!(
+            rig.studio
+                .inputs
+                .settle(&ctx, many.clone(), &[], false)
+                .is_err()
+        );
+        assert!(!file.exists());
+        std::fs::write(&file, "[\"Away\", \"Upper\"]").unwrap();
+        assert!(rig.studio.inputs.settle(&ctx, many, &[], false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"[\"Away\", \"Upper\"]");
+        assert!(rig.studio.inputs.on().is_empty());
     }
     #[test]
     fn a_list_that_hangs_is_asked_for_once() {
