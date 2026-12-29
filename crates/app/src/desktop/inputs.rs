@@ -1,0 +1,340 @@
+//! The keyboards that play into Bro Tools, and the MIDI Input Enable window
+//! that chooses them.
+use super::*;
+use brotools_surface::{
+    MidiKeys,
+    keys::{Keyboards, Status},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    sync::mpsc::{Receiver, TryRecvError},
+};
+
+const FILE: &str = "keyboards.json";
+/// How often the open window looks for new keyboards.
+const LOOK: Duration = Duration::from_secs(1);
+
+type Names = std::result::Result<Vec<String>, String>;
+struct Panel {
+    names: Vec<String>,
+    on: BTreeSet<String>,
+    asked: Option<Receiver<Names>>,
+    looked: Instant,
+    error: String,
+}
+
+#[derive(Default)]
+pub(super) struct Inputs {
+    keys: Option<Keyboards>,
+    on: Vec<String>,
+    panel: Option<Panel>,
+    /// Where the choice is kept.
+    file: Option<PathBuf>,
+}
+impl Inputs {
+    /// The names of the keyboards that are switched on.
+    pub fn on(&self) -> &[String] {
+        &self.on
+    }
+    pub fn is_open(&self) -> bool {
+        self.panel.is_some()
+    }
+    fn keys(&mut self, ctx: &egui::Context) -> &mut Keyboards {
+        let ctx = ctx.clone();
+        let new = || Keyboards::new(MidiKeys::default(), move || ctx.request_repaint());
+        self.keys.get_or_insert_with(new)
+    }
+    /// Opens the keyboards chosen before, without those `used` elsewhere now.
+    pub fn load(&mut self, ctx: &egui::Context, used: impl Fn(&str) -> bool) {
+        self.file = self.file.take().or_else(|| surfaces::settings(FILE).ok());
+        let Some(Ok(bytes)) = self.file.as_ref().map(std::fs::read) else {
+            return;
+        };
+        let read = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut on = understood(&read);
+        on.retain(|name| !used(name));
+        if !on.is_empty() && self.keys(ctx).choose(&on).is_ok() {
+            self.on = on;
+        }
+    }
+    pub fn open(&mut self, ctx: &egui::Context) {
+        let asked = Some(self.keys(ctx).names());
+        self.panel = Some(Panel {
+            names: vec![],
+            on: self.on.iter().cloned().collect(),
+            asked,
+            looked: Instant::now(),
+            error: String::new(),
+        });
+    }
+    /// Takes what was played, so the keyboards never wait for a reader.
+    pub fn hear(&mut self) -> Vec<brotools_surface::keys::Message> {
+        self.keys.as_ref().map(Keyboards::hear).unwrap_or_default()
+    }
+    fn look(&mut self, panel: &mut Panel, ctx: &egui::Context) {
+        match panel.asked.as_ref().map(Receiver::try_recv) {
+            Some(Ok(Ok(names))) => {
+                (panel.names, panel.asked) = (names, None);
+                panel.error.clear();
+            }
+            Some(Ok(Err(e))) => (panel.error, panel.asked) = (e, None),
+            Some(Err(TryRecvError::Disconnected)) => panel.asked = None,
+            Some(Err(TryRecvError::Empty)) => {}
+            None if panel.looked.elapsed() >= LOOK => {
+                panel.looked = Instant::now();
+                panel.asked = Some(self.keys(ctx).names());
+            }
+            None => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    fn choose(&mut self, ctx: &egui::Context, on: Vec<String>) -> Result<()> {
+        self.keys(ctx).choose(&on)?;
+        self.on = on;
+        let file = self.file.as_ref().ok_or("no settings folder".into());
+        file.and_then(|f| surfaces::keep(f, &json!(self.on)))
+            .map_err(|e| format!("This choice will not be remembered: {e}").into())
+    }
+}
+fn understood(file: &Value) -> Vec<String> {
+    let all = file.as_array().into_iter().flatten();
+    let names: BTreeSet<_> = all.filter_map(|v| Some(v.as_str()?.to_owned())).collect();
+    names
+        .into_iter()
+        .take(brotools_surface::keys::MOST)
+        .collect()
+}
+
+impl Studio {
+    pub(super) fn input_window(&mut self, ctx: &egui::Context) {
+        let Some(mut panel) = self.inputs.panel.take() else {
+            return;
+        };
+        self.inputs.look(&mut panel, ctx);
+        let (mut close, mut enter) = ctx.input(|i| {
+            let key = |k| i.key_pressed(k);
+            (key(egui::Key::Escape), key(egui::Key::Enter))
+        });
+        let area = egui::Modal::new("midi inputs".into()).show(ctx, |ui| {
+            ui.set_width(420.);
+            ui.heading("MIDI Input Enable");
+            // One that is switched on stays in the list while it is away.
+            let all: BTreeSet<_> = panel
+                .names
+                .iter()
+                .chain(self.inputs.on())
+                .cloned()
+                .collect();
+            egui::ScrollArea::vertical()
+                .max_height(320.)
+                .show(ui, |ui| {
+                    for name in &all {
+                        let user = self.surfaces.user(name);
+                        let mut on = panel.on.contains(name);
+                        ui.horizontal(|ui| {
+                            let free = user.is_none() || on;
+                            let tick = egui::Checkbox::new(&mut on, name);
+                            if ui.add_enabled(free, tick).changed() {
+                                match on {
+                                    true => panel.on.insert(name.clone()),
+                                    false => panel.on.remove(name),
+                                };
+                            }
+                            let keys = self.inputs.keys.as_ref();
+                            match (user, keys.and_then(|k| k.status(name))) {
+                                (Some(user), _) => _ = ui.weak(format!("Used by {user}")),
+                                (_, Some(Status::Open)) => _ = ui.weak("Open"),
+                                (_, Some(Status::Lost(why))) => {
+                                    _ = ui.colored_label(C::LIGHT_RED, why)
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
+                });
+            if all.is_empty() {
+                ui.label("No MIDI inputs were found.");
+            }
+            if !panel.error.is_empty() {
+                ui.colored_label(C::LIGHT_RED, &panel.error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                enter |= ui.button("OK").clicked();
+                close |= ui.button("Cancel").clicked();
+            });
+        });
+        drop(area);
+        if enter && !close {
+            let on = panel.on.iter().cloned().collect();
+            match self.inputs.choose(ctx, on) {
+                Ok(()) => close = true,
+                Err(e) => panel.error = e.to_string(),
+            }
+        }
+        if !close {
+            self.inputs.panel = Some(panel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brotools_surface::keys::{Gate, Line, Source};
+    use std::sync::Mutex;
+
+    type Gates = Arc<Mutex<Vec<(String, Gate)>>>;
+    struct Fake(Gates);
+    struct Cable;
+    impl Line for Cable {
+        fn check(&mut self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+    impl Source for Fake {
+        fn names(&self) -> Names {
+            Ok(["Desk in", "Lower", "Upper"].map(String::from).to_vec())
+        }
+        fn expect(&self, _: &[String]) {}
+        fn open(&self, name: &str, gate: Gate) -> std::result::Result<Box<dyn Line>, String> {
+            self.0.lock().unwrap().push((name.into(), gate));
+            Ok(Box::new(Cable))
+        }
+    }
+    struct Rig {
+        studio: Studio,
+        ctx: egui::Context,
+        gates: Gates,
+        time: f64,
+        folder: tempfile::TempDir,
+    }
+    impl Rig {
+        fn new() -> Self {
+            let gates = Gates::default();
+            let folder = tempfile::tempdir().unwrap();
+            let mut studio = Studio::default();
+            studio.inputs.keys = Some(Keyboards::new(Fake(gates.clone()), || {}));
+            studio.inputs.file = Some(folder.path().join(FILE));
+            Self {
+                studio,
+                ctx: egui::Context::default(),
+                gates,
+                time: 0.,
+                folder,
+            }
+        }
+        /// Draws the window and gives its texts with their places.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            self.time += 0.02;
+            let raw = egui::RawInput {
+                events,
+                time: Some(self.time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 700.),
+                )),
+                ..Default::default()
+            };
+            let out = self
+                .ctx
+                .clone()
+                .run(raw, |ctx| self.studio.input_window(ctx));
+            let mut found = vec![];
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    let middle = t.pos + t.galley.size() / 2.;
+                    found.push((t.galley.text().to_owned(), middle));
+                }
+            }
+            found
+        }
+        /// Frames until a text is shown and lies still.
+        fn see(&mut self, words: &str) -> egui::Pos2 {
+            let end = Instant::now() + Duration::from_secs(20);
+            let mut before = None;
+            loop {
+                let shown = self.frame(vec![]);
+                let at = shown.iter().find(|(t, _)| t == words).map(|(_, at)| *at);
+                if let Some(at) = at.filter(|_| at == before) {
+                    return at;
+                }
+                before = at;
+                assert!(Instant::now() < end, "{words} in {shown:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        fn click(&mut self, words: &str) {
+            let pos = self.see(words);
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+        }
+        fn opened(&self) -> Vec<String> {
+            let gates = self.gates.lock().unwrap();
+            gates.iter().map(|(name, _)| name.clone()).collect()
+        }
+    }
+
+    #[test]
+    fn chosen_keyboards_play_and_are_remembered() {
+        let mut rig = Rig::new();
+        rig.studio.inputs.open(&rig.ctx.clone());
+        rig.click("Upper");
+        assert!(rig.opened().is_empty(), "nothing opens before OK");
+        rig.click("OK");
+        assert!(!rig.studio.inputs.is_open());
+        assert_eq!(rig.studio.inputs.on(), ["Upper"]);
+        rig.studio.inputs.open(&rig.ctx.clone());
+        rig.see("Open");
+        assert_eq!(rig.opened(), ["Upper"]);
+        rig.gates.lock().unwrap()[0]
+            .1
+            .arrive(0, Instant::now(), &[0x90, 60, 100]);
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut heard = vec![];
+        while heard.is_empty() {
+            assert!(Instant::now() < end);
+            heard = rig.studio.inputs.hear();
+        }
+        assert_eq!(heard[0].bytes(), [0x90, 60, 100]);
+        // Cancel keeps things as they were.
+        rig.click("Lower");
+        rig.click("Upper");
+        rig.click("Cancel");
+        assert_eq!(rig.studio.inputs.on(), ["Upper"]);
+        // The next start finds the choice, unless a surface has the port now.
+        let file = Some(rig.folder.path().join(FILE));
+        for (used, on) in [(false, vec!["Upper"]), (true, vec![])] {
+            let mut next = Inputs {
+                keys: Some(Keyboards::new(Fake(Gates::default()), || {})),
+                file: file.clone(),
+                ..Default::default()
+            };
+            next.load(&rig.ctx, |_| used);
+            assert_eq!(next.on(), on);
+        }
+    }
+    #[test]
+    fn a_port_of_a_surface_cannot_be_chosen() {
+        let mut rig = Rig::new();
+        rig.studio.surfaces.occupy("HUI", "Desk in");
+        rig.studio.inputs.open(&rig.ctx.clone());
+        rig.see("Used by HUI");
+        rig.click("Desk in");
+        rig.click("OK");
+        assert!(rig.studio.inputs.on().is_empty() && rig.opened().is_empty());
+    }
+    #[test]
+    fn odd_files_choose_nothing() {
+        assert!(understood(&json!({"a": 1})).is_empty());
+        assert_eq!(understood(&json!(["B", 1, "A", "B"])), ["A", "B"]);
+    }
+}
