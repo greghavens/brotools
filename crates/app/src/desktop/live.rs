@@ -389,7 +389,7 @@ fn backing(doc: &Session, armed: &BTreeSet<usize>) -> Result<Session> {
 }
 /// A generator sounds with the input already. It keeps its place, as controls
 /// are found by it.
-fn still(insert: &mut Insert) {
+pub(super) fn still(insert: &mut Insert) {
     if insert.plugin == "signal" {
         insert.params.insert("level".into(), -95.);
     }
@@ -756,13 +756,24 @@ impl Studio {
             false if rolled => around(&doc, &tracks, start..until)?,
             false => backing(&doc, &tracks)?,
         };
-        if looped {
-            // The loop may reach past the last clip.
-            rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
+        // The loop may reach past the last clip, and so may the click.
+        let clicks = !click::clicking(&doc).is_empty();
+        let least = rest.minimum_frames;
+        if looped || clicks {
+            let most = record::riff_limit(multitrack::widest(&armed));
+            let far = length.map_or(start.saturating_add(most), |_| end.saturating_add(after));
+            rest.minimum_frames = Some(least.unwrap_or(0).max(far));
         }
         self.quiet_auditions();
         self.end_playback("Stopped");
-        let mut player = self.player(&rest)?;
+        let mut player = match self.player(&rest) {
+            // More beats than can be counted still leave a take.
+            Err(_) if clicks && !looped => {
+                rest.minimum_frames = least;
+                self.player(&rest)?
+            }
+            player => player?,
+        };
         player.set_loop(range.filter(|_| looped))?;
         if rolled && !looped && length.is_some() {
             player.end_at(end.saturating_add(after));
