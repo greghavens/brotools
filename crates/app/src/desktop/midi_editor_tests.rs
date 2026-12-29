@@ -1573,3 +1573,79 @@ fn a_zoom_click_on_a_track_leaves_the_last_choice_alone() {
     let starts: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
     assert_eq!(starts, [10, 960, 7_200], "{}", rig.studio.status);
 }
+fn escape() -> Event {
+    Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+#[test]
+fn escape_on_a_zoom_button_leaves_the_last_choice_alone() {
+    let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 7_200, 480)]);
+    let mut span = tools::Span::new(0, 0);
+    span.extend(0, 2_000);
+    rig.studio.span = Some(span);
+    rig.studio.picked();
+    rig.click(rig.at(1100, 62));
+    // The app notes this in the frame of the click.
+    rig.studio.note_turn(&mut rig.ed);
+    let (from, far) = (pos2(89., 29.), pos2(150., 29.));
+    let press = |pressed| Event::PointerButton {
+        pos: if pressed { from } else { far },
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let zoom = rig.studio.zoom;
+    let mut most = zoom;
+    for event in [
+        Event::PointerMoved(from),
+        press(true),
+        Event::PointerMoved(from.lerp(far, 0.5)),
+        Event::PointerMoved(far),
+        escape(),
+        press(false),
+    ] {
+        rig.time += 0.5;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 640.))),
+            time: Some(rig.time),
+            events: vec![event],
+            ..Default::default()
+        };
+        let studio = &mut rig.studio;
+        // The keys come ahead of the toolbar, as in the app.
+        let _ = rig.ctx.run(input, |ctx| {
+            studio.shortcuts(ctx);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| studio.zooms(ui, Pos2::ZERO));
+        });
+        most = most.max(rig.studio.zoom);
+    }
+    assert!(most > zoom);
+    assert!((rig.studio.zoom - zoom).abs() < 0.001);
+    assert!(rig.studio.span.is_some());
+    operate(&mut rig, quantize(4));
+    let starts: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
+    assert_eq!(starts, [10, 960, 7_200], "{}", rig.studio.status);
+}
+#[test]
+fn escape_in_the_window_belongs_to_what_the_mouse_holds() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 960, 240)]);
+    rig.click(rig.at(1000, 62));
+    let turn = rig.ed.hand.turn;
+    // The slider at the foot chooses nothing.
+    let foot = pos2(600., 636.);
+    rig.frame(vec![Event::PointerMoved(foot)]);
+    rig.button(foot, true);
+    rig.frame(vec![escape()]);
+    rig.button(foot, false);
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    assert_eq!(rig.ed.hand.turn, turn);
+    rig.frame(vec![escape()]);
+    assert!(rig.ed.hand.chosen.is_empty());
+}
