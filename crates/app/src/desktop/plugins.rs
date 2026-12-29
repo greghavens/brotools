@@ -1464,6 +1464,7 @@ mod tests {
         let track = |name: &str| brotools_engine::Track::auxiliary(name.into());
         let session = |names: &[&str]| Session {
             grouping: Default::default(),
+            timecode: Default::default(),
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1516,6 +1517,7 @@ mod tests {
                 minimum_frames: Some(100),
                 tracks: tracks.into(),
                 grouping: Default::default(),
+                timecode: Default::default(),
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;
