@@ -1,7 +1,7 @@
 //! Freezing, committing and bouncing tracks through the public session API.
 use brotools_engine::{
     Bounce, Cancelled, Commit, CommitSource, Depth, Duplicate, FadeShape, Format, GainPoint, Group,
-    History, MediaPool, Pan, Reserved, Result, Send, Session, Take, Track, Watch,
+    History, MediaPool, NewFile, Pan, Reserved, Result, Send, Session, Take, Track, Watch,
     midi::{Event, MidiTrack},
     plugins::{Insert, spec},
 };
@@ -65,7 +65,7 @@ impl Bench {
             rate,
         })
     }
-    fn freeze(&mut self, tracks: &[(usize, Option<usize>)]) -> Result<Vec<PathBuf>> {
+    fn freeze(&mut self, tracks: &[(usize, Option<usize>)]) -> Result<Vec<NewFile>> {
         let watch = Watch::default();
         self.doc.freeze_tracks(
             &self.project,
@@ -1259,5 +1259,83 @@ fn sleeping_lanes_hold_nothing_up() -> Result<()> {
     b.freeze(&[(lane, None)])?;
     b.doc.select_take(lane)?;
     alike(&live, &b.play(1.)?);
+    Ok(())
+}
+
+#[test]
+fn only_new_files_are_thrown_away() -> Result<()> {
+    use brotools_engine::discard;
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1), ("C", 1)])?;
+    let files = b.freeze(&[(0, None), (1, None), (2, None)])?;
+    // One was moved away for another, one was written over.
+    std::fs::rename(&files[0], b.dir.path().join("moved.wav"))?;
+    std::fs::copy(b.dir.path().join("moved.wav"), &files[0])?;
+    std::fs::write(&files[1], b"theirs")?;
+    let error = discard(&files, "stopped".into()).to_string();
+    assert!(files[0].is_file() && b.dir.path().join("moved.wav").is_file());
+    assert_eq!(std::fs::read(&files[1])?, b"theirs");
+    assert!(!files[2].exists());
+    assert!(error.starts_with("stopped. ") && error.matches("stays").count() == 2);
+    Ok(())
+}
+#[test]
+fn names_stay_taken_while_their_folder_is_gone() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let before = b.doc.clone();
+    let mut history = History::default();
+    let first = b.freeze(&[(0, None)])?;
+    history.record(before.clone());
+    assert!(history.go(&mut b.doc, 0) && b.doc == before);
+    let folder = b.dir.path().join("Rendered Files");
+    std::fs::rename(&folder, b.dir.path().join("Offline"))?;
+    let reserved = history.reserved(&b.project, &b.doc);
+    assert!(reserved.contains(&first[0]));
+    let watch = Watch::default();
+    let made = b
+        .doc
+        .freeze_tracks(&b.project, &mut b.pool, &[(0, None)], &reserved, &watch)?;
+    assert_ne!(made[0].file_name(), first[0].file_name());
+    Ok(())
+}
+#[test]
+fn colors_of_frozen_clips_stay() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let both = BTreeSet::from([0, 1]);
+    b.doc.group_clips(&both, 0..48_000, Some("Both"))?;
+    b.freeze(&[(0, None)])?;
+    let before = b.doc.clone();
+    let clips = BTreeSet::from([(1, 0)]);
+    assert!(b.doc.color_clips(&clips, Some([1, 2, 3])).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+/// The fader is printed ahead of the inserts that stay, as the options say.
+#[test]
+fn a_printed_fader_comes_before_the_inserts_that_stay() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let squash = with("comp", &[("threshold", -40.), ("ratio", 10.)]);
+    b.doc.tracks[0].gain = 0.25;
+    b.doc.tracks[0].inserts = vec![Insert::new("eq7"), squash.clone()];
+    let live = b.play(1.)?;
+    let (none, watch) = (Reserved::default(), Watch::default());
+    let up_to = |up_to| Commit {
+        up_to,
+        volume: true,
+        ..plain([0])
+    };
+    let mut all = b.doc.clone();
+    all.commit_tracks(&b.project, &mut b.pool, &up_to(Some(0)), &none, &watch)?;
+    all.tracks.retain(|t| t.name == "A.cm");
+    assert_eq!((all.tracks[0].gain, all.tracks[0].inserts.len()), (1., 1));
+    // The same as printing that much and adding the rest by hand.
+    let mut hand = b.doc.clone();
+    hand.tracks[0].inserts.truncate(1);
+    hand.commit_tracks(&b.project, &mut b.pool, &up_to(None), &none, &watch)?;
+    hand.tracks.retain(|t| t.name == "A.cm");
+    hand.tracks[0].inserts.push(squash);
+    let made = play(&all, &b.project, 48_000)?;
+    alike(&made, &play(&hand, &b.project, 48_000)?);
+    let mut pairs = made.iter().zip(&live);
+    assert!(pairs.any(|(a, b)| (a[0] - b[0]).abs() > 0.01));
     Ok(())
 }
