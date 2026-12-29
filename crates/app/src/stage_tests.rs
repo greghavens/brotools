@@ -44,6 +44,7 @@ impl Desk {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             minimum_frames: None,
         };
         let all = (0..list.len()).collect();
@@ -116,6 +117,7 @@ impl Desk {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             minimum_frames: Some(frames),
         };
         doc.prepare(&self.dir.path().join("Silence.brotools"))
@@ -603,6 +605,7 @@ fn bused() -> Result<(Desk, Session)> {
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        song: None,
         minimum_frames: Some(4800),
     };
     desk.tune(&doc)?;
