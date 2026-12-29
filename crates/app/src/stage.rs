@@ -165,8 +165,6 @@ impl Trouble {
 #[derive(Default)]
 pub struct Count {
     pub frames: u64,
-    /// Evenly spread over them.
-    pub beats: u64,
     /// Heard meanwhile, from the first of them on.
     pub player: Option<Player>,
 }
@@ -175,7 +173,6 @@ impl From<u64> for Count {
     fn from(frames: u64) -> Self {
         Self {
             frames,
-            beats: 0,
             player: None,
         }
     }
@@ -586,14 +583,11 @@ impl Out {
     }
     /// The same, from exactly where the last one is by then. That one plays
     /// until the new one starts, even if it is dropped before.
-    /// `count` is the whole count-off, of which that one may have left some.
-    pub fn follow(
-        &mut self,
-        player: Player,
-        last: &mut Playback,
-        count: Count,
-    ) -> Result<Playback> {
-        let next = self.take_on(player, None, None, Some(last.ctrl.clone()), count)?;
+    /// What that one has left of its count-off goes on unchanged.
+    pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
+        let (follows, count) = (Some(last.ctrl.clone()), Count::default());
+        let mut next = self.take_on(player, None, None, follows, count)?;
+        next.count = last.count.take();
         last.followed = true;
         Ok(next)
     }
