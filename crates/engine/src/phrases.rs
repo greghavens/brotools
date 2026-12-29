@@ -669,7 +669,7 @@ impl Sheet {
             // A file can only count so far from one event to the next. Empty
             // text bridges what was taken out.
             let steps = (event.tick - previous).saturating_sub(1) / STEP;
-            let steps = 1..=if steps < 1_000 { steps } else { 0 };
+            let steps = 1..=if steps <= MOST { steps } else { 0 };
             events.extend(steps.map(|i| Event {
                 tick: previous + i * STEP,
                 status: 0xff,
