@@ -973,6 +973,7 @@ impl Multitrack {
         if clock.is_some_and(|c| c.unmeasured()) {
             add(&mut notices, "clock drift not measured");
         }
+        let timed = clock.is_none_or(|c| c.unbroken());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
         for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
             let take = result.and_then(|raw| {
@@ -989,6 +990,7 @@ impl Multitrack {
                     partial: self.failed(),
                     notices: notices.clone(),
                 };
+                let mut times = vec![(take.path.clone(), take.lead)];
                 let mut total = frames;
                 if let Some(warp) = warp {
                     // Two devices always drift a little. Once corrected, that
@@ -997,6 +999,7 @@ impl Multitrack {
                         take.original = Some(std::mem::replace(&mut take.path, path));
                         (take.lead, total) = (warp.lead, length);
                         take.warp = Some(warp);
+                        times.push((take.path.clone(), take.lead));
                     } else if warp.plausible() {
                         let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
                         let note = format!("{slip:.1} ms of clock drift not corrected");
@@ -1024,6 +1027,15 @@ impl Multitrack {
                         "recording ended before playback was heard. Audio kept at {kept}"
                     ));
                 }
+                for (path, lead) in times.iter().filter(|_| timed) {
+                    // Before the timeline's start there is no time to give.
+                    let Some(first) = first_frame(take.start, *lead) else {
+                        continue;
+                    };
+                    if let Err(e) = brotools_engine::stamp(path, first) {
+                        add(&mut take.notices, &format!("capture time not written: {e}"));
+                    }
+                }
                 Ok(take)
             });
             match take {
@@ -1033,6 +1045,10 @@ impl Multitrack {
         }
         done
     }
+}
+/// Timeline frame of a file's first sample, which `lead` frames precede.
+fn first_frame(start: u64, lead: i64) -> Option<u64> {
+    u64::try_from(i128::from(start) - i128::from(lead)).ok()
 }
 fn add(notices: &mut String, note: &str) {
     if !notices.is_empty() {
