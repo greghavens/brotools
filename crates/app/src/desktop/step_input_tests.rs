@@ -190,11 +190,13 @@ fn a_step_that_cannot_be_written_is_not_taken() -> Result<()> {
     let mut w = window()?;
     w.studio.editing.steps.note = 2;
     strike(&mut w, 60);
+    // Inside another of its key it could not be told apart.
     w.studio.action(Action::Seek(12_000));
+    w.studio.editing.steps.note = 8;
     strike(&mut w, 60);
     assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
     assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, 12_000));
     strike(&mut w, 61);
-    assert_eq!(notes(&w, 2)[1], (240, 61, 100, 960));
+    assert_eq!(notes(&w, 2)[1], (240, 61, 100, 240));
     Ok(())
 }
