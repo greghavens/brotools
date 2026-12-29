@@ -221,6 +221,14 @@ impl Ears {
             }
         }
     }
+    #[cfg(test)]
+    pub fn read(&self, on: bool) {
+        self.out.as_ref().unwrap().1.read(on);
+    }
+    /// See `Out::change`.
+    pub fn change(&self) -> Option<stage::Change> {
+        self.out.as_ref().map(|o| o.1.change())
+    }
     /// Loudest sample of each side since the last call, if an output is open.
     pub fn peak(&self) -> Option<[f32; 2]> {
         self.out.as_ref().map(|o| o.1.take_peak())
