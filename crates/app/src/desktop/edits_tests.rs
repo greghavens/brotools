@@ -481,7 +481,8 @@ fn a_selection_goes_to_the_main_playlist() -> Result<()> {
     window.studio.span.as_mut().unwrap().extend(main, 48_000);
     window.studio.run(Action::ClearRange)?;
     window.span(12_000..24_000, (other, other));
-    window.command(Command::ToMain);
+    let held = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    window.press(held, egui::Key::ArrowUp);
     assert_eq!(window.clips(main), [(12_000, 12_000, 12_000)]);
     Ok(())
 }
