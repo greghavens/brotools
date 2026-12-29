@@ -230,16 +230,21 @@ impl Studio {
         self.status = format!("Created {}", folder.display());
         Ok(())
     }
-    fn revert(&mut self) -> Result<()> {
+    pub(super) fn revert(&mut self) -> Result<()> {
         self.commit_pending_mix();
-        let mut doc = Session::load(&self.path)?;
-        // The tracks are the saved ones, whatever they are called now. If
-        // another program wrote the file since, all of them are new.
-        let saved = self.saved.clone().filter(|s| *s == doc);
-        let known = saved.is_some();
-        doc = saved.unwrap_or(doc);
-        doc.mark_tracks();
-        self.refresh(doc, self.path.clone(), MediaPool::default())?;
+        let known = if self.original.is_some() {
+            self.reopen_pro_tools()?
+        } else {
+            let mut doc = Session::load(&self.path)?;
+            // The tracks are the saved ones, whatever they are called now. If
+            // another program wrote the file since, all of them are new.
+            let saved = self.saved.clone().filter(|s| *s == doc);
+            let known = saved.is_some();
+            doc = saved.unwrap_or(doc);
+            doc.mark_tracks();
+            self.refresh(doc, self.path.clone(), MediaPool::default())?;
+            known
+        };
         if !known {
             self.board.hidden = None;
         }

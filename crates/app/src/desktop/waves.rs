@@ -1,7 +1,7 @@
 //! How the waveforms of clips are drawn.
 use super::*;
 use brotools_engine::{Clip, Sound};
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+use std::{collections::HashMap, ops::Range};
 
 /// The choices of View > Waveforms.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -12,128 +12,40 @@ pub(super) struct Waves {
     pub outlines: bool,
     pub overlapped: bool,
 }
-/// So many parts of a clip have a peak and a power of their own.
-const BINS: usize = 8192;
-/// Up to so many frames to a point, the recording itself is read.
-const DIRECT: f64 = 128.;
+/// The sides of every clip of every track.
+pub(super) type Sounds = Vec<Vec<Vec<Sound>>>;
 
-/// One side of a clip. Its power takes longer, so it comes when it is needed.
-pub(super) struct Side {
-    sound: Sound,
-    /// The mean squares of the first parts.
-    power: RefCell<Vec<f64>>,
-}
-/// Of every clip of every track.
-pub(super) type Sides = Vec<Vec<Vec<Rc<Side>>>>;
-
-pub(super) fn load(doc: &Session, path: &Path, pool: &mut MediaPool, old: &Sides) -> Result<Sides> {
-    // What was measured already stays with the parts an edit did not touch.
-    let old = old.iter().flatten().flatten();
-    let old = old.map(|s| (Arc::as_ptr(&s.sound.peaks), s));
-    let old = old.collect::<HashMap<_, _>>();
+pub(super) fn load(doc: &Session, path: &Path, pool: &MediaPool) -> Result<Sounds> {
     let mut all = Vec::new();
     for (i, t) in doc.tracks.iter().enumerate() {
         let own = t.clips.iter().map(|c| {
-            let sides = pool.sounds(path, doc.sample_rate, c, BINS);
+            let sides = pool.sounds(path, doc.sample_rate, c);
             // What does not play may be missing.
-            let sides = match doc.is_active(i) {
-                true => sides?,
-                false => sides.unwrap_or_default(),
-            };
-            let kept = |sound: Sound| match old.get(&Arc::as_ptr(&sound.peaks)) {
-                Some(side) if side.sound.same(&sound) => Rc::clone(side),
-                _ => Rc::new(Side {
-                    sound,
-                    power: Default::default(),
-                }),
-            };
-            Ok(sides.into_iter().map(kept).collect())
+            match doc.is_active(i) {
+                true => sides,
+                false => Ok(sides.unwrap_or_default()),
+            }
         });
         all.push(own.collect::<Result<Vec<_>>>()?);
     }
     Ok(all)
 }
-impl Side {
-    /// Frames of the clip in one of its parts.
-    fn part(&self, n: usize, frames: u64) -> Range<usize> {
-        let bins = self.sound.peaks.len() as u64;
-        let at = |n: usize| (n as u64 * frames / bins) as usize;
-        at(n)..at(n + 1)
-    }
-    /// Go on measuring until the time is up. True once all is there.
-    fn measure(&self, frames: u64, sight: &Sight) -> bool {
-        let mut power = self.power.borrow_mut();
-        let bins = self.sound.peaks.len();
-        while power.len() < bins {
-            if sight.late() {
-                return false;
-            }
-            let next = (power.len() + 64).min(bins);
-            for n in power.len()..next {
-                power.push(self.sound.power(self.part(n, frames)));
-            }
-        }
-        true
-    }
-    /// The lowest and highest value between two frames of the clip.
-    fn reach(&self, from: Range<usize>, frames: u64, how: Waves, direct: bool) -> [f32; 2] {
-        let both = |mean: f64| [-(mean.sqrt() as f32), mean.sqrt() as f32];
-        match (how.power, direct) {
-            (true, true) => return both(self.sound.power(from)),
-            (false, true) => return self.sound.peak(from),
-            _ => {}
-        }
-        // Every part belongs to one point only, unless they are larger.
-        let bins = self.sound.peaks.len();
-        let bin = |at: usize| (at as u64 * bins as u64 / frames) as usize;
-        let first = bin(from.start).min(bins - 1);
-        let last = bin(from.end).clamp(first + 1, bins);
-        if how.power {
-            let power = self.power.borrow();
-            let parts = (first..last).map(|n| (power[n], self.part(n, frames).len() as f64));
-            let [sum, count] = parts.fold([0.; 2], |[s, c], (p, n)| [s + p * n, c + n]);
-            return both(sum / count.max(1.));
-        }
-        self.sound.peaks[first..last]
-            .iter()
-            .fold([0.; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])])
-    }
-}
 
-/// How the window looks at the session, and how long drawing may measure.
+/// How the window looks at the session.
 pub(super) struct Sight {
     /// This frame of the session is at `left`.
     pub start: f64,
     pub left: f32,
     /// Points to a frame.
     pub scale: f64,
-    until: Instant,
-    ctx: egui::Context,
 }
 impl Sight {
-    pub fn new(ctx: &egui::Context, start: f64, left: f32, scale: f64) -> Self {
-        Self {
-            start,
-            left,
-            scale,
-            until: Instant::now() + Duration::from_millis(8),
-            ctx: ctx.clone(),
-        }
-    }
     /// The frame at a point, exact also far into a long session.
     fn frame(&self, x: f32) -> f64 {
         self.start + f64::from(x - self.left) / self.scale
     }
     pub fn frames(&self, place: Rect) -> Range<u64> {
         self.frame(place.left()) as u64..self.frame(place.right()).ceil() as u64
-    }
-    /// The rest waits for the next repaint.
-    fn late(&self) -> bool {
-        let late = Instant::now() >= self.until;
-        if late {
-            self.ctx.request_repaint();
-        }
-        late
     }
 }
 
@@ -166,7 +78,7 @@ pub(super) fn crossings(
 /// One clip as it lies on the timeline.
 pub(super) struct Wave<'a> {
     pub clip: &'a Clip,
-    pub sides: &'a [Rc<Side>],
+    pub sides: &'a [Sound],
     pub ink: C,
 }
 impl Wave<'_> {
@@ -176,7 +88,6 @@ impl Wave<'_> {
         let per = 1. / sight.scale;
         // Single samples always show as they are.
         let how = if per <= 1. { Waves::default() } else { how };
-        let direct = per <= DIRECT;
         let frame = |px: f32| {
             let at = sight.frame(px) - clip.start as f64;
             at.clamp(0., clip.frames as f64) as usize
@@ -194,15 +105,18 @@ impl Wave<'_> {
                 false => (top + tall / 2., tall / 2. - 2.),
             };
             p.hline(rect.x_range(), base, Stroke::new(1_f32, self.ink));
-            if how.power && !direct && !side.measure(clip.frames, sight) {
-                continue;
-            }
             let mut edges = [Vec::new(), Vec::new()];
             for px in rect.left() as i32..rect.right().ceil() as i32 {
                 let px = px as f32;
                 let from = frame(px).min(clip.frames as usize - 1);
                 let to = frame(px + 1.).max(from + 1);
-                let [lo, hi] = side.reach(from..to, clip.frames, how, direct);
+                let [lo, hi] = match how.power {
+                    true => {
+                        let power = side.power(from..to);
+                        [-power, power]
+                    }
+                    false => side.peak(from..to),
+                };
                 let source = clip.offset + from as u64;
                 let gain = clip.gain.abs()
                     * clip_view::line(&clip.props.line, source)
@@ -259,7 +173,7 @@ mod tests {
         let (doc, path) = (doc.clone(), window.studio.path.clone());
         let mut pool = MediaPool::default();
         doc.compile(&path, &mut pool)?;
-        window.studio.peaks = load(&doc, &path, &mut pool, &Vec::new())?;
+        window.studio.peaks = load(&doc, &path, &pool)?;
         Ok(window)
     }
     /// How far each point of the clip reaches down and up, and the outlines.
@@ -269,7 +183,11 @@ mod tests {
         let wide = (clip.frames as f64 * scale).min(2_000.) as f32;
         let whole = Rect::from_min_size(pos2(0., 0.), vec2(wide, 100.));
         let out = window.ctx.run(Default::default(), |ctx| {
-            let sight = Sight::new(ctx, clip.start as f64, 0., scale);
+            let sight = Sight {
+                start: clip.start as f64,
+                left: 0.,
+                scale,
+            };
             let wave = Wave {
                 clip,
                 sides: &studio.peaks[0][0],
@@ -373,37 +291,41 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn edits_keep_what_was_measured() -> Result<()> {
-        let mut window = Window::new()?;
-        window.studio.waves.power = true;
-        window.studio.zoom = 1.;
-        window.frame(vec![]);
-        let measured = |w: &Window, t: usize| w.studio.peaks[t][0][0].power.borrow().len();
-        let wide = drawn(&window, window.studio.waves, 1. / 200.);
-        assert!(!wide.0.is_empty() && measured(&window, 0) == BINS);
-        let kept = window.studio.peaks[0][0][0].clone();
-        window.studio.selection = Some((1, 0));
-        window.studio.cursor = 12_000;
-        window.studio.run(Action::Split)?;
-        assert_eq!(window.studio.peaks[1].len(), 2);
-        assert!(Rc::ptr_eq(&kept, &window.studio.peaks[0][0][0]));
+    fn an_impulse_far_out_stays_in_its_own_point() -> Result<()> {
+        let mut samples = vec![0; 600_000];
+        samples[1_100] = i16::MAX;
+        let window = window(&samples)?;
+        let mut how = Waves::default();
+        for power in [false, true] {
+            how.power = power;
+            let (bars, _) = drawn(&window, how, 1. / 256.);
+            let tall = bars.iter().enumerate().filter(|(_, [a, b])| b - a > 1.);
+            let tall = tall.map(|(n, [a, b])| (n, b - a)).collect::<Vec<_>>();
+            let height = if power { 96. / 16. } else { 48. };
+            assert!(tall.len() == 1 && tall[0].0 == 4, "{tall:?}");
+            assert!((tall[0].1 - height).abs() < 0.1, "{tall:?}");
+        }
         Ok(())
     }
     #[test]
-    fn measuring_stops_when_time_is_up_and_goes_on_later() -> Result<()> {
-        let window = Window::new()?;
-        let side = &window.studio.peaks[0][0][0];
-        let mut sight = Sight::new(&window.ctx, 0., 0., 1.);
-        sight.until = Instant::now();
-        assert!(!side.measure(48_000, &sight) && side.power.borrow().is_empty());
-        sight.until += Duration::from_secs(60);
-        assert!(side.measure(48_000, &sight) && side.power.borrow().len() == BINS);
+    fn an_edit_brings_the_waveforms_along() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.selection = Some((1, 0));
+        window.studio.cursor = 12_000;
+        window.studio.run(Action::Split)?;
+        let sides = window.studio.peaks[1].iter().map(Vec::len);
+        assert_eq!(sides.collect::<Vec<_>>(), [1, 1]);
+        window.frame(vec![]);
         Ok(())
     }
     #[test]
     fn long_clips_draw_the_right_sample() {
         // Half an hour into a session, a point is still one frame.
-        let sight = Sight::new(&Default::default(), 86_400_000., 100., 2.);
+        let sight = Sight {
+            start: 86_400_000.,
+            left: 100.,
+            scale: 2.,
+        };
         assert_eq!(sight.frame(101.), 86_400_000.5);
         assert_eq!(
             sight.frames(Rect::from_x_y_ranges(100.0..=104.0, 0.0..=1.0)),

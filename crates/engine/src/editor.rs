@@ -1,7 +1,6 @@
 use super::*;
 use std::{
     collections::{HashSet, VecDeque},
-    ops::Range,
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
@@ -139,42 +138,7 @@ struct Cached {
     /// The file has two channels of its own.
     wide: bool,
     audio: Arc<Vec<Frame>>,
-}
-/// One side of a clip as it was when it was loaded, for drawing it.
-pub struct Sound {
-    audio: Arc<Vec<Frame>>,
-    part: Range<usize>,
-    /// Without one, both channels count.
-    side: Option<usize>,
-    pub peaks: Arc<Vec<Frame>>,
-}
-impl Sound {
-    /// Values from one frame of the clip up to another.
-    fn values(&self, frames: Range<usize>) -> impl Iterator<Item = f32> + '_ {
-        let all = &self.audio[self.part.clone()];
-        let end = frames.end.min(all.len());
-        let part = &all[frames.start.min(end)..end];
-        part.iter()
-            .flat_map(|f| self.side.map_or(&f[..], |n| &f[n..=n]))
-            .copied()
-    }
-    pub fn peak(&self, frames: Range<usize>) -> Frame {
-        self.values(frames)
-            .fold([0.; 2], |[lo, hi], x| [lo.min(x), hi.max(x)])
-    }
-    /// The mean of the squares.
-    pub fn power(&self, frames: Range<usize>) -> f64 {
-        let (sum, count) = self.values(frames).fold((0., 0), |(sum, n), x| {
-            (sum + f64::from(x) * f64::from(x), n + 1)
-        });
-        sum / f64::from(count.max(1))
-    }
-    /// The same part of the same recording.
-    pub fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.audio, &other.audio)
-            && Arc::ptr_eq(&self.peaks, &other.peaks)
-            && (&self.part, self.side) == (&other.part, other.side)
-    }
+    summary: std::sync::OnceLock<Arc<sound::Summary>>,
 }
 #[derive(Default, Clone)]
 pub struct MediaPool {
@@ -184,7 +148,7 @@ impl MediaPool {
     /// Evict obsolete media before an import. Undoable edits keep their original
     /// cache entries so a later undo cannot silently substitute a replacement.
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
-        let unique = history.media(current).collect::<HashSet<_>>();
+        let unique = history.media(current).map(|f| f.0).collect::<HashSet<_>>();
         let mut keep = HashSet::new();
         for path in unique {
             // If an offline volume hides the canonical path, keep all snapshots.
@@ -255,6 +219,7 @@ impl MediaPool {
                     stamp,
                     wide,
                     audio: Arc::new(data),
+                    summary: Default::default(),
                 })
                 .audio
                 .clone())
@@ -274,6 +239,26 @@ impl MediaPool {
             return Err(format!("media changed since opening: {}", path.display()).into());
         }
         Ok(())
+    }
+    /// What to draw for every side of the clip, so a mono clip has one and
+    /// stereo two.
+    pub fn sounds(&self, path: &Path, hz: u32, clip: &Clip) -> Result<Vec<Sound>> {
+        let entry = |media: &Path| -> Result<&Cached> {
+            let key = (parent(path).join(media).canonicalize()?, hz);
+            Ok(self.files.get(&key).ok_or("unprepared media")?)
+        };
+        let of = |from: &Cached, side| {
+            let summary = || Arc::new(sound::Summary::new(&from.audio));
+            Sound::new(&from.audio, from.summary.get_or_init(summary), clip, side)
+        };
+        let left = entry(&clip.media)?;
+        match &clip.right {
+            Some(right) => Ok(vec![of(left, Some(0))?, of(entry(&right.media)?, Some(1))?]),
+            None if left.wide && clip.props.channel.is_none() => {
+                Ok(vec![of(left, Some(0))?, of(left, Some(1))?])
+            }
+            None => Ok(vec![of(left, clip.props.channel.map(usize::from))?]),
+        }
     }
     /// The visible document owns the tiles. Weak references allow every
     /// unchanged interval to be reused without retaining old waveform data.
@@ -305,37 +290,17 @@ impl MediaPool {
         clip: &Clip,
         bins: usize,
     ) -> Result<Vec<Arc<Vec<Frame>>>> {
-        let all = self.sounds(path, hz, clip, bins)?;
-        Ok(all.into_iter().map(|s| s.peaks).collect())
-    }
-    /// The recording and its peaks for every side of the clip.
-    pub fn sounds(&mut self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Sound>> {
         let key = (parent(path).join(&clip.media).canonicalize()?, hz);
         let wide = self.files.get(&key).ok_or("unprepared media")?.wide;
-        let sides = match &clip.right {
-            Some(right) => vec![(&clip.media, Some(0)), (&right.media, Some(1))],
-            None if wide && clip.props.channel.is_none() => {
-                vec![(&clip.media, Some(0)), (&clip.media, Some(1))]
-            }
-            None => vec![(&clip.media, clip.props.channel.map(usize::from))],
+        let right = match &clip.right {
+            Some(right) => &right.media,
+            None if wide && clip.props.channel.is_none() => &clip.media,
+            None => return Ok(vec![self.peak_tile(path, hz, clip, bins)?]),
         };
-        let mut out = Vec::new();
-        for (media, side) in sides {
-            let peaks = self.tile(path, hz, clip, media, bins, side)?;
-            let key = (parent(path).join(media).canonicalize()?, hz);
-            out.push(Sound {
-                audio: self
-                    .files
-                    .get(&key)
-                    .ok_or("unprepared media")?
-                    .audio
-                    .clone(),
-                part: clip.offset as usize..(clip.offset + clip.frames) as usize,
-                side,
-                peaks,
-            });
-        }
-        Ok(out)
+        Ok(vec![
+            self.tile(path, hz, clip, &clip.media, bins, Some(0))?,
+            self.tile(path, hz, clip, right, bins, Some(1))?,
+        ])
     }
     fn tile(
         &mut self,
@@ -552,29 +517,126 @@ impl Session {
         if &serde_json::from_slice::<Session>(&bytes)? != previous {
             return Err("project changed on disk, use Save As".into());
         }
-        let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), self)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
-            temp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        temp.as_file().sync_all()?;
-        let mut backup = tempfile::Builder::new()
-            .prefix("brotools-backup-")
-            .suffix(".json")
-            .tempfile_in(parent(path))?;
-        backup.write_all(&bytes)?;
-        backup.as_file().sync_all()?;
-        let (_, saved) = backup.keep()?;
-        if std::fs::read(path)? != bytes {
-            return Err("project changed during save".into());
-        }
-        temp.persist(path)?;
-        Ok(saved)
+        replace_file(path, &bytes, &serde_json::to_vec_pretty(self)?, ".json")
     }
+}
+
+/// Held while a file is replaced. Every window of this computer that saves to
+/// the same file waits for the same lock, which lies outside the user's folder.
+fn turn(path: &Path) -> Result<std::fs::File> {
+    let place = parent(path).canonicalize()?;
+    let place = place.join(path.file_name().ok_or("missing file name")?);
+    let name = assets::sha256(place.as_os_str().as_encoded_bytes());
+    let lock = std::env::temp_dir().join(format!("brotools-{name}.lock"));
+    let mut options = std::fs::OpenOptions::new();
+    let file = options.create(true).truncate(false).write(true).open(&lock);
+    // Another user of this computer may have made it.
+    let file = file.or_else(|_| std::fs::File::open(&lock))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Puts new contents in place of the known ones. The previous file becomes a
+/// backup next to it, which is returned.
+pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Result<PathBuf> {
+    if path.symlink_metadata()?.is_symlink() {
+        return Err("use Save As for symbolic links".into());
+    }
+    // Trading places with the file turns this one into the backup.
+    let mut temp = tempfile::Builder::new()
+        .prefix("brotools-backup-")
+        .suffix(suffix)
+        .tempfile_in(parent(path))?;
+    temp.write_all(next)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    temp.as_file().sync_all()?;
+    let temp = temp.into_temp_path();
+    let _turn = turn(path)?;
+    if std::fs::read(path)? != known {
+        return Err("the file changed on disk, use Save As".into());
+    }
+    match trade(&temp, path) {
+        Ok(()) => settle(temp, path, known, next),
+        // Not every system and disk can do that.
+        Err(_) => step_aside(temp, path, known, suffix),
+    }
+}
+/// Exchanges two files in one step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn trade(a: &Path, b: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn trade(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+const MEANWHILE: &str = "another program saved the file at the same time";
+/// `displaced` was the file until a moment ago. If that was not the known one,
+/// it goes back.
+fn settle(
+    displaced: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    next: &[u8],
+) -> Result<PathBuf> {
+    // From here on it is the only copy, so nothing may clean it up.
+    let displaced = displaced.keep()?;
+    let refused = match std::fs::read(&displaced) {
+        Ok(was) if was == known => return Ok(displaced),
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => format!("the previous version cannot be read ({e})"),
+    };
+    let place = displaced.display();
+    if let Err(e) = trade(&displaced, path) {
+        return Err(format!("{refused} and is now in {place} ({e})").into());
+    }
+    // Only our own version may go.
+    if !std::fs::read(&displaced).is_ok_and(|now| now == next) {
+        return Err(format!("{refused}, another version is in {place}").into());
+    }
+    std::fs::remove_file(&displaced)?;
+    Err(format!("{refused}, use Save As").into())
+}
+/// Moves the file out of the way, then puts the new one there. Nothing is ever
+/// overwritten, but for a moment there is no file.
+fn step_aside(
+    next: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    suffix: &str,
+) -> Result<PathBuf> {
+    let mut backup = tempfile::Builder::new();
+    let backup = backup.prefix("brotools-backup-").suffix(suffix);
+    let backup = backup.make_in(parent(path), |to| match to.symlink_metadata() {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(_) => std::fs::rename(path, to),
+    })?;
+    let backup = backup.into_temp_path().keep()?;
+    let refused = match std::fs::read(&backup) {
+        Ok(was) if was == known => match next.persist_noclobber(path) {
+            Ok(()) => return Ok(backup),
+            Err(e) => e.error.to_string(),
+        },
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => e.to_string(),
+    };
+    // Back to its place, unless there is a newer file by now.
+    let back = tempfile::TempPath::try_from_path(&backup)?.persist_noclobber(path);
+    Err(match back {
+        Ok(()) => format!("{refused}, use Save As"),
+        Err(e) => {
+            let place = e.path.keep()?;
+            format!("{refused}, the previous version is in {}", place.display())
+        }
+    }
+    .into())
 }
 
 /// One operation in the undo history.
@@ -613,15 +675,19 @@ pub struct History {
     revision: u64,
 }
 impl History {
-    fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
+    /// Every file the session or a step of its history plays.
+    pub fn media<'a>(
+        &'a self,
+        current: &'a Session,
+    ) -> impl Iterator<Item = (&'a Path, Option<&'a str>)> {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
-            .flat_map(|session| assets::sources(session).map(|f| f.0))
+            .flat_map(assets::sources)
     }
 
     /// Files the document or an undo step still refers to, present or not.
     pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
-        let paths = self.media(current).collect::<HashSet<_>>();
+        let paths = self.media(current).map(|f| f.0).collect::<HashSet<_>>();
         let whole = |path: &Path| {
             let source = parent(project).join(path);
             Some(
@@ -762,5 +828,68 @@ impl Track {
         ranges::shove(&mut clips, end, stop, |start| Some(start - length))?;
         self.clips = clips;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replacing {
+    use super::*;
+
+    fn files(dir: &Path) -> Vec<Vec<u8>> {
+        let all = std::fs::read_dir(dir).unwrap();
+        let mut all = all
+            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        all.sort();
+        all
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn something_unreadable_goes_back_to_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.ptx");
+        // Reading a folder fails for everyone.
+        std::fs::create_dir(&path).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        temp.write_all(b"next").unwrap();
+        let temp = temp.into_temp_path();
+        if trade(&temp, &path).is_err() {
+            return;
+        }
+        let error = settle(temp, &path, b"known", b"next").unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    /// Both ways, with another program saving after the last look at the file.
+    #[test]
+    fn a_version_saved_in_the_last_moment_survives() {
+        for traded in [true, false] {
+            for (there, kept) in [(&b"known"[..], true), (b"theirs", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("Song.ptx");
+                std::fs::write(&path, there).unwrap();
+                let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                temp.write_all(b"next").unwrap();
+                let temp = temp.into_temp_path();
+                let done = if traded {
+                    if trade(&temp, &path).is_err() {
+                        continue;
+                    }
+                    settle(temp, &path, b"known", b"next")
+                } else {
+                    step_aside(temp, &path, b"known", ".ptx")
+                };
+                assert_eq!(done.is_ok(), kept);
+                let now = std::fs::read(&path).unwrap();
+                if kept {
+                    assert_eq!(now, b"next");
+                    assert_eq!(std::fs::read(done.unwrap()).unwrap(), b"known");
+                } else {
+                    assert_eq!(now, b"theirs");
+                    assert_eq!(files(dir.path()), [b"theirs"]);
+                }
+            }
+        }
     }
 }

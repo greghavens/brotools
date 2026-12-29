@@ -24,7 +24,7 @@ Pick your interface, hit **Record** and capture the performance. Set a loop and 
 
 ## Bring your Pro Tools sessions
 
-Open a `.ptx` and get to work. Your tracks, edits, fades, stereo pairs, MIDI, tempo map and markers arrive in place, and your original session stays untouched. AAF, MIDI, AIFF and Broadcast WAV open too.
+Open a `.ptx` and get to work. Your tracks, edits, fades, stereo pairs, MIDI, tempo map and markers arrive in place. Save writes your edits back to the same `.ptx` and keeps the previous version. AAF, MIDI, AIFF and Broadcast WAV open too.
 
 ## Yours, for good
 
