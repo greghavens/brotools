@@ -502,15 +502,14 @@ impl Session {
 /// The same path for the same file, there or not, even if its folders are gone.
 /// A link at its very end is kept as it is.
 pub(super) fn whole(path: &Path) -> PathBuf {
+    let path = &std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let mut base = parent(path);
     let real = loop {
         if let Ok(real) = base.canonicalize() {
             break real;
         }
         match base.parent() {
-            Some(up) if up != Path::new("") => base = up,
-            // Nothing of a relative path is there.
-            Some(_) => break std::env::current_dir().unwrap_or_default(),
+            Some(up) => base = up,
             None => break base.to_owned(),
         }
     };
@@ -834,6 +833,20 @@ impl Track {
 #[cfg(test)]
 mod replacing {
     use super::*;
+
+    #[test]
+    fn a_relative_path_is_the_same_file_even_if_it_is_missing() {
+        let here = std::env::current_dir().unwrap();
+        let full = here.canonicalize().unwrap().join("No Folder/Sub/Mix.wav");
+        for path in [
+            "No Folder/Sub/Mix.wav",
+            "./No Folder/./Sub/Mix.wav",
+            "No Folder/Other/../Sub/Mix.wav",
+        ] {
+            assert_eq!(whole(Path::new(path)), full);
+            assert_eq!(whole(&here.join(path)), full);
+        }
+    }
 
     fn files(dir: &Path) -> Vec<Vec<u8>> {
         let all = std::fs::read_dir(dir).unwrap();
