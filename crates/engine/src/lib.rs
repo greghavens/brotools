@@ -7,7 +7,6 @@ mod assets;
 pub mod audiosuite;
 pub use assets::{file_sha256, sha256};
 mod automation;
-use automation::Turn;
 pub use automation::{Curves, GainPoint, PanPoint, Points};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
@@ -543,8 +542,8 @@ impl Session {
             rest: 0,
             fresh: false,
             seen: None,
-            over: None,
-            fresh_curves: false,
+            fades: vec![Default::default(); self.tracks.len()],
+            clock: 0,
             turns: 0,
             ahead: false,
             until: None,
@@ -784,20 +783,16 @@ pub struct Player {
     fresh: bool,
     /// The faders, if its owner tells when to read them.
     seen: Option<Box<Seen>>,
-    /// The curves it had before, while they fade.
-    over: Option<Curves>,
-    /// It has just got others, and their faders come with them.
-    fresh_curves: bool,
+    /// The curves it had before, for each strip.
+    fades: Vec<automation::Fade>,
+    /// Frames rendered while it played, for those.
+    clock: u64,
     /// How often the loop has come round.
     turns: u64,
     /// It runs into the loop from before it.
     ahead: bool,
     /// The end was moved here, away from that of the session.
     until: Option<u64>,
-}
-/// The curves that fade, for frames counted from `from` on.
-fn past(over: &Option<Curves>, from: usize) -> Option<(&Turn, usize)> {
-    Some((over.as_ref()?.own.as_deref()?, from))
 }
 /// All faders as they were at one moment, and as they are being read.
 struct Seen {
@@ -817,14 +812,16 @@ impl Player {
         self.seen = Some(Box::new(Seen { now, next }));
         // The first block starts right there.
         self.fresh = true;
-        self.expect_curves();
-        if let Some(keys) = &mut self.keys {
-            keys.expect_curves();
-        }
     }
-    fn expect_curves(&mut self) {
-        if let Some(graph) = self.graph.as_mut().filter(|g| g.processed) {
-            graph.expect_curves();
+    /// Makes room to change over to other curves, which `turn_over` needs. Call
+    /// on the control thread.
+    pub fn expect_curves(&mut self) -> Result<()> {
+        if let Some(keys) = &mut self.keys {
+            keys.expect_curves()?;
+        }
+        match self.graph.as_mut().filter(|g| g.processed) {
+            Some(graph) => graph.expect_curves(),
+            None => Ok(()),
         }
     }
     /// Reads all faders. Safe to call while the device plays.
@@ -837,77 +834,83 @@ impl Player {
     /// What was read last counts from the next block on. Without this, all
     /// stays as it was.
     pub fn accept(&mut self) {
+        self.accept_with(None);
+    }
+    /// The same, but strips that still wait for one of these curves also wait
+    /// for the faders that belong to it.
+    pub fn accept_with(&mut self, curves: Option<&Curves>) {
         if let Some(seen) = &mut self.seen {
+            let waits = |i: usize| curves.is_some_and(|c| c.own.waits.get(i) == Some(&true));
             let Seen { now, next } = &mut **seen;
-            std::mem::swap(now, next);
-        }
-    }
-    /// Whether other curves can take over now. Until they can, leave the faders
-    /// as they are too.
-    pub fn ready(&self) -> bool {
-        self.over.is_none() || !self.playing
-    }
-    /// Plays by these curves from the next block on, with the faders that were
-    /// accepted for it. Both change over within one fade. Returns what is done
-    /// with already. Safe to call while the device plays.
-    pub fn turn_over(&mut self, mut new: Curves) -> Option<Curves> {
-        if new
-            .own
-            .as_ref()
-            .is_none_or(|t| t.curves.len() != self.curves.len())
-        {
-            return Some(new);
-        }
-        let trims = self.monitor.as_deref();
-        let length = (self.rate / 200).max(1) as usize;
-        if let Some(turn) = &mut new.own {
-            if self.over.is_some() {
-                // What fades is older still, and nothing is heard meanwhile.
-                std::mem::swap(&mut self.curves, &mut turn.curves);
-            } else {
-                turn.length = length;
-                turn.take_over(&mut self.curves, trims);
-                if let Some(graph) = self.graph.as_mut().filter(|g| g.processed) {
-                    let gone = turn.was.iter().zip(&turn.curves).enumerate();
-                    for (i, _) in gone.filter(|(_, (w, c))| w.is_some() && c.is_empty()) {
-                        graph.fill(i);
-                    }
+            for (i, (now, next)) in now.iter_mut().zip(next).enumerate() {
+                if !waits(i) {
+                    *now = *next;
                 }
             }
         }
-        if self.over.is_some() {
-            if let (Some(keys), Some(turn)) = (&mut self.keys, &mut new.keys) {
-                std::mem::swap(keys.curves(), &mut turn.curves);
+    }
+    /// Has each strip play by its new curve from the next block on, with the
+    /// faders that were accepted for it. Both change over within one fade. A
+    /// strip that still fades from an older one takes it later, so call this
+    /// before every block until it returns true. Safe while the device plays.
+    pub fn turn_over(&mut self, new: &mut Curves) -> bool {
+        if new.own.curves.len() != self.curves.len() {
+            return true;
+        }
+        self.settle();
+        let mut all = true;
+        for i in 0..self.curves.len() {
+            if !new.own.waits[i] {
+                continue;
             }
-            return Some(new);
+            if !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]) {
+                if self.playing && self.fades[i].was.is_some() {
+                    all = false;
+                    continue;
+                }
+                self.change_curve(i, &mut new.own.curves[i]);
+                if let Some(keys) = &mut self.keys {
+                    // These come through no later than its own.
+                    keys.change_curve(i, &mut new.keys.curves[i]);
+                }
+            }
+            new.own.waits[i] = false;
         }
-        if let Some(keys) = &mut self.keys
-            && let Some(turn) = new.keys.take()
+        all
+    }
+    /// Leaves in `new` what is needed no more.
+    fn change_curve(&mut self, i: usize, new: &mut Points) {
+        let heard = self.playing || self.fed;
+        let fade = &mut self.fades[i];
+        std::mem::swap(&mut self.curves[i], new);
+        fade.fresh = true;
+        if fade.was.is_some() {
+            // What fades is older still, and nothing is heard meanwhile.
+            return;
+        }
+        std::mem::swap(&mut fade.curve, new);
+        let trims = self.monitor.as_ref().filter(|_| heard);
+        fade.was = trims.map(|t| [t[i][0].at(0), t[i][1].at(0)]);
+        fade.start = self.clock;
+        if fade.was.is_some()
+            && fade.curve.is_empty()
+            && let Some(graph) = self.graph.as_mut().filter(|g| g.processed)
         {
-            keys.turn_over(turn);
+            graph.fill(i);
         }
-        self.over = Some(new);
-        self.fresh_curves = true;
-        None
     }
-    /// The curves it had have faded.
-    fn turned(&self) -> bool {
-        let late = self.graph.as_ref().map_or(0, |g| g.latency);
-        let done = |t: &Turn| t.since >= (late + t.length) as u64;
-        let own = self.over.as_ref().and_then(|o| o.own.as_deref());
-        // The keys have less to wait for, and may not even be asked for.
-        own.is_none_or(done)
+    fn fade_length(&self) -> usize {
+        (self.rate / 200).max(1) as usize
     }
-    /// Curves that it needs no more. Free them on the control thread.
-    pub fn spent(&mut self) -> Option<Curves> {
-        if self.over.is_none() || !self.turned() {
-            return None;
+    /// Forgets the curves that have faded.
+    fn settle(&mut self) {
+        let length = self.fade_length();
+        for (i, fade) in self.fades.iter_mut().enumerate() {
+            let late = self.graph.as_ref().map_or(0, |g| g.late[i]);
+            if self.clock - fade.start >= (late + length) as u64 {
+                fade.was = None;
+            }
         }
-        let mut old = self.over.take()?;
-        if let Some(keys) = &mut self.keys {
-            old.keys = keys.spent();
-        }
-        Some(old)
     }
     /// How often the loop has come round since the player was made.
     pub fn turns(&self) -> u64 {
@@ -943,10 +946,8 @@ impl Player {
     fn silence(&mut self) {
         self.fed = false;
         self.drained = 0;
-        if let Some(turn) = self.over.as_mut().and_then(|o| o.own.as_mut()) {
-            // Nothing is left that could fade.
-            turn.since = u64::MAX / 2;
-        }
+        // Nothing is left that could fade.
+        self.fades.iter_mut().for_each(|f| f.was = None);
         if self.monitor.is_some() {
             self.since = 0;
         }
@@ -968,20 +969,18 @@ impl Player {
             return;
         }
         let fresh = std::mem::take(&mut self.fresh);
-        let turned = std::mem::take(&mut self.fresh_curves);
-        let over = self.over.as_ref().filter(|_| turned);
-        let over = over.and_then(|o| o.own.as_deref());
         if let Some(trims) = &mut self.monitor {
             for (i, trim) in trims.iter_mut().enumerate() {
                 let levels = match &self.seen {
                     Some(seen) => seen.now[i],
                     None => self.mixer.read(i),
                 };
+                let turned = std::mem::take(&mut self.fades[i].fresh);
                 if fresh {
                     *trim = levels.map(automation::Trim::fixed);
                     continue;
                 }
-                if over.is_some_and(|t| t.was.get(i).is_some_and(Option::is_some)) {
+                if turned {
                     // They fade together with their curve.
                     trim[0] = automation::Trim::fixed(levels[0]);
                     trim[1] = automation::Trim::fixed(levels[1]);
@@ -1154,11 +1153,14 @@ impl Player {
         if !aimed {
             self.aim();
         }
+        self.settle();
+        let length = self.fade_length();
+        let fading = |fades: &[automation::Fade]| fades.iter().any(|f| f.was.is_some());
         let mut ramping = self
             .monitor
             .as_ref()
             .is_some_and(|trims| trims.iter().flatten().any(automation::Trim::active));
-        ramping |= self.over.is_some();
+        ramping |= fading(&self.fades);
         let processed = self.processed();
         // Nothing may be copied that has to be noted.
         let plain = live.is_empty() && self.tap.is_none();
@@ -1217,7 +1219,12 @@ impl Player {
                             range.clone(),
                             advanced,
                             (&self.mixer, self.monitor.as_deref()),
-                            (&self.curves, past(&self.over, advanced)),
+                            automation::Moving {
+                                curves: &self.curves,
+                                fades: &self.fades,
+                                now: self.clock + advanced as u64,
+                                length,
+                            },
                             routing::Link::None,
                         );
                         advanced += tile.len();
@@ -1227,11 +1234,9 @@ impl Player {
                     offset = out.len();
                 }
             }
-            if let Some(turn) = self.over.as_mut().and_then(|o| o.own.as_mut()) {
-                turn.since += advanced as u64;
-            }
+            self.clock += advanced as u64;
             if ramping && let Some(trims) = &mut self.monitor {
-                ramping = self.over.is_some();
+                ramping = fading(&self.fades);
                 for trim in trims.iter_mut().flatten() {
                     trim.advance(advanced);
                     ramping |= trim.active();
@@ -1268,9 +1273,7 @@ impl Player {
             for trim in self.monitor.iter_mut().flatten().flatten() {
                 trim.advance(count as usize);
             }
-            if let Some(turn) = self.over.as_mut().and_then(|o| o.own.as_mut()) {
-                turn.since += count;
-            }
+            self.clock += count;
         }
         if self.drained >= total {
             self.pause();
@@ -1379,6 +1382,7 @@ impl Player {
             }
         }
         let entry = self.entry();
+        let length = self.fade_length();
         if let Some(graph) = &mut self.graph
             && !graph.direct_capture
         {
@@ -1387,7 +1391,12 @@ impl Player {
                 self.pos..next,
                 tile_offset,
                 (&self.mixer, self.monitor.as_deref()),
-                (&self.curves, past(&self.over, tile_offset)),
+                automation::Moving {
+                    curves: &self.curves,
+                    fades: &self.fades,
+                    now: self.clock + tile_offset as u64,
+                    length,
+                },
                 match (&mut self.tap, live.is_empty()) {
                     (Some(tap), _) => routing::Link::Tap(tap, from),
                     (None, true) => routing::Link::None,
