@@ -26,7 +26,7 @@ mod naming;
 pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 mod pan;
 mod phrases;
-pub use phrases::{Paste, Phrase};
+pub use phrases::{Close, Paste, Phrase};
 pub mod plugins;
 mod ranges;
 pub use pan::Pan;

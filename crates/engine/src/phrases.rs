@@ -122,6 +122,17 @@ pub enum Paste {
     Merge,
 }
 
+/// Whether what follows a cleared range moves up to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    Leave,
+    /// By the ticks in the range.
+    Gap,
+    /// As far as audio moves, to the nearest tick. Refused if a change of
+    /// tempo would part them.
+    WithAudio,
+}
+
 /// The channel and kind of an event, with the number of a controller or key.
 fn kind(e: &Event) -> (u8, Option<u8>) {
     let numbered = matches!(e.status >> 4, 0xa | 0xb);
@@ -141,6 +152,8 @@ impl Moves {
 }
 
 const FAR: &str = "the notes go past the end of time";
+const APART: &str = "the tempo changes later on, so notes and audio would no longer play together. \
+                     Edit them one after the other, or in another edit mode.";
 /// Notes and controllers one edit may make, and the bytes they may hold.
 const MOST: u64 = 1_000_000;
 const BYTES: u64 = 1 << 26;
@@ -267,6 +280,10 @@ impl Sheet {
         self.events.retain(|(e, n)| {
             n.is_some() || !Self::plays(e) || !range.contains(&e.tick) || !meant(e)
         });
+    }
+    /// Whether an event goes along when everything from this tick on moves.
+    fn moves(&self, (e, n): &Part, from: u64) -> bool {
+        Self::plays(e) && n.map_or(e.tick, |n| self.notes[n].start) >= from
     }
     /// Give what plays other places, in the same order. Notes that began ahead
     /// of this tick stay where they are, with their ends.
@@ -429,6 +446,37 @@ impl Session {
         }
         Ok(all)
     }
+    /// Whether a range lasts a whole tick or longer, and so can hold notes.
+    pub fn holds_ticks(&self, range: &Range<u64>) -> Result<bool> {
+        let score = Score::compile(self)?;
+        // The tick that a frame is in, how far in, and how long that tick is.
+        let place = |frame: u64| {
+            let next = first_tick(&score, frame.checked_add(1).ok_or(FAR)?)?;
+            let tick = next
+                .checked_sub(1)
+                .ok_or("a frame ahead of the first tick")?;
+            let at = score.frame_at_tick(tick)?;
+            let long = score.frame_at_tick(next)? - at;
+            Ok::<_, Box<dyn std::error::Error>>((tick, u128::from(frame - at), u128::from(long)))
+        };
+        let (from, to) = (place(range.start)?, place(range.end)?);
+        Ok(match to.0.saturating_sub(from.0) {
+            0 => false,
+            1 => to.1 * from.2 >= from.1 * to.2,
+            _ => true,
+        })
+    }
+    /// The range that one copy takes up here. It is as long as the one it came
+    /// from, unless the tempo differs.
+    pub fn phrase_range(&self, at: u64, new: &Phrase) -> Result<Range<u64>> {
+        let score = Score::compile(self)?;
+        let stop = first_tick(&score, at)?.checked_add(new.ticks).ok_or(FAR)?;
+        let end = at.checked_add(new.frames).ok_or(FAR)?;
+        Ok(match first_tick(&score, end)? == stop {
+            true => at..end,
+            false => at..score.frame_at_tick(stop)?,
+        })
+    }
     /// The controllers in this range, without notes. Volume and pan stand for
     /// the controllers of that name.
     pub fn copy_controllers(&self, track: usize, range: Range<u64>, what: Moves) -> Result<Phrase> {
@@ -514,7 +562,39 @@ impl Session {
         how: Paste,
     ) -> Result<bool> {
         let ticks = ticks(&Score::compile(self)?, &range)?;
-        self.put(track, ticks, new, how)
+        self.put(track, ticks, new, how, None)
+    }
+    /// The same for a single copy, however long the range is. Rounding to ticks
+    /// can put a start just past the end, but costs no note.
+    pub fn paste_once(
+        &mut self,
+        track: usize,
+        range: Range<u64>,
+        new: &Phrase,
+        how: Paste,
+    ) -> Result<bool> {
+        let score = Score::compile(self)?;
+        let ticks = ticks(&score, &range)?;
+        let late = score.frame_at_tick(ticks.start)? - range.start;
+        let mut begins = vec![None; new.notes.len()];
+        let mut fits = Vec::new();
+        for ((e, note), spot) in new.events.iter().zip(&new.spots) {
+            // A note goes by its start, whose event comes first.
+            let own = note.and_then(|n| begins[n]);
+            let fit = match own {
+                Some(fit) => fit,
+                None => {
+                    let tick = ticks.start.checked_add(e.tick).ok_or(FAR)?;
+                    let at = score.frame_at_tick(tick)? - range.start;
+                    tick < ticks.end || at <= spot + late + 1
+                }
+            };
+            if let Some(n) = note {
+                begins[*n] = Some(fit);
+            }
+            fits.push(fit);
+        }
+        self.put(track, ticks, new, how, Some(&fits))
     }
     /// The same for one copy that begins here.
     pub fn paste_phrase(
@@ -526,15 +606,26 @@ impl Session {
     ) -> Result<bool> {
         let from = first_tick(&Score::compile(self)?, at)?;
         let to = from.checked_add(new.ticks).ok_or(FAR)?;
-        self.put(track, from..to, new, how)
+        self.put(track, from..to, new, how, None)
     }
-    fn put(&mut self, track: usize, ticks: Range<u64>, new: &Phrase, how: Paste) -> Result<bool> {
+    fn put(
+        &mut self,
+        track: usize,
+        ticks: Range<u64>,
+        new: &Phrase,
+        how: Paste,
+        once: Option<&[bool]>,
+    ) -> Result<bool> {
         self.plays_notes(track)?;
         self.sheets(&BTreeSet::from([track]), |ppq, sheet| {
             if ppq != new.ppq {
                 return Err("the copied notes have another resolution".into());
             }
-            let times = new.copies(ticks.end - ticks.start, new.ticks)?;
+            let length = ticks.end - ticks.start;
+            let times = match once {
+                Some(_) => 1,
+                None => new.copies(length, new.ticks)?,
+            };
             if how == Paste::Replace {
                 sheet.clear(&ticks);
             }
@@ -544,12 +635,14 @@ impl Session {
                 let mut ids = BTreeMap::new();
                 // Whether the events at a tick are those it was copied from.
                 let mut same = (None, false);
-                for ((e, note), behind) in new.events.iter().zip(&new.behind) {
+                for (i, ((e, note), behind)) in new.events.iter().zip(&new.behind).enumerate() {
                     let begins = note.map_or(e.tick, |n| new.notes[n].start);
-                    if begins >= ticks.end - at {
+                    let fits = once.map_or(begins < ticks.end - at, |fits| fits[i]);
+                    if !fits {
                         continue;
                     }
                     let mut id = None;
+                    let tick = e.tick.checked_add(at).ok_or(FAR)?;
                     if let Some(note) = *note {
                         if let std::collections::btree_map::Entry::Vacant(e) = ids.entry(note) {
                             let own = &new.notes[note];
@@ -562,9 +655,9 @@ impl Session {
                         }
                         id = Some(ids[&note]);
                     }
-                    let tick = e.tick.checked_add(at).ok_or(FAR)?;
-                    if same.0 != Some(tick) {
-                        same = (Some(tick), sheet.holds(tick, new.around.get(&e.tick)));
+                    if same.0 != Some((tick, e.tick)) {
+                        let around = new.around.get(&e.tick);
+                        same = (Some((tick, e.tick)), sheet.holds(tick, around));
                     }
                     let behind = same.1.then_some(*behind);
                     events.push(((Event { tick, ..e.clone() }, id), behind));
@@ -574,24 +667,45 @@ impl Session {
             Ok(())
         })
     }
-    /// Remove the notes that start in this range and its controllers. With
-    /// `close` everything later moves up.
+    /// Remove the notes that start in this range and its controllers.
     pub fn clear_notes(
         &mut self,
         tracks: &BTreeSet<usize>,
         range: Range<u64>,
-        close: bool,
+        close: Close,
     ) -> Result<bool> {
-        let ticks = ticks(&Score::compile(self)?, &range)?;
+        let score = Score::compile(self)?;
+        let ticks = ticks(&score, &range)?;
+        let end = score.frame_at_tick(ticks.end)?;
+        let to = match close {
+            Close::WithAudio => score.tick_at_frame(end - (range.end - range.start))?,
+            _ => ticks.start,
+        };
+        let gap = ticks.end - to;
         self.sheets(tracks, |_, sheet| {
             sheet.clear(&ticks);
-            if close {
-                sheet.shift(ticks.start, |t| match t < ticks.end {
-                    true => Some(t.min(ticks.start)),
-                    false => Some(t - (ticks.end - ticks.start)),
-                })?;
+            if close == Close::Leave {
+                return Ok(());
             }
-            Ok(())
+            if close == Close::WithAudio {
+                for (e, _) in sheet.events.iter().filter(|x| sheet.moves(x, ticks.end)) {
+                    let wanted = score.frame_at_tick(e.tick)? - (range.end - range.start);
+                    let off = |tick| {
+                        Ok::<_, Box<dyn std::error::Error>>(
+                            score.frame_at_tick(tick)?.abs_diff(wanted),
+                        )
+                    };
+                    // No tick may be closer to the audio, but for places that
+                    // are rounded to frames before and after.
+                    if off(e.tick - gap)? > off(score.tick_at_frame(wanted)?)? + 2 {
+                        return Err(APART.into());
+                    }
+                }
+            }
+            sheet.shift(ticks.start, |t| match t < ticks.end {
+                true => Some(t.min(to)),
+                false => Some(t - gap),
+            })
         })
     }
     /// Move the notes that start from this range on by its length.
@@ -604,13 +718,14 @@ impl Session {
             })
         })
     }
-    /// Cut the notes that sound across any of these places in two.
+    /// Cut the notes that sound across any of these places in two, at the
+    /// first tick from there on, where a range begins too.
     pub fn separate_notes(&mut self, tracks: &BTreeSet<usize>, at: &[u64]) -> Result<bool> {
         if at.is_empty() {
             return Err("choose where to separate first".into());
         }
         let score = Score::compile(self)?;
-        let all = at.iter().map(|&at| score.tick_at_frame(at));
+        let all = at.iter().map(|&at| first_tick(&score, at));
         let all = all.collect::<Result<BTreeSet<_>>>()?;
         self.sheets(tracks, |_, sheet| sheet.cut(&all))
     }
