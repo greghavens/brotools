@@ -246,15 +246,16 @@ impl Live {
             low
         };
         let shown = until(rect.left()).saturating_sub(1)..until(rect.right());
+        let level = |n: usize, side: usize| own.loud[n][side];
         for side in 0..sides {
             let mid = rect.top() + (side as f32 + 0.5) * tall;
             let mut from = shown.start;
             while from < shown.end {
                 let left = place(from);
-                let mut loud = own.loud[from][side];
+                let mut loud = level(from, side);
                 from += 1;
                 while from < shown.end && place(from) < left + 1. {
-                    loud = loud.max(own.loud[from][side]);
+                    loud = loud.max(level(from, side));
                     from += 1;
                 }
                 let column =
