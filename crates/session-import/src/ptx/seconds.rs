@@ -16,9 +16,12 @@ const AGAIN: usize = 86;
 pub(super) enum Control {
     Volume,
     Mute,
-    Pan,
+    Left,
+    Right,
 }
-pub(super) type Key = (Id, Control);
+/// The strip and its control. Damaged files can have strips with one identifier, so the
+/// number of those ahead of it belongs to it. Such strips never change places.
+pub(super) type Key = (Id, usize, Control);
 /// A control that looks like the earlier version left it. Two are the same if they are
 /// the same control, whatever its track is called by then.
 #[derive(Clone, Debug)]
@@ -106,7 +109,11 @@ fn find(raw: &[u8]) -> Vec<Second> {
         };
         let below = order::below_master(raw, &doc);
         let mut out = vec![];
+        let mut same = HashMap::<Id, usize>::new();
         for (n, (strip, block)) in mixer.strips.iter().zip(&tree.children).enumerate() {
+            let before = same.entry(strip.id).or_default();
+            let place = *before;
+            *before += 1;
             let Some(feed) = &strip.main else { continue };
             let body = match strip.kind {
                 Kind::Instrument => block,
@@ -119,7 +126,7 @@ fn find(raw: &[u8]) -> Vec<Second> {
                 }
                 out.push(Second {
                     name: format!("{}: {what}", strip.name),
-                    key: (strip.id, control),
+                    key: (strip.id, place, control),
                     fix,
                 });
             }
@@ -150,17 +157,18 @@ fn olds(c: &Container, values: &Block, feed: &Feed) -> Result<Vec<Old>> {
         true => None,
         false => old(1, &feed.volumes)?,
     };
-    let mut pans = vec![];
-    for (at, side, lane) in [(13, feed.left, &feed.lefts), (41, feed.right, &feed.rights)] {
-        if side.is_some() {
-            pans.extend(old(at, lane)?);
-        }
-    }
-    let mute = old(5, &feed.mutes)?;
+    let pan = |at, there: bool, lane| match there {
+        true => old(at, lane),
+        false => Ok(None),
+    };
+    let (left, right) = (feed.left.is_some(), feed.right.is_some());
+    let side = if right { "left pan" } else { "pan" };
     let all = [
-        (Control::Volume, "volume", Vec::from_iter(volume)),
-        (Control::Mute, "mute", Vec::from_iter(mute)),
-        (Control::Pan, "pan", pans),
+        (Control::Volume, "volume", volume),
+        (Control::Mute, "mute", old(5, &feed.mutes)?),
+        (Control::Left, side, pan(13, left, &feed.lefts)?),
+        (Control::Right, "right pan", pan(41, right, &feed.rights)?),
     ];
+    let all = all.map(|(control, what, fix)| (control, what, Vec::from_iter(fix)));
     Ok(all.into_iter().filter(|o| !o.2.is_empty()).collect())
 }
