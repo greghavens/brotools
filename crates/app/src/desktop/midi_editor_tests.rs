@@ -1519,3 +1519,23 @@ fn a_quick_quantize_key_in_the_window_keeps_its_modifiers() {
         assert_eq!(quick(Modifiers::ALT), (false, true));
     }
 }
+#[test]
+fn a_zoom_click_on_a_track_leaves_the_last_choice_alone() {
+    let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 7_200, 480)]);
+    edit_window(&mut rig, vec![]);
+    let mut span = tools::Span::new(0, 0);
+    span.extend(0, 2_000);
+    rig.studio.span = Some(span);
+    rig.studio.picked();
+    rig.click(rig.at(1100, 62));
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    // The app notes this in the frame of the click.
+    rig.studio.note_turn(&mut rig.ed);
+    rig.studio.tool = tools::Tool::Zoom;
+    let zoom = rig.studio.zoom;
+    draw(&mut rig, (3_000., 3_000.), Modifiers::NONE);
+    assert!(rig.studio.zoom > zoom);
+    operate(&mut rig, quantize(4));
+    let starts: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
+    assert_eq!(starts, [10, 960, 7_200], "{}", rig.studio.status);
+}
