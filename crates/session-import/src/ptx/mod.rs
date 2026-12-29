@@ -1090,16 +1090,16 @@ pub(super) fn save(
     };
     if let Some(last) = last {
         let held = save::fall_back(now, last, &lost);
-        let lost_order = lost.contains(&save::Lost::from("Track order"));
+        let order = save::Lost::from("Track order");
         // An order that cannot be written must not undo the one before it. With
         // the tracks that stay, that can show only now.
-        let round = match lost_order {
+        let round = match lost.contains(&order) {
             true => None,
             false => Some(write(&held, &Order::after(now, last))?),
         };
         let round = round.filter(|(_, _, _, stuck)| !stuck);
-        let again;
-        (bytes, parted, again, _) = match round {
+        let (again, stuck);
+        (bytes, parted, again, stuck) = match round {
             Some(round) => round,
             None => write(&held, &Order::of(last))?,
         };
@@ -1111,6 +1111,11 @@ pub(super) fn save(
         unnamed(&mut refused, &parted);
         lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
         undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
+        // Not even the last order can be written any more. The tracks that are
+        // left need not show that.
+        if stuck && undone.contains(&order) && !lost.contains(&order) {
+            lost.push(order);
+        }
     }
     let mut reopened = parted.clone();
     reopened.join_sides();
