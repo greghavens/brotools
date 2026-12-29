@@ -1,6 +1,9 @@
 //! AIFF and AIFF-C, given to readers as the WAV that would hold the same audio.
 use super::Result;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::{
+    io::{Cursor, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
 /// What the COMM chunk of an AIFF or AIFF-C file tells.
 pub struct AiffFormat {
@@ -99,14 +102,15 @@ pub fn begins(head: &[u8; 12]) -> bool {
     &head[..4] == b"FORM" && matches!(&head[8..], b"AIFF" | b"AIFC")
 }
 
-/// How the name of a copy of this file ends: what it holds counts, and not
-/// what it is called.
-pub fn ending(path: &std::path::Path) -> Result<&'static str> {
+/// Give a finished copy, named from the root, the ending of what it holds.
+pub fn name_copy(root: &Path, copy: &Path) -> Result<PathBuf> {
     let mut head = Vec::new();
-    let file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(root.join(copy))?;
     file.take(12).read_to_end(&mut head)?;
     let aiff = head.try_into().is_ok_and(|h| begins(&h));
-    Ok(if aiff { "aif" } else { "wav" })
+    let named = copy.with_extension(if aiff { "aif" } else { "wav" });
+    std::fs::rename(root.join(copy), root.join(&named))?;
+    Ok(named)
 }
 
 /// Read as a WAV, byte by byte the same audio.
