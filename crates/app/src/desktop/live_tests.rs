@@ -857,6 +857,13 @@ fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
     lane.name = "Old take".into();
     lane.mute = true;
     lane.inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    let at = |left| Pan {
+        left,
+        right: None,
+        center: 0.,
+    };
+    (lane.pan, lane.balance) = (Some(at(0.)), 0.);
+    let moved = at(-0.5);
     let take = |lane| {
         let (group, side) = (1, 0);
         Some(brotools_engine::Take { group, lane, side })
@@ -866,9 +873,15 @@ fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
     desk.arm(&[2]);
     desk.record()?;
     desk.step(10);
+    // Moved first, in the same gesture. That can stay.
     let mut next = desk.studio.doc.as_ref().unwrap().tracks[4].clone();
+    next.pan = Some(moved);
+    desk.studio
+        .answer(4, tracks::Ask::Mix(Box::new(next.clone())));
     next.mute = false;
     desk.studio.answer(4, tracks::Ask::Mix(Box::new(next)));
+    let pan = |desk: &Desk| desk.studio.doc.as_ref().unwrap().tracks[4].pan;
+    assert_eq!(pan(&desk), Some(moved));
     let muted = |desk: &Desk| {
         let doc = desk.studio.doc.as_ref().unwrap();
         doc.tracks.iter().map(|t| t.mute).collect::<Vec<_>>()
