@@ -150,8 +150,8 @@ impl Studio {
         // A slash goes on to the other one, and so does what follows it.
         let slash = |e: &egui::Event| matches!(e, egui::Event::Text(t) if t == "/");
         let typing = |e: &egui::Event| {
-            use egui::Event::{Key, Paste, Text};
-            matches!(e, Key { .. } | Paste(_) | Text(_))
+            use egui::Event::{Copy, Cut, Key, Paste, Text};
+            matches!(e, Copy | Cut | Key { .. } | Paste(_) | Text(_))
         };
         let mut next = None;
         // In its first frame the field could not tell that a key ended it.
