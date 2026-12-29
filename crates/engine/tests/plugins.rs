@@ -1353,3 +1353,31 @@ fn a_closed_live_strip_lets_nothing_out() -> Result<()> {
     assert!(live.iter().all(|x| *x == [0.; 2]));
     Ok(())
 }
+#[test]
+fn a_live_key_is_heard_once_and_in_time() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Bursts, so that the time of the key matters.
+    let voice = sine(300., 0.7).enumerate();
+    let voice = voice.map(|(n, x)| if n / 6000 % 2 == 0 { x } else { 0. });
+    let voice = voice.collect::<Vec<_>>();
+    let live = voice.iter().map(|x| [*x; 2]).collect::<Vec<_>>();
+    let files = vec![("Voice", voice), ("Band", sine(90., 0.5).collect())];
+    let (project, mut doc) = session(dir.path(), files)?;
+    doc.tracks[0].routing.output = Some("Group".into());
+    doc.tracks
+        .push(brotools_engine::Track::auxiliary("Group".into()));
+    for key in ["Voice", "Group"] {
+        let mut insert = Insert::new("comp");
+        insert.key = Some(key.into());
+        doc.tracks[1].inserts = vec![insert];
+        let mut player = doc.metered(&project, &mut Default::default())?;
+        player.enable_monitoring();
+        player.play();
+        let mut wanted = vec![[0.; 2]; live.len()];
+        player.render(&mut wanted);
+        let mix = live_mix(&project, &doc, &live, |_| true)?;
+        let off = furthest(&mix[12000..], &wanted[12000..]);
+        assert!(off < 2e-3, "{key}: {off}");
+    }
+    Ok(())
+}
