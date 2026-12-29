@@ -33,18 +33,17 @@ pub(super) struct Editors {
     pub pending: Option<Action>,
     /// How many notes were sounded.
     pub heard: usize,
-    /// The window that notes were chosen in last, and what was chosen in the
-    /// Edit window then.
+    /// How often the user chose tracks, clips or time in the Edit window.
+    pub picks: u64,
+    /// The window that notes were chosen in last, and how often anything had
+    /// been chosen in the Edit window then.
     recent: Option<(u64, Elsewhere)>,
     /// Where the notes are that an operation changed.
     pub changed: std::cell::RefCell<Option<BTreeSet<roll::Id>>>,
 }
-/// What is chosen in the Edit window: time on tracks, a clip, or notes.
-type Elsewhere = (
-    Option<((usize, usize), Range<u64>)>,
-    Option<(usize, usize)>,
-    u64,
-);
+/// How often the user chose something in the Edit window: anything but notes,
+/// and notes. The program selects a lot by itself, which counts for nothing.
+type Elsewhere = (u64, u64);
 /// Where the notes of an operation were chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
@@ -263,24 +262,12 @@ impl Studio {
         self.editors.open.push(Editor::new(id, track));
     }
     fn elsewhere(&self) -> Elsewhere {
-        let span = self.span.as_ref();
-        let span = span.map(|s| (s.tracks().into_inner(), s.range()));
-        (span, self.selection, self.editors.edit.turn)
+        (self.editors.picks, self.editors.edit.turn)
     }
-    /// The window that notes were chosen in after anything else.
-    pub(super) fn last_window(&self) -> Option<u64> {
-        let (id, then) = self.editors.recent.as_ref()?;
-        (*then == self.elsewhere()).then_some(*id)
-    }
-    /// Let the program select something by itself. If notes in a window were
-    /// the last choice of the user, they still are.
-    pub(super) fn aside<T>(&mut self, act: impl FnOnce(&mut Self) -> T) -> T {
-        let last = self.last_window();
-        let out = act(self);
-        if let Some(id) = last {
-            self.editors.recent = Some((id, self.elsewhere()));
-        }
-        out
+    /// The user chose tracks, clips or time in the Edit window, the same ones
+    /// again included.
+    pub(super) fn picked(&mut self) {
+        self.editors.picks += 1;
     }
     /// Remember the window that notes were chosen in last.
     pub(super) fn note_turn(&mut self, ed: &mut Editor) {
