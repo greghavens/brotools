@@ -48,6 +48,7 @@ marks![
     "play",
     "play-loop",
     "playlists-follow-edit",
+    "plugin-target",
     "record",
     "record-destructive",
     "record-enable",

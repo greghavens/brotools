@@ -136,23 +136,49 @@ fn taken(file: &mut (impl Read + Seek)) -> Result<bool> {
     Ok(room && whole && format.is_some_and(|f| head[FMT..] == f))
 }
 
-/// EBU Tech 3285 bext TimeReference, as a source frame count since midnight.
-fn time_reference(path: &Path) -> Result<u64> {
+/// What a broadcast WAV says about itself (EBU Tech 3285).
+pub struct Broadcast {
+    /// The program that made it. None if it is not plain text.
+    pub originator: Option<String>,
+    /// Source frames since midnight.
+    pub time_reference: u64,
+    /// SMPTE 330M material number. All zero if there is none.
+    pub umid: [u8; 64],
+}
+/// None for a WAV file without this chunk.
+pub fn broadcast(path: &Path) -> Result<Option<Broadcast>> {
     let mut file = File::open(path)?;
     let mut chunks = Chunks::new(&mut file)?;
-    let mut reference = None;
+    let mut found = None;
     while let Some((tag, len)) = chunks.next(&mut file)? {
         if &tag == b"bext" {
-            if reference.is_some() || len < 602 {
+            if found.is_some() || len < 602 {
                 return Err("duplicate or incomplete bext".into());
             }
-            file.seek(SeekFrom::Current(338))?;
-            let mut raw = [0; 8];
+            let mut raw = [0; 412];
             file.read_exact(&mut raw)?;
-            reference = Some(u64::from_le_bytes(raw));
+            let name = &raw[256..288];
+            let used = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+            // Files of the first version have no material number.
+            let numbered = u16::from_le_bytes(raw[346..348].try_into()?) > 0;
+            found = Some(Broadcast {
+                originator: match std::str::from_utf8(&name[..used]) {
+                    Ok(name) if name.is_ascii() => Some(name.into()),
+                    _ => None,
+                },
+                time_reference: u64::from_le_bytes(raw[338..346].try_into()?),
+                umid: match numbered {
+                    true => raw[348..].try_into()?,
+                    false => [0; 64],
+                },
+            });
         }
     }
-    reference.ok_or_else(|| "missing BWF time reference".into())
+    Ok(found)
+}
+fn time_reference(path: &Path) -> Result<u64> {
+    let found = broadcast(path)?.ok_or("missing BWF time reference")?;
+    Ok(found.time_reference)
 }
 
 /// Bytes of a chunk that holds nothing but a time reference.

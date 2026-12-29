@@ -88,6 +88,14 @@ impl Node {
         self.head(start)?[count..].copy_from_slice(&total.to_le_bytes());
         Ok(())
     }
+    /// Bytes it takes in the document.
+    pub fn size(&self) -> usize {
+        let part = |p: &Part| match p {
+            Part::Bytes(bytes) => bytes.len(),
+            Part::Node(node) => node.size(),
+        };
+        9 + self.parts.iter().map(part).sum::<usize>()
+    }
     fn read(data: &[u8], block: &Block) -> Self {
         let version = block.body.start - 8;
         let mut at = block.body.start;
@@ -128,8 +136,11 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Document {
     head: Vec<u8>,
+    /// Bytes it may take.
+    pub most: usize,
     pub tables: Vec<Node>,
 }
 impl Document {
@@ -138,6 +149,7 @@ impl Document {
         let read = |b| Node::read(c.data(), b);
         Ok(Self {
             head: raw[..super::container::HEADER].to_vec(),
+            most: super::container::MAX_BYTES as usize,
             tables: c.blocks.iter().map(read).collect(),
         })
     }
@@ -145,13 +157,19 @@ impl Document {
         let table = self.tables.iter_mut().find(|t| t.kind == kind);
         table.ok_or_else(|| format!("the session has no block {kind:#x}").into())
     }
+    /// Bytes that can be added before the document gets too large to open. None
+    /// if it is already.
+    pub fn room(&self) -> Option<usize> {
+        let used = self.tables.iter().map(Node::size).sum::<usize>() + self.head.len();
+        self.most.checked_sub(used)
+    }
     pub fn write(&self) -> Result<Vec<u8>> {
         let mut out = self.head.clone();
+        if self.room().is_none() {
+            return Err("the session document gets too large".into());
+        }
         for table in &self.tables {
             table.write(&mut out)?;
-        }
-        if out.len() as u64 > super::container::MAX_BYTES {
-            return Err("session document exceeds 512 MiB".into());
         }
         // The mask undoes itself. The first page has none, so the header stays.
         Ok(super::container::unmask(&out))

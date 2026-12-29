@@ -706,3 +706,100 @@ fn shifted_controllers_never_change_places() -> Result<()> {
     assert!(tried > 1_000, "{tried}");
     Ok(())
 }
+/// A tempo by the length of its ticks.
+fn pace(tick: u64, frames: u32) -> Event {
+    mark(tick, 0x51, &(frames * 10_000).to_be_bytes()[1..])
+}
+#[test]
+fn gaps_never_close_past_a_tick_that_fits_the_audio_better() -> Result<()> {
+    let more = [pace(480, 24), pace(481, 76), pace(482, 24), pace(483, 76)];
+    let mut doc = session(vec![track(&[(482, 2, 60)], &more)])?;
+    let before = doc.clone();
+    // Two ticks are the nearest at the end of the gap, and one at the note.
+    let made = doc.clear_notes(&one(0), 23_924..24_000, Close::WithAudio);
+    assert!(made.unwrap_err().to_string().contains("tempo"));
+    assert_eq!(doc, before);
+    Ok(())
+}
+#[test]
+fn gaps_close_at_any_steady_tempo() -> Result<()> {
+    for seed in 0..3_000 {
+        let mut dice = Dice(seed);
+        let rate = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000][dice.roll(6) as usize];
+        let tempo = 200_000 + dice.roll(1_500_000) as u32;
+        let tempo = mark(0, 0x51, &tempo.to_be_bytes()[1..]);
+        let tune = [3_000, 3_700, 9_001].map(|t| (t + dice.roll(600), 1 + dice.roll(50), 60));
+        let mut doc = session(vec![track(&tune, &[tempo])])?;
+        doc.sample_rate = rate;
+        let score = Score::compile(&doc)?;
+        let start = dice.roll(score.frame_at_tick(1_000)?);
+        let gap = start..start + 1_000 + dice.roll(score.frame_at_tick(1_500)?);
+        let old = notes(&doc, 0);
+        doc.clear_notes(&one(0), gap.clone(), Close::WithAudio)?;
+        for (new, old) in notes(&doc, 0).iter().zip(&old) {
+            let wanted = score.frame_at_tick(old.0)? - (gap.end - gap.start);
+            let near = score.frame_at_tick(score.tick_at_frame(wanted)?)?;
+            let off = score.frame_at_tick(new.0)?.abs_diff(wanted);
+            assert!(off <= near.abs_diff(wanted) + 2, "{seed}: {off}");
+            assert_eq!(new.1, old.1);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn notes_make_room_at_any_steady_tempo() -> Result<()> {
+    for seed in 0..3_000 {
+        let mut dice = Dice(seed);
+        let rate = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000][dice.roll(6) as usize];
+        let tempo = 200_000 + dice.roll(1_500_000) as u32;
+        let tempo = mark(0, 0x51, &tempo.to_be_bytes()[1..]);
+        let tune = [3_000, 3_700, 9_001].map(|t| (t + dice.roll(600), 1 + dice.roll(50), 60));
+        let mut doc = session(vec![track(&tune, &[tempo])])?;
+        doc.sample_rate = rate;
+        let score = Score::compile(&doc)?;
+        let start = dice.roll(score.frame_at_tick(1_000)?);
+        // Nothing or a selection gives way, to more or less than it held.
+        let old = start..start + dice.roll(2) * dice.roll(score.frame_at_tick(1_500)?);
+        let length = dice.roll(300_000);
+        let before = notes(&doc, 0);
+        doc.slide_notes(&one(0), old.clone(), length, Close::WithAudio)?;
+        for (new, was) in notes(&doc, 0).iter().zip(&before) {
+            let wanted = score.frame_at_tick(was.0)? - (old.end - old.start) + length;
+            let near = score.frame_at_tick(score.tick_at_frame(wanted)?)?;
+            let off = score.frame_at_tick(new.0)?.abs_diff(wanted);
+            assert!(off <= near.abs_diff(wanted) + 2, "{seed}: {off}");
+            assert_eq!(new.1, was.1);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn room_for_notes_is_refused_where_the_tempo_parts_them_from_audio() -> Result<()> {
+    let tune = [(0, 10, 60), (960, 10, 62)];
+    let mut doc = session(vec![track(&tune, &[pace(960, 100)])])?;
+    let before = doc.clone();
+    let late = 40_000..40_000;
+    let made = doc.slide_notes(&one(0), late.clone(), 24_000, Close::WithAudio);
+    // Behind the change the note still starts as much later.
+    assert!(made.is_ok_and(|changed| changed));
+    assert_eq!(notes(&doc, 0)[1].0, 960 + 240);
+    let mut doc = before.clone();
+    let made = doc.repeat_notes(&one(0), 0..24_000, 1, true, true)?;
+    assert_eq!(made, 24_000..48_000);
+    let mut doc = before.clone();
+    doc.tracks[0] = track(
+        &[(0, 10, 60), (700, 10, 62), (1_200, 10, 64)],
+        &[pace(960, 100)],
+    );
+    let before = doc.clone();
+    assert!(
+        doc.slide_notes(&one(0), late, 24_000, Close::WithAudio)
+            .is_err()
+    );
+    assert_eq!(doc, before);
+    // By ticks alone everything moves as far.
+    doc.slide_notes(&one(0), 24_000..24_000, 24_000, Close::Gap)?;
+    let all = notes(&doc, 0).iter().map(|n| n.0).collect::<Vec<_>>();
+    assert_eq!(all, [0, 1_180, 1_680]);
+    Ok(())
+}

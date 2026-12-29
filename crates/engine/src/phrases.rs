@@ -716,19 +716,19 @@ impl Session {
             }
         };
         let place = |t: u64| (t - ticks.end).checked_add(to).ok_or(FAR);
-        let travel = |t: u64| {
-            let new = score.frame_at_tick(place(t)?)?;
-            Ok::<_, Box<dyn std::error::Error>>(
-                i128::from(new) - i128::from(score.frame_at_tick(t)?),
-            )
-        };
-        let wanted = travel(ticks.end)?;
         self.sheets(tracks, |_, sheet| {
             sheet.clear(&ticks);
             if how == Close::WithAudio {
                 for (e, _) in sheet.events.iter().filter(|x| sheet.moves(x, ticks.end)) {
-                    // Each place is rounded to a frame.
-                    if travel(e.tick)?.abs_diff(wanted) > 1 {
+                    let from = score.frame_at_tick(e.tick)? - (range.end - range.start);
+                    let wanted = from.checked_add(length).ok_or(FAR)?;
+                    let off = |tick| {
+                        let at = score.frame_at_tick(tick)?;
+                        Ok::<_, Box<dyn std::error::Error>>(at.abs_diff(wanted))
+                    };
+                    // No tick may be closer to the audio, but for places that
+                    // are rounded to frames before and after.
+                    if off(place(e.tick)?)? > off(score.tick_at_frame(wanted)?)? + 2 {
                         return Err(APART.into());
                     }
                 }
