@@ -218,6 +218,7 @@ mod tests {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             split_stereo: false,
+            container: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
