@@ -980,8 +980,13 @@ impl Studio {
                     false => tools::Zone::FadeOut,
                 };
                 for (t, c) in clips {
+                    clip_members(doc, t, c)?;
+                    if doc.tracks[t].frozen.is_some() {
+                        let name = &doc.tracks[t].name;
+                        return Err(format!("{name} is frozen. Unfreeze it to edit it.").into());
+                    }
                     let old = &mut doc.tracks[t].clips[c];
-                    let new = tools::drag_edge(old, zone, self.cursor, None)?;
+                    let new = tools::fade_to(old, zone, self.cursor)?;
                     may_change(old, &new, self.editing.allow)?;
                     *old = new;
                 }
@@ -989,7 +994,14 @@ impl Studio {
             }
             Command::Crossfade => {
                 let at = Some(self.cursor);
-                for t in self.under_cursor()? {
+                let tracks = self.under_cursor()?;
+                // Both sides of every pair, before either changes.
+                for &t in &tracks {
+                    if !doc.tracks[t].clips.is_empty() {
+                        clip_members(doc, t, 0)?;
+                    }
+                }
+                for t in tracks {
                     doc.tracks[t].crossfade(at, FadeShape::EqualPower)?;
                 }
                 "Crossfaded".into()
