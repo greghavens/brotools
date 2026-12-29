@@ -51,6 +51,8 @@ pub(super) struct Entry {
     /// The last level is a list, with one block for itself and one for each row.
     list: bool,
     blocks: Vec<Spot>,
+    /// How many of the blocks are in each item.
+    items: Vec<usize>,
     /// Its bytes in the document.
     span: Range<usize>,
 }
@@ -88,6 +90,7 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
             levels: vec![],
             list: false,
             blocks: vec![],
+            items: vec![],
             span: first..first,
         };
         for level in 1..=levels {
@@ -124,6 +127,7 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
             for _ in 0..count {
                 entry.blocks.push(spot(&mut r)?);
             }
+            entry.items.push(count.into());
             if r.take(6)? != [0; 6] {
                 return Err(unknown());
             }
@@ -427,4 +431,68 @@ pub(super) fn follow(
     let all = new.into_iter().flat_map(|e| e.2).collect::<Vec<_>>();
     data[table.body.start + 4..table.body.end].copy_from_slice(&all);
     Ok(())
+}
+
+/// The whole table for a document that some rows are gone from. `place` says
+/// where a block is now, and `rows` how many of the first rows of a list are left.
+pub(super) fn shorten(
+    data: &[u8],
+    table: &Block,
+    gone: impl Fn(u32) -> bool,
+    place: impl Fn(u32) -> Result<u32>,
+    rows: impl Fn(u32, u32) -> u32,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut count = 0u32;
+    for entry in entries(data, table)? {
+        let around = entry.levels.iter().filter_map(|l| l.around);
+        if around.clone().any(|s| gone(s.old)) {
+            // All of it was in the same row.
+            match entry.blocks.iter().all(|s| gone(s.old)) {
+                true => continue,
+                false => return Err(unknown()),
+            }
+        }
+        let mut items = Vec::new();
+        let mut left = &entry.blocks[..];
+        for size in &entry.items {
+            let (own, rest) = left.split_at(*size);
+            left = rest;
+            let own = own.iter().filter(|s| !gone(s.old)).map(|s| place(s.old));
+            let own = own.collect::<Result<Vec<_>>>()?;
+            if !own.is_empty() {
+                items.push(own);
+            }
+        }
+        if items.is_empty() {
+            continue;
+        }
+        count += 1;
+        out.extend(u32::try_from(entry.levels.len())?.to_le_bytes());
+        for (n, level) in entry.levels.iter().enumerate() {
+            out.extend(level.kind.to_le_bytes());
+            let start = level.around.map_or(Ok(NOWHERE), |s| place(s.old))?;
+            out.extend(start.to_le_bytes());
+            // The next level knows where this list starts.
+            let list = entry.levels.get(n + 1).and_then(|l| l.around);
+            let row = level.row.map(|row| list.map_or(row, |s| rows(s.old, row)));
+            out.push(u8::from(row.is_some()));
+            out.extend(row.unwrap_or(0).to_le_bytes());
+        }
+        out.extend(u32::try_from(items.len())?.to_le_bytes());
+        for own in items {
+            let number = u16::try_from(own.len())?;
+            out.push(1);
+            out.extend(number.checked_mul(4).ok_or_else(unknown)?.to_le_bytes());
+            out.extend(number.to_le_bytes());
+            own.iter().for_each(|start| out.extend(start.to_le_bytes()));
+            out.extend([0; 6]);
+        }
+    }
+    let mut all = data[start(table)..table.body.start].to_vec();
+    let size = u32::try_from(out.len() + 4 + 2)?;
+    all[3..7].copy_from_slice(&size.to_le_bytes());
+    all.extend(count.to_le_bytes());
+    all.extend(out);
+    Ok(all)
 }
