@@ -116,6 +116,8 @@ impl Session {
             pads,
             spare: vec![[0.; 2]; most],
         }));
+        // Both follow one reading of the faders, which this keeps.
+        player.enable_monitoring();
         Ok(())
     }
 }
@@ -148,28 +150,27 @@ impl Keys {
 }
 impl Player {
     /// What it will play into key inputs in the next `count` frames. Render
-    /// those right after, and say whether that is with `live` inputs.
+    /// those right after, and say whether that is with `live` inputs, with
+    /// which it goes on after the end.
     pub fn render_keys(&mut self, count: usize, live: bool) -> Option<&Feed> {
         self.keys.as_mut()?.player.tap.as_mut()?.clear();
         let mut due = count as u64;
-        if self.playing {
+        let runs = self.playing || live && self.finished();
+        if runs {
             self.aim();
             self.aimed = true;
             if self.repeat.is_none() && !live {
-                let rest = match self.processed() {
-                    true => self.latency() as u64 + self.tail(),
-                    false => 0,
-                };
-                due = due.min(self.end - self.pos + rest.saturating_sub(self.drained));
+                due = due.min(self.end - self.pos + self.rest.saturating_sub(self.drained));
             }
         }
         let keys = self.keys.as_mut()?;
         let count = count.min(keys.spare.len());
         let due = count.min(due as usize);
         keys.follow(self.graph.as_ref(), self.monitor.as_deref());
+        keys.player.playing = runs;
         keys.player.render(&mut keys.spare[..due]);
         let tap = keys.player.tap.as_mut()?;
-        if self.playing {
+        if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
                 for x in tap.part(*i, 0, count).into_iter().flatten() {
                     *x = pad.step(*x);
