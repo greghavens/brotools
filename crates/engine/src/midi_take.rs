@@ -492,7 +492,7 @@ fn ends_first(mut new: Vec<Part>) -> Vec<(Part, Option<usize>)> {
             let own = tick.iter().zip(&first).filter(goes);
             // Without such a channel `add` finds the same places by itself.
             let place = if part { 0 } else { LAST };
-            let place = Some(place).filter(|_| behind.contains(&true));
+            let place = behind.contains(&true).then_some(place);
             all.extend(own.map(|x| (x.0.clone(), place)));
         }
     }
