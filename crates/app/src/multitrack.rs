@@ -84,6 +84,8 @@ pub struct Shared {
     stalled: AtomicBool,
     /// The writer deletes its files, however late it gets to it.
     cancelled: AtomicBool,
+    /// A callback has taken it on.
+    begun: AtomicBool,
     /// Names no take may get. The callback never reads them.
     reserved: OnceLock<Reserved>,
 }
@@ -109,6 +111,7 @@ impl Shared {
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            begun: AtomicBool::new(false),
             reserved: OnceLock::new(),
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
@@ -122,6 +125,12 @@ impl Shared {
     }
     fn lead(&self) -> i64 {
         self.clock.as_ref().and_then(|c| c.lead()).unwrap_or(0)
+    }
+    pub fn begin(&self) {
+        self.begun.store(true, Release);
+    }
+    pub fn begun(&self) -> bool {
+        self.begun.load(Acquire)
     }
     /// The device reported trouble, which no longer matters after the end.
     pub fn fault(&self, kind: cpal::ErrorKind) {
@@ -686,9 +695,12 @@ impl Multitrack {
         take.source = Some(ear.attach(capture)?);
         // Capture must already be running when the first note is heard.
         let since = Instant::now();
-        let waits = |take: &Self| ear.runs() && take.frames() == 0 && !take.failed();
-        while waits(&take) && since.elapsed() < Duration::from_millis(500) {
+        let deaf = |take: &Self| ear.runs && take.frames() == 0;
+        while deaf(&take) && !take.failed() && since.elapsed() < Duration::from_millis(500) {
             thread::sleep(Duration::from_millis(1));
+        }
+        if take.failed() || deaf(&take) {
+            return Err(take.abandon("the input delivers no audio"));
         }
         match out.play(player, tied) {
             Ok(playback) => {
@@ -698,10 +710,10 @@ impl Multitrack {
             Err(e) => Err(take.abandon(&e.to_string())),
         }
     }
-    /// Playback never started. Say where everything captured is kept.
+    /// Nothing was played. Say where everything captured is kept.
     fn abandon(self, cause: &str) -> Box<dyn std::error::Error> {
         let done = self.finish();
-        let mut parts = vec![format!("playback could not start: {cause}")];
+        let mut parts = vec![format!("recording could not start: {cause}")];
         for take in done.takes {
             parts.push(format!("Partial audio kept at {}", take.path.display()));
         }
