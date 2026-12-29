@@ -320,6 +320,7 @@ impl Session {
         let whole = self.whole_clips(clips)?;
         let mut on = false;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             on |= !self.clip(at)?.props.lock.edit;
         }
         for (t, c) in whole {
@@ -332,6 +333,7 @@ impl Session {
         let whole = self.whole_clips(clips)?;
         let mut on = false;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             let clip = self.clip(at)?;
             clip.editable()?;
             on |= !clip.props.lock.time;
@@ -372,6 +374,7 @@ impl Session {
         }
         let whole = self.whole_clips(clips)?;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             self.clip(at)?.editable()?;
         }
         for (t, c) in whole {
@@ -448,12 +451,14 @@ impl Session {
         for &at in &whole {
             self.clip(at)?.editable()?;
         }
-        for (t, c) in whole {
-            let clip = &mut self.tracks[t].clips[c];
-            clip.gain = 1.;
-            clip.props.line = Default::default();
-        }
-        Ok(())
+        self.staged(|doc| {
+            for (t, c) in whole {
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.gain = 1.;
+                clip.props.line = Default::default();
+            }
+            Ok(())
+        })
     }
 
     /// Mark the place in a clip that lines up with the grid.
@@ -485,6 +490,7 @@ impl Session {
     pub fn remove_sync_points(&mut self, clips: &Clips) -> Result<()> {
         let whole = self.whole_clips(clips)?;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             self.clip(at)?.editable()?;
         }
         for (t, c) in whole {
