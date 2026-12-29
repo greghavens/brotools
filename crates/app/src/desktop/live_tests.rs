@@ -2527,3 +2527,162 @@ fn a_paused_session_goes_on_from_there_behind_a_count_off() -> Result<()> {
     }
     Ok(())
 }
+/// Blocks of the first output.
+fn listened(desk: &mut Desk, blocks: usize) -> Vec<f32> {
+    let mut heard = vec![];
+    for _ in 0..blocks {
+        let ends = desk.ends.clone();
+        let mut ends = ends.borrow_mut();
+        desk.rig.turn(
+            |out, time, now| {
+                ends.0.as_mut().unwrap().render(out, time, now);
+                heard.extend(out.as_chunks::<4>().0.iter().map(|f| f[0]));
+            },
+            |_, _, _| (),
+        );
+        drop(ends);
+        desk.poll();
+    }
+    heard
+}
+/// A click track beside silent music, held back by the delay of another track.
+/// A beat lasts so many microseconds.
+fn clicked(beat: u32) -> Result<Desk> {
+    let mut desk = Desk::new()?;
+    paced(&mut desk, 480, [beat; 2])?;
+    let studio = &mut desk.studio;
+    studio.create_click()?;
+    let mut doc = studio.doc.clone().unwrap();
+    doc.minimum_frames = Some(200_000);
+    doc.tracks[0].mute = true;
+    doc.tracks[0].inserts = vec![Insert::new("limiter")];
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    Ok(desk)
+}
+fn loud(heard: &[f32]) -> bool {
+    heard.iter().any(|x| x.abs() > 0.01)
+}
+#[test]
+fn a_count_off_clicks_just_as_the_bars_before_would() -> Result<()> {
+    let mut desk = clicked(200_000)?;
+    // A beat cuts off what rings of the one before, but not across the end of
+    // the count-off. Beats this far apart leave nothing to cut.
+    desk.studio.run(Action::Play)?;
+    let plain = listened(&mut desk, 500);
+    assert!(loud(&plain[..38_400]) && loud(&plain[76_800..]));
+    for edited in [false, true] {
+        let mut desk = clicked(200_000)?;
+        count(&mut desk);
+        desk.studio.count.bars = 2;
+        desk.studio.cursor = 76_800;
+        desk.studio.run(Action::Play)?;
+        let mut heard = listened(&mut desk, 100);
+        if edited {
+            // Another player takes over in the middle of it.
+            let studio = &mut desk.studio;
+            let mut doc = studio.doc.clone().unwrap();
+            doc.tracks[1].name = "Other".into();
+            studio.editing.carry = true;
+            studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        }
+        heard.extend(listened(&mut desk, 400));
+        let off = plain
+            .iter()
+            .zip(&heard)
+            .position(|(a, b)| (a - b).abs() > 1e-3);
+        assert_eq!(off, None, "{edited}");
+    }
+    Ok(())
+}
+#[test]
+fn a_click_sounds_only_when_it_is_asked_to() -> Result<()> {
+    use click::When;
+    for (on, when, counts, plays) in [
+        (true, When::Always, true, true),
+        (true, When::Recording, false, false),
+        (true, When::CountOff, true, false),
+        (false, When::Always, false, false),
+    ] {
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        (desk.studio.click.on, desk.studio.click.when) = (on, when);
+        desk.studio.run(Action::Play)?;
+        let heard = listened(&mut desk, 75);
+        // What still rings behind the last bar is no beat.
+        let found = [loud(&heard[..9000]), loud(&heard[11_800..])];
+        assert_eq!(found, [counts, plays], "{on} {when:?}");
+        desk.studio.run(Action::Stop)?;
+        listened(&mut desk, 8);
+        // A take has its own rule.
+        desk.arm(&[1]);
+        desk.record()?;
+        let heard = listened(&mut desk, 75);
+        let plays = on && when != When::CountOff;
+        let found = [loud(&heard[..9000]), loud(&heard[11_800..])];
+        assert_eq!(found, [on, plays], "take, {on} {when:?}");
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_click_can_be_turned_over_while_it_runs() -> Result<()> {
+    for bars in [0, 3] {
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        (desk.studio.count.on, desk.studio.count.bars) = (bars > 0, bars);
+        desk.studio.run(Action::Play)?;
+        assert!(loud(&listened(&mut desk, 10)));
+        desk.studio.turn_click();
+        listened(&mut desk, 10);
+        assert!(!loud(&listened(&mut desk, 30)), "{bars}");
+        desk.studio.turn_click();
+        assert!(loud(&listened(&mut desk, 20)), "{bars}");
+        // Its fader holds in the bars before as well.
+        let i = desk.studio.doc.as_ref().unwrap().tracks.len() - 1;
+        desk.studio.doc.as_mut().unwrap().tracks[i].mute = true;
+        desk.studio.mix();
+        listened(&mut desk, 10);
+        assert!(!loud(&listened(&mut desk, 20)), "{bars}");
+        desk.studio.run(Action::Stop)?;
+        listened(&mut desk, 8);
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_silences_the_count_off() -> Result<()> {
+    let mut desk = clicked(50_000)?;
+    count(&mut desk);
+    desk.studio.run(Action::Play)?;
+    assert!(loud(&listened(&mut desk, 10)));
+    desk.studio.run(Action::Play)?;
+    listened(&mut desk, 4);
+    assert!(!loud(&listened(&mut desk, 40)));
+    // It goes on without a count, and without what was left of the last one.
+    desk.studio.count.on = false;
+    desk.studio.click.when = click::When::Recording;
+    desk.studio.update_inserts();
+    desk.studio.run(Action::Play)?;
+    // The plug-in fades as it is bypassed.
+    let heard = listened(&mut desk, 40);
+    assert!(!loud(&heard[1024..]));
+    Ok(())
+}
+#[test]
+fn a_click_track_is_a_small_aux_input_that_undo_takes_back() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let before = desk.studio.doc.as_ref().unwrap().tracks.len();
+    desk.studio.create_click()?;
+    desk.studio.create_click()?;
+    let made = &desk.studio.doc.as_ref().unwrap().tracks[before..];
+    assert_eq!((&*made[0].name, &*made[1].name), ("Click", "Click 1"));
+    for track in made {
+        assert!(track.routing.auxiliary && track.pan.unwrap().right.is_none());
+        assert_eq!(track.inserts, [Insert::new("click")]);
+    }
+    assert_eq!(desk.studio.heights[&before], tracks::HEIGHTS[0].1);
+    desk.studio.run(Action::Undo(false))?;
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(desk.studio.doc.as_ref().unwrap().tracks.len(), before);
+    Ok(())
+}
