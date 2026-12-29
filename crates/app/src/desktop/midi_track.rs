@@ -224,12 +224,13 @@ impl Studio {
             Did::Draw(edits) => edits.first().map(|e| e.0),
             _ => None,
         });
-        let revision = self.history.revision();
         let mut hand = std::mem::take(&mut self.editors.edit);
+        let turn = hand.turn;
         self.editors.away = true;
         self.obey(&mut hand, None, did);
-        // One that was refused leaves everything as it was.
-        if drawn.is_some() && self.history.revision() != revision {
+        // The hand chooses the notes of a stroke once they are written. One that
+        // was refused leaves everything as it was.
+        if drawn.is_some() && hand.turn != turn {
             self.selection = None;
             self.span = None;
             self.paste_target = drawn;
