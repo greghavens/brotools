@@ -345,6 +345,15 @@ impl Studio {
 }
 
 #[cfg(test)]
+#[path = "../../../session-import/src/ptx/tests/check/index.rs"]
+mod block_index;
+/// The importer has a reading of its own for tests, apart from its code.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../session-import/src/ptx/tests/check/source.rs"]
+mod source;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -360,6 +369,9 @@ mod tests {
     }
     /// A generated document with one clip on one track.
     fn document() -> Vec<u8> {
+        document_with(None)
+    }
+    fn document_with(more: Option<Vec<u8>>) -> Vec<u8> {
         let one = 1u32.to_le_bytes();
         let names = [&one[..], &[2, 0, 0, 0, 0], &text("Tone.wav"), &[0; 4]].concat();
         let mut info = 48_000u32.to_le_bytes().to_vec();
@@ -382,15 +394,30 @@ mod tests {
         format.extend(48_000u32.to_le_bytes());
         format.extend([0; 20]);
         let row = |kind, body: &[u8]| [&one[..], &block(kind, body)].concat();
-        let tables = [
+        let mut tables = vec![
             block(0x1028, &format),
             block(0x1004, &media),
             block(0x262a, &row(0x2629, &clip)),
             block(0x1054, &row(0x1052, &list)),
             block(0x1015, &row(0x1014, &track)),
         ];
+        tables.extend(more);
         let mut raw = b"\x030010111100101011\0\x05\0".to_vec();
+        // The first block says where the last one starts, and that one where the
+        // others do.
+        let mut index = (tables.len() as u32).to_le_bytes().to_vec();
+        let mut start = raw.len() as u32 + 11;
+        for table in &tables {
+            index.extend([&one[..], &table[7..9], &[255; 4], &[0; 5], &one].concat());
+            index.extend([1, 4, 0, 1, 0]);
+            index.extend(start.to_le_bytes());
+            index.extend([0; 6]);
+            start += table.len() as u32;
+        }
+        raw.extend([0x5a, 1, 0, 4, 0, 0, 0]);
+        raw.extend(start.to_le_bytes());
         raw.extend(tables.concat());
+        raw.extend(block(2, &index));
         assert!(raw.len() < 4096, "one page needs no mask");
         raw
     }
@@ -432,8 +459,13 @@ mod tests {
     fn at(studio: &Studio) -> u64 {
         studio.doc.as_ref().unwrap().tracks[0].clips[0].start
     }
-    /// The clip position a fresh window finds in a file.
+    /// The clip position a fresh window finds in a file. Its block
+    /// index has to be right as well.
     fn stored(path: &Path) -> Result<u64> {
+        if path.extension().is_some_and(|e| e == "ptx") {
+            let raw = std::fs::read(path)?;
+            block_index::follow(&source::Source::new(&raw).d)?;
+        }
         let mut other = Studio::default();
         other.run(Action::Open(path.to_owned()))?;
         Ok(at(&other))
@@ -545,7 +577,7 @@ mod tests {
         beat.extend([0; 2]);
         beat.extend(90f64.to_le_bytes());
         beat.extend([0; 8]);
-        let raw = [document(), block(0x2028, &beat)].concat();
+        let raw = document_with(Some(block(0x2028, &beat)));
         let Song {
             dir: _dir,
             path: _,
@@ -811,6 +843,36 @@ mod tests {
                     .steps(&studio.doc.clone().unwrap())
                     .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn edits_that_change_sizes_leave_a_right_index() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        for place in [9000, 20_000] {
+            studio.rework("", |d, _, _| {
+                let clips = &mut d.tracks[0].clips;
+                let mut next = clips[0].clone();
+                next.start = place;
+                clips.push(next);
+                Ok(Default::default())
+            })?;
+        }
+        studio.run(Action::Save(false))?;
+        assert!(studio.unwritten.is_none() && !studio.dirty());
+        assert!(std::fs::read(&path)?.len() > raw.len());
+        assert_eq!(stored(&path)?, 2000);
+        let away = dir.path().join("Away");
+        std::fs::create_dir(&away)?;
+        for next in [path.with_file_name("Mix 2.ptx"), away.join("Song.ptx")] {
+            studio.save_pro_tools_as(next.clone())?;
+            assert_eq!(stored(&next)?, 2000);
+        }
         Ok(())
     }
 

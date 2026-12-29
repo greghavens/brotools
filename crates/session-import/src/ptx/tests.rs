@@ -8,7 +8,8 @@ use super::{
 use brotools_engine::Session;
 use std::{fs, path::Path};
 
-mod check;
+pub(super) mod check;
+mod index;
 mod mixer;
 mod original;
 mod recordings;
@@ -145,6 +146,73 @@ fn marker(number: u16, name: &str, position: u64, kind: u8) -> Vec<u8> {
     body.extend(position.to_le_bytes());
     block(0x2077, 14, &body)
 }
+/// Lists the blocks the way Pro Tools does: every table, the rows of some, and
+/// blocks further down behind the row they belong to.
+fn add_index(raw: &mut Vec<u8>) {
+    let level = |kind: u16, around: Option<usize>, list: bool, row: usize| {
+        let around = around.map_or(u32::MAX, |a| a as u32);
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend(around.to_le_bytes());
+        out.push(u8::from(list));
+        out.extend((row as u32).to_le_bytes());
+        out
+    };
+    let item = |starts: &[usize]| {
+        let mut out = vec![1];
+        out.extend((starts.len() as u16 * 4).to_le_bytes());
+        out.extend((starts.len() as u16).to_le_bytes());
+        out.extend(starts.iter().flat_map(|s| (*s as u32).to_le_bytes()));
+        out.extend([0; 6]);
+        out
+    };
+    let entry = |levels: &[Vec<u8>], items: &[Vec<u8>]| {
+        let mut out = (levels.len() as u32).to_le_bytes().to_vec();
+        out.extend(levels.concat());
+        out.extend((items.len() as u32).to_le_bytes());
+        out.extend(items.concat());
+        out
+    };
+    let start = |b: &(u16, check::Span)| b.1.0 - 9;
+    let mut entries = Vec::new();
+    for table in check::blocks(raw, (20, raw.len())).iter().skip(1) {
+        let (kind, own) = (table.0, start(table));
+        if ![0x1015, 0x1054, 0x1058, 0x2519, 0x2624].contains(&kind) {
+            entries.push(entry(&[level(kind, None, false, 0)], &[item(&[own])]));
+            continue;
+        }
+        let inside = check::blocks(raw, table.1);
+        // All tracks are listed twice. The list is the second time.
+        let twice = inside.windows(2).position(|w| w[0].1.1 != start(&w[1]));
+        let (rest, rows) = inside.split_at(twice.map_or(0, |n| n + 1));
+        let starts = [own].into_iter().chain(rows.iter().map(start));
+        let items = starts.map(|s| item(&[s])).collect::<Vec<_>>();
+        entries.push(entry(&[level(kind, None, true, 0)], &items));
+        for (n, row) in rows.iter().enumerate() {
+            if let Some(inner) = check::blocks(raw, row.1).first().filter(|_| kind == 0x2624) {
+                let levels = [
+                    level(kind, None, true, n + 1),
+                    level(row.0, Some(own), false, 0),
+                    level(inner.0, Some(start(row)), false, 0),
+                ];
+                entries.push(entry(&levels, &[item(&[start(inner)])]));
+            }
+        }
+        if let Some(first) = rest.first() {
+            let levels = [
+                level(kind, None, false, 0),
+                level(first.0, Some(own), false, 0),
+            ];
+            let same = rest.iter().filter(|b| b.0 == first.0);
+            entries.push(entry(
+                &levels,
+                &[item(&same.map(start).collect::<Vec<_>>())],
+            ));
+        }
+    }
+    let at = raw.len() as u32;
+    raw[27..31].copy_from_slice(&at.to_le_bytes());
+    raw.extend(list(2, &entries));
+}
 fn document(blocks: &[Vec<u8>], seed: u8) -> Vec<u8> {
     let mut raw = b"\x030010111100101011\0\x05".to_vec();
     raw.push(seed);
@@ -156,6 +224,7 @@ fn document(blocks: &[Vec<u8>], seed: u8) -> Vec<u8> {
     format.extend([0; 20]);
     raw.extend(block(0x1028, 10, &format));
     raw.extend(blocks.concat());
+    add_index(&mut raw);
     let step = (0..=255u8)
         .find(|s| s.wrapping_mul(11) == seed.wrapping_neg())
         .unwrap();
@@ -294,6 +363,7 @@ fn listed_sessions_match_a_separate_reading() {
         let raw = fs::read(song).unwrap();
         println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
         assert!(rewritten(&raw) == raw, "{song} changed");
+        index::is_rebuilt(&raw);
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
         markers_survive_saving(Path::new(song), Path::new(audio), &raw);
@@ -498,6 +568,7 @@ fn saved(raw: &[u8], audio: &Path, project: &Path, now: &Session) -> (Vec<u8>, V
         super::Before::Nothing.into(),
     )
     .unwrap();
+    check::indexed(&out.bytes).unwrap();
     (out.bytes, out.missing)
 }
 fn rewritten(raw: &[u8]) -> Vec<u8> {
