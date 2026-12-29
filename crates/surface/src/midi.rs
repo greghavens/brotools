@@ -1,26 +1,55 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
-use crate::{Names, Pair, Port, Ports, identity::Identity, wire::messages};
+use crate::{
+    Names, Pair, Port, Ports,
+    identity::Identity,
+    keys::{Gate as Keys, Line, Source},
+    wire::messages,
+};
 use midir::{
     Ignore, MidiIO, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput,
     MidiOutputConnection, MidiOutputPort,
 };
-use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicBool, Ordering},
-    mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    },
+    time::Instant,
 };
 
 /// Messages held between two polls. A unit cannot send this many in a second.
 const WAITING: usize = 2048;
 /// ALSA numbers its clients, and the next device gets a number that is free.
 const REUSED: bool = cfg!(target_os = "linux");
-const CLIENT: &str = "Bro Tools surface";
+const CLIENT: &str = "Bro Tools";
 
 /// The MIDI ports of this computer.
 #[derive(Default)]
 pub struct Midi {
     /// Inputs and outputs. Open ports keep watch on them.
     known: Arc<Mutex<(Identity, Identity)>>,
+}
+
+/// Inputs in use, by name and identifier, and what they serve. Some systems let
+/// a port be opened twice, but notes must not move faders, nor faders play.
+static TAKEN: Mutex<BTreeMap<(String, String), &str>> = Mutex::new(BTreeMap::new());
+struct Claim((String, String));
+impl Claim {
+    fn new(port: &(String, String), user: &'static str) -> Result<Self, String> {
+        let mut taken = lock(&TAKEN);
+        if let Some(user) = taken.get(port) {
+            return Err(format!("{} is already used {user}", port.0));
+        }
+        taken.insert(port.clone(), user);
+        Ok(Self(port.clone()))
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        lock(&TAKEN).remove(&self.0);
+    }
 }
 
 fn input() -> Result<MidiInput, String> {
@@ -85,7 +114,9 @@ impl Ports for Midi {
             list(&to, MidiOutputPort::id),
         );
         let mut known = lock(&self.known);
-        let source = &sources.1[known.0.find(&pair.input, &sources.0)?];
+        let at = known.0.find(&pair.input, &sources.0)?;
+        let claim = Claim::new(&sources.0[at], "by a control surface")?;
+        let source = &sources.1[at];
         let sink = &sinks.1[known.1.find(&pair.output, &sinks.0)?];
         let ids = (source.id(), sink.id());
         let (sender, received) = sync_channel(WAITING);
@@ -102,6 +133,7 @@ impl Ports for Midi {
             full,
             ids,
             known: self.known.clone(),
+            _claim: claim,
         }))
     }
 }
@@ -125,6 +157,8 @@ struct Open {
     full: Arc<AtomicBool>,
     ids: (String, String),
     known: Arc<Mutex<(Identity, Identity)>>,
+    /// Last, so the port has closed before another can take it.
+    _claim: Claim,
 }
 impl Port for Open {
     fn read(&mut self, into: &mut Vec<u8>) -> Result<(), String> {
@@ -159,9 +193,69 @@ impl Port for Open {
     }
 }
 
+/// The same ports for keyboards. They need no output.
+#[derive(Default)]
+pub struct MidiKeys {
+    known: Arc<Mutex<Identity>>,
+}
+impl Source for MidiKeys {
+    fn names(&self) -> Result<Vec<String>, String> {
+        let listed = list(&input()?, MidiInputPort::id).0;
+        Ok(lock(&self.known).names(&listed))
+    }
+    fn expect(&self, names: &[String]) {
+        lock(&self.known).expect(names, REUSED);
+    }
+    fn open(&self, name: &str, gate: Keys) -> Result<Box<dyn Line>, String> {
+        let from = input()?;
+        let (listed, ports) = list(&from, MidiInputPort::id);
+        let at = lock(&self.known).find(name, &listed)?;
+        let claim = Claim::new(&listed[at], "for notes")?;
+        let arrive =
+            |stamp, bytes: &[u8], gate: &mut Keys| gate.arrive(stamp, Instant::now(), bytes);
+        let input = from
+            .connect(&ports[at], "in", arrive, gate)
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(Played {
+            _input: input,
+            port: listed[at].clone(),
+            known: self.known.clone(),
+            _claim: claim,
+        }))
+    }
+}
+struct Played {
+    _input: MidiInputConnection<Keys>,
+    port: (String, String),
+    known: Arc<Mutex<Identity>>,
+    _claim: Claim,
+}
+impl Line for Played {
+    fn check(&mut self) -> Result<(), String> {
+        let listed = list(&input()?, MidiInputPort::id).0;
+        lock(&self.known).observe(&listed);
+        let here = listed.contains(&self.port);
+        here.then_some(())
+            .ok_or_else(|| "the keyboard was disconnected".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_port_serves_a_surface_or_a_keyboard() {
+        let port = ("Claimed twice".to_owned(), "1:0".to_owned());
+        let twin = (port.0.clone(), "2:0".to_owned());
+        let first = Claim::new(&port, "by a control surface").unwrap();
+        let said = Claim::new(&port, "for notes").err().unwrap();
+        assert_eq!(said, "Claimed twice is already used by a control surface");
+        let other = Claim::new(&twin, "for notes").unwrap();
+        drop(first);
+        let _again = Claim::new(&port, "for notes").unwrap();
+        assert!(Claim::new(&twin, "by a control surface").is_err());
+        drop(other);
+    }
     #[test]
     fn port_names_do_not_depend_on_the_order_of_plugging_in() {
         let name = stable("X-Touch:X-Touch MIDI 1 24:0");
