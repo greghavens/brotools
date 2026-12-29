@@ -223,6 +223,23 @@ fn nothing_later_is_swallowed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn bars_keep_their_timecode_when_the_session_starts_earlier() -> Result<()> {
+    use brotools_engine::timecode::Timecode;
+    let mut doc = session(48_000);
+    let rate = doc.timecode.rate;
+    doc.timecode.start = 1_000;
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(MidiTrack::empty(480, "Keys"));
+    doc.tracks.push(keys);
+    doc.identify_beat(5_000..105_000, bar(1), bar(2))?;
+    let was = [quarter(&doc, 0)?, quarter(&doc, 7)?];
+    let by = doc.set_timecode(Timecode { rate, start: 500 }, true)?;
+    assert!(by > 0);
+    assert_eq!([quarter(&doc, 0)?, quarter(&doc, 7)?], was.map(|f| f + by));
+    Ok(())
+}
+#[test]
 fn files_without_a_map_stay_as_they_were() -> Result<()> {
     let mut doc = session(48_000);
     assert!(!serde_json::to_string(&doc)?.contains("song"));
