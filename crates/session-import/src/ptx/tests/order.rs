@@ -38,7 +38,8 @@ pub(super) fn group_of(name: &str, tracks: &[u16], master: u16) -> Vec<u8> {
     body.extend([1, 2, 0, 0, 0, 0, 0]);
     body.extend((tracks.len() as u32).to_le_bytes());
     tracks.iter().for_each(|t| body.extend(t.to_le_bytes()));
-    body.extend([0xfe, 0xff, 0x10, 0x80, 1, 0, 0, 0, 0, 0]);
+    let led = if master == u16::MAX { 0x10 } else { 0x19 };
+    body.extend([0xfe, 0xff, led, 0x80, 1, 0, 0, 0, 0, 0]);
     body.extend(master.to_le_bytes());
     body.extend(block(0x258e, 1, &[0; 62]));
     block(0x202a, 1, &body)
@@ -369,11 +370,58 @@ fn tracks_with_one_identifier_stay() {
     keeps_its_order(&blocks);
 }
 
-pub(super) const INPUTS: &str = "Instrument tracks cannot be moved or removed yet in a Pro Tools \
-                                 file that links them to MIDI inputs";
-pub(super) const MASTER: &str =
-    "Tracks cannot be moved or removed yet in a Pro Tools file with a VCA master";
-/// Two instruments, and this many rows of inputs for them.
+pub(super) const PORTS: &str = "Tracks that a list of MIDI inputs or outputs names cannot be \
+                                removed yet in a Pro Tools file";
+pub(super) const MASTER: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+                                 its VCA master does not match its groups";
+/// A row with a MIDI input or output, as real sessions have it.
+pub(super) fn port(number: u32, id: &[u8; 16]) -> Vec<u8> {
+    ports(&[(
+        0x2097,
+        [&[1][..], &number.to_le_bytes(), &[0; 8], id].concat(),
+    )])
+}
+/// A row with ports that have these blocks at their ends.
+fn ports(ends: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let one = |(kind, body): &(u16, Vec<u8>)| {
+        let path = [0x208c, 0x2086, 0x2006].iter();
+        path.fold(block(*kind, 1, body), |body, kind| block(*kind, 1, &body))
+    };
+    let all = ends.iter().flat_map(one).collect::<Vec<_>>();
+    block(0x2005, 1, &[&[0; 4][..], &all].concat())
+}
+/// What the list of outputs has ahead of its rows.
+fn outputs() -> [Vec<u8>; 2] {
+    [block(0x2434, 1, &[0; 9]), block(0x2435, 1, &[0; 75])]
+}
+/// Where the strip in this row starts in the table of the mixer, and where it ends.
+pub(super) fn strip(mixer: &[u8], row: usize) -> (usize, usize) {
+    check::blocks(mixer, (9, mixer.len()))[row].1
+}
+/// Two instruments, with an input that Bass is named by and rows without one.
+pub(super) fn linked(table: u16) -> Vec<Vec<u8>> {
+    let mut blocks = instruments(0);
+    let mixer = blocks.iter_mut().find(|b| b[7..9] == [0x24, 0x26]).unwrap();
+    let (a, z) = strip(mixer, 2);
+    let own = check::blocks(mixer, (a, z));
+    let at = own.iter().rfind(|b| b.0 == 0x2611).unwrap().1.1 + 38;
+    let id = [0xb5; 16];
+    mixer[at..at + 16].copy_from_slice(&id);
+    let mut rows = vec![
+        block(0x2005, 1, &[0; 8]),
+        ports(&[(0x208e, vec![3; 8]), (0x208e, vec![4; 8])]),
+        port(7, &[0xa4; 16]),
+        port(9, &id),
+    ];
+    if table == 0x2023 {
+        rows.splice(..0, outputs());
+    }
+    // There is an empty list of inputs already.
+    blocks.retain(|b| b[7..9] != table.to_le_bytes());
+    blocks.push(super::list(table, &rows));
+    blocks
+}
+/// Two instruments, and this many rows of inputs that cannot be read.
 pub(super) fn instruments(count: u8) -> Vec<Vec<u8>> {
     let order = [("Keys", 1), ("Mono", 2), ("Bass", 3), ("Wide", 4)];
     let midi = |name| playlist(0x1057, 0x1056, name, &[At(0, MUSICAL | ORIGIN, PLAIN)]);
@@ -386,11 +434,7 @@ pub(super) fn instruments(count: u8) -> Vec<Vec<u8>> {
 }
 #[test]
 fn instruments_have_lists_of_their_own() {
-    for (count, lost) in [
-        (0, &[][..]),
-        (2, &["Track order", INPUTS]),
-        (3, &["Track order", INPUTS]),
-    ] {
+    for (count, lost) in [(0, &[][..]), (2, &["Track order"]), (3, &["Track order"])] {
         let (song, raw) = song(&instruments(count));
         let (mut now, original) = song.open();
         put(&mut now, &["Bass", "Mono", "Keys", "Wide"]);
@@ -406,6 +450,47 @@ fn instruments_have_lists_of_their_own() {
         let out = original.rewrite(&now).unwrap();
         assert_eq!(out.missing, Vec::<String>::new());
         assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
+    }
+}
+
+#[test]
+fn lists_of_ports_stay_when_instruments_move() {
+    for table in [0x2004, 0x2023] {
+        let (song, raw) = song(&linked(table));
+        let (mut now, original) = song.open();
+        put(&mut now, &["Bass", "Mono", "Keys", "Wide"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, Vec::<String>::new());
+        assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
+        assert!(indexed(&out.bytes) == out.bytes);
+    }
+    // They are sorted by number, and have no other rows.
+    let [first, second] = outputs();
+    let good = port(7, &[1; 16]);
+    let bad = [
+        (0x2004, vec![port(9, &[1; 16]), port(7, &[2; 16])]),
+        (0x2004, vec![good.clone(), port(7, &[2; 16])]),
+        (0x2004, vec![block(0x2005, 1, &[0; 9])]),
+        (0x2004, vec![block(0x2005, 1, &[1; 8])]),
+        (0x2004, vec![block(0x2006, 1, &[0; 8])]),
+        (0x2004, vec![block(0x2005, 1, &block(0x2097, 1, &[1; 29]))]),
+        (0x2004, vec![ports(&[(0x2097, vec![1; 30])])]),
+        (0x2004, vec![ports(&[(0x208e, vec![1; 9])])]),
+        (0x2004, vec![ports(&[(0x208f, vec![1; 8])])]),
+        (0x2004, vec![first.clone(), second.clone(), good.clone()]),
+        (0x2023, vec![good.clone()]),
+        (0x2023, vec![second, first, good]),
+    ];
+    for (table, rows) in bad {
+        let mut blocks = instruments(0);
+        blocks.retain(|b| b[7..9] != u16::to_le_bytes(table));
+        blocks.push(super::list(table, &rows));
+        let (song, raw) = song(&blocks);
+        let (mut now, original) = song.open();
+        put(&mut now, &["Bass", "Mono", "Keys", "Wide"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Track order"]);
+        assert!(out.bytes == raw);
     }
 }
 
@@ -520,7 +605,7 @@ fn an_order_that_cannot_be_saved_leaves_the_one_before() {
         put(now, &["Mono", "Bass", "Keys", "Wide"]);
     });
     assert_eq!(left[..4], first);
-    assert_eq!(left[4..], ["Track order", INPUTS]);
+    assert_eq!(left[4..], ["Track order"]);
 }
 
 #[test]
@@ -554,7 +639,7 @@ fn a_kept_track_can_be_what_stops_an_order() {
         assert_eq!(left[..4], first);
         let mut named = left[4..].to_vec();
         named.sort_unstable();
-        assert_eq!(named, [INPUTS, "Keys: removed track", "Track order"]);
+        assert_eq!(named, ["Keys: removed track", "Track order"]);
     }
 }
 
@@ -668,25 +753,11 @@ pub(super) fn has_master(raw: &[u8]) -> bool {
 /// Turns the tracks of a real session around, with folders as they are.
 pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
-    let read = check::order::tracks(raw);
-    let (bytes, lost) = saved(raw, audio, &project, &turned(song, audio, raw, false));
-    if has_master(raw) {
-        assert_eq!(lost, ["Track order", MASTER]);
-        assert!(bytes == raw);
-        println!("tracks stay beside a VCA master");
-        return;
-    }
-    if read.inputs.0 == 0 || read.instruments.len() < 2 {
+    for calm in [false, true] {
+        let (bytes, lost) = saved(raw, audio, &project, &turned(song, audio, raw, calm));
         assert_eq!(lost, Vec::<String>::new());
         written(audio, raw, &bytes);
-        return;
     }
-    assert_eq!(lost, ["Track order", INPUTS]);
-    assert!(bytes == raw);
-    println!("instruments stay beside their inputs");
-    let (bytes, lost) = saved(raw, audio, &project, &turned(song, audio, raw, true));
-    assert_eq!(lost, Vec::<String>::new());
-    written(audio, raw, &bytes);
 }
 fn written(audio: &Path, raw: &[u8], bytes: &[u8]) {
     let moved = check::order::reordered(raw, bytes);
