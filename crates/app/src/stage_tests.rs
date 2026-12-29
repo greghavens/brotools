@@ -255,6 +255,59 @@ fn a_change_that_runs_into_a_look_waits_for_the_next_block() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_led_player_follows_its_faders_only_when_told() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (music, mut player) = backing(dir.path(), 48000, 4000)?;
+    let files = ["Backing.brotools", "Backing.wav"].map(|f| dir.path().join(f));
+    let mut track = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
+    // Nothing else has prepared it for a device.
+    player.lead();
+    player.play();
+    track.mute = true;
+    assert!(player.mixer().set(0, &track));
+    let mut out = [[0.; 2]; 500];
+    player.render(&mut out);
+    assert_eq!(out[..], music[..500]);
+    player.look();
+    player.render(&mut out);
+    assert_eq!(out[..], music[500..1000]);
+    player.accept();
+    player.render(&mut out);
+    assert!(out[0] != [0.; 2] && out[240..].iter().all(|f| *f == [0.; 2]));
+    Ok(())
+}
+#[test]
+fn a_player_waits_for_faders_that_belong_to_the_gates() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    desk.constant = Some(0.25);
+    desk.steps(20);
+    // The input closes as the recording is about to take over.
+    let (_, player) = backing(desk.dir.path(), 48000, 40000)?;
+    desk.gates[0].store(false, Relaxed);
+    let playing = desk.out.play(player, None)?;
+    let files = ["Backing.brotools", "Backing.wav"].map(|f| desk.dir.path().join(f));
+    let mut muted = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
+    muted.mute = true;
+    // A punch runs into the very first look.
+    let (out, mixer, gates) = (
+        desk.out.line.clone(),
+        playing.mixer.clone(),
+        desk.gates.clone(),
+    );
+    desk.stage.meddle = Some(Box::new(move || {
+        let _together = Change::new(out);
+        assert!(mixer.set(0, &muted));
+        gates[0].store(true, Relaxed);
+    }));
+    // So the recording never sounds, and the input never stops.
+    let heard = desk.steps(12);
+    assert!(desk.stage.meddle.is_none() && desk.stage.now.is_some());
+    for (n, f) in heard.as_chunks::<4>().0.iter().enumerate() {
+        assert!(f[..2].iter().all(|x| (x - 0.25).abs() < 1e-6), "{n}: {f:?}");
+    }
+    Ok(())
+}
+#[test]
 fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
     let mut desk = Desk::new(4, 0, 128, &[listen(Inputs::Mono(3), 0.)])?;
     let (music, player) = backing(desk.dir.path(), 48000, 40000)?;
