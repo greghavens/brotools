@@ -526,6 +526,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         split_stereo: false,
+        container: Default::default(),
         version: 1,
         locations: report.markers.clone(),
         minimum_frames: None,
