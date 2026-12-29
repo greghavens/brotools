@@ -186,6 +186,31 @@ fn nothing_is_entered_unless_it_is_enabled_and_shown() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_key_let_go_at_any_time_is_not_held() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    w.studio.editing.steps.learning = Some((0, None));
+    play(&mut w, &[&[0x80, 60, 0]]);
+    assert_eq!(
+        (notes(&w, 2).len(), w.studio.editing.steps.holds()),
+        (1, false)
+    );
+    hit(&mut w, Key::Escape);
+    // Switched off, or behind a dialog, nobody knows what is still down.
+    play(&mut w, &[&[0x90, 62, 100]]);
+    w.studio.editing.steps.on = false;
+    w.frame(vec![]);
+    assert!(!w.studio.editing.steps.holds());
+    w.studio.editing.steps.on = true;
+    play(&mut w, &[&[0x90, 64, 100]]);
+    assert!(w.studio.editing.steps.holds());
+    w.studio.editing.steps.hear(vec![]);
+    w.studio.editing.steps.hear(vec![]);
+    assert!(!w.studio.editing.steps.holds());
+    assert_eq!(notes(&w, 2).len(), 1);
+    Ok(())
+}
+#[test]
 fn a_step_that_cannot_be_written_is_not_taken() -> Result<()> {
     let mut w = window()?;
     w.studio.editing.steps.note = 2;
