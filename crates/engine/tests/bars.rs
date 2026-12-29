@@ -508,20 +508,36 @@ fn time_in_samples_moves_audio_by_exactly_that() -> Result<()> {
 #[test]
 fn a_cut_is_the_opposite_of_an_insert_at_any_sample() -> Result<()> {
     let mut dice = Dice(0xcafe);
+    let mut refused = 0;
     for turn in 0..300 {
         let rate = [44_100, 48_000, 192_000][turn % 3];
         let mut was = session(rate);
         was.set_tempo(0, Some(300_000 + dice.roll(500_000) as u32))?;
+        let change = (4 + dice.roll(20)) * 480;
+        was.set_tempo(change, Some(200_000 + dice.roll(900_000) as u32))?;
         was.change_meter(4, THREE, Reach::End, Realign::Meter)?;
-        let from = dice.roll(u64::from(rate) * 12);
+        // Every other time right where the tempo changes.
+        let from = match turn % 2 {
+            0 => dice.roll(u64::from(rate) * 12),
+            _ => Score::compile(&was)?.frame_at_tick(change)?,
+        };
         let range = from..from + 200 + dice.roll(u64::from(rate) * 5);
         let mut doc = was.clone();
-        doc.insert_frames(range.clone(), EVERY)?;
+        if let Err(e) = doc.insert_frames(range.clone(), EVERY) {
+            assert!(
+                turn % 2 == 0 && e.to_string().contains("tempo changes"),
+                "{e}"
+            );
+            assert_eq!(doc, was);
+            refused += 1;
+            continue;
+        }
         assert_eq!(notes(&doc).len(), 32);
         doc.cut_frames(range.clone(), EVERY)?;
         assert_eq!(notes(&doc), notes(&was), "{range:?} at {rate}");
         assert_eq!((&doc.song, &doc.locations), (&was.song, &was.locations));
     }
+    assert!(refused < 5, "{refused}");
     Ok(())
 }
 #[test]
@@ -570,6 +586,89 @@ fn rulers_notes_and_audio_move_on_their_own() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_note_at_a_new_tempo_outlasts_insert_and_cut() -> Result<()> {
+    let mut was = session(48_000);
+    // A tick lasts 50 samples ahead of the second note and 20 from it on.
+    was.set_tempo(480, Some(200_000))?;
+    let mut doc = was.clone();
+    let range = 24_000..24_065;
+    doc.insert_frames(range.clone(), EVERY)?;
+    assert_eq!(notes(&doc)[1], (1, 481));
+    doc.cut_frames(range, EVERY)?;
+    assert_eq!(notes(&doc), notes(&was));
+    Ok(())
+}
+#[test]
+fn notes_alone_are_heard_that_much_later() -> Result<()> {
+    let mut was = session(48_000);
+    // Half as fast from the third note on.
+    was.set_tempo(960, Some(1_000_000))?;
+    let shifts = Shifts {
+        rulers: false,
+        ..EVERY
+    };
+    let heard = |d: &Session, n: usize| Score::compile(d)?.frame_at_tick(notes(d)[n].1);
+    let mut doc = was.clone();
+    doc.insert_frames(0..24_000, shifts)?;
+    assert_eq!(notes(&doc)[3], (3, 1680));
+    for n in 0..32 {
+        assert_eq!(heard(&doc, n)?, heard(&was, n)? + 24_000);
+    }
+    doc.cut_frames(0..24_000, shifts)?;
+    assert_eq!(notes(&doc), notes(&was));
+    Ok(())
+}
+#[test]
+fn the_last_key_in_a_cut_counts_on_whatever_track() -> Result<()> {
+    let mut doc = session(48_000);
+    let mut other = doc.tracks[1].clone();
+    other.name = "Other".into();
+    doc.tracks.push(other);
+    let mut key = |track: usize, tick, sharps| {
+        let midi = doc.tracks[track].midi.as_mut().unwrap();
+        let events = Arc::make_mut(&mut midi.events);
+        let event = Event {
+            tick,
+            status: 0xff,
+            meta: Some(0x59),
+            data: vec![sharps, 0],
+        };
+        let at = events.partition_point(|x| x.tick <= tick);
+        events.insert(at, event);
+    };
+    key(1, 1100, 1);
+    key(2, 1000, 2);
+    let keys = |doc: &Session| {
+        let all = doc.tracks[1..].iter().enumerate();
+        let all = all.flat_map(|(i, t)| {
+            let events = t.midi.as_ref().unwrap().events.iter();
+            let keys = events.filter(|e| e.meta == Some(0x59));
+            keys.map(move |e| (i, e.tick, e.data[0]))
+                .collect::<Vec<_>>()
+        });
+        all.collect::<Vec<_>>()
+    };
+    let mut next = doc.clone();
+    next.cut_time(at(1, 3), at(1, 4), ALL)?;
+    assert_eq!(keys(&next), [(0, 960, 1)]);
+    // One right behind the cut counts more than any in it.
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let n = events.partition_point(|x| x.tick <= 1440);
+    let data = vec![3, 0];
+    let (tick, status, meta) = (1440, 0xff, Some(0x59));
+    let event = Event {
+        tick,
+        status,
+        meta,
+        data,
+    };
+    events.insert(n, event);
+    doc.cut_time(at(1, 3), at(1, 4), ALL)?;
+    assert_eq!(keys(&doc), [(0, 960, 3)]);
+    Ok(())
+}
+#[test]
 fn time_ahead_of_bar_one_moves_bar_one() -> Result<()> {
     let mut doc = session(48_000);
     let one = Beat {
@@ -592,6 +691,11 @@ fn time_ahead_of_bar_one_moves_bar_one() -> Result<()> {
         ..EVERY
     };
     assert!(doc.insert_frames(100..200, alone).is_err());
+    let only = Shifts {
+        rulers: false,
+        ..EVERY
+    };
+    assert!(doc.insert_frames(24_000..72_000, only).is_err());
     assert!(doc.cut_frames(100..200, alone).is_err());
     assert_eq!(doc, was);
     Ok(())
