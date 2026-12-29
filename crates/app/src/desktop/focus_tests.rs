@@ -40,11 +40,19 @@ fn one_part_has_the_focus_at_a_time() -> Result<()> {
         press(&mut w, key, far);
         assert_eq!(w.studio.board.focus, on);
     }
-    let mut focus = Focus::Groups;
-    focus.press(Focus::Commands);
-    assert_eq!(focus, Focus::Commands);
-    focus.press(Focus::Commands);
-    assert_eq!(focus, Focus::Off);
+    let board = &mut w.studio.board;
+    board.press_focus(Focus::Commands);
+    assert_eq!(board.focus, Focus::Commands);
+    board.press_focus(Focus::Commands);
+    assert_eq!(board.focus, Focus::Off);
+    // Going away and back ends what was typed.
+    for on in [Focus::Clips, Focus::Groups] {
+        board.focus_on(on);
+        board.typed.0 = "2".into();
+        board.press_focus(Focus::Commands);
+        board.press_focus(on);
+        assert_eq!(board.typed.0, "");
+    }
     Ok(())
 }
 #[test]
@@ -249,13 +257,33 @@ fn a_group_past_the_first_letters_has_a_number_ahead() -> Result<()> {
     press(&mut w, Key::Num2, Modifiers::NONE);
     press(&mut w, Key::A, Modifiers::NONE);
     assert_eq!(on(&w), [was[0], !was[1]]);
+    // Held on past its letter, the number counts no more.
+    let down = |repeat| Event::Key {
+        key: Key::Num2,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![down(false)]);
+    press(&mut w, Key::A, Modifiers::NONE);
+    w.frame(vec![down(true)]);
+    assert_eq!(w.studio.board.typed.0, "");
+    assert_eq!(on(&w), was);
+    w.frame(vec![Event::Key {
+        key: Key::Num2,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
     // The number counts for one letter, and not for long.
     press(&mut w, Key::A, Modifiers::NONE);
-    assert_eq!(on(&w), [!was[0], !was[1]]);
+    assert_eq!(on(&w), [!was[0], was[1]]);
     press(&mut w, Key::Num2, Modifiers::NONE);
     w.time += 5.;
     press(&mut w, Key::A, Modifiers::NONE);
-    assert_eq!(on(&w), [was[0], !was[1]]);
+    assert_eq!(on(&w), was);
     Ok(())
 }
 #[test]
