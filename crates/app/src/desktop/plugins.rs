@@ -328,9 +328,21 @@ impl Studio {
             for (i, (track, live)) in doc.tracks.iter().zip(all.iter()).enumerate() {
                 for (insert, live) in track.inserts.iter().zip(live) {
                     match (live, take.filter(|_| plays)) {
-                        (Some(live), Some(take)) => live.update(&take.heard(i, insert)),
+                        (Some(live), Some(take)) => {
+                            live.update(&self.click.heard(&take.heard(i, insert)));
+                        }
+                        (Some(live), None) if plays => live.update(&self.click.heard(insert)),
                         (Some(live), None) => live.update(insert),
                         _ => {}
+                    }
+                }
+            }
+        }
+        if let Some((_, count)) = self.playback.as_ref().and_then(|p| p.count.as_ref()) {
+            for (track, live) in doc.tracks.iter().zip(count.iter()) {
+                for (insert, live) in track.inserts.iter().zip(live) {
+                    if let Some(live) = live {
+                        live.update(&self.click.counted(insert));
                     }
                 }
             }
