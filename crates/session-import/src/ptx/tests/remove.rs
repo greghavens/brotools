@@ -1,7 +1,9 @@
 //! Tracks taken out of a session.
 use super::super::mixer::Kind;
-use super::index::Song;
-use super::order::{folder, group, indexed, instruments, names, put, tables};
+use super::index::{Song, tables_with};
+use super::order::{
+    folder, group, indexed, instruments, names, numbered, odd_layouts, put, tables,
+};
 use super::*;
 
 /// Deletes tracks the way the app does, once nothing plays into them.
@@ -208,6 +210,134 @@ fn the_instrument_with_the_tempo_stays() {
     assert!(out.bytes == raw);
 }
 
+/// None of these can go, and all else is saved.
+fn keeps_its_tracks(what: &str, blocks: &[Vec<u8>], gone: &[&str]) {
+    let raw = document(blocks, 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    let last = now.tracks.last_mut().unwrap();
+    assert!(!gone.contains(&last.name.as_str()));
+    let mono = now.tracks.iter_mut().find(|t| t.name == "Wide").unwrap();
+    mono.gain = 0.5;
+    delete(&mut now, gone);
+    let out = original.rewrite(&now).unwrap();
+    let named = gone.iter().map(|n| format!("{n}: removed track"));
+    assert_eq!(out.missing, named.collect::<Vec<_>>(), "{what}");
+    assert!(out.bytes != raw && out.bytes.len() == raw.len());
+}
+#[test]
+fn an_unknown_layout_keeps_its_tracks() {
+    for (what, kind, edit) in odd_layouts() {
+        let mut blocks = tables(&[]);
+        edit(find(&mut blocks, kind));
+        keeps_its_tracks(what, &blocks, &["Hall", "Room"]);
+    }
+    // Numbers that count in another way.
+    let mut blocks = tables(&[]);
+    numbered(&mut blocks, [1, 3, 2, 4, 5, 6]);
+    keeps_its_tracks("numbers", &blocks, &["Hall", "Room"]);
+    // Ends of audio tracks with a number more, one less, and a flag of their own.
+    let wide = track("Wide", &[1, 2]);
+    let more = [
+        &wide[9..wide.len() - 5],
+        &[1, 0, 0, 0],
+        &wide[wide.len() - 5..],
+    ]
+    .concat();
+    let less = wide[9..wide.len() - 9].to_vec();
+    let mut other = wide[9..].to_vec();
+    *other.last_mut().unwrap() = 1;
+    for (what, end) in [("more", more), ("less", less), ("other", other)] {
+        let audio = [track("Mono", &[0]), block(0x1014, 6, &end)];
+        *find(&mut blocks, 0x1015) = list(0x1015, &audio);
+        numbered(&mut blocks, [1, 2, 3, 4, 5, 6]);
+        keeps_its_tracks(what, &blocks, &["Mono"]);
+    }
+}
+#[test]
+fn both_ends_of_audio_tracks_are_known() {
+    let mut blocks = tables(&[]);
+    let wide = track("Wide", &[1, 2]);
+    let old = &wide[9..wide.len() - 13];
+    let new = [&wide[9..], &[0]].concat();
+    for end in [old, &new] {
+        let audio = [track("Mono", &[0]), block(0x1014, 6, end)];
+        *find(&mut blocks, 0x1015) = list(0x1015, &audio);
+        let raw = document(&blocks, 0xc5);
+        let song = Song::new(&raw);
+        let (mut now, original) = song.open();
+        delete(&mut now, &["Mono"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, Vec::<String>::new());
+        assert_eq!(check::order::shortened(&raw, &out.bytes), ["Mono"]);
+    }
+}
+#[test]
+fn hidden_tracks_stay_without_a_number() {
+    let mut blocks = tables(&[]);
+    numbered(&mut blocks, [1, 0, 0, 2, 3, 4]);
+    let raw = document(&blocks, 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Mono", "Room"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    assert_eq!(check::order::tracks(&out.bytes).numbers, [1, 0, 2, 3]);
+}
+#[test]
+fn a_folder_goes_beside_a_track_that_stays() {
+    let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("One", &[3])];
+    let raw = with_groups(&[folder(1, &[2, 3])], &groups);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Hall", "Mono", "Wide", "Room"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Room: removed track"]);
+    let gone = check::order::shortened(&raw, &out.bytes);
+    assert_eq!(gone, ["Hall", "Mono", "Wide"]);
+}
+#[test]
+fn many_tracks_go_beside_one_that_stays() {
+    let buses = (0..100).map(|n| format!("Bus {n:02}")).collect::<Vec<_>>();
+    let all = ["Mono", "Wide", "Keys"].into_iter();
+    let all = all.chain(buses.iter().map(String::as_str)).zip(1..);
+    let mut blocks = tables_with(mixer::names::with(&all.collect::<Vec<_>>()));
+    let one = [&1u32.to_le_bytes()[..], &group("One", &[53])].concat();
+    blocks.push(block(0x202b, 1, &[&one[..], &one, &[0, 0]].concat()));
+    let raw = document(&blocks, 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    let half = buses.iter().step_by(2).map(String::as_str);
+    let half = half.collect::<Vec<_>>();
+    delete(&mut now, &half);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Bus 50: removed track"]);
+    let gone = check::order::shortened(&raw, &out.bytes);
+    assert!(gone.len() == 49 && !gone.contains(&"Bus 50".to_owned()));
+    assert!(indexed(&out.bytes) == out.bytes);
+}
+#[test]
+fn saving_again_keeps_what_went_and_what_stayed() {
+    let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("One", &[3])];
+    let raw = with_groups(&[], &groups);
+    let song = Song::new(&raw);
+    let (mut now, mut original) = song.open();
+    now.tracks[0].gain = 0.5;
+    let out = original.rewrite(&now).unwrap();
+    original.replace(out).unwrap();
+    delete(&mut now, &["Room", "Mono"]);
+    // No fader goes this far.
+    now.tracks[0].gain = 100.;
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Hall: fader", "Room: removed track"]);
+    let bytes = out.bytes.clone();
+    assert_eq!(check::order::tracks(&bytes).order.len(), 5);
+    original.replace(out).unwrap();
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Hall: fader", "Room: removed track"]);
+    assert!(out.bytes == bytes);
+}
+
 /// Deletes every third audio track and instrument of a real session, and then
 /// every third auxiliary.
 pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
@@ -219,8 +349,21 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
         let (now, names) = thinned(audio, raw, &project, &kinds);
         let (bytes, lost) = saved(raw, audio, &project, &now);
         let gone = check::order::shortened(raw, &bytes);
-        let stay = |l: &&String| l.ends_with(": removed track");
-        let stay = lost.iter().filter(stay).count();
+        // Every one that stayed is named, and no other.
+        let mut left = gone.clone();
+        let mut stay = Vec::new();
+        for (name, tracks) in &names {
+            match left.iter().position(|g| g == name) {
+                Some(n) => drop(left.remove(n)),
+                None => stay.extend(tracks.iter().map(|t| format!("{t}: removed track"))),
+            }
+        }
+        let mut named = lost.clone();
+        named.retain(|l| l.ends_with(": removed track"));
+        named.sort();
+        stay.sort();
+        assert_eq!(named, stay);
+        assert!(left.is_empty(), "{left:?}");
         println!(
             "{what}: {} of {} deleted, {} lost",
             gone.len(),
@@ -233,8 +376,6 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
             *kinds.entry(kind).or_insert(0) += 1;
         }
         println!("  lost: {kinds:?}");
-        assert!(gone.iter().all(|n| names.contains(n)));
-        assert!(gone.len() == names.len() || stay > 0);
         assert!(names.is_empty() || !gone.is_empty());
         for line in &lost {
             let known = [": removed track", ": output and sends"];
@@ -249,7 +390,9 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
         check::matches(&bytes, &folder, audio);
     }
 }
-fn thinned(audio: &Path, raw: &[u8], project: &Path, kinds: &[Kind]) -> (Session, Vec<String>) {
+/// The session without some strips, and their names with those of their tracks.
+type Thinned = (Session, Vec<(String, Vec<String>)>);
+fn thinned(audio: &Path, raw: &[u8], project: &Path, kinds: &[Kind]) -> Thinned {
     let doc = Document::decode(raw).unwrap();
     let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
     let place = super::super::Place::Keep(project);
@@ -262,16 +405,18 @@ fn thinned(audio: &Path, raw: &[u8], project: &Path, kinds: &[Kind]) -> (Session
     let gone = own.skip(1).step_by(3).collect::<Vec<_>>();
     // Sides go with their track.
     let mut names = std::collections::BTreeSet::new();
-    let mut last = (false, String::new());
+    let mut last = (0, String::new());
+    let mut of = std::collections::BTreeMap::<usize, Vec<String>>::new();
     now.tracks.retain(|t| {
         if let Some(home) = opened.homes.iter().find(|h| t.origin == Some(h.origin)) {
-            last = (gone.contains(&home.strip), t.name.trim_start().into());
+            last = (home.strip, t.name.trim_start().into());
         }
         let own = t.name.trim_start().strip_prefix(&last.1);
         let own = own.is_some_and(|o| ["", " · L", " · R"].contains(&o));
-        let goes = last.0 && own && t.origin.is_some();
+        let goes = gone.contains(&last.0) && own && t.origin.is_some();
         if goes {
             names.insert(t.name.clone());
+            of.entry(last.0).or_default().push(t.name.clone());
         }
         !goes
     });
@@ -283,5 +428,6 @@ fn thinned(audio: &Path, raw: &[u8], project: &Path, kinds: &[Kind]) -> (Session
             insert.key = insert.key.take().filter(|n| !names.contains(n));
         }
     }
-    (now, gone.iter().map(|n| strips[*n].name.clone()).collect())
+    let tracks = |n: &usize| (strips[*n].name.clone(), of.remove(n).unwrap_or_default());
+    (now, gone.iter().map(tracks).collect())
 }
