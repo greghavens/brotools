@@ -235,8 +235,11 @@ fn alone_it_begins_bars_right_on_a_tick() -> Result<()> {
     let was = doc.clone();
     let error = doc.move_song_start(36_000, Along::Nothing, None);
     assert!(error.unwrap_err().to_string().contains("no tick"));
+    // Halfway between two bars is sample 54000, however the first one rounds.
+    let error = doc.move_song_start(53_970, Along::Nothing, None);
+    assert!(error.unwrap_err().to_string().contains("no tick"));
     assert_eq!(doc, was);
-    doc.move_song_start(72_000, Along::Nothing, None)?;
+    doc.move_song_start(54_030, Along::Nothing, None)?;
     assert_eq!(doc.song.as_ref().unwrap().start, 72_000);
     doc.move_song_start(0, Along::Nothing, None)?;
     assert_eq!(heard(&doc), heard(&was));
