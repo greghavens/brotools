@@ -776,12 +776,12 @@ fn held_notes_do_not_keep_a_gap_from_closing() -> Result<()> {
     w.fine();
     assert_eq!(notes(&w.now(), 3), [(60, 0)]);
     assert_ne!(w.now().tracks[0].clips, before.tracks[0].clips);
-    // The least change of tempo that shows is one too many.
+    // Two ticks behind the change last twice as long as the gap.
     let before = set(&mut w, |d| {
-        play(d, 3, &[(60, 2, 3)]);
-        tempo(d, 3, 1, 59);
+        play(d, 3, &[(60, 10, 20)]);
+        tempo(d, 3, 2, 60);
     })?;
-    w.mark(0..50, (0, 3));
+    w.mark(0..100, (0, 3));
     w.studio.action(Action::ClearRange);
     assert!(
         w.studio.status.contains("tempo changes"),
