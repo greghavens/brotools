@@ -922,6 +922,12 @@ impl Multitrack {
             if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
                 return Err("choose passes fitting a single recording".into());
             }
+        } else if let Some(clock) = &clock {
+            // At least a second of the take itself.
+            let least = u64::from(rate);
+            if clock.spare(least).saturating_add(least) > record::riff_limit(widest(armed)) {
+                return Err("the count-off and the pre-roll leave no room for a recording".into());
+            }
         }
         let files = armed
             .iter()
