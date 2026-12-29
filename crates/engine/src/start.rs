@@ -78,27 +78,34 @@ impl Session {
         let next = all.range(tick + 1..).next().map(|m| *m.0);
         let long = u128::from(meter.bar(song.ppq));
         let bars = u128::from(tick - from) * 64 / long;
-        // Where a bar begins, and whether that is right on a tick.
-        let edge = |bars: u128| -> Result<(u64, bool)> {
-            let at = u64::try_from(u128::from(from) + (bars * long).div_ceil(64))?;
-            Ok(match next.filter(|n| *n <= at) {
-                Some(next) => (next, true),
-                None => (at, (bars * long).is_multiple_of(64)),
+        // Where a bar begins: the tick, and the 64ths of one behind it.
+        let edge = |bars: u128| -> Result<(u64, u128)> {
+            let (at, rest) = (bars * long / 64, bars * long % 64);
+            let at = u64::try_from(u128::from(from) + at)?;
+            Ok(match next.filter(|n| *n <= at + u64::from(rest > 0)) {
+                Some(next) => (next, 0),
+                None => (at, rest),
             })
         };
         let (here, there) = (edge(bars)?, edge(bars + 1)?);
-        let away = |edge: (u64, bool)| {
-            Ok::<_, Box<dyn std::error::Error>>(score.frame_at_tick(edge.0)?.abs_diff(to))
+        // How far that is from the place, in 64ths of a sample.
+        let away = |(at, rest): (u64, u128)| -> Result<u128> {
+            let start = u128::from(score.frame_at_tick(at)?);
+            let long = match rest {
+                0 => 0,
+                _ => u128::from(score.frame_at_tick(at + 1)?) - start,
+            };
+            Ok((start * 64 + rest * long).abs_diff(u128::from(to) * 64))
         };
-        let (there, exact) = if away(there)? <= away(here)? {
+        let (there, rest) = if away(there)? <= away(here)? {
             there
         } else {
             here
         };
-        if there == 0 {
+        if (there, rest) == (0, 0) {
             return Err(NEAR.into());
         }
-        if !exact {
+        if rest > 0 {
             return Err(NO_TICK.into());
         }
         let cut = 0..there;
