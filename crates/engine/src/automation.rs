@@ -229,6 +229,9 @@ pub(super) struct Lanes<'a> {
     gains: Vec<(&'a [GainPoint], Arc<[Knot]>)>,
     pans: Vec<(PanLane<'a>, Arc<[Knot]>)>,
     count: usize,
+    /// What closer pan moves added. These have a limit of their own, past which
+    /// moves stay coarse, so that they never keep a session from playing.
+    finer: usize,
 }
 impl<'a> Lanes<'a> {
     fn spend(&mut self, knots: usize) -> Result<()> {
@@ -278,10 +281,23 @@ impl<'a> Lanes<'a> {
                 pan.spread()
             };
             let ahead = match next.filter(|_| !p.step) {
-                Some(to) => refined(&pieces(p, to, span), span, spot),
-                None => vec![(0, spot(0))],
+                Some(to) => {
+                    let coarse = pieces(p, to, span);
+                    self.spend(coarse.len())?;
+                    let room = MAX_KNOTS - self.finer;
+                    match refined(&coarse, span, spot, coarse.len() + room) {
+                        Some(all) => {
+                            self.finer += all.len() - coarse.len();
+                            all
+                        }
+                        None => coarse.into_iter().map(|n| (n, spot(n))).collect(),
+                    }
+                }
+                None => {
+                    self.spend(1)?;
+                    vec![(0, spot(0))]
+                }
             };
-            self.spend(ahead.len())?;
             knots.extend(ahead.into_iter().map(|(ahead, spot)| Knot {
                 frame: p.frame + ahead,
                 step: p.step,
@@ -296,8 +312,13 @@ impl<'a> Lanes<'a> {
 /// How far the middle of a straight piece may be from the pan law.
 const STRAY: f32 = 2e-4;
 /// Halve the pieces that stray from the law, as those do that pass close to
-/// hard left or right.
-fn refined(pieces: &[u64], span: u64, spot: impl Fn(u64) -> Spot) -> Vec<(u64, Spot)> {
+/// hard left or right. None if that takes more than `most`.
+fn refined(
+    pieces: &[u64],
+    span: u64,
+    spot: impl Fn(u64) -> Spot,
+    most: usize,
+) -> Option<Vec<(u64, Spot)>> {
     let mut out = Vec::with_capacity(pieces.len());
     let mut ends = pieces.iter().skip(1).copied().chain([span]);
     let mut from = (0, spot(0));
@@ -317,10 +338,13 @@ fn refined(pieces: &[u64], span: u64, spot: impl Fn(u64) -> Spot) -> Vec<(u64, S
             todo.push(end);
             end = (middle, real);
         }
+        if out.len() == most {
+            return None;
+        }
         out.push(from);
         from = end;
     }
-    out
+    Some(out)
 }
 /// Frames after `from` at which a move to `to` is worked out, starting at zero.
 fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
