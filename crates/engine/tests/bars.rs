@@ -238,6 +238,111 @@ fn what_cannot_move_refuses_all_of_it() -> Result<()> {
     doc.allow_locked(|d| d.change_meter(6, FOUR, reach, ALL))?;
     Ok(())
 }
+#[test]
+fn controllers_of_a_cut_beat_still_count() -> Result<()> {
+    let mut doc = session(48_000);
+    let event = |tick, status, data: &[u8]| Event {
+        tick,
+        status,
+        meta: None,
+        data: data.to_vec(),
+    };
+    // The pedal goes down in the third beat and up in the fourth, and a bank
+    // is chosen ahead of a program and another one behind it.
+    let new = [
+        event(970, 0xb0, &[64, 127]),
+        event(1450, 0xb0, &[64, 0]),
+        event(1460, 0xb0, &[0, 1]),
+        event(1470, 0xc0, &[5]),
+        event(1480, 0xe0, &[0, 10]),
+        event(1490, 0xe0, &[0, 64]),
+        event(1500, 0xb0, &[0, 2]),
+    ];
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    for e in new {
+        let at = events.partition_point(|x| x.tick <= e.tick);
+        events.insert(at, e);
+    }
+    doc.change_meter(1, THREE, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+    let there = events.iter().filter(|e| e.tick == 1440);
+    let there = there
+        .map(|e| (e.status, e.data.clone()))
+        .collect::<Vec<_>>();
+    let wanted = [
+        (0xb0, vec![64, 0]),
+        (0xb0, vec![0, 1]),
+        (0xc0, vec![5]),
+        (0xe0, vec![0, 64]),
+        (0xb0, vec![0, 2]),
+        // The first note of the next bar comes behind them.
+        (0x90, vec![40, 100]),
+    ];
+    assert_eq!(there, wanted);
+    Ok(())
+}
+#[test]
+fn bars_that_no_tick_can_end_are_refused() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.tracks[1].midi.as_mut().unwrap().ppq = 100;
+    let was = doc.clone();
+    let meter = Meter { beats: 3, unit: 32 };
+    // One bar is 37.5 ticks, two are 75.
+    let one = doc.change_meter(1, meter, Reach::Bars { old: 1, new: 1 }, Realign::Meter);
+    let error = one.unwrap_err().to_string();
+    assert!(error.contains("no tick"), "{error}");
+    assert_eq!(doc, was);
+    let two = Reach::Bars { old: 1, new: 2 };
+    assert_eq!(doc.change_meter(1, meter, two, Realign::Meter)?, 3);
+    assert_eq!(meters(&doc), [(0, 3, 32), (75, 4, 4)]);
+    Ok(())
+}
+#[test]
+fn the_meter_behind_comes_back_as_it_was() -> Result<()> {
+    let one = Reach::Bars { old: 1, new: 1 };
+    let mut doc = session(48_000);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let data = vec![4, 7, 12, 8];
+    let first = Event {
+        tick: 0,
+        status: 0xff,
+        meta: Some(0x58),
+        data: data.clone(),
+    };
+    Arc::make_mut(&mut midi.events).insert(0, first);
+    // Its bars have 60 ticks.
+    doc.change_meter(1, THREE, one, Realign::Meter)?;
+    assert_eq!(meters(&doc), [(0, 3, 4), (1440, 4, 128)]);
+    let events = &doc.song.as_ref().unwrap().events;
+    let last = events.iter().rfind(|e| e.meta == Some(0x58)).unwrap();
+    assert_eq!(last.data, data);
+    Ok(())
+}
+#[test]
+fn a_bar_behind_a_short_one_keeps_its_place() -> Result<()> {
+    let mut doc = session(48_000);
+    let sign = Event {
+        tick: 960,
+        status: 0xff,
+        meta: Some(0x58),
+        data: THREE_BYTES.to_vec(),
+    };
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let at = events.partition_point(|x| x.tick < 960);
+    events.insert(at, sign);
+    // The first bar has only two beats. The second gets the meter of the first.
+    doc.change_meter(2, FOUR, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    assert_eq!(meters(&doc), [(960, 4, 4), (960 + 1920, 3, 4)]);
+    let was = doc.clone();
+    // What is so already changes nothing.
+    let same = Reach::Bars { old: 1, new: 1 };
+    assert_eq!(doc.change_meter(2, FOUR, same, ALL)?, 3);
+    assert_eq!(doc, was);
+    Ok(())
+}
+const THREE_BYTES: [u8; 4] = [3, 2, 24, 8];
 struct Dice(u64);
 impl Dice {
     fn roll(&mut self, below: u64) -> u64 {
