@@ -163,3 +163,81 @@ fn a_session_without_a_file_is_saved_first() -> Result<()> {
     assert!(w.studio.freezer.job.is_none());
     Ok(())
 }
+/// Start a freeze of the first track and let the worker finish unnoticed.
+fn finished(w: &mut Window) -> Vec<PathBuf> {
+    w.studio.press_render(0, Press::Toggle);
+    let since = Instant::now();
+    let job = w.studio.freezer.job.as_ref().unwrap();
+    while !job.worker.as_ref().unwrap().is_finished() {
+        assert!(since.elapsed().as_secs() < 60, "the render hangs");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let folder = w.studio.path.parent().unwrap().join("Rendered Files");
+    let files = std::fs::read_dir(folder).unwrap();
+    files.map(|f| f.unwrap().path()).collect()
+}
+#[test]
+fn cancel_counts_until_the_result_is_taken() -> Result<()> {
+    let mut w = Window::new()?;
+    let before = doc(&w).clone();
+    let files = finished(&mut w);
+    assert!(!files.is_empty() && files.iter().all(|f| f.is_file()));
+    w.studio.freezer.job.as_ref().unwrap().watch.cancel();
+    assert_eq!(wait(&mut w), "Freeze cancelled");
+    assert_eq!((doc(&w), w.studio.history.done()), (&before, 0));
+    assert!(files.iter().all(|f| !f.exists()));
+    Ok(())
+}
+#[test]
+fn a_refused_result_leaves_the_files_of_others() -> Result<()> {
+    let mut w = Window::new()?;
+    let files = finished(&mut w);
+    std::fs::remove_file(&files[0])?;
+    std::fs::write(&files[0], b"theirs")?;
+    w.studio.doc.as_mut().unwrap().tracks[1].mute = true;
+    let status = wait(&mut w);
+    assert!(status.contains("the session changed"), "{status}");
+    assert!(status.contains("stays"), "{status}");
+    assert_eq!(std::fs::read(&files[0])?, b"theirs");
+    Ok(())
+}
+#[test]
+fn the_selection_freezes_alone_and_decides_by_itself() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.choose(set([1]));
+    w.studio.press_render(0, Press::Selected);
+    assert_eq!(wait(&mut w), "Frozen");
+    assert_eq!(frozen(&w), [false, true]);
+    // The clicked track is not frozen, but the selected one is.
+    w.studio.choose(set([1]));
+    w.studio.press_render(0, Press::Selected);
+    assert_eq!(wait(&mut w), "Unfrozen");
+    assert_eq!(frozen(&w), [false, false]);
+    Ok(())
+}
+#[test]
+fn all_tracks_means_the_takes_that_play() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        d.duplicate_take(0)?;
+        let lane = d.tracks.iter().position(|t| t.mute).unwrap();
+        d.select_take(lane)?;
+        Ok(set([0]))
+    })?;
+    let tracks = doc(&w).tracks.iter();
+    let plays = tracks.map(|t| !t.mute).collect::<Vec<_>>();
+    assert_eq!(plays.iter().filter(|p| **p).count(), 2);
+    w.studio.press_render(1, Press::Every);
+    assert_eq!(wait(&mut w), "Frozen");
+    assert_eq!(frozen(&w), plays);
+    // One that no longer plays keeps the light on, and is reached by it.
+    w.studio.rework("", |d, _, _| {
+        d.select_take(0)?;
+        Ok(set([0]))
+    })?;
+    assert!(w.studio.any_frozen());
+    let every = w.studio.every_track(Kinds::ALL, false);
+    w.studio.freeze(&every, false)?;
+    assert!(!w.studio.any_frozen());
+    Ok(())
+}
