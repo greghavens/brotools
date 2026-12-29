@@ -978,8 +978,12 @@ impl Studio {
         }
         if matches!(a, Action::Play | Action::Stop | Action::Seek(_)) {
             self.end_pass();
+            // The stream is where the pass has ended until it hears of this.
+            self.write_rides();
+            self.settle_mix();
+        } else {
+            self.commit_pending_mix();
         }
-        self.commit_pending_mix();
         match a {
             Action::DuplicateTake(i) | Action::ChooseTake(i) | Action::CompTake(i) => {
                 let before = self.doc.clone().ok_or("open a session")?;
