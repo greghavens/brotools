@@ -241,6 +241,7 @@ struct Studio {
     zoom: f32,
     /// Position of the scroll bar, 0 to 1.
     scroll: f64,
+    /// Level of the input during a plain take.
     peak: f32,
     status: String,
     confirm_close: bool,
@@ -250,6 +251,8 @@ struct Studio {
     show: tracks::Show,
     mixer_show: mix::Show,
     units: rulers::Units,
+    /// What the second counter of the Transport shows.
+    sub_units: rulers::Units,
     /// Track heights that differ from the usual one.
     heights: std::collections::BTreeMap<usize, f32>,
     /// Bring this track into view.
@@ -1369,7 +1372,8 @@ impl Studio {
         self.poll_live(ctx);
         self.poll_ears(ctx);
         let fresh = self.ears.peak();
-        self.peak = fresh.map_or(0., |fresh| (self.peak * 0.90).max(fresh));
+        self.meters.hear(fresh);
+        self.peak = 0.;
     }
     /// A selected range comes first, then the selected clip.
     fn deletion(&self) -> Action {
