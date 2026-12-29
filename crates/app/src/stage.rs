@@ -514,8 +514,13 @@ impl Out {
         if self.failed() {
             return Err("the output device has stopped".into());
         }
+        let halt = follows.as_ref().map(|last| last.halt.clone());
+        let ctrl = Control {
+            halt: halt.unwrap_or_default(),
+            ..Default::default()
+        };
         let playback = Playback {
-            ctrl: Arc::default(),
+            ctrl: Arc::new(ctrl),
             mixer: player.mixer(),
             inserts: player.controls(),
             line: self.line.clone(),
@@ -642,7 +647,7 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         if !self.followed {
-            self.ctrl.retire.store(true, Relaxed);
+            self.ctrl.end();
         }
     }
 }
