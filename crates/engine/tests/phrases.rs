@@ -944,3 +944,16 @@ fn a_paste_at_a_slower_tempo_never_starts_just_past_its_end() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_copy_at_the_start_of_the_session_moves_back() -> Result<()> {
+    let tempo = |tick, us: u32| mark(tick, 0x51, &us.to_be_bytes()[1..]);
+    let more = [tempo(0, 510_000), tempo(100, 500_000)];
+    let mut doc = session(vec![track(&[(199, 5, 60)], &more)])?;
+    let mut midi = doc.tracks[0].midi.clone().unwrap();
+    midi.ppq = 24_000;
+    doc.tracks[0].midi = Some(midi);
+    let new = doc.copy_notes(0, 102..202)?;
+    doc.paste_once(&[(0, &new)], 0..100, Paste::Replace)?;
+    assert_eq!(notes(&doc, 0), [(97, 5, 60), (199, 5, 60)]);
+    Ok(())
+}
