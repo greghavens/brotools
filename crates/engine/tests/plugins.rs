@@ -1147,3 +1147,94 @@ fn bypassed_listeners_add_no_tail() -> Result<()> {
     assert_eq!(bypassed, read(&file)?.len());
     Ok(())
 }
+
+#[test]
+fn a_live_input_sounds_like_its_recording_played_back() -> Result<()> {
+    use brotools_engine::{MediaPool, Pan, Track};
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("Live.brotools");
+    let wav = dir.path().join("Voice.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let audio = (0..24000)
+        .map(|n| {
+            [
+                (n as f32 * 0.05).sin() * 0.5,
+                (n as f32 * 0.031).sin() * 0.3,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut writer = hound::WavWriter::create(&wav, spec)?;
+    for x in audio.iter().flatten() {
+        writer.write_sample(*x)?;
+    }
+    writer.finalize()?;
+    let mut doc = Session::stems(&project, &[wav])?;
+    let send = |bus: &str, pre_fader| brotools_engine::Send {
+        bus: bus.into(),
+        gain: 0.7,
+        pre_fader,
+        ..Default::default()
+    };
+    let voice = &mut doc.tracks[0];
+    (voice.gain, voice.balance) = (0.6, 0.);
+    voice.pan = Some(Pan {
+        left: -0.5,
+        right: Some(1.),
+        center: 0.,
+    });
+    voice.inserts = vec![Insert::new("comp"), Insert::new("limiter")];
+    voice.routing.sends = vec![send("Verb", true), send("Echo", false)];
+    voice.routing.output = Some("Group".into());
+    for (name, insert) in [
+        ("Verb", "hall"),
+        ("Echo", "moddelay"),
+        ("Group", "eq7"),
+        ("Other", "hall"),
+    ] {
+        let mut bus = Track::auxiliary(name.into());
+        bus.inserts = vec![Insert::new(insert)];
+        doc.tracks.push(bus);
+    }
+    let mut played = vec![[0.; 2]; audio.len()];
+    let mut player = doc.metered(&project, &mut MediaPool::default())?;
+    player.enable_monitoring();
+    player.play();
+    player.render(&mut played);
+    let heard = [0].into_iter().collect();
+    let (bare, reached) = doc.stripped(&heard);
+    assert!(reached.into_iter().eq(0..4));
+    assert!(bare.tracks[4].inserts.is_empty() && !bare.tracks[1].inserts.is_empty());
+    assert!(bare.tracks[0].clips.is_empty());
+    let mut strips = bare.strips(&project, &mut MediaPool::default(), &heard)?;
+    let mut live = vec![[0.; 2]; audio.len()];
+    let mut at = 0;
+    // Any size of block.
+    for size in [64, 1024, 7, 500].into_iter().cycle() {
+        let count = size.min(audio.len() - at);
+        if count == 0 {
+            break;
+        }
+        strips.render(&mut live[at..at + count], |track, from, out| {
+            assert_eq!(track, 0);
+            out.copy_from_slice(&audio[at + from..][..out.len()]);
+        });
+        at += count;
+    }
+    let late = live
+        .iter()
+        .zip(&played)
+        .flat_map(|(a, b)| [(a[0], b[0]), (a[1], b[1])]);
+    let off = late.map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+    assert!(
+        played.iter().any(|x| x[0].abs() > 0.05) && off < 1e-3,
+        "{off}"
+    );
+    let level = strips.mixer().take_peaks(0);
+    assert!(level[0][0] > 0. && level[1][0] > 0. && strips.controls()[0].len() == 2);
+    Ok(())
+}
