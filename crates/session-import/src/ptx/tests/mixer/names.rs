@@ -148,6 +148,17 @@ fn a_title_of_its_own_is_an_edit() {
         e.insert(end, title);
     };
     assert_eq!(events(&mut desk, later), ["Keys: notes"]);
+    // How notes were played is told apart from what they are.
+    desk.track("Keys").midi.clone_from(&before);
+    let played = |e: &mut Vec<brotools_engine::midi::Event>| {
+        let on = e.iter_mut().find(|e| e.status >> 4 == 9).unwrap();
+        let was = brotools_engine::midi::Played {
+            key: Some(2),
+            ..Default::default()
+        };
+        on.was = Some(Box::new(was));
+    };
+    assert_eq!(events(&mut desk, played), ["Keys: performance to restore"]);
 }
 
 #[test]
