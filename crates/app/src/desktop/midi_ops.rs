@@ -1070,7 +1070,11 @@ impl Studio {
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
             self.editing.midi_ops.open = open;
-            self.step_input(ctx, press, wrong.is_some());
+            // What came while it was being closed is not entered.
+            match open {
+                true => self.step_input(ctx, press, wrong.is_some()),
+                false => self.step_rest(),
+            }
             return;
         }
         self.step_rest();
