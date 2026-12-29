@@ -44,6 +44,9 @@ pub(super) struct Numbers {
     owned: bool,
     /// Some number points behind the last row.
     beyond: bool,
+    /// The place or own row of some track is wrong, and not only those of other
+    /// playlists.
+    tracks: bool,
 }
 /// Sizes of what follows an instrument, with its row at one place in all of them.
 const ENDS: [usize; 4] = [205, 210, 226, 235];
@@ -296,6 +299,7 @@ impl Numbers {
             several: BTreeSet::new(),
             owned: true,
             beyond: false,
+            tracks: false,
         };
         for (n, (strip, own)) in strips.iter().zip(kinds).enumerate() {
             let holder = match own.kind {
@@ -341,6 +345,8 @@ impl Numbers {
         for rows in [sound, notes] {
             let (of, tracks, all) = (rows.of, rows.tracks, rows.all);
             out.beyond |= out.all.iter().any(|n| n.of == of && n.found >= all);
+            let own = |n: &Number| n.of == Of::Tracks || n.of == of && n.old < tracks;
+            out.tracks |= out.all.iter().any(|n| own(n) && n.found != n.old);
             let Some(more) = rows.behind()? else {
                 out.owned = false;
                 continue;
@@ -368,8 +374,9 @@ pub(super) enum State {
     /// Right, or not like anything known here.
     Fine,
     /// Like Bro Tools once left them, as far as anyone can tell. This is the
-    /// document with numbers that follow the strips.
-    Mended(Vec<u8>),
+    /// document with numbers that follow the strips, and whether that changes more
+    /// than those of other playlists.
+    Mended(Vec<u8>, bool),
     /// Wrong in the same way, but the right ones cannot be told.
     Wrong,
 }
@@ -396,5 +403,5 @@ pub(super) fn state(raw: &[u8], doc: &Document) -> State {
     for (at, bytes) in new {
         data[at..at + 4].copy_from_slice(&bytes);
     }
-    State::Mended(unmask(&data))
+    State::Mended(unmask(&data), numbers.tracks)
 }
