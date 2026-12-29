@@ -4,6 +4,7 @@ use super::index::Song;
 use super::order::{all_stay, names, put, several, tables};
 use super::remove::delete;
 use super::*;
+use crate::Strips;
 use std::collections::BTreeSet;
 
 /// The file `new`, with the numbers in strips that they had in `old`.
@@ -17,14 +18,19 @@ fn stale(old: &[u8], new: &[u8]) -> Vec<u8> {
     }
     unmask(&out)
 }
-/// Saves a session as it was opened. Then whether it names wrong numbers, and
-/// whether a repair.
-fn kept(raw: &[u8]) -> (Vec<u8>, Vec<String>, [bool; 2]) {
+/// Saves a session as it was opened.
+fn kept(raw: &[u8]) -> (Vec<u8>, Vec<String>, Strips) {
     let song = Song::new(raw);
     let (now, original) = song.open();
     let out = original.rewrite(&now).unwrap();
-    let named = [out.wrong.is_some(), out.repaired.is_some()];
-    (out.bytes, out.missing, named)
+    (out.bytes, out.missing, out.strips)
+}
+/// The same after the user chose a repair.
+fn mended(raw: &[u8]) -> (Vec<u8>, Vec<String>, Strips) {
+    let song = Song::new(raw);
+    let (now, original) = song.open();
+    let out = original.rewrite_repaired(&now).unwrap();
+    (out.bytes, out.missing, out.strips)
 }
 /// The same for a real session, with a new order or fewer tracks in `good`.
 pub(super) fn comes_right(audio: &Path, raw: &[u8], good: &[u8]) {
@@ -47,9 +53,18 @@ pub(super) fn comes_right(audio: &Path, raw: &[u8], good: &[u8]) {
         .unwrap()
         .session;
     now.bind_media(&project).unwrap();
-    let (bytes, lost) = saved(&bad, audio, &project, &now);
-    assert_eq!(lost, Vec::<String>::new());
-    assert!(bytes == good);
+    for (repair, bytes, strips) in [
+        (false, &bad[..], Strips::Repairable),
+        (true, good, Strips::Repaired),
+    ] {
+        let earlier = super::super::Earlier {
+            repair,
+            ..super::super::Before::Nothing.into()
+        };
+        let out = super::super::save(&bad, audio, true, &project, &now, earlier).unwrap();
+        assert_eq!((out.missing, out.strips), (vec![], strips));
+        assert!(out.bytes == bytes);
+    }
 }
 
 /// A session, its tracks in a new order, and those that go.
@@ -59,7 +74,7 @@ type Edit = (
     &'static [&'static str],
 );
 #[test]
-fn a_save_puts_old_numbers_right() {
+fn only_a_chosen_repair_puts_old_numbers_right() {
     let more = several(&[("Keys", 2), ("Keys", 3), ("Mono", 2)]);
     let sets: [Edit; 5] = [
         (tables(&[]), &["Wide", "Keys", "Room", "Mono", "Hall"], &[]),
@@ -82,17 +97,24 @@ fn a_save_puts_old_numbers_right() {
         let good = good.bytes;
         let bad = stale(&raw, &good);
         assert!(bad != good);
+        // An order that differs in a consistent way stays without the answer.
         let (bytes, lost, named) = kept(&bad);
-        assert_eq!((lost, named), (vec![], [false, true]));
+        assert_eq!((lost, named), (vec![], Strips::Repairable));
+        assert!(bytes == bad);
+        let (bytes, lost, named) = mended(&bad);
+        assert_eq!((lost, named), (vec![], Strips::Repaired));
         assert!(bytes == good, "{order:?} {gone:?}");
         let (bytes, _, named) = kept(&good);
-        assert!(bytes == good && named == [false; 2]);
-        // Tracks move and go in it like in any other.
+        assert!(bytes == good && named == Strips::Fine);
+        // Tracks stay in it without a repair, and with it move like in any other.
         let song = Song::new(&bad);
         let (first, original) = song.open();
         let mut now = first.clone();
         put(&mut now, &["Hall", "Keys"]);
         let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Track order"]);
+        assert!(out.bytes == bad);
+        let out = original.rewrite_repaired(&now).unwrap();
         assert_eq!(out.missing, Vec::<String>::new());
         assert!(check::order::reordered(&good, &out.bytes) > 0);
         assert_eq!(names(&Song::new(&out.bytes).open().0), names(&now));
@@ -164,18 +186,18 @@ fn numbers_that_do_not_fit_are_left_alone() {
         ),
     ] {
         let (bytes, lost, named) = kept(&raw);
-        assert_eq!((lost, named), (vec![], [false; 2]), "{what}");
+        assert_eq!((lost, named), (vec![], Strips::Fine), "{what}");
         assert!(bytes == raw, "{what}");
         let song = Song::new(&raw);
         let (mut now, original) = song.open();
         put(&mut now, &["Mono", "Keys"]);
         let out = original.rewrite(&now).unwrap();
         assert_eq!(out.missing, ["Track order"], "{what}");
-        assert!(out.bytes == raw && out.wrong.is_none(), "{what}");
+        assert!(out.bytes == raw && out.strips == Strips::Fine, "{what}");
     }
 }
 #[test]
-fn a_repair_is_told_once() {
+fn nothing_is_left_to_repair_after_it() {
     let raw = document(&tables(&[]), 0xc5);
     let song = Song::new(&raw);
     let (mut now, original) = song.open();
@@ -183,11 +205,69 @@ fn a_repair_is_told_once() {
     let good = original.rewrite(&now).unwrap().bytes;
     let song = Song::new(&stale(&raw, &good));
     let (now, mut original) = song.open();
-    let out = original.rewrite(&now).unwrap();
-    assert!(out.repaired.is_some());
+    let out = original.rewrite_repaired(&now).unwrap();
+    assert_eq!(out.strips, Strips::Repaired);
     original.replace(out).unwrap();
-    let out = original.rewrite(&now).unwrap();
-    assert!(out.bytes == good && out.repaired.is_none() && out.wrong.is_none());
+    // The next saves keep it without being told.
+    for out in [original.rewrite(&now), original.rewrite_repaired(&now)] {
+        let out = out.unwrap();
+        assert!(out.bytes == good && out.strips == Strips::Fine);
+    }
+}
+#[test]
+fn other_edits_leave_old_numbers_alone() {
+    let bad = old_numbers();
+    let song = Song::new(&bad);
+    let (mut now, mut original) = song.open();
+    // Their places come from the same document with right numbers.
+    let numbers = |raw: &[u8], right: &[u8]| {
+        let (data, mut other) = (unmask(raw), unmask(right));
+        let mut out = std::collections::BTreeMap::new();
+        for (id, spots) in check::order::tracks(right).spots {
+            for at in spots {
+                let own = &data[at..at + 4];
+                other[at..at + 4].copy_from_slice(own);
+                out.entry(id).or_insert(vec![]).push(own.to_vec());
+            }
+        }
+        assert!(other == data, "more than the numbers differs");
+        out
+    };
+    let before = numbers(&bad, &mended(&bad).0);
+    for name in ["A longer name", "B"] {
+        let mono = now.tracks.iter_mut().find(|t| t.origin.is_some());
+        mono.unwrap().name = name.into();
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!((out.missing.len(), out.strips), (0, Strips::Repairable));
+        let right = original.rewrite_repaired(&now).unwrap().bytes;
+        assert!(out.bytes != bad && right != out.bytes);
+        assert_eq!(numbers(&out.bytes, &right), before);
+        original.replace(out).unwrap();
+    }
+}
+/// A session whose tracks moved without their numbers.
+fn old_numbers() -> Vec<u8> {
+    let raw = document(&several(&[]), 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    put(&mut now, &["Bass", "Wide", "Hall", "Keys", "Mono"]);
+    stale(&raw, &original.rewrite(&now).unwrap().bytes)
+}
+/// The tests of the window open these files. To make them again, run this with
+/// BROTOOLS_WRITE_SAMPLES set.
+#[test]
+fn the_samples_of_the_app_are_these_sessions() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ptx/tests");
+    for (name, raw) in [
+        ("old-numbers.dat", old_numbers()),
+        ("lost-numbers.dat", document(&nobody(9), 0xc5)),
+    ] {
+        let path = folder.join(name);
+        if std::env::var_os("BROTOOLS_WRITE_SAMPLES").is_some() {
+            fs::write(&path, &raw).unwrap();
+        }
+        assert!(fs::read(&path).unwrap() == raw, "{name}");
+    }
 }
 /// Another number of audio playlists.
 fn resized(mut blocks: Vec<Vec<u8>>, rows: usize) -> Vec<Vec<u8>> {
@@ -215,7 +295,7 @@ fn numbers_that_cannot_be_told_are_named_on_every_save() {
     all_stay("nobody", &blocks);
     let raw = document(&blocks, 0xc5);
     let (bytes, lost, named) = kept(&raw);
-    assert_eq!((lost, named), (vec![], [true, false]));
+    assert_eq!((lost, named), (vec![], Strips::Wrong));
     assert!(bytes == raw);
     // Other edits are saved, and the next save names it again.
     let song = Song::new(&raw);
@@ -225,7 +305,7 @@ fn numbers_that_cannot_be_told_are_named_on_every_save() {
         mono.unwrap().name = name.into();
         let out = original.rewrite(&now).unwrap();
         assert_eq!(out.missing, Vec::<String>::new());
-        assert!(out.wrong.is_some() && out.repaired.is_none() && out.bytes != raw);
+        assert!(out.strips == Strips::Wrong && out.bytes != raw);
         original.replace(out).unwrap();
     }
 }
@@ -235,27 +315,35 @@ fn a_playlist_of_nobody_alone_is_no_fault() {
     all_stay("nobody", &blocks);
     let raw = document(&blocks, 0xc5);
     let (bytes, lost, named) = kept(&raw);
-    assert_eq!((lost, named), (vec![], [false; 2]));
+    assert_eq!((lost, named), (vec![], Strips::Fine));
     assert!(bytes == raw);
 }
 #[test]
 fn other_playlists_have_to_fit_their_rows() {
     let several = |more: &[_], rows| resized(several(more), rows);
     for (what, blocks, wrong) in [
-        ("a gap", several(&[("Mono", 2), ("Wide", 4)], 4), false),
+        (
+            "a gap",
+            several(&[("Mono", 2), ("Wide", 4)], 4),
+            Strips::Fine,
+        ),
         (
             "too few rows",
             several(&[("Mono", 2), ("Wide", 3)], 3),
-            false,
+            Strips::Fine,
         ),
-        ("one of nobody", several(&[("Mono", 3)], 4), false),
+        ("one of nobody", several(&[("Mono", 3)], 4), Strips::Fine),
         // The last track went, and the row of the other playlist went down.
-        ("behind the last row", several(&[("Mono", 4)], 4), true),
+        (
+            "behind the last row",
+            several(&[("Mono", 4)], 4),
+            Strips::Wrong,
+        ),
     ] {
         all_stay(what, &blocks);
         let raw = document(&blocks, 0xc5);
         let (bytes, lost, named) = kept(&raw);
-        assert_eq!((lost, named), (vec![], [wrong, false]), "{what}");
+        assert_eq!((lost, named), (vec![], wrong), "{what}");
         assert!(bytes == raw, "{what}");
     }
 }
@@ -300,7 +388,7 @@ fn rows_in_another_order_than_the_strips_are_left_alone() {
     }
     let raw = unmask(&data);
     let (bytes, lost, named) = kept(&raw);
-    assert_eq!((lost, named), (vec![], [false; 2]));
+    assert_eq!((lost, named), (vec![], Strips::Fine));
     assert!(bytes == raw);
 }
 /// What is at a place: nothing, or a kind of track and its row. Kind 2 has none.
