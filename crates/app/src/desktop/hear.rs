@@ -477,8 +477,12 @@ impl Studio {
         }
     }
     /// Plays from the next block on. Inputs heard meanwhile go on.
-    pub(super) fn start(&mut self, player: Player) -> Result<Playback> {
-        self.open_out(player.sample_rate())?.play(player, None)
+    pub(super) fn start(&mut self, player: Player, last: Option<&Playback>) -> Result<Playback> {
+        let out = self.open_out(player.sample_rate())?;
+        match last {
+            Some(last) => out.follow(player, last),
+            None => out.play(player, None),
+        }
     }
     /// Records and plays from the next block on. Of the armed tracks, those in
     /// `heard` are heard from that block on, the others once they are punched.
