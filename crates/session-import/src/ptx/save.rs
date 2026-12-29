@@ -608,7 +608,11 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
 }
 fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     let mut b = b.clone();
-    align(a, &mut b, was);
+    // Tracks made up on opening have no place in the file, so nothing of them is
+    // rounded there.
+    if a.origin.is_some() {
+        align(a, &mut b, was);
+    }
     for (what, same) in [
         ("name", a.name == b.name),
         ("fader", a.gain == b.gain),
