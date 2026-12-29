@@ -13,6 +13,8 @@ pub(super) enum Audio {
         /// No other audio track lay between them.
         dense: bool,
     },
+    /// Automation without its clips.
+    Curves(special::Curves),
 }
 pub(super) struct Lane {
     /// The mark of the track it came from.
