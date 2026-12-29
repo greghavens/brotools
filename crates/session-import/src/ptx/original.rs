@@ -1,5 +1,8 @@
 //! The Pro Tools file an open session came from, and goes back into.
-use super::{Before, Place, Sources, container, document::Document, exactly, local_audio, read};
+use super::{
+    Before, FileId, Place, Sources, container, document::Document, exactly, identity, local_audio,
+    read,
+};
 use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -39,19 +42,32 @@ impl Recording {
         format!("{to} is not the recording of this session").into()
     }
 }
-/// Size, time of the last change and, where there is one, the number of a file.
-type Stamp = (u64, std::time::SystemTime, [i64; 4]);
+/// Size, times of the last change, and which file it is.
+type Stamp = (u64, std::time::SystemTime, (i64, i64), FileId);
 fn stamp(path: &Path) -> Result<Stamp> {
+    let id = identity(path)?;
     let about = fs::metadata(path)?;
     #[cfg(unix)]
-    let number = {
+    let changed = {
         use std::os::unix::fs::MetadataExt;
-        let id = [about.dev().cast_signed(), about.ino().cast_signed()];
-        [id[0], id[1], about.ctime(), about.ctime_nsec()]
+        (about.ctime(), about.ctime_nsec())
     };
     #[cfg(not(unix))]
-    let number = [0; 4];
-    Ok((about.len(), about.modified()?, number))
+    let changed = (0, 0);
+    Ok((about.len(), about.modified()?, changed, id))
+}
+/// Opening refuses two recordings in one stored file, so a save does as well.
+fn apart<'a>(files: impl Iterator<Item = &'a Path>) -> Result<()> {
+    let mut seen = HashMap::new();
+    for file in files {
+        if let Some(other) = seen.insert(identity(file)?, file)
+            && other != file
+        {
+            let (a, b) = (other.display(), file.display());
+            return Err(format!("{a} and {b} are one file, but two recordings").into());
+        }
+    }
+    Ok(())
 }
 /// A session after its file was written to another place.
 pub struct Moved {
@@ -119,11 +135,17 @@ fn folder(path: &Path) -> &Path {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
-/// Writes a file that must not exist yet, whole or not at all.
-fn publish(path: &Path, write: impl FnOnce(&mut NamedTempFile) -> Result<()>) -> Result<()> {
+/// Writes a file that must not exist yet, whole or not at all. The check runs
+/// last, when only the name is missing.
+pub(super) fn publish(
+    path: &Path,
+    write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut temp = NamedTempFile::new_in(folder(path))?;
     write(&mut temp)?;
     temp.as_file().sync_all()?;
+    check()?;
     temp.persist_noclobber(path)
         .map_err(|e| format!("{}: {}", path.display(), e.error))?;
     Ok(())
@@ -140,13 +162,14 @@ impl Copies {
                 if !folder(to).is_dir() {
                     fs::create_dir(folder(to))?;
                 }
-                publish(to, |file| {
+                let write = |file: &mut NamedTempFile| {
                     crate::copy_recording(from, file)?;
                     match file_sha256(file.path())? == *sha256 {
                         true => Ok(()),
                         false => Err(format!("{} changed, save again", from.display()).into()),
                     }
-                })?;
+                };
+                publish(to, write, || Ok(()))?;
             }
         }
         Ok(())
@@ -164,7 +187,9 @@ impl Copies {
             }
             stamp(&r.to)
         };
-        self.files.iter().map(look).collect()
+        let stamps = self.files.iter().map(look).collect::<Result<_>>()?;
+        apart(self.files.iter().map(|r| r.to.as_path()))?;
+        Ok(stamps)
     }
     /// Fails if anything changed since these stamps were taken.
     pub(super) fn unchanged(&self, home: &Path, stamps: &[Stamp]) -> Result<()> {
@@ -296,15 +321,10 @@ impl Original {
             }
             audio = None;
         }
-        publish(path, |file| {
-            file.write_all(&bytes)?;
-            if away.is_some() {
-                // The file is ready before the last look at the recordings.
-                file.as_file().sync_all()?;
-                let stamps = plan.confirm(&home)?;
-                plan.unchanged(&home, &stamps)?;
-            }
-            Ok(())
+        let write = |file: &mut NamedTempFile| Ok(file.write_all(&bytes)?);
+        publish(path, write, || match away {
+            Some(_) => plan.confirm(&home).map(drop),
+            None => Ok(()),
         })?;
         let original = Self {
             path: path.to_owned(),
@@ -383,6 +403,8 @@ impl Original {
             };
             plan.files.push(Recording { from, to, sha256 });
         }
+        let there = plan.files.iter().map(|r| r.to.as_path());
+        apart(there.filter(|to| to.exists()))?;
         Ok(plan)
     }
 
@@ -396,7 +418,7 @@ impl Original {
     /// still be saved to its own file. Returns what was written.
     pub fn keep_beside(&self, snapshot: &Path) -> Result<Vec<PathBuf>> {
         let [document, note] = Self::beside(snapshot);
-        publish(&document, |f| Ok(f.write_all(&self.raw)?))?;
+        publish(&document, |f| Ok(f.write_all(&self.raw)?), || Ok(()))?;
         let about = Note {
             path: std::path::absolute(&self.path)?,
             audio: self.audio.as_ref().map(std::path::absolute).transpose()?,
@@ -405,7 +427,11 @@ impl Original {
             disk: self.disk.as_ref().map(|d| sha256(d)),
             last: self.last.as_deref().cloned(),
         };
-        publish(&note, |f| Ok(serde_json::to_writer_pretty(f, &about)?))?;
+        publish(
+            &note,
+            |f| Ok(serde_json::to_writer_pretty(f, &about)?),
+            || Ok(()),
+        )?;
         Ok(vec![document, note])
     }
     /// The file an autosaved session belongs to, if it is a Pro Tools one.
