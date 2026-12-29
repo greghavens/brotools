@@ -566,3 +566,62 @@ fn a_dense_map_is_no_slower_to_name() -> Result<()> {
     assert_eq!(quarter(&doc, 12_000)?, near + 90);
     Ok(())
 }
+#[test]
+fn repeats_count_ticks_that_share_a_frame() -> Result<()> {
+    let mut doc = session(48_000);
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let mut midi = MidiTrack::empty(32_000, "Keys");
+    let turn = |tick, value| Event {
+        tick,
+        status: 0xb0,
+        meta: None,
+        data: vec![1, value],
+    };
+    let events = Arc::make_mut(&mut midi.events);
+    events.splice(1..1, [turn(32_007, 1), turn(32_008, 2)]);
+    events.last_mut().unwrap().tick = 32_008;
+    keys.midi = Some(midi);
+    doc.tracks.push(keys);
+    doc.identify_beat(24_002..24_002, bar(1), bar(1))?;
+    let all = std::collections::BTreeSet::from([1]);
+    let ticks = |doc: &Session| {
+        let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+        let own = events.iter().filter(|e| e.status == 0xb0);
+        own.map(|e| (e.tick, e.data[1])).collect::<Vec<_>>()
+    };
+    for (shuffle, last) in [(false, None), (true, Some((96_019, 2)))] {
+        let mut next = doc.clone();
+        let made = next.repeat_notes(&all, 0..48_008, 1, shuffle, false)?;
+        let found = ticks(&next);
+        // The copy ends in the last tick, and what followed begins behind it.
+        assert_eq!(found.first(), Some(&(32_007, 1)), "{found:?}");
+        assert!(
+            found.contains(&(96_018, 1)) || found.contains(&(96_018, 2)),
+            "{found:?}"
+        );
+        assert_eq!(found.last().copied().filter(|_| shuffle), last, "{found:?}");
+        let at = Score::compile(&next)?.frame_at_tick(96_018)?;
+        assert!(made.contains(&at), "{made:?}");
+    }
+    Ok(())
+}
+#[test]
+fn automation_of_silence_keeps_its_shape_ahead_of_bar_one() -> Result<()> {
+    use brotools_engine::{GainPoint, Moves};
+    let mut doc = late_start()?;
+    let point = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    doc.tracks[1].gain_points = [point(144_000, 0.), point(168_000, 1.)].into();
+    let range = 144_000..168_000;
+    let beats = doc.beats_of(&range)?;
+    let part = doc.copy_automation(1, range, Moves::All)?;
+    // Wholly ahead of bar 1, and across it.
+    for to in [0..24_000, 36_000..60_000] {
+        assert_eq!(part.fitted(&doc, &beats, to)?, part);
+    }
+    Ok(())
+}
