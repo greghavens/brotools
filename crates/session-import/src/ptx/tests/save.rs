@@ -515,7 +515,30 @@ fn track_state_the_format_does_not_get_is_reported() {
     let group = brotools_engine::Group::new(1, "Kit");
     desk.now.grouping.groups.push(group);
     let (_, lost) = desk.save();
-    assert_eq!(lost, ["Groups", "Mono: folder, groups and state"]);
+    assert_eq!(lost, ["Groups", "Mono: shown or hidden"]);
+    // Each loss has its own line, also beside an edit that can be written.
+    let mut desk = Desk::new(&sample());
+    desk.now.join_sides();
+    for name in ["Mono", "Wide"] {
+        let track = desk.track(name);
+        track.clips.iter_mut().for_each(|c| c.start += 10);
+        track.props.comments = "Sing louder".into();
+        track.props.hidden = true;
+        track.props.inactive = true;
+        track.props.groups.insert(1);
+        track.props.within = Some(1);
+    }
+    let states = [
+        "place in a folder",
+        "groups",
+        "active or inactive",
+        "shown or hidden",
+        "comments",
+    ];
+    let (saved, lost) = desk.save();
+    let all = ["Mono", "Wide"].map(|n| states.map(|s| format!("{n}: {s}")));
+    assert_eq!(lost, all.concat());
+    assert!(saved != desk.raw, "the clips have moved");
 }
 
 #[test]
@@ -524,7 +547,7 @@ fn colors_are_reported_and_hold_nothing_else_back() {
     let plain = desk.now.clone();
     desk.track("Mono").props.color = Some([1, 2, 3]);
     desk.track("Mono").clips.last_mut().unwrap().props.color = Some([4, 5, 6]);
-    let lost = ["Mono: color", "Mono: clip colors"];
+    let lost = ["Mono: clip colors", "Mono: color"];
     assert_eq!(
         desk.save(),
         (desk.raw.clone(), lost.map(String::from).into())
@@ -745,7 +768,7 @@ fn a_color_on_a_stereo_track_is_one_loss() {
     let wide = desk.track("Wide");
     wide.props.color = Some([1, 2, 3]);
     wide.clips[0].props.color = Some([4, 5, 6]);
-    assert_eq!(desk.save().1, ["Wide: color", "Wide: clip colors"]);
+    assert_eq!(desk.save().1, ["Wide: clip colors", "Wide: color"]);
 }
 
 /// The generated session with a change to the core and the end of every clip.
