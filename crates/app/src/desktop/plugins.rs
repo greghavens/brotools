@@ -29,6 +29,7 @@ pub(super) struct Racks {
 }
 /// Where every insert went, by its old track and place. An insert that is
 /// still the one it was, with the settings it had, keeps its file.
+#[derive(Default)]
 pub(super) struct Trail(Vec<Option<(usize, Chain)>>);
 type Chain = Vec<Option<(usize, bool)>>;
 impl Trail {
@@ -37,6 +38,32 @@ impl Trail {
             |t: &brotools_engine::Track| (0..t.inserts.len()).map(|i| Some((i, true))).collect();
         let all = doc.tracks.iter().enumerate();
         Self(all.map(|(n, t)| Some((n, chain(t)))).collect())
+    }
+    /// Where a track went.
+    pub fn track(&self, old: usize) -> Option<usize> {
+        self.0.get(old)?.as_ref().map(|t| t.0)
+    }
+    /// Where an insert went.
+    pub fn insert(&self, track: usize, slot: usize) -> Option<(usize, usize)> {
+        let (to, chain) = self.0.get(track)?.as_ref()?;
+        Some((*to, chain.get(slot)?.as_ref()?.0))
+    }
+    /// Go on by all that this one went.
+    pub fn join(&mut self, next: &Self) {
+        for track in &mut self.0 {
+            let Some((at, chain)) = track else { continue };
+            let Some(Some((to, places))) = next.0.get(*at) else {
+                *track = None;
+                continue;
+            };
+            for slot in chain {
+                *slot = slot.and_then(|(i, same)| {
+                    let (i, still) = places.get(i).copied().flatten()?;
+                    Some((i, same && still))
+                });
+            }
+            *at = *to;
+        }
     }
     /// Go on by one operation, which changes no more than one place of a chain.
     pub fn step(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
@@ -198,8 +225,8 @@ impl Racks {
         (self.gesture, self.audition) = (None, None);
         self.shelf.clear();
     }
-    /// Windows and settings follow their inserts.
-    pub fn follow(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
+    /// Windows and settings follow their inserts. Returns where those went.
+    pub fn follow(&mut self, places: &[Option<usize>], old: &Session, new: &Session) -> Trail {
         (self.gesture, self.audition) = (None, None);
         let trail = self.plan.take().unwrap_or_else(|| {
             let mut trail = Trail::new(old);
@@ -236,6 +263,7 @@ impl Racks {
         });
         let target = |id: &u64| self.open.iter().any(|r| r.id == *id);
         self.target = self.target.filter(target);
+        trail
     }
     /// One window for each insert. The target stays, or else the newest.
     fn part(&mut self, doc: &Session) {
@@ -339,14 +367,7 @@ impl Studio {
             }
         }
         if let Some((_, count)) = self.playback.as_ref().and_then(|p| p.count.as_ref()) {
-            for (track, live) in doc.tracks.iter().zip(count.iter()) {
-                let inserts = track.inserts.iter().skip(click::held(track));
-                for (insert, live) in inserts.zip(live) {
-                    if let Some(live) = live {
-                        live.update(&self.click.counted(insert));
-                    }
-                }
-            }
+            self.counted.wire(doc, &self.click, count);
         }
         self.ears.rewired(doc);
         self.ears.retry();
