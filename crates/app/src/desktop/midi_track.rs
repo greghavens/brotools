@@ -103,16 +103,20 @@ impl Strip<'_> {
             return false;
         }
         let drew = hand.drawing();
-        did.extend(hand.touch(ui, touch, &pane, self.mode == tools::Mode::Spot));
-        // What a stroke of the pencil will choose is there when it ends.
-        let took = touch.drag_started() && !hand.drawing();
-        if touch.clicked() || took || drew && touch.drag_stopped() {
+        let new = hand.touch(ui, touch, &pane, self.mode == tools::Mode::Spot);
+        // A stroke of the pencil chooses its track once it is written.
+        let stroke = drew || hand.drawing() || new.iter().any(of_a_stroke);
+        did.extend(new);
+        if !stroke && (touch.clicked() || touch.drag_started()) {
             // The track is chosen, whatever became of its notes.
             hand.turn += 1;
             *lane = Some(self.track);
         }
         true
     }
+}
+fn of_a_stroke(did: &Did) -> bool {
+    matches!(did, Did::Preview(..) | Did::Crowd | Did::Draw(_))
 }
 /// Rows for every note in use with some room around, as large as the track
 /// allows.
@@ -211,16 +215,26 @@ impl Studio {
         if did.is_empty() {
             return;
         }
-        // Notes were taken hold of, so nothing else is. A stroke of the pencil
-        // chooses its notes once it wrote them.
-        let nothing = |d: &Did| matches!(d, Did::Preview(..) | Did::Crowd);
-        if !did.iter().all(nothing) {
+        // Notes were taken hold of, so nothing else is.
+        if !did.iter().all(of_a_stroke) {
             self.selection = None;
             self.span = None;
         }
+        let drawn = did.iter().find_map(|d| match d {
+            Did::Draw(edits) => edits.first().map(|e| e.0),
+            _ => None,
+        });
         let mut hand = std::mem::take(&mut self.editors.edit);
+        let turn = hand.turn;
         self.editors.away = true;
         self.obey(&mut hand, None, did);
+        // The hand chooses the notes of a stroke once they are written. One that
+        // was refused leaves everything as it was.
+        if drawn.is_some() && hand.turn != turn {
+            self.selection = None;
+            self.span = None;
+            self.paste_target = drawn;
+        }
         self.editors.edit = hand;
         self.editors.away = false;
     }

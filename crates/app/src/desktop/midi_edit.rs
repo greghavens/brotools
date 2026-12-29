@@ -167,19 +167,21 @@ impl Studio {
         let mut left = Vec::new();
         for did in did {
             match did {
-                Did::Edit(_) | Did::Copy(_) => match self.edit_midi(|doc| match did {
-                    Did::Copy(all) => copy(doc, all),
-                    Did::Edit(edits) => write(doc, edits),
-                    _ => Ok(BTreeSet::new()),
-                }) {
-                    Ok(written) => {
-                        hand.time(None);
-                        if let (Some(doc), false) = (&self.doc, written.is_empty()) {
-                            hand.choose(doc, written);
+                Did::Edit(_) | Did::Draw(_) | Did::Copy(_) => {
+                    match self.edit_midi(|doc| match did {
+                        Did::Copy(all) => copy(doc, all),
+                        Did::Edit(edits) | Did::Draw(edits) => write(doc, edits),
+                        _ => Ok(BTreeSet::new()),
+                    }) {
+                        Ok(written) => {
+                            hand.time(None);
+                            if let (Some(doc), false) = (&self.doc, written.is_empty()) {
+                                hand.choose(doc, written);
+                            }
                         }
+                        Err(e) => self.status = format!("Error · {e}"),
                     }
-                    Err(e) => self.status = format!("Error · {e}"),
-                },
+                }
                 Did::Seek(tick) => {
                     let Some(doc) = &self.doc else { continue };
                     let frame = Bars::new(doc, &self.score).frame(tick);
@@ -537,11 +539,18 @@ impl Studio {
     /// Play this beside the transport, which goes on later from where it was
     /// paused. The output has room for one of them.
     pub(super) fn start_audition(&mut self, player: Player) -> Result<Playback> {
+        self.lend_output();
+        self.start(player, None)
+    }
+    /// End the transport's stream for a preview. A pause goes on afterwards,
+    /// also one that an earlier preview ended.
+    pub(super) fn lend_output(&mut self) {
         if let Some(play) = &self.playback {
             self.cursor = play.ctrl.cursor();
-            self.end_playback(if self.paused { "Paused" } else { "Stopped" });
+            let paused = self.paused;
+            self.end_playback(if paused { "Paused" } else { "Stopped" });
+            self.aside = paused;
         }
-        self.start(player, None)
     }
     fn try_sound(&mut self, track: usize, key: u8, velocity: u8) -> Result<()> {
         let Some(doc) = &self.doc else { return Ok(()) };

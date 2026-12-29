@@ -470,8 +470,10 @@ fn undoing_a_stroke_of_the_pencil_brings_the_selection_back() -> Result<()> {
         pressed,
         modifiers: Default::default(),
     };
-    // A click, and a drag that sets the length, over a clip and over a range.
-    for (drag, clip) in [(false, false), (false, true), (true, false), (true, true)] {
+    // A click, a drag that sets the length, and one that goes to another pitch,
+    // over a clip and over a range.
+    let ways = [None, Some(0.1), Some(0.9)];
+    for (drag, clip) in ways.into_iter().flat_map(|w| [(w, false), (w, true)]) {
         let mut w = window()?;
         w.studio.tool = tools::Tool::Pencil;
         match clip {
@@ -490,8 +492,8 @@ fn undoing_a_stroke_of_the_pencil_brings_the_selection_back() -> Result<()> {
         let steps = w.studio.history.done();
         // Above the notes there are, with a frame for every move of the button.
         let from = w.at(0.2, 2, 0.1);
-        if drag {
-            w.drag(from, w.at(0.6, 2, 0.1));
+        if let Some(down) = drag {
+            w.drag(from, w.at(0.23, 2, down));
         } else {
             w.frame(vec![egui::Event::PointerMoved(from)]);
             w.frame(vec![button(from, true)]);
@@ -514,5 +516,87 @@ fn undoing_a_stroke_of_the_pencil_brings_the_selection_back() -> Result<()> {
         act(&mut w, Action::Undo(true));
         assert!(drawn(&w));
     }
+    Ok(())
+}
+#[test]
+fn a_stroke_that_is_given_up_leaves_the_selection_alone() -> Result<()> {
+    let mut w = window()?;
+    w.studio.tool = tools::Tool::Pencil;
+    mark(&mut w, (0, 1), 9_000..20_000);
+    w.studio.paste_target = Some(1);
+    w.frame(vec![]);
+    let state = |w: &Window| {
+        let s = &w.studio;
+        let turn = s.editors.edit.turn;
+        (s.span.clone(), s.paste_target, turn, s.history.done())
+    };
+    let before = state(&w);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let (from, to) = (w.at(0.2, 2, 0.1), w.at(0.23, 2, 0.9));
+    w.frame(vec![egui::Event::PointerMoved(from)]);
+    w.frame(vec![button(from, true)]);
+    w.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+    w.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(w.studio.editors.edit.drawing());
+    w.frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    w.frame(vec![button(to, false)]);
+    w.frame(vec![]);
+    assert!(!w.studio.editors.edit.drawing());
+    assert_eq!(state(&w), before);
+    Ok(())
+}
+#[test]
+fn a_refused_stroke_beside_a_held_fader_leaves_the_selection_alone() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, (0, 1), 9_000..20_000);
+    w.studio.paste_target = Some(1);
+    w.frame(vec![]);
+    let state = |w: &Window| {
+        let s = &w.studio;
+        (s.span.clone(), s.paste_target, s.editors.edit.turn)
+    };
+    let (before, steps) = (state(&w), w.studio.history.done());
+    // A fader that is still held becomes a step of its own with the next edit.
+    let hold = |w: &mut Window, gain| {
+        w.studio.mix_before = w.studio.doc.clone();
+        w.studio.doc.as_mut().unwrap().tracks[0].gain = gain;
+    };
+    let note = |key| brotools_engine::midi::NoteEdit {
+        channel: 0,
+        key,
+        velocity: 80,
+        tick: 200,
+        length: 300,
+    };
+    let stroke = |key| vec![roll::Did::Draw(vec![(2, (None, Some(note(key))))])];
+    hold(&mut w, 0.5);
+    // It would lie around the note of this pitch that is there.
+    w.studio.track_notes_did(stroke(62));
+    assert!(w.studio.status.contains("overlap"), "{}", w.studio.status);
+    assert_eq!(w.studio.history.done(), steps + 1);
+    assert_eq!(state(&w), before);
+    // One that is written chooses its notes, and Undo gives the range back.
+    w.frame(vec![]);
+    hold(&mut w, 0.6);
+    w.studio.track_notes_did(stroke(70));
+    assert_eq!(w.studio.history.done(), steps + 3);
+    assert_eq!((&w.studio.span, w.studio.paste_target), (&None, Some(2)));
+    w.frame(vec![]);
+    act(&mut w, Action::Undo(false));
+    assert_eq!(
+        (w.studio.span.clone(), w.studio.paste_target),
+        (before.0, before.1)
+    );
     Ok(())
 }
