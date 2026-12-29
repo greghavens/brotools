@@ -155,3 +155,57 @@ fn merge_keeps_what_is_there_but_not_in_loop_record() {
     assert_eq!(room.keys.how(true), Overdub::Replace);
     assert_eq!(room.keys.how(false), Overdub::Merge(Merge::UntilNext));
 }
+
+#[test]
+fn the_merge_button_turns_and_offers_both_releases() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (ctx, mut keys) = (egui::Context::default(), KeyTake::default());
+    let place = Rect::from_min_size(egui::pos2(20., 20.), vec2(31., 20.));
+    let mut time = 0.;
+    let mut frame = |keys: &mut KeyTake, looped, events| {
+        time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 300.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| keys.merge_button(ui, place, looped));
+        });
+        let words = out.shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => {
+                Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+            }
+            _ => None,
+        });
+        words.collect::<Vec<_>>()
+    };
+    let mut click = |keys: &mut KeyTake, looped, pos, button| {
+        frame(keys, looped, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let event = Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(keys, looped, vec![event]);
+        }
+        frame(keys, looped, vec![]);
+        frame(keys, looped, vec![])
+    };
+    let (left, right) = (PointerButton::Primary, PointerButton::Secondary);
+    click(&mut keys, false, place.center(), left);
+    assert!(keys.merge);
+    // In Loop Record it can be neither turned nor set up.
+    click(&mut keys, true, place.center(), left);
+    let words = click(&mut keys, true, place.center(), right);
+    assert!(keys.merge && !words.iter().any(|w| w.0 == "Latch"));
+    let words = click(&mut keys, false, place.center(), right);
+    let at = words.iter().find(|w| w.0 == "Latch Until Next Event");
+    click(&mut keys, false, at.expect("the menu").1, left);
+    assert_eq!((keys.merge, keys.release), (true, Merge::UntilNext));
+    click(&mut keys, false, place.center(), left);
+    assert!(!keys.merge);
+}
