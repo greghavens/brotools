@@ -7,7 +7,8 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The inputs of this computer: what they are called, and which are played.
-/// Every list goes through here, whoever asked for it.
+/// Every list goes through here, whoever asked for it, in the order in which
+/// they were made.
 #[derive(Default)]
 pub(crate) struct Inputs {
     pub called: Called,
@@ -26,30 +27,29 @@ pub(crate) struct Inputs {
     reused: bool,
 }
 impl Inputs {
-    /// Names for a list, and whether it is the newest. An older one changes
-    /// nothing.
-    pub fn look(&mut self, asked: u64, listed: &[Port]) -> (Vec<String>, bool) {
-        let (names, fresh) = self.called.names(asked, listed);
-        if fresh {
-            let before = std::mem::take(&mut self.latest);
-            let since = |p: &Port| before.get(p).copied().unwrap_or(asked);
-            self.latest = listed.iter().map(|p| (p.clone(), since(p))).collect();
-            self.newest = asked;
-            self.meet(listed);
-            self.forget();
-        }
-        (names, fresh)
+    /// Takes a new list and names its ports.
+    pub fn look(&mut self, listed: &[Port]) -> Vec<String> {
+        self.newest += 1;
+        let before = std::mem::take(&mut self.latest);
+        let since = |p: &Port| before.get(p).copied().unwrap_or(self.newest);
+        self.latest = listed.iter().map(|p| (p.clone(), since(p))).collect();
+        self.meet(listed);
+        self.forget();
+        self.called.names(listed)
+    }
+    /// The number of the list since which a port has been there.
+    pub fn since(&self, port: &Port) -> Option<u64> {
+        self.latest.get(port).copied()
     }
     /// The same for a window to choose from.
-    pub fn found(&mut self, asked: u64, listed: &[Port]) -> Vec<Found> {
-        let names = self.look(asked, listed).0;
-        let since = |port| self.latest.get(port).copied().filter(|s| *s <= asked);
+    pub fn found(&mut self, listed: &[Port]) -> Vec<Found> {
+        let names = self.look(listed);
         let all = names.into_iter().zip(listed);
         all.map(|(name, port)| Found {
             name,
             port: port.clone(),
-            since: since(port).unwrap_or(0),
-            asked,
+            since: self.since(port).unwrap_or_default(),
+            asked: self.newest,
         })
         .collect()
     }
@@ -84,7 +84,7 @@ impl Inputs {
                 let model = &f.port.0;
                 let mut port = f.port.clone();
                 // It may have gone since, and another have its identifier.
-                let same = !reused || self.latest.get(&port) == Some(&f.since);
+                let same = !reused || self.since(&port) == Some(f.since);
                 if !same || self.owned(&port) {
                     port.1.clear();
                 }
@@ -103,18 +103,10 @@ impl Inputs {
         let all: BTreeSet<Port> = shown.chain(self.latest.keys().cloned()).collect();
         self.meet(&all);
     }
-    /// The position of an input to play. Nothing if the list is out of date.
-    pub fn open(
-        &mut self,
-        name: &str,
-        asked: u64,
-        listed: &[Port],
-    ) -> Result<Option<usize>, String> {
-        let (names, fresh) = self.look(asked, listed);
-        if !fresh {
-            return Ok(None);
-        }
-        // It can have been switched off since the list was asked for.
+    /// The position of an input to play.
+    pub fn open(&mut self, name: &str, listed: &[Port]) -> Result<usize, String> {
+        let names = self.look(listed);
+        // It can have been switched off meanwhile.
         let Some(port) = self.wanted.get(name) else {
             return Err(format!("{name} is switched off"));
         };
@@ -124,7 +116,7 @@ impl Inputs {
         };
         self.wanted.insert(name.into(), Some(listed[at].clone()));
         self.called.rename(&listed[at], name);
-        Ok(Some(at))
+        Ok(at)
     }
     /// One that has had a port: by its identifier, or because there has never
     /// been more than one of its model.
@@ -155,10 +147,13 @@ impl Inputs {
         if self.wanted.values().flatten().any(|p| p.0 == *model) {
             return Err(unsure(name, model));
         }
-        let twin = |n: &&String| split(n, listed).0 == model;
-        let twins: Vec<_> = self.wanted.keys().filter(twin).cloned().collect();
+        // A name that has a port keeps it, whatever it looks like.
+        let twin = |(n, p): &(&String, &Option<Port>)| p.is_none() && split(n, listed).0 == model;
+        let twins = self.wanted.iter().filter(twin);
+        let twins: Vec<_> = twins.map(|(n, _)| n.clone()).collect();
         let places: Option<Vec<_>> = twins.iter().map(|n| place(n)).collect();
-        let places = places.filter(|all| all.iter().all(|at| listed[*at].0 == *model));
+        let ours = |at: &usize| listed[*at].0 == *model;
+        let places = places.filter(|all| all.iter().all(ours));
         let places = places.ok_or_else(|| {
             format!("{name} cannot be told from other {model} units. Connect all of them")
         })?;
@@ -180,9 +175,8 @@ fn unsure(name: &str, model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// A computer whose lists are numbered by themselves.
     #[derive(Default)]
-    struct Rig(Inputs, u64);
+    struct Rig(Inputs);
     type Ports<'a> = &'a [(&'a str, &'a str)];
     fn listed(ports: Ports) -> Vec<Port> {
         let own = |(name, id): &(&str, &str)| (name.to_string(), id.to_string());
@@ -190,8 +184,7 @@ mod tests {
     }
     impl Rig {
         fn see(&mut self, ports: Ports) -> Vec<Found> {
-            self.1 += 1;
-            self.0.found(self.1, &listed(ports))
+            self.0.found(&listed(ports))
         }
         fn play(&mut self, names: &[&str], seen: &[Found]) {
             let names: Vec<_> = names.iter().map(|n| n.to_string()).collect();
@@ -199,9 +192,7 @@ mod tests {
         }
         /// The identifier of the port that is opened, or why there is none.
         fn open<'a>(&mut self, name: &str, ports: Ports<'a>) -> Result<&'a str, String> {
-            self.1 += 1;
-            let at = self.0.open(name, self.1, &listed(ports))?;
-            Ok(ports[at.expect("the newest list")].1)
+            Ok(ports[self.0.open(name, &listed(ports))?].1)
         }
     }
     const A: (&str, &str) = ("Desk", "1");
@@ -289,9 +280,6 @@ mod tests {
         r.play(&["Desk"], &seen);
         r.play(&["Desk", "Desk #2"], &seen);
         assert_eq!(r.open("Desk #2", &[A, B]), Ok("2"));
-        // A list that was overtaken says nothing about now.
-        let old = r.0.found(1, &listed(&[A, B, C]));
-        assert_eq!(old[2].since, 0);
     }
     #[test]
     fn a_number_belongs_to_the_model_and_not_to_the_name() {
@@ -323,14 +311,11 @@ mod tests {
         assert_eq!(r.open("Desk", &[C]), Ok("3"));
     }
     #[test]
-    fn an_open_that_ends_late_changes_nothing() {
+    fn an_open_after_switching_off_changes_nothing() {
         let mut r = Rig::default();
         let seen = r.see(&[A, B]);
         r.play(&["Desk"], &seen);
-        // It was asked for before the newest list.
-        assert_eq!(r.0.open("Desk", 0, &listed(&[C])), Ok(None));
         assert_eq!(r.open("Desk", &[A, B]), Ok("1"));
-        // Or it was switched off meanwhile.
         r.play(&[], &[]);
         assert_eq!(r.open("Desk", &[A]).unwrap_err(), "Desk is switched off");
         let seen = r.see(&[A]);
@@ -357,19 +342,45 @@ mod tests {
         assert_eq!(r.open("Desk #2", &[A, B]), Ok("2"));
     }
     #[test]
+    fn a_name_that_has_a_port_keeps_it_when_others_are_restored() {
+        let mut r = Rig::default();
+        r.play(&["Desk", "Desk #2"], &[]);
+        let own = ("Desk #2", "9");
+        assert_eq!(r.open("Desk #2", &[own]), Ok("9"));
+        r.see(&[]);
+        assert_eq!(r.open("Desk", &[A, B]), Ok("1"));
+        assert!(r.open("Desk #2", &[A, B]).is_err());
+        assert_eq!(r.open("Desk #2", &[A, B, own]), Ok("9"));
+    }
+    #[test]
+    fn a_port_that_was_away_is_there_since_later() {
+        let mut r = Rig::default();
+        let port = |p: (&str, &str)| (p.0.to_owned(), p.1.to_owned());
+        r.see(&[A, B]);
+        r.see(&[B, A]);
+        assert_eq!(r.0.since(&port(B)), Some(1));
+        r.see(&[A]);
+        assert_eq!(r.0.since(&port(B)), None);
+        r.see(&[A, B]);
+        assert_eq!(
+            (r.0.since(&port(A)), r.0.since(&port(B))),
+            (Some(1), Some(4))
+        );
+    }
+    #[test]
     fn stable_identifiers_are_proof_enough() {
         let mut i = Inputs::default();
         let both = listed(&[A, B]);
-        let seen = i.found(1, &both);
+        let seen = i.found(&both);
         i.play(&["Desk".into(), "Desk #2".into()], &seen, false);
-        i.look(2, &[]);
-        assert_eq!(i.open("Desk #2", 3, &both[1..]), Ok(Some(0)));
-        assert!(i.open("Desk", 4, &both[1..]).is_err());
-        assert_eq!(i.open("Desk", 5, &listed(&[B, C, A])), Ok(Some(2)));
+        i.look(&[]);
+        assert_eq!(i.open("Desk #2", &both[1..]), Ok(0));
+        assert!(i.open("Desk", &both[1..]).is_err());
+        assert_eq!(i.open("Desk", &listed(&[B, C, A])), Ok(2));
     }
 
-    /// Units come and go and get each other's identifiers, windows are old when
-    /// OK is clicked, and lists arrive late. Whatever is opened is the unit that
+    /// Units come and go and get each other's identifiers, and windows are old
+    /// when OK is clicked. Whatever is opened is the unit that
     /// was ticked, unless there never was a second one of its model.
     #[test]
     fn no_order_of_events_opens_another_unit() {
@@ -402,7 +413,7 @@ mod tests {
             let mut window: (Vec<Found>, Vec<Unit>, BTreeSet<String>) = Default::default();
             let mut number = 0;
             for _ in 0..60 {
-                match random(8) {
+                match random(7) {
                     0 | 1 if there.len() < 5 => {
                         // The lowest free identifier, as ALSA does it.
                         let id = (1..).map(|n| n.to_string());
@@ -413,9 +424,8 @@ mod tests {
                     }
                     2 | 3 if !there.is_empty() => _ = there.remove(random(there.len())),
                     4 => {
-                        r.1 += 1;
                         let ports: Vec<_> = there.iter().map(|u| u.port.clone()).collect();
-                        window = (r.0.found(r.1, &ports), there.clone(), BTreeSet::new());
+                        window = (r.0.found(&ports), there.clone(), BTreeSet::new());
                     }
                     5 => {
                         // OK, with one more ticked or one less.
@@ -436,17 +446,11 @@ mod tests {
                         }
                         r.0.play(&names, &window.0, true);
                     }
-                    6 => {
-                        // A list from the past.
-                        let old = [("Desk", "1"), ("Desk", "2"), ("Keys", "3")];
-                        r.0.look(0, &listed(&old[..random(4)]));
-                    }
                     _ => {}
                 }
                 // The check of every open keyboard sees each change.
                 let ports: Vec<_> = there.iter().map(|u| u.port.clone()).collect();
-                r.1 += 1;
-                r.0.look(r.1, &ports);
+                r.0.look(&ports);
                 for model in MODELS {
                     if there.iter().filter(|u| u.port.0 == model).count() > 1 {
                         window.2.insert(model.into());
@@ -460,12 +464,11 @@ mod tests {
                 let names: Vec<_> = ticked.keys().cloned().collect();
                 let mut taken = BTreeSet::new();
                 for name in names {
-                    r.1 += 1;
-                    let Ok(at) = r.0.open(&name, r.1, &ports) else {
+                    let Ok(at) = r.0.open(&name, &ports) else {
                         refused += 1;
                         continue;
                     };
-                    let unit = &there[at.expect("the newest list")];
+                    let unit = &there[at];
                     assert!(taken.insert(unit.number), "{seed}: {name} is a second one");
                     let own = ticked.get_mut(&name).unwrap();
                     assert_eq!(unit.port.0, own.model, "{seed}: {name}");

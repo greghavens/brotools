@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::Instant,
@@ -85,14 +85,10 @@ fn stable(name: &str) -> &str {
 }
 /// Ports with their stable names, without our own.
 struct List<P> {
-    /// Lists are numbered in the order in which they were asked for.
-    asked: u64,
     listed: Vec<Listed>,
     ports: Vec<P>,
 }
 fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> List<T::Port> {
-    static ASKED: AtomicU64 = AtomicU64::new(1);
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     let (mut listed, mut ports) = (vec![], vec![]);
     for port in io.ports() {
         // A port that vanishes while being listed has no name any more.
@@ -105,14 +101,14 @@ fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> List<T::Port> {
         listed.push((stable(&name).to_owned(), id(&port)));
         ports.push(port);
     }
-    List {
-        asked,
-        listed,
-        ports,
-    }
+    List { listed, ports }
 }
-/// Another list came first and says more.
-const PASSED: &str = "the MIDI ports have just changed";
+/// Held from asking for a list until the register knows it, so none can
+/// overtake another. The window never waits for this, only for the register.
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    lock(&TURN)
+}
 
 impl Ports for Midi {
     fn expect(&mut self, pairs: &[Pair]) {
@@ -122,32 +118,31 @@ impl Ports for Midi {
         );
     }
     fn names(&mut self) -> Result<Names, String> {
+        let _turn = turn();
         let sources = list(&input()?, MidiInputPort::id);
         let sinks = list(&output()?, MidiOutputPort::id);
         Ok(called(|c| Names {
-            inputs: c.0.look(sources.asked, &sources.listed).0,
-            outputs: c.1.names(sinks.asked, &sinks.listed).0,
+            inputs: c.0.look(&sources.listed),
+            outputs: c.1.names(&sinks.listed),
         }))
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
+        let turn = turn();
         let (from, to) = (input()?, output()?);
         let sources = list(&from, MidiInputPort::id);
         let sinks = list(&to, MidiOutputPort::id);
-        // In one go, so no other list comes between finding and naming.
         let (at, out, claim) = called(|c| {
-            let inputs = c.0.look(sources.asked, &sources.listed);
-            let outputs = c.1.names(sinks.asked, &sinks.listed);
-            if !inputs.1 || !outputs.1 {
-                return Err(PASSED.to_owned());
-            }
+            let inputs = c.0.look(&sources.listed);
+            let outputs = c.1.names(&sinks.listed);
             let mut known = lock(&self.known);
-            let at = known.0.locate(&pair.input, &sources.listed, &inputs.0)?;
+            let at = known.0.locate(&pair.input, &sources.listed, &inputs)?;
             let claim = Claim::new(&sources.listed[at], "by a control surface")?;
-            let out = known.1.locate(&pair.output, &sinks.listed, &outputs.0)?;
+            let out = known.1.locate(&pair.output, &sinks.listed, &outputs)?;
             c.0.called.rename(&sources.listed[at], &pair.input);
             c.1.rename(&sinks.listed[out], &pair.output);
-            Ok((at, out, claim))
+            Ok::<_, String>((at, out, claim))
         })?;
+        drop(turn);
         let (source, sink) = (&sources.ports[at], &sinks.ports[out]);
         let ids = (source.id(), sink.id());
         let (sender, received) = sync_channel(WAITING);
@@ -210,12 +205,14 @@ impl Port for Open {
     }
     fn check(&mut self) -> Result<(), String> {
         // midir reports no removals, so ask for the same port again.
+        let turn = turn();
         let sources = list(&input()?, MidiInputPort::id);
         let sinks = list(&output()?, MidiOutputPort::id);
         called(|c| {
-            c.0.look(sources.asked, &sources.listed);
-            c.1.names(sinks.asked, &sinks.listed);
+            c.0.look(&sources.listed);
+            c.1.names(&sinks.listed);
         });
+        drop(turn);
         // Only this unit looks at these, one list after the other.
         let mut known = lock(&self.known);
         known.0.observe(&sources.listed);
@@ -234,20 +231,22 @@ impl Port for Open {
 pub struct MidiKeys;
 impl Source for MidiKeys {
     fn names(&self) -> Result<Vec<Found>, String> {
+        let _turn = turn();
         let list = list(&input()?, MidiInputPort::id);
-        Ok(called(|c| c.0.found(list.asked, &list.listed)))
+        Ok(called(|c| c.0.found(&list.listed)))
     }
     fn expect(&self, names: &[String], seen: &[Found]) {
         called(|c| c.0.play(names, seen, REUSED));
     }
     fn open(&self, name: &str, gate: Keys) -> Result<Box<dyn Line>, String> {
+        let turn = turn();
         let from = input()?;
-        let List {
-            asked,
-            listed,
-            ports,
-        } = list(&from, MidiInputPort::id);
-        let at = called(|c| c.0.open(name, asked, &listed))?.ok_or(PASSED)?;
+        let List { listed, ports } = list(&from, MidiInputPort::id);
+        let (at, since) = called(|c| {
+            let at = c.0.open(name, &listed)?;
+            Ok::<_, String>((at, c.0.since(&listed[at])))
+        })?;
+        drop(turn);
         let claim = Claim::new(&listed[at], "for notes")?;
         let arrive =
             |stamp, bytes: &[u8], gate: &mut Keys| gate.arrive(stamp, Instant::now(), bytes);
@@ -257,6 +256,7 @@ impl Source for MidiKeys {
         Ok(Box::new(Played {
             _input: input,
             port: listed[at].clone(),
+            since,
             _claim: claim,
         }))
     }
@@ -264,15 +264,21 @@ impl Source for MidiKeys {
 struct Played {
     _input: MidiInputConnection<Keys>,
     port: Listed,
+    /// Since when it has been there. If it comes back, that is another time,
+    /// and this connection is dead.
+    since: Option<u64>,
     _claim: Claim,
 }
 impl Line for Played {
     fn watch(&self) -> Watch {
-        let port = self.port.clone();
+        let (port, since) = (self.port.clone(), self.since);
         Box::new(move || {
-            let List { asked, listed, .. } = list(&input()?, MidiInputPort::id);
-            called(|c| c.0.look(asked, &listed));
-            let here = listed.contains(&port);
+            let _turn = turn();
+            let listed = list(&input()?, MidiInputPort::id).listed;
+            let here = called(|c| {
+                c.0.look(&listed);
+                c.0.since(&port) == since
+            });
             here.then_some(())
                 .ok_or_else(|| "the keyboard was disconnected".into())
         })

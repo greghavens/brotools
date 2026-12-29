@@ -10,19 +10,10 @@ pub(crate) type Port = (String, String);
 #[derive(Default)]
 pub(crate) struct Called {
     names: BTreeMap<Port, String>,
-    /// When the newest list that was seen had been asked for.
-    newest: u64,
 }
 impl Called {
-    /// Names for a list, and whether it is the newest. Lists can overtake each
-    /// other, and an old one does not know what has gone. It changes nothing.
-    pub fn names(&mut self, asked: u64, listed: &Listed) -> (Vec<String>, bool) {
-        let fresh = asked >= self.newest;
-        if !fresh {
-            let names = self.names.clone();
-            return (Self { names, newest: 0 }.names(0, listed).0, false);
-        }
-        self.newest = asked;
+    /// Names for the ports that are there now.
+    pub fn names(&mut self, listed: &Listed) -> Vec<String> {
         self.names.retain(|port, _| listed.contains(port));
         let names = listed.iter().map(|port| {
             if let Some(name) = self.names.get(port) {
@@ -36,7 +27,7 @@ impl Called {
             self.names.insert(port.clone(), name.clone());
             name
         });
-        (names.collect(), true)
+        names.collect()
     }
     /// The name under which a port was opened. Who had it takes the other.
     /// Does nothing for a port that has gone, whose name can be in use.
@@ -130,7 +121,7 @@ impl Identity {
     }
     #[cfg(test)]
     fn find(&mut self, name: &str, listed: &Listed) -> Result<usize, String> {
-        self.locate(name, listed, &Called::default().names(0, listed).0)
+        self.locate(name, listed, &Called::default().names(listed))
     }
     /// The position of a port in the list, whose ports are `called` so. Refuses to guess between identical
     /// units, because the wrong one would move the wrong tracks.
@@ -332,10 +323,10 @@ mod tests {
     fn a_port_that_has_gone_takes_no_name() {
         let mut c = Called::default();
         let both = listed(&[("Desk", "1"), ("Desk", "2")]);
-        c.names(1, &both[..1]);
-        assert_eq!(c.names(2, &both[1..]).0, ["Desk"]);
+        c.names(&both[..1]);
+        assert_eq!(c.names(&both[1..]), ["Desk"]);
         c.rename(&both[0], "Desk");
-        assert_eq!(c.names(3, &both).0, ["Desk #2", "Desk"]);
+        assert_eq!(c.names(&both), ["Desk #2", "Desk"]);
     }
     #[test]
     fn a_new_device_does_not_inherit_a_name() {
@@ -351,25 +342,18 @@ mod tests {
     fn a_port_keeps_its_name_while_it_is_there() {
         let mut c = Called::default();
         let both = listed(&[("Desk", "1"), ("X", "5"), ("Desk", "2")]);
-        assert_eq!(c.names(1, &both).0, ["Desk", "X", "Desk #2"]);
+        assert_eq!(c.names(&both), ["Desk", "X", "Desk #2"]);
         let turned = listed(&[("Desk", "2"), ("Desk", "1")]);
-        assert_eq!(c.names(2, &turned).0, ["Desk #2", "Desk"]);
+        assert_eq!(c.names(&turned), ["Desk #2", "Desk"]);
         // The survivor does not take the name of the one that is gone.
         let left = listed(&[("Desk", "2")]);
-        assert_eq!(c.names(3, &left).0, ["Desk #2"]);
-        // A list from before that says nothing about now.
-        assert_eq!(c.names(1, &both).0, ["Desk", "X", "Desk #2"]);
-        assert!(!c.names(1, &both).1);
-        // Not even that the first one is back.
+        assert_eq!(c.names(&left), ["Desk #2"]);
         let three = listed(&[("Desk", "3"), ("Desk", "1"), ("Desk", "2")]);
-        assert_eq!(c.names(4, &three).0, ["Desk", "Desk #3", "Desk #2"]);
+        assert_eq!(c.names(&three), ["Desk", "Desk #3", "Desk #2"]);
         let back = listed(&[("Desk", "2"), ("Desk", "3")]);
-        assert_eq!(
-            c.names(5, &back),
-            (vec!["Desk #2".into(), "Desk".into()], true)
-        );
+        assert_eq!(c.names(&back), ["Desk #2", "Desk"]);
         c.rename(&back[0], "Desk");
-        assert_eq!(c.names(6, &back).0, ["Desk", "Desk #2"]);
+        assert_eq!(c.names(&back), ["Desk", "Desk #2"]);
         // Names mean the same to who opens them.
         let mut i = Identity::new(["Desk"].into_iter(), true);
         let called = ["Desk #2".to_owned(), "Desk".to_owned()];
