@@ -98,8 +98,7 @@ const SHUT: u64 = 1 << 63;
 /// What ended a take early. The first cause counts.
 #[derive(Clone, Copy)]
 enum Cause {
-    /// The notices tell it.
-    Told = 1,
+    Output = 1,
     Full,
     Disk,
     Input,
@@ -107,9 +106,12 @@ enum Cause {
     Sample,
     File,
 }
+/// Beside the cause: the output had failed by then.
+const GONE: u32 = 1 << 8;
+const OUTPUT: &str = "the playback device failed";
 const WHY: [&str; 8] = [
     "",
-    "",
+    OUTPUT,
     "the file reached its largest size",
     "the disk was too slow to keep up",
     "the input device stopped",
@@ -136,7 +138,7 @@ pub struct Shared {
     peaks: Vec<AtomicU32>,
     notices: Notices,
     failed: AtomicBool,
-    /// A `Cause`, or zero.
+    /// A `Cause`, perhaps with `GONE`, or zero.
     cause: AtomicU32,
     stop: AtomicBool,
     /// The callback is adding a block. It adds none once it sees `stop`.
@@ -166,16 +168,32 @@ pub struct Shared {
 impl Shared {
     /// Ends the take. Callbacks may call it.
     fn fail(&self, cause: Cause) {
-        let _ = self
-            .cause
-            .compare_exchange(0, cause as u32, Relaxed, Relaxed);
+        let lost = |line: &Arc<Line>| line.failed.load(Acquire);
+        let gone =
+            self.output.get().is_some_and(lost) || self.clock.as_ref().is_some_and(|c| c.lost());
+        let cause = cause as u32 | if gone { GONE } else { 0 };
+        let _ = self.cause.compare_exchange(0, cause, Relaxed, Relaxed);
         self.failed.store(true, Release);
     }
-    /// Why the take ended early, unless the notices tell.
+    /// Why the take ended early. Never for a callback.
     fn why(&self) -> &'static str {
-        match self.failed.load(Acquire) {
-            true => WHY[self.cause.load(Relaxed) as usize],
-            false => "",
+        if !self.failed.load(Acquire) {
+            return "";
+        }
+        let cause = self.cause.load(Relaxed);
+        self.lose();
+        // The writer may learn of a lost output after other trouble that
+        // followed it.
+        if cause & GONE != 0 && self.clock.as_ref().is_some_and(|c| c.cut(self.planned())) {
+            return OUTPUT;
+        }
+        WHY[(cause & !GONE) as usize]
+    }
+    /// Has the clock know of a lost output. Never for a callback.
+    fn lose(&self) {
+        let lost = self.output.get().and_then(|line| line.lost());
+        if let Some((clock, at)) = self.clock.as_ref().zip(lost) {
+            clock.lose(at);
         }
     }
     fn unwanted(&self, n: usize) -> bool {
@@ -274,12 +292,10 @@ impl Shared {
     /// Follow the clock from the writer thread.
     fn bound(&self) {
         let Some(clock) = &self.clock else { return };
-        if let Some(at) = self.output.get().and_then(|line| line.lost()) {
-            clock.lose(at);
-        }
+        self.lose();
         clock.follow();
         if clock.cut(self.total()) {
-            self.fail(Cause::Told);
+            self.fail(Cause::Output);
         }
         let span = self.span();
         if span == u64::MAX || !clock.given(span) {
@@ -785,7 +801,7 @@ pub struct TrackTake {
     pub passes: Option<Passes>,
     /// It holds less than it was to hold.
     pub partial: bool,
-    /// Why, unless the notices tell.
+    /// Why.
     pub cause: &'static str,
     /// Frames of the take itself that it holds.
     pub kept: u64,
@@ -1219,9 +1235,6 @@ impl Multitrack {
                 parts.push(format!("playback: {output}"));
             }
         }
-        if self.shared.clock.as_ref().is_some_and(|c| c.lost()) {
-            parts.push("playback device failed".into());
-        }
         parts.retain(|p| !p.is_empty());
         parts.join(" · ")
     }
@@ -1388,12 +1401,16 @@ impl Multitrack {
                 }
                 // Trouble after the end took nothing from the take.
                 let held = i128::from(total) - i128::from(take.lead);
-                let short = held < i128::from(take.span);
+                let open = take.span == u64::MAX;
+                // Playback may never have said where it stopped.
+                let goal = match clock {
+                    Some(clock) if open => clock.asked(),
+                    _ => take.span,
+                };
+                let short = held < i128::from(goal);
                 let cut = clock.is_some_and(|c| c.cut(self.shared.planned()));
-                let cause = if self.failed() && (short || cut) {
+                let cause = if self.failed() && (short || open || cut) {
                     Some(self.shared.why())
-                } else if take.span == u64::MAX {
-                    None
                 } else if short && self.reached_out() {
                     // It ended itself, but must hold all that was heard.
                     Some("the timing of the devices changed near its end")
@@ -1401,6 +1418,8 @@ impl Multitrack {
                     // Nobody waits forever for the last of the input. Without
                     // a clock it is simply over.
                     clock.map(|_| "the last of the input never came in")
+                } else if open {
+                    None
                 } else {
                     let given = clock.is_none_or(|c| c.given(take.span));
                     (!given).then_some("playback stopped before its end")
