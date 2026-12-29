@@ -541,6 +541,7 @@ impl Studio {
             StripKey::Mute => self.turn(id, |t| t.mute = !t.mute),
             StripKey::Solo => self.answer(i, tracks::Ask::Solo(solo::Press::Toggle)),
             StripKey::Select => {
+                self.picked();
                 self.pick(i);
                 self.reveal = Some(i);
             }
@@ -558,8 +559,11 @@ impl Studio {
             StripKey::Auto => {}
         }
     }
-    fn button(&mut self, button: Button) {
+    pub(super) fn button(&mut self, button: Button) {
         let playing = self.playback.is_some() && !self.paused;
+        if button == Button::Stop {
+            self.quiet_auditions();
+        }
         let action = match button {
             Button::Play if !playing => Action::Play,
             Button::Stop if playing => Action::Play,

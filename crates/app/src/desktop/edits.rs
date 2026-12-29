@@ -848,13 +848,19 @@ impl Studio {
                 // The selection that comes out keeps to the clips of this one,
                 // whether they are meant or not.
                 let area = self.work();
+                let hand = self.by_hand();
                 let beside = area
                     .as_ref()
                     .ok()
                     .map(|a| (a.tracks.clone(), a.clips.clone()));
-                let audio = sound.then_some(area).transpose();
+                // Notes that were chosen themselves are meant alone. A clip that
+                // was chosen after them is, too.
+                let audio = sound && !(hand && own);
+                let clip = audio && !hand && !self.ranged() && self.selection.is_some();
+                let audio = audio.then_some(area).transpose();
                 // Either may be missing from a selection that has the other.
-                let notes = own.then(|| self.picked_notes()).transpose();
+                let notes = (own && !clip).then(|| self.picked_notes());
+                let notes = notes.transpose();
                 let (notes, audio) = match (notes, audio) {
                     (Err(e), Ok(None)) | (Ok(None), Err(e)) => return Err(e),
                     (notes, audio) => (notes.ok().flatten(), audio.ok().flatten()),
@@ -886,7 +892,10 @@ impl Studio {
                     let now = change.apply(doc, notes)?;
                     said.push(count(now.len(), "note"));
                     let beside = beside.as_ref().map(|(tracks, clips)| (tracks, clips));
-                    range = Some(self.around(doc, &now, beside)?);
+                    if !hand && self.ranged() {
+                        range = Some(self.around(doc, &now, beside)?);
+                    }
+                    self.editors.changed.replace(Some(now));
                 }
                 let mut done = Done::from(format!("{what} {}", said.join(" and ")).as_str());
                 done.range = range;
@@ -902,6 +911,7 @@ impl Studio {
                 };
                 let plural = if notes.len() == 1 { "" } else { "s" };
                 let status = format!("{what} of {} note{plural} changed", notes.len());
+                self.editors.changed.replace(Some(notes));
                 status.as_str().into()
             }
             Command::EditLock => {
@@ -1520,6 +1530,11 @@ impl Studio {
         }
     }
     pub(super) fn reselect(&mut self, how: Select) -> Result<()> {
+        self.choose_time(how)?;
+        self.picked();
+        Ok(())
+    }
+    fn choose_time(&mut self, how: Select) -> Result<()> {
         self.follow_selection();
         let tracks = self.doc.as_ref().ok_or("open a session")?.tracks.len();
         if how == Select::Restore {

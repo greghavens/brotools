@@ -1,0 +1,748 @@
+//! Commands on chosen notes and time. The MIDI Editor windows and the
+//! instrument tracks of the Edit window give the same ones.
+use super::*;
+use brotools_engine::{
+    NoteChange, Release,
+    midi::{Event, NoteEdit, Score},
+};
+use roll::{Did, Edits, Hand, Id, Value, trimmed};
+use rulers::Bars;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+/// Notes and controllers on their way to another place. Ticks count from
+/// where the copied part began.
+#[derive(Clone, Default)]
+pub(super) struct Held {
+    /// Every track that was copied from, silent ones too.
+    tracks: BTreeSet<usize>,
+    notes: Vec<(usize, NoteEdit, Option<Release>)>,
+    controllers: Vec<(usize, Vec<Event>)>,
+    length: u64,
+    /// Time was copied, not only notes.
+    timed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Do {
+    Clear,
+    Cut,
+    Copy,
+    Paste,
+    Merge,
+    Duplicate,
+    All,
+    Separate,
+    Consolidate,
+    /// Rows up or down, and whether the notes themselves stay.
+    Transpose(i8, bool),
+    Octave(i8, bool),
+    Louder(i32),
+    /// Move the end, or else the start, one grid step or the next larger one.
+    Trim {
+        end: bool,
+        later: bool,
+        large: bool,
+    },
+    /// Go to the next or the previous note, and whether the others stay chosen.
+    Step(bool, bool),
+}
+
+/// Where a command works.
+pub(super) struct Reach<'a> {
+    pub tracks: &'a [usize],
+    pub pencil: &'a [usize],
+    pub grid: Value,
+    /// The rows a semitone moves along, highest first.
+    pub keys: &'a [u8],
+}
+
+/// The spot dialog of one note.
+pub(super) struct Spot {
+    /// The window that asked, or none for the main one.
+    pub owner: Option<u64>,
+    id: Id,
+    end: Option<bool>,
+    text: String,
+    error: String,
+    /// The place as it was shown, and the exact tick behind it.
+    from: (String, u64),
+    /// The track as it was, since the note is known by its event.
+    seen: Arc<Vec<Event>>,
+}
+impl Spot {
+    fn current(&self, doc: &Session) -> bool {
+        let midi = doc.tracks.get(self.id.0).and_then(|t| t.midi.as_ref());
+        midi.is_some_and(|m| Arc::ptr_eq(&m.events, &self.seen))
+    }
+}
+
+/// The command a key stands for while notes have the focus.
+pub(super) fn key_command(i: &egui::InputState, any: bool) -> Option<Do> {
+    use egui::{Event as E, Key};
+    let m = i.modifiers;
+    for event in &i.events {
+        match event {
+            E::Copy if any => return Some(Do::Copy),
+            E::Cut if any => return Some(Do::Cut),
+            E::Paste(_) => return Some(Do::Paste),
+            _ => {}
+        }
+    }
+    let down = |key| i.key_pressed(key);
+    // Only a Mac tells Control and Command apart.
+    let start = m.ctrl && !m.command;
+    if m.command && !m.alt && !m.shift {
+        for (key, act, needs) in [
+            (Key::C, Do::Copy, true),
+            (Key::X, Do::Cut, true),
+            (Key::B, Do::Clear, true),
+            (Key::D, Do::Duplicate, true),
+            (Key::V, Do::Paste, false),
+            (Key::E, Do::Separate, false),
+        ] {
+            if down(key) && (any || !needs) {
+                return Some(act);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    if !m.command && (down(Key::Delete) || down(Key::Backspace)) {
+        return Some(Do::Clear);
+    }
+    let up = match (down(Key::ArrowUp), down(Key::ArrowDown)) {
+        (true, _) => 1,
+        (_, true) => -1,
+        _ => 0,
+    };
+    if up != 0 && !start {
+        return Some(match (m.command, m.shift) {
+            (true, large) => Do::Louder(i32::from(up) * if large { 15 } else { 5 }),
+            (_, true) => Do::Octave(up, m.alt),
+            _ => Do::Transpose(up, m.alt),
+        });
+    }
+    let later = match (down(Key::ArrowRight), down(Key::ArrowLeft)) {
+        (true, _) => true,
+        (_, true) => false,
+        _ => return None,
+    };
+    match (m.alt, m.command) {
+        (true, false) => Some(Do::Trim {
+            end: !start,
+            later,
+            large: m.shift,
+        }),
+        (false, false) => Some(Do::Step(later, m.shift)),
+        _ => None,
+    }
+}
+
+impl Studio {
+    /// One change of MIDI, as one undo step. Returns the notes it wrote.
+    pub(super) fn edit_midi(
+        &mut self,
+        edit: impl FnOnce(&mut Session) -> Result<BTreeSet<Id>>,
+    ) -> Result<BTreeSet<Id>> {
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("open a session")?;
+        let mut next = before.clone();
+        let written = edit(&mut next)?;
+        if next != before {
+            // The track stays the target, although its content is new.
+            let target = self.paste_target;
+            self.refresh(next, self.path.clone(), self.pool.clone())?;
+            self.paste_target = target;
+            self.history.record(before);
+            self.status.clear();
+        }
+        Ok(written)
+    }
+    /// Carry out what the mouse did. What concerns the view comes back.
+    pub(super) fn obey(&mut self, hand: &mut Hand, owner: Option<u64>, did: Vec<Did>) -> Vec<Did> {
+        let mut left = Vec::new();
+        for did in did {
+            match did {
+                Did::Edit(edits) => match self.edit_midi(|doc| write(doc, edits)) {
+                    Ok(written) => {
+                        hand.time(None);
+                        if let (Some(doc), false) = (&self.doc, written.is_empty()) {
+                            hand.choose(doc, written);
+                        }
+                    }
+                    Err(e) => self.status = format!("Error · {e}"),
+                },
+                Did::Seek(tick) => {
+                    let Some(doc) = &self.doc else { continue };
+                    let frame = Bars::new(doc, &self.score).frame(tick);
+                    self.action(Action::Seek(frame));
+                    self.editors.mark = Some((tick, self.cursor));
+                }
+                Did::Sound(track, key, velocity) => self.sound_note(track, key, velocity),
+                Did::Endless => {
+                    self.status =
+                        "Error · This note has no end, so it can only be looked at.".into();
+                }
+                Did::Spot(id, end) => {
+                    let Some(doc) = &self.doc else { continue };
+                    let Some(note) = roll::read(doc, &self.score, id) else {
+                        continue;
+                    };
+                    let after = if end == Some(true) { note.length } else { 0 };
+                    let tick = note.tick + after;
+                    let text = Bars::new(doc, &self.score).written_tick(tick);
+                    let midi = doc.tracks[id.0].midi.as_ref();
+                    let Some(seen) = midi.map(|m| m.events.clone()) else {
+                        continue;
+                    };
+                    self.editors.spot = Some(Spot {
+                        owner,
+                        id,
+                        end,
+                        from: (text.clone(), tick),
+                        text,
+                        error: String::new(),
+                        seen,
+                    });
+                }
+                other => left.push(other),
+            }
+        }
+        left
+    }
+    /// Returns whether the command was carried out.
+    pub(super) fn note_command(&mut self, hand: &mut Hand, reach: &Reach, act: Do) -> bool {
+        let done = self.try_note_command(hand, reach, act);
+        if let Err(e) = &done {
+            self.status = format!("Error · {e}");
+        }
+        done.is_ok()
+    }
+    pub(super) fn try_note_command(
+        &mut self,
+        hand: &mut Hand,
+        reach: &Reach,
+        act: Do,
+    ) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        hand.watch(doc);
+        hand.fill(doc, &self.score, reach.tracks);
+        // What chosen time covers, where the command is about that time.
+        let covered = hand.covered(reach.tracks);
+        let bars = Bars::new(doc, &self.score);
+        let score = &self.score;
+        let span = hand.span.clone();
+        let notes: Vec<(Id, NoteEdit)> = hand
+            .chosen
+            .iter()
+            .filter_map(|id| Some((*id, roll::read(doc, score, *id)?)))
+            .collect();
+        if notes.len() < hand.chosen.len() && !matches!(act, Do::All | Do::Step(..)) {
+            return Err("a chosen note has no end, so it can only be looked at".into());
+        }
+        let cursor = self.editors.insertion(self.cursor, &bars);
+        let mut edits = Edits::new();
+        match act {
+            Do::All => {
+                let ids = |&t: &usize| {
+                    let notes = score.notes.get(t).into_iter().flatten();
+                    notes.map(move |n| (t, n.on))
+                };
+                let all = reach.tracks.iter().flat_map(ids).collect();
+                let ends = reach
+                    .tracks
+                    .iter()
+                    .filter_map(|&t| roll::events(doc, t).last());
+                let end = ends.map(|e| e.tick).max().unwrap_or(0);
+                hand.choose(doc, all);
+                hand.time(Some(0..end + 1));
+                return Ok(());
+            }
+            Do::Step(later, more) => {
+                let mut all: Vec<(u64, u8, Id)> = Vec::new();
+                for &t in reach.tracks {
+                    let events = roll::events(doc, t);
+                    for n in score.notes.get(t).into_iter().flatten() {
+                        all.push((events[n.on].tick, n.key, (t, n.on)));
+                    }
+                }
+                all.sort_unstable();
+                let mut at = all.iter().enumerate();
+                let now = |(_, n): &(usize, &(u64, u8, Id))| hand.chosen.contains(&n.2);
+                let next = match later {
+                    true => at.rfind(now).map(|(n, _)| n + 1),
+                    false => at.find(now).and_then(|(n, _)| n.checked_sub(1)),
+                };
+                let Some(&(_, key, id)) = next.and_then(|n| all.get(n)) else {
+                    return Ok(());
+                };
+                let mut chosen = BTreeSet::from([id]);
+                if more {
+                    chosen.extend(&hand.chosen);
+                }
+                hand.choose(doc, chosen);
+                hand.time(None);
+                let velocity = roll::read(doc, score, id).map_or(90, |n| n.velocity);
+                self.sound_note(id.0, key, velocity);
+                return Ok(());
+            }
+            Do::Copy | Do::Cut => {
+                let held = take(doc, score, &covered, &notes, span.clone())?;
+                if act == Do::Cut {
+                    self.clear_notes(hand, &covered, span)?;
+                }
+                // There is one clipboard, whatever is in it.
+                self.editors.held = Some(held);
+                self.clipboard = None;
+                return Ok(());
+            }
+            Do::Clear => return self.clear_notes(hand, &covered, span),
+            Do::Duplicate => {
+                let held = take(doc, score, &covered, &notes, span.clone())?;
+                let first = notes.iter().map(|n| n.1.tick).min().unwrap_or(0);
+                let at = span.map_or(first + held.length, |s| s.end);
+                let same = held.tracks.iter().map(|t| (*t, *t)).collect();
+                return self.put(hand, &held, &same, at, held.timed);
+            }
+            Do::Paste | Do::Merge => {
+                let held = self.editors.held.clone();
+                let held = held.ok_or("copy some notes first")?;
+                let to = held.places(reach)?;
+                let at = span.map_or(cursor, |s| s.start);
+                return self.put(hand, &held, &to, at, act == Do::Paste);
+            }
+            Do::Separate => {
+                let cuts = span.map_or(vec![cursor], |s| vec![s.start, s.end]);
+                let mut all = Vec::new();
+                for &t in &covered {
+                    for n in score.notes.get(t).into_iter().flatten() {
+                        let id = (t, n.on);
+                        if hand.chosen.is_empty()
+                            || hand.span.is_some()
+                            || hand.chosen.contains(&id)
+                        {
+                            all.extend(roll::read(doc, score, id).map(|n| (id, n)));
+                        }
+                    }
+                }
+                for ((t, on), note) in all {
+                    let end = note.tick + note.length;
+                    let mut at = note.tick;
+                    let mut old = Some(on);
+                    let inside = cuts.iter().filter(|c| (note.tick + 1..end).contains(c));
+                    let stops: Vec<u64> = inside.copied().chain([end]).collect();
+                    if stops.len() < 2 {
+                        continue;
+                    }
+                    for stop in stops {
+                        let part = NoteEdit {
+                            tick: at,
+                            length: stop - at,
+                            ..note
+                        };
+                        edits.push((t, (old.take(), Some(part))));
+                        at = stop;
+                    }
+                }
+                if edits.is_empty() {
+                    return Err("no note crosses this place".into());
+                }
+            }
+            Do::Consolidate => {
+                let mut runs: BTreeMap<_, Vec<(usize, NoteEdit)>> = BTreeMap::new();
+                for ((t, on), note) in notes {
+                    let run = runs.entry((t, note.channel, note.key)).or_default();
+                    run.push((on, note));
+                }
+                runs.retain(|_, run| run.len() > 1);
+                for ((t, ..), mut run) in runs {
+                    run.sort_by_key(|n| n.1.tick);
+                    let end = run.iter().map(|n| n.1.tick + n.1.length).max();
+                    let first = run[0].1;
+                    let whole = NoteEdit {
+                        length: end.unwrap_or(0) - first.tick,
+                        ..first
+                    };
+                    edits.push((t, (Some(run[0].0), Some(whole))));
+                    let rest = run[1..].iter();
+                    edits.extend(rest.map(|n| (t, (Some(n.0), None))));
+                }
+                if edits.is_empty() {
+                    return Err("choose two or more notes of one pitch".into());
+                }
+            }
+            Do::Transpose(by, copy) | Do::Octave(by, copy) => {
+                let octave = matches!(act, Do::Octave(..));
+                let goes = |key: u8| -> Option<u8> {
+                    if octave {
+                        let to = i16::from(key) + i16::from(by) * 12;
+                        return u8::try_from(to).ok().filter(|k| *k < 128);
+                    }
+                    let at = reach.keys.iter().position(|k| *k == key)?;
+                    reach
+                        .keys
+                        .get(at.checked_add_signed(-isize::from(by))?)
+                        .copied()
+                };
+                for ((t, on), note) in notes {
+                    let key = goes(note.key).ok_or("the notes are at the last key already")?;
+                    let new = Some(NoteEdit { key, ..note });
+                    edits.push((t, ((!copy).then_some(on), new)));
+                }
+            }
+            Do::Louder(by) => edits.extend(
+                notes
+                    .into_iter()
+                    .map(|((t, on), n)| (t, (Some(on), Some(roll::louder(n, by))))),
+            ),
+            Do::Trim { end, later, large } => {
+                let grid = match large {
+                    true => reach.grid.step(true),
+                    false => reach.grid,
+                };
+                for ((t, on), note) in notes {
+                    let step = i64::try_from(grid.ticks(&bars, note.tick)).unwrap_or(i64::MAX);
+                    let by = if later { step } else { -step };
+                    edits.push((t, (Some(on), Some(trimmed(note, end, by)))));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let sound = matches!(act, Do::Transpose(..) | Do::Octave(..))
+            .then(|| edits.first().and_then(|e| Some((e.0, e.1.1?))))
+            .flatten();
+        let written = self.edit_midi(|doc| write(doc, edits))?;
+        if let Some(doc) = &self.doc {
+            hand.choose(doc, written);
+        }
+        if let Some((track, note)) = sound {
+            self.sound_note(track, note.key, note.velocity);
+        }
+        Ok(())
+    }
+    /// Chosen time loses its controllers too.
+    fn clear_notes(
+        &mut self,
+        hand: &mut Hand,
+        tracks: &[usize],
+        span: Option<Range<u64>>,
+    ) -> Result<()> {
+        let chosen = hand.chosen.clone();
+        self.edit_midi(|doc| {
+            write(
+                doc,
+                chosen.iter().map(|n| (n.0, (Some(n.1), None))).collect(),
+            )?;
+            for &t in tracks {
+                if let Some(span) = &span {
+                    doc.clear_events(t, span.clone())?;
+                }
+            }
+            Ok(BTreeSet::new())
+        })?;
+        if let Some(doc) = &self.doc {
+            hand.choose(doc, BTreeSet::new());
+        }
+        hand.span = span;
+        Ok(())
+    }
+    /// Lay held notes down at a tick, in place of what is there or with it.
+    fn put(
+        &mut self,
+        hand: &mut Hand,
+        held: &Held,
+        to: &BTreeMap<usize, usize>,
+        at: u64,
+        replace: bool,
+    ) -> Result<()> {
+        let end = at.checked_add(held.length).ok_or("tick overflow")?;
+        let written = self.edit_midi(|doc| {
+            let tracks: BTreeSet<usize> = to.values().copied().collect();
+            let known = |t: &usize| doc.tracks.get(*t).is_some_and(|t| t.midi.is_some());
+            if !tracks.iter().all(known) {
+                return Err("the tracks these notes came from are gone".into());
+            }
+            if replace {
+                let score = Score::compile(doc)?;
+                let mut old = Edits::new();
+                for &t in &tracks {
+                    let events = roll::events(doc, t);
+                    for n in &score.notes[t] {
+                        if (at..end).contains(&events[n.on].tick) {
+                            old.push((t, (Some(n.on), None)));
+                        }
+                    }
+                }
+                write(doc, old)?;
+                for &t in tracks.iter().filter(|_| held.timed) {
+                    doc.clear_events(t, at..end)?;
+                }
+            }
+            for (t, events) in &held.controllers {
+                let moved = events.iter().map(|e| Event {
+                    tick: at + e.tick,
+                    ..e.clone()
+                });
+                doc.add_events(to[t], moved.collect())?;
+            }
+            let notes = held.notes.iter().map(|(t, n, ends)| {
+                let tick = at + n.tick;
+                (to[t], ((None, Some(NoteEdit { tick, ..*n })), *ends))
+            });
+            write_released(doc, notes)
+        })?;
+        if let Some(doc) = &self.doc {
+            hand.choose(doc, written);
+        }
+        // Tracks beside the ones written on are no part of it.
+        hand.time(held.timed.then_some(at..end));
+        hand.scope = held.timed.then(|| to.values().copied().collect());
+        Ok(())
+    }
+
+    /// Let one note of an instrument be heard, outside of playback.
+    pub(super) fn sound_note(&mut self, track: usize, key: u8, velocity: u8) {
+        if self.editors.silent || self.playback.is_some() && !self.paused {
+            return;
+        }
+        if let Err(e) = self.try_sound(track, key, velocity) {
+            self.status = format!("Error · This note cannot be heard: {e}");
+        }
+    }
+    /// Play this beside the transport, which goes on later from where it was
+    /// paused. The output has room for one of them.
+    pub(super) fn start_audition(&mut self, player: Player) -> Result<Playback> {
+        if let Some(play) = &self.playback {
+            self.cursor = play.ctrl.cursor();
+            self.end_playback(if self.paused { "Paused" } else { "Stopped" });
+        }
+        self.start(player, None)
+    }
+    fn try_sound(&mut self, track: usize, key: u8, velocity: u8) -> Result<()> {
+        let Some(doc) = &self.doc else { return Ok(()) };
+        let Some(own) = doc.tracks.get(track).filter(|t| t.midi.is_some()) else {
+            return Ok(());
+        };
+        let mut one = brotools_engine::Track {
+            clips: vec![],
+            routing: Default::default(),
+            gain_points: Default::default(),
+            pan_points: Default::default(),
+            mute: false,
+            take: None,
+            frozen: None,
+            props: Default::default(),
+            ..own.clone()
+        };
+        // Side chains and buses are not there, and no beats are counted.
+        let beats = Some(brotools_engine::plugins::Role::Beats);
+        one.inserts.retain(|i| i.key.is_none() && i.role() != beats);
+        let old = own.midi.as_ref().ok_or("missing instrument")?;
+        let mut midi = brotools_engine::midi::MidiTrack::empty(old.ppq, &one.name);
+        // The song counts in the same clock.
+        midi.format = old.format;
+        midi.patch = old.patch;
+        one.midi = Some(midi);
+        let mut small = Session {
+            tracks: vec![one],
+            locations: vec![],
+            minimum_frames: None,
+            grouping: Default::default(),
+            ..doc.clone()
+        };
+        let note = NoteEdit {
+            channel: 0,
+            key,
+            velocity,
+            tick: 0,
+            length: (u64::from(old.ppq) * 3 / 5).max(1),
+        };
+        small.edit_note(0, None, Some(note))?;
+        let player = small.audition(&self.path, &mut self.pool)?;
+        self.editors.heard += 1;
+        self.quiet_auditions();
+        if self.deaf() {
+            return Ok(());
+        }
+        let ring = self.start_audition(player)?;
+        self.editors.ringing.push((ring, Instant::now()));
+        Ok(())
+    }
+
+    /// Ask where a note goes in Spot mode.
+    pub(super) fn spot_note(&mut self, ctx: &egui::Context, owner: Option<u64>, hand: &mut Hand) {
+        if self.editors.spot.as_ref().is_none_or(|s| s.owner != owner) {
+            return;
+        }
+        let Some(mut spot) = self.editors.spot.take() else {
+            return;
+        };
+        if !self.doc.as_ref().is_some_and(|d| spot.current(d)) {
+            self.status = "Error · The track changed, so the Spot dialog was closed.".into();
+            return;
+        }
+        let mut done = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Modal::new("spot note".into()).show(ctx, |ui| {
+            ui.set_width(220.);
+            ui.heading("Spot Dialog");
+            ui.horizontal(|ui| {
+                ui.label(if spot.end == Some(true) {
+                    "End"
+                } else {
+                    "Start"
+                });
+                let field = egui::TextEdit::singleline(&mut spot.text).desired_width(110.);
+                ui.add(field).request_focus();
+            });
+            ui.weak("Bars|Beats|Ticks");
+            if !spot.error.is_empty() {
+                ui.colored_label(C::LIGHT_RED, &spot.error);
+            }
+            ui.horizontal(|ui| {
+                close |= ui.button("Cancel").clicked();
+                done |= ui.button("OK").clicked();
+            });
+        });
+        if close {
+            return;
+        }
+        if done {
+            match self.spot_to(&spot, hand) {
+                Ok(()) => return,
+                Err(e) => spot.error = e.to_string(),
+            }
+        }
+        self.editors.spot = Some(spot);
+    }
+    fn spot_to(&mut self, spot: &Spot, hand: &mut Hand) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if !spot.current(doc) {
+            return Err("this note is gone".into());
+        }
+        if spot.text.trim() == spot.from.0 {
+            // The counter rounds, the note stays exactly where it is.
+            return Ok(());
+        }
+        let to = Bars::new(doc, &self.score)
+            .read(&spot.text)
+            .ok_or("Type bars, beats and ticks, as in 2|1|000.")?;
+        let note = roll::read(doc, &self.score, spot.id).ok_or("this note is gone")?;
+        let edge = note.tick
+            + if spot.end == Some(true) {
+                note.length
+            } else {
+                0
+            };
+        let by = i64::try_from(to)? - i64::try_from(edge)?;
+        let new = match spot.end {
+            None => NoteEdit { tick: to, ..note },
+            Some(end) => {
+                let last = note.tick + note.length;
+                if end && to <= note.tick || !end && to >= last {
+                    return Err("A note has to end after it begins.".into());
+                }
+                trimmed(note, end, by)
+            }
+        };
+        let (track, on) = spot.id;
+        let written = self.edit_midi(|doc| write(doc, vec![(track, (Some(on), Some(new)))]))?;
+        if let Some(doc) = &self.doc {
+            hand.choose(doc, written);
+        }
+        Ok(())
+    }
+}
+impl Held {
+    /// Where the copied tracks go: one to the track of the pencil, several
+    /// to themselves while they are in view, or else to as many others.
+    fn places(&self, reach: &Reach) -> Result<BTreeMap<usize, usize>> {
+        let from = self.tracks.iter().copied();
+        if self.tracks.len() == 1 {
+            let to = reach.pencil.iter().find(|t| reach.tracks.contains(t));
+            let to = to.ok_or("choose a track with the pencil to paste on")?;
+            return Ok(from.map(|t| (t, *to)).collect());
+        }
+        if self.tracks.iter().all(|t| reach.tracks.contains(t)) {
+            return Ok(from.map(|t| (t, t)).collect());
+        }
+        if self.tracks.len() == reach.tracks.len() {
+            return Ok(from.zip(reach.tracks.iter().copied()).collect());
+        }
+        let count = self.tracks.len();
+        Err(
+            format!("these notes come from {count} tracks, so show {count} tracks to paste on")
+                .into(),
+        )
+    }
+}
+/// Apply edits track by track. Returns where each written note begins.
+pub(super) fn write(doc: &mut Session, edits: Edits) -> Result<BTreeSet<Id>> {
+    write_released(
+        doc,
+        edits.into_iter().map(|(t, change)| (t, (change, None))),
+    )
+}
+fn write_released(
+    doc: &mut Session,
+    edits: impl Iterator<Item = (usize, (NoteChange, Option<Release>))>,
+) -> Result<BTreeSet<Id>> {
+    let mut tracks: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+    for (track, change) in edits {
+        tracks.entry(track).or_default().push(change);
+    }
+    let mut written = BTreeSet::new();
+    for (track, changes) in tracks {
+        let on = doc.edit_released(track, &changes)?;
+        written.extend(on.into_iter().map(|on| (track, on)));
+    }
+    Ok(written)
+}
+fn take(
+    doc: &Session,
+    score: &Score,
+    tracks: &[usize],
+    notes: &[(Id, NoteEdit)],
+    span: Option<Range<u64>>,
+) -> Result<Held> {
+    let first = notes.iter().map(|n| n.1.tick).min();
+    let last = notes.iter().map(|n| n.1.tick + n.1.length).max();
+    let range = match (&span, first, last) {
+        (Some(span), ..) => span.clone(),
+        (_, Some(first), Some(last)) => first..last,
+        _ => return Err("choose some notes first".into()),
+    };
+    let mut held = Held {
+        tracks: match span {
+            Some(_) => tracks.iter().copied().collect(),
+            None => notes.iter().map(|n| n.0.0).collect(),
+        },
+        length: range.end - range.start,
+        timed: span.is_some(),
+        ..Held::default()
+    };
+    for ((t, on), n) in notes {
+        let tick = n.tick.checked_sub(range.start);
+        let tick = tick.ok_or("a chosen note begins ahead of the selection")?;
+        let all = score.notes.get(*t).map_or(&[][..], |n| n);
+        let at = all.binary_search_by_key(on, |n| n.on);
+        let off = at.ok().and_then(|n| all[n].off);
+        let midi = doc.tracks.get(*t).and_then(|t| t.midi.as_ref());
+        let ends = midi.zip(off).and_then(|(m, off)| m.release(off));
+        held.notes.push((*t, NoteEdit { tick, ..*n }, ends));
+    }
+    for &t in tracks.iter().filter(|_| held.timed) {
+        let mut events = doc.copy_events(t, range.clone());
+        events.iter_mut().for_each(|e| e.tick -= range.start);
+        if !events.is_empty() {
+            held.controllers.push((t, events));
+        }
+    }
+    Ok(held)
+}

@@ -533,8 +533,8 @@ fn read_key(text: &str) -> Option<u8> {
 
 /// It keeps its settings while it is closed.
 pub(super) struct Window {
-    open: bool,
-    page: Page,
+    pub open: bool,
+    pub page: Page,
     on: bool,
     off: bool,
     levels: Values<u8>,
@@ -551,7 +551,7 @@ pub(super) struct Window {
     settings: Settings,
     performed: Performed,
     /// Quantize once with the settings as they are.
-    now: bool,
+    pub now: bool,
 }
 impl Default for Window {
     fn default() -> Self {
@@ -801,6 +801,13 @@ impl Studio {
     }
     /// The notes that an operation changes.
     pub(super) fn picked_notes(&self) -> Result<Notes> {
+        match self.chosen_notes() {
+            Some((midi_editor::Source::Window(_), notes)) if notes.is_empty() => {
+                return Err("no MIDI notes begin in the selection".into());
+            }
+            Some((_, notes)) if !notes.is_empty() => return Ok(notes),
+            _ => {}
+        }
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (tracks, range) = self.note_area()?;
         let notes = doc.notes_in(&tracks, range)?;

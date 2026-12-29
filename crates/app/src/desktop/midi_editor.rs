@@ -1,0 +1,2159 @@
+//! The MIDI Editor: notes of several tracks over a keyboard, with lanes for
+//! velocities and controllers below. Any number of these windows can be open.
+use super::*;
+use lanes::{Lane, LaneDid, What};
+use midi_edit::{Do, Held, Reach, Spot};
+use roll::{Did, Hand, Kit, Pane, Rows, Shape, Value};
+use rulers::Bars;
+use skin::*;
+use std::{collections::BTreeSet, ops::Range};
+use tools::Mode;
+
+const LIST_WIDE: f32 = 150.;
+const RULER: f32 = tracks::RULER;
+
+/// Everything about MIDI editing that outlives a window.
+#[derive(Default)]
+pub(super) struct Editors {
+    pub open: Vec<Editor>,
+    next: u64,
+    /// What is chosen on the tracks of the Edit window.
+    pub edit: Hand,
+    pub held: Option<Held>,
+    pub spot: Option<Spot>,
+    /// The insertion point as a tick, and the cursor that stands for it. The
+    /// cursor itself cannot leave the session, but new notes may.
+    pub mark: Option<(u64, u64)>,
+    /// Notes stay quiet while they are edited.
+    pub silent: bool,
+    /// Sounding notes and when they began.
+    pub ringing: Vec<(Playback, Instant)>,
+    /// What a window asked of the whole session, for when it is back in the
+    /// list and follows its tracks.
+    pub pending: Option<Action>,
+    /// How many notes were sounded.
+    pub heard: usize,
+    /// How often the user chose tracks, clips or time in the Edit window.
+    pub picks: u64,
+    /// The window that notes were chosen in last, and how often anything had
+    /// been chosen in the Edit window then.
+    recent: Option<(u64, Elsewhere)>,
+    /// Where the notes are that an operation changed.
+    pub changed: std::cell::RefCell<Option<BTreeSet<roll::Id>>>,
+}
+/// How often the user chose something in the Edit window: anything but notes,
+/// and notes. The program selects a lot by itself, which counts for nothing.
+type Elsewhere = (u64, u64);
+/// Where the notes of an operation were chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Timeline,
+    Tracks,
+    Window(u64),
+}
+impl Editors {
+    /// Fade out what still sounds and forget what is over.
+    pub fn hush(&mut self) {
+        self.sweep();
+        for (p, _) in &self.ringing {
+            p.ctrl.retire.store(true, Relaxed);
+        }
+    }
+    /// Close the outputs of notes that are over, or that a device never ended.
+    pub fn sweep(&mut self) {
+        self.ringing.retain(|(p, since)| {
+            let over = p.ctrl.done.load(Relaxed) || p.failed();
+            !over && since.elapsed() < Duration::from_secs(8)
+        });
+    }
+    /// Another session has other tracks.
+    pub fn reset(&mut self) {
+        self.open.clear();
+        self.edit.let_go();
+        self.recent = None;
+        self.changed.take();
+        self.held = None;
+        self.spot = None;
+        self.mark = None;
+        self.hush();
+    }
+    /// Where new material goes.
+    pub fn insertion(&self, cursor: u64, bars: &Bars) -> u64 {
+        match self.mark {
+            Some((tick, at)) if at == cursor => tick,
+            _ => bars.tick(cursor),
+        }
+    }
+    /// Tracks went to other places.
+    pub fn follow(&mut self, places: &[Option<usize>]) {
+        if places.iter().enumerate().all(|(i, p)| *p == Some(i)) {
+            return;
+        }
+        let to = |i: &usize| places.get(*i).copied().flatten();
+        for ed in &mut self.open {
+            ed.shown = ed.shown.iter().filter_map(to).collect();
+            ed.pencil = ed.pencil.iter().filter_map(to).collect();
+            ed.lanes.retain_mut(|lane| match &mut lane.what {
+                What::Velocity => true,
+                What::Values(t, ..) => to(t).map(|n| *t = n).is_some(),
+            });
+            ed.hand.let_go();
+        }
+        self.edit.let_go();
+        self.held = None;
+        self.spot = None;
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tint {
+    #[default]
+    None,
+    Velocity,
+    Track,
+}
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Scrolling {
+    No,
+    After,
+    #[default]
+    Page,
+    Continuous,
+}
+
+pub(super) struct Editor {
+    pub id: u64,
+    /// Follows the Edit window. Only one window does.
+    target: bool,
+    pub shown: BTreeSet<usize>,
+    pub pencil: BTreeSet<usize>,
+    pub hand: Hand,
+    pub kit: Kit,
+    pub shape: Shape,
+    pub mode: Mode,
+    pub grid: Value,
+    pub length: Value,
+    pub velocity: u8,
+    /// The first tick in view, and the width of a quarter note.
+    from: f64,
+    wide: f32,
+    /// Rows above the view, and the height of one.
+    top: f32,
+    high: f32,
+    pub focus: bool,
+    tint: Tint,
+    flats: bool,
+    lines: bool,
+    pub lanes: Vec<Lane>,
+    show_lanes: bool,
+    list: bool,
+    expanded: bool,
+    selection: bool,
+    pitch_names: bool,
+    key_names: bool,
+    velocities: bool,
+    above: bool,
+    scrolling: Scrolling,
+    /// Bring the first notes into view.
+    fresh: bool,
+    /// The Edit window's view when it was last followed.
+    seen: Option<(f32, f64)>,
+    played: bool,
+    /// The last turn of the hand that was noted.
+    turned: u64,
+    /// Where time was taken hold of on the ruler.
+    ruled: Option<u64>,
+    hover: Option<(u64, u8)>,
+}
+impl Editor {
+    fn new(id: u64, track: usize) -> Self {
+        Self {
+            id,
+            target: true,
+            shown: BTreeSet::from([track]),
+            pencil: BTreeSet::from([track]),
+            hand: Hand::default(),
+            kit: Kit::Smart,
+            shape: Shape::Free,
+            mode: Mode::Grid,
+            grid: Value::new(16),
+            length: Value::new(4),
+            velocity: 80,
+            from: 0.,
+            wide: 60.,
+            top: 0.,
+            high: 12.,
+            focus: false,
+            tint: Tint::None,
+            flats: false,
+            lines: true,
+            lanes: vec![Lane::new(What::Velocity)],
+            show_lanes: true,
+            list: true,
+            expanded: true,
+            selection: false,
+            pitch_names: false,
+            key_names: false,
+            velocities: false,
+            above: false,
+            scrolling: Scrolling::Page,
+            fresh: true,
+            seen: None,
+            played: false,
+            turned: 0,
+            ruled: None,
+            hover: None,
+        }
+    }
+    /// The pencil only writes on tracks in view.
+    fn settle(&mut self) {
+        self.pencil.retain(|t| self.shown.contains(t));
+        if self.shown.len() == 1 {
+            self.pencil.clone_from(&self.shown);
+        }
+    }
+    /// The same view in a window of its own.
+    fn twin(&self, id: u64) -> Self {
+        Self {
+            shown: self.shown.clone(),
+            pencil: self.pencil.clone(),
+            lanes: self.lanes.clone(),
+            from: self.from,
+            wide: self.wide,
+            top: self.top,
+            high: self.high,
+            target: false,
+            fresh: false,
+            ..Self::new(id, 0)
+        }
+    }
+}
+
+/// What a window asks of the program around it.
+enum Ask {
+    Operations,
+    Twin,
+    Target,
+    Command(Do),
+    Solo,
+    Mute,
+}
+
+impl Studio {
+    /// Show a track in the window that follows the Edit window.
+    pub(super) fn open_midi_editor(&mut self, track: usize) {
+        let known = |d: &Session| d.tracks.get(track).is_some_and(|t| t.midi.is_some());
+        if !self.doc.as_ref().is_some_and(known) {
+            self.status = "Error · Choose a MIDI or instrument track first.".into();
+            return;
+        }
+        if let Some(ed) = self.editors.open.iter_mut().find(|e| e.target) {
+            if !ed.shown.contains(&track) {
+                ed.shown = BTreeSet::from([track]);
+                ed.pencil = ed.shown.clone();
+                ed.lanes = vec![Lane::new(What::Velocity)];
+                ed.hand.let_go();
+                ed.fresh = true;
+            }
+            return;
+        }
+        let id = self.editors.next;
+        self.editors.next += 1;
+        self.editors.open.push(Editor::new(id, track));
+    }
+    fn elsewhere(&self) -> Elsewhere {
+        (self.editors.picks, self.editors.edit.turn)
+    }
+    /// Notes that came back in the windows are no new choice there. Those of
+    /// this window were the last one.
+    pub(super) fn recall_window(&mut self, id: Option<u64>) {
+        for ed in &mut self.editors.open {
+            ed.turned = ed.hand.turn;
+        }
+        if let Some(id) = id {
+            self.editors.recent = Some((id, self.elsewhere()));
+        }
+    }
+    /// The window that notes were chosen in after anything else.
+    pub(super) fn last_window(&self) -> Option<u64> {
+        let (id, then) = self.editors.recent.as_ref()?;
+        (*then == self.elsewhere()).then_some(*id)
+    }
+    /// The user chose tracks, clips or time in the Edit window, the same ones
+    /// again included.
+    pub(super) fn picked(&mut self) {
+        self.editors.picks += 1;
+    }
+    /// Remember the window that notes were chosen in last.
+    pub(super) fn note_turn(&mut self, ed: &mut Editor) {
+        let turned = std::mem::replace(&mut ed.turned, ed.hand.turn) != ed.hand.turn;
+        if turned && (ed.hand.span.is_some() || !ed.hand.chosen.is_empty()) {
+            self.editors.recent = Some((ed.id, self.elsewhere()));
+        }
+    }
+    /// The notes chosen last, in the Edit window or in a MIDI Editor. A range
+    /// of the timeline comes without them, and so does time in a MIDI Editor
+    /// where no note begins.
+    pub(super) fn chosen_notes(&self) -> Option<(Source, BTreeSet<roll::Id>)> {
+        let doc = self.doc.as_ref()?;
+        let window = self.editors.recent.as_ref().and_then(|(id, then)| {
+            let ed = self.editors.open.iter().find(|e| e.id == *id)?;
+            let notes = ed.hand.current(doc, &self.score, &list(&ed.shown));
+            let last = *then == self.elsewhere();
+            let counts = !notes.is_empty() || last && ed.hand.span.is_some();
+            counts.then_some((last, Source::Window(*id), notes))
+        });
+        if let Some((true, source, notes)) = window {
+            return Some((source, notes));
+        }
+        if self.ranged() {
+            return Some((Source::Timeline, BTreeSet::new()));
+        }
+        let hand = &self.editors.edit;
+        let notes = hand.current(doc, &self.score, &self.instruments());
+        if !notes.is_empty() {
+            return Some((Source::Tracks, notes));
+        }
+        window.map(|(_, source, notes)| (source, notes))
+    }
+    /// Whether notes were chosen one by one, or in a MIDI Editor, after
+    /// anything else in the Edit window.
+    pub(super) fn by_hand(&self) -> bool {
+        match self.chosen_notes() {
+            Some((Source::Tracks, _)) => true,
+            Some((Source::Window(_), _)) => {
+                let then = self.editors.recent.as_ref().map(|r| &r.1);
+                then == Some(&self.elsewhere())
+            }
+            _ => false,
+        }
+    }
+    /// An operation may move its notes to other places in their tracks. They
+    /// stay chosen where they were.
+    pub(super) fn keep_chosen(&mut self, source: Source) {
+        let Some((notes, doc)) = self.editors.changed.take().zip(self.doc.as_ref()) else {
+            return;
+        };
+        match source {
+            Source::Timeline => {}
+            Source::Tracks => {
+                let tracks = self.instruments();
+                self.editors.edit.keep(doc, &self.score, &tracks, notes);
+            }
+            Source::Window(id) => {
+                let mut open = self.editors.open.iter_mut();
+                let Some(ed) = open.find(|e| e.id == id) else {
+                    return;
+                };
+                ed.hand.keep(doc, &self.score, &list(&ed.shown), notes);
+                ed.turned = ed.hand.turn;
+                self.editors.recent = Some((id, self.elsewhere()));
+            }
+        }
+    }
+    /// The MIDI Operations window belongs to the Edit window.
+    fn operations(&mut self, ctx: &egui::Context, page: Option<midi_ops::Page>) {
+        self.open_midi_ops(page);
+        let root = egui::ViewportId::ROOT;
+        ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Focus);
+        ctx.request_repaint_of(root);
+    }
+    /// The chosen track, or the first one with notes.
+    pub(super) fn midi_track(&self) -> Option<usize> {
+        let doc = self.doc.as_ref()?;
+        let midi = |i: &usize| doc.tracks.get(*i).is_some_and(|t| t.midi.is_some());
+        let first = (0..doc.tracks.len()).find(midi);
+        self.paste_target.filter(midi).or(first)
+    }
+    /// Every open window. `free` is false while a dialog or a recording holds
+    /// the session. Returns whether Space was pressed in one of them then.
+    pub(super) fn midi_editors(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        let mut space = false;
+        if free {
+            let mut hand = std::mem::take(&mut self.editors.edit);
+            self.spot_note(ctx, None, &mut hand);
+            self.editors.edit = hand;
+        }
+        let mut n = 0;
+        while n < self.editors.open.len() {
+            let mut ed = self.editors.open.remove(n);
+            let id = ed.id;
+            let stays = self.midi_window(ctx, &mut ed, free, &mut space);
+            self.note_turn(&mut ed);
+            // Opening another session closes every window at once.
+            if stays && self.doc.is_some() {
+                self.editors.open.insert(n, ed);
+                n += 1;
+            }
+            if self
+                .editors
+                .spot
+                .as_ref()
+                .is_some_and(|s| !stays && s.owner == Some(id))
+            {
+                self.editors.spot = None;
+            }
+            // Undo can move tracks, which only listed windows hear about.
+            if let Some(action) = self.editors.pending.take() {
+                self.action(action);
+            }
+        }
+        space
+    }
+    fn midi_window(
+        &mut self,
+        ctx: &egui::Context,
+        ed: &mut Editor,
+        free: bool,
+        space: &mut bool,
+    ) -> bool {
+        let name = match self.editors.next {
+            0 | 1 => "MIDI Editor".to_owned(),
+            _ => format!("MIDI Editor {}", ed.id + 1),
+        };
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(&name)
+            .with_app_id("brotools")
+            .with_inner_size([1130., 640.])
+            .with_min_inner_size([520., 300.]);
+        let level = match ed.above {
+            true => egui::WindowLevel::AlwaysOnTop,
+            false => egui::WindowLevel::Normal,
+        };
+        builder = builder.with_window_level(level);
+        let id = egui::ViewportId::from_hash_of(("midi editor", ed.id));
+        ctx.show_viewport_immediate(id, builder, |ctx, class| {
+            if class == egui::ViewportClass::Embedded {
+                let mut open = true;
+                egui::Window::new(&name)
+                    .open(&mut open)
+                    .default_size([1130., 640.])
+                    .min_size([520., 300.])
+                    .show(ctx, |ui| {
+                        ui.add_enabled_ui(free, |ui| self.midi_editor(ui, ed));
+                    });
+                return open;
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(LIST))
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(free, |ui| self.midi_editor(ui, ed));
+                });
+            if free {
+                self.midi_editor_keys(ctx, ed);
+            } else {
+                *space |= ctx.input(|i| i.key_pressed(egui::Key::Space));
+            }
+            !ctx.input(|i| i.viewport().close_requested())
+        })
+    }
+    /// Keys of a window that has the focus.
+    pub(super) fn midi_editor_keys(&mut self, ctx: &egui::Context, ed: &mut Editor) {
+        if ctx.wants_keyboard_input() || self.editors.spot.is_some() {
+            return;
+        }
+        use egui::Key;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            let busy = ed.hand.cancel() | ed.lanes.iter_mut().any(Lane::cancel);
+            if !busy {
+                ed.hand.let_go();
+            }
+            return;
+        }
+        let all = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::A));
+        let any = !ed.hand.chosen.is_empty() || ed.hand.span.is_some();
+        let act = ctx.input(|i| midi_edit::key_command(i, any));
+        if let Some(act) = act.or(all.then_some(Do::All)) {
+            if self.midi_command(ed, act) && matches!(act, Do::Copy | Do::Cut) {
+                // Paste only arrives while the system's clipboard holds text.
+                ctx.copy_text("Bro Tools notes".into());
+            }
+            return;
+        }
+        // What counts is what was held with the key, as in the Edit window.
+        let (alt, both) = (
+            egui::Modifiers::ALT,
+            egui::Modifiers::ALT | egui::Modifiers::COMMAND,
+        );
+        let pressed = |held: egui::Modifiers, own: Key| {
+            let hit = |e: &egui::Event| {
+                matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if *key == own && modifiers.matches_exact(held))
+            };
+            ctx.input(|i| i.events.iter().any(hit))
+        };
+        if pressed(both, Key::Num0) {
+            self.quantize_now();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        let page = [
+            (Key::Num0, midi_ops::Page::Quantize),
+            (Key::P, midi_ops::Page::Duration),
+            (Key::T, midi_ops::Page::Transpose),
+        ];
+        let page = page.into_iter().find(|p| pressed(alt, p.0)).map(|p| p.1);
+        if page.is_some() {
+            self.operations(ctx, page);
+            return;
+        }
+        let action = ctx.input(|i| {
+            let (command, shift) = (i.modifiers.command, i.modifiers.shift);
+            if i.key_pressed(Key::Space) {
+                Some(Action::Play)
+            } else if command && i.key_pressed(Key::Z) {
+                Some(Action::Undo(shift))
+            } else if command && i.key_pressed(Key::S) {
+                Some(Action::Save(shift))
+            } else if i.modifiers.is_none() && i.key_pressed(Key::Enter) {
+                Some(Action::Seek(0))
+            } else {
+                None
+            }
+        });
+        if action.is_some() {
+            self.editors.pending = action;
+            return;
+        }
+        ctx.input(|i| {
+            if i.modifiers.command {
+                for (key, by) in [(Key::OpenBracket, 0.5), (Key::CloseBracket, 2.)] {
+                    if i.key_pressed(key) {
+                        ed.wide = (ed.wide * by).clamp(0.5, 20_000.);
+                    }
+                }
+            }
+            if !i.modifiers.is_none() {
+                return;
+            }
+            for (mode, .., key) in Mode::ALL {
+                if i.key_pressed(key) {
+                    ed.mode = mode;
+                }
+            }
+            for (kit, key) in [
+                (Kit::Zoom, Key::F5),
+                (Kit::Trim, Key::F6),
+                (Kit::Select, Key::F7),
+                (Kit::Grab, Key::F8),
+                (Kit::Smart, Key::F9),
+                (Kit::Pencil, Key::F10),
+            ] {
+                if i.key_pressed(key) {
+                    ed.kit = kit;
+                }
+            }
+        });
+    }
+    fn midi_command(&mut self, ed: &mut Editor, act: Do) -> bool {
+        // The track list may have changed in this very frame.
+        ed.settle();
+        let (tracks, pencil) = (list(&ed.shown), list(&ed.pencil));
+        let keys = self.keys(ed);
+        let reach = Reach {
+            tracks: &tracks,
+            pencil: &pencil,
+            grid: ed.grid,
+            keys: &keys,
+        };
+        self.note_command(&mut ed.hand, &reach, act)
+    }
+    /// The rows of a window, highest first.
+    fn keys(&self, ed: &Editor) -> Vec<u8> {
+        if ed.focus {
+            let notes = ed.shown.iter().filter_map(|t| self.score.notes.get(*t));
+            let used: BTreeSet<u8> = notes.flatten().map(|n| n.key).collect();
+            if !used.is_empty() {
+                return used.into_iter().rev().collect();
+            }
+        }
+        (0..128).rev().collect()
+    }
+
+    /// The whole window.
+    pub(super) fn midi_editor(&mut self, ui: &mut egui::Ui, ed: &mut Editor) {
+        let Some(doc) = &self.doc else { return };
+        ed.shown
+            .retain(|t| doc.tracks.get(*t).is_some_and(|t| t.midi.is_some()));
+        ed.settle();
+        // Lanes of hidden tracks come back with them.
+        for lane in ed.lanes.iter_mut().filter(|l| !l.shown(&ed.shown)) {
+            lane.cancel();
+        }
+        ed.hand.watch(doc);
+        ed.hand.fill(doc, &self.score, &list(&ed.shown));
+        let (all, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        ui.painter().rect_filled(all, 0., BG);
+        let mut asked = None;
+        let bar = self.midi_toolbar(ui, all, ed, &mut asked);
+        let message = self
+            .status
+            .starts_with("Error")
+            .then(|| self.status.clone());
+        let foot = if message.is_some() { 18. } else { 0. };
+        let all = Rect::from_min_max(pos2(all.left(), bar), all.max - vec2(0., foot));
+        if let Some(words) = message {
+            let place = Rect::from_min_size(all.left_bottom(), vec2(all.width(), foot));
+            ui.painter().rect_filled(place, 0., PANEL);
+            let at = place.left_center() + vec2(6., 0.);
+            let p = ui.painter_at(place);
+            p.text(
+                at,
+                Align2::LEFT_CENTER,
+                words,
+                FontId::proportional(11.),
+                RED,
+            );
+        }
+        let mut body = all;
+        if ed.list {
+            let place = all.with_max_x(all.left() + LIST_WIDE);
+            self.midi_tracks(ui, place, ed);
+            body.min.x = place.right() + 4.;
+        }
+        self.midi_body(ui, body, ed, &mut asked);
+        let mut hand = std::mem::take(&mut ed.hand);
+        self.spot_note(ui.ctx(), Some(ed.id), &mut hand);
+        ed.hand = hand;
+        match asked {
+            Some(Ask::Operations) => self.operations(ui.ctx(), None),
+            Some(Ask::Twin) => {
+                let id = self.editors.next;
+                self.editors.next += 1;
+                let mut twin = ed.twin(id);
+                (twin.grid, twin.length, twin.velocity) = (ed.grid, ed.length, ed.velocity);
+                self.editors.open.push(twin);
+            }
+            Some(Ask::Target) => {
+                ed.target = !ed.target;
+                ed.seen = None;
+                if ed.target {
+                    self.editors.open.iter_mut().for_each(|e| e.target = false);
+                }
+            }
+            Some(Ask::Command(act)) => _ = self.midi_command(ed, act),
+            Some(Ask::Solo) => self.midi_solo(&ed.shown),
+            Some(Ask::Mute) => {
+                let mute = !self.muted(&ed.shown).0;
+                if let Some(doc) = &mut self.doc {
+                    self.mix_before.get_or_insert_with(|| doc.clone());
+                    for t in &ed.shown {
+                        doc.tracks[*t].mute = mute;
+                    }
+                    self.recovery.changed();
+                }
+                self.mix();
+                self.commit_pending_mix();
+            }
+            None => {}
+        }
+    }
+    /// Whether all, and whether any, of the tracks are soloed.
+    fn soloed(&self, shown: &BTreeSet<usize>) -> (bool, bool) {
+        let mut on = shown.iter().map(|t| self.solo.has(*t));
+        (!shown.is_empty() && on.clone().all(|s| s), on.any(|s| s))
+    }
+    fn muted(&self, shown: &BTreeSet<usize>) -> (bool, bool) {
+        let Some(doc) = &self.doc else {
+            return (false, false);
+        };
+        let mut on = shown.iter().map(|t| doc.tracks[*t].mute);
+        (!shown.is_empty() && on.clone().all(|s| s), on.any(|s| s))
+    }
+    fn midi_solo(&mut self, shown: &BTreeSet<usize>) {
+        let Some(doc) = &self.doc else { return };
+        let all = self.soloed(shown).0;
+        // These belong together, so one must not cancel the other.
+        let alone = std::mem::take(&mut self.solo.alone);
+        if alone && !all {
+            self.solo.clear();
+        }
+        for &t in shown {
+            if self.solo.has(t) == all {
+                self.solo.press(doc, t, solo::Press::Toggle);
+            }
+        }
+        self.solo.alone = alone;
+        self.mix();
+    }
+
+    fn midi_tracks(&mut self, ui: &mut egui::Ui, area: Rect, ed: &mut Editor) {
+        let Some(doc) = &self.doc else { return };
+        let p = ui.painter();
+        p.rect_filled(area.with_max_x(area.right() + 4.), 0., BAR);
+        let head = Rect::from_min_size(area.min, vec2(area.width(), 18.));
+        p.rect_filled(head, 0., FACE);
+        text(
+            ui,
+            head.left_center() + vec2(6., 0.),
+            Align2::LEFT_CENTER,
+            10.,
+            HEAD,
+            "TRACKS",
+        );
+        let place = Rect::from_min_size(head.min + vec2(52., 0.), vec2(98., 18.));
+        let tab = ui.interact(place, ui.id().with("operations"), egui::Sense::click());
+        let dim = LABEL.gamma_multiply(0.4);
+        text(
+            ui,
+            place.center(),
+            Align2::CENTER_CENTER,
+            10.,
+            dim,
+            "MIDI OPERATIONS",
+        );
+        let tab = tab.on_hover_text("Open the MIDI Operations window");
+        let operate = tab.clicked();
+        let list_area = Rect::from_min_max(head.left_bottom(), area.max);
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list_area));
+        inner.set_clip_rect(list_area);
+        inner.push_id("midi tracks", |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    let midi: Vec<usize> = (0..doc.tracks.len())
+                        .filter(|t| doc.tracks[*t].midi.is_some())
+                        .collect();
+                    let m = ui.input(|i| i.modifiers);
+                    for &t in &midi {
+                        let size = vec2(ui.available_width(), 16.);
+                        let (row, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        let track = &doc.tracks[t];
+                        let shown = ed.shown.contains(&t);
+                        let dot = Rect::from_min_size(row.min, vec2(14., 16.));
+                        let press =
+                            ui.interact(dot, ui.id().with(("show", t)), egui::Sense::click());
+                        press.widget_info(|| {
+                            let name = format!("Show {}", track.name);
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Checkbox,
+                                true,
+                                shown,
+                                name,
+                            )
+                        });
+                        icons::mark(ui, dot, if shown { "show-dot" } else { "hide-dot" }, LABEL);
+                        if press.clicked() {
+                            match (m.alt, shown) {
+                                (true, true) => ed.shown.clear(),
+                                (true, false) => ed.shown = midi.iter().copied().collect(),
+                                (_, true) => _ = ed.shown.remove(&t),
+                                _ => _ = ed.shown.insert(t),
+                            }
+                            ed.hand.let_go();
+                        }
+                        let strip = Rect::from_min_size(row.min + vec2(15., 2.), vec2(4., 12.));
+                        ui.painter().rect_filled(strip, 0., tracks::color(doc, t));
+                        let icon = Rect::from_min_size(row.min + vec2(21., 0.), vec2(14., 16.));
+                        icons::mark(ui, icon, tracks::art(track), LABEL);
+                        let ink = if shown {
+                            C::WHITE
+                        } else {
+                            LABEL.gamma_multiply(0.6)
+                        };
+                        let name =
+                            Rect::from_min_max(row.min + vec2(38., 0.), row.max - vec2(18., 0.));
+                        ui.painter()
+                            .with_clip_rect(name.intersect(ui.clip_rect()))
+                            .text(
+                                name.left_center(),
+                                Align2::LEFT_CENTER,
+                                &track.name,
+                                FontId::proportional(11.),
+                                ink,
+                            );
+                        let pen = Rect::from_min_max(pos2(row.right() - 18., row.top()), row.max);
+                        let press =
+                            ui.interact(pen, ui.id().with(("pencil", t)), egui::Sense::click());
+                        let on = ed.pencil.contains(&t);
+                        press.widget_info(|| {
+                            let name = format!("Pencil {}", track.name);
+                            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, shown, on, name)
+                        });
+                        let faint = LABEL.gamma_multiply(0.25);
+                        icons::mark(ui, pen, "tool-pencil", if on { C::WHITE } else { faint });
+                        if press.clicked() && shown {
+                            if m.alt {
+                                ed.pencil = ed.shown.clone();
+                            } else if m.shift {
+                                let near = ed.pencil.iter().min_by_key(|p| p.abs_diff(t)).copied();
+                                let near = near.unwrap_or(t);
+                                let range = near.min(t)..=near.max(t);
+                                ed.pencil.extend(ed.shown.range(range));
+                            } else if m.command {
+                                if !on {
+                                    ed.pencil.insert(t);
+                                } else if ed.pencil.len() > 1 {
+                                    ed.pencil.remove(&t);
+                                }
+                            } else {
+                                ed.pencil = BTreeSet::from([t]);
+                            }
+                        }
+                    }
+                });
+        });
+        if ed.pencil.is_empty() {
+            ed.pencil.extend(ed.shown.first());
+        }
+        if operate {
+            self.operations(ui.ctx(), None);
+        }
+    }
+
+    /// Rulers, keyboard, notes and lanes.
+    fn midi_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        ed: &mut Editor,
+        asked: &mut Option<Ask>,
+    ) {
+        let keys = self.keys(ed);
+        let empty = blank();
+        let doc = self.doc.as_ref().unwrap_or(&empty);
+        let bars = Bars::new(doc, &self.score);
+        let (left, right) = (area.left() + lanes::HEADER + 1., area.right() - GUTTER);
+        let foot = area.bottom() - BOTTOM;
+        let wide = (right - left).max(20.);
+        let ruler = Rect::from_min_max(area.min, pos2(right, area.top() + 4. * RULER));
+        let most = ((foot - ruler.bottom()) * 0.6).max(0.);
+        let lanes_high = match ed.show_lanes {
+            true => {
+                let shown = ed.lanes.iter().filter(|l| l.shown(&ed.shown));
+                shown.map(|l| l.high).sum::<f32>().min(most)
+            }
+            false => 0.,
+        };
+        let notes = Rect::from_min_max(pos2(left, ruler.bottom()), pos2(right, foot - lanes_high));
+        // One row of a high zoom at least, and never empty space below.
+        let fit = notes.height() / keys.len() as f32;
+        ed.high = ed.high.clamp(fit.clamp(3., 40.), 40.);
+        if std::mem::take(&mut ed.fresh) {
+            let first = ed.shown.iter().filter_map(|t| {
+                let n = self.score.notes.get(*t)?.first()?;
+                Some((roll::events(doc, *t)[n.on].tick, n.key))
+            });
+            let key = first.min().map_or(60, |f| f.1);
+            let row = keys.iter().position(|k| *k == key).unwrap_or(0);
+            ed.top = row as f32 - notes.height() / ed.high / 2.;
+        }
+        let ppq = bars.ppq() as f32;
+        // Follow the Edit window's view, once it moves.
+        if ed.target && self.end > 0 {
+            let now = (self.zoom, self.scroll);
+            if ed.seen.is_some_and(|s| s != now) {
+                let visible = self.end as f64 / f64::from(self.zoom);
+                let first = (self.end as f64 - visible).max(0.) * self.scroll;
+                let ticks = [first, first + visible].map(|f| bars.tick(f as u64) as f64);
+                ed.from = ticks[0];
+                ed.wide = (f64::from(wide) / (ticks[1] - ticks[0]).max(1.)) as f32 * ppq;
+            }
+            ed.seen = Some(now);
+        }
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let over = |r: Rect| pointer.is_some_and(|p| r.contains(p)) && ui.is_enabled();
+        if over(area) && ui.ctx().rect_contains_pointer(ui.layer_id(), area) {
+            let (scroll, pinch, m) =
+                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
+            let by = match m.alt {
+                true => pinch * (scroll.y / 200.).exp(),
+                false => pinch,
+            };
+            if by != 1. {
+                let at = pointer.map_or(left, |p| p.x.clamp(left, right)) - left;
+                let tick = ed.from + f64::from(at / ed.wide * ppq);
+                ed.wide = (ed.wide * by).clamp(0.5, 20_000.);
+                ed.from = tick - f64::from(at / ed.wide * ppq);
+            } else if !m.alt {
+                ed.from -= f64::from(scroll.x / ed.wide * ppq);
+                if over(notes.with_min_x(area.left())) {
+                    ed.top -= scroll.y / ed.high;
+                }
+            }
+        }
+        ed.wide = ed.wide.clamp(0.5, 20_000.);
+        let ends = ed.shown.iter().filter_map(|t| roll::events(doc, *t).last());
+        let end = ends.map(|e| e.tick).max().unwrap_or(0);
+        let span = f64::from(wide / ed.wide * ppq);
+        // There is always room behind the last note to write more.
+        let whole = (end as f64 + span * 0.75).max(ed.from + span).max(span);
+        let playing = self.playback.is_some() && !self.paused;
+        let now = bars.tick(self.cursor) as f64;
+        match ed.scrolling {
+            Scrolling::Page if playing && !(ed.from..ed.from + span).contains(&now) => {
+                ed.from = now;
+            }
+            Scrolling::Continuous if playing => ed.from = now - span / 2.,
+            Scrolling::After
+                if ed.played && !playing && !(ed.from..ed.from + span).contains(&now) =>
+            {
+                ed.from = now - span / 2.;
+            }
+            _ => {}
+        }
+        ed.played = playing;
+        ed.from = ed.from.max(0.);
+        let rows_in = notes.height() / ed.high;
+        ed.top = ed.top.clamp(0., (keys.len() as f32 - rows_in).max(0.));
+
+        let (from, scale) = (ed.from, f64::from(ed.wide / ppq));
+        let x = |tick: u64| left + ((tick as f64 - from) * scale).clamp(-1e6, 1e6) as f32;
+        let tick = |x: f32| (from + f64::from(x - left) / scale).max(0.).round() as u64;
+        let view = tick(left)..tick(right);
+        let grid = ed.grid;
+        let nearest = |t: u64| grid.snap(t, &bars);
+        let gridded = ed.mode == Mode::Grid;
+        let free = ui.input(|i| i.modifiers.command);
+        let snap = |t: u64| if gridded && !free { nearest(t) } else { t };
+        let rows = Rows {
+            top: notes.top() - ed.top * ed.high,
+            high: ed.high,
+            keys,
+        };
+        let p = ui.painter_at(notes);
+        p.rect_filled(notes, 0., C::from_gray(24));
+        for key in &rows.keys {
+            let y = rows.y(*key).unwrap_or(0.);
+            if y + rows.high < notes.top() || y > notes.bottom() {
+                continue;
+            }
+            let row = Rect::from_x_y_ranges(notes.x_range(), y..=y + rows.high);
+            if !roll::black(*key) {
+                p.rect_filled(row, 0., C::from_gray(34));
+            }
+            let line = if key % 12 == 0 { 62 } else { 27 };
+            p.hline(row.x_range(), row.bottom(), (1., C::from_gray(line)));
+        }
+        let least = (7. / scale).ceil().max(1.) as u64;
+        let below = Rect::from_min_max(pos2(left, notes.top()), pos2(right, foot));
+        let mut lines = Vec::new();
+        if ed.lines {
+            for (value, gray) in [(grid, 44), (Value::new(4), 58), (Value::new(0), 90)] {
+                let every = if value.part == 0 { least * 2 } else { least };
+                let all = value.lines(view.clone(), every, &bars);
+                lines.extend(all.into_iter().map(|t| (t, C::from_gray(gray))));
+            }
+            for (at, color) in &lines {
+                p.vline(x(*at), notes.y_range(), (1., *color));
+            }
+        }
+        if let Some(span) = &ed.hand.span {
+            let place = Rect::from_x_y_ranges(x(span.start)..=x(span.end), notes.y_range());
+            p.rect_filled(place, 0., C::from_white_alpha(40));
+        }
+
+        let mut did = Vec::new();
+        let mut ruled = None;
+        self.midi_rulers(
+            ui,
+            ruler,
+            left,
+            view.clone(),
+            &x,
+            &bars,
+            ed,
+            |at, stopped, start| {
+                ruled = Some((snap(tick(at)), stopped, start));
+            },
+        );
+        // The keyboard sounds its keys.
+        let keyboard = Rect::from_min_max(
+            pos2(area.left(), notes.top()),
+            pos2(left - 1., notes.bottom()),
+        );
+        self.keyboard(ui, keyboard, &rows, ed, &mut did);
+
+        let shown = list(&ed.shown);
+        let pencil = list(&ed.pencil);
+        let (tinted, flats) = (ed.tint, ed.flats);
+        let order = shown.clone();
+        let tint = move |t: usize, v: u8| match tinted {
+            Tint::None => {
+                let own = tracks::color(doc, t);
+                own.gamma_multiply(0.5 + f32::from(v) / 254.).to_opaque()
+            }
+            Tint::Velocity => {
+                let depth = f32::from(v) / 127.;
+                let mix = |light: f32, dark: f32| (light + (dark - light) * depth) as u8;
+                C::from_rgb(mix(250., 176.), mix(196., 12.), mix(196., 16.))
+            }
+            Tint::Track => {
+                // Sixteen fixed hues, in the order of the track list.
+                let n = order.iter().position(|o| *o == t).unwrap_or(0) % 16;
+                let hue = (n * 7 % 16) as f32 / 16.;
+                egui::ecolor::Hsva::new(hue, 0.62, 0.9, 1.).into()
+            }
+        };
+        let (names, loud) = (ed.pitch_names, ed.velocities);
+        let label = |key: u8, velocity: u8| match (names, loud) {
+            (true, true) => format!("{} {velocity}", roll::key_name(key, flats)),
+            (true, _) => roll::key_name(key, flats),
+            (_, true) => velocity.to_string(),
+            _ => String::new(),
+        };
+        let pane = Pane {
+            doc,
+            score: &self.score,
+            bars: &bars,
+            area: notes,
+            rows: &rows,
+            x: &x,
+            tick: &tick,
+            tracks: &shown,
+            pencil: &pencil,
+            kit: ed.kit,
+            shape: ed.shape,
+            snap: gridded.then_some(&nearest),
+            grid,
+            length: ed.length,
+            velocity: ed.velocity,
+        };
+        let press = ui.interact(notes, ui.id().with("notes"), egui::Sense::click_and_drag());
+        pane.paint(&p, &ed.hand, &tint, &label);
+        did.extend(ed.hand.touch(ui, &press, &pane, ed.mode == Mode::Spot));
+        let play = x(self.editors.insertion(self.cursor, &bars));
+        let line = Stroke::new(1_f32, C::WHITE);
+        ui.painter_at(below).vline(play, below.y_range(), line);
+        ed.hover = pointer
+            .filter(|p| notes.contains(*p))
+            .map(|p| (tick(p.x), rows.key(p.y)));
+        if shown.is_empty() {
+            let words = "Show a track in the list to edit its notes.";
+            text(ui, notes.center(), Align2::CENTER_CENTER, 12., LABEL, words);
+        }
+        let any = !ed.hand.chosen.is_empty() || ed.hand.span.is_some();
+        let holds = self.editors.held.is_some();
+        egui::Popup::context_menu(&press).show(|ui| {
+            notes_menu(ui, ed, any, holds, asked);
+        });
+
+        // Lanes, one below the other.
+        let mut lane_did: Vec<(usize, LaneDid)> = Vec::new();
+        if lanes_high > 0. {
+            let place = Rect::from_min_max(pos2(area.left(), notes.bottom()), pos2(right, foot));
+            let sight = lanes::Sight {
+                doc,
+                score: &self.score,
+                tracks: &shown,
+                x: &x,
+                tick: &tick,
+                snap: &snap,
+                grid,
+                bars: &bars,
+                kit: ed.kit,
+                shape: ed.shape,
+                hand: &ed.hand,
+                tint: &tint,
+            };
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(place));
+            inner.set_clip_rect(place.intersect(ui.clip_rect()));
+            inner.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            let scroll = egui::ScrollArea::vertical()
+                .id_salt("lanes")
+                .auto_shrink(false);
+            let scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+                drag: false,
+                ..Default::default()
+            });
+            scroll.show(&mut inner, |ui| {
+                let lanes = ed.lanes.iter_mut().enumerate();
+                for (n, lane) in lanes.filter(|(_, l)| l.shown(&ed.shown)) {
+                    let size = vec2(place.width(), lane.high);
+                    let (row, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    ui.push_id(("lane", n), |ui| {
+                        let all = lanes::show(ui, row, lane, &sight);
+                        lane_did.extend(all.into_iter().map(|d| (n, d)));
+                        let edge = Rect::from_min_max(
+                            pos2(row.left(), row.bottom() - 4.),
+                            pos2(left, row.bottom()),
+                        );
+                        let grip = ui.interact(edge, ui.id().with("edge"), egui::Sense::drag());
+                        if grip.hovered() || grip.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        }
+                        if grip.dragged()
+                            && let Some(at) = grip.interact_pointer_pos()
+                        {
+                            lane.high = (at.y - row.top()).clamp(23., 385.);
+                        }
+                    });
+                }
+            });
+            for (at, color) in &lines {
+                let faint = color.gamma_multiply(0.45);
+                ui.painter_at(place.with_min_x(left))
+                    .vline(x(*at), place.y_range(), (1., faint));
+            }
+            ui.painter_at(place.with_min_x(left))
+                .vline(play, place.y_range(), line);
+        }
+
+        // Bars and buttons at the edges.
+        let side = Rect::from_min_max(pos2(right, notes.top()), pos2(area.right(), foot));
+        ui.painter()
+            .rect_filled(side.with_min_y(area.top()), 0., PANEL);
+        for (n, (name, help, by)) in [("+", "Zoom notes in", 1.25), ("−", "Zoom notes out", 0.8)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = pos2(right + 1., ruler.bottom() - 28. + 14. * n as f32);
+            let place = Rect::from_min_size(at, vec2(12., 13.));
+            let press = key(ui, place, Key::new(help, help));
+            text(ui, place.center(), Align2::CENTER_CENTER, 11., LABEL, name);
+            if press.clicked() {
+                let middle = ed.top + rows_in / 2.;
+                ed.high = (ed.high * by).clamp(3., 40.);
+                ed.top = middle - notes.height() / ed.high / 2.;
+            }
+        }
+        let count = rows.keys.len() as f32;
+        let upright = side.with_max_y(notes.bottom());
+        if let Some(to) = slider(ui, upright, "rows", ed.top / count, rows_in / count) {
+            ed.top = to * count;
+        }
+        let low = Rect::from_min_max(pos2(area.left(), foot), area.max);
+        ui.painter().rect_filled(low, 0., PANEL);
+        for (n, (sign, help, by)) in [("−", "Zoom out", 0.5), ("+", "Zoom in", 2.)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = pos2(right - 28. + 14. * n as f32, foot + 1.);
+            let place = Rect::from_min_size(at, vec2(13., 12.));
+            let press = key(ui, place, Key::new(help, help));
+            text(ui, place.center(), Align2::CENTER_CENTER, 11., LABEL, sign);
+            if press.clicked() {
+                let middle = ed.from + span / 2.;
+                ed.wide = (ed.wide * by).clamp(0.5, 20_000.);
+                ed.from = middle - f64::from(wide / ed.wide * ppq) / 2.;
+            }
+        }
+        let place = Rect::from_min_size(low.min + vec2(2., 1.), vec2(20., 12.));
+        let help = "Show or hide the lanes";
+        let press = key(
+            ui,
+            place,
+            Key::new("Show Lanes", help).lit(ed.show_lanes, PICKED),
+        );
+        let art = if ed.show_lanes {
+            "disclose-open"
+        } else {
+            "disclose-closed"
+        };
+        icons::mark(ui, place, art, LABEL);
+        if press.clicked() {
+            ed.show_lanes = !ed.show_lanes;
+            if ed.show_lanes && ed.lanes.is_empty() {
+                ed.lanes.push(Lane::new(What::Velocity));
+            }
+        }
+        let level = Rect::from_min_max(pos2(left, foot), pos2(right - 30., area.bottom()));
+        let part = (span / whole) as f32;
+        if let Some(to) = slider(ui, level, "time", (ed.from / whole) as f32, part) {
+            ed.from = f64::from(to) * whole;
+        }
+
+        if let Some((at, stopped, start)) = ruled {
+            let first = if start { at } else { ed.ruled.unwrap_or(at) };
+            ed.ruled = (!stopped).then_some(first);
+            let range = first.min(at)..first.max(at);
+            let begun = roll::begun(doc, &self.score, &shown, &range);
+            ed.hand.choose(doc, begun);
+            if stopped {
+                did.push(Did::Seek(range.start));
+            }
+            ed.hand.time(Some(range));
+        }
+        let back = self.obey(&mut ed.hand, Some(ed.id), did);
+        for did in back {
+            match did {
+                Did::Magnify(at, closer) => {
+                    ed.wide = (ed.wide * if closer { 2. } else { 0.5 }).clamp(0.5, 20_000.);
+                    ed.from = at as f64 - f64::from(wide / ed.wide * ppq) / 2.;
+                }
+                Did::Frame(ticks, y) => {
+                    let long = (ticks.end - ticks.start).max(1) as f32;
+                    ed.wide = (wide / long * ppq).clamp(0.5, 20_000.);
+                    ed.from = ticks.start as f64;
+                    let first = (y.start - rows.top) / rows.high;
+                    let part = ((y.end - y.start) / notes.height()).clamp(0.05, 1.);
+                    ed.high = (ed.high / part).clamp(3., 40.);
+                    ed.top = first;
+                }
+                _ => {}
+            }
+        }
+        for (n, did) in lane_did {
+            self.lane_did(ed, n, did);
+        }
+    }
+    fn lane_did(&mut self, ed: &mut Editor, n: usize, did: LaneDid) {
+        let Some(lane) = ed.lanes.get_mut(n) else {
+            return;
+        };
+        match did {
+            LaneDid::Edit(edits) => {
+                let time = (ed.hand.span.clone(), ed.hand.scope.clone());
+                self.obey(&mut ed.hand, Some(ed.id), vec![Did::Edit(edits)]);
+                (ed.hand.span, ed.hand.scope) = time;
+            }
+            LaneDid::Seek(tick) => {
+                self.obey(&mut ed.hand, Some(ed.id), vec![Did::Seek(tick)]);
+            }
+            LaneDid::Values(range, points) => {
+                let What::Values(track, kind, channel) = lane.what else {
+                    return;
+                };
+                let done = self.edit_midi(|doc| {
+                    doc.set_controller(track, kind, channel, range, &points)?;
+                    Ok(BTreeSet::new())
+                });
+                if let Err(e) = done {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            LaneDid::Point(at, to) => {
+                let What::Values(track, ..) = lane.what else {
+                    return;
+                };
+                let done = self.edit_midi(|doc| {
+                    doc.change_point(track, at, to)?;
+                    Ok(BTreeSet::new())
+                });
+                if let Err(e) = done {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            LaneDid::Choose(chosen, span) => {
+                if let Some(doc) = &self.doc {
+                    ed.hand.choose(doc, chosen);
+                }
+                ed.hand.time(span);
+            }
+            LaneDid::Remove => {
+                ed.lanes.remove(n);
+                ed.show_lanes &= !ed.lanes.is_empty();
+            }
+            LaneDid::Add => {
+                let Some(doc) = &self.doc else { return };
+                let own = match lane.what {
+                    What::Values(track, ..) => Some(track),
+                    What::Velocity => ed.pencil.first().copied(),
+                };
+                let new = own.and_then(|track| {
+                    let voice = roll::voice(doc, &self.score, track);
+                    // Something that is not in view yet.
+                    let mut all = lanes::USUAL.map(|kind| What::Values(track, kind, voice));
+                    // The mod wheel is what most lanes are for.
+                    all.rotate_left(4);
+                    all.into_iter()
+                        .find(|w| ed.lanes.iter().all(|l| l.what != *w))
+                });
+                let new = new.unwrap_or(What::Velocity);
+                ed.lanes.insert(n + 1, Lane::new(new));
+            }
+            LaneDid::Show(what) => {
+                let high = lane.high;
+                *lane = Lane::new(what);
+                lane.high = high;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn midi_rulers(
+        &self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        left: f32,
+        view: Range<u64>,
+        x: &dyn Fn(u64) -> f32,
+        bars: &Bars,
+        ed: &Editor,
+        mut held: impl FnMut(f32, bool, bool),
+    ) {
+        let plain = (C::from_gray(45), C::from_gray(208));
+        let most = ((area.right() - left) / 60.) as usize;
+        let frames = bars.frame(view.start)..bars.frame(view.end);
+        let counted = bars.lines(frames.clone(), most).into_iter();
+        let counted = counted.map(|(bar, at)| (at, bar.to_string())).collect();
+        let tempos = self.score.tempos().into_iter();
+        let tempos = tempos.map(|(at, m)| (at, format!("♩{:.2}", 60e6 / f64::from(m))));
+        let meters = bars.meters.iter();
+        let meters = meters.map(|m| (bars.start(m), format!("{}/{}", m.beats, m.unit)));
+        let markers = self.doc.iter().flat_map(|d| &d.locations);
+        let cues = self.score.cues.iter().map(|c| (c.frame, c.name.clone()));
+        let markers = cues.chain(markers.map(|l| (l.start, l.name.clone())));
+        type Marks = Vec<(u64, String)>;
+        let rows: [(&str, C, C, Marks); 4] = [
+            ("Bars|Beats", plain.0, plain.1, counted),
+            (
+                "Tempo",
+                C::from_rgb(0, 100, 68),
+                C::from_rgb(94, 177, 142),
+                tempos.collect(),
+            ),
+            (
+                "Meter",
+                C::from_rgb(0, 96, 116),
+                C::from_rgb(120, 186, 202),
+                meters.collect(),
+            ),
+            (
+                "Markers",
+                C::from_gray(38),
+                C::from_rgb(232, 196, 60),
+                markers.collect(),
+            ),
+        ];
+        for (n, (name, back, ink, marks)) in rows.into_iter().enumerate() {
+            let top = area.top() + n as f32 * RULER;
+            let row = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), RULER));
+            let p = ui.painter();
+            p.rect_filled(row, 0., back);
+            p.rect_filled(row.with_max_x(left), 0., LIST);
+            p.hline(row.x_range(), top + 0.5, (1., RIM));
+            let at = row.left_center() + vec2(18., 0.);
+            text(ui, at, Align2::LEFT_CENTER, 10., plain.1, name);
+            let p = ui.painter_at(row.with_min_x(left));
+            for (frame, words) in marks {
+                if frame > frames.end {
+                    break;
+                }
+                let at = x(bars.tick(frame));
+                p.vline(at, row.y_range(), (1., ink));
+                let place = pos2(at + 3., row.center().y);
+                p.text(
+                    place,
+                    Align2::LEFT_CENTER,
+                    words,
+                    FontId::proportional(10.),
+                    ink,
+                );
+            }
+        }
+        let field = area.with_min_x(left);
+        if let Some(span) = &ed.hand.span {
+            let place = Rect::from_x_y_ranges(x(span.start)..=x(span.end), field.y_range());
+            ui.painter_at(field)
+                .rect_filled(place, 0., C::from_white_alpha(40));
+        }
+        let red = C::from_rgb(254, 60, 60);
+        ui.painter_at(field).vline(
+            x(self.editors.insertion(self.cursor, bars)),
+            field.y_range(),
+            (1., red),
+        );
+        let press = ui.interact(field, ui.id().with("ruler"), egui::Sense::click_and_drag());
+        let (origin, now) = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+        let now = now.map(|p| p.x.clamp(field.left(), field.right()));
+        if press.clicked()
+            && let Some(at) = press.interact_pointer_pos()
+        {
+            held(at.x, false, true);
+            held(at.x, true, true);
+        } else if press.drag_started() {
+            if let Some(from) = origin {
+                held(from.x, false, true);
+            }
+        } else if let (true, Some(at)) = (press.dragged() || press.drag_stopped(), now) {
+            held(at, press.drag_stopped(), false);
+        }
+    }
+
+    fn keyboard(
+        &self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        rows: &Rows,
+        ed: &mut Editor,
+        did: &mut Vec<Did>,
+    ) {
+        let p = ui.painter_at(area);
+        p.rect_filled(area, 0., C::from_gray(73));
+        let strip = area.with_max_x(area.left() + 13.);
+        let shade = match (&self.doc, ed.pencil.first()) {
+            (Some(doc), Some(t)) => tracks::color(doc, *t),
+            _ => FACE,
+        };
+        p.rect_filled(strip, 0., shade.gamma_multiply(0.8));
+        let piano = area.with_min_x(area.left() + 41.);
+        let press = ui.interact(piano, ui.id().with("piano"), egui::Sense::click_and_drag());
+        let held = press.is_pointer_button_down_on();
+        let at = ui.input(|i| i.pointer.latest_pos());
+        let down = at
+            .filter(|p| held && piano.contains(*p))
+            .map(|p| rows.key(p.y));
+        for key in &rows.keys {
+            let y = rows.y(*key).unwrap_or(0.);
+            if y + rows.high < area.top() || y > area.bottom() {
+                continue;
+            }
+            let row = Rect::from_x_y_ranges(piano.x_range(), y..=y + rows.high);
+            let black = roll::black(*key);
+            p.rect_filled(row, 0., C::from_gray(214));
+            // Only E and F, and B and C, meet along their whole length.
+            if matches!(key % 12, 0 | 5) {
+                p.hline(row.x_range(), row.bottom(), (1., C::from_gray(90)));
+            }
+            let mut face = row;
+            if black {
+                face = row.with_max_x(row.left() + row.width() * 0.6);
+                p.hline(row.x_range(), row.center().y, (1., C::from_gray(130)));
+                p.rect_filled(face, 0., C::from_gray(28));
+            }
+            let lit = down == Some(*key) || ed.hover.is_some_and(|h| h.1 == *key);
+            if lit {
+                p.rect_filled(face, 0., if down == Some(*key) { PICKED } else { RIM });
+            }
+            if rows.high >= 8. && (key % 12 == 0 || ed.key_names || ed.focus) {
+                let ink = if black || lit { C::WHITE } else { C::BLACK };
+                p.text(
+                    pos2(
+                        if black {
+                            face.right() - 4.
+                        } else {
+                            row.right() - 4.
+                        },
+                        row.center().y,
+                    ),
+                    Align2::RIGHT_CENTER,
+                    roll::key_name(*key, ed.flats),
+                    FontId::proportional((rows.high - 2.).min(10.)),
+                    ink,
+                );
+            }
+        }
+        let last = ui.id().with("sounded");
+        let old: Option<u8> = ui.data(|d| d.get_temp(last)).flatten();
+        if down != old {
+            ui.data_mut(|d| d.insert_temp(last, down));
+            if let (Some(key), Some(t)) = (down, ed.pencil.first()) {
+                did.push(Did::Sound(*t, key, ed.velocity));
+            }
+        }
+        // Three small switches above the keys.
+        let at = |top: f32| Rect::from_min_size(area.min + vec2(17., top), vec2(20., 17.));
+        let place = at(6.);
+        let press = key(
+            ui,
+            place,
+            Key::new("Note rows", "Which rows are shown").lit(ed.focus, PICKED),
+        );
+        icons::mark(ui, place, "view-selector", LABEL);
+        egui::Popup::menu(&press).show(|ui| {
+            for (name, value) in [("Notes", false), ("Focus", true)] {
+                if ui.selectable_label(ed.focus == value, name).clicked() {
+                    ed.focus = value;
+                    ed.fresh = true;
+                    ui.close();
+                }
+            }
+            ui.add_enabled(false, egui::Button::new("Note Labels"));
+        });
+        let place = at(26.);
+        let press = key(
+            ui,
+            place,
+            Key::new("Note colors", "Color notes by track or velocity")
+                .lit(ed.tint != Tint::None, PICKED),
+        );
+        let ramp = [
+            C::from_rgb(222, 84, 84),
+            C::from_rgb(224, 190, 70),
+            C::from_rgb(90, 180, 220),
+        ];
+        for (n, color) in ramp.into_iter().enumerate() {
+            let o = place.min + vec2(4. + 4. * n as f32, 5.);
+            ui.painter()
+                .rect_filled(Rect::from_min_size(o, vec2(4., 7.)), 0., color);
+        }
+        egui::Popup::menu(&press).show(|ui| {
+            for (value, name) in [
+                (Tint::None, "No Color Coding"),
+                (Tint::Velocity, "Color Code MIDI Notes By Velocity"),
+                (Tint::Track, "Color Code MIDI Notes By Track"),
+            ] {
+                if ui.selectable_label(ed.tint == value, name).clicked() {
+                    ed.tint = value;
+                    ui.close();
+                }
+            }
+        });
+        let place = at(46.);
+        let press = key(
+            ui,
+            place,
+            Key::new("Show Flats", "Show flats instead of sharps").lit(ed.flats, PICKED),
+        );
+        text(
+            ui,
+            place.center(),
+            Align2::CENTER_CENTER,
+            11.,
+            C::WHITE,
+            "b",
+        );
+        if press.clicked() {
+            ed.flats = !ed.flats;
+        }
+    }
+
+    /// Returns where the toolbar ends.
+    fn midi_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        all: Rect,
+        ed: &mut Editor,
+        asked: &mut Option<Ask>,
+    ) -> f32 {
+        const HIGH: f32 = 37.;
+        let tools = if ed.expanded { 457. } else { 286. };
+        let mut parts = vec![
+            (0, 106.),
+            (1, 46.),
+            (2, tools),
+            (3, 117.),
+            (4, 165.),
+            (5, 156.),
+        ];
+        if ed.selection {
+            parts.push((6, 258.));
+        }
+        // The last two buttons keep their corner.
+        let room = all.width() - 44.;
+        let (mut x, mut y) = (0., 0.);
+        let mut places = Vec::new();
+        for (part, wide) in parts {
+            if x > 0. && x + wide > room {
+                (x, y) = (0., y + HIGH);
+            }
+            places.push((part, all.min + vec2(x, y), wide));
+            x += wide;
+        }
+        let bar = all.with_max_y(all.top() + y + HIGH);
+        ui.painter().rect_filled(bar, 0., BAR);
+        let back = ui.interact(bar, ui.id().with("toolbar"), egui::Sense::click());
+        egui::Popup::context_menu(&back).show(|ui| display_menu(ui, ed));
+        for (part, o, wide) in places {
+            match part {
+                0 => self.midi_switches(ui, o, ed, asked),
+                1 => {
+                    let place = at(o, 9., 7., 20., 31.);
+                    let help = "Notation view is not available yet";
+                    key(ui, place, Key::new("Notation", help).enabled(false));
+                    icons::mark(ui, place, "note-eighth", LABEL.gamma_multiply(0.4));
+                }
+                2 => self.midi_tools(ui, o, ed),
+                3 => midi_modes(ui, o, ed),
+                4 => midi_grid(ui, o, ed),
+                5 => self.midi_cursor(ui, o, ed),
+                _ => self.midi_selection(ui, o, ed),
+            }
+            divider(ui, o.x + wide - 2., o.y + 2.0..=o.y + HIGH - 2.);
+        }
+        let place = Rect::from_min_size(pos2(all.right() - 40., all.top() + 10.), vec2(17., 17.));
+        let help = "Target · Follow the Edit window";
+        let press = key(
+            ui,
+            place,
+            Key::new("Target", help).lit(ed.target, RED.gamma_multiply(0.75)),
+        );
+        for size in [6., 3.] {
+            let line = Stroke::new(1.2_f32, C::WHITE);
+            ui.painter().circle_stroke(place.center(), size, line);
+        }
+        if press.clicked() {
+            *asked = Some(Ask::Target);
+        }
+        let place = place.translate(vec2(20., 0.));
+        let press = key(ui, place, Key::new("MIDI Editor menu", "Window options"));
+        icons::mark(ui, place, "menu-round", LABEL);
+        egui::Popup::menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| window_menu(ui, ed));
+        bar.bottom()
+    }
+    fn midi_switches(
+        &self,
+        ui: &mut egui::Ui,
+        o: egui::Pos2,
+        ed: &Editor,
+        asked: &mut Option<Ask>,
+    ) {
+        let place = at(o, 9., 7., 20., 28.);
+        let help = "Record-enabling tracks is not available yet";
+        key(ui, place, Key::new("Record Enable", help).enabled(false));
+        icons::mark(ui, place, "record-enable", RED.gamma_multiply(0.45));
+        let yellow = C::from_rgb(232, 196, 60);
+        let orange = C::from_rgb(226, 128, 38);
+        for (left, name, sign, (all, any), color, ask) in [
+            (38., "Solo", "S", self.soloed(&ed.shown), yellow, Ask::Solo),
+            (70., "Mute", "M", self.muted(&ed.shown), orange, Ask::Mute),
+        ] {
+            let place = at(o, 9., left, 20., 28.);
+            let help = format!("{name} every track shown here");
+            // Some of them are, so the button is lit only halfway.
+            let face = if all {
+                color
+            } else {
+                color.gamma_multiply(0.45).to_opaque()
+            };
+            let press = key(ui, place, Key::new(name, &help).lit(any, face));
+            let ink = if all { C::BLACK } else { LABEL };
+            text(ui, place.center(), Align2::CENTER_CENTER, 12., ink, sign);
+            if press.clicked() {
+                *asked = Some(ask);
+            }
+        }
+    }
+    fn midi_tools(&mut self, ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
+        const BLUE: C = C::from_rgb(47, 121, 163);
+        let all = [
+            (Kit::Zoom, "Zoom", "tool-zoom", "F5 · Zoomer", 5., 31.),
+            (
+                Kit::Trim,
+                "Trim",
+                "tool-trim",
+                "F6 · Drag the start or end of a note",
+                45.,
+                31.,
+            ),
+            (
+                Kit::Select,
+                "Select",
+                "tool-selector",
+                "F7 · Select time, or notes with Alt",
+                76.,
+                32.,
+            ),
+            (
+                Kit::Grab,
+                "Grab",
+                "tool-grabber",
+                "F8 · Select and move notes",
+                108.,
+                30.,
+            ),
+            (
+                Kit::Pencil,
+                "Pencil",
+                "tool-pencil",
+                "F10 · Insert notes · right-click for shapes",
+                177.,
+                30.,
+            ),
+        ];
+        let mut settings = 218.;
+        if ed.expanded {
+            let smart = ed.kit == Kit::Smart;
+            let frame = at(o, 4., 36., 31., 110.);
+            let help = "F9 · Moves, trims and selects by where you point";
+            if key(ui, frame, Key::new("Smart Tool", help).lit(smart, BLUE)).clicked() {
+                ed.kit = Kit::Smart;
+            }
+            for (kit, name, art, help, left, wide) in all {
+                let place = at(o, 8., left, 23., wide - 1.);
+                let on = ed.kit == kit || smart && left > 40. && left < 110.;
+                let press = key(ui, place, Key::new(name, help).lit(on, BLUE));
+                let art = match (kit, ed.shape) {
+                    (Kit::Pencil, Shape::Free) => art,
+                    (Kit::Pencil, _) => "tool-pencil-line",
+                    _ => art,
+                };
+                icons::mark(ui, place.shrink(1.), art, if on { C::WHITE } else { LABEL });
+                if press.clicked() {
+                    ed.kit = kit;
+                }
+                if kit == Kit::Pencil {
+                    egui::Popup::context_menu(&press).show(|ui| shapes(ui, ed));
+                }
+            }
+            let place = at(o, 8., 146., 23., 30.);
+            key(
+                ui,
+                place,
+                Key::new("Scrubber", "Scrubbing is not available yet").enabled(false),
+            );
+            icons::mark(ui, place, "tool-scrubber", LABEL.gamma_multiply(0.4));
+        } else {
+            settings = 47.;
+            let art = all
+                .iter()
+                .find(|t| t.0 == ed.kit)
+                .map_or("tool-grabber", |t| t.2);
+            let place = at(o, 7., 5., 23., 33.);
+            let press = key(
+                ui,
+                place,
+                Key::new("Edit Tool", "Choose an edit tool").lit(true, BLUE),
+            );
+            icons::mark(ui, place, art, C::WHITE);
+            egui::Popup::menu(&press).show(|ui| {
+                for (kit, name, ..) in
+                    all.into_iter()
+                        .chain([(Kit::Smart, "Smart Tool", "", "", 0., 0.)])
+                {
+                    if ui.selectable_label(ed.kit == kit, name).clicked() {
+                        ed.kit = kit;
+                        ui.close();
+                    }
+                }
+                ui.menu_button("Pencil Tools", |ui| shapes(ui, ed));
+            });
+        }
+        // Track, length, velocity and sound of new notes.
+        let o = o + vec2(settings - 218., 0.);
+        well(ui, at(o, 9., 218., 22., 158.));
+        let doc = self.doc.as_ref();
+        let name = |t: usize| doc.map_or("", |d| d.tracks[t].name.as_str());
+        let words = match ed.pencil.len() {
+            0 => "none",
+            1 => ed.pencil.first().map_or("", |t| name(*t)),
+            _ => "several",
+        };
+        let place = at(o, 13., 223., 14., 71.);
+        let press = popup(
+            ui,
+            place,
+            "Track Edit Selector",
+            "The track the pencil writes on",
+            words,
+        );
+        egui::Popup::menu(&press).show(|ui| {
+            for &t in &ed.shown {
+                let only = ed.pencil.len() == 1 && ed.pencil.contains(&t);
+                if ui.selectable_label(only, name(t)).clicked() {
+                    ed.pencil = BTreeSet::from([t]);
+                    ui.close();
+                }
+            }
+        });
+        let place = at(o, 13., 298., 14., 26.);
+        let help = format!("Default note duration · {}", ed.length.name());
+        let press = popup(ui, place, "Default Note Duration", &help, "");
+        icons::mark(
+            ui,
+            place.with_max_x(place.right() - 9.),
+            ed.length.art(),
+            NUMBER,
+        );
+        egui::Popup::menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| values(ui, &mut ed.length));
+        let place = at(o, 13., 326., 14., 24.);
+        ui.scope(|ui| {
+            tracks::numbers(ui);
+            ui.put(place, egui::DragValue::new(&mut ed.velocity).range(1..=127))
+                .on_hover_text("Default note on velocity");
+        });
+        let place = at(o, 12., 352., 16., 21.);
+        let press = key(
+            ui,
+            place,
+            Key::new(
+                "Play MIDI Notes When Editing",
+                "Play MIDI notes when editing",
+            )
+            .lit(!self.editors.silent, NUMBER_DIM),
+        );
+        let art = if self.editors.silent {
+            "velocity-off"
+        } else {
+            "velocity-on"
+        };
+        icons::mark(ui, place, art, LABEL);
+        if press.clicked() {
+            self.editors.silent = !self.editors.silent;
+        }
+        for (left, name, art) in [
+            (381., "Mirrored MIDI Editing", "mirrored-midi"),
+            (
+                416.,
+                "Link Timeline and Edit Selection",
+                "link-timeline-edit",
+            ),
+        ] {
+            let place = at(o, 9., left, 20., 31.);
+            let help = format!("{name} · not available yet");
+            key(ui, place, Key::new(name, &help).enabled(false));
+            icons::mark(ui, place, art, LABEL.gamma_multiply(0.4));
+        }
+    }
+    fn midi_cursor(&self, ui: &mut egui::Ui, o: egui::Pos2, ed: &Editor) {
+        well(ui, at(o, 9., 5., 22., 144.));
+        let Some(doc) = &self.doc else { return };
+        let y = 20.;
+        text(
+            ui,
+            o + vec2(10., y),
+            Align2::LEFT_CENTER,
+            9.,
+            C::WHITE,
+            "Cursor",
+        );
+        let Some((tick, key)) = ed.hover else { return };
+        let place = Bars::new(doc, &self.score).written_tick(tick);
+        text(
+            ui,
+            o + vec2(104., y),
+            Align2::RIGHT_CENTER,
+            11.,
+            NUMBER,
+            &place,
+        );
+        let name = roll::key_name(key, ed.flats);
+        text(
+            ui,
+            o + vec2(145., y),
+            Align2::RIGHT_CENTER,
+            11.,
+            NUMBER,
+            &name,
+        );
+    }
+    /// Start, end, pitch and velocity of what is chosen, to type into.
+    fn midi_selection(&mut self, ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
+        well(ui, at(o, 9., 6., 22., 246.));
+        let Some(doc) = &self.doc else { return };
+        let bars = Bars::new(doc, &self.score);
+        let notes: Vec<_> = ed
+            .hand
+            .chosen
+            .iter()
+            .filter_map(|id| Some((*id, roll::read(doc, &self.score, *id)?)))
+            .collect();
+        let start = notes.iter().map(|n| n.1.tick).min();
+        let end = notes.iter().map(|n| n.1.tick + n.1.length).max();
+        let (start, end) = match &ed.hand.span {
+            Some(s) => (s.start, s.end),
+            None => {
+                let now = self.editors.insertion(self.cursor, &bars);
+                (start.unwrap_or(now), end.unwrap_or(now))
+            }
+        };
+        let written = |v: f64, _: std::ops::RangeInclusive<usize>| bars.written_tick(v as u64);
+        let read = |s: &str| bars.read(s).map(|t| t as f64);
+        let mut now = [start as f64, end as f64];
+        let first = notes.first().map(|n| n.1);
+        let mut pitch = first.map_or(0, |n| i32::from(n.key));
+        let mut velocity = first.map_or(0, |n| i32::from(n.velocity));
+        let old = (now, pitch, velocity);
+        ui.scope(|ui| {
+            tracks::numbers(ui);
+            for (n, name) in ["Start", "End"].into_iter().enumerate() {
+                let left = 10. + 84. * n as f32;
+                text(
+                    ui,
+                    o + vec2(left, 20.),
+                    Align2::LEFT_CENTER,
+                    9.,
+                    C::WHITE,
+                    name,
+                );
+                let field = egui::DragValue::new(&mut now[n])
+                    .speed(0.)
+                    .update_while_editing(false)
+                    .custom_formatter(written)
+                    .custom_parser(read);
+                ui.put(at(o, 13., left + 24., 14., 56.), field);
+            }
+            ui.add_enabled_ui(!notes.is_empty(), |ui| {
+                let field = egui::DragValue::new(&mut pitch)
+                    .speed(0.)
+                    .range(0..=127)
+                    .update_while_editing(false)
+                    .custom_formatter(|v, _| roll::key_name(v as u8, ed.flats))
+                    .custom_parser(|s| key_number(s).map(f64::from));
+                ui.put(at(o, 13., 180., 14., 32.), field)
+                    .on_hover_text("Pitch");
+                let field = egui::DragValue::new(&mut velocity)
+                    .speed(0.)
+                    .range(1..=127)
+                    .update_while_editing(false);
+                ui.put(at(o, 13., 216., 14., 30.), field)
+                    .on_hover_text("Velocity");
+            });
+        });
+        if (now, pitch, velocity) == old {
+            return;
+        }
+        let single = notes.len() == 1;
+        if notes.is_empty() || now != old.0 && !single {
+            // Without one note, these fields select time.
+            let (from, to) = (now[0] as u64, now[1] as u64);
+            let range = from..to.max(from);
+            let shown = list(&ed.shown);
+            let inside = roll::begun(doc, &self.score, &shown, &range);
+            ed.hand.choose(doc, inside);
+            ed.hand.time(Some(range));
+            self.obey(&mut ed.hand, Some(ed.id), vec![Did::Seek(from)]);
+            return;
+        }
+        let mut edits = roll::Edits::new();
+        for ((t, on), note) in notes {
+            let mut new = note;
+            new.key = (i32::from(note.key) + pitch - old.1).clamp(0, 127) as u8;
+            new = roll::louder(new, velocity - old.2);
+            if single {
+                new.tick = now[0] as u64;
+                // A new start moves the note, a new end makes it longer.
+                if now[1] != old.0[1] {
+                    let length = (now[1] as u64).checked_sub(note.tick).filter(|l| *l > 0);
+                    let Some(length) = length else {
+                        self.status = "Error · A note has to end after it begins.".into();
+                        return;
+                    };
+                    new.length = length;
+                }
+            }
+            edits.push((t, (Some(on), Some(new))));
+        }
+        self.obey(&mut ed.hand, Some(ed.id), vec![Did::Edit(edits)]);
+    }
+}
+
+fn list(set: &BTreeSet<usize>) -> Vec<usize> {
+    set.iter().copied().collect()
+}
+/// A key by its name, as in C#3, or by its number.
+fn key_number(text: &str) -> Option<u8> {
+    let text = text.trim();
+    if let Ok(n) = text.parse::<u8>() {
+        return Some(n).filter(|n| *n < 128);
+    }
+    let same = |k: &u8, flats| roll::key_name(*k, flats).eq_ignore_ascii_case(text);
+    (0..128).find(|k| same(k, false) || same(k, true))
+}
+/// A place inside the toolbar: top, left, height, width.
+fn at(o: egui::Pos2, top: f32, left: f32, high: f32, wide: f32) -> Rect {
+    Rect::from_min_size(o + vec2(left, top), vec2(wide, high))
+}
+/// Green words on black with a triangle.
+fn popup(ui: &mut egui::Ui, place: Rect, name: &str, help: &str, words: &str) -> egui::Response {
+    let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
+    press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, name));
+    let field = place.with_max_x(place.right() - 9.);
+    ui.painter_at(field).text(
+        field.left_center(),
+        Align2::LEFT_CENTER,
+        words,
+        FontId::proportional(11.),
+        NUMBER,
+    );
+    let arrow = place.with_min_x(place.right() - 8.);
+    icons::mark(ui, arrow, "dropdown-small", LABEL);
+    press.on_hover_text(help)
+}
+fn values(ui: &mut egui::Ui, value: &mut Value) {
+    for (part, name) in Value::PARTS {
+        if ui.selectable_label(value.part == part, name).clicked() {
+            value.part = part;
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.checkbox(&mut value.dotted, "Dotted").changed() {
+        value.triplet = false;
+    }
+    if ui.checkbox(&mut value.triplet, "Triplet").changed() {
+        value.dotted = false;
+    }
+}
+fn shapes(ui: &mut egui::Ui, ed: &mut Editor) {
+    for (shape, name) in Shape::ALL {
+        if ui.selectable_label(ed.shape == shape, name).clicked() {
+            (ed.kit, ed.shape) = (Kit::Pencil, shape);
+            ui.close();
+        }
+    }
+}
+fn midi_modes(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
+    well(ui, at(o, 4., 6., 31., 103.));
+    for (mode, name, top, left, color) in [
+        (Mode::Shuffle, "SHUFFLE", 8., 11., C::from_rgb(178, 52, 48)),
+        (Mode::Spot, "SPOT", 8., 58., C::from_rgb(196, 128, 40)),
+        (Mode::Slip, "SLIP", 20., 11., C::from_rgb(63, 150, 82)),
+        (Mode::Grid, "GRID", 20., 58., C::from_rgb(47, 121, 163)),
+    ] {
+        let place = at(o, top, left, 11., 46.);
+        let help = match mode {
+            Mode::Shuffle => "F1 · Shuffle",
+            Mode::Slip => "F2 · Move notes freely",
+            Mode::Spot => "F3 · Click a note to type its position",
+            Mode::Grid => "F4 · Snap to the grid · Ctrl lets go of it",
+        };
+        let on = ed.mode == mode;
+        let press = key(ui, place, Key::new(name, help).lit(on, color));
+        let ink = if on { C::WHITE } else { LABEL };
+        text(ui, place.center(), Align2::CENTER_CENTER, 8., ink, name);
+        if press.clicked() {
+            ed.mode = mode;
+        }
+    }
+}
+fn midi_grid(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
+    well(ui, at(o, 9., 7., 22., 150.));
+    let place = at(o, 14., 12., 12., 32.);
+    let press = key(
+        ui,
+        place,
+        Key::new("Show Grid", "Show grid lines").lit(ed.lines, NUMBER_DIM),
+    );
+    let ink = if ed.lines { C::WHITE } else { LABEL };
+    text(ui, place.center(), Align2::CENTER_CENTER, 8., ink, "Grid");
+    if press.clicked() {
+        ed.lines = !ed.lines;
+    }
+    let place = at(o, 13., 54., 14., 100.);
+    icons::mark(
+        ui,
+        place.with_max_x(place.left() + 14.),
+        ed.grid.art(),
+        NUMBER,
+    );
+    let words = place.with_min_x(place.left() + 20.);
+    let press = popup(ui, words, "Grid value", "Grid value", &ed.grid.name());
+    egui::Popup::menu(&press)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| values(ui, &mut ed.grid));
+}
+fn display_menu(ui: &mut egui::Ui, ed: &mut Editor) {
+    let mut soon = false;
+    ui.add_enabled(false, egui::Checkbox::new(&mut soon, "Quantize Controls"));
+    ui.checkbox(&mut ed.selection, "Selection Display");
+    ui.checkbox(&mut ed.expanded, "Expanded Edit Tools");
+    for name in ["Expanded Grid/Nudge Display", "MIDI Input Display"] {
+        ui.add_enabled(false, egui::Checkbox::new(&mut soon, name));
+    }
+    ui.checkbox(&mut ed.list, "Track List");
+}
+fn window_menu(ui: &mut egui::Ui, ed: &mut Editor) {
+    display_menu(ui, ed);
+    ui.separator();
+    ui.menu_button("Display Options", |ui| {
+        ui.checkbox(&mut ed.pitch_names, "Pitch Label on Notes");
+        ui.checkbox(&mut ed.key_names, "Pitch Label on Keyboard");
+        ui.checkbox(&mut ed.velocities, "Velocity on Notes");
+    });
+    ui.menu_button("Scrolling", |ui| {
+        for (value, name) in [
+            (Scrolling::No, "No Scrolling"),
+            (Scrolling::After, "After Playback"),
+            (Scrolling::Page, "Page"),
+            (Scrolling::Continuous, "Continuous"),
+        ] {
+            ui.radio_value(&mut ed.scrolling, value, name);
+        }
+        for name in ["Center Playhead", "Follow Edit Window"] {
+            ui.add_enabled(false, egui::RadioButton::new(false, name));
+        }
+    });
+    ui.separator();
+    ui.checkbox(&mut ed.above, "Keep Window On Top");
+}
+fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked: &mut Option<Ask>) {
+    ui.menu_button("Tools", |ui| {
+        for (kit, name) in [
+            (Kit::Zoom, "Zoomer"),
+            (Kit::Trim, "Trim"),
+            (Kit::Select, "Selector"),
+            (Kit::Grab, "Grabber"),
+            (Kit::Pencil, "Pencil"),
+            (Kit::Smart, "Smart"),
+        ] {
+            if ui.selectable_label(ed.kit == kit, name).clicked() {
+                ed.kit = kit;
+                ui.close();
+            }
+        }
+        ui.add_enabled(false, egui::Button::new("Scrubber"));
+        ui.menu_button("Pencil Tools", |ui| shapes(ui, ed));
+    });
+    ui.add_enabled(false, egui::Button::new("Insert"));
+    ui.separator();
+    for (name, act, on) in [
+        ("Cut", Do::Cut, any),
+        ("Copy", Do::Copy, any),
+        ("Paste", Do::Paste, holds),
+        ("Merge", Do::Merge, holds),
+        ("Clear", Do::Clear, any),
+        ("Separate", Do::Separate, true),
+        ("Consolidate", Do::Consolidate, any),
+    ] {
+        if ui.add_enabled(on, egui::Button::new(name)).clicked() {
+            *asked = Some(Ask::Command(act));
+            ui.close();
+        }
+    }
+    for name in ["Mute", "MIDI Real-Time Properties"] {
+        ui.add_enabled(false, egui::Button::new(name));
+    }
+    if ui.button("MIDI Operations").clicked() {
+        *asked = Some(Ask::Operations);
+        ui.close();
+    }
+    ui.separator();
+    ui.add_enabled(false, egui::Button::new("Open In Docked MIDI Editor"));
+    if ui.button("Open In Untargeted MIDI Editor").clicked() {
+        *asked = Some(Ask::Twin);
+        ui.close();
+    }
+    for name in [
+        "Open In Score Editor",
+        "Open In MIDI Event List",
+        "Display Notation",
+    ] {
+        ui.add_enabled(false, egui::Button::new(name));
+    }
+}
+/// A scroll bar along the longer side of a place. Positions are parts of the
+/// whole. Returns where the view begins once it was moved.
+fn slider(ui: &mut egui::Ui, area: Rect, name: &str, from: f32, part: f32) -> Option<f32> {
+    let upright = area.height() > area.width();
+    let long = if upright { area.height() } else { area.width() };
+    ui.painter().rect_filled(area, 0., BG);
+    let thumb = (long * part.clamp(0., 1.)).max(24.).min(long);
+    let room = long - thumb;
+    let rest = 1. - part;
+    let start = if rest > 0. {
+        (from / rest).clamp(0., 1.) * room
+    } else {
+        0.
+    };
+    let across = |a: f32, b: f32| match upright {
+        true => Rect::from_min_max(
+            pos2(area.left() + 2., area.top() + a),
+            pos2(area.right() - 2., area.top() + b),
+        ),
+        false => Rect::from_min_max(
+            pos2(area.left() + a, area.top() + 2.),
+            pos2(area.left() + b, area.bottom() - 2.),
+        ),
+    };
+    let touch = ui.interact(area, ui.id().with(name), egui::Sense::click_and_drag());
+    let lit = touch.hovered() || touch.dragged();
+    let face = if lit { FACE_OVER } else { FACE };
+    ui.painter()
+        .rect_filled(across(start, start + thumb), 5., face);
+    if room <= 0. {
+        return None;
+    }
+    let delta = touch.drag_delta();
+    let by = if upright { delta.y } else { delta.x };
+    if touch.dragged() && by != 0. {
+        return Some(((start + by) / room).clamp(0., 1.) * rest);
+    }
+    let at = touch.interact_pointer_pos().filter(|_| touch.clicked())?;
+    let at = if upright {
+        at.y - area.top()
+    } else {
+        at.x - area.left()
+    };
+    Some(((at - thumb / 2.) / room).clamp(0., 1.) * rest)
+}
+
+#[cfg(test)]
+#[path = "midi_editor_tests.rs"]
+mod tests;

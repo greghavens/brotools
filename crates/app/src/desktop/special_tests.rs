@@ -1091,3 +1091,14 @@ fn a_note_that_finds_no_place_refuses_the_whole_paste() -> Result<()> {
     assert_eq!(w.now(), before);
     Ok(())
 }
+#[test]
+fn copied_automation_takes_the_place_of_copied_notes() -> Result<()> {
+    for cut in [false, true] {
+        let mut w = window()?;
+        w.studio.editors.held = Some(Default::default());
+        w.mark(8_000..12_000, (0, 0));
+        w.studio.copy_special(Moves::All, cut)?;
+        assert!(w.studio.editors.held.is_none() && w.studio.holds_curves());
+    }
+    Ok(())
+}

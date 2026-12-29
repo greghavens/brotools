@@ -1,0 +1,453 @@
+//! Plug-ins printed into real files.
+use brotools_engine::{
+    Clip, Fades, MediaPool, Result, Session, Take, Track,
+    audiosuite::{AudioSuite, Files, Handles, Pass, Progress, Target},
+    file_sha256,
+};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+const RATE: u32 = 48_000;
+
+fn wav(path: &Path, channels: u16, frames: usize, value: impl Fn(usize, u16) -> f32) {
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for n in 0..frames {
+        for ch in 0..channels {
+            w.write_sample(value(n, ch)).unwrap();
+        }
+    }
+    w.finalize().unwrap();
+}
+fn read(path: &Path) -> (u16, Vec<f32>) {
+    let mut r = hound::WavReader::open(path).unwrap();
+    let all = r.samples::<f32>().map(|x| x.unwrap()).collect();
+    (r.spec().channels, all)
+}
+fn tone(n: usize) -> f32 {
+    (n as f32 * 0.05).sin() * 0.25
+}
+fn clip(media: &str, start: u64, offset: u64, frames: u64) -> Clip {
+    Clip {
+        muted: false,
+        sha256: None,
+        media: media.into(),
+        right: None,
+        start,
+        offset,
+        frames,
+        gain: 1.,
+        fades: None,
+        props: Default::default(),
+    }
+}
+struct Rig {
+    dir: tempfile::TempDir,
+    doc: Session,
+    pool: MediaPool,
+}
+impl Rig {
+    /// A mono and a stereo recording of 4800 frames, and these clips per track.
+    fn new(tracks: Vec<Vec<Clip>>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        wav(&dir.path().join("mono.wav"), 1, 4_800, |n, _| tone(n));
+        wav(&dir.path().join("wide.wav"), 2, 4_800, |n, ch| {
+            tone(n) * if ch == 0 { 1. } else { -0.5 }
+        });
+        let track = |(n, clips)| {
+            let mut t = Track::auxiliary(format!("Audio {}", n + 1));
+            t.routing.auxiliary = false;
+            t.clips = clips;
+            t
+        };
+        let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
+            bar_offset: 0,
+            version: 1,
+            locations: vec![],
+            minimum_frames: None,
+            sample_rate: RATE,
+            tracks: tracks.into_iter().enumerate().map(track).collect(),
+        };
+        Self {
+            dir,
+            doc,
+            pool: MediaPool::default(),
+        }
+    }
+    fn project(&self) -> PathBuf {
+        self.dir.path().join("Song.brotools")
+    }
+    fn render(&mut self, job: &AudioSuite, range: Range<u64>) -> Result<(Session, Vec<PathBuf>)> {
+        let target = Target {
+            tracks: (0..self.doc.tracks.len()).collect(),
+            range,
+            clip: None,
+        };
+        let project = self.project();
+        let progress = Progress::default();
+        let out = job.render(&self.doc, &project, &mut self.pool, &target, &progress)?;
+        assert_eq!(progress.done(), 1.);
+        Ok(out)
+    }
+    fn names(&self) -> Vec<String> {
+        let all = std::fs::read_dir(self.dir.path()).unwrap();
+        let mut all: Vec<_> = all
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        all.sort();
+        all
+    }
+    /// What the session plays.
+    fn play(&mut self, doc: &Session) -> Vec<[f32; 2]> {
+        let mut player = doc.audition(&self.project(), &mut self.pool).unwrap();
+        let mut out = vec![[0.; 2]; player.end() as usize];
+        player.play();
+        player.render(&mut out);
+        out
+    }
+}
+fn first(range: Range<u64>) -> Target {
+    Target {
+        tracks: BTreeSet::from([0]),
+        range,
+        clip: None,
+    }
+}
+fn job(plugin: &str, set: &[(&str, f32)]) -> AudioSuite {
+    let mut job = AudioSuite::new(plugin);
+    let set = set.iter().map(|(id, v)| ((*id).to_owned(), *v));
+    job.insert.params = set.collect();
+    job
+}
+fn invert() -> AudioSuite {
+    let mut job = AudioSuite::new("trim");
+    let spec = brotools_engine::plugins::spec("trim").unwrap();
+    let p = spec.params.iter().find(|p| p.name.contains("nvert"));
+    let p = p.or_else(|| spec.params.iter().find(|p| p.id.contains("inv")));
+    job.insert.set(p.expect("a polarity switch"), 1.);
+    job
+}
+fn spans(track: &Track) -> Vec<(u64, u64, u64)> {
+    let span = |c: &Clip| (c.start, c.offset, c.frames);
+    track.clips.iter().map(span).collect()
+}
+fn near(a: &[f32], b: impl Iterator<Item = f32>) {
+    for (n, (a, b)) in a.iter().zip(b).enumerate() {
+        assert!((a - b).abs() < 1e-5, "{n}: {a} {b}");
+    }
+}
+
+#[test]
+fn a_part_of_a_clip_is_printed_and_the_source_stays() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 1_000, 0, 4_800)]]);
+    rig.doc.tracks[0].clips[0].gain = 0.5;
+    rig.doc.tracks[0].clips[0].muted = true;
+    let source = rig.dir.path().join("mono.wav");
+    let before = file_sha256(&source).unwrap();
+    let mut job = invert();
+    job.handles = Handles::Frames(100);
+    let (doc, files) = rig.render(&job, 2_000..3_000).unwrap();
+    assert_eq!(file_sha256(&source).unwrap(), before);
+    assert_eq!(rig.names(), ["mono-BroTrim_01.wav", "mono.wav", "wide.wav"]);
+    let track = &doc.tracks[0];
+    assert_eq!(
+        spans(track),
+        [
+            (1_000, 0, 1_000),
+            (2_000, 100, 1_000),
+            (3_000, 2_000, 2_800)
+        ]
+    );
+    // Its gain is kept and not printed, and it can be heard again.
+    let new = &track.clips[1];
+    assert_eq!((new.gain, new.muted), (0.5, false));
+    assert!(track.clips[0].muted && track.clips[2].muted);
+    let (channels, sound) = read(&files[0]);
+    assert_eq!((channels, sound.len()), (1, 1_200));
+    near(&sound, (900..2_100).map(|n| -tone(n)));
+    // The next one takes the next name.
+    let (_, files) = rig.render(&job, 2_000..3_000).unwrap();
+    assert!(files[0].ends_with("mono-BroTrim_02.wav"));
+}
+#[test]
+fn handles_stop_at_the_ends_of_the_recording() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 1_000, 3_000)]]);
+    let mut job = invert();
+    job.handles = Handles::Frames(5_000);
+    let (doc, files) = rig.render(&job, 0..3_000).unwrap();
+    assert_eq!(spans(&doc.tracks[0]), [(0, 1_000, 3_000)]);
+    assert_eq!(read(&files[0]).1.len(), 4_800);
+    job.handles = Handles::WholeFile;
+    let (doc, files) = rig.render(&job, 500..600).unwrap();
+    assert_eq!(doc.tracks[0].clips[1].offset, 1_500);
+    near(&read(&files[0]).1, (0..4_800).map(|n| -tone(n)));
+}
+#[test]
+fn fades_sound_the_same_on_the_new_clip() {
+    let fades = Fades {
+        in_shape: Default::default(),
+        out_shape: Default::default(),
+        first: 200,
+        end: 4_200,
+        fade_in: 1_000,
+        fade_out: 1_500,
+    };
+    let mut whole = clip("mono.wav", 0, 200, 4_000);
+    whole.fades = Some(fades);
+    let mut rig = Rig::new(vec![vec![whole]]);
+    let before = rig.play(&rig.doc.clone());
+    // Within a ramp, across both, and where nothing fades.
+    for range in [300..600, 500..3_500, 1_500..2_000, 0..4_000] {
+        let (doc, _) = rig.render(&invert(), range.clone()).unwrap();
+        let after = rig.play(&doc);
+        for (n, (a, b)) in after.iter().zip(&before).enumerate() {
+            let sign = if range.contains(&(n as u64)) { -1. } else { 1. };
+            assert!((a[0] - sign * b[0]).abs() < 1e-5, "{range:?} at {n}");
+        }
+    }
+}
+#[test]
+fn a_continuous_file_holds_gain_and_blank_time() {
+    let mut second = clip("mono.wav", 3_000, 100, 1_000);
+    second.gain = 0.5;
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 500, 1_000), second]]);
+    for pass in [Pass::ClipByClip, Pass::Selection] {
+        let mut job = invert();
+        (job.files, job.pass) = (Files::Continuous, pass);
+        job.handles = Handles::Frames(200);
+        let (doc, files) = rig.render(&job, 0..4_000).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(spans(&doc.tracks[0]), [(0, 200, 4_000)]);
+        assert_eq!(doc.tracks[0].clips[0].gain, 1.);
+        let sound = read(&files[0]).1;
+        assert_eq!(sound.len(), 4_400);
+        near(&sound[..1_200], (300..1_500).map(|n| -tone(n)));
+        assert!(sound[1_200..3_200].iter().all(|x| *x == 0.));
+        near(&sound[3_200..], (100..1_300).map(|n| -0.5 * tone(n)));
+    }
+}
+#[test]
+fn one_pass_over_the_selection_prints_a_file_per_clip() {
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 0, 0, 1_000),
+        clip("mono.wav", 1_000, 2_000, 1_000),
+    ]]);
+    rig.doc.tracks[0].clips[1].gain = 0.5;
+    let mut job = invert();
+    job.pass = Pass::Selection;
+    job.handles = Handles::WholeFile;
+    let (doc, files) = rig.render(&job, 0..2_000).unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(spans(&doc.tracks[0]), [(0, 0, 1_000), (1_000, 0, 1_000)]);
+    assert_eq!(doc.tracks[0].clips[1].gain, 1.);
+    near(&read(&files[1]).1, (2_000..3_000).map(|n| -0.5 * tone(n)));
+}
+#[test]
+fn echoes_run_into_blank_time_and_backwards_in_reverse() {
+    // The delay is far shorter than the blank time around the clip.
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 30_000, 0, 500),
+        clip("mono.wav", 90_000, 0, 500),
+    ]]);
+    let mut job = job("moddelay", &[]);
+    let (doc, _) = rig.render(&job, 0..120_000).unwrap();
+    let first = &doc.tracks[0].clips[0];
+    assert_eq!(first.start, 30_000);
+    assert!(first.frames > 500 && first.start + first.frames <= 90_000);
+    let forward = rig.play(&doc);
+    assert!(forward[30_500..90_000].iter().any(|x| x[0].abs() > 1e-4));
+    job.reverse = true;
+    let (doc, _) = rig.render(&job, 0..120_000).unwrap();
+    let first = &doc.tracks[0].clips[0];
+    assert_eq!(first.start + first.frames, 30_500);
+    assert!(first.start < 30_000);
+    let back = rig.play(&doc);
+    assert!(back[..30_000].iter().any(|x| x[0].abs() > 1e-4));
+    // Without blank time in the selection the clip keeps its length.
+    let (doc, _) = rig.render(&job, 30_000..30_500).unwrap();
+    assert_eq!(spans(&doc.tracks[0])[0], (30_000, 0, 500));
+}
+#[test]
+fn only_echoes_can_be_reversed() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 500)]]);
+    let mut job = invert();
+    job.reverse = true;
+    assert!(rig.render(&job, 0..500).is_err());
+}
+#[test]
+fn stereo_stays_stereo_and_pairs_stay_pairs() {
+    let mut rig = Rig::new(vec![
+        vec![clip("wide.wav", 0, 0, 1_000)],
+        vec![clip("wide.wav", 0, 0, 1_000)],
+        vec![clip("wide.wav", 0, 0, 1_000)],
+    ]);
+    for (n, side) in [(1, 1), (2, 2)] {
+        rig.doc.tracks[n].take = Some(Take {
+            group: 1,
+            lane: 0,
+            side,
+        });
+    }
+    for multi in [true, false] {
+        let mut job = invert();
+        job.multi = multi;
+        let (_, files) = rig.render(&job, 0..1_000).unwrap();
+        let read: Vec<_> = files.iter().map(|f| read(f)).collect();
+        assert_eq!(read.iter().map(|r| r.0).collect::<Vec<_>>(), [2, 1, 1]);
+        let left = |n: usize| -tone(n);
+        let right = |n: usize| 0.5 * tone(n);
+        near(&read[0].1, (0..1_000).flat_map(|n| [left(n), right(n)]));
+        near(&read[1].1, (0..1_000).map(left));
+        near(&read[2].1, (0..1_000).map(right));
+    }
+}
+#[test]
+fn what_needs_notes_beats_or_a_sound_file_is_refused() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 2_000)]]);
+    let before = rig.names();
+    let mut refused = 0;
+    for s in brotools_engine::plugins::CATALOG {
+        if !brotools_engine::audiosuite::suits(s) {
+            let error = rig.render(&AudioSuite::new(s.id), 0..2_000).unwrap_err();
+            assert!(error.to_string().contains("AudioSuite"), "{}", s.id);
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+    assert_eq!(rig.names(), before);
+}
+#[test]
+fn latency_is_taken_out() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 2_000)]]);
+    let spec = brotools_engine::plugins::CATALOG;
+    let ahead = spec
+        .iter()
+        .find(|s| s.params.iter().any(|p| p.id == "look_ahead"));
+    let ahead = ahead.expect("a plug-in that looks ahead");
+    let mut late = AudioSuite::new(ahead.id);
+    let p = ahead.params.iter().find(|p| p.id == "look_ahead").unwrap();
+    late.insert.set(p, 1.);
+    let mut now = late.clone();
+    now.insert.set(p, 0.);
+    let (_, a) = rig.render(&late, 0..2_000).unwrap();
+    let (_, b) = rig.render(&now, 0..2_000).unwrap();
+    let (a, b) = (read(&a[0]).1, read(&b[0]).1);
+    assert_eq!(a.len(), 2_000);
+    // The best match of both lies at no shift at all.
+    let apart = |shift: usize| -> f32 {
+        let pairs = a[500 + shift..1_500 + shift].iter().zip(&b[500..1_500]);
+        pairs.map(|(a, b)| (a - b).abs()).sum()
+    };
+    assert!((1..60).all(|s| apart(s) > apart(0)));
+}
+#[test]
+fn a_key_opens_the_gate() {
+    let mut rig = Rig::new(vec![
+        vec![clip("mono.wav", 0, 0, 4_800)],
+        vec![clip("wide.wav", 2_400, 0, 2_400)],
+    ]);
+    let mut job = AudioSuite::new("gate");
+    job.insert.key = Some("Audio 2".into());
+    let (project, progress) = (rig.project(), Progress::default());
+    let run = |job: &AudioSuite, rig: &mut Rig| {
+        job.render(
+            &rig.doc,
+            &project,
+            &mut rig.pool,
+            &first(0..4_800),
+            &progress,
+        )
+    };
+    let (_, files) = run(&job, &mut rig).unwrap();
+    let sound = read(&files[0]).1;
+    let loud = |part: &[f32]| part.iter().fold(0f32, |m, x| m.max(x.abs()));
+    assert!(loud(&sound[1_500..2_300]) < loud(&sound[3_500..4_700]) * 0.5);
+    job.insert.key = Some("Nobody".into());
+    let error = run(&job, &mut rig).unwrap_err().to_string();
+    assert!(error.contains("Nobody"), "{error}");
+}
+#[test]
+fn refused_and_cancelled_renders_leave_nothing_behind() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 4_800)]]);
+    let before = rig.names();
+    assert!(rig.render(&invert(), 10_000..20_000).is_err());
+    assert!(rig.render(&invert(), 5..5).is_err());
+    assert!(rig.render(&AudioSuite::new("nothing"), 0..100).is_err());
+    let (project, progress) = (rig.project(), Progress::default());
+    progress.cancel();
+    let mut run = |project: &Path, progress: &Progress| {
+        let pool = &mut rig.pool;
+        invert().render(&rig.doc, project, pool, &first(0..100), progress)
+    };
+    assert!(run(&project, &progress).is_err());
+    let error = run(Path::new(""), &Progress::default()).unwrap_err();
+    assert!(error.to_string().contains("Save"));
+    assert_eq!(rig.names(), before);
+}
+#[test]
+fn a_preview_sounds_like_the_print() {
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 1_000, 0, 1_000),
+        clip("mono.wav", 2_000, 3_000, 1_000),
+    ]]);
+    rig.doc.tracks[0].clips[0].gain = 0.5;
+    let project = rig.project();
+    let folder = tempfile::tempdir().unwrap();
+    let preview = |job: &AudioSuite, rig: &mut Rig| {
+        job.preview(
+            &rig.doc,
+            &project,
+            &mut rig.pool,
+            &first(1_000..3_000),
+            folder.path(),
+            &Progress::default(),
+        )
+        .unwrap()
+    };
+    let mut job = invert();
+    let doc = preview(&job, &mut rig);
+    let sound: Vec<_> = rig.play(&doc).iter().map(|x| x[0]).collect();
+    // Clip by clip, only the first clip is heard.
+    assert_eq!(sound.len(), 1_000);
+    near(&sound, (0..1_000).map(|n| -0.5 * tone(n)));
+    job.pass = Pass::Selection;
+    let doc = preview(&job, &mut rig);
+    let sound: Vec<_> = rig.play(&doc).iter().map(|x| x[0]).collect();
+    assert_eq!(sound.len(), 2_000);
+    near(&sound[1_000..], (3_000..4_000).map(|n| -tone(n)));
+    assert_eq!(rig.names(), ["mono.wav", "wide.wav"]);
+}
+
+#[test]
+fn a_chosen_clip_leaves_its_neighbour_alone() {
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 0, 0, 1_000),
+        clip("mono.wav", 800, 2_000, 1_000),
+    ]]);
+    let (project, progress) = (rig.project(), Progress::default());
+    let target = Target {
+        clip: Some(1),
+        ..first(800..1_800)
+    };
+    let (doc, files) = invert()
+        .render(&rig.doc, &project, &mut rig.pool, &target, &progress)
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(doc.tracks[0].clips[0], rig.doc.tracks[0].clips[0]);
+    assert_eq!(spans(&doc.tracks[0])[1], (800, 0, 1_000));
+}

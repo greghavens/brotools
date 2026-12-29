@@ -493,7 +493,7 @@ pub(super) fn tracks(
     now: &Session,
 ) -> Result<Option<(Vec<u8>, Document, Homes)>> {
     let missing = missing(doc, homes, now).unwrap_or_default();
-    if missing.is_empty() {
+    if missing.is_empty() || order::rows_stay() {
         return Ok(None);
     }
     let c = Container::parse(raw)?;

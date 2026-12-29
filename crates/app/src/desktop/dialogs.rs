@@ -14,6 +14,7 @@ pub(super) enum Dialog {
     Revert,
     Tracks(Vec<Row>),
     Scroll { typed: String, at: usize },
+    Count(count::Count),
 }
 pub(super) struct Fresh {
     name: String,
@@ -201,6 +202,7 @@ impl Studio {
         let (from, to) = one.filter(|&t| t <= last).map_or((0, last), |t| (t, t));
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
+        self.picked();
         self.selection = None;
         self.editing.made = None;
         self.span = Some(span);
@@ -401,6 +403,10 @@ impl Studio {
                 saving.show(ui);
                 buttons(ui, "OK", &mut ok, &mut done);
             }
+            Dialog::Count(count) => {
+                count.form(ui);
+                buttons(ui, "OK", &mut ok, &mut done);
+            }
             Dialog::Revert => {
                 ui.heading("Revert to Saved");
                 ui.label("Discard every change since this session was last saved?");
@@ -474,11 +480,16 @@ impl Studio {
                 }
                 Ok(())
             }
+            Dialog::Count(count) => {
+                self.count = count.clone();
+                Ok(())
+            }
             Dialog::Revert => self.revert(),
             Dialog::Tracks(rows) => self.add_tracks(rows),
             Dialog::Scroll { typed, at } => {
                 let found = self.doc.as_ref().map_or(vec![], |d| matching(d, typed));
                 if let Some((track, _)) = found.get(*at) {
+                    self.picked();
                     self.pick(*track);
                     self.reveal = Some(*track);
                 }

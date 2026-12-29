@@ -1620,3 +1620,18 @@ fn the_time_goes_to_the_recording_and_not_to_its_name() -> Result<()> {
     check(&moved, Inputs::Mono(0), 0..500);
     Ok(())
 }
+#[test]
+fn what_leads_in_leaves_room_for_an_open_take() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Stereo(0, 1)]);
+    let most = record::riff_limit(2);
+    for (before, fits) in [(most, false), (most - 48000 * 5, false), (most / 2, true)] {
+        let (_, player) = backing(dir.path(), 48000, 4000)?;
+        let mut clock = Clock::new(48000, player.latency() as u64, false);
+        clock.rolls = [before, 0];
+        let made = Multitrack::prepare(&armed, 4, 48000, 0, None, Some(Arc::new(clock)));
+        assert_eq!(made.is_ok(), fits, "{before}");
+        drop(made);
+    }
+    Ok(())
+}

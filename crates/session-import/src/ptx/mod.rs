@@ -1092,7 +1092,7 @@ pub(super) fn save(
         }
     };
     if let Some(last) = last {
-        let held = save::fall_back(now, last, &lost);
+        let held = save::fall_back(now, last, &lost, &before.homes);
         let order = save::Lost::from("Track order");
         // An order that cannot be written must not undo the one before it. With
         // the tracks that stay, that can show only now.

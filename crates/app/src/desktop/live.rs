@@ -130,6 +130,8 @@ pub(super) struct Live {
     at: u64,
     /// Nothing of the take itself was heard yet.
     early: bool,
+    /// The count-off is still heard.
+    counting: bool,
     /// Frames captured by then.
     taken: u64,
     rate: u32,
@@ -224,7 +226,7 @@ impl Live {
     }
     /// Whether what is played now goes into the session.
     pub fn records_now(&self) -> bool {
-        self.within() || self.lanes.iter().any(|l| l.punches.open.is_some())
+        !self.counting && (self.within() || self.lanes.iter().any(|l| l.punches.open.is_some()))
     }
     /// The same, on a track whose recording would play otherwise.
     pub fn punched(&self, track: usize) -> bool {
@@ -243,6 +245,9 @@ impl Live {
         }
     }
     fn told(&self) -> &'static str {
+        if self.counting {
+            return count::TOLD;
+        }
         if self.button.is_none() && !self.within() {
             return match self.at < self.start {
                 true => "Pre-roll",
@@ -270,13 +275,14 @@ impl Live {
         self.taken = take.frames();
         let (at, pass) = take.pass_position();
         (self.at, self.early) = (at, take.early());
+        self.counting = take.counting();
         let pass = pass.map_or(1, |p| p.0);
         if pass != self.pass {
             // Each pass draws over the last one.
             self.pass = pass;
             self.lanes.iter_mut().for_each(|l| l.loud.clear());
         }
-        if self.at < self.start || self.at >= self.until {
+        if self.counting || self.at < self.start || self.at >= self.until {
             // Takes what is around the take off the meters.
             (0..self.lanes.len()).for_each(|n| _ = take.peaks(n));
             return;
@@ -736,6 +742,10 @@ impl Studio {
             start -= before;
         }
         let rolled = !quick && (before > 0 || after > 0);
+        let first = start - before * u64::from(rolled);
+        let count = self.count_off(&doc, first, true);
+        // The files hold what comes before the first pass too.
+        let ahead = count.saturating_add(before);
         let end = length.map_or(u64::MAX, |n| start + n);
         let until = if after > 0 { end } else { u64::MAX };
         let mut rest = match quick {
@@ -748,6 +758,7 @@ impl Studio {
             // The loop may reach past the last clip.
             rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
         }
+        self.quiet_auditions();
         self.end_playback("Stopped");
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
@@ -756,8 +767,7 @@ impl Studio {
         }
         // Whether the devices share a clock shows later, so none is assumed.
         let delay = player.latency() as u64;
-        // The files hold what comes before the first pass too.
-        let spare = |total| overdub::spare(doc.sample_rate, delay, true, total, [before, 0]);
+        let spare = |total| overdub::spare(doc.sample_rate, delay, true, total, [ahead, 0]);
         let passes = length.map(|frames| match looped {
             true => Passes::endless(frames, multitrack::widest(&armed), spare),
             false => Passes { frames, count: 1 },
@@ -785,9 +795,12 @@ impl Studio {
             let gate = |i| AtomicBool::new(own(i));
             (0..doc.tracks.len()).map(gate).collect::<stage::Gates>()
         });
-        let rolls = cue.clone().map(|cue| ([before, after], cue));
-        let (take, playback) = self.start_take(&armed, player, start, passes, &open, rolls)?;
-        let at = if rolled { start - before } else { start };
+        let around = multitrack::Around {
+            count,
+            rolls: if rolled { [before, after] } else { [0; 2] },
+            cue: cue.clone(),
+        };
+        let (take, playback) = self.start_take(&armed, player, start, passes, &open, around)?;
         take.reserve(self.history.reserved(&self.path, &doc));
         take.clock(doc.timecode);
         let lanes = armed.iter().map(|a| Lane {
@@ -809,8 +822,9 @@ impl Studio {
             start,
             until,
             cue,
-            at,
-            early: rolled && before > 0,
+            at: first,
+            early: first < start || count > 0,
+            counting: count > 0,
             taken: 0,
             rate: doc.sample_rate,
             end: self.end,
@@ -827,7 +841,7 @@ impl Studio {
         // It can be over before the next frame.
         self.scrolling.watch(true);
         self.prepared = self.setup();
-        self.cursor = at;
+        self.cursor = first;
         self.playback_warning.clear();
         self.transport_status = self.tape.live.as_ref().map_or("", Live::told).into();
         self.mix();
@@ -909,7 +923,7 @@ impl Studio {
             || self.locations.is_some()
             || self.tempo.is_some()
             || self.gain_editor.is_some()
-            || self.roll.is_some()
+            || self.suites.busy()
             || self.synth.is_some()
             || self.inspector.is_some()
             || self.editing.dialog.is_some()
@@ -935,7 +949,7 @@ impl Studio {
         if self.tape.live.is_some() && self.drafting() {
             // Its copy would lack the take, and undo it when applied.
             (self.routes, self.locations, self.tempo) = (None, None, None);
-            (self.gain_editor, self.roll) = (None, None);
+            self.gain_editor = None;
             (self.synth, self.inspector) = (None, None);
             self.editing.dialog = None;
             self.status = format!("Error · {BUSY}");

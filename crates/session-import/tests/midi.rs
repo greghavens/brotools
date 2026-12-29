@@ -3,7 +3,7 @@ use brotools_engine::{
     midi::{NoteEdit, Score},
 };
 use brotools_session_import::{convert, export_midi, read_midi};
-use std::fs;
+use std::{fs, sync::Arc};
 
 fn file(events: &[u8]) -> Vec<u8> {
     let mut b = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
@@ -85,13 +85,19 @@ fn running_status_pair_edits_and_opaque_payloads() -> Result<()> {
     assert_eq!(updated.end, 5600);
     let copy = root.path().join("other.mid");
     export_midi(&doc, &copy)?;
-    assert_eq!(read_midi(&copy, 48000)?, doc);
+    // A MIDI file has no place for how the note was played before.
+    let mut heard = doc.clone();
+    let events = Arc::make_mut(&mut heard.tracks[0].midi.as_mut().unwrap().events);
+    let was = events.iter_mut().find_map(|e| e.was.take()).unwrap();
+    assert_eq!(was.velocity, Some(100));
+    assert_eq!(read_midi(&copy, 48000)?, heard);
+    let edited = doc.clone();
     let mut history = History::default();
     history.record(doc.clone());
     doc.edit_note(0, Some(updated.notes[0][1].on), None)?;
     assert_eq!(Score::compile(&doc)?.notes[0].len(), 1);
     assert!(history.undo(&mut doc));
-    assert_eq!(read_midi(&copy, 48000)?, doc);
+    assert_eq!(doc, edited);
     assert_ne!(original, doc);
     Ok(())
 }

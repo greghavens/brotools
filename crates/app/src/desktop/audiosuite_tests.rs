@@ -1,0 +1,305 @@
+//! The real window, driven with the mouse, on real files.
+use super::*;
+use egui::{Event, Modifiers, PointerButton};
+
+struct Rig {
+    studio: Studio,
+    ctx: egui::Context,
+    time: f64,
+    dir: tempfile::TempDir,
+}
+fn tone(n: usize) -> f32 {
+    (n as f32 * 0.05).sin() * 0.25
+}
+impl Rig {
+    /// One track with two clips and blank time between them.
+    fn new(plugin: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let wav = dir.path().join("Voice.wav");
+        let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+        (0..48_000).for_each(|n| w.write_sample(tone(n)).unwrap());
+        w.finalize().unwrap();
+        let path = dir.path().join("Song.brotools");
+        let mut doc = Session::stems(&path, &[wav]).unwrap();
+        let clips = &mut doc.tracks[0].clips;
+        clips[0].frames = 10_000;
+        let mut second = clips[0].clone();
+        (second.start, second.offset) = (20_000, 20_000);
+        clips.push(second);
+        let mut studio = Studio::default();
+        studio.refresh(doc, path, MediaPool::default()).unwrap();
+        let plugin = brotools_engine::plugins::spec(plugin).unwrap();
+        studio.open_audiosuite(plugin);
+        let mut rig = Self {
+            studio,
+            ctx: egui::Context::default(),
+            time: 0.,
+            dir,
+        };
+        rig.frame(vec![]);
+        rig.frame(vec![]);
+        rig
+    }
+    /// As large as the plug-in in the window needs it.
+    fn size(&self) -> egui::Vec2 {
+        sized(spec(&self.studio.suites.open[0].job.insert.plugin).unwrap()).1
+    }
+    fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+        self.time += 0.5;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size())),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        let out = self.ctx.run(input, |ctx| {
+            studio.poll_audiosuite(ctx);
+            let mut own = studio.suites.open.remove(0);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| studio.audiosuite(ui, &mut own));
+            studio.suites.open.insert(0, own);
+        });
+        let words = out.shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+            _ => None,
+        });
+        words.collect()
+    }
+    fn press(&mut self, pos: Pos2, pressed: bool) {
+        self.frame(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    fn click(&mut self, pos: Pos2) {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.time -= 0.45;
+        self.press(pos, true);
+        self.time -= 0.45;
+        self.press(pos, false);
+        self.frame(vec![]);
+    }
+    /// Click these words, wherever they are.
+    fn pick(&mut self, words: &str) {
+        let shown = self.frame(vec![]);
+        let found = shown.iter().rev().find(|w| w.0 == words);
+        let place = found.unwrap_or_else(|| panic!("no {words} in {shown:?}")).1;
+        self.click(place + vec2(4., 5.));
+    }
+    /// A button of the footer.
+    fn foot(&mut self, left: f32) {
+        self.click(pos2(left, self.size().y - 16.));
+    }
+    fn render(&mut self) {
+        self.foot(415.);
+        self.wait();
+    }
+    fn wait(&mut self) {
+        let since = Instant::now();
+        while self.studio.suites.busy() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(5));
+            self.frame(vec![]);
+        }
+    }
+    fn spans(&self) -> Vec<(u64, u64, u64)> {
+        let clips = &self.studio.doc.as_ref().unwrap().tracks[0].clips;
+        clips
+            .iter()
+            .map(|c| (c.start, c.offset, c.frames))
+            .collect()
+    }
+    fn files(&self) -> Vec<String> {
+        let all = std::fs::read_dir(self.dir.path()).unwrap();
+        let names = all.map(|f| f.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    }
+    fn select(&mut self, range: std::ops::Range<u64>) {
+        let mut span = tools::Span::new(0, range.start);
+        span.extend(0, range.end);
+        self.studio.span = Some(span);
+        self.studio.selection = None;
+    }
+    fn own(&mut self) -> &mut Suite {
+        &mut self.studio.suites.open[0]
+    }
+}
+
+#[test]
+fn a_render_is_one_step_and_leaves_the_source() {
+    let mut rig = Rig::new("trim");
+    let before = rig.studio.doc.clone();
+    let source = rig.dir.path().join("Voice.wav");
+    let hash = brotools_engine::file_sha256(&source).unwrap();
+    rig.studio.selection = Some((0, 1));
+    rig.render();
+    // Two seconds of handles reach both ends of this recording.
+    assert_eq!(rig.spans(), [(0, 0, 10_000), (20_000, 20_000, 10_000)]);
+    assert_eq!(rig.files(), ["Voice-BroTrim_01.wav", "Voice.wav"]);
+    assert_eq!(rig.studio.history.done(), 1);
+    assert_eq!(rig.studio.selection, Some((0, 1)));
+    assert_eq!(brotools_engine::file_sha256(&source).unwrap(), hash);
+    rig.studio.action(Action::Undo(false));
+    assert_eq!(rig.studio.doc, before);
+    rig.studio.action(Action::Undo(true));
+    let clips = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
+    assert_eq!(clips[1].media, PathBuf::from("Voice-BroTrim_01.wav"));
+}
+#[test]
+fn the_popups_choose_one_long_file() {
+    let mut rig = Rig::new("trim");
+    rig.select(0..30_000);
+    rig.click(pos2(60., 46.));
+    rig.pick("create continuous file");
+    rig.click(pos2(200., 46.));
+    rig.pick("entire selection");
+    assert_eq!(rig.own().job.files, Files::Continuous);
+    assert_eq!(rig.own().job.pass, Pass::Selection);
+    rig.render();
+    // The first clip has nothing ahead of it.
+    assert_eq!(rig.spans(), [(0, 0, 30_000)]);
+    assert!(rig.studio.span.is_some());
+}
+#[test]
+fn whole_files_and_handles_exclude_each_other() {
+    let mut rig = Rig::new("trim");
+    rig.own().handle = 0.;
+    rig.select(1_000..2_000);
+    rig.render();
+    assert_eq!(rig.spans()[1], (1_000, 0, 1_000));
+    rig.studio.action(Action::Undo(false));
+    rig.select(1_000..2_000);
+    rig.foot(299.);
+    assert!(rig.own().whole);
+    rig.render();
+    assert_eq!(rig.spans()[1], (1_000, 1_000, 1_000));
+    // One pass over the selection has no handles at all.
+    rig.own().job.pass = Pass::Selection;
+    rig.foot(299.);
+    assert!(rig.own().whole, "the button is out of use");
+}
+#[test]
+fn a_render_without_a_selection_says_so() {
+    let mut rig = Rig::new("trim");
+    let before = rig.studio.doc.clone();
+    rig.render();
+    let shown = rig.frame(vec![]);
+    assert!(shown.iter().any(|w| w.0.contains("Select the audio clips")));
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.studio.history.done(), 0);
+}
+#[test]
+fn edits_made_meanwhile_are_not_lost() {
+    let mut rig = Rig::new("trim");
+    rig.studio.selection = Some((0, 0));
+    let own = rig.studio.suites.open.remove(0);
+    rig.studio.begin_audiosuite(&own, false).unwrap();
+    rig.studio.suites.open.push(own);
+    // A fader on a control surface may move, and stays where it is.
+    rig.studio.doc.as_mut().unwrap().tracks[0].gain = 0.25;
+    rig.wait();
+    assert_eq!(rig.studio.doc.as_ref().unwrap().tracks[0].gain, 0.25);
+    assert_eq!(rig.studio.history.done(), 1);
+    let own = rig.studio.suites.open.remove(0);
+    rig.studio.selection = Some((0, 0));
+    rig.studio.begin_audiosuite(&own, false).unwrap();
+    rig.studio.suites.open.push(own);
+    rig.studio.doc.as_mut().unwrap().tracks[0].clips.pop();
+    let files = rig.files();
+    rig.wait();
+    assert!(
+        rig.studio.status.contains("changed"),
+        "{}",
+        rig.studio.status
+    );
+    assert_eq!(rig.spans().len(), 1);
+    assert_eq!(rig.files().len(), files.len());
+}
+#[test]
+fn cancelling_changes_nothing() {
+    let mut rig = Rig::new("verb");
+    let (before, files) = (rig.studio.doc.clone(), rig.files());
+    rig.select(0..30_000);
+    let own = rig.studio.suites.open.remove(0);
+    rig.studio.begin_audiosuite(&own, false).unwrap();
+    rig.studio.suites.open.push(own);
+    rig.studio.suites.work.as_ref().unwrap().progress.cancel();
+    rig.wait();
+    // The thread may have been faster, but never by half.
+    if rig.studio.history.done() == 0 {
+        assert_eq!(rig.studio.doc, before);
+        assert_eq!(rig.files(), files);
+        assert!(rig.studio.status.contains("cancelled"));
+    }
+}
+#[test]
+fn preview_starts_follows_and_stops() {
+    let mut rig = Rig::new("verb");
+    rig.studio.selection = Some((0, 0));
+    rig.foot(28.);
+    assert!(rig.studio.suites.preview.is_some(), "{}", rig.studio.status);
+    // Controls move the preview without starting it again.
+    let p = &brotools_engine::plugins::spec("verb").unwrap().params[0];
+    let value = if p.default == p.max { p.min } else { p.max };
+    rig.own().job.insert.set(p, value);
+    rig.frame(vec![]);
+    let now = rig.studio.suites.preview.as_ref().unwrap();
+    assert_eq!(now.job.insert.value(p), value);
+    rig.foot(28.);
+    assert!(rig.studio.suites.preview.is_none());
+    // Backwards it is printed first, and never beside the session.
+    let files = rig.files();
+    rig.foot(234.);
+    assert!(rig.own().job.reverse);
+    rig.foot(28.);
+    rig.wait();
+    assert!(rig.studio.suites.preview.is_some(), "{}", rig.studio.status);
+    assert_eq!(rig.files(), files);
+    // An edit of the session ends it.
+    rig.studio.selection = Some((0, 0));
+    rig.studio.action(Action::Delete);
+    rig.frame(vec![]);
+    assert!(rig.studio.suites.preview.is_none());
+}
+#[test]
+fn compare_goes_back_and_forth() {
+    let mut rig = Rig::new("trim");
+    let p = &brotools_engine::plugins::spec("trim").unwrap().params[0];
+    rig.own().job.insert.set(p, -6.);
+    rig.frame(vec![]);
+    rig.click(pos2(385., 46.));
+    assert_eq!(rig.own().job.insert.value(p), p.default);
+    rig.click(pos2(385., 46.));
+    assert_eq!(rig.own().job.insert.value(p), -6.);
+}
+#[test]
+fn the_menu_fills_the_targeted_window() {
+    let mut rig = Rig::new("trim");
+    let find = |id| brotools_engine::plugins::spec(id).unwrap();
+    rig.studio.open_audiosuite(find("verb"));
+    assert_eq!(rig.studio.suites.open.len(), 1);
+    assert_eq!(rig.own().job.insert.plugin, "verb");
+    rig.click(pos2(440., 27.));
+    assert!(!rig.own().target);
+    rig.studio.open_audiosuite(find("eq7"));
+    assert_eq!(rig.studio.suites.open.len(), 2);
+    assert_eq!(rig.own().job.insert.plugin, "verb");
+}
+#[test]
+fn every_plugin_has_a_category() {
+    for s in CATALOG {
+        assert!(CATEGORIES.iter().any(|c| c.1 == s.family), "{}", s.id);
+    }
+}

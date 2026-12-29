@@ -10,53 +10,53 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
  target/release/brotools studio "$1" &
  pid=$!
  trap "kill $pid 2>/dev/null || true" EXIT
- timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus windowmove 0 0 windowsize 1300 800
+ edit=$(timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" | head -1)
+ xdotool windowfocus "$edit" windowmove "$edit" 0 0 windowsize "$edit" 1300 800
+ sleep 3
+ # Track View of the second track, then its MIDI Editor.
+ xdotool mousemove 200 418 sleep .3 click 1 sleep 1
+ xdotool mousemove 185 442 sleep .3 click 1
+ roll=$(timeout 15 xdotool search --sync --onlyvisible --name "^MIDI Editor$" | head -1)
  sleep 2
- # Track View of the second track, then its editor.
- xdotool mousemove 200 335 sleep .25 click 1 sleep .3
- sleep 2
- xdotool mousemove 185 358 sleep .25 click 1 sleep .3
- sleep 2
- xdotool mousemove 282 548 sleep .25 click 1 sleep .3
- sleep 2
- xdotool mousemove 116 675 sleep .25 click 1 sleep .3
- sleep 2
- python3 tools/request_close_x11.py "$(xdotool getwindowfocus)"
- sleep 2
- xdotool mousemove 574 420 sleep .25 click 1 sleep .3
- sleep 2
- xdotool key --delay 55 Escape
- sleep 2
+ xdotool windowfocus "$roll"
+ # The Pencil writes C3 in the second bar.
+ xdotool mousemove 343 19 sleep .3 click 1 sleep 1
+ xdotool mousemove 617 430 sleep .3 click 1 sleep 1
+ python3 tools/request_close_x11.py "$roll"
+ sleep 1
+ xdotool windowfocus "$edit"
+ sleep 1
  xdotool key --delay 55 ctrl+z
- sleep 2
- xdotool key --delay 55 ctrl+shift+z
- sleep 2
- xdotool mousemove 200 335 sleep .25 click 1 sleep .3
- sleep 2
- xdotool mousemove 208 380 sleep .25 click 1 sleep .3
- sleep 2
- xdotool mousemove 300 469 sleep .25 click 1 sleep .3
- sleep 2
- xdotool mousemove 800 395 sleep .25 click 1 sleep .3
- sleep 2
- xdotool mousemove 209 543 sleep .25 click 1 sleep .3
- sleep 2
- xdotool key --delay 55 ctrl+z
- sleep 2
- xdotool key --delay 55 ctrl+shift+z
- sleep 2
+ sleep 1
  xdotool key --delay 55 ctrl+s
  sleep 2
-' test "$work/notes.brotools"
+ cp "$1" "$2"
+ xdotool key --delay 55 ctrl+shift+z
+ sleep 1
+ # Volume automation of the same track: two points, then Apply.
+ xdotool mousemove 200 418 sleep .3 click 1 sleep 1
+ xdotool mousemove 208 465 sleep .3 click 1 sleep 1
+ xdotool mousemove 300 469 sleep .3 click 1 sleep 1
+ xdotool mousemove 800 395 sleep .3 click 1 sleep 1
+ xdotool mousemove 209 543 sleep .3 click 1 sleep 1
+ xdotool key --delay 55 ctrl+z
+ sleep 1
+ xdotool key --delay 55 ctrl+shift+z
+ sleep 1
+ xdotool key --delay 55 ctrl+s
+ sleep 2
+' test "$work/notes.brotools" "$work/undone.brotools"
 target/release/brotools export-midi "$work/notes.brotools" "$work/revised.mid"
-python3 - "$work/revised.mid" "$work/notes.brotools" <<'PY'
+target/release/brotools export-midi "$work/undone.brotools" "$work/undone.mid"
+python3 - "$work/revised.mid" "$work/notes.brotools" "$work/undone.mid" <<'PY'
 import sys
 import mido, json
 with open(sys.argv[2], encoding="utf-8") as project:
     a, b = json.load(project)["tracks"][1]["gain_points"]
 assert a["frame"] < b["frame"] and 0 < a["gain"] < 1 < b["gain"] < 3,(a,b)
-events=mido.MidiFile(sys.argv[1]).tracks[1]
-notes=[(m.note,m.velocity) for m in events if m.type=="note_on" and m.velocity]
-assert notes == [(69,96),(60,100)],notes
-print("Piano roll insert, gain automation, undo, redo, save and MIDI export passed")
+def notes(path):
+    return [(m.note,m.velocity) for m in mido.MidiFile(path).tracks[1] if m.type=="note_on" and m.velocity]
+assert notes(sys.argv[3]) == [(69,96)],notes(sys.argv[3])
+assert notes(sys.argv[1]) == [(69,96),(60,80)],notes(sys.argv[1])
+print("MIDI Editor insert, gain automation, undo, redo, save and MIDI export passed")
 PY
