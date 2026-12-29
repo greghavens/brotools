@@ -1154,32 +1154,37 @@ fn a_writer_held_up_across_the_punch_out_leaves_the_take_as_planned() -> Result<
 }
 
 /// A planned take of ten seconds on two devices, up to where the writer set its
-/// end. Playback comes 30 ms late, and the input tells its time 7 ms late.
+/// end, with frames that play before. Playback comes 30 ms late, and the input
+/// tells its time 7 ms late.
 struct Ended {
     take: Multitrack,
     capture: Capture,
     renderer: Renderer,
     epoch: Instant,
     n: u32,
+    before: u64,
     end: u64,
 }
 impl Ended {
-    fn new(dir: &Path) -> Result<Self> {
+    fn new(dir: &Path, before: u64) -> Result<Self> {
         let passes = Some(Passes {
             frames: 480_000,
             count: 1,
         });
-        let clock = Arc::new(Clock::new(48000, 0, true));
+        let mut clock = Clock::new(48000, 0, true);
+        clock.rolls = [before, 0];
+        let clock = Arc::new(clock);
         let armed = arm(dir, &[Inputs::Mono(0)]);
         let (take, capture) =
-            Multitrack::prepare(&armed, 2, 48000, 0, passes, Some(clock.clone()))?;
-        let (_, player) = backing(dir, 48000, 480_000)?;
+            Multitrack::prepare(&armed, 2, 48000, before, passes, Some(clock.clone()))?;
+        let (_, player) = backing(dir, 48000, 480_000 + before as usize)?;
         let mut new = Self {
             take,
             capture,
             renderer: Renderer::new(player, Arc::default(), Some(clock)),
             epoch: Instant::now() + Duration::from_secs(1),
             n: 0,
+            before,
             end: 0,
         };
         let since = Instant::now();
@@ -1220,14 +1225,15 @@ impl Ended {
     /// Frames the take needs by what is known now.
     fn needed(&self) -> u64 {
         let clock = self.take.shared.clock.as_ref().unwrap();
-        clock.warp().unwrap().needed(480_000)
+        clock.warp().unwrap().needed(480_000 + self.before)
     }
 }
 #[test]
 fn an_estimate_that_moves_after_the_end_was_set_shortens_nothing() -> Result<()> {
-    for held in [false, true] {
+    for (held, before) in [(false, 0), (true, 0), (false, 96_000), (true, 96_000)] {
         let dir = tempfile::tempdir()?;
-        let mut run = Ended::new(dir.path())?;
+        let mut run = Ended::new(dir.path(), before)?;
+        let lead = run.take.shared.lead() + before as i64;
         run.take.shared.held.store(held, Release);
         for _ in 0..90 {
             run.step(0., true);
@@ -1237,6 +1243,8 @@ fn an_estimate_that_moves_after_the_end_was_set_shortens_nothing() -> Result<()>
         assert!(run.needed() > run.end && run.take.frames() == run.end);
         let take = takes(run.take.finish()).remove(0);
         assert!(!take.partial && take.notices.is_empty());
+        // Where it was when the end was set.
+        assert_eq!(take.lead, lead);
         let placed = take.placements(samples(&take.path).len() as u64);
         assert_eq!(placed[0].frames, 480_000);
     }
@@ -1244,9 +1252,9 @@ fn an_estimate_that_moves_after_the_end_was_set_shortens_nothing() -> Result<()>
 }
 #[test]
 fn an_end_once_set_moves_only_if_less_was_heard() -> Result<()> {
-    for late in [0., 0.02] {
+    for (late, before) in [(0., 0), (0., 240_000), (0.02, 240_000)] {
         let dir = tempfile::tempdir()?;
-        let mut run = Ended::new(dir.path())?;
+        let mut run = Ended::new(dir.path(), before)?;
         // The times go on, but the next audio does not come yet.
         for _ in 0..90 {
             run.step(late, false);
@@ -1262,7 +1270,7 @@ fn an_end_once_set_moves_only_if_less_was_heard() -> Result<()> {
         assert_eq!(shared.limit.load(Acquire), run.end);
         // The output is lost a tenth of a second before the end was heard.
         let clock = shared.clock.as_ref().unwrap();
-        clock.lose(run.epoch + Duration::from_millis(9930));
+        clock.lose(run.epoch + Duration::from_millis(9930 + before / 48));
         let since = Instant::now();
         while shared.limit.load(Acquire) == run.end {
             assert!(since.elapsed() < Duration::from_secs(20));
