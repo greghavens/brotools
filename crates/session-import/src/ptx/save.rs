@@ -6,7 +6,8 @@ use super::{
     desk::level,
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
-    names, order,
+    names,
+    order::{self, Order},
     recordings::{self, New, Shelf},
     tree::{Document, Node},
 };
@@ -244,7 +245,7 @@ pub(super) fn rewrite(
     clock: &Clock,
     (homes, lanes): (&Homes, &[Placed]),
     before: &Session,
-    now: &Session,
+    (now, order): (&Session, &Order),
     shelf: &Shelf,
 ) -> Result<(Vec<u8>, Vec<Lost>)> {
     let mut refused = Vec::new();
@@ -304,7 +305,7 @@ pub(super) fn rewrite(
     markers::write(&mut tree, clock, before, now);
     let bytes = tree.write()?;
     // Tracks that cannot move stay, and the comparison afterwards says so.
-    let moved = order::arrange(&bytes, doc, homes, now).ok().flatten();
+    let moved = order::arrange(&bytes, doc, homes, order).ok().flatten();
     Ok((moved.unwrap_or(bytes), refused))
 }
 /// The document after one attempt.
@@ -578,7 +579,8 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session
     for old in &last.tracks {
         let Some(origin) = old.origin else { continue };
         if used.get(&origin) != Some(&1) {
-            // Removed, or copied so that none of them is the original.
+            // Removed, or copied so that none of them is the original. `Order`
+            // says where it goes.
             let copies = out.tracks.iter_mut().filter(|t| t.origin == Some(origin));
             copies.for_each(|t| t.origin = None);
             out.tracks.push(old.clone());
