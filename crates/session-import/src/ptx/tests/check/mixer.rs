@@ -265,7 +265,7 @@ fn between(points: &Points, at: f64, value: fn(i32) -> f64, ramps: bool) -> f64 
     match points.get(after) {
         Some(&(b, y)) if ramps => {
             let part = (at - a) / (b - a);
-            let tenths = f64::from(x) + f64::from(y - x) * part;
+            let tenths = f64::from(x) + (f64::from(y) - f64::from(x)) * part;
             // Rounding would show on long ramps, so stay exact in between.
             ratio(tenths)
         }
