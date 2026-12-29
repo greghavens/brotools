@@ -1516,6 +1516,62 @@ fn an_early_move_that_became_an_edit_stays_one() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_command_finds_what_the_window_has_not_seen_yet() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let from = ctrl.cursor();
+    nudge(&mut room, 0, 0.5);
+    room.stall(8);
+    let to = ctrl.cursor();
+    // As a save does.
+    room.studio.commit_pending_mix();
+    let saved = doc(&room).tracks[0].clone();
+    for at in [from + 1, to - 1] {
+        near(saved.level_at(at), 0.5);
+    }
+    near(saved.level_at(47_500), 1.);
+    room.step(4);
+    room.studio.run(Action::Stop)?;
+    near(doc(&room).tracks[0].level_at(47_500), 1.);
+    Ok(())
+}
+#[test]
+fn an_undo_is_not_overtaken_by_the_first_block() -> Result<()> {
+    for how in [TOUCH, WRITE] {
+        let mut room = Room::new()?;
+        mode(&mut room, 1, TOUCH);
+        mode(&mut room, 0, how);
+        let (before, steps) = (doc(&room).clone(), room.studio.history.done());
+        room.play()?;
+        nudge(&mut room, 0, 0.5);
+        // What the command does, with a slow machine in between.
+        room.studio.commit_pending_mix();
+        room.studio.break_rides();
+        room.stall(8);
+        room.studio.travel(steps)?;
+        room.step(4);
+        assert_eq!(doc(&room), &before, "{how:?}");
+        assert_eq!(room.studio.history.done(), steps);
+        room.studio.run(Action::Undo(true))?;
+        assert_eq!(doc(&room).tracks[0].gain, 0.5, "{how:?}");
+    }
+    Ok(())
+}
+#[test]
+fn an_undo_with_nothing_to_undo_frees_the_faders() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+        points(&[(0, 0.2, false), (40_000, 0.2, false)]);
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    nudge(&mut room, 0, 0.9);
+    room.studio.run(Action::Undo(true))?;
+    near(heard(&mut room, 0), 0.2);
+    Ok(())
+}
+#[test]
 fn an_undo_before_anything_plays_takes_back_the_early_move() -> Result<()> {
     for how in [TOUCH, LATCH, WRITE] {
         let mut room = Room::new()?;
