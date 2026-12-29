@@ -18,6 +18,9 @@ pub struct Phrase {
     events: Vec<Part>,
     /// How many events that stayed came ahead of each one at its tick.
     behind: Vec<usize>,
+    /// The same in frames, and the place of each event.
+    frames: u64,
+    spots: Vec<u64>,
     /// The events that stayed at these ticks.
     around: BTreeMap<u64, Vec<Event>>,
 }
@@ -28,10 +31,11 @@ impl Phrase {
         let ticks = self.events.iter().filter(|x| own(x)).map(|x| x.0.tick);
         let ticks = ticks.collect::<BTreeSet<_>>();
         // What is left out was beside them, among what stayed before.
-        let (mut events, mut behind) = (Vec::new(), Vec::new());
+        let (mut events, mut behind, mut spots) = (Vec::new(), Vec::new(), Vec::new());
         let mut around = BTreeMap::<u64, Vec<Event>>::new();
         let mut taken = BTreeMap::<u64, usize>::new();
-        for (x, count) in self.events.iter().zip(&self.behind) {
+        let all = self.events.iter().zip(&self.behind).zip(&self.spots);
+        for ((x, count), spot) in all {
             let tick = x.0.tick;
             if !ticks.contains(&tick) {
                 continue;
@@ -43,6 +47,7 @@ impl Phrase {
             *from = *count;
             if own(x) {
                 behind.push(there.len());
+                spots.push(*spot);
                 events.push(x.clone());
             } else {
                 there.push(x.0.clone());
@@ -57,8 +62,25 @@ impl Phrase {
             notes: vec![],
             events,
             behind,
+            spots,
             around,
             ..*self
+        }
+    }
+    /// How often this goes into a length, unless that makes too much.
+    fn copies(&self, length: u64, own: u64) -> Result<u64> {
+        if own == 0 {
+            return Err("nothing was copied".into());
+        }
+        let times = length.div_ceil(own);
+        let few = |each: usize, most: u64| {
+            let all = times.checked_mul(each.max(1) as u64);
+            all.is_some_and(|n| n <= most)
+        };
+        let bytes = self.events.iter().map(|(e, _)| e.data.len()).sum();
+        match few(self.events.len(), MOST) && few(bytes, BYTES) {
+            true => Ok(times),
+            false => Err("the range holds too many copies".into()),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -98,8 +120,6 @@ impl Held {
 pub enum Paste {
     Replace,
     Merge,
-    /// Only the controllers of the kinds that are pasted go.
-    Controllers,
 }
 
 /// The channel and kind of an event, with the number of a controller or key.
@@ -233,6 +253,8 @@ impl Sheet {
             events,
             behind,
             around,
+            frames: 0,
+            spots: vec![],
         }
     }
     fn clear(&mut self, range: &Range<u64>) {
@@ -266,6 +288,11 @@ impl Sheet {
         let first = self.events.partition_point(|(e, _)| e.tick < tick);
         let all = self.events[first..].iter();
         all.take_while(move |(e, _)| e.tick == tick)
+    }
+    /// Whether these are the events at a tick.
+    fn holds(&self, tick: u64, all: Option<&Vec<Event>>) -> bool {
+        let old = self.at(tick).map(|(e, _)| (e.status, e.meta, &e.data));
+        all.is_some_and(|all| old.eq(all.iter().map(|e| (e.status, e.meta, &e.data))))
     }
     /// Put new events among the old ones, which keep their order.
     fn merge(&mut self, new: Vec<(Among, Part)>) {
@@ -384,7 +411,16 @@ impl Session {
         let midi = &self.tracks.get(track).ok_or("unknown track")?.midi;
         let ppq = midi.as_ref().map_or(0, |m| m.ppq);
         let sheet = Sheet::new(self, &score, track)?;
-        Ok(sheet.take(&ticks, ppq, meant))
+        let mut all = sheet.take(&ticks, ppq, meant);
+        all.frames = range.end - range.start;
+        let mut last = (0, first_frame(&score, ticks.start, &range)?);
+        for (e, _) in &all.events {
+            if e.tick != last.0 {
+                last = (e.tick, first_frame(&score, ticks.start + e.tick, &range)?);
+            }
+            all.spots.push(last.1);
+        }
+        Ok(all)
     }
     /// The controllers in this range, without notes. Volume and pan stand for
     /// the controllers of that name.
@@ -403,6 +439,59 @@ impl Session {
             sheet.quiet(&ticks, |e| what.steers(e));
             Ok(())
         })
+    }
+    /// Put the controllers of a copy in this range, as often as it takes to
+    /// fill it, in place of others of their kinds. Unlike notes they keep their
+    /// distance in time, as automation does, whatever the tempo is here.
+    pub fn paste_controllers(
+        &mut self,
+        track: usize,
+        range: Range<u64>,
+        new: &Phrase,
+    ) -> Result<bool> {
+        self.plays_notes(track)?;
+        let score = Score::compile(self)?;
+        let ticks = ticks(&score, &range)?;
+        let new = new.steering();
+        let times = new.copies(range.end - range.start, new.frames)?;
+        let mut placed = Vec::new();
+        for n in 0..times {
+            for (i, spot) in new.spots.iter().enumerate() {
+                let at = range.start + n * new.frames;
+                if *spot < range.end - at {
+                    let tick = first_tick(&score, at + spot)?;
+                    placed.push((tick.min(ticks.end - 1), i));
+                }
+            }
+        }
+        let kinds = placed.iter().map(|(_, i)| kind(&new.events[*i].0));
+        let kinds = kinds.collect::<BTreeSet<_>>();
+        self.sheets(&BTreeSet::from([track]), |_, sheet| {
+            sheet.quiet(&ticks, |e| kinds.contains(&kind(e)));
+            let mut same = (None, false);
+            let events = placed.iter().map(|&(tick, i)| {
+                let own = &new.events[i].0;
+                if same.0 != Some(tick) {
+                    let around = new.around.get(&own.tick);
+                    same = (Some(tick), sheet.holds(tick, around));
+                }
+                let event = Event {
+                    tick,
+                    ..own.clone()
+                };
+                ((event, None), same.1.then_some(new.behind[i]))
+            });
+            let events = events.collect();
+            sheet.add(vec![], events);
+            Ok(())
+        })
+    }
+    fn plays_notes(&self, track: usize) -> Result<()> {
+        let track = self.tracks.get(track).ok_or("unknown track")?;
+        match track.midi {
+            Some(_) => Ok(()),
+            None => Err(format!("{} is no MIDI track", track.name).into()),
+        }
     }
     /// Put notes in this range, as often as it takes to fill it. Those that
     /// would start after its end are left out. Returns whether anything changed.
@@ -429,36 +518,14 @@ impl Session {
         self.put(track, from..to, new, how)
     }
     fn put(&mut self, track: usize, ticks: Range<u64>, new: &Phrase, how: Paste) -> Result<bool> {
-        let target = self.tracks.get(track).ok_or("unknown track")?;
-        if target.midi.is_none() {
-            return Err(format!("{} is no MIDI track", target.name).into());
-        }
-        let mixed = |x: &Part| x.1.is_some() || !Moves::All.steers(&x.0);
-        let only = how == Paste::Controllers && new.events.iter().any(mixed);
-        let only = only.then(|| new.steering());
-        let new = only.as_ref().unwrap_or(new);
+        self.plays_notes(track)?;
         self.sheets(&BTreeSet::from([track]), |ppq, sheet| {
-            if ppq != new.ppq || new.ticks == 0 {
+            if ppq != new.ppq {
                 return Err("the copied notes have another resolution".into());
             }
-            let times = (ticks.end - ticks.start).div_ceil(new.ticks);
-            let few = |each: usize, most: u64| {
-                let all = times.checked_mul(each.max(1) as u64);
-                all.is_some_and(|n| n <= most)
-            };
-            let bytes = new.events.iter().map(|(e, _)| e.data.len()).sum();
-            if !few(new.events.len(), MOST) || !few(bytes, BYTES) {
-                return Err("the range holds too many copies".into());
-            }
-            match how {
-                Paste::Replace => sheet.clear(&ticks),
-                Paste::Merge => {}
-                Paste::Controllers => {
-                    let length = ticks.end - ticks.start;
-                    let fit = new.events.iter().filter(|(e, _)| e.tick < length);
-                    let kinds = fit.map(|(e, _)| kind(e)).collect::<BTreeSet<_>>();
-                    sheet.quiet(&ticks, |e| kinds.contains(&kind(e)));
-                }
+            let times = new.copies(ticks.end - ticks.start, new.ticks)?;
+            if how == Paste::Replace {
+                sheet.clear(&ticks);
             }
             let (mut notes, mut events) = (Vec::new(), Vec::new());
             for n in 0..times {
@@ -486,10 +553,7 @@ impl Session {
                     }
                     let tick = e.tick.checked_add(at).ok_or(FAR)?;
                     if same.0 != Some(tick) {
-                        let old = sheet.at(tick).map(|(e, _)| (e.status, e.meta, &e.data));
-                        let from = new.around.get(&e.tick).into_iter().flatten();
-                        let from = from.map(|e| (e.status, e.meta, &e.data));
-                        same = (Some(tick), new.around.contains_key(&e.tick) && old.eq(from));
+                        same = (Some(tick), sheet.holds(tick, new.around.get(&e.tick)));
                     }
                     let behind = same.1.then_some(*behind);
                     events.push(((Event { tick, ..e.clone() }, id), behind));
@@ -599,6 +663,10 @@ fn sounding(notes: &[midi::Note]) -> usize {
         Some(*now)
     });
     count.max().unwrap_or(0) as usize
+}
+/// How far into a range a tick is played.
+fn first_frame(score: &Score, tick: u64, range: &Range<u64>) -> Result<u64> {
+    Ok(score.frame_at_tick(tick)? - range.start)
 }
 /// The first tick that is played at this frame or later.
 fn first_tick(score: &Score, frame: u64) -> Result<u64> {
