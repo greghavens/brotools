@@ -2596,6 +2596,33 @@ fn a_count_off_clicks_just_as_the_bars_before_would() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_count_off_has_no_beat_of_the_bar_behind_it() -> Result<()> {
+    let mut desk = clicked(2_000_000)?;
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    // A bar of 3/32 lasts 37.5 ticks, and a beat 12000 frames.
+    let song = doc.song.as_mut().unwrap();
+    song.ppq = 100;
+    song.events[1].tick = 400;
+    let mut meter = song.events[0].clone();
+    (meter.meta, meter.data) = (Some(0x58), vec![3, 5, 24, 8]);
+    song.events.insert(1, meter);
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    count(&mut desk);
+    desk.studio.click.when = click::When::CountOff;
+    desk.studio.run(Action::Play)?;
+    assert_eq!(
+        (desk.studio.counted.beats, desk.studio.counted.frames),
+        (3, 36_000)
+    );
+    let heard = listened(&mut desk, 190);
+    for beat in heard[..36_000].chunks(12_000) {
+        assert!(loud(&beat[..3000]) && !loud(&beat[11_000..]));
+    }
+    assert!(!loud(&heard[35_000..]));
+    Ok(())
+}
+#[test]
 fn a_click_sounds_only_when_it_is_asked_to() -> Result<()> {
     use click::When;
     for (on, when, counts, plays) in [
