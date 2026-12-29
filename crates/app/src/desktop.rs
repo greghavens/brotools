@@ -1428,7 +1428,7 @@ impl Studio {
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
             if !p.failed() && !p.ctrl.done.load(Relaxed) {
-                p.ctrl.retire.store(true, Relaxed);
+                p.ctrl.end();
                 self.retiring = Some((p, Instant::now()));
             }
             self.transport_status = reason.into();
