@@ -557,21 +557,40 @@ fn a_failed_device_ends_what_runs_on_it() -> Result<()> {
 }
 #[test]
 fn a_failure_reaches_the_player_and_the_take() -> Result<()> {
-    let mut desk = Desk::new(2, 0, 128, &[])?;
-    let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
-    let player = desk.silence(48000)?;
-    let (ear, out) = (&mut desk.ear, &mut desk.out);
-    let (take, playback) =
-        Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
-    desk.steps(4);
-    desk.ear.unplug();
-    desk.out.unplug();
-    assert!(take.failed() && playback.failed());
-    assert!(take.trouble().contains("the playback device failed"));
-    // Nothing starts on it any more.
-    let player = desk.silence(48000)?;
-    assert!(desk.out.play(player, None).is_err());
-    assert!(take.finish().takes.iter().all(|t| t.partial));
+    // Whichever fails first is the reason, whoever learns of it first.
+    for (input_first, slow) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut desk = Desk::new(2, 0, 128, &[])?;
+        let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
+        let player = desk.silence(48000)?;
+        let (ear, out) = (&mut desk.ear, &mut desk.out);
+        let (take, playback) =
+            Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
+        desk.steps(4);
+        take.shared().hold(slow);
+        let pause = || thread::sleep(Duration::from_millis(if slow { 5 } else { 50 }));
+        if input_first {
+            desk.ear.unplug();
+            pause();
+            desk.out.unplug();
+        } else {
+            desk.out.unplug();
+            pause();
+            desk.ear.unplug();
+        }
+        // The writer sees only the output.
+        pause();
+        assert!(take.failed() && playback.failed());
+        let cause = if input_first {
+            "the input device stopped"
+        } else {
+            "the playback device failed"
+        };
+        assert!(take.trouble().contains(cause), "{}", take.trouble());
+        // Nothing starts on it any more.
+        let player = desk.silence(48000)?;
+        assert!(desk.out.play(player, None).is_err());
+        assert!(take.finish().takes.iter().all(|t| t.partial));
+    }
     Ok(())
 }
 #[test]
