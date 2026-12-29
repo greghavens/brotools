@@ -200,6 +200,7 @@ impl Held {
             status: self.off.0 | self.key.0,
             meta: None,
             data: vec![self.key.1, self.off.1],
+            was: None,
         }
     }
 }
