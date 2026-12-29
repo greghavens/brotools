@@ -1362,6 +1362,7 @@ impl Studio {
     pub(super) fn follow_selection(&mut self) {
         if let Some(drag) = &self.drag {
             if matches!(drag, tools::Drag::Select) {
+                self.editing.trims = None;
                 self.editing.made = None;
             }
             return;
