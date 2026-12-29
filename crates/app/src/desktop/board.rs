@@ -18,8 +18,10 @@ pub(super) struct Board {
     pub kept: groups::Kept,
     /// What takes the letters.
     pub focus: focus::Focus,
-    /// The start of a clip's name as typed, and when that was.
+    /// The start of a name or of a group's letters as typed, and when.
     pub typed: (String, f64),
+    /// What they were typed for.
+    pub typing: focus::Focus,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
@@ -31,6 +33,13 @@ impl Board {
     }
     pub fn pick(&mut self, track: usize) {
         self.chosen = BTreeSet::from([track]);
+    }
+    /// What was typed ends after a pause, or with another focus.
+    pub fn forget_typed(&mut self, now: f64) {
+        if self.typing != self.focus || now - self.typed.1 > 1. {
+            self.typed.0.clear();
+        }
+        self.typing = self.focus;
     }
 }
 /// Everything that says what is selected.
