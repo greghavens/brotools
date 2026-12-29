@@ -21,6 +21,8 @@ pub(super) enum Dialog {
     /// Milliseconds that each cut lies ahead of the grid.
     Grid(u32),
     Beat(beats::Ask),
+    /// The number of a bar and its new one.
+    Number(i64, i64),
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -34,6 +36,7 @@ impl Dialog {
             Self::Rename { .. } => "Name",
             Self::Grid(_) => "Pre-Separate Amount",
             Self::Beat(_) => "Bar|Beat Markers",
+            Self::Number(..) => "Renumber Bars",
         }
     }
 }
@@ -313,6 +316,20 @@ impl Studio {
                     done |= press(ui, at(ui, 59., 12., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 59., 97., 17., 78.), "OK", true);
                 }),
+                Dialog::Number(from, to) => sized(ui, 114., 188., |ui| {
+                    let rows = [("Renumber bar:", from), ("To bar:", to)];
+                    for (n, (name, value)) in rows.into_iter().enumerate() {
+                        let y = 17. + 26. * n as f32;
+                        label(ui, at(ui, y, 16., 18., 90.), Align2::LEFT_CENTER, name);
+                        let value = egui::DragValue::new(value).range(-999_999..=999_999);
+                        let edit = ui.put(at(ui, y, 111., 17., 60.), value);
+                        if n == 0 {
+                            first(ui, &edit);
+                        }
+                    }
+                    done |= press(ui, at(ui, 85., 13., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 85., 97., 17., 78.), "Renumber", true);
+                }),
                 Dialog::Beat(ask) => sized(ui, 124., 300., |ui| {
                     let place = at(ui, 8., 16., 84., 268.);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| ask.show(ui));
@@ -428,6 +445,7 @@ impl Studio {
         let command = match dialog {
             Dialog::Locked(edit) => return self.allow(*edit),
             Dialog::Beat(ask) => return self.identify(ask),
+            Dialog::Number(from, to) => Command::Renumber(from, to),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),
