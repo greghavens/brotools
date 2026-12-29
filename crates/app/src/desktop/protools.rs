@@ -245,9 +245,11 @@ impl Studio {
             return self.finish_pro_tools(asked);
         }
         let file = name(asked.to.as_ref().map_or(original.path(), |t| &t.path));
-        self.status = match asked.lines.len() {
+        let reasons = asked.out.missing.len() - asked.out.edits;
+        self.status = match asked.lines.len() - reasons {
             _ if numbers => format!("Not saved yet · Track numbers in {file} look wrong"),
             0 => format!("Not saved yet · Track numbers in {file} are wrong"),
+            1 => format!("Not saved yet · 1 thing cannot go into {file}"),
             n => format!("Not saved yet · {n} things cannot go into {file}"),
         };
         self.unwritten = Some(asked);
@@ -313,9 +315,10 @@ impl Studio {
             ..
         } = asked;
         let original = self.original.as_mut().ok_or("no Pro Tools file is open")?;
-        let lost = out.missing.len();
+        let lost = out.edits;
         let mut said = match lost {
             0 => "Saved".to_owned(),
+            1 => "Saved without 1 edit, which is still open here".to_owned(),
             n => format!("Saved without {n} edits, which are still open here"),
         };
         said += &match out.strips {
@@ -995,8 +998,10 @@ mod tests {
         studio.doc.as_mut().unwrap().tracks.rotate_left(1);
         studio.run(Action::Save(false))?;
         assert!(!asked(studio));
+        assert!(studio.status.contains("1 thing cannot go"));
         assert_eq!(studio.unwritten.as_ref().unwrap().lines, STAY);
         studio.save_without()?;
+        assert!(studio.status.starts_with("Saved without 1 edit,"));
         assert!(std::fs::read(&song.path)? == saved);
         studio.revert()?;
         let last = studio.doc.as_mut().unwrap().tracks.pop().unwrap().name;
