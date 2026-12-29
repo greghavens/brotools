@@ -334,6 +334,55 @@ pub(super) fn top(clips: &[Clip], at: u64) -> Option<usize> {
         .map(|(j, _)| j)
 }
 
+/// A dragged end or fade of a clip, with the clips that end or start with it
+/// on the other tracks of its edit group. All ends move alike, as far as each
+/// of them can go.
+pub(super) fn edges(
+    doc: &Session,
+    (pool, path): (&MediaPool, &std::path::Path),
+    (t, c): (usize, usize),
+    zone: tools::Zone,
+    to: u64,
+) -> Result<Vec<((usize, usize), Clip)>> {
+    use tools::Zone::{FadeIn, TrimEnd, TrimStart};
+    let ahead = matches!(zone, TrimStart | FadeIn);
+    let edge = |c: &Clip| match ahead {
+        true => c.start,
+        false => c.start + c.frames,
+    };
+    let own = doc.tracks.get(t).and_then(|t| t.clips.get(c));
+    let from = edge(own.ok_or("choose a clip")?);
+    let pair = |(t, c)| -> Result<Clips> {
+        let sides = clip_members(doc, t, c)?.into_iter();
+        Ok(sides.map(|t| (t, c)).collect())
+    };
+    let mut all = pair((t, c))?;
+    for n in board::reach(doc, [t]) {
+        if all.iter().any(|o| o.0 == n) {
+            continue;
+        }
+        let rows = doc.tracks[n].clips.iter().enumerate();
+        let same = rows.filter(|(_, c)| edge(c) == from);
+        if let Some((c, _)) = same.max_by_key(|(c, o)| (o.props.layer, *c)) {
+            all.extend(pair((n, c))?);
+        }
+    }
+    let drag = |to| {
+        let one = |&(t, c): &(usize, usize)| {
+            let clip = &doc.tracks[t].clips[c];
+            let media = pool.length(path, doc.sample_rate, clip);
+            Ok(((t, c), tools::drag_edge(clip, zone, to, media)?))
+        };
+        all.iter().map(one).collect::<Result<Vec<_>>>()
+    };
+    let made = drag(to)?;
+    if !matches!(zone, TrimStart | TrimEnd) {
+        return Ok(made);
+    }
+    let ends = made.iter().map(|(_, c)| edge(c));
+    let least = ends.min_by_key(|e| e.abs_diff(from));
+    drag(least.unwrap_or(to))
+}
 /// Whether a range holds audio that an edit of these clips left as it was.
 fn untouched(old: &Session, new: &Session, own: &Clips, span: &tools::Span) -> bool {
     let range = span.range();
