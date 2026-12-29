@@ -585,6 +585,7 @@ impl Studio {
         }
     }
     fn settle_mix(&mut self) {
+        self.riding.settle();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
