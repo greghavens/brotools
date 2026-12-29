@@ -337,6 +337,18 @@ impl Studio {
         if press.drag_started() {
             self.zooming.dragged = origin.map(|at| (self.sight(), at));
         }
+        // The toolkit ends a drag on Escape as if the button had been let go.
+        if ends && press.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Some((was, _)) = self.zooming.dragged.take() {
+                self.zooming.tall = was.tall;
+                let time = !matches!(how, Look::Taller(_));
+                if time && was.visible > 0. && !was.beside(&self.sight()) {
+                    self.show_from(was.first, was.visible);
+                    self.scrolling.moved();
+                }
+            }
+            return;
+        }
         // The last movement can come in the frame that ends the drag.
         if (press.dragged() || ends)
             && let (Some((from, origin)), Some(now)) = (self.zooming.dragged, now)
