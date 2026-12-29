@@ -878,16 +878,26 @@ impl Session {
     }
     /// Clear these ticks on every MIDI track, and move what begins later so
     /// that their end is at `to`. Cues, lyrics and keys go along, and the key
-    /// that counts behind these ticks still does, as do the controllers.
-    pub(super) fn slide_ticks(&mut self, ticks: Range<u64>, to: u64) -> Result<bool> {
+    /// that counts behind these ticks still does, as do the controllers. The
+    /// notes or the keys can stay as they are.
+    pub(super) fn slide_ticks(
+        &mut self,
+        ticks: Range<u64>,
+        to: u64,
+        notes: bool,
+        keys: bool,
+    ) -> Result<bool> {
         let tracks = (0..self.tracks.len()).filter(|&i| self.tracks[i].midi.is_some());
         self.sheets(&tracks.collect(), |_, sheet| {
-            sheet.clear_sounds(&ticks);
+            if notes {
+                sheet.clear_sounds(&ticks);
+            }
             // A text at the very start is about the track.
-            let marks =
-                |e: &Event| matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0;
+            let marks = |e: &Event| {
+                notes && (matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0)
+            };
             let events = &mut sheet.events;
-            let key = |e: &Event| e.meta == Some(0x59);
+            let key = |e: &Event| keys && e.meta == Some(0x59);
             let own = |t: &u64| ticks.contains(t);
             let last = events
                 .iter()
@@ -903,6 +913,10 @@ impl Session {
                 if (marks(e) || key(e) && e.tick > 0) && e.tick >= ticks.end {
                     e.tick = place(e.tick)?;
                 }
+            }
+            if !notes {
+                sheet.events.sort_by_key(|(e, _)| e.tick);
+                return Ok(());
             }
             sheet.shift(ticks.start, |t| match t < ticks.end {
                 true => Some(t.min(to)),
