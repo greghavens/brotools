@@ -121,6 +121,9 @@ pub struct Shared {
     /// The writer waits, as for a slow disk.
     #[cfg(test)]
     held: AtomicBool,
+    /// It does so now.
+    #[cfg(test)]
+    waits: AtomicBool,
     /// The output that the session plays on.
     output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
@@ -161,6 +164,8 @@ impl Shared {
             unwanted: OnceLock::new(),
             #[cfg(test)]
             held: AtomicBool::new(false),
+            #[cfg(test)]
+            waits: AtomicBool::new(false),
         }
     }
     fn rolls(&self) -> [u64; 2] {
@@ -536,7 +541,8 @@ fn fill(
         }
         loop {
             #[cfg(test)]
-            while shared.held.load(Acquire) {
+            while shared.held.load(Acquire) && !shared.stop.load(SeqCst) {
+                shared.waits.store(true, Release);
                 thread::sleep(Duration::from_millis(1));
             }
             // Even a long backlog must not delay the end of the take.
