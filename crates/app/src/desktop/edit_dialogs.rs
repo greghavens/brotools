@@ -42,6 +42,8 @@ pub(super) struct Shift {
     from: u64,
     /// The field with the keyboard, and what was typed so far.
     typed: Option<(Units, String)>,
+    /// What `frames` was read from.
+    read: Option<(Units, String)>,
 }
 pub(super) struct Loop {
     how: How,
@@ -169,6 +171,7 @@ impl Studio {
             frames: 0,
             from,
             typed: None,
+            read: None,
         }));
     }
     pub(super) fn ask_loop(&mut self) {
@@ -414,8 +417,8 @@ impl Studio {
                 let to = match l.how {
                     How::Count => LoopTo::Count(l.count),
                     How::Next => LoopTo::Next,
-                    How::Length => match read_length(l.units, &l.length, l.from, true, &bars) {
-                        Some(frames) => LoopTo::Length(frames),
+                    How::Length => match loop_length(&l, &bars) {
+                        Some(to) => to,
                         None => {
                             self.status =
                                 "Error · type the loop length as the counter shows it".into();
@@ -477,6 +480,13 @@ fn rename_fields(ui: &mut egui::Ui, name: &mut String, clip: (usize, usize)) {
         ui.add_enabled_ui(on, |ui| left(ui, place, radio));
     }
 }
+fn loop_length(l: &Loop, bars: &Bars) -> Option<LoopTo> {
+    // Frames can differ by a sample, so each clip counts its own.
+    if l.units == Units::Timecode {
+        return bars.code.rate.read(&l.length).map(LoopTo::Timecode);
+    }
+    read_length(l.units, &l.length, l.from, true, bars).map(LoopTo::Length)
+}
 impl Shift {
     /// Takes over what was typed last.
     fn settle(&mut self, bars: &Bars) -> Result<()> {
@@ -485,8 +495,18 @@ impl Shift {
         };
         let read = read_length(*units, typed, self.from, self.later, bars);
         self.frames = read.ok_or("type the amount as the counter shows it")?;
-        self.typed = None;
+        self.read = self.typed.take();
         Ok(())
+    }
+    /// The same amount the other way, where frames and bars can have another
+    /// length. If there is no room for it, OK says so.
+    fn turn(&mut self, later: bool, bars: &Bars) {
+        let _ = self.settle(bars);
+        self.later = later;
+        if self.typed.is_none() {
+            self.typed = self.read.take();
+        }
+        let _ = self.settle(bars);
     }
     fn written(&self, units: Units, bars: &Bars) -> String {
         let (from, by) = (self.from, self.frames);
@@ -502,10 +522,8 @@ fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
     for (top, later, name) in [(18., false, "Earlier"), (39., true, "Later")] {
         let radio = egui::RadioButton::new(shift.later == later, RichText::new(name).size(11.));
         let place = at(ui, top, 50., 17., 66.);
-        if left(ui, place, radio).clicked() {
-            // A bar may have another length on the other side.
-            let _ = shift.settle(bars);
-            shift.later = later;
+        if left(ui, place, radio).clicked() && shift.later != later {
+            shift.turn(later, bars);
         }
     }
     let place = at(ui, 28., 118., 16., 39.);
@@ -557,6 +575,32 @@ fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_shift_keeps_its_amount_when_it_turns_around() {
+        let (mut doc, score) = (blank(), Default::default());
+        let rates = brotools_engine::timecode::Rate::ALL;
+        doc.timecode.rate = rates.into_iter().find(|r| r.1 == "29.97").unwrap().0;
+        let bars = Bars::new(&doc, &score);
+        let mut shift = Shift {
+            later: true,
+            frames: 0,
+            from: 4_805,
+            typed: Some((Units::Timecode, "00:00:00:01".into())),
+            read: None,
+        };
+        for (later, frames) in [(false, 1_601), (true, 1_602), (false, 1_601)] {
+            shift.turn(later, &bars);
+            assert_eq!((shift.frames, shift.typed.is_none()), (frames, true));
+        }
+        // There are only three frames ahead of it.
+        shift.turn(true, &bars);
+        shift.typed = Some((Units::Timecode, "00:00:00:09".into()));
+        shift.turn(false, &bars);
+        assert!(shift.settle(&bars).is_err());
+        shift.turn(true, &bars);
+        assert!(shift.typed.is_none());
+        assert_eq!(bars.code.show(4_805 + shift.frames, 48_000), "00:00:00:12");
+    }
     #[test]
     fn lengths_are_read_as_they_are_written() {
         let (doc, score) = (blank(), Default::default());
