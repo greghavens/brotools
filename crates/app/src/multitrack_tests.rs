@@ -1551,7 +1551,7 @@ fn a_take_may_move_to_all_that_was_captured() -> Result<()> {
     let take = takes(run.take.finish()).remove(0);
     assert_eq!((take.lead, take.original.is_none()), (lead + 480_000, true));
     let audio = samples(&take.path);
-    let placed = take.placements(audio.len() as u64)[0].clone();
+    let placed = take.placements(audio.len() as u64)[0];
     assert!(!take.partial && placed.frames == 240_000);
     // The input is 11 ms late ahead of the gap, and 21 ms behind it.
     let sounded = |n: u64| audio[n as usize] * RAMP;
