@@ -570,6 +570,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
     if now.grouping != reopened.grouping {
         out.push("Groups".into());
     }
+    if now.timecode != reopened.timecode {
+        out.push("Timecode rate and session start".into());
+    }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
     let mut last = None;
     let mut sorted = true;
