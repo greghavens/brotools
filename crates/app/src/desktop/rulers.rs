@@ -138,7 +138,7 @@ impl<'a> Bars<'a> {
     }
     /// Ticks from here to the first bar, to the nearest as behind it. The first
     /// tempo also holds before it.
-    fn ahead(&self, frame: u64) -> u64 {
+    pub fn ahead(&self, frame: u64) -> u64 {
         let ahead = self.score.start().saturating_sub(frame);
         if ahead == 0 {
             return 0;
