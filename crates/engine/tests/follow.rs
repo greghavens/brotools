@@ -405,3 +405,109 @@ fn silence_ahead_of_a_group_does_not_change_who_is_on_top() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_step_stays_with_the_first_note_of_every_copy() -> Result<()> {
+    // A tick lasts 100 frames.
+    let mut doc = notes(&[(0, 1_000_000)])?;
+    doc.tracks[0].gain_points = [(0, 0., true), (100, 1., true)]
+        .map(|(frame, gain, step)| GainPoint { frame, gain, step })
+        .into();
+    let own = BTreeSet::from([0]);
+    let after = doc.repeat_notes(&own, 50..250, 2, false, false)?;
+    assert_eq!(after, 250..700);
+    doc.repeat_automation(&own, 50..250, after, false, Some(2))?;
+    for frame in [300, 301, 499, 500, 501, 699] {
+        assert_eq!(at(&doc, 0, frame), 1., "{frame}");
+    }
+    assert_eq!(at(&doc, 0, 299), 0.);
+    Ok(())
+}
+#[test]
+fn equal_lengths_can_still_differ_inside() -> Result<()> {
+    // Ticks of 100 frames, then of 75 from frame 500 on.
+    let mut doc = notes(&[(0, 1_000_000), (5, 750_000)])?;
+    doc.tracks[0].gain_points = gains(&[(0, 0.), (200, 1.)]);
+    let beats = doc.beats_of(&(0..200))?;
+    let held = doc.copy_automation(0, 0..200, Moves::All)?;
+    let new = held.fitted(&doc, &beats, 450..650)?;
+    doc.paste_automation(&[(0, &new)], 450..650)?;
+    assert!(at(&doc, 0, 500) < 0.01);
+    assert!((at(&doc, 0, 575) - 0.5).abs() < 0.01);
+    Ok(())
+}
+#[test]
+fn points_added_at_tempo_changes_count_too() -> Result<()> {
+    use brotools_engine::midi::Event;
+    let mut doc = notes(&[])?;
+    let mut events = doc.tracks[0].midi.as_ref().unwrap().events.to_vec();
+    // The tempo changes with every tick, up to the 1200th.
+    let tempo = |tick: u64| Event {
+        tick,
+        status: 0xff,
+        meta: Some(0x51),
+        data: (900_000 + (tick as u32 % 2) * 100_000).to_be_bytes()[1..].to_vec(),
+    };
+    events.extend((0..1_200).map(tempo));
+    events.sort_by_key(|e| (e.tick, e.meta == Some(0x2f)));
+    doc.tracks[0].midi.as_mut().unwrap().events = std::sync::Arc::new(events);
+    let score = brotools_engine::midi::Score::compile(&doc)?;
+    let end = score.frame_at_tick(1_200)?;
+    doc.tracks[0].gain_points = gains(&[(0, 0.), (end, 1.)]);
+    let was = doc.clone();
+    let after = |times: u64| {
+        Ok::<_, Box<dyn std::error::Error>>(end..score.frame_at_tick(1_200 * (times + 1))?)
+    };
+    let own = BTreeSet::from([0]);
+    assert!(doc.repeat_automation(&own, 0..end, after(3)?, false, Some(3))?);
+    let mut doc = was.clone();
+    let refused = doc.repeat_automation(&own, 0..end, after(999)?, false, Some(999));
+    assert!(refused.is_err());
+    assert_eq!(doc, was);
+    Ok(())
+}
+#[test]
+fn pieces_go_in_as_they_would_one_by_one() -> Result<()> {
+    let mut seed = 7u64;
+    let mut roll = |most: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % most
+    };
+    for _ in 0..500 {
+        let mut doc = session();
+        let mut frame = 0;
+        let points = (0..12).map(|_| {
+            frame += 1 + roll(120);
+            GainPoint {
+                frame,
+                gain: roll(5) as f32 / 4.,
+                step: roll(3) == 0,
+            }
+        });
+        doc.tracks[2].gain_points = points.collect();
+        let start = roll(900);
+        let held = doc.copy_automation(2, start..start + 1 + roll(90), Moves::All)?;
+        let mut from = roll(3);
+        let mut ranges = vec![];
+        for _ in 0..1 + roll(6) {
+            let end = from + 1 + roll(150);
+            ranges.push(from..end);
+            from = end + roll(3) * roll(80);
+        }
+        let mut one = doc.clone();
+        for range in &ranges {
+            one.paste_automation(&[(2, &held)], range.clone())?;
+        }
+        let rows = ranges
+            .iter()
+            .map(|r| (2, r.clone(), &held))
+            .collect::<Vec<_>>();
+        doc.paste_pieces(&rows)?;
+        for frame in 0..1_500 {
+            let (a, b) = (at(&doc, 2, frame), at(&one, 2, frame));
+            assert!((a - b).abs() < 1e-4, "{ranges:?} at {frame}: {a}, not {b}");
+        }
+        let lap = [(2, 10..20, &held), (2, 19..30, &held)];
+        assert!(doc.paste_pieces(&lap).is_err());
+    }
+    Ok(())
+}
