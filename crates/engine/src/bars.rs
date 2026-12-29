@@ -219,8 +219,10 @@ impl Session {
             doc.put_song(all)?;
             let to = at.checked_add(length).ok_or(FAR)?;
             let from = Score::compile(doc)?.frame_at_tick(at)?;
+            let silent = doc.silent(&(at..at))?;
             doc.slide_ticks(at..at, by(at, to), true, true)?;
             doc.put_song(song)?;
+            doc.sounds(silent)?;
             let long = Score::compile(doc)?.frame_at_tick(to)? - from;
             doc.put_frames(from, long, &doc.framed(true, samples), samples)
         })
@@ -238,8 +240,10 @@ impl Session {
             doc.put_song(all)?;
             let score = Score::compile(doc)?;
             let frames = score.frame_at_tick(range.start)?..score.frame_at_tick(range.end)?;
+            let silent = doc.silent(&range)?;
             doc.slide_ticks(range.clone(), by(range.end, range.start), true, true)?;
             doc.put_song(song)?;
+            doc.sounds(silent)?;
             doc.take_frames(frames, &doc.framed(true, samples), samples)
         })
     }
@@ -259,14 +263,19 @@ impl Session {
                 doc.put_song(song.clone())?;
                 let score = Score::compile(doc)?;
                 let rate = doc.sample_rate;
-                let at = closest(&score, song.ppq, rate, range.start)?;
+                let at = score.tick_at_frame(range.start)?;
+                let silent = doc.silent(&(at..at))?;
                 if !shifts.rulers {
-                    // Every note goes to where it is heard that much later.
+                    // Every note goes to where it is heard that much later,
+                    // but never into the time a cut would take out again.
+                    let first = score.tick_at_frame(range.end)?;
                     let place = |t| {
                         let frame = score.frame_at_tick(t)?;
-                        score.tick_at_frame(frame.checked_add(long).ok_or(FAR)?)
+                        let tick = score.tick_at_frame(frame.checked_add(long).ok_or(FAR)?)?;
+                        Ok(tick.max(first))
                     };
                     doc.slide_ticks(at..at, place, true, false)?;
+                    doc.sounds(silent)?;
                     let tracks = doc.framed(true, shifts.samples);
                     return doc.put_frames(range.start, long, &tracks, shifts.samples);
                 }
@@ -288,13 +297,14 @@ impl Session {
                 doc.put_song(song)?;
                 // A cut of the same samples has to find the same ticks.
                 let made = Score::compile(doc)?;
-                let ends = [(range.start, at), (range.end, to)];
-                for (frame, tick) in ends {
-                    if closest(&made, ppq, rate, frame)? != tick {
-                        return Err("the tempo changes just ahead of this place. \
-                                    Choose the change itself or a place further from it"
-                            .into());
-                    }
+                let start = made.tick_at_frame(range.start)?;
+                if (start, closest(&made, ppq, rate, range.end)?) != (at, to) {
+                    return Err("the tempo changes just ahead of this place. \
+                                Choose the change itself or a place further from it"
+                        .into());
+                }
+                if shifts.notes {
+                    doc.sounds(silent)?;
                 }
             }
             let tracks = doc.framed(shifts.notes, shifts.samples);
@@ -316,8 +326,12 @@ impl Session {
                 let score = Score::compile(doc)?;
                 // The closest ticks, as when time is put in, so that a cut is
                 // the exact opposite.
-                let near = |frame| closest(&score, song.ppq, doc.sample_rate, frame);
-                let ticks = near(range.start)?..near(range.end)?;
+                let end = match shifts.rulers {
+                    true => closest(&score, song.ppq, doc.sample_rate, range.end)?,
+                    false => score.tick_at_frame(range.end)?,
+                };
+                let ticks = score.tick_at_frame(range.start)?..end;
+                let silent = doc.silent(&ticks)?;
                 if ticks.is_empty() && lead == 0 {
                     return Err(SHORT.into());
                 }
@@ -337,10 +351,20 @@ impl Session {
                     doc.slide_ticks(ticks, place, true, false)?;
                 }
                 doc.put_song(song)?;
+                if shifts.notes {
+                    doc.sounds(silent)?;
+                }
             }
             let tracks = doc.framed(shifts.notes, shifts.samples);
             doc.take_frames(range, &tracks, shifts.samples)
         })
+    }
+    /// Refuse an edit that leaves more notes than this without a sound.
+    fn sounds(&self, silent: usize) -> Result<()> {
+        match self.silent(&(0..0))? > silent {
+            true => Err("a note would become too short to be heard".into()),
+            false => Ok(()),
+        }
     }
     fn shiftable(&self, range: &Range<u64>, shifts: Shifts) -> Result<()> {
         self.tracks.iter().try_for_each(|t| t.thawed())?;
