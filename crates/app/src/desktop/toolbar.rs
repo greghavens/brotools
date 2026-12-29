@@ -277,6 +277,7 @@ impl Studio {
             let ink = if on { color } else { C::from_gray(60) };
             icons::mark(ui, at(o, 60., left, 12., 12.), art, ink);
         }
+        self.global_freeze(ui, at(o, 60., 264., 12., 12.));
         let place = at(o, 60., 282., 12., 12.);
         let press = ui.interact(place, ui.id().with(SOLOS), egui::Sense::click());
         press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, SOLOS));
