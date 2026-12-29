@@ -194,6 +194,19 @@ pub enum Grid {
     Sixteenth,
     ThirtySecond,
 }
+impl Grid {
+    /// How many lines a quarter note has, if the grid follows the bars.
+    pub fn parts(self) -> Option<u128> {
+        match self {
+            Grid::Quarter => Some(1),
+            Grid::Eighth => Some(2),
+            Grid::EighthTriplet => Some(3),
+            Grid::Sixteenth => Some(4),
+            Grid::ThirtySecond => Some(8),
+            _ => None,
+        }
+    }
+}
 
 impl Score {
     pub fn has_clock(&self) -> bool {
@@ -226,11 +239,10 @@ impl Score {
                     (None, after) => after.unwrap_or(frame),
                 };
             }
-            Grid::Quarter => 1u128,
-            Grid::Eighth => 2,
-            Grid::EighthTriplet => 3,
-            Grid::Sixteenth => 4,
-            Grid::ThirtySecond => 8,
+            _ => match grid.parts() {
+                Some(parts) => parts,
+                None => return frame,
+            },
         };
         if rate == 0 {
             return frame;
@@ -264,27 +276,36 @@ impl Score {
         let elapsed = u128::from(frame) * ppq * 1_000_000;
         let ticks = (elapsed.saturating_sub(base * rate) + tick * tempo * rate) * parts;
         let prior = ticks / (tempo * ppq * rate);
-        let boundary = |unit: u128| -> Option<u64> {
-            let t = unit * ppq;
-            let mut origin = 0;
-            let mut at = 0;
-            let mut speed = 500000;
-            if let Some(clock) = &self.clock {
-                let i = clock
-                    .segments
-                    .partition_point(|s| u128::from(s.0) * parts <= t)
-                    .checked_sub(1)?;
-                let (first, accumulated, value) = clock.segments[i];
-                origin = accumulated;
-                at = u128::from(first);
-                speed = u128::from(value);
-            }
-            let denominator = ppq * 1_000_000 * parts;
-            let numerator = (origin * parts + (t - at * parts) * speed) * rate;
-            u64::try_from((numerator + denominator / 2) / denominator).ok()
-        };
+        let boundary = |unit| self.division(unit, parts, rate);
         let near = nearest(frame, boundary(prior).unwrap_or(frame), boundary(prior + 1));
         start.saturating_add(near)
+    }
+    /// The sample of a line of the grid, counted from the first bar. None for
+    /// a grid that does not follow the bars.
+    pub fn grid_line(&self, n: u64, rate: u32, grid: Grid) -> Option<u64> {
+        let place = self.division(n.into(), grid.parts()?, rate.into())?;
+        self.start().checked_add(place)
+    }
+    /// The sample of a part of a quarter note, counted from the first bar.
+    fn division(&self, unit: u128, parts: u128, rate: u128) -> Option<u64> {
+        let ppq = self.clock.as_ref().map_or(1, |c| u128::from(c.ppq));
+        let t = unit * ppq;
+        let mut origin = 0;
+        let mut at = 0;
+        let mut speed = 500000;
+        if let Some(clock) = &self.clock {
+            let i = clock
+                .segments
+                .partition_point(|s| u128::from(s.0) * parts <= t)
+                .checked_sub(1)?;
+            let (first, accumulated, value) = clock.segments[i];
+            origin = accumulated;
+            at = u128::from(first);
+            speed = u128::from(value);
+        }
+        let denominator = ppq * 1_000_000 * parts;
+        let numerator = (origin * parts + (t - at * parts) * speed) * rate;
+        u64::try_from((numerator + denominator / 2) / denominator).ok()
     }
 }
 
