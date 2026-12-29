@@ -1006,9 +1006,7 @@ fn operations_change_the_notes_chosen_last_and_keep_them() {
     assert_eq!(keys(&rig), [60, 86, 64]);
     assert_eq!(rig.steps(), 2);
     // A range laid down on the timeline later counts, and not the window.
-    let mut span = tools::Span::new(0, 0);
-    span.extend(0, 100);
-    rig.studio.span = Some(span);
+    first_bar_of_the_timeline(&mut rig);
     operate(&mut rig, octave());
     assert_eq!(keys(&rig), [72, 86, 64]);
     // Until something is chosen in the window again.
@@ -1081,6 +1079,7 @@ fn first_bar_of_the_timeline(rig: &mut Rig) {
     let mut span = tools::Span::new(0, 0);
     span.extend(0, 100);
     rig.studio.span = Some(span);
+    rig.studio.picked();
 }
 #[test]
 fn a_range_of_the_timeline_stays_the_last_choice_after_an_edit() {
