@@ -927,7 +927,7 @@ impl Studio {
                     grouping: Default::default(),
                     timecode: Default::default(),
                     pan_depth: Default::default(),
-                    bit_depth: Default::default(),
+                    bit_depth: Depth::Int24,
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
