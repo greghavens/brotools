@@ -1,5 +1,8 @@
 //! New recordings that go into the list of a session.
-use super::super::tree::{self, Node, Part};
+use super::super::{
+    local_audio, recordings as writer,
+    tree::{self, Node, Part},
+};
 use super::*;
 use brotools_engine::{Clip, Track, broadcast, inspect_wav};
 use hound::SampleFormat::{self, Float, Int};
@@ -169,7 +172,7 @@ pub(super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         let form = [spec.channels as u8, spec.bits_per_sample as u8];
         assert_eq!((said.form, said.frames), (form, frames), "{}", media.name);
         assert_eq!(said.time, b.time_reference, "{}", media.name);
-        assert_eq!(said.maker, b.originator, "{}", media.name);
+        assert_eq!(Some(said.maker), b.originator, "{}", media.name);
         assert_eq!(said.material, b.umid[16..32], "{}", media.name);
         agreed += 1;
     }
@@ -244,7 +247,7 @@ pub(super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
                 assert_eq!(said.number as usize, old.len() + n + 1);
                 assert_eq!(said.frames, 4_000);
                 assert_eq!(said.dates, [stored_date(&files.join(name)); 2]);
-                assert_eq!(said.maker, "Bro Tools");
+                assert_eq!(said.maker, "");
                 // The first clip of a take starts where its recording did.
                 let clips = now.tracks.iter().flat_map(|t| &t.clips);
                 let first = clips.filter(|c| c.files().any(|f| f.0.ends_with(name)));
@@ -270,6 +273,18 @@ pub(super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
 
 /// A record as real sessions have it, with the parts that vary in it.
 fn record(number: u32, kind: [u8; 2], frames: u64, maker: &str, time: u32, flag: u8) -> Vec<u8> {
+    padded(number, kind, frames, maker, time, flag, 32)
+}
+/// The same with this many zeros in the block that has only those.
+fn padded(
+    number: u32,
+    kind: [u8; 2],
+    frames: u64,
+    maker: &str,
+    time: u32,
+    flag: u8,
+    zeros: usize,
+) -> Vec<u8> {
     let material = [number as u8, 7, 7, 7, 7, 7, 7, 0];
     let mut form = 48_000u32.to_le_bytes().to_vec();
     form.extend(kind);
@@ -312,7 +327,7 @@ fn record(number: u32, kind: [u8; 2], frames: u64, maker: &str, time: u32, flag:
     tail.extend(material);
     tail.extend([5; 8]);
     tail.extend([0; 8]);
-    let about = [head, block(0x4301, 1, &[0; 32]), tail].concat();
+    let about = [head, block(0x4301, 1, &vec![0; zeros]), tail].concat();
     let body = [
         number.to_le_bytes().to_vec(),
         block(0x1001, 2, &form),
@@ -341,6 +356,11 @@ fn part(name: &str, offset: u32, frames: u32, media: u32, channel: u32) -> Vec<u
 }
 /// The generated session with records like that.
 fn blocks(flag: u8) -> Vec<Vec<u8>> {
+    let mono = record(1, [1, 16], 96_000, "Pro Tools", 0x1234_5678, flag);
+    let wide = record(2, [2, 16], 48_000, "Another", 0x0102_0304, flag);
+    listing([mono, wide])
+}
+fn listing([mono, wide]: [Vec<u8>; 2]) -> Vec<Vec<u8>> {
     let mut names = 5u32.to_le_bytes().to_vec();
     let mut row = |kind: u8, parent: u32, name: &str, end: &[u8; 4]| {
         names.push(kind);
@@ -357,8 +377,8 @@ fn blocks(flag: u8) -> Vec<Vec<u8>> {
         2u32.to_le_bytes().to_vec(),
         block(0x103a, 1, &names),
         block(0x103a, 1, &[0; 4]),
-        record(1, [1, 16], 96_000, "Pro Tools", 0x1234_5678, flag),
-        record(2, [2, 16], 48_000, "Another", 0x0102_0304, flag),
+        mono,
+        wide,
     ];
     let mut all = sample();
     all[0] = block(0x1004, 2, &body.concat());
@@ -467,7 +487,7 @@ fn takes_are_listed_with_what_their_files_say() {
         form: [1, 16],
         frames: 9_000,
         dates: date("Vox_01.wav"),
-        maker: "Bro Tools".into(),
+        maker: String::new(),
         time: 0x20_0000,
         ..vox
     };
@@ -522,7 +542,25 @@ fn takes_are_listed_with_what_their_files_say() {
 #[test]
 fn a_recording_that_cannot_be_listed_is_named_with_the_reason() {
     type Prepare = fn(&mut Song) -> Clip;
-    let cases: [(u8, Prepare, &str); 7] = [
+    let cases: [(u8, Prepare, &str); 9] = [
+        (
+            0,
+            |s| {
+                take(&s.file("New.wav"), MONO, 48_000, 900);
+                describe(&s.file("New.wav"), "X", 5, &[3; 32]);
+                clip("New.wav", 900_000, 0, 900)
+            },
+            "new recording, its material number is of an unknown kind",
+        ),
+        (
+            0,
+            |s| {
+                take(&s.file("New.wav"), MONO, 48_000, 900);
+                describe(&s.file("New.wav"), "Bühne", 5, &[0; 32]);
+                clip("New.wav", 900_000, 0, 900)
+            },
+            "new recording, the name of the program that made it is not plain text",
+        ),
         (
             0,
             |s| {
@@ -645,4 +683,222 @@ fn a_save_elsewhere_takes_new_recordings_along() {
     let again = open(&far, &Choices::default()).unwrap().session;
     let clips = again.tracks.iter().flat_map(|t| &t.clips);
     assert!(clips.clone().any(|c| c.media.ends_with("Vox.wav")));
+}
+
+fn listed(raw: &[u8]) -> Vec<String> {
+    let doc = Document::decode(raw).unwrap();
+    doc.media.into_iter().map(|m| m.name).collect()
+}
+
+#[test]
+fn an_earlier_take_that_is_gone_is_named() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("A.wav"), MONO, 48_000, 900);
+    take(&song.file("B.wav"), MONO, 48_000, 900);
+    song.track("Mono")
+        .clips
+        .push(clip("A.wav", 900_000, 0, 900));
+    let out = song.original.rewrite(&song.now).unwrap();
+    assert!(out.missing.is_empty());
+    song.original.replace(out).unwrap();
+    song.track("Mono").clips.pop();
+    let mut loud = clip("B.wav", 900_000, 0, 900);
+    loud.gain = 2.;
+    song.track("Mono").clips.push(loud);
+    // With the take still there, the earlier save stands.
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["Mono: clips"]);
+    assert_eq!(listed(&saved), ["Mono.wav", "Wide.wav", "A.wav"]);
+    fs::rename(song.file("A.wav"), song.dir.path().join("A.wav")).unwrap();
+    let (saved, lost) = song.save();
+    assert_eq!(
+        lost,
+        [
+            "Mono: clips, and what was saved of it before goes back to how it was opened",
+            "A.wav: new recording, not in the folder with the recordings of the session",
+        ]
+    );
+    assert_eq!(listed(&saved), ["Mono.wav", "Wide.wav"]);
+}
+
+#[test]
+fn oversized_models_and_sessions_take_no_recording() {
+    let wide = || record(2, [2, 16], 48_000, "Another", 1, 0);
+    let mono = |zeros| padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, zeros);
+    for (zeros, fits) in [(8_000, true), (20_000, false)] {
+        let mut song = Song::new(&listing([mono(zeros), wide()]));
+        take(&song.file("Vox.wav"), MONO, 48_000, 900);
+        song.track("Mono")
+            .clips
+            .push(clip("Vox.wav", 900_000, 0, 900));
+        let (saved, lost) = song.save();
+        assert_eq!(listed(&saved).len(), if fits { 3 } else { 2 });
+        let why = [String::from("Mono: clips"), format!("Vox.wav: {ALONE}")];
+        assert_eq!(lost, if fits { &[][..] } else { &why[..] });
+    }
+    // All takes share the room that is left.
+    let song = Song::new(&blocks(0));
+    let new = ["One.wav", "Two.wav"].map(|name| {
+        take(&song.file(name), MONO, 48_000, 900);
+        let new = writer::New {
+            sha256: None,
+            start: 0,
+        };
+        (Path::new("Audio Files").join(name), new)
+    });
+    let new = new.into_iter().collect();
+    let shelf = writer::Shelf {
+        home: &song.dir.path().join("Song"),
+        local: local_audio(&song.file("")).unwrap(),
+        times: Default::default(),
+    };
+    let doc = Document::decode(&song.raw).unwrap();
+    let fresh = || tree::Document::read(&song.raw).unwrap();
+    let add = |room| {
+        let mut tree = fresh();
+        let (added, refused) = writer::add(&mut tree, &doc, &new, &shelf, room);
+        (added.len(), refused, tree.write().unwrap().len())
+    };
+    let (all, refused, size) = add(usize::MAX);
+    assert!(all == 2 && refused.is_empty());
+    let more = size - song.raw.len();
+    let (all, refused, size) = add(more - 1);
+    assert_eq!((all, refused.len()), (1, 1));
+    assert_eq!(
+        refused[0],
+        (
+            "Two.wav".into(),
+            "new recording, the session file would get too large"
+        )
+    );
+    assert_eq!(size - song.raw.len(), more / 2);
+    assert_eq!(add(more).0, 2);
+}
+
+#[test]
+fn a_record_that_is_not_about_its_file_is_no_model() {
+    // The format, the length and the rate of the record, one wrong at a time.
+    type Case = ([u8; 2], u64, u32, Kind);
+    let cases: [(Case, bool); 4] = [
+        (([2, 16], 48_000, 48_000, WIDE), true),
+        (([2, 16], 48_000, 48_000, MONO), false),
+        (([2, 16], 48_001, 48_000, WIDE), false),
+        (([2, 16], 48_000, 44_100, WIDE), false),
+    ];
+    for (n, ((form, frames, rate, kind), fits)) in cases.into_iter().enumerate() {
+        let mono = record(1, [1, 16], 96_000, "Pro Tools", 1, 0);
+        let song = Song::new(&listing([
+            mono,
+            record(2, [2, 16], 48_000, "Another", 1, 0),
+        ]));
+        let raw = document(
+            &listing([
+                record(1, [1, 16], 96_000, "Pro Tools", 1, 0),
+                record(2, form, frames, "Another", 1, 0),
+            ]),
+            0xc5,
+        );
+        take(&song.file("Wide.wav"), kind, rate, 48_000);
+        take(&song.file("Room.wav"), WIDE, 48_000, 900);
+        let new = writer::New {
+            sha256: None,
+            start: 0,
+        };
+        let new = [(Path::new("Audio Files/Room.wav").to_owned(), new)];
+        let shelf = writer::Shelf {
+            home: &song.dir.path().join("Song"),
+            local: local_audio(&song.file("")).unwrap(),
+            times: Default::default(),
+        };
+        let doc = Document::decode(&raw).unwrap();
+        let mut tree = tree::Document::read(&raw).unwrap();
+        let (added, refused) = writer::add(&mut tree, &doc, &new.into(), &shelf, usize::MAX);
+        assert_eq!(
+            (added.len(), refused.is_empty()),
+            (fits.into(), fits),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn a_take_refused_for_a_name_is_not_named_once_it_fits() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox.wav"), MONO, 48_000, 900);
+    if song.file("vox.wav").exists() {
+        // The disk does not tell the names apart.
+        return;
+    }
+    take(&song.file("vox.wav"), WIDE, 48_000, 900);
+    let mut loud = clip("Vox.wav", 900_000, 0, 900);
+    loud.gain = 2.;
+    song.track("Mono").clips.push(loud);
+    song.track("Wide")
+        .clips
+        .push(clip("vox.wav", 900_000, 0, 900));
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["Mono: clips"]);
+    assert_eq!(listed(&saved), ["Mono.wav", "Wide.wav", "vox.wav"]);
+}
+
+#[test]
+fn a_take_keeps_its_time_when_its_clip_moves() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox.wav"), MONO, 48_000, 900);
+    song.track("Mono")
+        .clips
+        .push(clip("Vox.wav", 100_000, 0, 900));
+    for start in [100_000, 200_000, 300_000] {
+        song.track("Mono").clips.last_mut().unwrap().start = start;
+        let out = song.original.rewrite(&song.now).unwrap();
+        assert!(out.missing.is_empty());
+        assert_eq!(said(&records(&out.bytes)[2]).time, 100_000);
+        song.original.replace(out).unwrap();
+    }
+    // Another recording under the same name has a time of its own.
+    take(&song.file("Vox.wav"), MONO, 48_000, 901);
+    let vox = song.track("Mono").clips.last_mut().unwrap();
+    vox.sha256 = None;
+    let out = song.original.rewrite(&song.now).unwrap();
+    assert_eq!(said(&records(&out.bytes)[2]).time, 300_000);
+}
+
+#[test]
+fn a_save_elsewhere_lists_the_dates_of_the_copies() {
+    let mut song = Song::new(&blocks(0));
+    let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let file = |path: &Path| fs::File::options().write(true).open(path).unwrap();
+    for name in ["Vox.wav", "Room.wav"] {
+        let kind = if name == "Vox.wav" { MONO } else { WIDE };
+        take(&song.file(name), kind, 48_000, 900);
+        file(&song.file(name)).set_modified(old).unwrap();
+    }
+    song.track("Mono")
+        .clips
+        .push(clip("Vox.wav", 900_000, 0, 900));
+    song.track("Wide")
+        .clips
+        .push(clip("Room.wav", 900_000, 0, 900));
+    let away = song.dir.path().join("Away");
+    fs::create_dir_all(away.join("Audio Files")).unwrap();
+    // One of them is there already, with a date of its own.
+    let there = away.join("Audio Files/Room.wav");
+    fs::copy(song.file("Room.wav"), &there).unwrap();
+    let other = old + Duration::from_secs(86_400);
+    file(&there).set_modified(other).unwrap();
+    let far = away.join("Far.ptx");
+    let out = song.original.rewrite(&song.now).unwrap();
+    let plan = song.original.plan_copies(&far, &out).unwrap();
+    song.original.save_as(&far, out, &plan, &song.now).unwrap();
+    let raw = fs::read(&far).unwrap();
+    assert_eq!(listed(&raw)[2..], ["Room.wav", "Vox.wav"]);
+    for (record, (name, at)) in records(&raw)[2..]
+        .iter()
+        .zip([("Room.wav", other), ("Vox.wav", old)])
+    {
+        let copy = away.join("Audio Files").join(name);
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), at);
+        assert_eq!(said(record).dates, [stored_date(&copy); 2]);
+    }
+    assert!(records(&raw)[..2] == records(&song.raw)[..]);
 }
