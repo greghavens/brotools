@@ -348,10 +348,6 @@ fn own_rows(mixer: &Mixer, order: &[usize], kind: Kind) -> Vec<usize> {
 fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) -> Result<()> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
-    let instruments = own_rows(mixer, order, Kind::Instrument);
-    if !instruments.is_sorted() {
-        ports(c)?;
-    }
     for (kind, table, row) in [
         (Kind::Audio, 0x1015, 0x1014),
         (Kind::Instrument, 0x1058, 0x1057),
@@ -449,16 +445,29 @@ impl Group {
 /// is in charge of a group there, and nothing else is. That is how the one real session
 /// with a master has it, and anything else keeps the tracks.
 pub(super) fn linked_groups(c: &Container, doc: &Document) -> Result<Vec<Group>> {
-    let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
-    let strips = &mixer.ok_or_else(unknown)?.strips;
-    let groups = group_tracks(c, strips.len())?;
-    let vca = (0..strips.len()).filter(|&n| strips[n].kind == Kind::Vca);
-    let named = groups.iter().filter_map(|g| g.master);
-    let same = vca.collect::<BTreeSet<_>>() == named.collect();
-    match same && groups.iter().all(|g| g.known) {
+    let groups = known_groups(c, doc)?;
+    match masters_match(doc, &groups) {
         true => Ok(groups),
         false => Err(unknown()),
     }
+}
+/// The groups if all that they have is known.
+pub(super) fn known_groups(c: &Container, doc: &Document) -> Result<Vec<Group>> {
+    let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+    let groups = group_tracks(c, mixer.ok_or_else(unknown)?.strips.len())?;
+    match groups.iter().all(|g| g.known) {
+        true => Ok(groups),
+        false => Err(unknown()),
+    }
+}
+pub(super) fn masters_match(doc: &Document, groups: &[Group]) -> bool {
+    let Ok(Some(mixer)) = &doc.mixer else {
+        return false;
+    };
+    let strips = mixer.strips.iter().enumerate();
+    let vca = strips.filter(|s| s.1.kind == Kind::Vca).map(|s| s.0);
+    let named = groups.iter().filter_map(|g| g.master);
+    vca.collect::<BTreeSet<_>>() == named.collect()
 }
 /// Whether a strip can have the share of a VCA master in its volume. That goes by the
 /// groups. Any strip can if they cannot be read, or if none of them has the master that
@@ -483,19 +492,41 @@ pub(super) fn below_master(raw: &[u8], doc: &Document) -> impl Fn(usize) -> bool
         None => true,
     }
 }
+/// The blocks in another one, if these numbers of bytes are ahead of the first of them,
+/// none are between the others, and this many are behind the last.
+fn framed<'a>(list: &'a Block, ahead: &[usize], behind: usize) -> Option<&'a [Block]> {
+    let mut at = list.body.start;
+    for (n, block) in list.children.iter().enumerate() {
+        if whole(block).start != at + ahead.get(n).unwrap_or(&0) {
+            return None;
+        }
+        at = block.body.end;
+    }
+    let first = if list.children.is_empty() {
+        ahead[0]
+    } else {
+        0
+    };
+    (at + first + behind == list.body.end).then_some(&list.children)
+}
 /// The number and identifier of a port. Those of hardware have neither, but something
 /// else that no strip has.
 fn read_port(c: &Container, port: &Block) -> Result<Option<(u32, Port)>> {
-    let mut block = port;
-    for kind in [0x2086, 0x208c] {
-        block = match block.children.as_slice() {
-            [one] if one.kind == kind => one,
-            _ => return Err(unknown()),
+    let mut last = port;
+    // Each of these ends with the next one, but for four zeros behind the first.
+    for (kind, behind) in [
+        (Some(0x2086), &[0; 4][..]),
+        (Some(0x208c), &[]),
+        (None, &[]),
+    ] {
+        let [inner] = last.children.as_slice() else {
+            return Err(unknown());
         };
+        if kind.is_some_and(|k| k != inner.kind) || c.after(last, inner).rest() != behind {
+            return Err(unknown());
+        }
+        last = inner;
     }
-    let [last] = block.children.as_slice() else {
-        return Err(unknown());
-    };
     let mut r = c.read(last);
     match (last.kind, last.body.len()) {
         (0x2097, 29) => {
@@ -514,26 +545,34 @@ fn read_port(c: &Container, port: &Block) -> Result<Option<(u32, Port)>> {
 /// they are when those move.
 pub(super) fn ports(c: &Container) -> Result<BTreeSet<Port>> {
     let mut out = BTreeSet::new();
-    // Two others are ahead of the rows of outputs.
-    for (table, ahead) in [(0x2004, &[][..]), (0x2023, &[0x2434, 0x2435])] {
+    for table in [0x2004, 0x2023] {
         let Some(list) = c.top(table)? else {
             continue;
         };
-        let (first, rows) = list
-            .children
-            .split_at_checked(ahead.len())
-            .ok_or_else(unknown)?;
-        if !first.iter().map(|b| b.kind).eq(ahead.iter().copied()) {
-            return Err(unknown());
-        }
+        let rows = match table {
+            0x2004 => {
+                let count = c.read(list).u32()? as usize;
+                framed(list, &[4], 0).filter(|rows| rows.len() == count)
+            }
+            // Two others are ahead of the rows, which are always three.
+            _ => framed(list, &[111, 1, 2], 4)
+                .and_then(|all| all.split_first_chunk())
+                .filter(|(ahead, rows)| {
+                    ahead.each_ref().map(|b: &Block| b.kind) == [0x2434, 0x2435] && rows.len() == 3
+                })
+                .map(|(_, rows)| rows),
+        };
         let mut all = Vec::new();
-        for row in rows {
-            // Rows without a port have eight zeros.
-            let odd = row.children.is_empty() && c.read(row).rest() != [0; 8];
-            if row.kind != 0x2005 || odd || row.children.iter().any(|b| b.kind != 0x2006) {
+        for row in rows.ok_or_else(unknown)? {
+            // No name, and the number of ports.
+            let mut r = c.read(row);
+            let (name, count) = (r.u32()?, r.u32()? as usize);
+            let ports = framed(row, &[8], 0).filter(|p| p.len() == count);
+            let ports = ports.ok_or_else(unknown)?;
+            if row.kind != 0x2005 || name != 0 || ports.iter().any(|b| b.kind != 0x2006) {
                 return Err(unknown());
             }
-            for port in &row.children {
+            for port in ports {
                 all.extend(read_port(c, port)?);
             }
         }
@@ -615,12 +654,18 @@ pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
     }
     Ok(out)
 }
+/// The row of a VCA master as a group has it. The last number says that there is none.
+pub(super) fn master_row(row: usize) -> Result<[u8; 2]> {
+    match u16::try_from(row)? {
+        u16::MAX => Err(unknown()),
+        row => Ok(row.to_le_bytes()),
+    }
+}
 fn put_groups(groups: &[Group], order: &[usize], out: &mut Moves) -> Result<()> {
     let new = places(order);
     for group in groups {
         if let Some((at, row)) = group.link() {
-            let row = u16::try_from(new[row])?.to_le_bytes();
-            out.data[at..at + 2].copy_from_slice(&row);
+            out.data[at..at + 2].copy_from_slice(&master_row(new[row])?);
         }
         let mut to = group.tracks.iter().map(|&n| new[n]).collect::<Vec<_>>();
         to.sort_unstable();
@@ -690,6 +735,39 @@ fn put_folders(
     Ok(())
 }
 
+/// How high window layouts of five real sessions have tracks.
+const HEIGHTS: [u16; 5] = [23, 43, 61, 79, 97];
+/// Rows in blocks that strips and window layouts have, where two numbers can be. The
+/// first is there in one real session only, for a track in the row of that number. What
+/// it means is not known, so the track in such a row has to stay in it. The second is 43
+/// or 61, the latter with 53 tracks, so it is taken for a height.
+pub(super) fn held_rows(c: &Container, count: usize) -> Result<BTreeSet<usize>> {
+    let mut out = BTreeSet::new();
+    let mut next = c.blocks.iter().collect::<Vec<_>>();
+    while let Some(block) = next.pop() {
+        if block.kind != 0x2580 {
+            // Plug-ins have settings of their own form.
+            next.extend(block.children.iter().filter(|b| b.kind != 0x1038));
+            continue;
+        }
+        let ends = [0, 1].map(|end| framed(block, &[1, 14], end));
+        let [first, second] = ends.into_iter().flatten().next().ok_or_else(unknown)? else {
+            return Err(unknown());
+        };
+        let mut r = c.cursor(first.body.end..whole(second).start);
+        let rows = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
+        let [row, 0, height, 0] = rows else {
+            return Err(unknown());
+        };
+        let known = height == u16::MAX || HEIGHTS.contains(&height);
+        if !known || r.rest() != [0, 0, 0xff, 0xff, 0xff, 0xff] {
+            return Err(unknown());
+        }
+        out.insert(usize::from(row));
+    }
+    Ok(out.into_iter().filter(|n| *n < count).collect())
+}
+
 /// Blocks all over a file can name tracks by their rows. Some of them came to
 /// light only after saves had left them as they were, and the search for others is
 /// not finished. So no row moves or goes in a build, and all that writes such a
@@ -728,6 +806,11 @@ pub(super) fn arrange(
         return Err(unknown());
     }
     let groups = linked_groups(&c, doc)?;
+    // They stay as they are, but one that cannot be read could name any track.
+    ports(&c)?;
+    if held_rows(&c, ids.len())?.iter().any(|&n| order[n] != n) {
+        return Err(unknown());
+    }
     let numbers = Numbers::read(&c, doc)?;
     let mut out = Moves {
         data: c.data().to_vec(),
@@ -774,4 +857,32 @@ pub(super) fn arrange(
         return Err(unknown());
     }
     Ok(Some(unmask(&data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_master_is_not_written_where_the_row_says_none() {
+        let group = Group {
+            tracks: vec![],
+            start: 0,
+            master: Some(0),
+            master_at: 0,
+            known: true,
+        };
+        // The first of all rows goes to the end.
+        let put = |count: usize| {
+            let mut out = Moves {
+                data: vec![0; 2],
+                spans: BTreeMap::new(),
+                rows: BTreeMap::new(),
+            };
+            let order = (1..count).chain([0]).collect::<Vec<_>>();
+            put_groups(std::slice::from_ref(&group), &order, &mut out).map(|_| out.data)
+        };
+        assert_eq!(put(65_535).unwrap(), [0xfe, 0xff]);
+        assert!(put(65_536).is_err());
+    }
 }
