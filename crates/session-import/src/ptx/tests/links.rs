@@ -1,5 +1,10 @@
 //! Sessions whose tracks have other places in the file than when it was opened.
-use super::super::{Before, document::Document, links::Links};
+use super::super::{
+    Before,
+    document::Document,
+    links::{Links, STRAY},
+    save,
+};
 use super::index::{Song, tables_with};
 use super::*;
 use brotools_engine::Track;
@@ -143,11 +148,14 @@ fn tracks_that_cannot_be_told_apart_are_none() {
     let [same, moved] = [twins(&blocks), other_way(&twins(&blocks))].map(|b| document(&b, 0xc5));
     let known = carried(&song, &moved, &same);
     let known = places(&known);
-    assert!(!known.contains_key("Hall"));
+    assert!(known["Hall"] & STRAY != 0);
     let right = sides(&song, &same);
-    let mut right = places(&right);
-    right.remove("Hall");
-    assert_eq!(known, right);
+    let right = places(&right);
+    assert!(
+        right
+            .iter()
+            .all(|(name, at)| *name == "Hall" || known[name] == *at)
+    );
     // Nothing moved here, so the places say it all.
     assert_eq!(places(&carried(&song, &same, &same)).len(), 6);
 }
@@ -180,8 +188,8 @@ fn playlists_without_a_track_are_counted() {
     for n in [0, 1] {
         assert_eq!(spare(2, 2, audio(n)), Some(audio(n)));
         assert_eq!(spare(2, 2, midi(n)), Some(midi(n)));
-        assert_eq!(spare(2, 1, audio(n)), None);
-        assert_eq!(spare(2, 1, midi(n)), None);
+        assert_eq!(spare(2, 1, audio(n)), Some(audio(n) | STRAY));
+        assert_eq!(spare(2, 1, midi(n)), Some(midi(n) | STRAY));
     }
 }
 /// Tables with one audio track of one channel, and one MIDI track.
@@ -204,4 +212,89 @@ fn a_file_that_was_read_again_takes_over_what_was_known() {
     let same = known.clone();
     new(&moved).adopt(&mut known, &new(&moved)).unwrap();
     assert!(known == same);
+}
+fn with(order: &[(&str, u8)]) -> Vec<u8> {
+    let mut blocks = tables_with(mixer::names::with(order));
+    // The audio rows follow the mixer.
+    let place = |name| order.iter().position(|t| t.0 == name);
+    if place("Wide") < place("Mono") {
+        let rows = blocks.iter_mut().find(|b| b[7..9] == [0x15, 0x10]);
+        let rows = rows.unwrap();
+        *rows = turned(rows);
+    }
+    document(&blocks, 0xc5)
+}
+
+#[test]
+fn two_tracks_with_one_identifier_do_not_trade_places() {
+    let a = with(&[
+        ("Mono", 1),
+        ("Wide", 2),
+        ("Hall", 3),
+        ("Room", 3),
+        ("Keys", 4),
+    ]);
+    let b = with(&[
+        ("Mono", 1),
+        ("Wide", 2),
+        ("Room", 3),
+        ("Hall", 3),
+        ("Keys", 4),
+    ]);
+    let song = Song::new(&a);
+    let known = carried(&song, &b, &a);
+    let (known, right) = (places(&known), sides(&song, &a));
+    for (name, place) in places(&right) {
+        let twin = ["Hall", "Room"].contains(&name);
+        assert_eq!(known[name] == place, !twin, "{name}");
+        assert!(!twin || known[name] & STRAY != 0);
+    }
+    assert_eq!(places(&carried(&song, &a, &a)), places(&right));
+    // Their names are all that tells them apart, so they keep them.
+    let (mut now, original) = song.open();
+    let hall = now.tracks.iter().position(|t| t.name == "Hall").unwrap();
+    now.tracks[hall].name = "Church".into();
+    assert_eq!(original.rewrite(&now).unwrap().missing, ["Church: name"]);
+}
+
+#[test]
+fn a_track_that_lost_its_place_is_not_a_new_one_of_that_name() {
+    let song = Song::new(&document(&tables(), 0xc5));
+    let before = sides(&song, &document(&tables(), 0xc5));
+    let mut read = before.clone();
+    Links::between(
+        &Document::decode(&with(&[("Mono", 1), ("Wide", 2), ("Hall", 9), ("Keys", 4)])).unwrap(),
+        &Document::decode(&document(&tables(), 0xc5)).unwrap(),
+    )
+    .carry(&mut read);
+    let mut now = before.clone();
+    let hall = now.tracks.iter_mut().find(|t| t.name == "Hall").unwrap();
+    hall.origin = None;
+    let lost = save::unwritten(&now, &read, &before);
+    let lost = lost.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    assert_eq!(lost, ["Hall: new track", "Hall: removed track"]);
+}
+
+#[test]
+fn only_a_master_has_a_track_for_its_inserts() {
+    let a = with(&[
+        ("Mono", 1),
+        ("Wide", 2),
+        ("Hall", 3),
+        ("Keys", 4),
+        ("Master", 3),
+    ]);
+    let b = with(&[
+        ("Mono", 1),
+        ("Wide", 2),
+        ("Master", 3),
+        ("Hall", 3),
+        ("Keys", 4),
+    ]);
+    let song = Song::new(&a);
+    let (known, right) = (carried(&song, &b, &a), sides(&song, &a));
+    let (known, right) = (places(&known), places(&right));
+    let rack = "Master Fader inserts";
+    assert!(right.contains_key(rack));
+    assert_eq!(known[rack], right[rack]);
 }
