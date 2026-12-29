@@ -206,7 +206,11 @@ impl Studio {
                     ui.close();
                     self.floats.undo ^= true;
                 }
-                later(ui, &["System Usage"]);
+                let usage = egui::Button::new("System Usage").selected(self.usage.open);
+                if ui.add(usage).clicked() {
+                    ui.close();
+                    self.usage.open ^= true;
+                }
                 let colors = egui::Button::new("Color Palette").selected(self.palette.open);
                 if ui.add(colors).clicked() {
                     ui.close();

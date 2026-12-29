@@ -37,6 +37,7 @@ mod tempo;
 mod toolbar;
 mod tools;
 mod tracks;
+mod usage;
 mod window;
 use super::*;
 use brotools_engine::{History, MediaPool};
@@ -215,6 +216,7 @@ struct Studio {
     solo: solo::Solo,
     floats: floats::Floats,
     palette: palette::Palette,
+    usage: usage::Usage,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
     zoom: f32,
@@ -1226,6 +1228,7 @@ impl Studio {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
         self.meters.listen(mixer, strips);
+        self.hear_load();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
             self.peak = (self.peak * 0.90).max(f32::from_bits(p.ctrl.peak.swap(0, Relaxed) as u32));
@@ -2481,6 +2484,8 @@ impl eframe::App for Studio {
                     stop |= ui.button("Stop and keep take   [Space]").clicked();
                 });
             });
+            // The playback has ended, and its load with it.
+            self.hear_load();
             stop |= self.floats(ctx, false);
             stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
