@@ -345,6 +345,15 @@ impl Studio {
 }
 
 #[cfg(test)]
+#[path = "../../../session-import/src/ptx/tests/check/index.rs"]
+mod block_index;
+/// The importer has a reading of its own for tests, apart from its code.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../session-import/src/ptx/tests/check/source.rs"]
+mod source;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -450,8 +459,13 @@ mod tests {
     fn at(studio: &Studio) -> u64 {
         studio.doc.as_ref().unwrap().tracks[0].clips[0].start
     }
-    /// The clip position a fresh window finds in a file.
+    /// The clip position a fresh window finds in a file. Its block
+    /// index has to be right as well.
     fn stored(path: &Path) -> Result<u64> {
+        if path.extension().is_some_and(|e| e == "ptx") {
+            let raw = std::fs::read(path)?;
+            block_index::follow(&source::Source::new(&raw).d)?;
+        }
         let mut other = Studio::default();
         other.run(Action::Open(path.to_owned()))?;
         Ok(at(&other))
@@ -827,6 +841,36 @@ mod tests {
                     .steps(&studio.doc.clone().unwrap())
                     .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn edits_that_change_sizes_leave_a_right_index() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        for place in [9000, 20_000] {
+            studio.rework("", |d, _, _| {
+                let clips = &mut d.tracks[0].clips;
+                let mut next = clips[0].clone();
+                next.start = place;
+                clips.push(next);
+                Ok(Default::default())
+            })?;
+        }
+        studio.run(Action::Save(false))?;
+        assert!(studio.unwritten.is_none() && !studio.dirty());
+        assert!(std::fs::read(&path)?.len() > raw.len());
+        assert_eq!(stored(&path)?, 2000);
+        let away = dir.path().join("Away");
+        std::fs::create_dir(&away)?;
+        for next in [path.with_file_name("Mix 2.ptx"), away.join("Song.ptx")] {
+            studio.save_pro_tools_as(next.clone())?;
+            assert_eq!(stored(&next)?, 2000);
+        }
         Ok(())
     }
 
