@@ -101,6 +101,8 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
     .map_err(|e| e.to_string().into())
 }
 
+/// Audio that a session can use as it is.
+const AUDIO: [&str; 5] = ["wav", "bwf", "aif", "aiff", "aifc"];
 fn openable() -> Vec<&'static str> {
     let mut all = vec![
         "brotools",
@@ -837,10 +839,11 @@ impl Studio {
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
-                if ["wav", "bwf"]
+                let wav = ["wav", "bwf"]
                     .iter()
-                    .any(|w| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(w)))
-                {
+                    .any(|w| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(w)));
+                // One opened by itself makes a session with its markers.
+                if wav || (self.doc.is_some() && brotools_session_import::is_aiff(&p)) {
                     return self.run(Action::Import(vec![p], false));
                 }
                 if self.dirty() {
@@ -1740,7 +1743,7 @@ impl Studio {
     }
     fn import(&mut self, spot: bool) {
         if let Some(files) = FileDialog::new()
-            .add_filter("WAV audio", &["wav", "bwf"])
+            .add_filter("Audio files", &AUDIO)
             .pick_files()
         {
             self.action(Action::Import(files, spot));
