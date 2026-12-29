@@ -12,6 +12,7 @@ mod edit_menus;
 mod edits;
 mod faces;
 mod floats;
+mod freeze;
 mod groups;
 mod icons;
 mod locations;
@@ -175,6 +176,7 @@ struct Studio {
     routes: Option<routes::Editor>,
     recovery: recovery::Recovery,
     collection: Option<media::Job>,
+    freezer: freeze::Freezer,
     io: audio_io::Setup,
     setup_open: bool,
     score: brotools_engine::midi::Score,
@@ -579,7 +581,7 @@ impl Studio {
             return Ok(());
         }
         self.rack.plan = Some(trail);
-        if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
+        if let Err(err) = self.take_up(doc.clone(), self.path.clone(), self.pool.clone()) {
             self.rack.plan = None;
             self.history.go(&mut doc, from);
             return Err(err);
@@ -594,7 +596,17 @@ impl Studio {
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
     }
-    fn refresh(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+    /// Take over an edited session, unless the edit reached a frozen track.
+    fn refresh(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path)
+            && let Err(e) = old.check_frozen(&doc)
+        {
+            self.editing.steady = Default::default();
+            return Err(e);
+        }
+        self.take_up(doc, path, pool)
+    }
+    fn take_up(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         let steady = std::mem::take(&mut self.editing.steady);
         self.commit_pending_mix();
         // Two tracks that differ only in color can have changed places.
@@ -618,7 +630,7 @@ impl Studio {
         let score = plan.into_score();
         let mut peaks = Vec::new();
         for (i, t) in doc.tracks.iter().enumerate() {
-            let own = t.clips.iter().map(|c| {
+            let own = t.sounding().iter().map(|c| {
                 let tiles = pool.peak_tiles(&path, doc.sample_rate, c, 8192);
                 // What does not play may be missing.
                 match doc.is_active(i) {
@@ -749,10 +761,10 @@ impl Studio {
                     unsaved = !opened.saved;
                     note = opened.note;
                     left_out = opened.left_out;
-                    self.refresh(opened.session, opened.project, MediaPool::default())?;
+                    self.take_up(opened.session, opened.project, MediaPool::default())?;
                 } else {
                     let doc = Session::load(&p)?;
-                    self.refresh(doc, p.clone(), MediaPool::default())?;
+                    self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.editing = Default::default();
                 self.unsaved = unsaved;
@@ -1277,7 +1289,11 @@ impl Studio {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input() {
-            if self.group_keys(ctx) || self.track_shortcuts(ctx) || self.edit_shortcuts(ctx) {
+            if self.render_keys(ctx)
+                || self.group_keys(ctx)
+                || self.track_shortcuts(ctx)
+                || self.edit_shortcuts(ctx)
+            {
                 return;
             }
             let plain = |key| {
@@ -2057,8 +2073,14 @@ impl Studio {
                         Rect::from_min_max(pos2(x1, row.top() + 1.), pos2(x2, row.bottom() - 1.))
                     };
                     // The clip drawn last lies on top.
-                    let order = clip_view::order(&track.clips);
+                    let frozen = track.frozen.is_some();
+                    let shown = track.sounding();
+                    let order = clip_view::order(shown);
                     let find = |at: egui::Pos2| {
+                        // What plays is not what could be edited.
+                        if frozen {
+                            return None;
+                        }
                         let clips = order.iter().rev().map(|&j| (j, place(&track.clips[j])));
                         let mut clips = clips.filter(|(_, r)| r.contains(at));
                         clips.next().or_else(|| {
@@ -2133,9 +2155,9 @@ impl Studio {
                             .map(|h| (i, h.0));
                     }
                     for &j in &order {
-                        let clip = &track.clips[j];
+                        let clip = &shown[j];
                         let color = tracks::clip_color(doc, i, j);
-                        let selected = chosen_clips.contains(&(i, j));
+                        let selected = !frozen && chosen_clips.contains(&(i, j));
                         let whole = place(clip);
                         let (x1, x2) = (whole.left(), whole.right());
                         let rect = whole.intersect(lane);
@@ -2154,7 +2176,15 @@ impl Studio {
                             (_, true) => C::from_gray(16),
                             _ => color,
                         };
-                        p.rect_filled(rect, 1., face);
+                        // Over notes the waveform stands on its own.
+                        let bare = frozen && track.midi.is_some();
+                        let ink = match bare {
+                            true => C::from_white_alpha(110),
+                            false => ink,
+                        };
+                        if !bare {
+                            p.rect_filled(rect, 1., face);
+                        }
                         let cp = p.with_clip_rect(rect.shrink(1.));
                         // Left lies above right.
                         let sides = &self.peaks[i][j];
@@ -2196,7 +2226,7 @@ impl Studio {
                         let edge = if selected { C::WHITE } else { C::BLACK };
                         p.rect_stroke(rect, 1., Stroke::new(1_f32, edge), egui::StrokeKind::Inside);
                     }
-                    clip_view::groups(&p, &track.clips, lane, x);
+                    clip_view::groups(&p, shown, lane, x);
                     if let Some(strip) = &self.editing.strip {
                         strip.show(&p, i, lane, x);
                     }
@@ -2604,6 +2634,8 @@ impl eframe::App for Studio {
             self.peripherals(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if self.freezer.busy() {
+            self.freezer_window(ctx);
         } else if self.board.dialog.is_some() {
             self.track_dialog(ctx);
         } else if self.editing.dialog.is_some() {
@@ -2752,6 +2784,7 @@ impl Studio {
             || self.preflight.is_some()
             || self.surfaces.is_open()
             || self.dialog.is_some()
+            || self.freezer.busy()
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
@@ -2783,6 +2816,9 @@ impl Studio {
             // It can have begun in this very frame.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Export still writing · close when it completes".into();
+        } else if self.rendering() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "Render still running · cancel it or wait".into();
         } else if self.recording.is_some() {
             // The next frame offers to stop the take.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
