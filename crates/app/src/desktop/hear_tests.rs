@@ -48,7 +48,7 @@ impl Room {
         let hardware = Rc::<Hardware>::default();
         let (outs, ins) = (hardware.clone(), hardware.clone());
         let output = move |route: &Route| {
-            let (out, stage) = Out::prepare(format!("{:?}", route.device), 2, 0, RATE);
+            let (out, stage) = Out::prepare(format!("{:?}", route.device), 2, 0);
             outs.output.replace(Some(stage));
             let [n, other] = outs.opened.get();
             outs.opened.set([n + 1, other]);
@@ -491,9 +491,29 @@ fn strips_that_cannot_be_made_silence_only_what_changed() -> Result<()> {
     assert!(every(&room.step(12), [0.05; 2]));
     room.press(1, arm::Press::Input);
     assert!(every(&room.step(12), [0.; 2]));
-    // Mended, and heard after the next change.
+    // An armed track gives way to its recording all the same.
+    room.press(1, arm::Press::Record);
+    assert!(every(&room.step(12), [0.05; 2]));
+    for track in &mut room.studio.doc.as_mut().unwrap().tracks[..2] {
+        track.mute = true;
+    }
+    // The plug-in is there for playback, but was not for the strips.
+    let mut doc = room.studio.doc.clone().unwrap();
+    doc.tracks[2].inserts.clear();
+    let player = room.studio.player(&doc)?;
+    room.studio.playback = Some(room.studio.start(player)?);
+    room.studio.paused = false;
+    assert!(every(&room.step(12), [0.; 2]));
+    room.studio.end_playback("Stopped");
+    assert!(every(&room.step(12), [0.05; 2]));
+    room.press(1, arm::Press::Record);
+    assert!(every(&room.step(12), [0.; 2]));
+    // Mended, and heard after any fader moves.
     room.studio.doc.as_mut().unwrap().tracks[2].inserts.clear();
-    room.studio.ears.stale();
+    room.step(3);
+    thread::sleep(AGAIN);
+    assert!(every(&room.step(3), [0.; 2]));
+    room.studio.mix();
     assert!(every(&room.step(12), [0.3, 0.4]));
     Ok(())
 }
@@ -529,24 +549,27 @@ fn an_input_on_a_shared_bus_goes_on_through_play_and_stop() -> Result<()> {
                 true => room.studio.record()?,
                 false => room.play()?,
             }
-            let check = |out: Vec<f32>| match insert {
+            // The generator on the bus sounds once, but for the few
+            // milliseconds in which one bus gives way to the other.
+            let check = |out: Vec<f32>, most: f32| match insert {
                 None => assert!(every(&out, [0.15, 0.2]), "{:?}", &out[..4]),
-                // The generator on the bus never sounds twice.
-                Some(_) => assert!(loudest(out) < alone * 1.05),
+                Some(_) => assert!(loudest(out) < alone * most),
             };
+            check(room.step(1), 2.05);
             // To the end of the session and past it, for the take.
             for _ in 0..if take { 220 } else { 30 } {
-                check(room.step(1));
+                check(room.step(1), 1.05);
             }
             room.studio.run(Action::Stop)?;
             let since = Instant::now();
             while room.studio.tape.live.is_some() {
                 assert!(since.elapsed() < Duration::from_secs(20));
-                check(room.step(1));
+                check(room.step(1), 2.05);
                 thread::sleep(Duration::from_millis(1));
             }
+            check(room.step(1), 2.05);
             for _ in 0..30 {
-                check(room.step(1));
+                check(room.step(1), 1.05);
             }
         }
         assert_eq!(room.opened(), [1; 2]);
