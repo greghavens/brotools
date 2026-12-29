@@ -564,3 +564,55 @@ fn thinned(audio: &Path, raw: &[u8], project: &Path, kinds: &[Kind]) -> Thinned 
     let tracks = |n: &usize| (strips[*n].name.clone(), of.remove(n).unwrap_or_default());
     (now, gone.iter().map(tracks).collect())
 }
+
+/// A build neither moves nor deletes tracks of a file, and says so.
+#[test]
+fn no_row_moves_or_goes_in_a_build() {
+    let raw = document(&tables(&[]), 0xc5);
+    let song = Song::new(&raw);
+    let (first, original) = song.open();
+    let save = |now: &Session| as_built(|| original.rewrite(now).unwrap());
+    let mut now = first.clone();
+    put(&mut now, &["Master Fader", "Wide", "Mono"]);
+    let out = save(&now);
+    assert_eq!(out.missing, ["Track order"]);
+    assert!(out.bytes == raw);
+    let mut now = first.clone();
+    delete(&mut now, &["Room"]);
+    let out = save(&now);
+    assert_eq!(out.missing, ["Room: removed track"]);
+    assert!(out.bytes == raw);
+    // Other edits are still written, in the rows as they were.
+    let mut both = first.clone();
+    both.tracks[0].name = "Big Hall".into();
+    let named = save(&both);
+    assert_eq!(named.missing, Vec::<String>::new());
+    assert!(named.bytes != raw);
+    put(&mut both, &["Master Fader", "Wide", "Mono"]);
+    delete(&mut both, &["Room"]);
+    let out = save(&both);
+    assert_eq!(out.missing, ["Track order", "Room: removed track"]);
+    assert!(out.bytes == named.bytes);
+}
+/// The same with the tracks of a real session, each way on its own.
+pub(super) fn rows_stay(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let save = |now: &Session| as_built(|| saved(raw, audio, &project, now));
+    let (bytes, lost) = save(&super::order::turned(song, audio, raw, false));
+    assert_eq!(lost, ["Track order"]);
+    assert!(bytes == raw);
+    let sources = [Kind::Audio, Kind::Instrument];
+    let (now, names) = thinned(audio, raw, &project, &sources);
+    let (bytes, lost) = save(&now);
+    let mut named = lost;
+    named.retain(|l| l.ends_with(": removed track"));
+    named.sort();
+    let gone = names.iter().flat_map(|n| &n.1);
+    let mut gone = gone
+        .map(|t| format!("{t}: removed track"))
+        .collect::<Vec<_>>();
+    gone.sort();
+    assert!(!gone.is_empty());
+    assert_eq!(named, gone);
+    assert!(check::order::shortened(raw, &bytes).is_empty());
+}
