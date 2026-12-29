@@ -713,13 +713,72 @@ fn a_paste_that_changes_nothing_keeps_what_can_be_redone() -> Result<()> {
 fn a_place_between_ticks_costs_no_note() -> Result<()> {
     let mut w = two_keys()?;
     set(&mut w, |d| play(d, 3, &[(60, 0, 10), (61, 200, 210)]))?;
-    // The last note starts 20 frames before the end.
+    // The last note starts 20 frames before the end, and must not start past
+    // the end of the copy.
     w.mark(0..10_020, (0, 3));
     w.studio.action(Action::Copy(false));
     w.mark(20_010..20_010, (0, 3));
     w.studio.action(Action::Paste);
     w.fine();
-    let all = [(60, 0), (61, 200), (60, 401), (61, 601)];
+    let all = [(60, 0), (61, 200), (60, 401), (61, 600)];
     assert_eq!(notes(&w.now(), 3), all);
+    Ok(())
+}
+#[test]
+fn a_slower_tempo_puts_nothing_past_the_end() -> Result<()> {
+    let mut w = two_keys()?;
+    // Two ticks of 50 frames go where one tick lasts 100.
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 0, 1), (61, 1, 2), (62, 481, 490)]);
+        tempo(d, 3, 480, 60);
+    })?;
+    w.mark(0..100, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(24_000..24_000, (0, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let all = [(60, 0), (61, 1), (60, 480), (62, 481)];
+    assert_eq!(notes(&w.now(), 3), all);
+    Ok(())
+}
+#[test]
+fn ranges_across_a_change_of_tempo_are_measured_on_both_sides() -> Result<()> {
+    // Ticks of 50 frames, and from frame 24,000 on of 25 or 100.
+    let cases = [
+        (240, 23_976..24_001, false),
+        (240, 23_975..24_013, true),
+        (240, 23_975..24_012, false),
+        (60, 23_975..24_049, false),
+        (60, 23_975..24_050, true),
+        (60, 24_000..24_099, false),
+    ];
+    for (bpm, range, long) in cases {
+        let mut w = two_keys()?;
+        let doc = set(&mut w, |d| tempo(d, 3, 480, bpm))?;
+        assert_eq!(doc.holds_ticks(&range)?, long, "{bpm} {range:?}");
+    }
+    Ok(())
+}
+#[test]
+fn held_notes_do_not_keep_a_gap_from_closing() -> Result<()> {
+    let mut w = two_keys()?;
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 0, 960)]);
+        play(d, 4, &[]);
+        tempo(d, 3, 480, 60);
+    })?;
+    let before = w.now();
+    w.studio.mode = tools::Mode::Shuffle;
+    w.mark(6_000..18_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 0)]);
+    assert_ne!(w.now().tracks[0].clips, before.tracks[0].clips);
+    // The least change of tempo that shows is one too many.
+    let doc = set(&mut w, |d| {
+        play(d, 3, &[(60, 2, 3)]);
+        tempo(d, 3, 1, 59);
+    })?;
+    assert!(!doc.closes_evenly(&BTreeSet::from([3]), &(0..50))?);
     Ok(())
 }
