@@ -97,7 +97,7 @@ pub(super) struct Book<'a> {
     clip_rows: Vec<Node>,
     /// Bytes that can still be added.
     room: usize,
-    /// Whether that was not enough since this was last looked at.
+    /// Whether that was not enough at any time.
     short: bool,
 }
 /// The numbers, identities and frames of a new row take less than this.
@@ -449,7 +449,9 @@ impl Lane<'_> {
             let both = index.is_some_and(|n| book.doc.media[n].channels > 1);
             c.right.is_some() || both && self.placed.width != 2
         };
-        if self.now.iter().any(|c| swapped(c) || wide(c)) {
+        // Recordings that are not in the list cannot be placed.
+        let absent = |c: &Clip| !media.contains_key(c.media.as_path());
+        if self.now.iter().any(|c| absent(c) || swapped(c) || wide(c)) {
             return None;
         }
         let kept = self.kept()?;
@@ -617,15 +619,57 @@ fn row(look: Option<&Node>, index: usize, at: Position, flags: [u8; 3]) -> Optio
     Some(row)
 }
 
-/// Recordings on changed tracks that the session did not have, with the time at
-/// which their first sample would play.
-pub(super) fn unknown(lanes: &[Placed], before: &Session, now: &Tracks) -> BTreeMap<PathBuf, New> {
-    let clips = before.tracks.iter().flat_map(|t| &t.clips);
-    let known = clips.map(|c| c.media.as_path()).collect::<BTreeSet<_>>();
-    let mut out = BTreeMap::<PathBuf, New>::new();
-    for track in lanes.iter().filter_map(|l| now.get(l.origin)) {
-        let new = |c: &&Clip| !known.contains(c.media.as_path()) && c.right.is_none();
-        for clip in track.clips.iter().filter(new) {
+/// A track, or both sides of a stereo track. It is written whole or not at all.
+pub(super) type Unit = std::result::Result<(u32, u32), usize>;
+/// The lanes that are different from what the session has.
+pub(super) struct Changes<'a>(BTreeMap<Unit, Vec<Lane<'a>>>);
+impl<'a> Changes<'a> {
+    pub fn between(lanes: &'a [Placed], before: &'a Session, now: &Tracks<'a>) -> Self {
+        let mut users = BTreeMap::<_, usize>::new();
+        for placed in lanes {
+            *users.entry(placed.list).or_default() += 1;
+        }
+        let mut changed = BTreeMap::<_, Vec<Lane>>::new();
+        let mut barred = BTreeSet::new();
+        for (n, placed) in lanes.iter().enumerate() {
+            let Some(old) = find(&before.tracks, placed.origin) else {
+                continue;
+            };
+            let pair = old.take.filter(|t| t.side != 0);
+            let unit = pair.map_or(Err(n), |t| Ok((t.group, t.lane)));
+            // An edit to one track would show on every track that shares the
+            // list, and a side that is gone or there twice has no list of its own.
+            let new = now.get(placed.origin).filter(|_| users[&placed.list] == 1);
+            let Some(new) = new else {
+                barred.insert(unit);
+                continue;
+            };
+            if uncolored(&old.clips) == uncolored(&new.clips) {
+                continue;
+            }
+            changed.entry(unit).or_default().push(Lane {
+                placed,
+                before: &old.clips,
+                now: &new.clips,
+            });
+        }
+        changed.retain(|unit, _| !barred.contains(unit));
+        Self(changed)
+    }
+    pub fn units(&self) -> Vec<Unit> {
+        self.0.keys().copied().collect()
+    }
+    /// Recordings that the session did not have, with the time at which their
+    /// first sample would play.
+    pub fn recordings(&self, units: &[Unit], before: &Session) -> BTreeMap<PathBuf, New> {
+        let clips = before.tracks.iter().flat_map(|t| &t.clips);
+        let known = clips.map(|c| c.media.as_path()).collect::<BTreeSet<_>>();
+        let mut out = BTreeMap::<PathBuf, New>::new();
+        let lanes = units.iter().filter_map(|u| self.0.get(u)).flatten();
+        for clip in lanes.flat_map(|l| l.now) {
+            if known.contains(clip.media.as_path()) || clip.right.is_some() {
+                continue;
+            }
             let start = clip.start.saturating_sub(clip.offset);
             let found = out.entry(clip.media.clone()).or_insert(New {
                 sha256: clip.sha256.clone(),
@@ -633,29 +677,35 @@ pub(super) fn unknown(lanes: &[Placed], before: &Session, now: &Tracks) -> BTree
             });
             found.start = found.start.min(start);
         }
+        out
     }
-    out
 }
-/// Recordings that no playlist took.
-pub(super) struct Unused {
-    pub all: BTreeSet<PathBuf>,
-    /// Those whose track would have been written with more room.
-    pub short: BTreeSet<PathBuf>,
+/// What became of the changes.
+#[derive(Default)]
+pub(super) struct Written {
+    pub units: BTreeSet<Unit>,
+    /// Whether any of the others lacked room.
+    pub short: bool,
+    /// New recordings that no playlist took.
+    pub unused: BTreeSet<PathBuf>,
 }
-/// `added` holds recordings the document got for this.
+/// Writes these units. `added` holds recordings the document got for them.
 pub(super) fn relay(
     tree: &mut tree::Document,
     doc: &Document,
-    lanes: &[Placed],
+    (lanes, before): (&[Placed], &Session),
     clock: &Clock,
-    before: &Session,
-    now: &Tracks,
+    changes: &Changes,
+    units: &[Unit],
     added: &Added,
-) -> Result<Unused> {
-    let mut unused = Unused {
-        all: added.keys().cloned().collect(),
-        short: BTreeSet::new(),
+) -> Result<Written> {
+    let mut out = Written {
+        unused: added.keys().cloned().collect(),
+        ..Written::default()
     };
+    if units.is_empty() {
+        return Ok(out);
+    }
     let rows = |tree: &tree::Document, kind, row| -> Vec<Node> {
         let table = tree.tables.iter().find(|t| t.kind == kind);
         let parts = table.into_iter().flat_map(|t| &t.parts);
@@ -665,39 +715,6 @@ pub(super) fn relay(
         });
         nodes.collect()
     };
-    let mut users = BTreeMap::<_, usize>::new();
-    for placed in lanes {
-        *users.entry(placed.list).or_default() += 1;
-    }
-    // Both sides of a stereo track are written, or neither.
-    let mut changed = BTreeMap::<_, Vec<Lane>>::new();
-    let mut barred = BTreeSet::new();
-    for (n, placed) in lanes.iter().enumerate() {
-        let Some(old) = find(&before.tracks, placed.origin) else {
-            continue;
-        };
-        let pair = old.take.filter(|t| t.side != 0);
-        let unit = pair.map_or(Err(n), |t| Ok((t.group, t.lane)));
-        // An edit to one track would show on every track that shares the list,
-        // and a side that is gone or there twice has no list of its own.
-        let new = now.get(placed.origin).filter(|_| users[&placed.list] == 1);
-        let Some(new) = new else {
-            barred.insert(unit);
-            continue;
-        };
-        if uncolored(&old.clips) == uncolored(&new.clips) {
-            continue;
-        }
-        changed.entry(unit).or_default().push(Lane {
-            placed,
-            before: &old.clips,
-            now: &new.clips,
-        });
-    }
-    changed.retain(|unit, _| !barred.contains(unit));
-    if changed.is_empty() {
-        return Ok(unused);
-    }
     let mut media = BTreeMap::new();
     for placed in lanes {
         let Some(track) = find(&before.tracks, placed.origin) else {
@@ -725,7 +742,8 @@ pub(super) fn relay(
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))
     };
     let usual = (0..doc.playlists.len()).find_map(ticks).unwrap_or(false);
-    for unit in changed.into_values() {
+    for id in units {
+        let unit = changes.0.get(id).ok_or("unknown track")?;
         let mark = (book.clips.len(), book.fades.len(), book.room);
         let mut write = |lane: &Lane| -> Option<Vec<Node>> {
             let events = lane.events(&mut book, &media)?;
@@ -764,13 +782,9 @@ pub(super) fn relay(
         let Some(written) = unit.iter().map(&mut write).collect::<Option<Vec<_>>>() else {
             // Nothing refers to what this track added, so take it back.
             book.rewind(mark);
-            if std::mem::take(&mut book.short) {
-                let clips = unit.iter().flat_map(|lane| lane.now);
-                let new = clips.filter(|c| added.contains_key(&c.media));
-                unused.short.extend(new.map(|c| c.media.clone()));
-            }
             continue;
         };
+        out.units.insert(*id);
         for (lane, rows) in unit.iter().zip(written) {
             let table = tree.table(0x1054)?;
             let mut lists = table.nodes().filter(|n| n.kind == 0x1052);
@@ -779,18 +793,18 @@ pub(super) fn relay(
             let head = 4 + named;
             list.refill(head, 0x1050, rows, true)?;
             lane.now.iter().for_each(|c| {
-                unused.all.remove(&c.media);
+                out.unused.remove(&c.media);
             });
         }
     }
+    out.short = book.short;
     if !book.clips.is_empty() {
         tree.table(0x262a)?.refill(0, 0x2629, book.clips, false)?;
     }
     if !book.fades.is_empty() {
         tree.table(0x2630)?.refill(0, 0x262f, book.fades, false)?;
     }
-    unused.short.retain(|media| unused.all.contains(media));
-    Ok(unused)
+    Ok(out)
 }
 
 /// Colors are reported on their own and keep no clip from being written.
