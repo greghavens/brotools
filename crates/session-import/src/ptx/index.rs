@@ -402,24 +402,26 @@ pub(super) fn follow(
         new.push((entry, moves.then_some(numbers), bytes));
     }
     // The entries of all rows of a table are in the order of the rows, whatever
-    // kind they are. The others keep their places.
-    let table_of = |e: &Entry| e.levels[0].kind;
-    for same in new.chunk_by_mut(|a, b| table_of(a.0) == table_of(b.0)) {
-        let slots = (0..same.len()).filter(|&n| same[n].1.is_some());
-        let slots = slots.collect::<Vec<_>>();
-        let key = |n: &usize, new: bool| {
-            let all = same[*n].1.iter().flatten();
-            all.map(|r| if new { r.1 } else { r.0 }).collect::<Vec<_>>()
+    // kind they are and whatever lies between them. The others keep their places.
+    let mut tables = BTreeMap::<u16, Vec<usize>>::new();
+    for (n, (entry, _, _)) in new.iter().enumerate().filter(|(_, e)| e.1.is_some()) {
+        tables.entry(entry.levels[0].kind).or_default().push(n);
+    }
+    for slots in tables.into_values() {
+        let key = |n: &usize, moved: bool| {
+            let all = new[*n].1.iter().flatten();
+            all.map(|r| if moved { r.1 } else { r.0 })
+                .collect::<Vec<_>>()
         };
         if !slots.is_sorted_by_key(|n| key(n, false)) {
             return Err(unknown());
         }
         let mut order = slots.clone();
-        order.sort_by_key(|n| key(n, true));
-        let bytes = order.iter().map(|&n| same[n].2.clone());
+        order.sort_by_cached_key(|n| key(n, true));
+        let bytes = order.iter().map(|&n| new[n].2.clone());
         let bytes = bytes.collect::<Vec<_>>();
         for (slot, bytes) in slots.into_iter().zip(bytes) {
-            same[slot].2 = bytes;
+            new[slot].2 = bytes;
         }
     }
     let all = new.into_iter().flat_map(|e| e.2).collect::<Vec<_>>();
