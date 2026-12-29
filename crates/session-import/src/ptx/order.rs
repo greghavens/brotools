@@ -20,7 +20,10 @@ use super::{
     save::Homes,
 };
 use brotools_engine::{Result, Session};
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// Tag, version, size and kind of a block.
 const AHEAD: usize = 9;
@@ -346,8 +349,8 @@ fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) ->
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
     let instruments = own_rows(mixer, order, Kind::Instrument);
-    if !instruments.is_sorted() && has_inputs(c)? {
-        return Err(unknown());
+    if !instruments.is_sorted() {
+        ports(c)?;
     }
     for (kind, table, row) in [
         (Kind::Audio, 0x1015, 0x1014),
@@ -417,25 +420,45 @@ pub(super) fn marks_and_layouts(c: &Container, count: usize) -> Result<Vec<Liste
         false => Err(unknown()),
     }
 }
+/// An identifier of a MIDI input or output.
+pub(super) type Port = [u8; 16];
+/// What groups have ahead of the row of their VCA master: one with a master, others,
+/// and the one of all tracks. The meaning is unknown.
+const LED: [u8; 10] = [0xfe, 0xff, 0x19, 0x80, 1, 0, 0, 0, 0, 0];
+const OTHER: [u8; 10] = [0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+const EVERY: [u8; 10] = [0xfe, 0xff, 0x10, 0x80, 1, 0, 0, 0, 0, 0];
 /// The tracks of a group by their places, which are in order.
 pub(super) struct Group {
     pub tracks: Vec<usize>,
     /// Where the first of them is, right behind their number.
     pub start: usize,
-    /// It has a VCA master, given by the row of that track.
-    pub master: bool,
+    /// The row of its VCA master.
+    pub master: Option<usize>,
+    /// Where that row is, or what says that there is none.
+    master_at: usize,
+    /// The bytes ahead of that are as they are in real sessions.
+    known: bool,
 }
-/// Whether a VCA master is in the mixer or in charge of a group. Groups name it by
-/// its row, which nothing writes yet, so no track can move or go next to it.
-pub(super) fn has_master(c: &Container, doc: &Document) -> Result<bool> {
+impl Group {
+    /// The place to write the row of the master, with that of the old one.
+    pub fn link(&self) -> Option<(usize, usize)> {
+        self.master.map(|row| (self.master_at, row))
+    }
+}
+/// The groups of a document whose tracks can move or go. Every VCA master in the mixer
+/// is in charge of a group there, and nothing else is. That is how the one real session
+/// with a master has it, and anything else keeps the tracks.
+pub(super) fn linked_groups(c: &Container, doc: &Document) -> Result<Vec<Group>> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
-    // Groups that cannot be read do not hide it.
-    if strips.iter().any(|s| s.kind == Kind::Vca) {
-        return Ok(true);
-    }
     let groups = group_tracks(c, strips.len())?;
-    Ok(groups.iter().any(|g| g.master))
+    let vca = (0..strips.len()).filter(|&n| strips[n].kind == Kind::Vca);
+    let named = groups.iter().filter_map(|g| g.master);
+    let same = vca.collect::<BTreeSet<_>>() == named.collect();
+    match same && groups.iter().all(|g| g.known) {
+        true => Ok(groups),
+        false => Err(unknown()),
+    }
 }
 /// Whether a strip can have the share of a VCA master in its volume. That goes by the
 /// groups. Any strip can if they cannot be read, or if none of them has the master that
@@ -447,21 +470,84 @@ pub(super) fn below_master(raw: &[u8], doc: &Document) -> impl Fn(usize) -> bool
         let strips = &mixer.ok_or_else(unknown)?.strips;
         let groups = group_tracks(&c, strips.len())?;
         let vca = strips.iter().any(|s| s.kind == Kind::Vca);
-        match vca && !groups.iter().any(|g| g.master) {
+        match vca && !groups.iter().any(|g| g.master.is_some()) {
             true => Err(unknown()),
             false => Ok(groups),
         }
     };
     let groups = read().ok();
     move |strip| match &groups {
-        Some(all) => all.iter().any(|g| g.master && g.tracks.contains(&strip)),
+        Some(all) => all
+            .iter()
+            .any(|g| g.master.is_some() && g.tracks.contains(&strip)),
         None => true,
     }
 }
-/// Whether instruments are linked to MIDI inputs. Their strips say which row of this
-/// list is theirs, in any order, and nothing writes that yet. So they stay in place.
-pub(super) fn has_inputs(c: &Container) -> Result<bool> {
-    Ok(c.top(0x2004)?.is_some_and(|list| !list.children.is_empty()))
+/// The number and identifier of a port. Those of hardware have neither, but something
+/// else that no strip has.
+fn read_port(c: &Container, port: &Block) -> Result<Option<(u32, Port)>> {
+    let mut block = port;
+    for kind in [0x2086, 0x208c] {
+        block = match block.children.as_slice() {
+            [one] if one.kind == kind => one,
+            _ => return Err(unknown()),
+        };
+    }
+    let [last] = block.children.as_slice() else {
+        return Err(unknown());
+    };
+    let mut r = c.read(last);
+    match (last.kind, last.body.len()) {
+        (0x2097, 29) => {
+            r.skip(1)?;
+            let number = r.u32()?;
+            r.skip(8)?;
+            Ok(Some((number, r.take(size_of::<Port>())?.try_into()?)))
+        }
+        (0x208e, 8) => Ok(None),
+        _ => Err(unknown()),
+    }
+}
+/// The identifiers in the lists of MIDI inputs and outputs. In five real sessions
+/// almost all are in one strip too, which is that of the plug-in, and the rows are in
+/// the order of their own numbers. So the lists do not follow the tracks, and stay as
+/// they are when those move.
+pub(super) fn ports(c: &Container) -> Result<BTreeSet<Port>> {
+    let mut out = BTreeSet::new();
+    // Two others are ahead of the rows of outputs.
+    for (table, ahead) in [(0x2004, &[][..]), (0x2023, &[0x2434, 0x2435])] {
+        let Some(list) = c.top(table)? else {
+            continue;
+        };
+        let (first, rows) = list
+            .children
+            .split_at_checked(ahead.len())
+            .ok_or_else(unknown)?;
+        if !first.iter().map(|b| b.kind).eq(ahead.iter().copied()) {
+            return Err(unknown());
+        }
+        let mut all = Vec::new();
+        for row in rows {
+            // Rows without a port have eight zeros.
+            let odd = row.children.is_empty() && c.read(row).rest() != [0; 8];
+            if row.kind != 0x2005 || odd || row.children.iter().any(|b| b.kind != 0x2006) {
+                return Err(unknown());
+            }
+            for port in &row.children {
+                all.extend(read_port(c, port)?);
+            }
+        }
+        if !all.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(unknown());
+        }
+        out.extend(all.into_iter().map(|p| p.1));
+    }
+    Ok(out)
+}
+/// Whether a strip has one of these identifiers anywhere.
+pub(super) fn has_port(c: &Container, strip: &Block, ports: &BTreeSet<Port>) -> bool {
+    let bytes = &c.data()[strip.body.clone()];
+    !ports.is_empty() && bytes.windows(size_of::<Port>()).any(|w| ports.contains(w))
 }
 /// The groups are there twice, each time behind their number, and two zeros follow.
 pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
@@ -504,8 +590,13 @@ pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
             return Err(unknown());
         }
         // Behind the tracks are ten bytes, the row of the master or none, and a block.
-        r.skip(10)?;
-        let master = r.u16()? != u16::MAX;
+        let ahead = r.take(10)?;
+        let master_at = group.body.end - r.rest().len();
+        let master = Some(r.u16()?).filter(|n| *n != u16::MAX).map(usize::from);
+        let known = match master {
+            Some(_) => ahead == LED,
+            None => ahead == OTHER || ahead == EVERY,
+        };
         let last = match group.children.as_slice() {
             [last] if last.kind == 0x258e && last.body.end == group.body.end => last,
             _ => return Err(unknown()),
@@ -518,13 +609,19 @@ pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
             tracks,
             start,
             master,
+            master_at,
+            known,
         });
     }
     Ok(out)
 }
-fn groups(c: &Container, order: &[usize], out: &mut Moves) -> Result<()> {
+fn put_groups(groups: &[Group], order: &[usize], out: &mut Moves) -> Result<()> {
     let new = places(order);
-    for group in group_tracks(c, order.len())? {
+    for group in groups {
+        if let Some((at, row)) = group.link() {
+            let row = u16::try_from(new[row])?.to_le_bytes();
+            out.data[at..at + 2].copy_from_slice(&row);
+        }
         let mut to = group.tracks.iter().map(|&n| new[n]).collect::<Vec<_>>();
         to.sort_unstable();
         for (n, to) in to.into_iter().enumerate() {
@@ -630,9 +727,7 @@ pub(super) fn arrange(
     if rows_stay() {
         return Err(unknown());
     }
-    if has_master(&c, doc)? {
-        return Err(unknown());
-    }
+    let groups = linked_groups(&c, doc)?;
     let numbers = Numbers::read(&c, doc)?;
     let mut out = Moves {
         data: c.data().to_vec(),
@@ -653,7 +748,7 @@ pub(super) fn arrange(
     for (_, rows) in marks_and_layouts(&c, ids.len())? {
         out.shuffle(&rows, &order, false)?;
     }
-    groups(&c, &order, &mut out)?;
+    put_groups(&groups, &order, &mut out)?;
     put_folders(&c, &ids, folders, &order, &mut out)?;
     let tracks = places(&order);
     let audio = places(&own_rows(mixer, &order, Kind::Audio));
