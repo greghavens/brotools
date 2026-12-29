@@ -628,7 +628,9 @@ impl Studio {
         let done = permit(self.editing.allow, &mut next, |doc| {
             self.apply(doc, &mut pool, &command)
         })?;
-        if next == before {
+        // A copy can be the same as what it takes the place of.
+        let same = next == before;
+        if same && !matches!(command, Command::Repeat(_)) {
             self.status = match command {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
@@ -654,7 +656,11 @@ impl Studio {
         let (target, chosen) = (self.paste_target, self.chosen());
         let steady = command.steady(&before, &next);
         self.editing.steady = steady;
-        if let Err(e) = self.refresh(next, self.path.clone(), pool) {
+        let shown = match same {
+            true => Ok(()),
+            false => self.refresh(next, self.path.clone(), pool),
+        };
+        if let Err(e) = shown {
             // Written a moment ago for this step, and nothing refers to it.
             for file in &done.files {
                 let _ = std::fs::remove_file(file);
@@ -692,7 +698,9 @@ impl Studio {
                 self.selection = kept.and_then(|one| follow(&before, doc?, one, steady));
             }
         }
-        self.history.record(before);
+        if !same {
+            self.history.record(before);
+        }
         self.status = done.status;
         Ok(())
     }
