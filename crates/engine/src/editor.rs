@@ -427,7 +427,7 @@ impl Session {
         if let Some(other) = other {
             groups::match_groups(&mut clips, &self.tracks[other].clips);
         }
-        self.tracks[track].clips = clips;
+        self.put_clips(vec![(track, clips)])?;
         Ok(())
     }
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
@@ -666,6 +666,7 @@ impl Track {
     /// Refuse overlaps because removing shared time would cut a second region.
     /// Locked clips and what follows them stay where they are.
     pub fn shuffle_delete(&mut self, index: usize) -> Result<()> {
+        self.thawed()?;
         let clip = self.clips.get(index).ok_or("choose an audio clip")?;
         clip.editable()?;
         let start = clip.start;
