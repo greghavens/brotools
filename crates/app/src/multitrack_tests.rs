@@ -1162,3 +1162,61 @@ fn a_time_lies_within_the_first_day() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_writer_that_failed_once_writes_no_more() -> Result<()> {
+    /// Its seeks fail once told to.
+    struct Stuck<'a>(std::io::Cursor<Vec<u8>>, &'a std::cell::Cell<bool>);
+    impl Write for Stuck<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Seek for Stuck<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            if self.1.get() {
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            self.0.seek(to)
+        }
+    }
+    let (good, bad) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let take = |stuck| WavTake::new(Stuck(Default::default(), stuck), 1, 48000);
+    let mut writers = [Some(take(&bad)?), Some(take(&good)?)];
+    let mut faults = [None, None];
+    flush(&mut writers, &mut faults);
+    assert!(writers.iter().all(Option::is_some) && faults == [None, None]);
+    bad.set(true);
+    flush(&mut writers, &mut faults);
+    // Gone before another sample can land in the header.
+    assert!(writers[0].is_none() && writers[1].is_some());
+    let told = faults[0].take().unwrap();
+    assert!(told.contains("header was not updated"), "{told}");
+    assert_eq!(faults[1], None);
+    Ok(())
+}
+
+#[test]
+fn drift_too_small_to_correct_still_tells_when_capture_began() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let clock = Arc::new(Clock::new(48000, 0, true));
+    let link = Some(clock.clone());
+    let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 48_000, None, link)?;
+    let epoch = Instant::now() + Duration::from_secs(1);
+    for n in 0..400u64 {
+        let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48004.8);
+        capture.push(&[0.25; 480], at, Duration::ZERO);
+        if n >= 100 {
+            clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+        }
+    }
+    let take = takes(take.finish()).remove(0);
+    // The first estimates alone would place it before the timeline.
+    assert!(take.lead > 48_000 && take.original.is_none());
+    assert_eq!((time(&take.path), take.notices.as_str()), (Some(0), ""));
+    Ok(())
+}
