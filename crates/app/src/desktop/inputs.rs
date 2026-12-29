@@ -159,7 +159,11 @@ impl Panel {
                 continue;
             }
             let before = self.names.iter().find(|f| f.name == name);
-            let now = before.and_then(|b| names.iter().find(|f| f.port == b.port));
+            let now = before.and_then(|b| {
+                names
+                    .iter()
+                    .find(|f| (&f.port, f.since) == (&b.port, b.since))
+            });
             match now {
                 Some(found) => _ = ticked.insert(found.name.clone()),
                 None => self.error = format!("{name} was disconnected and is no longer ticked"),
@@ -284,6 +288,8 @@ mod tests {
         Found {
             name: name.into(),
             port: ("Keys".into(), id.into()),
+            since: 1,
+            asked: 1,
         }
     }
     struct Rig {

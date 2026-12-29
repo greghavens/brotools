@@ -92,6 +92,10 @@ impl Gate {
 pub struct Found {
     pub name: String,
     pub port: (String, String),
+    /// The number of the first list of those that had it without a break.
+    pub since: u64,
+    /// The number of this list.
+    pub asked: u64,
 }
 /// The ports of a computer, or of a test.
 pub trait Source: Send + Sync + 'static {

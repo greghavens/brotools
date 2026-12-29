@@ -27,6 +27,8 @@ impl Source for Fake {
         let found = |name: &String| Found {
             name: name.clone(),
             port: (name.clone(), "1".into()),
+            since: 1,
+            asked: 1,
         };
         Ok(self.0.lock().unwrap().here.iter().map(found).collect())
     }

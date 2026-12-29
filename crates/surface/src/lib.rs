@@ -14,6 +14,7 @@ mod driver;
 mod generic;
 mod hui;
 mod identity;
+mod inputs;
 pub mod keys;
 mod mcu;
 mod midi;

@@ -1,7 +1,8 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
 use crate::{
     Names, Pair, Port, Ports,
-    identity::{Called, Identity, Inputs, Port as Listed},
+    identity::{Called, Identity, Port as Listed},
+    inputs::Inputs,
     keys::{Found, Gate as Keys, Line, Source, Watch},
     wire::messages,
 };
@@ -234,9 +235,7 @@ pub struct MidiKeys;
 impl Source for MidiKeys {
     fn names(&self) -> Result<Vec<Found>, String> {
         let list = list(&input()?, MidiInputPort::id);
-        let names = called(|c| c.0.look(list.asked, &list.listed).0);
-        let all = names.into_iter().zip(list.listed);
-        Ok(all.map(|(name, port)| Found { name, port }).collect())
+        Ok(called(|c| c.0.found(list.asked, &list.listed)))
     }
     fn expect(&self, names: &[String], seen: &[Found]) {
         called(|c| c.0.play(names, seen, REUSED));
