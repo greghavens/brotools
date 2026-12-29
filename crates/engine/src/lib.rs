@@ -513,10 +513,13 @@ impl Session {
         })
     }
 
+    fn has_clicks(&self) -> bool {
+        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
+        self.tracks.iter().flat_map(|t| &t.inserts).any(beating)
+    }
     /// What clicks follow, where there are any.
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
-        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
-        match self.tracks.iter().flat_map(|t| &t.inserts).any(beating) {
+        match self.has_clicks() {
             true => score.beats(self, end),
             false => Ok(vec![]),
         }
