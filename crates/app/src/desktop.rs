@@ -2028,7 +2028,7 @@ impl Studio {
         if self.show.bars || none {
             let marks = lines
                 .iter()
-                .map(|(bar, at)| (*at, bar.to_string()))
+                .map(|(bar, at)| (*at, bars.number(*bar).to_string()))
                 .collect::<Vec<_>>();
             ruler("Bars|Beats", plain.0, plain.1, &marks);
         }
