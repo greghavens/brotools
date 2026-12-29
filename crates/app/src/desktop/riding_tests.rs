@@ -606,7 +606,7 @@ fn each_fader_goes_with_its_own_hand() -> Result<()> {
     }
     room.studio.riding.hand = Hand::Window;
     room.step(10);
-    let to = room.studio.cursor;
+    let to = room.studio.playback.as_ref().unwrap().ctrl.cursor();
     room.studio.let_go(|hand, _| hand == Hand::Desk(0, 1));
     release(&mut room);
     room.step(80);
@@ -1169,6 +1169,7 @@ fn a_pause_that_the_stream_never_saw_ends_no_later_ride() -> Result<()> {
     assert!(room.studio.paused);
     room.play()?;
     pull(&mut room, 0, 0.5);
+    room.step(1);
     release(&mut room);
     room.step(4);
     room.studio.run(Action::Stop)?;
@@ -1227,32 +1228,120 @@ fn a_freeze_ends_the_ride_as_it_starts() -> Result<()> {
     near(doc(&room).tracks[0].level_at(from - 300), 0.5);
     Ok(())
 }
+/// How playback has come to the point before its first block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Start {
+    Fresh,
+    Paused,
+    /// The stream has not even noticed the pause.
+    Blink,
+}
+const STARTS: [Start; 3] = [Start::Fresh, Start::Paused, Start::Blink];
+fn begin(room: &mut Room, start: Start) -> Result<u64> {
+    room.play()?;
+    if start != Start::Fresh {
+        room.step(20);
+        room.studio.run(Action::Play)?;
+        if start == Start::Paused {
+            room.step(4);
+        }
+        room.play()?;
+    }
+    Ok(room.studio.playback.as_ref().unwrap().ctrl.cursor())
+}
 #[test]
 fn a_fader_moved_before_anything_plays_writes_nothing() -> Result<()> {
     let ramp = points(&[(0, 0.2, false), (40_000, 1., false)]);
-    // At the start, and after a pause.
-    for paused in [false, true] {
-        for played in [false, true] {
+    for (start, latch) in STARTS.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        for goes_on in [false, true] {
             let mut room = Room::new()?;
             room.studio.doc.as_mut().unwrap().tracks[0].gain_points = ramp.clone();
-            mode(&mut room, 0, TOUCH);
+            mode(&mut room, 0, if latch { LATCH } else { TOUCH });
             let before = doc(&room).clone();
-            room.play()?;
-            if paused {
-                room.step(20);
-                room.studio.run(Action::Play)?;
-                room.step(4);
-                room.play()?;
-            }
+            begin(&mut room, start)?;
             pull(&mut room, 0, 0.5);
-            if played {
-                room.stall(4);
+            release(&mut room);
+            if goes_on {
+                room.step(20);
             }
+            room.studio.run(Action::Stop)?;
+            room.step(1);
+            assert_eq!(doc(&room), &before, "{start:?} {latch} {goes_on}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_fader_held_from_before_the_first_block_is_written_as_held() -> Result<()> {
+    let ramp = points(&[(0, 0.2, false), (47_000, 1., false)]);
+    for start in STARTS {
+        for ridden in [false, true] {
+            let mut room = Room::new()?;
+            if ridden {
+                room.studio.doc.as_mut().unwrap().tracks[0].gain_points = ramp.clone();
+            }
+            mode(&mut room, 0, TOUCH);
+            let before = doc(&room).tracks[0].clone();
+            let from = begin(&mut room, start)?;
+            pull(&mut room, 0, 0.5);
+            // The window sees none of this before the hand is gone.
+            room.stall(8);
+            let to = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+            assert_eq!(to, from + 8 * 256);
             release(&mut room);
             room.studio.run(Action::Stop)?;
             room.step(1);
-            assert_eq!(doc(&room) == &before, !played, "{paused} {played}");
+            let track = &doc(&room).tracks[0];
+            for at in [from + 1, from + 1_000, to - 1] {
+                near(track.level_at(at), 0.5);
+            }
+            // It returns from there, and nothing else has changed.
+            assert!((track.level_at(to + 6_000) - 0.5).abs() > 0.01);
+            for at in [from.saturating_sub(600), 47_500] {
+                if at != from {
+                    near(track.level_at(at), before.level_at(at));
+                }
+            }
         }
+    }
+    Ok(())
+}
+#[test]
+fn a_hand_that_leaves_early_does_not_end_write() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+        points(&[(0, 0.2, false), (40_000, 1., false)]);
+    mode(&mut room, 0, WRITE);
+    room.play()?;
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    assert!(track.is_ridden());
+    for at in [0, 1_000, 5_000] {
+        near(track.level_at(at), 0.5);
+    }
+    Ok(())
+}
+#[test]
+fn a_plain_fader_let_go_before_anything_plays_stays_there() -> Result<()> {
+    for start in STARTS {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, TOUCH);
+        let steps = room.studio.history.done();
+        begin(&mut room, start)?;
+        pull(&mut room, 0, 0.5);
+        near(shown(&room, 0), 0.5);
+        assert_eq!(doc(&room).tracks[0].gain, 1.);
+        release(&mut room);
+        room.step(4);
+        let track = &doc(&room).tracks[0];
+        assert!(track.gain == 0.5 && track.gain_points.is_empty());
+        near(heard(&mut room, 0), 0.5);
+        assert_eq!(room.studio.history.done(), steps + 1);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&room).tracks[0].gain, 1.);
     }
     Ok(())
 }
