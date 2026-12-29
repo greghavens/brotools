@@ -233,12 +233,12 @@ impl Studio {
     }
     /// A hand is on this fader, which moves its group too.
     pub(super) fn touch(&mut self, i: usize) {
-        let Some(doc) = self.doc.as_ref().filter(|d| i < d.tracks.len()) else {
-            return;
-        };
-        if !self.rides() || !self.is_loose(i) {
+        let known = self.doc.as_ref().is_some_and(|d| i < d.tracks.len());
+        if !known || !self.rides() || !self.is_loose(i) {
             return;
         }
+        let at = self.now();
+        let Some(doc) = &self.doc else { return };
         // Until something was played there is nothing to write.
         let fresh = !self.begun();
         let hand = self.riding.hand;
@@ -254,10 +254,10 @@ impl Studio {
                 continue;
             }
             if self.riding.open(n).is_none() {
-                let level = self.riding.own(doc, n, self.cursor);
+                let level = self.riding.own(doc, n, at);
                 self.riding.holds.push(Hold {
                     fresh,
-                    ..new(n, level, self.cursor)
+                    ..new(n, level, at)
                 });
                 began = true;
             }
@@ -304,13 +304,14 @@ impl Studio {
             return Ok(());
         }
         self.touch(i);
+        let at = self.now();
         let Some(doc) = &mut self.doc else {
             return Ok(());
         };
         // The group moves from where its faders are now.
         let mut moved = doc.clone();
         for (n, track) in moved.tracks.iter_mut().enumerate() {
-            track.stand(self.riding.own(doc, n, self.cursor));
+            track.stand(self.riding.own(doc, n, at));
         }
         moved.turn(i, Knob::Volume, goal, false)?;
         let mut kept = None;
@@ -319,9 +320,9 @@ impl Studio {
             let mut open = self.riding.holds.iter_mut().filter(|h| h.open);
             if let Some(hold) = open.find(|h| h.track == n) {
                 hold.level = level;
-                hold.note(self.cursor);
+                hold.note(at);
             } else if doc.tracks[n].is_ridden() {
-                kept = kept.or((level != doc.tracks[n].level_at(self.cursor)).then_some(n));
+                kept = kept.or((level != doc.tracks[n].level_at(at)).then_some(n));
                 continue;
             } else {
                 doc.tracks[n].set_level(level);
@@ -355,6 +356,12 @@ impl Studio {
             self.mix();
         }
     }
+    /// Where a hand moves a fader. The window may not have seen the stream go on,
+    /// or begin elsewhere.
+    fn now(&mut self) -> u64 {
+        self.advance();
+        self.riding.place.map_or(self.cursor, |p| p.0)
+    }
     /// Whether anything was played since the transport last began.
     fn begun(&self) -> bool {
         let now = self.ridden().and_then(|p| p.ctrl.moment());
@@ -368,6 +375,16 @@ impl Studio {
         let now = self.ridden().and_then(|p| p.ctrl.moment());
         self.riding.place = now.map(|m| (m.at, m.turns));
         self.riding.resumed = self.riding.place;
+    }
+    /// Moves that end before anything was played are part of the edit that ends
+    /// with them.
+    pub(super) fn settle_early(&mut self) {
+        if self.riding.holds.iter().any(|h| h.fresh) && !self.begun() {
+            let doc = self.doc.as_ref();
+            let writes = |t: &Track| t.props.automation.mode == AutomationMode::Write;
+            let own = doc.map_or(vec![], |d| d.tracks.iter().map(writes).collect());
+            self.drop_fresh(|h| !own[h.track]);
+        }
     }
     /// The pass never began for these. A fader without automation stays where
     /// it was put all the same.
@@ -384,8 +401,10 @@ impl Studio {
         if gone.is_empty() {
             return;
         }
-        let own = !self.history.is_open();
-        self.history.open(|| doc.clone());
+        let own = self.mix_before.is_none() && !self.history.is_open();
+        if own {
+            self.history.open(|| doc.clone());
+        }
         for hold in gone {
             doc.tracks[hold.track].set_level(hold.level);
         }
