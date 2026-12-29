@@ -822,6 +822,10 @@ impl TrackTake {
             })
             .collect()
     }
+    /// Frames of the take itself in a file of `total` frames.
+    fn held(&self, total: u64) -> u64 {
+        self.placements(total).iter().map(|p| p.frames).sum()
+    }
     /// A session holding only this take, its clips in place and media bound.
     pub fn session(&self, project: &Path) -> Result<Session> {
         let mut doc = Session::stems(project, std::slice::from_ref(&self.path))?;
@@ -1390,10 +1394,13 @@ impl Multitrack {
                     Some(self.shared.why())
                 } else if take.span == u64::MAX {
                     None
-                } else if short {
+                } else if short && self.reached_out() {
                     // It ended itself, but must hold all that was heard.
-                    self.reached_out()
-                        .then_some("the timing of the devices changed near its end")
+                    Some("the timing of the devices changed near its end")
+                } else if short {
+                    // Nobody waits forever for the last of the input. Without
+                    // a clock it is simply over.
+                    clock.map(|_| "the last of the input never came in")
                 } else {
                     let given = clock.is_none_or(|c| c.given(take.span));
                     (!given).then_some("playback stopped before its end")
@@ -1409,9 +1416,8 @@ impl Multitrack {
                 if let Some(warp) = &mut take.warp {
                     warp.origin += before as f64 * warp.step;
                 }
-                let held = i128::from(total) - i128::from(take.lead);
-                take.kept = held.clamp(0, take.span.into()) as u64;
-                if take.placements(total).is_empty() {
+                take.kept = take.held(total);
+                if take.kept == 0 {
                     let told = "recording ended before playback was heard".into();
                     let told = because(told, take.cause);
                     return Err(format!("{told}. Audio kept at {kept}"));
