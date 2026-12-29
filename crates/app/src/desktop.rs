@@ -338,6 +338,22 @@ fn clip_members(session: &Session, index: usize, clip: usize) -> Result<Vec<usiz
     Ok(vec![index, other])
 }
 
+/// The outline of a clip as a drag would leave it, with its ramps.
+fn ghost(p: &egui::Painter, row: Rect, clip: &brotools_engine::Clip, x: impl Fn(u64) -> f32) {
+    let end = clip.start + clip.frames;
+    let shape = Rect::from_x_y_ranges(x(clip.start)..=x(end), row.y_range()).shrink2(vec2(0., 1.));
+    let line = Stroke::new(2_f32, C::WHITE);
+    p.rect_stroke(shape, 4., line, egui::StrokeKind::Inside);
+    if let Some(f) = clip.fades {
+        let top = |at| pos2(x(at), shape.top());
+        if f.fade_in > 0 && f.first == clip.offset {
+            p.line_segment([shape.left_bottom(), top(clip.start + f.fade_in)], line);
+        }
+        if f.fade_out > 0 && f.end == clip.offset + clip.frames {
+            p.line_segment([top(end - f.fade_out), shape.right_bottom()], line);
+        }
+    }
+}
 fn paired_edit(
     original: &brotools_engine::Clip,
     edit: &brotools_engine::Clip,
@@ -394,6 +410,8 @@ enum Action {
     Paste,
     Duplicate,
     Move(usize, usize, u64),
+    /// Drag an end or a fade of a clip to a new place.
+    Edge(usize, usize, tools::Zone, u64),
     Seek(u64),
     /// Undo or redo until this many operations are done.
     Recall(usize),
@@ -931,6 +949,23 @@ impl Studio {
             Action::Split => self.command(edits::Command::Split)?,
             Action::Delete => self.command(edits::Command::Delete)?,
             Action::ToggleClipMute => self.command(edits::Command::Mute)?,
+            Action::Edge(track, clip, zone, to) => {
+                let before = self.doc.clone().ok_or("open a session")?;
+                let mut next = before.clone();
+                let files = (&self.pool, self.path.as_path());
+                for ((t, c), new) in edits::edges(&before, files, (track, clip), zone, to)? {
+                    let old = &mut next.tracks[t].clips[c];
+                    edits::may_change(old, &new, self.allowed())?;
+                    *old = new;
+                }
+                if next == before {
+                    return Ok(());
+                }
+                self.editing.steady = true;
+                self.refresh(next, self.path.clone(), self.pool.clone())?;
+                self.history.record(before);
+                self.status = "Timeline edited · Source audio unchanged".into();
+            }
             Action::Move(track, clip, to) => {
                 self.command(edits::Command::Move(track, clip, to))?;
             }
@@ -1773,6 +1808,7 @@ impl Studio {
         };
         let folders = board::Folders::new(doc);
         let mut rows = Vec::new();
+        let mut ghosts = Vec::new();
         let mut under = None;
         let mut asked = None;
         let buses = doc
@@ -2089,14 +2125,12 @@ impl Studio {
                             let to = from.saturating_add_signed(lead.saturating_add(moved));
                             let to = snap(to).saturating_add_signed(-lead);
                             p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
-                            if let Some(c) = track.clips.get(clip) {
-                                let ghost = place(c).translate(vec2(x(to) - x(from), 0.));
-                                p.rect_stroke(
-                                    ghost,
-                                    4.,
-                                    Stroke::new(1.5_f32, C::WHITE),
-                                    egui::StrokeKind::Inside,
-                                );
+                            // All that is selected with it goes along.
+                            for &(t, c) in &chosen_clips {
+                                let mut ghost = doc.tracks[t].clips[c].clone();
+                                let by = to as i64 - from as i64;
+                                ghost.start = ghost.start.saturating_add_signed(by);
+                                ghosts.push((t, ghost));
                             }
                             if touch.drag_stopped() {
                                 self.drag = None;
@@ -2108,39 +2142,14 @@ impl Studio {
                             clip: j,
                             zone,
                         }) if t == i => {
-                            if let Some(clip) = track.clips.get(j) {
-                                let media = self.pool.length(&self.path, sample_rate, clip);
-                                let to = pointer_frame(at.max(left));
-                                match tools::drag_edge(clip, zone, to, media) {
-                                    Ok(edit) => {
-                                        let shape = place(&edit);
-                                        p.rect_stroke(
-                                            shape,
-                                            4.,
-                                            Stroke::new(2_f32, C::WHITE),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        if let Some(f) = edit.fades {
-                                            let line = Stroke::new(2_f32, C::WHITE);
-                                            let end = edit.start + edit.frames;
-                                            if zone == tools::Zone::FadeIn {
-                                                let top =
-                                                    pos2(x(edit.start + f.fade_in), shape.top());
-                                                p.line_segment([shape.left_bottom(), top], line);
-                                            } else if zone == tools::Zone::FadeOut {
-                                                let top = pos2(x(end - f.fade_out), shape.top());
-                                                p.line_segment([top, shape.right_bottom()], line);
-                                            }
-                                        }
-                                        if touch.drag_stopped() && edit != *clip {
-                                            action = Some(Action::Edit(edit));
-                                        }
-                                    }
-                                    Err(e) if touch.drag_stopped() => {
-                                        self.status = format!("Error · {e}");
-                                    }
-                                    Err(_) => {}
-                                }
+                            let to = pointer_frame(at.max(left));
+                            let files = (&self.pool, self.path.as_path());
+                            // A drop tells what stands in the way.
+                            let made = edits::edges(doc, files, (i, j), zone, to);
+                            let made = made.unwrap_or_default().into_iter();
+                            ghosts.extend(made.map(|((t, _), clip)| (t, clip)));
+                            if touch.drag_stopped() {
+                                action = Some(Action::Edge(i, j, zone, to));
                             }
                             if touch.drag_stopped() {
                                 self.drag = None;
@@ -2203,6 +2212,12 @@ impl Studio {
                         );
                     }
                     p.vline(x(self.cursor), row.y_range(), Stroke::new(1_f32, C::WHITE));
+                }
+                let p = ui.painter().with_clip_rect(r.with_min_x(left));
+                for (t, clip) in &ghosts {
+                    if let Some((_, row)) = rows.iter().find(|row| row.0 == *t) {
+                        ghost(&p, *row, clip, x);
+                    }
                 }
             });
         if matches!(self.drag, Some(tools::Drag::Select)) {
