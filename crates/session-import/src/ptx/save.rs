@@ -314,6 +314,7 @@ fn differences(a: &Track, b: &Track, out: &mut Vec<String>) {
         ("pan automation", a.pan_points == b.pan_points),
         ("clips", same_clips(&a.clips, &b.clips) && a.take == b.take),
         ("notes", a.midi == b.midi),
+        ("frozen audio", a.frozen == b.frozen),
         ("output and sends", a.routing == b.routing),
         ("plug-ins", a.inserts == b.inserts),
         ("folder, groups and state", a.props == b.props),

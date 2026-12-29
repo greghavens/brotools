@@ -201,6 +201,7 @@ impl Session {
     pub(super) fn staged<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let mut next = self.clone();
         let out = edit(&mut next)?;
+        self.check_frozen(&next)?;
         *self = next;
         Ok(out)
     }

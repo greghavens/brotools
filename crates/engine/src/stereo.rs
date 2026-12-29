@@ -125,6 +125,8 @@ impl Session {
                 || !wide
                 || l.routing != r.routing
                 || l.props != r.props
+                || l.frozen.is_some()
+                || r.frozen.is_some()
                 || early.count() > 0
             {
                 return None;
@@ -137,6 +139,7 @@ impl Session {
                 let bus = &self.tracks[b];
                 bus.routing.auxiliary
                     && bus.clips.is_empty()
+                    && bus.frozen.is_none()
                     && uses[bus.name.as_str()] == 2
                     && plain(l)
             });

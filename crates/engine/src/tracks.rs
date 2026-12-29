@@ -191,6 +191,7 @@ impl Session {
             if !self.is_active(i) {
                 track.mute = true;
                 track.clips.clear();
+                track.frozen = None;
                 track.inserts.clear();
                 track.routing.sends.clear();
                 track.routing.output = None;
@@ -259,8 +260,13 @@ impl Session {
                 c.start.checked_add(c.frames).is_none()
                     || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
             };
-            if t.clips.iter().any(stray) {
+            if t.recordings().any(stray) {
                 return Err(format!("invalid clip in {}", t.name).into());
+            }
+            if let Some(frozen) = &t.frozen
+                && (t.is_control() || frozen.inserts > t.inserts.len())
+            {
+                return Err(format!("invalid frozen audio on {}", t.name).into());
             }
             if let Some(f) = t.props.folder
                 && (f.id == 0 || !folders.insert(f.id))
@@ -623,6 +629,7 @@ impl Session {
         let takes = self.tracks.iter().filter_map(|t| t.take.map(|t| t.group));
         let mut take = top(takes.max()).ok_or("take group limit")?;
         let mut folder = self.free_folder()?;
+        let mut stamp = self.free_stamp()?;
         let (mut takes, mut folders) = (BTreeMap::new(), BTreeMap::new());
         let (mut renamed, mut buses) = (BTreeMap::new(), BTreeMap::new());
         let mut out = Vec::new();
@@ -652,7 +659,13 @@ impl Session {
                 }
             }
             if !what.inserts {
+                // The frozen audio has them in it.
                 t.inserts.clear();
+                t.frozen = None;
+            }
+            if let Some(frozen) = &mut t.frozen {
+                frozen.made = stamp;
+                stamp += 1;
             }
             if !what.sends {
                 t.routing.sends.clear();
@@ -742,6 +755,9 @@ impl Session {
                     return Err(format!("{} is not an audio track", track.name).into());
                 }
                 let sides = doc.sides(i);
+                if sides.iter().any(|&s| doc.tracks[s].frozen.is_some()) {
+                    return Err(format!("{} is frozen. Unfreeze it to split it.", track.name).into());
+                }
                 let mut made = if sides.len() == 2 {
                     let mut pair = sides.iter().map(|&s| doc.tracks[s].clone());
                     let mut pair = [pair.next(), pair.next()].map(|t| t.ok_or("side missing"));

@@ -547,6 +547,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
     for playlist in &report.tracks {
         let mut track = Track {
             props: Default::default(),
+            frozen: None,
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
