@@ -444,20 +444,26 @@ impl Studio {
                     let forward = name == "Fast Forward";
                     let held = press.is_pointer_button_down_on();
                     let clicked = press.clicked();
-                    let (down, long, spent) = ui.input(|i| {
+                    let (presses, long, spent) = ui.input(|i| {
                         let since = i.pointer.press_start_time().unwrap_or(i.time);
                         let spent = f64::from(i.stable_dt.min(0.1));
-                        let down = held && i.pointer.primary_pressed();
-                        (down, held && i.time - since > 0.4, spent)
+                        // Every press counts, also several within one frame.
+                        let presses = i.events.iter().filter(|e| {
+                            matches!(e, egui::Event::PointerButton {
+                                pos, button: egui::PointerButton::Primary, pressed: true, ..
+                            } if place.contains(*pos))
+                        });
+                        let presses = match (held || clicked, i.pointer.any_released()) {
+                            (false, _) => 0,
+                            // A key pressed the button.
+                            (true, false) if !held => 1,
+                            _ => presses.count(),
+                        };
+                        (presses, held && i.time - since > 0.4, spent)
                     });
-                    // A step comes with the press. The click that follows adds
-                    // none, unless both came within one frame.
-                    let stepped = press.id.with("stepped");
-                    let before = ui.data(|d| d.get_temp(stepped)).unwrap_or(false);
-                    let fresh = down || clicked && !before;
-                    ui.data_mut(|d| d.insert_temp(stepped, held));
-                    if fresh {
-                        act = Some(Action::Seek(self.nudged(forward)));
+                    if presses > 0 {
+                        let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
+                        act = Some(Action::Seek(to));
                     } else if long {
                         // Ten times the normal speed for as long as it is held.
                         let step = (spent * 10. * f64::from(rate)) as u64;
@@ -584,16 +590,16 @@ impl Studio {
         }
     }
     /// One step of the main time scale away: a bar, or else a second.
-    fn nudged(&self, forward: bool) -> u64 {
+    fn nudged(&self, at: u64, forward: bool) -> u64 {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         if self.units == Units::Bars {
-            return Bars::new(doc, &self.score).turned(self.cursor, forward);
+            return Bars::new(doc, &self.score).turned(at, forward);
         }
         let second = u64::from(doc.sample_rate.max(1));
         match forward {
-            true => self.cursor + second,
-            false => self.cursor.saturating_sub(second),
+            true => at + second,
+            false => at.saturating_sub(second),
         }
     }
 }
