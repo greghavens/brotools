@@ -142,7 +142,126 @@ fn a_clock_that_cannot_tell_gives_nothing() {
     desk.play("A", &[(10, [0x90, 60, 1])]);
     let take = desk.ears.finish().unwrap();
     let all = [pass(0, 0, 100)];
-    assert_eq!(passes(&take, &Listen::default(), &all, |_| None), None);
+    assert!(passes(&take, &Listen::default(), &all, |_| None).is_err());
+}
+
+#[test]
+fn a_key_sounds_until_no_keyboard_holds_it() {
+    let one = [pass(0, 0, 1000)];
+    let (a, b) = ([0x90, 60, 1], [0x90, 60, 2]);
+    let up = [0x80, 60, 0];
+    // Released by the other keyboard ahead of the pass.
+    let mut desk = Desk::new();
+    desk.ears.begin();
+    desk.play("A", &[(-90, a), (500, up)]);
+    desk.play("B", &[(-80, b), (-70, up)]);
+    let rounds = desk.cut(&Listen::default(), &one);
+    assert_eq!(rounds[0].played, struck(&[(-90, a), (500, up)]));
+    // Inside of it, in either order.
+    for (first, second) in [("A", "B"), ("B", "A")] {
+        let mut desk = Desk::new();
+        desk.ears.begin();
+        desk.play("A", &[(10, a)]);
+        desk.play("B", &[(20, b)]);
+        desk.play(first, &[(30, up)]);
+        desk.play(second, &[(40, up)]);
+        let rounds = desk.cut(&Listen::default(), &one);
+        assert_eq!(rounds[0].played, struck(&[(10, a), (20, b), (40, up)]));
+    }
+}
+#[test]
+fn all_keys_up_and_all_controllers_back_are_followed() {
+    let (key, pedal, wheel) = ([0x90, 60, 1], [0xb0, 64, 127], [0xe0, 0, 90]);
+    let (up, off, centre) = ([0x80, 60, 64], [0xb0, 64, 0], [0xe0, 0, 64]);
+    let all = [(-90, key), (-90, pedal), (-90, wheel)];
+    let ends = [(-80, [0xb0, 123, 0]), (-80, [0xb0, 121, 0])];
+    let sounds = |rounds: &[Round]| {
+        let mut doc = session();
+        let out = doc.record_midi(0, rounds, Overdub::Replace).unwrap();
+        (out.notes, doc.tracks[0].midi.clone().unwrap())
+    };
+    // Ahead of the take, and between its start and the first pass.
+    for early in [true, false] {
+        let mut desk = Desk::new();
+        if !early {
+            desk.ears.begin();
+        }
+        desk.play("A", &all);
+        desk.play("A", &ends);
+        if early {
+            desk.ears.begin();
+        }
+        let rounds = desk.cut(&Listen::default(), &[pass(0, 0, 1000)]);
+        assert_eq!(rounds[0].played, struck(&[(-80, off), (-80, centre)]));
+        let (notes, track) = sounds(&rounds);
+        assert_eq!(
+            (notes, track),
+            (0, session().tracks[0].midi.clone().unwrap())
+        );
+    }
+    // In a gap between two passes the pedal of the first has to come up.
+    let mut desk = Desk::new();
+    desk.ears.begin();
+    desk.play(
+        "A",
+        &[(10, pedal), (20, key), (1100, ends[0].1), (1100, ends[1].1)],
+    );
+    let two = [pass(0, 0, 1000), pass(1500, 2000, 3000)];
+    let rounds = desk.cut(&Listen::default(), &two);
+    assert_eq!(rounds[1].played, struck(&[(1600, off)]));
+    assert_eq!(sounds(&rounds).0, 1);
+    // Inside of a pass. The ends of the keys stand for the first message.
+    let mut desk = Desk::new();
+    desk.ears.begin();
+    desk.play(
+        "A",
+        &[(10, pedal), (20, key), (30, ends[0].1), (40, ends[1].1)],
+    );
+    let rounds = desk.cut(&Listen::default(), &[pass(0, 0, 1000)]);
+    let want = [(10, pedal), (20, key), (30, up), (40, off), (40, ends[1].1)];
+    assert_eq!(rounds[0].played, struck(&want));
+    // Another channel and another keyboard are not meant.
+    let mut desk = Desk::new();
+    desk.play("A", &all);
+    desk.play("A", &[(-80, [0xb1, 123, 0]), (-80, [0xb1, 121, 0])]);
+    desk.play("B", &ends);
+    desk.ears.begin();
+    let rounds = desk.cut(&Listen::default(), &[pass(0, 0, 1000)]);
+    assert_eq!(rounds[0].played, struck(&all));
+}
+#[test]
+fn held_keys_keep_their_order_and_pressure() {
+    let mut desk = Desk::new();
+    let press = |key, value| (-90, [0xa0, key, value]);
+    desk.play(
+        "A",
+        &[
+            (-90, [0x90, 67, 1]),
+            (-90, [0x90, 60, 2]),
+            (-90, [0x90, 64, 3]),
+            press(67, 90),
+            press(60, 50),
+            press(64, 70),
+            // Gone with the key, and with a new strike.
+            (-90, [0x80, 64, 0]),
+            (-90, [0x90, 60, 4]),
+            press(62, 80),
+        ],
+    );
+    desk.ears.begin();
+    let rounds = desk.cut(&Listen::default(), &[pass(0, 0, 1000)]);
+    let want = [(-90, [0x90, 67, 1]), press(67, 90), (-90, [0x90, 60, 4])];
+    assert_eq!(rounds[0].played, struck(&want));
+    let mut doc = session();
+    doc.record_midi(0, &rounds, Overdub::Replace).unwrap();
+    let track = doc.tracks[0].midi.as_ref().unwrap();
+    let all = track
+        .events
+        .iter()
+        .filter(|e| e.tick == 0 && e.meta.is_none());
+    let all = all.map(|e| (e.status, e.data[0], e.data[1]));
+    let want = [(0x90, 67, 1), (0xa0, 67, 90), (0x90, 60, 4)];
+    assert_eq!(all.collect::<Vec<_>>(), want);
 }
 
 struct Dice(u64);
@@ -220,7 +339,60 @@ fn passes_say_as_much_as_all_that_was_played() {
             let two = b.record_midi(0, &naive, how).unwrap();
             assert_eq!(one, two, "seed {seed}");
             assert!(a == b, "seed {seed}");
+            let score = Score::compile(&a);
+            assert!(score.is_ok(), "seed {seed}, {how:?}: {:?}", score.err());
         }
-        assert!(Score::compile(&session()).is_ok());
+    }
+}
+#[test]
+fn several_keyboards_sound_as_long_as_one_holds_the_key() {
+    for seed in 1..=2_000u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut desk = Desk::new();
+        let ports = ["A", "B", "C"];
+        let mut all = (0..dice.below(80))
+            .map(|_| {
+                let key = 60 + dice.below(3) as u8;
+                let bytes = match dice.below(9) {
+                    0..=3 => [0x90, key, 1],
+                    4..=7 => [0x80, key, 0],
+                    _ => [0xb0, [120, 123][dice.below(2) as usize], 0],
+                };
+                let at = dice.below(5_000) as i64 - 1_000;
+                (at, dice.below(3) as usize, bytes)
+            })
+            .collect::<Vec<_>>();
+        all.sort_by_key(|x| x.0);
+        let early = dice.below(1 + all.len() as u64) as usize;
+        let early = early.min(all.partition_point(|x| x.0 < 0));
+        for (i, &(at, port, bytes)) in all.iter().enumerate() {
+            if i == early {
+                desk.ears.begin();
+            }
+            desk.play(ports[port], &[(at, bytes)]);
+        }
+        if early == all.len() {
+            desk.ears.begin();
+        }
+        let cuts = [pass(0, 0, 1000), pass(1500, 1500, 4000)];
+        let rounds = desk.cut(&Listen::default(), &cuts);
+        for (cut, round) in cuts.iter().zip(&rounds) {
+            for ms in (cut.range.start as i64 / 48..cut.range.end as i64 / 48).step_by(37) {
+                let mut held = [[false; 3]; 3];
+                for &(_, port, [status, first, _]) in all.iter().take_while(|x| x.0 <= ms) {
+                    match status {
+                        0x90 => held[port][usize::from(first) - 60] = true,
+                        0x80 => held[port][usize::from(first) - 60] = false,
+                        _ => held[port] = [false; 3],
+                    }
+                }
+                let mut sounds = [false; 3];
+                for s in round.played.iter().take_while(|s| s.frame <= ms * 48) {
+                    sounds[usize::from(s.bytes[1]) - 60] = s.bytes[0] == 0x90;
+                }
+                let want = [0, 1, 2].map(|k| held.iter().any(|p| p[k]));
+                assert_eq!(sounds, want, "seed {seed} at {ms}");
+            }
+        }
     }
 }
