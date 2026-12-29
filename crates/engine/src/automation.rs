@@ -229,9 +229,6 @@ pub(super) struct Lanes<'a> {
     gains: Vec<(&'a [GainPoint], Arc<[Knot]>)>,
     pans: Vec<(PanLane<'a>, Arc<[Knot]>)>,
     count: usize,
-    /// What closer pan moves added. These have a limit of their own, past which
-    /// moves stay coarse, so that they never keep a session from playing.
-    finer: usize,
 }
 impl<'a> Lanes<'a> {
     fn spend(&mut self, knots: usize) -> Result<()> {
@@ -269,7 +266,9 @@ impl<'a> Lanes<'a> {
                 None => Some(1),
             };
             let span = span.ok_or("pan automation is out of order")?;
-            let spot = |ahead: u64| {
+            let ahead = next.map_or(vec![0], |to| pieces(p, to, span));
+            self.spend(ahead.len())?;
+            for ahead in ahead {
                 let part = (ahead as f64 / span as f64) as f32;
                 let mix = |a: f32, b: f32| (a + (b - a) * part).clamp(-1., 1.);
                 let to = next.unwrap_or(p);
@@ -278,73 +277,17 @@ impl<'a> Lanes<'a> {
                     right: p.right.zip(to.right).map(|(a, b)| mix(a, b)),
                     center,
                 };
-                pan.spread()
-            };
-            let ahead = match next.filter(|_| !p.step) {
-                Some(to) => {
-                    let coarse = pieces(p, to, span);
-                    self.spend(coarse.len())?;
-                    let room = MAX_KNOTS - self.finer;
-                    match refined(&coarse, span, spot, coarse.len() + room) {
-                        Some(all) => {
-                            self.finer += all.len() - coarse.len();
-                            all
-                        }
-                        None => coarse.into_iter().map(|n| (n, spot(n))).collect(),
-                    }
-                }
-                None => {
-                    self.spend(1)?;
-                    vec![(0, spot(0))]
-                }
-            };
-            knots.extend(ahead.into_iter().map(|(ahead, spot)| Knot {
-                frame: p.frame + ahead,
-                step: p.step,
-                spot,
-            }));
+                knots.push(Knot {
+                    frame: p.frame + ahead,
+                    step: p.step,
+                    spot: pan.spread(),
+                });
+            }
         }
         let knots = Arc::<[Knot]>::from(knots);
         self.pans.push(((points, center), knots.clone()));
         Ok(Lane::new(knots))
     }
-}
-/// How far the middle of a straight piece may be from the pan law.
-const STRAY: f32 = 2e-4;
-/// Halve the pieces that stray from the law, as those do that pass close to
-/// hard left or right. None if that takes more than `most`.
-fn refined(
-    pieces: &[u64],
-    span: u64,
-    spot: impl Fn(u64) -> Spot,
-    most: usize,
-) -> Option<Vec<(u64, Spot)>> {
-    let mut out = Vec::with_capacity(pieces.len());
-    let mut ends = pieces.iter().skip(1).copied().chain([span]);
-    let mut from = (0, spot(0));
-    let mut todo = Vec::new();
-    while let Some(end) = todo.pop().or_else(|| ends.next().map(|e| (e, spot(e)))) {
-        let mut end = end;
-        while end.0 - from.0 > 1 {
-            let middle = from.0 + (end.0 - from.0) / 2;
-            let real = spot(middle);
-            let part = (middle - from.0) as f32 / (end.0 - from.0) as f32;
-            let levels = [&from.1, &end.1, &real].map(|s| s.iter().flatten());
-            let [a, b, law] = levels;
-            let mut all = a.zip(b).zip(law);
-            if all.all(|((a, b), real)| (a + (b - a) * part - real).abs() <= STRAY) {
-                break;
-            }
-            todo.push(end);
-            end = (middle, real);
-        }
-        if out.len() == most {
-            return None;
-        }
-        out.push(from);
-        from = end;
-    }
-    Some(out)
 }
 /// Frames after `from` at which a move to `to` is worked out, starting at zero.
 fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
