@@ -44,10 +44,6 @@ struct Walk {
     own: BTreeSet<Begin>,
     /// The tick it began at, and the frame, which can lie beside it.
     from: (u64, u64),
-    /// The least length of the session without the rests of these steps, and
-    /// those that they gave it. The history can bring any of them back.
-    least: Option<u64>,
-    made: BTreeSet<u64>,
 }
 /// Tick, channel, key and velocity.
 type Begin = (u64, u8, u8, u8);
@@ -434,8 +430,6 @@ impl Studio {
                 cursor: self.cursor,
                 own: BTreeSet::new(),
                 from: (tick, self.cursor),
-                least: doc.minimum_frames,
-                made: BTreeSet::new(),
             });
         }
         Ok(())
@@ -483,7 +477,8 @@ impl Studio {
         Ok(())
     }
     /// Writes or removes notes and makes the session last up to the cursor, so
-    /// that a rest at the end is part of it.
+    /// that a rest at the end is part of it. Only the history makes it shorter
+    /// again, as others may count on its length since.
     fn step_write(&mut self, change: Option<Change>, until: u64) -> Result<()> {
         let walk = self.editing.steps.walk.as_ref().ok_or("no step")?;
         let (track, own) = (walk.at, &walk.own);
@@ -509,16 +504,11 @@ impl Studio {
                 ours.filter_map(find).collect()
             }
         };
-        let now = self.doc.as_ref().and_then(|d| d.minimum_frames);
-        // What earlier steps added goes, unless this one needs it.
-        let own = now.is_some_and(|n| walk.made.contains(&n));
-        let before = if own { walk.least } else { now };
         self.edit_midi(|doc| {
             let written = match edits.is_empty() {
                 true => BTreeSet::new(),
                 false => midi_edit::write(doc, edits)?,
             };
-            doc.minimum_frames = before;
             if doc.end()? < until {
                 doc.minimum_frames = Some(until);
             }
@@ -534,11 +524,8 @@ impl Studio {
             };
             events.iter().filter(same).count() == 1
         });
-        let now = doc.minimum_frames;
         if let Some(walk) = &mut self.editing.steps.walk {
             walk.own.extend(begun);
-            walk.least = before;
-            walk.made.extend(now.filter(|_| now != before));
         }
         Ok(())
     }
