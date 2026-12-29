@@ -676,8 +676,11 @@ fn frozen_tracks_are_refused_before_any_file() {
         let (project, told) = (rig.project(), Progress::default());
         let target = Target {
             tracks: BTreeSet::from([usize::from(!linked)]),
-            ..first(0..1_000)
+            // No cut that would refuse on its own.
+            ..first(0..2_000)
         };
+        let error = AudioSuite::may_render(&rig.doc, &target).unwrap_err();
+        assert!(error.to_string().contains("frozen"), "{linked} {error}");
         let made = unity().render(&rig.doc, &project, &mut rig.pool, &target, &told);
         let error = made.unwrap_err().to_string();
         assert!(error.contains("frozen"), "{linked} {error}");
@@ -747,6 +750,19 @@ fn a_preview_is_as_loud_as_the_print_however_loud_that_is() {
             let heard = job
                 .preview(&rig.doc, &project, pool, &all, at, &told)
                 .unwrap();
+            // The meters show what is heard.
+            let mut player = heard.metered(&project, &mut rig.pool).unwrap();
+            let mut out = vec![[0.; 2]; 1_000];
+            player.play();
+            player.render(&mut out);
+            let peaks: Vec<_> = AudioSuite::outputs(&heard)
+                .map(|n| player.mixer().take_peaks(n)[1])
+                .collect();
+            for side in 0..2 {
+                let shown = peaks.iter().map(|p| p[side]).fold(0., f32::max);
+                let loudest = out.iter().map(|f| f[side].abs()).fold(0., f32::max);
+                assert!((shown - loudest).abs() < 1e-3, "{shown} {loudest}");
+            }
             let heard = rig.play(&heard);
             let sides = if multi { 0..2 } else { 0..1 };
             for n in 0..1_000 {
