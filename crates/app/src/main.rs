@@ -204,6 +204,9 @@ struct Control {
     moment: AtomicU64,
     began: AtomicU64,
     turns: AtomicU64,
+    /// What it goes on from, and whether it has done so.
+    prior: Option<std::sync::Weak<Self>>,
+    begun: AtomicBool,
 }
 /// Where a stream is, and how it got there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -215,8 +218,14 @@ struct Moment {
     turns: u64,
 }
 impl Control {
-    /// None while a seek is on its way.
+    /// None while a seek is on its way. Until it goes on from another one, that
+    /// of the other.
     fn moment(&self) -> Option<Moment> {
+        if let Some(prior) = &self.prior
+            && !self.begun.load(Acquire)
+        {
+            return prior.upgrade()?.moment();
+        }
         // The callback is done within a few instructions.
         (0..1_000)
             .find_map(|_| {
@@ -462,7 +471,7 @@ struct Renderer {
     cue: Option<stage::Cue>,
     /// Frames of a count-off before the player starts.
     wait: u64,
-    /// Where it last began, and the turns of its player by then.
+    /// Where the pass began, and what its player counted then.
     began: (u64, u64),
     clicks: Option<Box<Clicks>>,
 }
@@ -520,10 +529,16 @@ impl Renderer {
     /// Between two blocks, before its first one.
     fn catch_up(&mut self) {
         if let Some(old) = self.follows.clone() {
+            // The pass goes on, unless a seek ends it.
+            let pass = old.moment();
             self.player.go_on(old.reached());
             self.player.play();
             self.begins();
+            if let Some(pass) = pass {
+                self.began = (pass.began, self.began.1.wrapping_sub(pass.turns));
+            }
             self.publish(None);
+            self.ctrl.begun.store(true, Release);
             self.wait = old.waits.load(Relaxed);
             self.ctrl.waits.store(self.wait, Relaxed);
         }
@@ -535,7 +550,7 @@ impl Renderer {
         let now = Moment {
             began: self.began.0,
             at: self.player.position(),
-            turns: self.player.turns() - self.began.1,
+            turns: self.player.turns().wrapping_sub(self.began.1),
         };
         self.ctrl.publish(now, applied);
     }
