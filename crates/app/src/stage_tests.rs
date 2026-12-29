@@ -214,9 +214,9 @@ fn a_change_reaches_playback_and_inputs_with_one_block() -> Result<()> {
 #[test]
 fn a_change_waits_for_the_block_that_reads() {
     let line = Arc::<Line>::default();
-    assert!(!line.enter());
+    assert!(!line.enter(64));
     let own = line.clone();
-    let change = std::thread::spawn(move || Change::new(own, Duration::MAX));
+    let change = std::thread::spawn(move || Change::new(own, |_| Duration::MAX));
     while !line.changing.load(SeqCst) {
         std::thread::yield_now();
     }
@@ -226,12 +226,18 @@ fn a_change_waits_for_the_block_that_reads() {
     line.leave();
     let change = change.join().unwrap();
     // Blocks go on without it, and hold nobody up.
-    assert!(line.enter() && !line.reading.load(SeqCst));
+    assert!(line.enter(64) && !line.reading.load(SeqCst));
     drop(change);
-    assert!(!line.enter());
+    assert!(!line.enter(64));
     // A driver that hangs cannot hang the window.
-    drop(Change::new(line.clone(), Duration::from_millis(1)));
+    drop(Change::new(line.clone(), |_| Duration::from_millis(1)));
     assert!(!line.changing.load(SeqCst));
+    // Short blocks get a moment, and long ones more than they last.
+    assert_eq!(line.patience(48000), Duration::from_millis(100));
+    line.enter(4096);
+    assert_eq!(line.patience(32000), Duration::from_millis(512));
+    line.enter(64);
+    assert_eq!(line.patience(32000), Duration::from_millis(512));
 }
 #[test]
 fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
