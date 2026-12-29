@@ -7,6 +7,7 @@ use super::{
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
     names,
+    recordings::{self, Shelf},
     tree::{Document, Node},
 };
 use brotools_engine::{
@@ -241,6 +242,7 @@ pub(super) fn rewrite(
     (homes, lanes): (&Homes, &[Placed]),
     before: &Session,
     now: &Session,
+    shelf: &Shelf,
 ) -> Result<(Vec<u8>, Vec<Lost>)> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
@@ -251,7 +253,28 @@ pub(super) fn rewrite(
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
-    clips::relay(&mut tree, doc, lanes, clock, before, &tracks)?;
+    let mut new = clips::unknown(lanes, before, &tracks);
+    let mut first = true;
+    loop {
+        let mut trial = tree.clone();
+        let (added, not) = recordings::add(&mut trial, doc, &new, shelf);
+        if std::mem::take(&mut first) {
+            refused.extend(not.into_iter().map(|(name, what)| Lost::file(name, what)));
+        }
+        // The new rows count like those that were there.
+        let longer = match added.is_empty() {
+            true => None,
+            false => Some(document::Document::decode(&trial.write()?)?),
+        };
+        let doc = longer.as_ref().unwrap_or(doc);
+        let unused = clips::relay(&mut trial, doc, lanes, clock, before, &tracks, &added)?;
+        if unused.is_empty() {
+            tree = trial;
+            break;
+        }
+        // Their track could not be written, so they have no place in the list.
+        new.retain(|media, _| !unused.contains(media));
+    }
     markers::write(&mut tree, clock, before, now);
     Ok((tree.write()?, refused))
 }
@@ -355,6 +378,12 @@ impl Lost {
     fn of(track: &Track, what: &'static str) -> Self {
         Self {
             track: Some((track.origin, track.name.clone())),
+            what,
+        }
+    }
+    fn file(name: String, what: &'static str) -> Self {
+        Self {
+            track: Some((None, name)),
             what,
         }
     }
