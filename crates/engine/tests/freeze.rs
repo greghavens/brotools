@@ -1371,3 +1371,46 @@ fn a_frozen_click_holds_the_meter() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_repeated_meter_still_begins_a_bar_for_a_frozen_click() -> Result<()> {
+    use brotools_engine::{Beat, Meter, Place};
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let mut midi = MidiTrack::empty(960, "Keys");
+    let sign = |tick, meta, data: &[u8]| Event {
+        tick,
+        status: 0xff,
+        meta: Some(meta),
+        data: data.into(),
+    };
+    let half = [7, 161, 32];
+    let events = Arc::make_mut(&mut midi.events);
+    events.splice(
+        1..1,
+        [
+            sign(0, 0x51, &half),
+            sign(960, 0x51, &half),
+            sign(960, 0x58, &[4, 2, 24, 8]),
+        ],
+    );
+    events.last_mut().unwrap().tick = 960;
+    keys.midi = Some(midi);
+    b.doc.tracks.push(keys);
+    b.doc.tracks[0].inserts = vec![with("click", &[])];
+    b.freeze(&[(0, None)])?;
+    let place = Place {
+        bar: 1,
+        beat: 2,
+        tick: 0,
+    };
+    let beat = Beat {
+        place,
+        meter: Meter::default(),
+    };
+    let mut next = b.doc.clone();
+    let error = next.identify_beat(24_000..24_000, beat, beat).unwrap_err();
+    assert!(error.to_string().contains("click"), "{error}");
+    Ok(())
+}
