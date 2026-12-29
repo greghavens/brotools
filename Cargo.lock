@@ -457,6 +457,7 @@ dependencies = [
  "hound",
  "regex",
  "rustix 1.1.7",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

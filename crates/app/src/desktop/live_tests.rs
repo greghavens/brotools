@@ -511,6 +511,9 @@ fn the_controls_of_a_running_take_hold_still() -> Result<()> {
     }
     desk.studio.choose_source(1, arm::Choice::Input(None));
     assert_eq!(desk.studio.doc, doc);
+    // A render would have nothing to put its result into.
+    desk.studio.press_render(0, freeze::Press::Toggle);
+    assert!(!desk.studio.rendering() && desk.studio.status.starts_with("Error"));
     desk.studio.run(Action::Stop)?;
     desk.land();
     desk.studio.choose_source(1, arm::Choice::Input(None));

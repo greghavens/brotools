@@ -120,6 +120,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
             .unwrap_or_else(|| format!("MIDI {i}"));
         doc.tracks.push(Track {
             props: Default::default(),
+            frozen: None,
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),

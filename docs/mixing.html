@@ -89,6 +89,15 @@
 <p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and sends.</p>
 <p>Apply to stop playback and commit the graph as one undo step. Control the auxiliary level, pan and automation in its timeline lane.</p>
 <p>Source solo preserves the auxiliary path. Solo is monitor-only. Disconnect a bus before removing it.</p>
+<h2 id="freeze-commit-and-bounce">Freeze, commit and bounce tracks</h2>
+<p>Click the snowflake on a track to <strong>freeze</strong> it. Its clips, notes and plug-ins are rendered into a new file that plays in their place, so the plug-ins take no more processing power. The fader, pan, mute, sends and automation stay live. Click again to bring everything back as it was.</p>
+<ul>
+  <li>Hold <kbd>Alt</kbd> to freeze or unfreeze every track, or <kbd>Alt</kbd>+<kbd>Shift</kbd> for the selected ones.</li>
+  <li>Right-click a plug-in and choose <strong>Freeze Up To This Insert</strong> to keep the ones after it live.</li>
+</ul>
+<p>Unfreeze a track to edit its clips or notes. The tempo stays as it is while any track is frozen.</p>
+<p><strong>Track → Commit</strong> or <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> puts the sound of the selected tracks on new audio tracks. Choose whether volume and pan are rendered too, and what happens to the source tracks.</p>
+<p><strong>Track → Bounce</strong> or <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> writes each selected track to a WAV file of its own.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
 <p>Click <strong>Automate</strong> below a track fader. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
 <figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="692" alt="The automation window with a volume curve drawn over a lead vocal." loading="lazy"></figure>
@@ -113,6 +122,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#plug-ins">Plug-ins</a>
       <a href="#fit-more-strips">Fit more strips</a>
       <a href="#route-a-mix">Route a mix</a>
+      <a href="#freeze-commit-and-bounce">Freeze, commit and bounce</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>
       <a href="#deliver-mixes-and-stems">Deliver mixes and stems</a>
     </nav>

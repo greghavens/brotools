@@ -497,6 +497,10 @@ impl Session {
         let lead = self.tracks.get(track).ok_or("unknown track")?;
         lead.inserts.get(slot).ok_or("no plug-in in this slot")?;
         for i in self.followers(track, what(u8::try_from(slot)?)) {
+            // Frozen audio already has the settings of its plug-ins.
+            if i != track && self.tracks[i].holds_insert(slot) {
+                continue;
+            }
             if let Some(insert) = self.tracks[i].inserts.get_mut(slot) {
                 set(insert);
             }

@@ -717,6 +717,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         mute: _,
         clips: _,
         props: _,
+        frozen: _,
     } = a;
     // The format has no place for them.
     let painted = a.clips.iter().any(|c| c.props.color.is_some());
@@ -738,6 +739,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("pan automation", a.pan_points == b.pan_points),
         ("clips", (&a.clips, a.take) == (&b.clips, b.take)),
         ("notes", a.midi == b.midi),
+        ("frozen audio", a.frozen == b.frozen),
         ("input", a.input == b.input),
         ("output and sends", a.routing == b.routing),
         ("plug-ins", a.inserts == b.inserts),

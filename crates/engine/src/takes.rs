@@ -59,19 +59,22 @@ struct Branches {
     /// Highest lane of each group.
     lanes: BTreeMap<u32, u32>,
     numbers: Numbers,
+    /// For copies of frozen audio.
+    stamp: u64,
 }
 impl Branches {
-    fn new(doc: &Session) -> Self {
+    fn new(doc: &Session) -> Result<Self> {
         let mut lanes = BTreeMap::new();
         for take in doc.tracks.iter().filter_map(|t| t.take) {
             let last = lanes.entry(take.group).or_insert(take.lane);
             *last = take.lane.max(*last);
         }
-        Self {
+        Ok(Self {
             names: doc.tracks.iter().map(|t| t.name.clone()).collect(),
             lanes,
             numbers: Numbers::new(doc),
-        }
+            stamp: doc.free_stamp()?,
+        })
     }
     fn add(
         &mut self,
@@ -117,14 +120,20 @@ impl Branches {
                 self.names.insert(name.clone());
                 let mut props = track.props.clone();
                 props.mark = Default::default();
-                copies.push(Track {
+                let mut copy = Track {
                     name,
                     props,
                     clips: own.clone(),
                     mute: true,
                     take: Some(Take { lane, ..take }),
                     ..track.clone()
-                });
+                };
+                match clips {
+                    // Another recording is not what was frozen.
+                    Some(_) => copy.frozen = None,
+                    None => copy.restamp(&mut self.stamp)?,
+                }
+                copies.push(copy);
             }
         }
         self.numbers
@@ -157,7 +166,7 @@ impl Session {
     pub fn duplicate_take(&mut self, index: usize) -> Result<()> {
         self.staged(|doc| {
             validate(&doc.tracks)?;
-            Branches::new(doc).add(doc, index, None)?;
+            Branches::new(doc)?.add(doc, index, None)?;
             doc.arrange();
             Ok(())
         })
@@ -167,7 +176,7 @@ impl Session {
     pub fn add_takes(&mut self, passes: &[Vec<(usize, Vec<Clip>)>]) -> Result<()> {
         self.staged(|doc| {
             validate(&doc.tracks)?;
-            let mut branches = Branches::new(doc);
+            let mut branches = Branches::new(doc)?;
             for pass in passes {
                 for (track, _) in pass {
                     // One call adds both sides of a pair.
@@ -237,9 +246,7 @@ impl Session {
             replacement.extend(tail);
             edits.push((target, replacement));
         }
-        for (target, clips) in edits {
-            self.tracks[target].clips = clips;
-        }
+        self.put_clips(edits)?;
         Ok(())
     }
 }

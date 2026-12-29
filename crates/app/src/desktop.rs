@@ -13,6 +13,7 @@ mod edit_menus;
 mod edits;
 mod faces;
 mod floats;
+mod freeze;
 mod groups;
 mod hear;
 mod icons;
@@ -44,6 +45,7 @@ mod tools;
 mod tracks;
 mod universe;
 mod usage;
+mod waves;
 mod window;
 use super::*;
 use brotools_engine::{History, MediaPool};
@@ -171,7 +173,6 @@ type Prepared = (
     Option<u32>,
     Option<audio_io::Pick>,
 );
-type WaveTile = Arc<Vec<[f32; 2]>>;
 #[derive(Default)]
 struct Studio {
     scan: Option<preflight::Scan>,
@@ -180,6 +181,7 @@ struct Studio {
     routes: Option<routes::Editor>,
     recovery: recovery::Recovery,
     collection: Option<media::Job>,
+    freezer: freeze::Freezer,
     io: audio_io::Setup,
     setup_open: bool,
     score: brotools_engine::midi::Score,
@@ -209,7 +211,8 @@ struct Studio {
     path: PathBuf,
     history: History,
     pool: MediaPool,
-    peaks: Vec<Vec<Vec<WaveTile>>>,
+    peaks: waves::Sounds,
+    waves: waves::Waves,
     recording: Option<record::Recording>,
     tape: live::Tape,
     playback: Option<Playback>,
@@ -647,7 +650,7 @@ impl Studio {
             return Ok(());
         }
         self.rack.plan = Some(trail);
-        if let Err(err) = self.refresh(doc.clone(), self.path.clone(), self.pool.clone()) {
+        if let Err(err) = self.take_up(doc.clone(), self.path.clone(), self.pool.clone()) {
             self.rack.plan = None;
             self.history.go(&mut doc, from);
             return Err(err);
@@ -663,7 +666,17 @@ impl Studio {
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
     }
-    fn refresh(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+    /// Take over an edited session, unless the edit reached a frozen track.
+    fn refresh(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path)
+            && let Err(e) = old.check_frozen(&doc)
+        {
+            self.editing.steady = Default::default();
+            return Err(e);
+        }
+        self.take_up(doc, path, pool)
+    }
+    fn take_up(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
@@ -688,18 +701,7 @@ impl Studio {
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
-        let mut peaks = Vec::new();
-        for (i, t) in doc.tracks.iter().enumerate() {
-            let own = t.clips.iter().map(|c| {
-                let tiles = pool.peak_tiles(&path, doc.sample_rate, c, 8192);
-                // What does not play may be missing.
-                match doc.is_active(i) {
-                    true => tiles,
-                    false => Ok(tiles.unwrap_or_default()),
-                }
-            });
-            peaks.push(own.collect::<Result<Vec<_>>>()?);
-        }
+        let peaks = waves::load(&doc, &path, &pool)?;
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
         if !same {
@@ -852,15 +854,15 @@ impl Studio {
                     unsaved = !opened.saved && original.is_none();
                     note = opened.note;
                     left_out = opened.left_out;
-                    self.refresh(opened.session, opened.project, MediaPool::default())?;
+                    self.take_up(opened.session, opened.project, MediaPool::default())?;
                 } else if snapshot {
                     let found = protools::recovered(&p, Session::load(&p)?);
                     (original, note) = (found.original, found.note);
-                    self.refresh(found.session, found.project, MediaPool::default())?;
+                    self.take_up(found.session, found.project, MediaPool::default())?;
                 } else {
                     let doc = Session::load(&p)?;
                     original = None;
-                    self.refresh(doc, p.clone(), MediaPool::default())?;
+                    self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.editing = Default::default();
                 self.unsaved = unsaved;
@@ -1392,7 +1394,11 @@ impl Studio {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input() {
-            if self.group_keys(ctx) || self.track_shortcuts(ctx) || self.edit_shortcuts(ctx) {
+            if self.render_keys(ctx)
+                || self.group_keys(ctx)
+                || self.track_shortcuts(ctx)
+                || self.edit_shortcuts(ctx)
+            {
                 return;
             }
             let plain = |key| {
@@ -1747,6 +1753,7 @@ impl Studio {
             egui::Sense::click_and_drag(),
         );
         let left = r.left() + head;
+        let drawing = waves::Sight { start, left, scale };
         let x = |frame: u64| left + ((frame as f64 - start) * scale) as f32;
         let frame = |x: f32| (start + f64::from(x - left) / scale).round().max(0.) as u64;
         let chosen = match self.grid {
@@ -2188,8 +2195,14 @@ impl Studio {
                     Rect::from_min_max(pos2(x1, row.top() + 1.), pos2(x2, row.bottom() - 1.))
                 };
                 // The clip drawn last lies on top.
-                let order = clip_view::order(&track.clips);
+                let frozen = track.frozen.is_some();
+                let shown = track.sounding();
+                let order = clip_view::order(shown);
                 let find = |at: egui::Pos2| {
+                    // What plays is not what could be edited.
+                    if frozen {
+                        return None;
+                    }
                     let clips = order.iter().rev().map(|&j| (j, place(&track.clips[j])));
                     let mut clips = clips.filter(|(_, r)| r.contains(at));
                     clips.next().or_else(|| {
@@ -2263,12 +2276,15 @@ impl Studio {
                         .and_then(find)
                         .map(|h| (i, h.0));
                 }
+                let crossings = match self.waves.overlapped {
+                    true => waves::crossings(shown, &order, drawing.frames(lane)),
+                    false => Default::default(),
+                };
                 for &j in &order {
-                    let clip = &track.clips[j];
+                    let clip = &shown[j];
                     let color = tracks::clip_color(doc, i, j);
-                    let selected = chosen_clips.contains(&(i, j));
+                    let selected = !frozen && chosen_clips.contains(&(i, j));
                     let whole = place(clip);
-                    let (x1, x2) = (whole.left(), whole.right());
                     let rect = whole.intersect(lane);
                     if !rect.is_positive() {
                         continue;
@@ -2285,41 +2301,32 @@ impl Studio {
                         (_, true) => C::from_gray(16),
                         _ => color,
                     };
-                    p.rect_filled(rect, 1., face);
+                    // Over notes the waveform stands on its own.
+                    let bare = frozen && track.midi.is_some();
+                    let ink = match bare {
+                        true => C::from_white_alpha(110),
+                        false => ink,
+                    };
+                    if !bare {
+                        p.rect_filled(rect, 1., face);
+                    }
                     let cp = p.with_clip_rect(rect.shrink(1.));
-                    // Left lies above right.
-                    let sides = &self.peaks[i][j];
-                    let tall = rect.height() / sides.len().max(1) as f32;
-                    for (n, peaks) in sides.iter().enumerate() {
-                        let mid = rect.top() + (n as f32 + 0.5) * tall;
-                        let reach = tall / 2. - 2.;
-                        cp.hline(rect.x_range(), mid, Stroke::new(1_f32, ink));
-                        let bin = |px: f32| {
-                            (((px - x1) / (x2 - x1) * peaks.len() as f32) as usize)
-                                .min(peaks.len() - 1)
-                        };
-                        for px in rect.left() as i32..rect.right().ceil() as i32 {
-                            let a = bin(px as f32);
-                            let b = bin(px as f32 + 1.);
-                            let [lo, hi] = peaks[a..=b]
-                                .iter()
-                                .fold([0f32; 2], |[l, h], v| [l.min(v[0]), h.max(v[1])]);
-                            let source = clip.offset
-                                + frame(px as f32)
-                                    .saturating_sub(clip.start)
-                                    .min(clip.frames - 1);
-                            let gain = clip.gain.abs()
-                                * clip_view::line(&clip.props.line, source)
-                                * clip.fades.map_or(1., |f| f.level(source));
-                            cp.vline(
-                                px as f32,
-                                mid - (hi * gain).min(1.) * reach
-                                    ..=mid - (lo * gain).max(-1.) * reach,
-                                Stroke::new(1_f32, ink),
-                            );
+                    let wave = |j: usize, ink| waves::Wave {
+                        clip: &shown[j],
+                        sides: &self.peaks[i][j],
+                        ink,
+                    };
+                    let own = wave(j, ink);
+                    own.paint(&cp, rect, self.waves, &drawing);
+                    for &k in crossings.get(&j).into_iter().flatten() {
+                        // What lies under this clip shows where they cross.
+                        let both = place(&shown[k]).intersect(rect);
+                        if both.is_positive() {
+                            let p = cp.with_clip_rect(both);
+                            wave(k, ink.gamma_multiply(0.6)).paint(&p, both, self.waves, &drawing);
                         }
                     }
-                    if sides.is_empty() {
+                    if own.sides.is_empty() {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }
@@ -2327,7 +2334,7 @@ impl Studio {
                     let edge = if selected { C::WHITE } else { C::BLACK };
                     p.rect_stroke(rect, 1., Stroke::new(1_f32, edge), egui::StrokeKind::Inside);
                 }
-                clip_view::groups(&p, &track.clips, lane, x);
+                clip_view::groups(&p, shown, lane, x);
                 if let Some(strip) = &self.editing.strip {
                     strip.show(&p, i, lane, x);
                 }
@@ -2381,7 +2388,7 @@ impl Studio {
                 }
                 // Draw both sides above overlapping waveforms, including
                 // source-anchored ramps inherited by a later split.
-                for clip in &track.clips {
+                for clip in shown {
                     if let Some(fades) = clip.fades {
                         let end = clip.offset + clip.frames;
                         let mut previous = None;
@@ -2763,6 +2770,8 @@ impl eframe::App for Studio {
             self.peripherals(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if self.freezer.busy() {
+            self.freezer_window(ctx);
         } else if self.board.dialog.is_some() {
             self.track_dialog(ctx);
         } else if self.editing.dialog.is_some() {
@@ -2921,6 +2930,7 @@ impl Studio {
             || self.preflight.is_some()
             || self.surfaces.is_open()
             || self.dialog.is_some()
+            || self.freezer.busy()
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
@@ -2953,6 +2963,9 @@ impl Studio {
             // It can have begun in this very frame.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Export still writing · close when it completes".into();
+        } else if self.rendering() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "Render still running · cancel it or wait".into();
         } else if let Some(live) = &mut self.tape.live {
             // The window stays until the take is safe, and then asks as usual.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

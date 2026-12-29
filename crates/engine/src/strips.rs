@@ -33,7 +33,9 @@ impl Session {
         let mut reached = heard.clone();
         let mut next = heard.iter().copied().collect::<Vec<_>>();
         while let Some(i) = next.pop() {
-            let Some(routing) = all.tracks.get(i).map(|t| &t.routing) else {
+            // Nothing gets into what is frozen, so nothing goes on from there.
+            let open = all.tracks.get(i).filter(|t| t.frozen.is_none());
+            let Some(routing) = open.map(|t| &t.routing) else {
                 continue;
             };
             let names = routing.sends.iter().map(|s| &s.bus);
@@ -51,7 +53,8 @@ impl Session {
                 inserts: track.inserts.clone(),
                 ..Track::auxiliary(track.name.clone())
             };
-            if !reached.contains(&i) {
+            strip.routing.frozen = track.frozen.is_some();
+            if !reached.contains(&i) || strip.routing.frozen {
                 strip.inserts.clear();
                 (strip.routing.output, strip.routing.sends) = (None, vec![]);
             }

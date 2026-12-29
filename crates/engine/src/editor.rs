@@ -138,6 +138,7 @@ struct Cached {
     /// The file has two channels of its own.
     wide: bool,
     audio: Arc<Vec<Frame>>,
+    summary: std::sync::OnceLock<Arc<sound::Summary>>,
 }
 #[derive(Default, Clone)]
 pub struct MediaPool {
@@ -218,6 +219,7 @@ impl MediaPool {
                     stamp,
                     wide,
                     audio: Arc::new(data),
+                    summary: Default::default(),
                 })
                 .audio
                 .clone())
@@ -237,6 +239,26 @@ impl MediaPool {
             return Err(format!("media changed since opening: {}", path.display()).into());
         }
         Ok(())
+    }
+    /// What to draw for every side of the clip, so a mono clip has one and
+    /// stereo two.
+    pub fn sounds(&self, path: &Path, hz: u32, clip: &Clip) -> Result<Vec<Sound>> {
+        let entry = |media: &Path| -> Result<&Cached> {
+            let key = (parent(path).join(media).canonicalize()?, hz);
+            Ok(self.files.get(&key).ok_or("unprepared media")?)
+        };
+        let of = |from: &Cached, side| {
+            let summary = || Arc::new(sound::Summary::new(&from.audio));
+            Sound::new(&from.audio, from.summary.get_or_init(summary), clip, side)
+        };
+        let left = entry(&clip.media)?;
+        match &clip.right {
+            Some(right) => Ok(vec![of(left, Some(0))?, of(entry(&right.media)?, Some(1))?]),
+            None if left.wide && clip.props.channel.is_none() => {
+                Ok(vec![of(left, Some(0))?, of(left, Some(1))?])
+            }
+            None => Ok(vec![of(left, clip.props.channel.map(usize::from))?]),
+        }
     }
     /// The visible document owns the tiles. Weak references allow every
     /// unchanged interval to be reused without retaining old waveform data.
@@ -438,7 +460,7 @@ impl Session {
         if let Some(other) = other {
             groups::match_groups(&mut clips, &self.tracks[other].clips);
         }
-        self.tracks[track].clips = clips;
+        self.put_clips(vec![(track, clips)])?;
         Ok(())
     }
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
@@ -497,6 +519,34 @@ impl Session {
         }
         replace_file(path, &bytes, &serde_json::to_vec_pretty(self)?, ".json")
     }
+}
+
+/// The same path for the same file, there or not, even if its folders are gone.
+/// A link at its very end is kept as it is.
+pub(super) fn whole(path: &Path) -> PathBuf {
+    let path = &std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut base = parent(path);
+    let real = loop {
+        if let Ok(real) = base.canonicalize() {
+            break real;
+        }
+        match base.parent() {
+            Some(up) => base = up,
+            None => break base.to_owned(),
+        }
+    };
+    let rest = path.strip_prefix(base).unwrap_or(path);
+    let mut out = real;
+    for part in rest.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// Held while a file is replaced. Every window of this computer that saves to
@@ -666,16 +716,8 @@ impl History {
     /// Files the document or an undo step still refers to, present or not.
     pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
         let paths = self.media(current).map(|f| f.0).collect::<HashSet<_>>();
-        let whole = |path: &Path| {
-            let source = parent(project).join(path);
-            Some(
-                parent(&source)
-                    .canonicalize()
-                    .ok()?
-                    .join(source.file_name()?),
-            )
-        };
-        paths.into_iter().filter_map(whole).collect()
+        let paths = paths.into_iter().map(|p| parent(project).join(p));
+        paths.map(|p| whole(&p)).collect()
     }
 
     /// A missing take may still be required by the document or an undo step.
@@ -778,6 +820,7 @@ impl Track {
     /// Refuse overlaps because removing shared time would cut a second region.
     /// Locked clips and what follows them stay where they are.
     pub fn shuffle_delete(&mut self, index: usize) -> Result<()> {
+        self.thawed()?;
         let clip = self.clips.get(index).ok_or("choose an audio clip")?;
         clip.editable()?;
         let start = clip.start;
@@ -812,6 +855,20 @@ impl Track {
 #[cfg(test)]
 mod replacing {
     use super::*;
+
+    #[test]
+    fn a_relative_path_is_the_same_file_even_if_it_is_missing() {
+        let here = std::env::current_dir().unwrap();
+        let full = here.canonicalize().unwrap().join("No Folder/Sub/Mix.wav");
+        for path in [
+            "No Folder/Sub/Mix.wav",
+            "./No Folder/./Sub/Mix.wav",
+            "No Folder/Other/../Sub/Mix.wav",
+        ] {
+            assert_eq!(whole(Path::new(path)), full);
+            assert_eq!(whole(&here.join(path)), full);
+        }
+    }
 
     fn files(dir: &Path) -> Vec<Vec<u8>> {
         let all = std::fs::read_dir(dir).unwrap();

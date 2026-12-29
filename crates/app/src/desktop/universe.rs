@@ -171,15 +171,15 @@ impl Studio {
                 (x(c.start), x(to), ink)
             };
             let track = &doc.tracks[i];
-            let clips = clip_view::order(&track.clips).into_iter();
-            let clips = clips.map(|j| span(&track.clips[j], tracks::clip_color(doc, i, j)));
+            let clips = clip_view::order(track.sounding()).into_iter();
+            let clips = clips.map(|j| span(&track.sounding()[j], tracks::clip_color(doc, i, j)));
             // A folder shows what is in it, as its lane does.
             let inside = match track.props.folder {
                 Some(_) => board::inside(doc, i),
                 None => Vec::new(),
             };
             let inside = inside.into_iter().flat_map(|i| {
-                let clips = doc.tracks[i].clips.iter();
+                let clips = doc.tracks[i].sounding().iter();
                 clips.map(move |c| span(c, tracks::color(doc, i)))
             });
             let notes = self.score.notes.get(i).into_iter().flatten();

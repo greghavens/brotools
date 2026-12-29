@@ -290,9 +290,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     }
     if high >= 90. && kind != Kind::Folder {
         let place = at(58., 17., 17., 13.);
-        let ink = LABEL.gamma_multiply(0.45);
-        key(ui, place, Key::new("Freeze", "").enabled(false));
-        icons::mark(ui, place, "freeze", ink);
+        ask = freeze::button(ui, place, look.doc, look.track).or(ask);
         ask = automated(ui, at(58., 63., 17., 59.), track).or(ask);
         let place = at(76., 17., 17., 13.);
         let art = match track.midi {
@@ -489,8 +487,14 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
         });
         return ask;
     };
-    let lit = !now.bypass && spec(&now.plugin).is_some();
     let title = Insert::title(now).to_string();
+    if track.holds_insert(n) {
+        let press = field(ui, place, &id, "", false);
+        freeze::held(ui, place, &title);
+        let press = press.on_hover_text(format!("{title}\nFrozen"));
+        return freeze::insert_menu(&press, track, n);
+    }
+    let lit = !now.bypass && spec(&now.plugin).is_some();
     // All of ours begin alike, which would fill a narrow slot.
     let short = match place.width() < 50. {
         true => title.strip_prefix("Bro ").unwrap_or(&title),
@@ -511,7 +515,7 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
             Ask::Rack(n)
         });
     }
-    ask
+    freeze::insert_menu(&press, track, n).or(ask)
 }
 pub(super) fn send(
     ui: &mut egui::Ui,
@@ -931,7 +935,7 @@ pub(super) fn row(ui: &mut egui::Ui, n: impl std::hash::Hash, on: bool) -> (Rect
 }
 /// A clip's own colour, or that of its track.
 pub(super) fn clip_color(doc: &Session, i: usize, j: usize) -> C {
-    let clip = doc.tracks.get(i).and_then(|t| t.clips.get(j));
+    let clip = doc.tracks.get(i).and_then(|t| t.sounding().get(j));
     let own = clip.and_then(|c| c.props.color);
     own.map_or_else(|| color(doc, i), palette::paint)
 }
