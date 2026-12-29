@@ -295,7 +295,7 @@ impl Session {
         let parts = ruler.tick.unsigned_abs();
         self.moves_to(clips, |at, ahead| {
             // A line that leaves room for what is ahead of a sync point.
-            let first = clock.place(ahead, parts)?;
+            let first = clock.first_at(ahead, parts)?;
             let Some(line) = ruler.aim(clock.place(at, parts)?, first, to) else {
                 return Ok(at);
             };
