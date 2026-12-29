@@ -46,6 +46,7 @@ fn clip(media: &str, start: u64, offset: u64, frames: u64) -> Clip {
         frames,
         gain: 1.,
         fades: None,
+        props: Default::default(),
     }
 }
 struct Rig {
@@ -313,6 +314,21 @@ fn stereo_stays_stereo_and_pairs_stay_pairs() {
         near(&read[1].1, (0..1_000).map(left));
         near(&read[2].1, (0..1_000).map(right));
     }
+}
+#[test]
+fn what_needs_notes_beats_or_a_sound_file_is_refused() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 2_000)]]);
+    let before = rig.names();
+    let mut refused = 0;
+    for s in brotools_engine::plugins::CATALOG {
+        if !brotools_engine::audiosuite::suits(s) {
+            let error = rig.render(&AudioSuite::new(s.id), 0..2_000).unwrap_err();
+            assert!(error.to_string().contains("AudioSuite"), "{}", s.id);
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+    assert_eq!(rig.names(), before);
 }
 #[test]
 fn latency_is_taken_out() {
