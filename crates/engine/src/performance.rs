@@ -293,7 +293,12 @@ impl Session {
                     let note = sheet.events.get(on).filter(|(e, _)| e.on());
                     all.insert(note.and_then(|x| x.1).ok_or(UNMATCHED)?);
                 }
+                let old = all.iter().map(|&n| (n, sheet.notes[n].clone()));
+                let old = old.collect::<Vec<_>>();
                 change(&names[track], ppq, sheet, &all)?;
+                for (n, old) in &old {
+                    sheet.notes[*n].remember(old);
+                }
                 sheet.renew(&all);
                 let events = sheet.events.iter().enumerate();
                 let ons =
