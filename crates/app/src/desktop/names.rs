@@ -228,22 +228,9 @@ impl Studio {
             Ok(chosen.iter().map(|&i| places[i]).collect())
         })
     }
-    /// While the Groups List has the keyboard, letters switch groups and
-    /// nothing else. Returns whether a key was used up.
+    /// Letters switch groups and do nothing else. Returns whether a key was
+    /// used up.
     pub(super) fn group_keys(&mut self, ctx: &egui::Context) -> bool {
-        let ask = Modifiers::COMMAND | Modifiers::ALT;
-        let focus = |i: &egui::InputState, key| {
-            window::struck(i, key).is_some_and(|m| m.matches_exact(ask))
-        };
-        for (key, on) in [(Key::Num1, false), (Key::Num3, true)] {
-            if ctx.input(|i| focus(i, key)) {
-                self.board.keys = on;
-                return true;
-            }
-        }
-        if !self.board.keys {
-            return false;
-        }
         let letters = ctx.input(|i| {
             let typed = i.events.iter().filter_map(|e| match e {
                 egui::Event::Key {
