@@ -16,6 +16,10 @@ pub fn open(path: &Path) -> Result<Reader> {
 /// Its unknown-chunk skip does not consume the padding byte after odd lengths.
 /// Only the header is synthesized. Audio is streamed unchanged.
 pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
+    if aiff(&mut f)? {
+        let audio = super::aiff::stream(f)?;
+        return Ok(hound::WavReader::new(BufReader::new(audio))?);
+    }
     let mut chunks = Chunks::new(&mut f)?;
     let mut fmt = None;
     while let Some((tag, len)) = chunks.next(&mut f)? {
@@ -59,6 +63,15 @@ pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
         }
     }
     Err("missing WAV data".into())
+}
+
+/// Whether this is an AIFF. Anything too short for either is left to the WAV
+/// reader to refuse.
+fn aiff(file: &mut (impl Read + Seek)) -> Result<bool> {
+    let mut head = Vec::new();
+    file.take(12).read_to_end(&mut head)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(head.try_into().is_ok_and(|h| super::aiff::begins(&h)))
 }
 
 struct Chunks {
@@ -162,9 +175,12 @@ pub struct Broadcast {
     /// SMPTE 330M material number. All zero if there is none.
     pub umid: [u8; 64],
 }
-/// None for a WAV file without this chunk.
+/// None for a WAV without this chunk, and for an AIFF.
 pub fn broadcast(path: &Path) -> Result<Option<Broadcast>> {
     let mut file = File::open(path)?;
+    if aiff(&mut file)? {
+        return Ok(None);
+    }
     let mut chunks = Chunks::new(&mut file)?;
     let mut found = None;
     while let Some((tag, len)) = chunks.next(&mut file)? {
@@ -430,7 +446,7 @@ impl WavBatch {
                         });
                         row.frames = Some(frames);
                         if !(1..=2).contains(&spec.channels) {
-                            row.audio_error = Some("expected mono or stereo WAV".into());
+                            row.audio_error = Some("expected mono or stereo audio".into());
                         } else if frames == 0 || spec.sample_rate == 0 {
                             row.audio_error = Some("empty audio or zero sample rate".into());
                         }
