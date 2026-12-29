@@ -101,6 +101,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
     }
     let mut doc = Session {
         grouping: Default::default(),
+        timecode: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
