@@ -257,7 +257,8 @@ pub(super) fn rewrite(
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
-    let mut new = clips::unknown(lanes, before, &tracks);
+    let mut able = clips::unknown(lanes, before, &tracks);
+    let mut new = able.clone();
     let mut files;
     loop {
         let mut trial = tree.clone();
@@ -279,15 +280,18 @@ pub(super) fn rewrite(
             break;
         }
         // A recording has no place in the list if its track cannot be written.
+        // Those that made room for it get another chance then.
+        if unused.iter().any(|media| !short.contains(media)) {
+            able.retain(|media, _| short.contains(media) || !unused.contains(media));
+            new.clone_from(&able);
+            continue;
+        }
         // Where only room was missing, those that go make some for the others,
         // so they go a few at a time.
         let few = short.len().div_ceil(8);
-        let hopeless = unused.difference(&short).cloned().collect::<BTreeSet<_>>();
-        let gone = match hopeless.is_empty() {
-            true => short.into_iter().rev().take(few).collect(),
-            false => hopeless,
-        };
-        new.retain(|media, _| !gone.contains(media));
+        for media in short.iter().rev().take(few) {
+            new.remove(media);
+        }
     }
     refused.extend(
         files
