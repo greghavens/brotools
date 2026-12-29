@@ -1,6 +1,6 @@
 //! What keyboards play, cut into passes with a made-up clock.
 use brotools_engine::{
-    Session, Track,
+    Session, Song, Track,
     midi::{MidiTrack, Score},
     midi_heard::{Ears, Listen, Pass, Played, passes},
     midi_take::{Merge, Overdub, Round, Struck},
@@ -420,11 +420,12 @@ fn all_sound_off_stops_notes_that_the_pedal_holds() {
     desk.play("B", &[(1100, [0x90, 62, 1]), (1200, [0x80, 62, 0])]);
     desk.play("A", &[(1300, stop)]);
     let take = desk.ears.finish().unwrap();
-    for (bar, want) in [(1000, 5), (250, 7), (0, 7)] {
+    for (bar, want) in [(1000, 3), (250, 7), (0, 7)] {
         let clock = |at| Some(frame(desk.zero, at));
         let all = [pass(0, 0, 2000)];
         let rounds = passes(&take, &Listen::default(), &all, bar * 48, clock).unwrap();
         assert_eq!(rounds[0].played.len(), want, "{bar}");
+        assert_eq!(rounds[0].left_out, usize::from(bar == 1000));
     }
     // Nor is one that was held round a loop.
     let mut desk = Desk::new();
@@ -556,6 +557,7 @@ fn passes_say_as_much_as_all_that_was_played() {
                         bytes,
                     })
                     .collect(),
+                left_out: 0,
             }
         });
         let naive = naive.collect::<Vec<_>>();
@@ -751,5 +753,80 @@ fn sound_off_stops_all_of_one_keyboard_and_no_key_of_another() {
                 assert!(on, "seed {seed} at {at}: {key} {sound:?}");
             }
         }
+    }
+}
+#[test]
+fn bar_one_finds_what_is_held_there() {
+    // B strikes a key that A holds, and is gone before bar 1.
+    let mut desk = Desk::new();
+    desk.ears.begin();
+    desk.play("A", &[(100, [0x90, 60, 9])]);
+    desk.play("B", &[(200, [0x90, 60, 99]), (300, [0x80, 60, 0])]);
+    desk.play("A", &[(1100, [0xb0, 64, 127]), (1200, [0x80, 60, 0])]);
+    desk.play("C", &[(1300, [0x90, 62, 9]), (1400, [0x80, 62, 0])]);
+    desk.play("B", &[(1500, [0xb0, 120, 0])]);
+    let take = desk.ears.finish().unwrap();
+    for start in [0, 1000] {
+        let clock = |at| Some(frame(desk.zero, at));
+        let all = [pass(start, start as u64, 2000)];
+        let rounds = passes(&take, &Listen::default(), &all, 48_000, clock).unwrap();
+        assert_eq!(rounds[0].left_out, usize::from(start == 0));
+        let ups = rounds[0].played.iter().filter(|s| s.bytes == [0xb0, 64, 0]);
+        assert_eq!(ups.count(), 0);
+        let on = rounds[0].played.iter().find(|s| s.bytes[..2] == [0x90, 60]);
+        assert_eq!(on.unwrap().bytes[2], 9);
+    }
+}
+#[test]
+fn a_pass_across_bar_one_sounds_like_one_from_there() {
+    let most = std::env::var("SEEDS").map_or(2_000, |n| n.parse().unwrap());
+    for seed in 1..=most {
+        let mut dice = Dice(u64::wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15));
+        let mut desk = Desk::new();
+        desk.ears.begin();
+        let mut at = -20;
+        let mut strikes = vec![];
+        for _ in 0..5 + dice.below(60) {
+            at += 1 + dice.below(8) as i64;
+            let port = dice.below(3) as usize;
+            let key = 60 + dice.below(2) as u8;
+            let bytes = match dice.below(12) {
+                0..=3 => {
+                    strikes.push(at);
+                    [0x90, key, 1 + dice.below(90) as u8]
+                }
+                4..=6 => [0x80, key, 0],
+                7 => [0xa0, key, dice.below(90) as u8],
+                8 | 9 => [0xb0, 64, [0, 127][dice.below(2) as usize]],
+                10 => [0xe0, 0, 64 + dice.below(60) as u8],
+                _ => [0xb0, [120, 121, 123][dice.below(3) as usize], 0],
+            };
+            desk.play(["A", "B", "C"][port], &[(at, bytes)]);
+        }
+        let bar = 1 + dice.below(at.max(1) as u64 + 5);
+        let take = desk.ears.finish().unwrap();
+        let cut = |start: u64| {
+            let clock = |t| Some(frame(desk.zero, t));
+            let all = [pass(start as i64, start, 2000)];
+            passes(&take, &Listen::default(), &all, bar * 48, clock).unwrap()
+        };
+        let write = |start| {
+            let (mut doc, rounds) = (session(), cut(start));
+            doc.song = Some(Box::new(Song {
+                start: bar * 48,
+                ppq: 480,
+                events: vec![],
+                spread: vec![],
+            }));
+            let done = doc.record_midi(0, &rounds, Overdub::Replace).unwrap();
+            let events = doc.tracks[0].midi.as_ref().unwrap().events.clone();
+            (events, done)
+        };
+        let ((whole, all), (part, own)) = (write(0), write(bar));
+        assert_eq!(whole, part, "seed {seed} bar {bar}");
+        assert_eq!((all.notes, own.left_out), (own.notes, 0), "seed {seed}");
+        // One that sounds over bar 1 was struck ahead of it or is new there.
+        let ahead = strikes.iter().filter(|s| (0..bar as i64).contains(*s));
+        assert!(all.left_out <= ahead.count(), "seed {seed}");
     }
 }
