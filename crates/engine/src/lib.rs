@@ -1,6 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
 mod arrange;
-pub use arrange::Snap;
+pub use arrange::{ClipMoves, Snap};
 mod assets;
 pub use assets::{file_sha256, sha256};
 mod automation;
@@ -14,6 +14,8 @@ mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
 mod folders;
+mod follow;
+pub use follow::Moved;
 mod freeze;
 pub use freeze::Frozen;
 mod grouping;
