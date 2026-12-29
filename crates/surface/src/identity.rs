@@ -102,7 +102,7 @@ impl Inputs {
         let more = self.latest.iter().filter(|p| !all.contains(p));
         let more: Vec<_> = more.cloned().collect();
         all.extend(more);
-        self.played.mark(&all, |base| new.iter().any(|n| n == base));
+        self.played.leave(&all, &new);
         self.played.observe(&self.latest);
     }
 }
@@ -168,7 +168,7 @@ impl Identity {
         self.expected = names.to_vec();
         // The others beside them were not chosen.
         let seen: Vec<_> = seen.iter().map(|s| s.port.clone()).collect();
-        self.mark(&seen, |_| true);
+        self.mark(&seen);
         new
     }
     fn owner(&self, id: &str) -> Option<&str> {
@@ -187,11 +187,24 @@ impl Identity {
     /// its port, the others of that name are spare.
     pub fn observe(&mut self, listed: &Listed) {
         self.forget(listed);
-        self.mark(listed, |_| true);
+        self.mark(listed);
     }
-    /// Notes the spare units among those whose model is `of` interest.
-    fn mark(&mut self, listed: &Listed, of: impl Fn(&str) -> bool) {
-        for (base, id) in listed.iter().filter(|(base, _)| of(base)) {
+    /// One of each of these `models` was just chosen, and the others that are
+    /// there were not. So they are spare, even if one chosen before is away.
+    fn leave(&mut self, listed: &Listed, models: &[String]) {
+        for base in models {
+            let twins: Vec<_> = listed.iter().filter(|(b, _)| b == base).collect();
+            let most = self.crowd.entry(base.clone()).or_default();
+            *most = twins.len().max(*most);
+            for port in twins {
+                if self.owner(&port.1).is_none() && !self.spare.contains(port) {
+                    self.spare.push(port.clone());
+                }
+            }
+        }
+    }
+    fn mark(&mut self, listed: &Listed) {
+        for (base, id) in listed {
             let here = |port: &Port| listed.iter().any(|(_, l)| *l == port.1);
             let twin = |n: &&String| split(n, listed).0 == base;
             let mut twins = self.expected.iter().filter(twin).peekable();
@@ -487,6 +500,21 @@ mod tests {
             // Beside its twin it is known again.
             assert_eq!(i.open("Desk", 5, &both), Ok(Some(0)));
         }
+    }
+    #[test]
+    fn a_unit_left_out_is_a_spare_while_another_is_away() {
+        let mut i = Inputs::default();
+        let (a, b, c) = (("Desk", "1"), ("Desk", "2"), ("Desk", "3"));
+        let both = seen(&[("Desk", "Desk", "1"), ("Desk #2", "Desk", "2")]);
+        i.look(1, &listed(&[a, b]));
+        i.play(&["Desk".into()], &both, false);
+        // The first is unplugged, and a third comes before OK.
+        i.look(2, &listed(&[b]));
+        i.look(3, &listed(&[b, c]));
+        i.play(&["Desk".into(), "Desk #2".into()], &both[1..], false);
+        assert!(i.open("Desk #2", 4, &listed(&[a, c])).is_err());
+        assert_eq!(i.open("Desk", 5, &listed(&[a, c])), Ok(Some(0)));
+        assert_eq!(i.open("Desk #2", 6, &listed(&[c, b, a])), Ok(Some(1)));
     }
     #[test]
     fn an_open_that_ends_after_switching_off_leaves_nothing() {
