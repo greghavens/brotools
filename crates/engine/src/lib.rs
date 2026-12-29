@@ -1,4 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
+mod aiff;
+pub use aiff::{AiffFormat, name_copy as name_audio_copy};
 mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;
@@ -624,24 +626,43 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
 
 /// The samples, and whether the file has two channels.
 fn decode(path: &Path, hz: u32, identity: Option<&str>) -> Result<(Vec<Frame>, bool)> {
-    let mut r = if let Some(expected) = identity {
-        // Decode the bytes we hashed. Never reopen by path between verification
-        // and decode. Only one additional source file is staged at a time.
-        let mut bytes = Vec::new();
-        if assets::transfer(path, &mut bytes)? != expected {
-            return Err(format!(
-                "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
-                path.display()
-            )
-            .into());
-        }
-        wav::stream(std::io::Cursor::new(bytes))?
-    } else {
-        wav::open(path)?
+    decode_staging(path, hz, identity, STAGED)
+}
+/// Files up to this size are held in memory while they are decoded.
+const STAGED: u64 = 256 << 20;
+fn decode_staging(
+    path: &Path,
+    hz: u32,
+    identity: Option<&str>,
+    staged: u64,
+) -> Result<(Vec<Frame>, bool)> {
+    let Some(expected) = identity else {
+        return samples(wav::open(path)?, hz);
     };
+    let verify = |actual: String| match actual == expected {
+        true => Ok(()),
+        false => Err(format!(
+            "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
+            path.display()
+        )),
+    };
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Decode the bytes we hashed. Never reopen by path between verification
+    // and decode. Only one additional source file is staged at a time.
+    if file.metadata()?.len() <= staged {
+        let mut bytes = Vec::new();
+        verify(assets::drain(&file, path, &mut bytes)?)?;
+        return samples(wav::stream(std::io::Cursor::new(bytes))?, hz);
+    }
+    // A large one is read from the open file, each block verified again.
+    let (hash, verified) = assets::Verified::new(file, path)?;
+    verify(hash)?;
+    samples(wav::stream(verified)?, hz)
+}
+fn samples<R: std::io::Read>(mut r: hound::WavReader<R>, hz: u32) -> Result<(Vec<Frame>, bool)> {
     let s = r.spec();
     if s.sample_rate != hz || !(1..=2).contains(&s.channels) {
-        return Err("expected matching-rate mono or stereo WAV".into());
+        return Err("expected mono or stereo audio at the rate of the session".into());
     }
     let mut frames = Vec::new();
     let mut push = |i: usize, x: f32| -> Result<()> {
@@ -1297,5 +1318,60 @@ fn portable_path(full: &Path, root: &Path) -> PathBuf {
         }
         Ok(relative) => relative.to_owned(),
         Err(_) => full.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_large_file_is_verified_without_being_held() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Long.wav");
+        let mut wav = WavTake::new(File::create_new(&path)?, 2, 48_000)?;
+        (0..9000).try_for_each(|n| wav.write_sample((n % 97) as f32 / 97.))?;
+        wav.finalize()?;
+        drop(wav);
+        let hash = file_sha256(&path)?;
+        let staged = decode_staging(&path, 48_000, Some(&hash), STAGED)?;
+        let read = decode_staging(&path, 48_000, Some(&hash), 0)?;
+        assert_eq!((read.0.len(), read.1), (4500, true));
+        assert!(read == staged);
+        // Longer than a block, and changed once it was verified.
+        let long = dir.path().join("Blocks.wav");
+        let mut wav = WavTake::new(File::create_new(&long)?, 1, 48_000)?;
+        (0..700_000).try_for_each(|n| wav.write_sample((n % 89) as f32 / 89.))?;
+        wav.finalize()?;
+        drop(wav);
+        let original = std::fs::read(&long)?;
+        // It ends where the hashed bytes end, whatever is added to the file.
+        let (_, mut verified) = assets::Verified::new(File::open(&long)?, &long)?;
+        std::fs::write(&long, [&original[..], &[0; 9]].concat())?;
+        let end = std::io::Seek::seek(&mut verified, std::io::SeekFrom::End(0))?;
+        assert_eq!(end, original.len() as u64);
+        for at in [None, Some(1000), Some(2_000_000), Some(original.len() - 1)] {
+            std::fs::write(&long, &original)?;
+            let (hash, verified) = assets::Verified::new(File::open(&long)?, &long)?;
+            assert_eq!(hash, file_sha256(&long)?);
+            if let Some(at) = at {
+                let mut changed = original.clone();
+                changed[at] ^= 1;
+                std::fs::write(&long, changed)?;
+            }
+            let read = wav::stream(verified).and_then(|r| samples(r, 48_000));
+            assert_eq!(read.is_ok(), at.is_none(), "{at:?}");
+            if let Ok((frames, _)) = read {
+                assert!(frames == decode(&long, 48_000, Some(&hash))?.0);
+            }
+        }
+        // Another sample is another file, held or not.
+        let mut bytes = std::fs::read(&path)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes)?;
+        for size in [0, STAGED] {
+            let error = decode_staging(&path, 48_000, Some(&hash), size).unwrap_err();
+            assert!(error.to_string().contains("SHA-256 mismatch"));
+        }
+        Ok(())
     }
 }
