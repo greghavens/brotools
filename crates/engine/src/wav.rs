@@ -76,6 +76,11 @@ fn aiff(file: &mut (impl Read + Seek)) -> Result<bool> {
     Ok(head.try_into().is_ok_and(|h| super::aiff::begins(&h)))
 }
 
+/// Whether a file is an AIFF, whatever it is called.
+pub fn holds_aiff(path: &Path) -> Result<bool> {
+    aiff(&mut File::open(path)?)
+}
+
 struct Chunks {
     pos: u64,
     end: u64,
