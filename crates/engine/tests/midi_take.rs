@@ -560,6 +560,138 @@ fn another_key_does_not_change_which_value_counts() {
     doc.record_midi(0, &[round(0, 960, &played)], NEXT).unwrap();
     assert_eq!((volume(&alone), volume(&doc)), (Some(20), Some(20)));
 }
+/// The places of these events in the track.
+fn order(doc: &Session, all: &[&[u8]]) -> Vec<usize> {
+    let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+    let at = |b: &&[u8]| {
+        let same = |e: &Event| e.status == b[0] && e.data == b[1..];
+        events.iter().position(same).unwrap()
+    };
+    all.iter().map(at).collect()
+}
+#[test]
+fn what_is_played_in_one_frame_keeps_its_order() {
+    // Ticks 1 and 2 are both played at frame 1. The shorter old note asks the
+    // new one to begin behind it, the longer one asks for a place ahead of it.
+    let old: &[(u64, &[u8])] = &[
+        (1, &[0x90, 61, 1]),
+        (2, &[0x90, 60, 1]),
+        (3, &[0x80, 60, 0]),
+        (30, &[0x80, 61, 0]),
+    ];
+    let played = [
+        (1, [0x90, 60, 9]),
+        (1, [0xc0, 5, 0]),
+        (1, [0x90, 61, 8]),
+        (5, [0x80, 60, 0]),
+        (5, [0x80, 61, 0]),
+    ];
+    for how in [LATCH, NEXT] {
+        let mut doc = session(48_000, 32_767, old);
+        let done = doc.record_midi(0, &[frames(0, 900, &played)], how).unwrap();
+        assert_eq!((done.notes, heard(&doc).len()), (2, 4));
+        assert!(heard(&doc).iter().all(|n| n.0 == 1 && n.1 > 1));
+        let new: [&[u8]; 3] = [&[0x90, 60, 9], &[0xc0, 5], &[0x90, 61, 8]];
+        assert!(order(&doc, &new).is_sorted());
+    }
+}
+#[test]
+fn a_note_stays_behind_its_program() {
+    // At one tick, and the old note of its key is the longer one.
+    let old: &[(u64, &[u8])] = &[(0, &[0x90, 60, 1]), (400, &[0x80, 60, 0])];
+    let played = [(0, [0xc0, 5, 0]), (0, [0x90, 60, 9]), (100, [0x80, 60, 0])];
+    let mut doc = plain(old);
+    doc.record_midi(0, &[round(0, 960, &played)], LATCH)
+        .unwrap();
+    assert!(order(&doc, &[&[0xc0, 5], &[0x90, 60, 9]]).is_sorted());
+    let ends = notes(&doc).iter().map(|n| (n.0, n.1)).collect::<Vec<_>>();
+    assert_eq!(ends, [(0, 100), (0, 400)]);
+}
+#[test]
+fn a_controller_counts_from_where_it_is_written() {
+    let old: &[(u64, &[u8])] = &[
+        (0, &[0xb0, 7, 40]),
+        (1, &[0xb0, 7, 80]),
+        (1, &[0x90, 61, 1]),
+        (2, &[0x90, 60, 1]),
+        (3, &[0x80, 60, 0]),
+        (90, &[0x80, 61, 0]),
+    ];
+    let played = [(1, [0x90, 60, 9]), (1, [0xb0, 7, 20]), (5, [0x80, 60, 0])];
+    let mut doc = session(48_000, 32_767, old);
+    doc.record_midi(0, &[frames(0, 900, &played)], LATCH)
+        .unwrap();
+    // The old value goes only as the new one takes its place there.
+    let volume = rest(&doc).into_iter().filter(|e| e.1[1] == 7);
+    let volume = volume.map(|e| (e.0, e.1[2])).collect::<Vec<_>>();
+    assert_eq!(volume[..2], [(0, 40), (1, 20)]);
+}
+#[test]
+fn a_release_does_not_change_the_bank() {
+    let old: &[(u64, &[u8])] = &[(100, &[0xb0, 0, 1]), (100, &[0xc0, 6])];
+    let played = [
+        (50, [0x90, 61, 9]),
+        (100, [0xb0, 0, 2]),
+        (100, [0xc0, 5, 0]),
+        (100, [0xb0, 0, 3]),
+        (100, [0x80, 61, 0]),
+        (100, [0x90, 62, 9]),
+    ];
+    let voice = |doc: &Session| {
+        let (mut bank, mut now) = (0, (0, 0));
+        for (_, b) in rest(doc) {
+            match b[..] {
+                [0xb0, 0, value] => bank = value,
+                [0xc0, value] => now = (bank, value),
+                _ => {}
+            }
+        }
+        (now, bank)
+    };
+    let hold = (100, [0xb0, 66, 127]);
+    let struck = (100, [0x90, 63, 9]);
+    let mut held = played.to_vec();
+    held.splice(4..4, [struck, hold]);
+    for played in [&played[1..4], &played[..], &held[..]] {
+        let mut doc = plain(old);
+        doc.record_midi(0, &[round(0, 960, played)], NEXT).unwrap();
+        assert_eq!(voice(&doc), ((2, 5), 3));
+    }
+    // An old program does not take a bank that was queued at its tick.
+    let mut doc = plain(&[(0, &[0xb0, 0, 1]), (100, &[0xc0, 6])]);
+    let played = [played[0], played[1], played[4]];
+    doc.record_midi(0, &[round(0, 960, &played)], NEXT).unwrap();
+    assert_eq!(voice(&doc), ((1, 6), 2));
+}
+#[test]
+fn a_gap_can_need_many_events() {
+    let step = 0x0fff_ffff;
+    for count in [999, 1_000, 1_001] {
+        let all = (1..=count).map(|i| (i * step, &[0xb0, 7, 80][..]));
+        let mut doc = session(48_000, 32_767, &all.collect::<Vec<_>>());
+        let tempo = Event {
+            status: 0xff,
+            meta: Some(0x51),
+            ..event(0, &[0xff, 0, 3, 0xe8])
+        };
+        doc.song = Some(Box::new(Song {
+            start: 0,
+            ppq: 32_767,
+            events: vec![tempo],
+            spread: vec![],
+        }));
+        let midi = doc.tracks[0].midi.as_mut().unwrap();
+        let end = (count + 1) * step;
+        Arc::make_mut(&mut midi.events).last_mut().unwrap().tick = end;
+        let to = Score::compile(&doc).unwrap().frame_at_tick(end).unwrap();
+        doc.record_midi(0, &[frames(1, to, &[])], Overdub::Replace)
+            .unwrap();
+        // The value that is in force behind it.
+        assert_eq!(rest(&doc).len(), 1);
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        assert_eq!(events.last().unwrap().tick, end);
+    }
+}
 #[test]
 fn a_take_can_leave_any_gap() {
     let far = 300_000_000;
@@ -698,7 +830,13 @@ fn any_take_fits_any_track() {
             let mut played = (0..dice.below(30)).map(|_| {
                 let b = bytes(&mut dice);
                 let frame = dice.below(end + 3 * around) as i64 - around as i64;
-                let bytes = [b[0], b[1], b.get(2).copied().unwrap_or(0)];
+                let mut bytes = [b[0], b[1], b.get(2).copied().unwrap_or(0)];
+                // Values that tell them from those of the track.
+                match b[0] >> 4 {
+                    9 => bytes[2] = 100 + bytes[2] / 63,
+                    12 => bytes[1] = 10 + bytes[1] / 63,
+                    _ => {}
+                }
                 Struck { frame, bytes }
             });
             let mut played = played.by_ref().collect::<Vec<_>>();
@@ -725,6 +863,31 @@ fn any_take_fits_any_track() {
         let most = strikes + 3 * take.len();
         assert!((strikes..=most).contains(&done.notes), "seed {seed}");
         assert_eq!(done.left_out, 0, "seed {seed}");
+        // Each plays with the program that was chosen before it.
+        if let ([round], true) = (&take[..], how != NEXT) {
+            let range = round.range.start as i64..round.range.end as i64;
+            let (mut now, mut want) = (0, vec![]);
+            for m in round.played.iter().filter(|m| range.contains(&m.frame)) {
+                match m.bytes[0] >> 4 {
+                    12 => now = m.bytes[1],
+                    9 if now > 0 => want.push((m.bytes[1], m.bytes[2], now)),
+                    _ => {}
+                }
+            }
+            let (mut now, mut got) = (0, vec![]);
+            for e in doc.tracks[0].midi.as_ref().unwrap().events.iter() {
+                match (e.status >> 4, &e.data[..]) {
+                    (12, [n]) => now = *n,
+                    (9, [key, v @ 100..=102]) if (10..13).contains(&now) => {
+                        got.push((*key, *v, now));
+                    }
+                    _ => {}
+                }
+            }
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "seed {seed} {how:?}");
+        }
         let audible = |d: &Session| {
             let score = Score::compile(d).unwrap();
             let events = &d.tracks[0].midi.as_ref().unwrap().events;
