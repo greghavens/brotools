@@ -977,7 +977,8 @@ pub(super) enum Before<'a> {
     Known(&'a Session),
     File(&'a [u8]),
 }
-/// The document `raw` with the edits in `now`, and any it could not take.
+/// The document `raw` with the edits in `now`, and any it could not take. `disk`
+/// is the file as an earlier save left it.
 pub(super) fn save(
     raw: &[u8],
     folder: &Path,
@@ -985,6 +986,7 @@ pub(super) fn save(
     project: &Path,
     now: &Session,
     last: Before,
+    disk: Option<&[u8]>,
 ) -> Result<original::Rewritten> {
     let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
         let doc = Document::decode(raw)?;
@@ -1003,6 +1005,7 @@ pub(super) fn save(
     let shelf = recordings::Shelf {
         home: project.parent().unwrap_or(Path::new("")),
         local: local_audio(folder)?,
+        times: disk.map_or(Ok(Default::default()), recordings::times)?,
     };
     let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
         let (bytes, refused) =
@@ -1012,7 +1015,7 @@ pub(super) fn save(
         save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused))
     };
-    let (mut bytes, mut parted, refused) = write(now)?;
+    let (mut bytes, mut parted, mut refused) = write(now)?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1030,6 +1033,9 @@ pub(super) fn save(
     if let Some(last) = last {
         let again;
         (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
+        // Recordings of the earlier save can be gone by now.
+        let files = again.iter().filter(|l| l.is_file() && !refused.contains(l));
+        refused.extend(files.cloned().collect::<Vec<_>>());
         lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
         undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
     }
