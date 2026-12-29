@@ -148,8 +148,10 @@ impl Studio {
         self.selection = None;
         self.span = None;
         let mut hand = std::mem::take(&mut self.editors.edit);
+        self.editors.away = true;
         self.obey(&mut hand, None, did);
         self.editors.edit = hand;
+        self.editors.away = false;
     }
     /// Keys that mean chosen notes and not clips. Returns whether one did.
     pub(super) fn edit_window_notes(&mut self, ctx: &egui::Context) -> bool {
@@ -185,8 +187,10 @@ impl Studio {
             keys: &keys,
         };
         let mut hand = std::mem::take(&mut self.editors.edit);
+        self.editors.away = true;
         let done = self.note_command(&mut hand, &reach, act);
         self.editors.edit = hand;
+        self.editors.away = false;
         if done && matches!(act, Do::Copy | Do::Cut) {
             ctx.copy_text("Bro Tools notes".into());
         }
@@ -228,8 +232,10 @@ impl Studio {
             keys: &keys,
         };
         let mut hand = std::mem::take(&mut self.editors.edit);
+        self.editors.away = true;
         let done = self.try_note_command(&mut hand, &reach, Do::Paste);
         self.editors.edit = hand;
+        self.editors.away = false;
         done
     }
     /// Every track that can hold notes.
