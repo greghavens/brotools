@@ -224,19 +224,36 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
     for child in core.nodes() {
         conform(child, (old_offset, old_frames), (offset, frames))?;
     }
+    // Newer sessions end the clip with a second identity.
+    if let Some(Part::Bytes(end)) = core.parts.last_mut()
+        && let Some(id) = end.last_chunk_mut::<16>()
+        && random(id)
+    {
+        renew(id, (1, name, offset, frames));
+    }
     let Some(Part::Bytes(tail)) = row.parts.get_mut(place + 1) else {
         return None;
     };
-    let id = tail.get_mut(25..41)?;
+    let id = tail.get_mut(IDENTITY..)?.first_chunk_mut::<16>()?;
+    renew(id, (0, name, offset, frames));
+    Some(row)
+}
+/// Where the identity of a clip lies behind its core. All 911 clips of five real
+/// sessions have it there.
+pub(super) const IDENTITY: usize = 23;
+/// Whether an identity is marked as a random one.
+pub(super) fn random(id: &[u8; 16]) -> bool {
+    id[6] >> 4 == 4 && id[8] >> 6 == 2
+}
+/// Another random identity. The same edit gets the same one again.
+fn renew(id: &mut [u8; 16], from: impl Hash) {
     for (half, bytes) in id.chunks_mut(8).enumerate() {
         let mut hash = DefaultHasher::new();
-        (half, name, offset, frames, &*bytes).hash(&mut hash);
+        (half, &from, &*bytes).hash(&mut hash);
         bytes.copy_from_slice(&hash.finish().to_le_bytes());
     }
-    // Marks a random identity, which is what these are.
-    id[7] = id[7] & 0x0f | 0x40;
+    id[6] = id[6] & 0x0f | 0x40;
     id[8] = id[8] & 0x3f | 0x80;
-    Some(row)
 }
 /// Clips can note their range in samples and in the ticks of their source.
 /// One straight line is easy to extend. Anything longer was stretched.
