@@ -804,7 +804,7 @@ fn closing_an_uneven_gap_moves_notes_as_far_as_audio() -> Result<()> {
     Ok(())
 }
 #[test]
-fn notes_move_back_together_between_ticks() -> Result<()> {
+fn notes_move_onto_the_only_tick_inside() -> Result<()> {
     let mut w = two_keys()?;
     // Ticks of 50 frames, of 100 from tick 480 on and of 25 from 482 on.
     set(&mut w, |d| {
@@ -817,7 +817,7 @@ fn notes_move_back_together_between_ticks() -> Result<()> {
     w.mark(24_020..24_020, (0, 3));
     w.studio.action(Action::Paste);
     w.fine();
-    assert_eq!(notes(&w.now(), 3), [(60, 1), (61, 3), (60, 481), (61, 483)]);
+    assert_eq!(notes(&w.now(), 3), [(60, 1), (61, 3), (60, 481), (61, 481)]);
     Ok(())
 }
 
