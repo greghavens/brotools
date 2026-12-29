@@ -179,6 +179,11 @@ fn devices() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs right after the next seek.
+    static SOUGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
 /// The desktop is in the middle of publishing a seek.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Contested;
@@ -268,6 +273,10 @@ impl Control {
         self.seek_generation.fetch_add(1, SeqCst);
         self.seek_target.store(frame.min(STOP - 2), SeqCst);
         self.seek_generation.fetch_add(1, SeqCst);
+        #[cfg(test)]
+        if let Some(meddle) = SOUGHT.take() {
+            meddle();
+        }
     }
     fn requested_seek(&self) -> Option<(u64, u64)> {
         self.pending_seek().ok().flatten()
@@ -286,11 +295,22 @@ impl Control {
     }
     /// The next command, and the seek to apply right after it. The two never
     /// come back in an order the desktop did not ask for.
+    #[cfg(test)]
     fn take(&self) -> (u64, Option<(u64, u64)>) {
         self.collect(|_| ())
     }
+    #[cfg(test)]
+    fn collect(&self, between: impl FnMut(u8)) -> (u64, Option<(u64, u64)>) {
+        self.collect_if(between, || true)
+    }
     /// `between` lets tests act as the desktop after each of the two reads.
-    fn collect(&self, mut between: impl FnMut(u8)) -> (u64, Option<(u64, u64)>) {
+    /// Unless all is `settled` after both, they wait for the next block, as
+    /// they belong to faders that this one has not read.
+    fn collect_if(
+        &self,
+        mut between: impl FnMut(u8),
+        settled: impl Fn() -> bool,
+    ) -> (u64, Option<(u64, u64)>) {
         // One command per callback. The terminal queues its seeks in this slot,
         // so a second one could replace a Pause that was never applied.
         let command = self.command.swap(0, SeqCst);
@@ -298,6 +318,13 @@ impl Control {
         // Read after the command, so every seek made before Play is seen.
         let seek = self.pending_seek();
         between(1);
+        if !settled() {
+            if command != 0 {
+                // A newer one replaces it.
+                let _ = self.command.compare_exchange(0, command, SeqCst, SeqCst);
+            }
+            return (0, None);
+        }
         if seek == Ok(None) {
             return (command, None);
         }
@@ -572,8 +599,19 @@ impl Renderer {
         let at = self.ctrl.position.load(Relaxed);
         self.ctrl.notices.add(kind, count, at);
     }
-    /// Before the first sample of a block of `count` frames.
+    #[cfg(test)]
     fn begin(&mut self, count: usize, time: cpal::OutputStreamTimestamp, now: Instant) {
+        self.begin_if(count, time, now, || true);
+    }
+    /// Before the first sample of a block of `count` frames. Commands are only
+    /// taken while all is `settled` since the faders were read.
+    fn begin_if(
+        &mut self,
+        count: usize,
+        time: cpal::OutputStreamTimestamp,
+        now: Instant,
+        settled: impl Fn() -> bool,
+    ) {
         let rt = &self.ctrl;
         rt.heartbeat.fetch_add(1, Relaxed);
         self.applied = None;
@@ -585,7 +623,7 @@ impl Renderer {
         } else if self.retiring || rt.done.load(Relaxed) {
             [0; 2]
         } else {
-            let (command, seek) = rt.take();
+            let (command, seek) = rt.collect_if(|_| (), settled);
             self.applied = seek.map(|s| s.0);
             [command, seek.map_or(0, |s| s.1 + 1)]
         };
@@ -896,6 +934,28 @@ mod tests {
         control.seek_generation.fetch_add(1, SeqCst);
         assert_eq!(control.take().0, PLAY);
         Ok(())
+    }
+    #[test]
+    fn commands_wait_for_the_faders_they_came_with() {
+        let control = Control::default();
+        for command in [PLAY, PAUSE] {
+            control.command.store(command, SeqCst);
+            control.seek(100);
+            let early = control.collect_if(|_| (), || false);
+            assert_eq!((early, control.cursor()), ((0, None), 100));
+            let (taken, seek) = control.take();
+            assert_eq!((taken, seek.map(|s| s.1)), (command, Some(100)));
+            control.publish_position(100, seek.map(|s| s.0));
+        }
+        // One that came meanwhile is newer.
+        control.command.store(PLAY, SeqCst);
+        let between = |step| {
+            if step == 1 {
+                control.command.store(PAUSE, SeqCst);
+            }
+        };
+        assert_eq!(control.collect_if(between, || false), (0, None));
+        assert_eq!(control.take(), (PAUSE, None));
     }
     #[test]
     fn seek_after_last_sample_resumes_until_explicit_pause() -> Result<()> {
