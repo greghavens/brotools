@@ -43,6 +43,10 @@ impl Shape {
         (Self::Square, "Square"),
         (Self::Random, "Random"),
     ];
+    pub fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|s| s.0 == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()].0
+    }
     /// The value at a tick of a stroke between two points. Patterns change
     /// with every grid step.
     /// The edges are where a pattern turns, from the first tick of the stroke
