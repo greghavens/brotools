@@ -45,14 +45,19 @@ impl Shape {
     ];
     /// The value at a tick of a stroke between two points. Patterns change
     /// with every grid step.
-    pub fn value(self, from: (u64, f32), to: (u64, f32), grid: u64, tick: u64) -> f32 {
+    /// The edges are where a pattern turns, from the first tick of the stroke
+    /// to one behind its last.
+    pub fn value(self, from: (u64, f32), to: (u64, f32), edges: &[u64], tick: u64) -> f32 {
         let (first, last) = if from.0 <= to.0 {
             (from, to)
         } else {
             (to, from)
         };
         let along = tick.saturating_sub(first.0);
-        let grid = grid.max(1);
+        // The part of the pattern around the tick, and how far into it.
+        let part = edges.partition_point(|e| *e <= tick).saturating_sub(1);
+        let start = edges.get(part).copied().unwrap_or(first.0);
+        let end = edges.get(part + 1).copied().unwrap_or(u64::MAX);
         let (low, high) = (from.1, to.1);
         match self {
             Self::Free | Self::Line => {
@@ -60,12 +65,13 @@ impl Shape {
                 first.1 + (last.1 - first.1) * (along as f32 / whole).min(1.)
             }
             Self::Triangle => {
-                let part = (along % (2 * grid)) as f32 / grid as f32;
-                low + (high - low) * if part > 1. { 2. - part } else { part }
+                let into = (tick.saturating_sub(start)) as f32 / (end - start).max(1) as f32;
+                let up = part.is_multiple_of(2);
+                low + (high - low) * if up { into } else { 1. - into }
             }
-            Self::Square if (along / grid).is_multiple_of(2) => low,
+            Self::Square if part.is_multiple_of(2) => low,
             Self::Square => high,
-            Self::Random => low + (high - low) * noise(first.0 / grid + along / grid),
+            Self::Random => low + (high - low) * noise(start),
         }
     }
 }
@@ -153,6 +159,33 @@ impl Value {
     pub fn ticks(self, bars: &Bars, at: u64) -> u64 {
         let (n, d) = self.size(bars.ppq(), &bars.measure(at));
         u64::try_from((n + d / 2) / d).unwrap_or(u64::MAX).max(1)
+    }
+    /// Where the grid divides a stroke: its first tick, every line inside and
+    /// the tick behind its last.
+    pub fn edges(self, stroke: &std::ops::RangeInclusive<u64>, bars: &Bars) -> Vec<u64> {
+        let mut out = vec![*stroke.start()];
+        let mut bar = bars.measure(*stroke.start());
+        // Enough for any hand, and an end to it for any session.
+        while bar.start <= *stroke.end() && out.len() < 20_000 {
+            let (n, d) = self.size(bars.ppq(), &bar);
+            let along = u128::from(stroke.start().saturating_sub(bar.start));
+            for count in along * d / n.. {
+                let line = u64::try_from((count * n + d / 2) / d).unwrap_or(u64::MAX);
+                let line = bar.start.saturating_add(line);
+                if line >= bar.end || line > *stroke.end() || out.len() >= 20_000 {
+                    break;
+                }
+                if out.last().is_none_or(|last| line > *last) {
+                    out.push(line);
+                }
+            }
+            if bar.end == u64::MAX {
+                break;
+            }
+            bar = bars.measure(bar.end);
+        }
+        out.push(stroke.end().saturating_add(1));
+        out
     }
     /// The nearest line of the grid, which begins again with every bar.
     pub fn snap(self, tick: u64, bars: &Bars) -> u64 {
@@ -1006,6 +1039,17 @@ mod tests {
         );
     }
     #[test]
+    fn a_stroke_is_divided_by_the_bars_it_crosses() {
+        let doc = session(Some((3, 2)));
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let edges = |v: u8, stroke| Value::new(v).edges(&stroke, &bars);
+        assert_eq!(edges(0, 0..=3_000), [0, 1_440, 2_880, 3_001]);
+        assert_eq!(edges(0, 100..=1_440), [100, 1_440, 1_441]);
+        assert_eq!(edges(2, 1_000..=2_900), [1_000, 1_440, 2_400, 2_880, 2_901]);
+        assert_eq!(edges(4, 7..=7), [7, 8]);
+    }
+    #[test]
     fn places_are_written_and_read_in_bars() {
         let doc = session(Some((3, 2)));
         let score = Score::compile(&doc).unwrap();
@@ -1035,7 +1079,8 @@ mod tests {
     }
     #[test]
     fn strokes_have_their_shapes() {
-        let value = |s: Shape, t| s.value((0, 20.), (400, 100.), 100, t);
+        let edges = [0, 100, 200, 300, 400, 401];
+        let value = |s: Shape, t| s.value((0, 20.), (400, 100.), &edges, t);
         assert_eq!(value(Shape::Line, 200), 60.);
         assert_eq!(value(Shape::Triangle, 100), 100.);
         assert_eq!(value(Shape::Triangle, 200), 20.);
