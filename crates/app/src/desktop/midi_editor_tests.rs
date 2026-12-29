@@ -1330,3 +1330,52 @@ fn the_pencil_leaves_a_frozen_track_and_the_selection_alone() {
     assert!(rig.studio.span.is_some());
     assert_eq!((rig.studio.cursor, rig.steps()), (before, 0));
 }
+#[test]
+fn a_held_f10_does_not_take_the_pencil_back() {
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut rig = pencil();
+    edit_window(&mut rig, vec![key(Key::F8, true)]);
+    assert_eq!(rig.studio.tool, tools::Tool::Grab);
+    // F10 was never let go of, so this one is a repeat.
+    edit_window(&mut rig, vec![key(Key::F10, true)]);
+    assert_eq!(rig.studio.tool, tools::Tool::Grab);
+
+    let mut rig = Rig::new(&[]);
+    rig.frame(vec![key(Key::F10, true)]);
+    assert_eq!(rig.ed.kit, Kit::Pencil);
+    rig.frame(vec![key(Key::F8, true)]);
+    rig.frame(vec![key(Key::F10, true)]);
+    assert_eq!(rig.ed.kit, Kit::Grab);
+    // Shift goes down behind the key, in the same frame.
+    rig.frame(vec![key(Key::F10, false)]);
+    rig.mods = Modifiers::SHIFT;
+    rig.frame(vec![key(Key::F10, true)]);
+    assert_eq!(rig.ed.kit, Kit::Pencil);
+}
+#[test]
+fn a_long_row_counts_on_all_tracks_together() {
+    let mut rig = Rig::new(&[]);
+    rig.studio.add_midi(None).unwrap();
+    rig.studio.add_midi(None).unwrap();
+    rig.ed.shown = (0..4).collect();
+    rig.ed.pencil = (0..4).collect();
+    rig.ed.kit = Kit::Pencil;
+    rig.ed.shape = Shape::Square;
+    rig.ed.grid = Value::new(64);
+    rig.ed.wide = 0.5;
+    rig.frame(vec![]);
+    let steps = rig.steps();
+    // Each track alone would get fewer notes than one stroke may write.
+    let from = rig.at(0, 60) + vec2(1., 0.);
+    rig.drag(from, from + vec2(700., 0.));
+    assert_eq!(rig.steps(), steps);
+    assert!((0..4).all(|t| rig.notes(t).is_empty()));
+    let status = &rig.studio.status;
+    assert!(status.contains("wider grid"), "{status}");
+}
