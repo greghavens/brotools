@@ -40,60 +40,65 @@ fn places(order: &[usize]) -> Vec<usize> {
 }
 
 /// The tracks of a session in the order to save them.
-pub(super) struct Order(Vec<Place>);
-struct Place {
-    origin: u64,
-    /// It was removed, which cannot be saved. It stays behind the track that it
-    /// followed, but keeps no other from its place.
-    kept: bool,
+pub(super) struct Order {
+    now: Vec<u64>,
+    /// How the last save had them. Tracks that were removed since, which cannot be
+    /// saved, stay behind the one that they followed in their folder.
+    last: Vec<u64>,
 }
 impl Order {
-    /// Copies of a track do not say where it goes.
     pub fn of(session: &Session) -> Self {
-        let origins = session.tracks.iter().filter_map(|t| t.origin);
-        let mut count = BTreeMap::<u64, usize>::new();
-        origins
-            .clone()
-            .for_each(|o| *count.entry(o).or_default() += 1);
-        let single = origins.filter(|o| count[o] == 1);
-        let place = |origin| Place {
-            origin,
-            kept: false,
-        };
-        Self(single.map(place).collect())
+        let (now, last) = (single(session), vec![]);
+        Self { now, last }
     }
-    /// The same after an earlier save, which had some tracks that are gone now.
     pub fn after(now: &Session, last: &Session) -> Self {
-        let mut out = Self::of(now).0;
-        let mut ahead = None;
-        for Place { origin, .. } in Self::of(last).0 {
-            if out.iter().all(|p| p.origin != origin) {
-                let at = out.iter().position(|p| Some(p.origin) == ahead);
-                let place = Place { origin, kept: true };
-                out.insert(at.map_or(0, |n| n + 1), place);
-            }
-            ahead = Some(origin);
-        }
-        Self(out)
+        let (now, last) = (single(now), single(last));
+        Self { now, last }
     }
+}
+/// Copies of a track do not say where it goes.
+fn single(session: &Session) -> Vec<u64> {
+    let origins = session.tracks.iter().filter_map(|t| t.origin);
+    let mut count = BTreeMap::<u64, usize>::new();
+    origins
+        .clone()
+        .for_each(|o| *count.entry(o).or_default() += 1);
+    origins.filter(|o| count[o] == 1).collect()
 }
 
 /// A folder and the tracks right inside.
 type Folder = (usize, Vec<usize>);
 
-/// The strips so that their tracks are in this order. Strips
-/// without a track, like empty folders, stay behind the one they followed. None
-/// if a track would leave its folder.
+/// The place of each strip in a list of tracks. None for those not in it.
+fn ranks(homes: &Homes, count: usize, tracks: &[u64]) -> Option<Vec<Option<usize>>> {
+    let places = tracks.iter().copied().zip(0..);
+    let places = places.collect::<BTreeMap<_, _>>();
+    let mut out = vec![None; count];
+    for home in homes {
+        *out.get_mut(home.strip)? = places.get(&home.origin).copied();
+    }
+    Some(out)
+}
+/// Neighbours in the order of their places. Those without one stay behind the
+/// one ahead of them.
+fn sorted(tracks: &[usize], places: &[Option<usize>]) -> Vec<usize> {
+    let mut sets = Vec::<(Option<usize>, Vec<usize>)>::new();
+    for &track in tracks {
+        match (places[track], sets.last_mut()) {
+            (None, Some(set)) => set.1.push(track),
+            (at, _) => sets.push((at, vec![track])),
+        }
+    }
+    sets.sort_by_key(|s| s.0);
+    sets.into_iter().flat_map(|s| s.1).collect()
+}
+/// The strips so that their tracks are in this order. Strips without a track in
+/// it, like empty folders, stay behind the one they followed. None if a track
+/// would leave its folder.
 fn wanted(mixer: &Mixer, folders: &[Folder], homes: &Homes, order: &Order) -> Option<Vec<usize>> {
     let count = mixer.strips.len();
-    let places = order.0.iter().zip(0..);
-    let places = places.map(|(p, n)| (p.origin, (p.kept, n)));
-    let places = places.collect::<BTreeMap<u64, (bool, usize)>>();
-    let mut own = vec![None; count];
-    for home in homes {
-        *own.get_mut(home.strip)? = places.get(&home.origin).copied();
-    }
-    let mut inside = vec![vec![]; count];
+    // The last one holds those that are in no folder.
+    let mut inside = vec![vec![]; count + 1];
     let mut top = vec![true; count];
     for (folder, tracks) in folders {
         for &track in tracks {
@@ -104,42 +109,36 @@ fn wanted(mixer: &Mixer, folders: &[Folder], homes: &Homes, order: &Order) -> Op
         }
         inside[*folder].clone_from(tracks);
     }
-    let top = (0..count).filter(|&n| top[n]).collect::<Vec<_>>();
-    // A folder goes where the first of its tracks goes. Tracks that are only kept
-    // count if there is no other.
-    let mut first = own.clone();
-    for n in (0..count).rev() {
-        let of = inside[n].iter().filter_map(|&t| first[t]);
-        first[n] = of.chain(first[n]).min();
-    }
-    let sorted = |tracks: &[usize]| {
-        let mut sets = Vec::<(Option<usize>, Vec<usize>)>::new();
-        for &track in tracks {
-            match (first[track].map(|f| f.1), sets.last_mut()) {
-                (None, Some(set)) => set.1.push(track),
-                (at, _) => sets.push((at, vec![track])),
-            }
-        }
-        sets.sort_by_key(|s| s.0);
-        sets.into_iter().flat_map(|s| s.1).collect::<Vec<_>>()
-    };
-    let flat = |sort: bool| {
-        let next = |tracks: &[usize]| match sort {
-            true => sorted(tracks),
-            false => tracks.to_vec(),
-        };
-        let mut left = next(&top);
+    inside[count] = (0..count).filter(|&n| top[n]).collect();
+    let flat = |inside: &[Vec<usize>]| {
+        let mut left = inside[count].clone();
         left.reverse();
         let mut out = Vec::with_capacity(count);
         while let Some(n) = left.pop() {
             out.push(n);
-            left.extend(next(&inside[n]).into_iter().rev());
+            left.extend(inside[n].iter().rev());
         }
         out
     };
-    let order = flat(true);
-    let shown = order.iter().filter_map(|&n| own[n].filter(|o| !o.0));
-    (flat(false).is_sorted() && shown.is_sorted()).then_some(order)
+    if !flat(&inside).is_sorted() {
+        return None;
+    }
+    // First as they were saved, then as they are now.
+    for tracks in [&order.last, &order.now] {
+        let mut first = ranks(homes, count, tracks)?;
+        // A folder goes where the first of its tracks goes.
+        for n in (0..count).rev() {
+            let of = inside[n].iter().filter_map(|&t| first[t]);
+            first[n] = of.chain(first[n]).min();
+        }
+        for tracks in &mut inside {
+            *tracks = sorted(tracks, &first);
+        }
+    }
+    let own = ranks(homes, count, &order.now)?;
+    let order = flat(&inside);
+    let shown = order.iter().filter_map(|&n| own[n]);
+    shown.is_sorted().then_some(order)
 }
 
 /// The document with everything that has moved in it.
@@ -476,30 +475,29 @@ fn put_folders(
     Ok(())
 }
 
-/// The document with its tracks in the order of the session. None if they are,
-/// or if they cannot be put there.
+/// The document with its tracks in this order. None if they are, and an error if
+/// they cannot be put there.
 pub(super) fn arrange(
     raw: &[u8],
     doc: &Document,
     homes: &Homes,
     wish: &Order,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(mixer) = doc.mixer.as_ref().ok().and_then(|m| m.as_ref()) else {
-        return Ok(None);
-    };
+    let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+    let mixer = mixer.ok_or_else(unknown)?;
     let c = Container::parse(raw)?;
     let ids = mixer.strips.iter().map(|s| s.id).collect::<Vec<_>>();
     let mut single = ids.clone();
     single.sort_unstable();
     // Only the identifier says who is in a folder.
     if !desk::matches(mixer, doc) || !single.is_sorted_by(|a, b| a < b) {
-        return Ok(None);
+        return Err(unknown());
     }
     let folders = folders(&c, &ids)?;
-    let order = match wanted(mixer, &folders, homes, wish) {
-        Some(order) if !order.is_sorted() => order,
-        _ => return Ok(None),
-    };
+    let order = wanted(mixer, &folders, homes, wish).ok_or_else(unknown)?;
+    if order.is_sorted() {
+        return Ok(None);
+    }
     let mut out = Moves {
         data: c.data().to_vec(),
         spans: BTreeMap::new(),
