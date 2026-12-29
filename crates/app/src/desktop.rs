@@ -2107,7 +2107,7 @@ impl Studio {
                     show: &self.show,
                     solo: self.solo.has(i),
                     safe: self.solo.safe(i, &doc.tracks[i]),
-                    arm: self.arm.lamp(i, self.io.width(true)),
+                    arm: self.arm.lamp_now(i, self.io.width(true), &self.tape),
                     picked: picks.contains(&i),
                     doc,
                     track: i,
