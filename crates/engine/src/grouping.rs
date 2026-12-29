@@ -288,7 +288,7 @@ impl Session {
     }
 
     /// The tracks an edit reaches: shown members of the edit groups that are
-    /// on, and everything in folders.
+    /// on, and everything in folders that is not hidden.
     pub fn edit_tracks(&self, tracks: &BTreeSet<usize>) -> BTreeSet<usize> {
         let known = tracks.iter().copied().filter(|&i| i < self.tracks.len());
         let mut out = known.collect::<BTreeSet<_>>();
@@ -300,7 +300,8 @@ impl Session {
             }
         }
         for i in out.clone() {
-            out.extend(self.members(i));
+            let inside = self.members(i).into_iter();
+            out.extend(inside.filter(|&n| self.is_shown(n)));
         }
         out
     }
