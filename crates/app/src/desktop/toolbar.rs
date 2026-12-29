@@ -196,7 +196,7 @@ impl Studio {
         let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
         press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
         icons::mark(ui, place, "dropdown", LABEL);
-        egui::Popup::menu(&press).show(|ui| {
+        window::choices(&press, |ui| {
             for (value, name) in Units::ALL {
                 if ui.selectable_label(*units == value, name).clicked() {
                     *units = value;
@@ -375,7 +375,10 @@ impl Studio {
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let bars = Bars::new(doc, &self.score);
         let read = |frame| rulers::show(self.units, frame, &bars);
-        let range = self.cycle.active().unwrap_or(self.cursor..self.cursor);
+        let range = self
+            .span
+            .as_ref()
+            .map_or(self.cursor..self.cursor, tools::Span::range);
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
         let rolls = ["Pre-roll", "Post-roll", "Fade-in"];
         let selection = [
@@ -441,14 +444,18 @@ impl Studio {
                     let forward = name == "Fast Forward";
                     let held = press.is_pointer_button_down_on();
                     let clicked = press.clicked();
-                    let (fresh, long, spent) = ui.input(|i| {
+                    let (down, long, spent) = ui.input(|i| {
                         let since = i.pointer.press_start_time().unwrap_or(i.time);
                         let spent = f64::from(i.stable_dt.min(0.1));
-                        let released = i.pointer.any_released();
-                        let fresh = held && i.pointer.primary_pressed();
-                        let keyed = clicked && !released;
-                        (fresh || keyed, held && i.time - since > 0.4, spent)
+                        let down = held && i.pointer.primary_pressed();
+                        (down, held && i.time - since > 0.4, spent)
                     });
+                    // A step comes with the press. The click that follows adds
+                    // none, unless both came within one frame.
+                    let stepped = press.id.with("stepped");
+                    let before = ui.data(|d| d.get_temp(stepped)).unwrap_or(false);
+                    let fresh = down || clicked && !before;
+                    ui.data_mut(|d| d.insert_temp(stepped, held));
                     if fresh {
                         act = Some(Action::Seek(self.nudged(forward)));
                     } else if long {
