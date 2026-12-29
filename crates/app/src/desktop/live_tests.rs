@@ -2447,7 +2447,7 @@ fn a_long_count_off_leaves_room_for_fewer_passes() -> Result<()> {
     Ok(())
 }
 /// Beats last this many microseconds, first and from the second bar on.
-fn paced(desk: &mut Desk, [first, then]: [u32; 2]) -> Result<()> {
+fn paced(desk: &mut Desk, ppq: u16, [first, then]: [u32; 2]) -> Result<()> {
     let tempo = |tick, micros: u32| brotools_engine::midi::Event {
         tick,
         status: 255,
@@ -2457,9 +2457,9 @@ fn paced(desk: &mut Desk, [first, then]: [u32; 2]) -> Result<()> {
     let studio = &mut desk.studio;
     let mut doc = studio.doc.clone().unwrap();
     doc.song = Some(Box::new(brotools_engine::Song {
-        ppq: 480,
+        ppq,
         start: 0,
-        events: vec![tempo(0, first), tempo(1920, then)],
+        events: vec![tempo(0, first), tempo(4 * u64::from(ppq), then)],
         spread: vec![],
     }));
     studio.refresh(doc, studio.path.clone(), studio.pool.clone())
@@ -2468,11 +2468,20 @@ fn paced(desk: &mut Desk, [first, then]: [u32; 2]) -> Result<()> {
 fn a_count_off_goes_by_the_tempo_that_holds_where_it_begins() -> Result<()> {
     let mut desk = Desk::new()?;
     // The second bar begins inside the music, at half the speed.
-    paced(&mut desk, [50_000, 100_000])?;
+    paced(&mut desk, 480, [50_000, 100_000])?;
     let bar = 9600;
     let bars = rulers::Bars::new(desk.studio.doc.as_ref().unwrap(), &desk.studio.score);
     for (at, frames) in [(0, bar), (bar - 1, bar), (bar, 2 * bar), (bar + 1, 2 * bar)] {
         assert_eq!(bars.lasting(at, 1), (4, frames), "{at}");
+    }
+    // Many ticks share the frame that the change falls on.
+    for ppq in [24_000, 32_767] {
+        let mut fine = Desk::new()?;
+        paced(&mut fine, ppq, [50_002, 100_000])?;
+        let bars = rulers::Bars::new(fine.studio.doc.as_ref().unwrap(), &fine.studio.score);
+        for (at, frames) in [(bar - 1, bar), (bar, 2 * bar)] {
+            assert_eq!(bars.lasting(at, 1), (4, frames), "{ppq} {at}");
+        }
     }
     // What is left is told in the beats it began with.
     count(&mut desk);
