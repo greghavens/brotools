@@ -114,7 +114,8 @@ impl Chunks {
     }
 }
 
-/// The file has the very header of a `WavTake`, and whole frames.
+/// The file has the very header of a `WavTake`, and whole frames. Its room is
+/// still empty, since a time is only written once both sizes are.
 fn taken(file: &mut (impl Read + Seek)) -> Result<bool> {
     let mut head = vec![];
     file.seek(SeekFrom::Start(0))?;
@@ -129,7 +130,8 @@ fn taken(file: &mut (impl Read + Seek)) -> Result<bool> {
     let four = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
     let (channels, rate) = (two(FMT + 10), four(FMT + 12));
     let format = format(channels, rate).ok();
-    let room = [&b"JUNK"[..], b"bext"].contains(&&head[12..16]) && four(16) == TIMED as u32;
+    let empty = head[20..FMT].iter().all(|b| *b == 0);
+    let room = head[8..16] == *b"WAVEJUNK" && four(16) == TIMED as u32 && empty;
     let whole = u32::from_le_bytes(*size).checked_rem(u32::from(channels) * 4) == Some(0);
     Ok(room && whole && format.is_some_and(|f| head[FMT..] == f))
 }
