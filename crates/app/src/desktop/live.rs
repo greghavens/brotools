@@ -935,7 +935,7 @@ impl Studio {
         if self.tape.live.is_some() && self.drafting() {
             // Its copy would lack the take, and undo it when applied.
             (self.routes, self.locations, self.tempo) = (None, None, None);
-            (self.gain_editor, self.roll) = (None, None);
+            self.gain_editor = None;
             (self.synth, self.inspector) = (None, None);
             self.editing.dialog = None;
             self.status = format!("Error · {BUSY}");
