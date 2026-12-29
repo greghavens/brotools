@@ -392,6 +392,53 @@ fn callbacks_are_measured_against_the_time_they_have() {
     assert_eq!(heard, [195]);
     assert!(gauge.add(Duration::MAX, 0, 0).is_some());
 }
+/// The clicks of a count-off. They ring on into what follows, and go along to
+/// each player that goes on with the count-off.
+struct Clicks {
+    player: Player,
+    /// Frames until it starts, so that plug-ins delay it no less than the rest.
+    late: u64,
+    /// Stopped, and never heard again but for a fade.
+    over: bool,
+    fade: monitor::Transition,
+    spare: [[f32; 2]; overdub::CHUNK],
+}
+impl Clicks {
+    fn new(mut player: Player, late: u64) -> Self {
+        player.play();
+        Self {
+            player,
+            late,
+            over: false,
+            fade: monitor::Transition::default(),
+            spare: [[0.; 2]; overdub::CHUNK],
+        }
+    }
+    /// What was heard last fades, and nothing else begins meanwhile.
+    fn stop(&mut self) {
+        if !self.over {
+            self.over = true;
+            self.fade.restart(self.player.sample_rate());
+        }
+    }
+    fn add(&mut self, frames: &mut [[f32; 2]]) {
+        if self.over && self.fade.finished() {
+            return;
+        }
+        let own = &mut self.spare[..frames.len()];
+        own.fill([0.; 2]);
+        if !self.over {
+            let from = self.late.min(own.len() as u64) as usize;
+            self.late -= from as u64;
+            self.player.render(&mut own[from..]);
+            self.over = self.player.finished();
+        }
+        self.fade.apply(own);
+        for (x, own) in frames.iter_mut().flatten().zip(own.iter().flatten()) {
+            *x += own;
+        }
+    }
+}
 /// One player on the output stage.
 struct Renderer {
     player: Player,
@@ -413,10 +460,11 @@ struct Renderer {
     share: [f32; 2],
     /// When its take lets the inputs in, if not all the time.
     cue: Option<stage::Cue>,
-    /// Frames of silence before the player starts.
+    /// Frames of a count-off before the player starts.
     wait: u64,
     /// Where it last began, and the turns of its player by then.
     began: (u64, u64),
+    clicks: Option<Box<Clicks>>,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
@@ -447,6 +495,26 @@ impl Renderer {
             cue: None,
             wait: 0,
             began,
+            clicks: None,
+        }
+    }
+    fn count(&mut self, count: stage::Count) {
+        self.wait = count.frames;
+        self.clicks = count.player.map(|player| {
+            let late = self.player.latency().saturating_sub(player.latency());
+            Box::new(Clicks::new(player, late as u64))
+        });
+    }
+    /// All that reads faders for it.
+    fn players(&mut self) -> impl Iterator<Item = &mut Player> {
+        let clicks = self.clicks.iter_mut().map(|c| &mut c.player);
+        std::iter::once(&mut self.player).chain(clicks)
+    }
+    /// Goes on with the count-off of the last one, or with what rings of it.
+    fn take_over(&mut self, old: &mut Self) {
+        let goes_on = |last: &Arc<Control>| Arc::ptr_eq(last, &old.ctrl);
+        if self.follows.as_ref().is_some_and(goes_on) {
+            std::mem::swap(&mut self.clicks, &mut old.clicks);
         }
     }
     /// Between two blocks, before its first one.
@@ -571,6 +639,7 @@ impl Renderer {
             let count = frames.len() as u64;
             frames.fill([0.; 2]);
             self.transition.apply(frames);
+            self.click(frames);
             if let Some(cue) = &mut self.cue {
                 cue.gone += count;
             }
@@ -595,6 +664,16 @@ impl Renderer {
             *taken += self.share[0];
         }
         self.transition.apply(frames);
+        self.click(frames);
+    }
+    /// They fade by themselves, as another player may go on with them.
+    fn click(&mut self, frames: &mut [[f32; 2]]) {
+        if let Some(clicks) = &mut self.clicks {
+            if !self.playing || self.retiring {
+                clicks.stop();
+            }
+            clicks.add(frames);
+        }
     }
     /// After the last sample of the block.
     fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {

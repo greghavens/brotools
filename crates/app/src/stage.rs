@@ -168,6 +168,22 @@ impl Trouble {
     }
 }
 
+/// What passes before a player starts.
+#[derive(Default)]
+pub struct Count {
+    pub frames: u64,
+    /// Heard meanwhile, from the first of them on.
+    pub player: Option<Player>,
+}
+impl From<u64> for Count {
+    /// Without a sound.
+    fn from(frames: u64) -> Self {
+        Self {
+            frames,
+            player: None,
+        }
+    }
+}
 /// The tracks that inputs are heard through.
 struct Voice {
     strips: Strips,
@@ -355,7 +371,8 @@ impl Stage {
                 self.programs.give_back(old);
             }
             self.leaving = self.now.replace(new);
-            if let Some(old) = &self.leaving {
+            if let (Some(new), Some(old)) = (&mut self.now, &mut self.leaving) {
+                new.take_over(old);
                 old.ctrl.retire.store(true, Relaxed);
             }
         }
@@ -376,7 +393,7 @@ impl Stage {
         let mut voices = [&mut self.voice, &mut self.before, &mut self.fresh];
         let whole = self.line.whole(|| {
             for p in players.iter_mut().filter_map(|p| p.as_mut()) {
-                p.player.look();
+                p.players().for_each(Player::look);
             }
             #[cfg(test)]
             if let Some(meddle) = self.meddle.take() {
@@ -409,7 +426,7 @@ impl Stage {
                 self.curves.give_back((ctrl, old));
             }
             for p in players.into_iter().flatten() {
-                p.player.accept();
+                p.players().for_each(Player::accept);
             }
             for voice in voices.into_iter().flatten() {
                 voice.strips.accept();
@@ -595,18 +612,18 @@ impl Out {
     /// Starts with the next block, while whatever played until then fades. A
     /// clock ties it to a take.
     pub fn play(&mut self, player: Player, clock: Option<Arc<Clock>>) -> Result<Playback> {
-        self.play_cued(player, clock, None, 0)
+        self.play_cued(player, clock, None, Count::default())
     }
-    /// The same, after a count-off of `wait` frames, and with inputs that are
+    /// The same, after a count-off, and with inputs that are
     /// only heard for a part of it.
     pub fn play_cued(
         &mut self,
         player: Player,
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
-        wait: u64,
+        count: Count,
     ) -> Result<Playback> {
-        self.take_on(player, clock, cue, None, wait)
+        self.take_on(player, clock, cue, None, count)
     }
     /// Whether `turn` would be taken now.
     pub fn turns(&self) -> bool {
@@ -618,8 +635,11 @@ impl Out {
     }
     /// The same, from exactly where the last one is by then. That one plays
     /// until the new one starts, even if it is dropped before.
+    /// What that one has left of its count-off goes on unchanged.
     pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
-        let next = self.take_on(player, None, None, Some(last.ctrl.clone()), 0)?;
+        let (follows, count) = (Some(last.ctrl.clone()), Count::default());
+        let mut next = self.take_on(player, None, None, follows, count)?;
+        next.count = last.count.take();
         last.followed = true;
         Ok(next)
     }
@@ -629,7 +649,7 @@ impl Out {
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
         follows: Option<Arc<Control>>,
-        wait: u64,
+        count: Count,
     ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
@@ -638,7 +658,7 @@ impl Out {
         // It goes on with what the last one has left of its count-off.
         let left = follows.as_ref().map(|last| last.waits.load(Relaxed));
         let ctrl = Control {
-            waits: AtomicU64::new(left.unwrap_or(wait)),
+            waits: AtomicU64::new(left.unwrap_or(count.frames)),
             halt: halt.unwrap_or_default(),
             ..Default::default()
         };
@@ -648,13 +668,14 @@ impl Out {
             inserts: player.controls(),
             line: self.line.clone(),
             clock: clock.clone(),
+            count: count.player.as_ref().map(|p| (p.mixer(), p.controls())),
             followed: false,
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
         program.follows = follows;
-        program.player.lead();
         program.cue = cue;
-        program.wait = wait;
+        program.count(count);
+        program.players().for_each(Player::lead);
         self.programs.send(Box::new(program))?;
         Ok(playback)
     }
@@ -754,6 +775,8 @@ pub struct Playback {
     pub inserts: brotools_engine::plugins::Controls,
     line: Arc<Line>,
     clock: Option<Arc<Clock>>,
+    /// Faders and plug-ins of what is heard in the count-off.
+    pub count: Option<(Mixer, brotools_engine::plugins::Controls)>,
     /// The stage ends it when the next one starts.
     followed: bool,
 }

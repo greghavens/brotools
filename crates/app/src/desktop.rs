@@ -5,6 +5,7 @@ mod automation;
 mod beats;
 mod board;
 mod choices;
+mod click;
 mod clip_view;
 mod clipboard;
 mod count;
@@ -15,6 +16,7 @@ mod dialogs;
 mod edit_dialogs;
 mod edit_menus;
 mod edits;
+mod entry;
 mod faces;
 mod floats;
 mod focus;
@@ -245,8 +247,9 @@ struct Studio {
     paused: bool,
     rolls: rolls::Rolls,
     count: count::Count,
-    /// Beats and frames of the last count-off.
-    counted: (u64, u64),
+    /// The last count-off.
+    counted: click::Counted,
+    click: click::Click,
     /// The selection that plays by itself, with its post-roll.
     part: Option<std::ops::Range<u64>>,
     /// A preview took the output from a paused stream, which goes on later.
@@ -615,13 +618,15 @@ impl Studio {
         self.note_choice();
     }
     fn mix(&mut self) {
-        let _together = self.ears.change();
+        // A group or a solo changes on all tracks with one block.
+        let together = self.ears.change();
         self.hold_strips();
         self.ears.retry();
         if let Some(doc) = &self.doc {
             self.ears.level(&self.riding.staged(doc), &self.solo);
         }
         let current = self.set_strips();
+        drop(together);
         if !current && self.tape.live.is_none() {
             // The strip was built for another kind of pan, or as a silent take.
             // Prepare again on the next play.
@@ -812,7 +817,7 @@ impl Studio {
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.riding.follow(&places);
-                self.rack.follow(&places, old, &doc);
+                self.counted.follow(&self.rack.follow(&places, old, &doc));
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
                     if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
@@ -863,9 +868,17 @@ impl Studio {
         if let Some(next) = next.filter(|_| rolls && self.cursor < end)
             && let Some(mut old) = self.playback.take()
         {
-            match next.and_then(|p| self.roll(p, Some(&mut old), 0)) {
+            // Bars that still pass are heard on.
+            match next.and_then(|p| self.roll(p, Some(&mut old), Default::default())) {
                 // It fades as soon as the new one plays.
-                Ok(()) => self.retiring = Some((old, Instant::now())),
+                Ok(()) => {
+                    self.retiring = Some((old, Instant::now()));
+                    if self.playback.as_ref().is_some_and(|p| p.count.is_some()) {
+                        // The count-off was made for the session before.
+                        self.update_inserts();
+                        self.mix();
+                    }
+                }
                 Err(e) => {
                     self.cursor = old.ctrl.reached().min(end);
                     self.playback = Some(old);
@@ -895,13 +908,10 @@ impl Studio {
         p.go_on(self.cursor);
         Ok(p)
     }
-    /// Play this after a count-off of `count` frames, or have it go on from the
-    /// last one. It neither records nor punches.
-    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: u64) -> Result<()> {
-        let playback = match last {
-            None => self.start_after(p, count)?,
-            last => self.start(p, last)?,
-        };
+    /// Play this after a count-off, or have it go on from the last one. It
+    /// neither records nor punches.
+    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: stage::Count) -> Result<()> {
+        let playback = self.start_after(p, last, count)?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.playback = Some(playback);
         self.riding.goes_on();
@@ -1223,6 +1233,7 @@ impl Studio {
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
+                self.click.records = false;
                 let mut p = self.player(&doc)?;
                 let looped = self.cycle.active();
                 p.set_loop(looped.clone())?;
@@ -1245,7 +1256,7 @@ impl Studio {
                     None => p.seek(self.cursor.saturating_sub(before)),
                 }
                 self.quiet_auditions();
-                let count = self.count_off(&doc, p.position(), false);
+                let count = self.count_in(&doc, p.position());
                 self.roll(p, None, count)?;
                 self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
@@ -1577,6 +1588,7 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
+        let doc = &*self.click.apply(doc);
         let mut player = doc.metered(&self.path, &mut self.pool)?;
         self.riding.fresh(&*doc.heard()?);
         self.add_keys(doc, &mut player);
@@ -1597,6 +1609,7 @@ impl Studio {
         let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
             return Ok(());
         };
+        self.click.records = false;
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.playback = Some(self.start(player, None)?);
@@ -2540,6 +2553,7 @@ impl Studio {
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
                         shape: self.editors.shape,
+                        entry: self.editors.entry,
                         mode: self.mode,
                         grid: chosen,
                         x: &x,

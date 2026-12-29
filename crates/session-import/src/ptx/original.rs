@@ -14,11 +14,25 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+/// The track numbers in the mixer strips of a rewritten document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Strips {
+    /// Nothing to say about them.
+    Fine,
+    /// They look wrong and are still as they were. Without `tracks`, only those of
+    /// other playlists do.
+    Repairable { tracks: bool },
+    /// They looked wrong and follow the order of the strips now.
+    Repaired,
+    /// They are wrong, and the right ones cannot be told.
+    Wrong,
+}
 /// A document with the edits of a session in it. Nothing is on disk yet.
 pub struct Rewritten {
     pub bytes: Vec<u8>,
     /// Edits the document could not take, one per line.
     pub missing: Vec<String>,
+    pub strips: Strips,
     /// What opening the document shows.
     pub reopened: Session,
     /// The same with the sides of stereo tracks apart, as the document has them.
@@ -118,6 +132,8 @@ pub struct Original {
     audio: Option<PathBuf>,
     /// The native project that media paths are relative to.
     project: PathBuf,
+    /// The user wants to keep track numbers that look wrong.
+    kept: bool,
 }
 /// Where a recovered session belongs.
 #[derive(Serialize, Deserialize)]
@@ -237,6 +253,7 @@ impl Original {
             raw,
             audio: audio.map(Path::to_owned),
             project: project.to_owned(),
+            kept: false,
         }
     }
     pub fn path(&self) -> &Path {
@@ -270,8 +287,24 @@ impl Original {
     fn recordings(&self) -> &Path {
         self.audio.as_deref().unwrap_or(folder(&self.path))
     }
-    /// Puts the edits of a session into the document and reads the result.
+    /// The user keeps track numbers that look wrong, until the file is opened again.
+    pub fn keep_numbers(&mut self) {
+        self.kept = true;
+    }
+    pub fn numbers_kept(&self) -> bool {
+        self.kept
+    }
+    /// Puts the edits of a session into the document and reads the result. Track
+    /// numbers that look wrong stay.
     pub fn rewrite(&self, session: &Session) -> Result<Rewritten> {
+        self.write(session, false)
+    }
+    /// The same, and puts track numbers right that look wrong. Another program can
+    /// have meant them, so the user has to decide this.
+    pub fn rewrite_repaired(&self, session: &Session) -> Result<Rewritten> {
+        self.write(session, true)
+    }
+    fn write(&self, session: &Session, repair: bool) -> Result<Rewritten> {
         let picked = self.audio.is_some();
         let last = match (&self.last, &self.disk) {
             (Some(last), _) => Before::Known(last),
@@ -282,6 +315,7 @@ impl Original {
         let disk = self.disk.as_ref().filter(|d| **d != self.raw);
         let earlier = Earlier {
             disk: disk.map(|d| d.as_slice()),
+            repair,
             ..last.into()
         };
         super::save(&self.raw, audio, picked, &self.project, session, earlier)
@@ -379,6 +413,7 @@ impl Original {
             last: Some(Arc::new(parted)),
             audio,
             project,
+            kept: self.kept,
         };
         Ok(Moved {
             original,
@@ -510,6 +545,7 @@ impl Original {
             disk,
             audio: about.audio,
             project: about.project,
+            kept: false,
         }))
     }
 }

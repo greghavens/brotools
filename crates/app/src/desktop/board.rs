@@ -61,6 +61,7 @@ pub(super) struct Choice {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Do {
     New,
+    Click,
     Group(groups::Act),
     Rename,
     Batch,
@@ -392,6 +393,7 @@ impl Studio {
         };
         match what {
             Do::New => self.new_tracks(),
+            Do::Click => self.create_click()?,
             Do::Group(act) => self.group_act(act)?,
             Do::Rename => {
                 let own = *some()?.first().ok_or("select a track first")?;
@@ -866,6 +868,7 @@ impl Studio {
         p.item(ui, aux, "Convert Aux to Routing Folder", "", Do::Convert);
         ui.separator();
         self.render_menu(ui);
+        p.item(ui, open, "Create Click Track", "", Do::Click);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {

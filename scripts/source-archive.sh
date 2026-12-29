@@ -9,6 +9,9 @@ files = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "LICENSE", ".gitign
                                 ".cargo/config.toml", ".github/workflows/ci.yml",
                                 ".github/workflows/release.yml")]
 files += [Path("README.md"), Path("AGENTS.md")]
+# Sessions made by the generator of the importer's tests.
+files += [Path("crates/session-import/src/ptx/tests") / name
+          for name in ("old-numbers.dat", "lost-numbers.dat", "old-playlist.dat")]
 for root, patterns in {"crates": ["*.toml","*.rs"], "scripts":["*.sh"], "tools":["*.py"],
                        "packaging":["*.plist","*.sh","*.desktop","*.xml","*.iss","*.ps1","*.txt","AppRun","Containerfile","DS_Store","rust-version"], "docs":["*.html","*.css","*.jpg","*.png","*.webp","*.svg","*.woff2","*.txt",".nojekyll"],
                        "assets":["*.svg","*.png","*.ico","*.json","*.md"]}.items():

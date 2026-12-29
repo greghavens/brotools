@@ -482,7 +482,7 @@ impl Studio {
         let (Some(play), Some(doc)) = (&self.playback, &self.doc) else {
             return true;
         };
-        let Ok(levels) = groups::levels(&self.riding.staged(doc), &self.solo) else {
+        let Ok(mut levels) = groups::levels(&self.riding.staged(doc), &self.solo) else {
             return false;
         };
         let curves = self.riding.changed(&levels);
@@ -500,9 +500,12 @@ impl Studio {
             }
         }
         let mut fits = true;
-        for (i, mut level) in levels.into_iter().enumerate() {
+        for (i, level) in levels.iter_mut().enumerate() {
             level.mute |= self.silent(i, &doc.tracks[i]);
-            fits &= play.mixer.set(i, &level);
+            fits &= play.mixer.set(i, level);
+        }
+        if let Some((mixer, _)) = &play.count {
+            self.counted.level(&levels, mixer);
         }
         self.riding.late = false;
         fits

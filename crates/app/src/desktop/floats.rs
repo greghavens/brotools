@@ -237,9 +237,23 @@ impl Studio {
             self.count_field(ui, at(o, 18., 8., 11., 137.), &count);
         }
         let top = if full { 72. } else { 13. };
+        let place = at(o, top, 46., 20., 31.);
+        let on = self.click.on;
+        let press = key(
+            ui,
+            place,
+            Key::new("Metronome Click", "Metronome Click").lit(on, BLUE),
+        );
+        icons::mark(ui, place, "metronome", if on { C::WHITE } else { LABEL });
+        if press.double_clicked() {
+            // The first of both clicks has turned it over.
+            self.turn_click();
+            self.open_count();
+        } else if press.clicked() {
+            self.turn_click();
+        }
         for (left, name, art, on) in [
             (11., "Wait for Note", "wait-for-note", false),
-            (46., "Metronome Click", "metronome", false),
             (81., "MIDI Merge", "midi-merge", false),
             // The session always follows its tempo map.
             (116., "Tempo Ruler Enable", "conductor", true),

@@ -54,10 +54,10 @@ impl From<audio_io::Pick> for Inputs {
 }
 
 /// What passes around a take. It is captured as well, but is no part of it.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Around {
-    /// Frames of a count-off, in which nothing plays yet.
-    pub count: u64,
+    /// A count-off, in which the timeline stands still.
+    pub count: stage::Count,
     /// Frames that are played before the take and after it.
     pub rolls: [u64; 2],
     /// Tracks whose inputs are heard in the take only, and in the count-off.
@@ -808,8 +808,8 @@ impl Multitrack {
         player.approach(start - before);
         let mut clock = Clock::new(rate, player.latency() as u64, independent);
         // Without an end there is nothing after it.
-        clock.rolls = [count + before, passes.map_or(0, |_| after)];
-        clock.counted = count;
+        clock.rolls = [count.frames + before, passes.map_or(0, |_| after)];
+        clock.counted = count.frames;
         let clock = Arc::new(clock);
         let tied = Some(clock.clone());
         let (mut take, capture) =
@@ -835,7 +835,7 @@ impl Multitrack {
                 open: if before == 0 { 0..end } else { start..end },
                 gone: 0,
                 fade,
-                wait: count,
+                wait: count.frames,
             }
         });
         match out.play_cued(player, tied, cue, count) {

@@ -389,7 +389,7 @@ fn backing(doc: &Session, armed: &BTreeSet<usize>) -> Result<Session> {
 }
 /// A generator sounds with the input already. It keeps its place, as controls
 /// are found by it.
-fn still(insert: &mut Insert) {
+pub(super) fn still(insert: &mut Insert) {
     if insert.plugin == "signal" {
         insert.params.insert("level".into(), -95.);
     }
@@ -679,7 +679,8 @@ impl Studio {
     /// the next frame.
     fn trade(&mut self) {
         let _together = self.ears.change();
-        self.mix();
+        // A take cannot stop for what does not fit.
+        self.set_strips();
         self.open_inputs();
     }
     /// The armed tracks, each with the other side of its pair.
@@ -743,7 +744,9 @@ impl Studio {
         }
         let rolled = !quick && (before > 0 || after > 0);
         let first = start - before * u64::from(rolled);
-        let count = self.count_off(&doc, first, true);
+        self.click.records = true;
+        let counted = self.count_in(&doc, first);
+        let count = counted.frames;
         // The files hold what comes before the first pass too.
         let ahead = count.saturating_add(before);
         let end = length.map_or(u64::MAX, |n| start + n);
@@ -754,16 +757,32 @@ impl Studio {
             false if rolled => around(&doc, &tracks, start..until)?,
             false => backing(&doc, &tracks)?,
         };
-        if looped {
-            // The loop may reach past the last clip.
-            rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
+        // The loop may reach past the last clip, and so may the click.
+        let clicks = !click::clicking(&doc).is_empty();
+        let least = rest.minimum_frames;
+        let own = rest.end()?;
+        if looped || clicks {
+            let most = record::riff_limit(multitrack::widest(&armed));
+            let far = length.map_or(start.saturating_add(most), |_| end.saturating_add(after));
+            rest.minimum_frames = Some(least.unwrap_or(0).max(far));
         }
         self.quiet_auditions();
         self.end_playback("Stopped");
-        let mut player = self.player(&rest)?;
+        let mut player = match self.player(&rest) {
+            // More beats than can be counted still leave a take.
+            Err(_) if clicks && !looped => {
+                rest.minimum_frames = least;
+                self.player(&rest)?
+            }
+            player => player?,
+        };
         player.set_loop(range.filter(|_| looped))?;
         if rolled && !looped && length.is_some() {
             player.end_at(end.saturating_add(after));
+        }
+        if clicks && !looped {
+            // Nothing else goes on for that.
+            player.rest_at(own);
         }
         // Whether the devices share a clock shows later, so none is assumed.
         let delay = player.latency() as u64;
@@ -796,7 +815,7 @@ impl Studio {
             (0..doc.tracks.len()).map(gate).collect::<stage::Gates>()
         });
         let around = multitrack::Around {
-            count,
+            count: counted,
             rolls: if rolled { [before, after] } else { [0; 2] },
             cue: cue.clone(),
         };

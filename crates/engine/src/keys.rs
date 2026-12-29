@@ -169,6 +169,9 @@ impl Keys {
     pub fn end_at(&mut self, frame: u64) {
         self.player.end_at(frame);
     }
+    pub fn rest_at(&mut self, frame: u64) {
+        self.player.rest_at(frame);
+    }
     pub fn turn(&mut self, playing: bool) {
         self.player.playing = playing;
     }
