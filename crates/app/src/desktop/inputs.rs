@@ -37,6 +37,7 @@ pub(super) struct Inputs {
     asked: Option<Receiver<Names>>,
     /// Where the choice is kept.
     file: Option<PathBuf>,
+    pub take: keytake::KeyTake,
 }
 impl Inputs {
     /// The names of the keyboards that are switched on.
