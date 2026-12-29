@@ -362,3 +362,79 @@ pub(super) fn survives_in_place(song: &Path, audio: &Path, raw: &[u8]) {
         (now, known) = (next, bytes);
     }
 }
+
+#[test]
+fn two_recordings_in_one_stored_file_stop_a_save_elsewhere() {
+    let mut blocks = sample();
+    let mono = |name| (name, 1, 96_000);
+    blocks[0] = media(&[mono("Mono.wav"), ("Wide.wav", 2, 48_000), mono("mono.wav")]);
+    let mut song = Song::new();
+    let files = song.path.parent().unwrap().join("Audio Files");
+    if files.join("mono.wav").exists() {
+        return;
+    }
+    // Equal bytes in two files are fine, one file with two names is not.
+    fs::copy(files.join("Mono.wav"), files.join("mono.wav")).unwrap();
+    song.raw = document(&blocks, 0xc5);
+    fs::write(&song.path, &song.raw).unwrap();
+    let (now, original) = song.open();
+    let away = song.dir.path().join("Away");
+    let there = away.join("Audio Files");
+    fs::create_dir_all(&there).unwrap();
+    let far = away.join("Song.ptx");
+    let out = || original.rewrite(&now).unwrap();
+    let plan = original.plan_copies(&far, &out()).unwrap();
+    fs::copy(files.join("Mono.wav"), there.join("Mono.wav")).unwrap();
+    fs::hard_link(there.join("Mono.wav"), there.join("mono.wav")).unwrap();
+    // Refused while planning, and if the link turns up after that.
+    let error = original.plan_copies(&far, &out()).err().unwrap();
+    assert!(error.to_string().contains("are one file"), "{error}");
+    let error = original.save_as(&far, out(), &plan, &now).err().unwrap();
+    assert!(error.to_string().contains("are one file"), "{error}");
+    assert!(!far.exists());
+}
+
+#[test]
+fn the_last_check_comes_after_everything_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let [file, other] = ["Song.ptx", "Mono.wav"].map(|n| dir.path().join(n));
+    use super::super::original::publish;
+    fs::write(&other, b"ours").unwrap();
+    let check = || match fs::read(&other)? == b"ours" {
+        true => Ok(()),
+        false => Err("changed".into()),
+    };
+    // Something changes while the file is being written.
+    let write = |f: &mut tempfile::NamedTempFile| {
+        fs::write(f.path(), b"song")?;
+        Ok(fs::write(&other, b"theirs")?)
+    };
+    assert!(publish(&file, write, check).is_err() && !file.exists());
+    fs::write(&other, b"ours").unwrap();
+    publish(&file, |f| Ok(fs::write(f.path(), b"song")?), check).unwrap();
+    assert!(fs::read(&file).unwrap() == b"song");
+}
+
+#[test]
+fn a_replaced_recording_shows_with_the_same_size_and_time() {
+    let song = Song::new();
+    let (now, original) = song.open();
+    let away = song.dir.path().join("Away");
+    fs::create_dir(&away).unwrap();
+    let out = original.rewrite(&now).unwrap();
+    let plan = original.plan_copies(&away.join("Song.ptx"), &out).unwrap();
+    plan.carry_out(&away).unwrap();
+    let stamps = plan.confirm(&away).unwrap();
+    let there = away.join("Audio Files/Mono.wav");
+    let mut bytes = fs::read(&there).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let time = fs::metadata(&there).unwrap().modified().unwrap();
+    let next = away.join("next");
+    fs::write(&next, &bytes).unwrap();
+    let file = fs::File::options().write(true).open(&next).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    fs::rename(&next, &there).unwrap();
+    assert_eq!(fs::metadata(&there).unwrap().modified().unwrap(), time);
+    assert!(plan.unchanged(&away, &stamps).is_err());
+}
