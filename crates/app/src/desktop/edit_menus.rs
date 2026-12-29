@@ -258,6 +258,14 @@ impl Studio {
         ui.menu_button("Clip Gain", |ui| {
             p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
             later(ui, &["Bypass Clip Gain", "Render Clip Gain"]);
+            let line = match self.clip_show.gain_line {
+                true => "Hide Clip Gain Line",
+                false => "Show Clip Gain Line",
+            };
+            if ui.button(line).clicked() {
+                ui.close();
+                self.clip_show.gain_line ^= true;
+            }
         });
         if let Some(what) = p.0 {
             self.perform(what);

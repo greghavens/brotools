@@ -11,6 +11,7 @@ macro_rules! marks {
 }
 marks![
     "automation-follows-edit",
+    "clip-gain",
     "clock-small",
     "conductor",
     "count-off",
