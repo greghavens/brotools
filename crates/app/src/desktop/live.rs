@@ -162,6 +162,9 @@ impl Live {
     pub fn stop(&mut self) {
         if self.stopping.is_none() {
             self.stopping = Some(Instant::now());
+            if let Some(take) = &self.take {
+                take.leave();
+            }
             self.ctrl.command.store(PAUSE, SeqCst);
         }
     }
