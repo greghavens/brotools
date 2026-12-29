@@ -767,10 +767,11 @@ impl Studio {
     fn run(&mut self, a: Action) -> Result<()> {
         if let Some(live) = &mut self.tape.live {
             return match a {
-                Action::Play | Action::Stop | Action::Record => {
+                Action::Play | Action::Stop => {
                     live.stop();
                     Ok(())
                 }
+                Action::Record => self.press_live(),
                 Action::Cancel => {
                     live.cancel();
                     Ok(())
@@ -783,6 +784,9 @@ impl Studio {
             return Ok(());
         }
         let idle = self.playback.is_none() || self.paused;
+        if matches!(a, Action::Play) && idle && self.punches() {
+            return self.begin_punches();
+        }
         if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
             return self.record();
         }
@@ -1299,7 +1303,8 @@ impl Studio {
     }
     /// Whether a recording is kept from sounding by other than its own mute.
     fn silent(&self, i: usize, t: &brotools_engine::Track) -> bool {
-        self.solo.hides(i, t) || self.arm.only().contains(&i)
+        let live = self.tape.live.as_ref();
+        self.solo.hides(i, t) || self.arm.only().contains(&i) || live.is_some_and(|l| l.punched(i))
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
@@ -1333,7 +1338,10 @@ impl Studio {
     fn poll_playback(&mut self, ctx: &egui::Context) {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
-        self.meters.listen(mixer, strips, self.arm.only());
+        let mut other = self.arm.only().clone();
+        let live = self.tape.live.as_ref();
+        other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
+        self.meters.listen(mixer, strips, &other);
         self.hear_load();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
