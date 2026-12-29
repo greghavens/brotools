@@ -739,14 +739,14 @@ fn a_player_follows_the_last_one_to_the_frame() -> Result<()> {
     for retired in [false, true] {
         let mut desk = Desk::new(2, 0, 256, &[])?;
         let player = desk.silence(48_000)?;
-        let last = desk.out.play(player, None)?;
+        let mut last = desk.out.play(player, None)?;
         desk.steps(4);
         let seen = last.ctrl.position.load(Relaxed);
         assert!(seen > 0);
         // A change holds the next one back while the last one plays.
         let change = desk.out.change();
         let player = desk.silence(48_000)?;
-        let next = desk.out.follow(player, &last)?;
+        let next = desk.out.follow(player, &mut last)?;
         desk.step();
         let one = last.ctrl.position.load(Relaxed) - seen;
         assert!(one > 0);
@@ -759,5 +759,39 @@ fn a_player_follows_the_last_one_to_the_frame() -> Result<()> {
         assert_eq!(next.ctrl.position.load(Relaxed), seen + 2 * one);
         assert!(last.ctrl.retire.load(Relaxed));
     }
+    Ok(())
+}
+/// Two follow each other before either has started.
+#[test]
+fn what_is_heard_plays_until_the_next_one_starts() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 256, &[])?;
+    let player = desk.silence(48_000)?;
+    let mut a = desk.out.play(player, None)?;
+    desk.steps(4);
+    let first = a.ctrl.clone();
+    let change = desk.out.change();
+    let player = desk.silence(48_000)?;
+    let mut b = desk.out.follow(player, &mut a)?;
+    drop(a);
+    let player = desk.silence(48_000)?;
+    let c = desk.out.follow(player, &mut b)?;
+    let second = b.ctrl.clone();
+    drop(b);
+    let mut at = first.position.load(Relaxed);
+    for _ in 0..3 {
+        desk.step();
+        let now = first.position.load(Relaxed);
+        assert!(now > at && !first.retire.load(Relaxed));
+        at = now;
+    }
+    drop(change);
+    desk.step();
+    assert!(first.retire.load(Relaxed));
+    assert!(second.position.load(Relaxed) > at);
+    // The last one takes over once the first is silent.
+    desk.steps(20);
+    assert!(second.retire.load(Relaxed) && !c.ctrl.retire.load(Relaxed));
+    let blocks = (c.ctrl.position.load(Relaxed) - at) / 256;
+    assert_eq!(blocks, 21);
     Ok(())
 }
