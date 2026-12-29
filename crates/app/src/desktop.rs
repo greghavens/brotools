@@ -2277,13 +2277,17 @@ impl Studio {
                         .and_then(find)
                         .map(|h| (i, h.0));
                 }
+                let pairs = match self.waves.overlapped || self.clip_show.shadows {
+                    true => waves::overlaps(shown, &order, drawing.frames(lane)),
+                    false => Vec::new(),
+                };
                 let crossings = match self.waves.overlapped {
-                    true => waves::crossings(shown, &order, drawing.frames(lane)),
+                    true => waves::crossings(shown, &pairs),
                     false => Default::default(),
                 };
                 let shadows = match self.clip_show.shadows {
-                    true => waves::overlaps(shown, &order, drawing.frames(lane)),
-                    false => Vec::new(),
+                    true => waves::covers(shown, &pairs),
+                    false => Default::default(),
                 };
                 let look = clip_view::Look {
                     show: self.clip_show,
@@ -2342,15 +2346,13 @@ impl Studio {
                     }
                     look.paint(ui, &cp, clip, rect, (ink, own.sides.len()));
                     // Clips above this one cover the rest of the shadow.
-                    for &(above, _) in shadows.iter().filter(|s| s.1 == j) {
-                        if !shown[above].crossfades(clip) {
-                            clip_view::shadow(&cp, place(&shown[above]), rect);
-                        }
+                    if let Some(above) = shadows.get(&j) {
+                        clip_view::shadows(&cp, above.iter().map(|&k| place(&shown[k])), rect);
                     }
                     let edge = if selected { C::WHITE } else { C::BLACK };
                     p.rect_stroke(rect, 1., Stroke::new(1_f32, edge), egui::StrokeKind::Inside);
                 }
-                clip_view::groups(&p, shown, lane, x);
+                clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if let Some(strip) = &self.editing.strip {
                     strip.show(&p, i, lane, x);
                 }
@@ -2469,7 +2471,10 @@ impl Studio {
                         x(clip.start)..=x(clip.start + clip.frames),
                         row.y_range(),
                     );
-                    let rect = whole.shrink2(vec2(0., 1.)).intersect(p.clip_rect());
+                    // Its full height, also where a part of the track is out of sight.
+                    let seen = p.clip_rect().x_range();
+                    let rect = whole.shrink2(vec2(0., 1.));
+                    let rect = rect.intersect(Rect::from_x_y_ranges(seen, rect.y_range()));
                     if self.clip_show.transparent && rect.is_positive() {
                         let sides = self.pool.sounds(&self.path, doc.sample_rate, clip);
                         p.rect_filled(rect, 1., C::from_white_alpha(28));
