@@ -230,16 +230,16 @@ impl<'a> Bars<'a> {
     }
     /// The frame of a place, whatever its bar has room for.
     pub fn at(&self, [bar, beat, tick]: [u64; 3]) -> u64 {
-        self.frame(self.along(bar, 0, beat.saturating_sub(1), tick))
+        self.frame(self.onward(bar, 0, beat.saturating_sub(1), tick))
     }
     /// The frame this many bars, beats and ticks on, which `length` tells.
     pub fn on(&self, from: u64, [bars, beats, ticks]: [u64; 3]) -> u64 {
         let tick = self.tick(from);
         let bar = self.bar(tick);
         let into = fine(tick) - self.edge(bar);
-        self.frame(self.along(bar.saturating_add(bars), into, beats, ticks))
+        self.frame(self.onward(bar.saturating_add(bars), into, beats, ticks))
     }
-    fn along(&self, bar: u64, into: u128, beats: u64, ticks: u64) -> u64 {
+    fn onward(&self, bar: u64, into: u128, beats: u64, ticks: u64) -> u64 {
         let start = (self.edge(bar) + into).min(self.edge(bar.saturating_add(1)));
         let beat = u128::from(beats) * self.meter(bar).beat(self.ppq);
         let rest = u128::from(ticks) * u128::from(self.ppq) * FINE / u128::from(TICKS);
