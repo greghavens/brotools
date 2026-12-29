@@ -203,7 +203,7 @@ impl Strips {
                 self.at..next,
                 0,
                 (&player.mixer, Some(trims)),
-                &player.curves,
+                (&player.curves, None),
                 Link::Give(&mut self.feed, n * TILE, bus, keys),
             );
             self.at = next;
@@ -227,6 +227,6 @@ fn levels(
     }
 }
 /// A strip that is not heard never has a level to lose.
-fn shut([_, _, left, right, ..]: Levels) -> Levels {
-    [[0.; 2], [0.; 2], left, right, [0.; 2], [0.; 2]]
+fn shut([_, _, left, right]: Levels) -> Levels {
+    [[0.; 2], [0.; 2], left, right]
 }
