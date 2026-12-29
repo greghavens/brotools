@@ -140,6 +140,8 @@ impl Studio {
         self.settle_point();
         let seen = |t| t < tracks && board::seen(&doc, t);
         self.editors.edit.again(&to.edit, &doc, seen);
+        let every = self.instruments();
+        self.editors.edit.leave_hidden(&every, seen);
         for ed in &mut self.editors.open {
             if let Some((_, hand)) = to.windows.iter().find(|w| w.0 == ed.id) {
                 let shown: &BTreeSet<usize> = &ed.shown;
