@@ -22,15 +22,21 @@ pub(super) struct Usage {
 #[derive(Default)]
 struct Load {
     now: f32,
+    heard: Option<Instant>,
     peak: Option<(f32, Instant)>,
 }
 impl Load {
-    fn hear(&mut self, fresh: f32, at: Instant) {
-        self.now = (self.now * 0.95).max(fresh);
+    /// What is left of a load after a second without a higher one.
+    const FALL: f32 = 0.05;
+    /// Take up the highest load since the last time, or None without playback.
+    fn hear(&mut self, fresh: Option<f32>, at: Instant) {
+        let passed = self.heard.replace(at).map_or(Duration::ZERO, |h| at - h);
+        let left = self.now * Self::FALL.powf(passed.as_secs_f32());
+        self.now = fresh.map_or(0., |f| f.max(left));
         let old = self.peak.filter(|p| at.duration_since(p.1) < HOLD);
         self.peak = match old {
-            Some(old) if old.0 > fresh => Some(old),
-            _ => Some((fresh, at)),
+            Some(old) if old.0 > self.now => Some(old),
+            _ => Some((self.now, at)),
         };
     }
 }
@@ -132,7 +138,7 @@ impl Studio {
     /// Take up what the audio callback measured since the last frame.
     pub(super) fn hear_load(&mut self) {
         let fresh = self.playback.as_ref().map(|p| p.ctrl.load.swap(0, Relaxed));
-        let fresh = fresh.unwrap_or(0) as f32 / 1000.;
+        let fresh = fresh.map(|f| f as f32 / 1000.);
         self.usage.load.hear(fresh, Instant::now());
     }
     pub(super) fn usage_window(&mut self, ctx: &egui::Context) -> Option<Action> {
@@ -196,15 +202,33 @@ mod tests {
         let start = Instant::now();
         let after = |s: f32| start + Duration::from_secs_f32(s);
         let mut load = Load::default();
-        load.hear(0.5, start);
-        load.hear(0.2, after(1.));
+        load.hear(Some(0.5), start);
+        load.hear(Some(0.2), after(0.1));
         assert_eq!(load.peak.unwrap().0, 0.5);
         assert!(load.now < 0.5 && load.now > 0.2);
-        load.hear(0.7, after(2.));
-        load.hear(0.1, after(4.9));
+        load.hear(Some(0.7), after(2.));
+        load.hear(Some(0.1), after(4.9));
         assert_eq!(load.peak.unwrap().0, 0.7);
-        load.hear(0.1, after(5.1));
+        load.hear(Some(0.1), after(5.1));
         assert_eq!(load.peak.unwrap().0, 0.1);
+    }
+    #[test]
+    fn the_load_falls_with_time_and_ends_with_the_playback() {
+        let start = Instant::now();
+        let after = |s: f32| start + Duration::from_secs_f32(s);
+        let (mut often, mut once) = (Load::default(), Load::default());
+        for load in [&mut often, &mut once] {
+            load.hear(Some(1.), start);
+        }
+        (1..=100).for_each(|n| often.hear(Some(0.), after(n as f32 / 100.)));
+        once.hear(Some(0.), after(1.));
+        assert!((often.now - once.now).abs() < 0.001 && once.now < 0.1);
+        // The mark is never below the bar.
+        once.hear(Some(1.), after(2.));
+        once.hear(Some(0.), after(5.01));
+        assert!(once.peak.unwrap().0 >= once.now);
+        often.hear(None, after(1.1));
+        assert_eq!((often.now, often.peak.unwrap().0), (0., 1.));
     }
     #[test]
     fn the_window_shows_this_computer() {
