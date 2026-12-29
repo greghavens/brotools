@@ -43,6 +43,7 @@ fn mark(w: &mut Shown, range: std::ops::Range<u64>, tracks: (usize, usize)) {
     span.extend(tracks.1, range.end);
     w.studio.selection = None;
     w.studio.span = Some(span);
+    w.studio.picked();
     w.frame(vec![]);
 }
 /// Key, velocity and length of every note.
@@ -505,7 +506,22 @@ fn only_the_user_makes_a_range_the_last_choice() -> Result<()> {
         assert!(w.studio.span.as_ref().unwrap().range().is_empty());
         w.studio.toggle_zoom();
     };
-    for step in [freeze, zoom] {
+    // The transport moves the insertion point between the two.
+    let rolled: Step = |w| {
+        w.studio.zooming.toggle.choices.collapse = true;
+        w.studio.toggle_zoom();
+        w.studio.cursor = 30_000;
+        w.studio.settle_point();
+        w.studio.toggle_zoom();
+    };
+    // A command from the menu of another track that does not work.
+    let menu: Step = |w| {
+        w.studio.track_do_on(1, board::Do::Rename);
+        assert!(w.studio.board.before.is_some());
+        w.studio.board.dialog = None;
+        w.studio.choose_again();
+    };
+    for step in [freeze, zoom, rolled, menu] {
         let mut w = window()?;
         mark(&mut w, 0..5_000, (0, 2));
         choose_in_a_window(&mut w);
@@ -520,8 +536,58 @@ fn only_the_user_makes_a_range_the_last_choice() -> Result<()> {
         // line already, so nothing else moves.
         let now = times(&w);
         w.studio.mark(range.unwrap())?;
+        w.studio.picked();
         press(&mut w, Page::Quantize, set);
         assert_eq!(times(&w), now, "{}", w.studio.status);
+    }
+    Ok(())
+}
+#[test]
+fn edits_elsewhere_leave_notes_the_last_choice() -> Result<()> {
+    type Step = fn(&mut Shown) -> Result<()>;
+    let level: Step = |w| {
+        let mut doc = w.studio.doc.clone().unwrap();
+        doc.tracks[0].gain = 0.5;
+        let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+        w.studio.refresh(doc, path, pool)
+    };
+    let inactive: Step = |w| {
+        w.studio.rework("Made inactive", |d, _, _| {
+            let one = std::collections::BTreeSet::from([0]);
+            d.set_active(&one, false)?;
+            Ok(one)
+        })
+    };
+    // Only the clips are quantized, and the range goes along with them.
+    let clips: Step = |w| {
+        press(w, Page::Quantize, |o| {
+            o.settings.note = Some((4, Shape::Straight));
+            (o.settings.audio, o.settings.starts, o.settings.ends) = (true, false, false);
+        });
+        assert_eq!(w.studio.status, "Quantized 1 clip");
+        Ok(())
+    };
+    let copied: Step = |w| {
+        w.studio.action(Action::Duplicate);
+        assert!(!w.studio.status.starts_with("Error"), "{}", w.studio.status);
+        Ok(())
+    };
+    for step in [level, inactive, clips, copied] {
+        let mut w = window()?;
+        let mut doc = w.studio.doc.clone().unwrap();
+        let clip = &mut doc.tracks[0].clips[0];
+        (clip.start, clip.offset, clip.frames) = (20_000, 0, 2_000);
+        let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+        w.studio.refresh(doc.clone(), path, pool)?;
+        // A note in the Edit window, a range, and then the note in a window.
+        w.studio.editors.edit.choose(&doc, Notes::from([(2, 0)]));
+        mark(&mut w, 19_000..23_000, (0, 0));
+        choose_in_a_window(&mut w);
+        step(&mut w)?;
+        let change = Change::Transpose(brotools_engine::Pitch::By(12));
+        w.studio.action(Action::Command(Command::Notes(change)));
+        let keys = notes(&w).into_iter().map(|n| n.0).collect::<Vec<_>>();
+        assert_eq!(keys, [60, 74, 64, 65], "{}", w.studio.status);
     }
     Ok(())
 }
@@ -537,6 +603,7 @@ fn a_clip_that_cannot_be_quantized_does_not_fall_back_on_older_notes() -> Result
     choose_in_a_window(&mut w);
     assert_eq!(w.studio.picked_notes()?.len(), 1);
     // The clip is chosen after the note.
+    w.studio.picked();
     w.studio.selection = Some((0, 0));
     let before = times(&w);
     press(&mut w, Page::Quantize, |o| {
