@@ -639,6 +639,38 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
+    fn escape_gives_up_a_move_or_a_trim() -> Result<()> {
+        for (from, to) in [(0.3, 0.6), (0.998, 0.75), (0.002, 0.25)] {
+            let mut window = Window::new()?;
+            let before = window.clips(0);
+            let (from, to) = (window.at(from, 0, 0.7), window.at(to, 0, 0.7));
+            let button = |pressed| egui::Event::PointerButton {
+                pos: if pressed { from } else { to },
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.frame(vec![button(true)]);
+            window.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+            window.frame(vec![egui::Event::PointerMoved(to)]);
+            assert!(window.studio.drag.is_some());
+            window.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            assert!(window.studio.drag.is_none());
+            assert_eq!(window.clips(0), before);
+            window.frame(vec![button(false)]);
+            window.frame(vec![]);
+            assert_eq!(window.clips(0), before);
+        }
+        Ok(())
+    }
+    #[test]
     fn grabbing_moves_and_the_grid_snaps() -> Result<()> {
         let mut window = Window::new()?;
         window.studio.mode = Mode::Grid;
