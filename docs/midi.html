@@ -89,6 +89,17 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
 <li><strong>Select/Split Notes</strong> (<kbd>Alt</kbd>+<kbd>Y</kbd>) picks from the selected notes by pitch, or takes the top or bottom notes of each chord. Notes that start within 32 ticks of each other are a chord. Velocity, duration and the position in the bar narrow it down: <code>2|480</code> is halfway through the second beat in 4/4. <strong>Select notes</strong> leaves only those selected. <strong>Split notes</strong> copies or cuts them to the clipboard, to a new track, or to a new track for each pitch. New tracks keep the sound and inserts of the old one, and <strong>Include all continuous MIDI data</strong> takes its controllers along. With nothing selected, click a MIDI track to pick from all its notes.</li>
 </ul>
 <p><strong>Limit to</strong> keeps the results in a range. <strong>Randomize</strong> varies them: 50% goes up to a quarter above and below. If a note would leave the MIDI range or end another note of its key, nothing changes and the status line says why.</p>
+<h2 id="step-input">Entering notes step by step</h2>
+<p>Switch your keyboard on in <strong>Setup → MIDI → Input Devices…</strong>. Then place the cursor, choose <strong>Event → MIDI Operations → Step Input…</strong> and turn on <strong>Enable</strong>. Playback has to be stopped, and the window has to stay open.</p>
+<ol>
+<li>Choose the track under <strong>Destination</strong>, and how far each step goes under <strong>Step Increment</strong>.</li>
+<li>Play a note or a chord and let go. It is written at the cursor, which moves on by one step. Keys pressed before all the others are up belong to one chord.</li>
+<li><strong>Next Step</strong> leaves a rest. While you hold a key it is called <strong>Increment</strong> and makes the note longer by one step. You can choose another value first, so a note can have any length.</li>
+<li><strong>Undo Step</strong> removes the last note or rest. While you hold a key it is called <strong>Decrement</strong> and takes back the last step you added. <strong>Redo Step</strong> brings back what you undid.</li>
+</ol>
+<p><strong>Note Length</strong> is how much of its step a note sounds. <strong>Set Velocity To</strong> gives all notes the same velocity.</p>
+<p>A pad or controller can press the three buttons. Click the field below a button, play the pad, and press <kbd>Enter</kbd>. <kbd>Backspace</kbd> removes it.</p>
+<p>With <strong>Enable Numeric Keypad Shortcuts</strong>, the keys <kbd>1</kbd> <kbd>2</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd> <kbd>8</kbd> choose a whole to a sixty-fourth note, <kbd>.</kbd> dotted and <kbd>3</kbd> the tuplet. <kbd>Enter</kbd> is <strong>Next Step</strong> and <kbd>0</kbd> is <strong>Undo Step</strong>. The number keys above the letters do the same.</p>
 <h2 id="tempo-changes">Tempo changes</h2>
 <p>Choose <strong>MIDI → Edit tempo map…</strong> in a session with a MIDI track. Use <strong>Cursor</strong> for the nearest tick, enter a tempo in beats per minute and apply. Click a listed event to replace or remove it.</p>
 <p>For audio recorded without a click, select a stretch that is a whole number of bars or beats and choose <strong>Event → Identify Beat…</strong> (<kbd>Ctrl</kbd>+<kbd>I</kbd>). Type the bar and beat it starts and ends at. The bars and MIDI notes move to fit, and the audio stays where it is. With no selection, it names the place at the cursor.</p>
@@ -105,6 +116,7 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
       <p>On this page</p>
       <a href="#midi-sequence-editing">MIDI sequence editing</a>
       <a href="#midi-operations">Changing many notes</a>
+      <a href="#step-input">Entering notes step by step</a>
       <a href="#tempo-changes">Tempo changes</a>
     </nav>
   </div>
