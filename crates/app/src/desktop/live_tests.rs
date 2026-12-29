@@ -496,9 +496,14 @@ fn an_input_that_falls_silent_during_a_stop_is_told() -> Result<()> {
 }
 #[test]
 fn trouble_counts_unless_stop_was_pressed_before() -> Result<()> {
-    for pressed in [false, true] {
+    for (pressed, planned) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut desk = Desk::new()?;
         desk.arm(&[2]);
+        if planned {
+            let mut span = tools::Span::new(1, 0);
+            span.extend(1, 960_000);
+            desk.studio.span = Some(span);
+        }
         desk.record()?;
         // Everything that was asked for has come in.
         desk.rig.late = [0, 0];
@@ -513,14 +518,43 @@ fn trouble_counts_unless_stop_was_pressed_before() -> Result<()> {
         let mut ends = ends.borrow_mut();
         ends.1.as_mut().unwrap().push(&half, now, Duration::ZERO);
         drop(ends);
+        // The window is quicker than the next block.
+        desk.poll();
+        let waits = desk
+            .studio
+            .tape
+            .live
+            .as_ref()
+            .is_some_and(|l| l.take.is_some());
+        assert_eq!(waits, pressed);
         desk.land();
         let kept = clock(desk.clips(2)[0].frames, RATE);
+        let of = if planned { " of 00:00:20.000" } else { "" };
         let told = format!(
-            "Recorded 1 track · Snare cut short, {kept} kept: the input sent an incomplete block"
+            "Recorded 1 track · Snare cut short, {kept}{of} kept: the input sent an incomplete block"
         );
         let whole = "Recorded 1 track";
         assert_eq!(desk.studio.status, if pressed { whole } else { &told });
     }
+    Ok(())
+}
+#[test]
+fn an_input_lost_right_before_stop_is_told() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.rig.late = [0, 0];
+    desk.step(40);
+    desk.studio.ears.unplug();
+    // Before the window has looked again.
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let status = &desk.studio.status;
+    assert!(
+        status.starts_with("Recorded 1 track · Snare cut short, ")
+            && status.ends_with(" kept: the input device stopped"),
+        "{status}"
+    );
     Ok(())
 }
 #[test]
