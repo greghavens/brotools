@@ -247,6 +247,8 @@ struct Studio {
     counted: (u64, u64),
     /// The selection that plays by itself, with its post-roll.
     part: Option<std::ops::Range<u64>>,
+    /// A preview took the output from a paused stream, which goes on later.
+    aside: bool,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
@@ -884,6 +886,7 @@ impl Studio {
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.playback = Some(playback);
         self.paused = false;
+        self.aside = false;
         self.prepared = self.setup();
         let told = if counting { count::TOLD } else { "Playing" };
         self.transport_status = told.into();
@@ -1150,7 +1153,9 @@ impl Studio {
                 }
             }
             Action::Play => {
-                let mut resumed = false;
+                // A preview ends a pause only on the output.
+                let aside = std::mem::take(&mut self.aside);
+                let mut resumed = aside && self.prepared == self.setup();
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
                     if self.part.is_some() {
@@ -1571,6 +1576,7 @@ impl Studio {
             return live.stop();
         }
         self.paused = false;
+        self.aside = false;
         if let Some(part) = self.part.take() {
             self.cursor = part.start;
         }

@@ -268,7 +268,7 @@ impl Studio {
         let job = own.order(before.sample_rate);
         let path = self.path.clone();
         if preview {
-            self.end_playback("Stopped");
+            self.lend_output();
             self.quiet_audiosuite();
             if !job.reverse {
                 let folder = std::path::Path::new("");
