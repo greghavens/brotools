@@ -395,6 +395,35 @@ fn new_time_gets_a_meter_of_its_own() -> Result<()> {
     Ok(())
 }
 #[test]
+fn meters_in_a_cut_go_with_it() -> Result<()> {
+    let mut was = session(48_000);
+    was.change_meter(3, THREE, Reach::End, ALL)?;
+    for realign in [ALL, Realign::Bars { samples: false }, Realign::Meter] {
+        let cut = |from, to| -> Result<Session> {
+            let mut doc = was.clone();
+            doc.cut_time(from, to, realign)?;
+            Ok(doc)
+        };
+        // The change lies inside, or where the cut begins.
+        let doc = cut(at(2, 1), at(4, 1))?;
+        assert_eq!(meters(&doc), []);
+        match realign {
+            Realign::Meter => assert_eq!(doc.tracks, was.tracks),
+            _ => assert_eq!(notes(&doc)[4], (11, 4 * 480)),
+        }
+        assert_eq!(meters(&cut(at(3, 1), at(4, 1))?), []);
+        // One where the cut ends is behind it.
+        assert_eq!(meters(&cut(at(2, 1), at(3, 1))?), [(4 * 480, 3, 4)]);
+    }
+    // Ahead of the first bar no other meter counts.
+    let mut doc = session(48_000);
+    doc.change_meter(1, THREE, Reach::End, ALL)?;
+    doc.change_meter(3, FOUR, Reach::End, ALL)?;
+    doc.cut_time(at(1, 1), at(4, 1), ALL)?;
+    assert_eq!(meters(&doc), [(0, 3, 4)]);
+    Ok(())
+}
+#[test]
 fn time_that_cannot_change_refuses_all_of_it() -> Result<()> {
     let mut doc = session(48_000);
     let was = doc.clone();
