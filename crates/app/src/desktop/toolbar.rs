@@ -474,7 +474,8 @@ impl Studio {
                 .enabled(open),
         );
         icons::mark(ui, place, art, if playing { C::WHITE } else { NUMBER });
-        if press.clicked() && !playing {
+        // Play also ends a running take.
+        if press.clicked() && (!playing || self.tape.live.is_some()) {
             act = Some(Action::Play);
         }
         let place = at(o, 58., 267., 20., 31.);
