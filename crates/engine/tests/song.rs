@@ -248,3 +248,258 @@ fn files_without_a_map_stay_as_they_were() -> Result<()> {
     assert_eq!(serde_json::from_str::<Session>(&text)?, doc);
     Ok(())
 }
+
+/// A session with tempo changes at these ticks, 960 to a quarter.
+fn paced(rate: u32, tempos: &[(u64, u32)]) -> Result<Session> {
+    let mut doc = session(rate);
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(MidiTrack::empty(960, "Keys"));
+    doc.tracks.push(keys);
+    for &(tick, micros) in tempos {
+        doc.set_tempo(tick, Some(micros))?;
+    }
+    Ok(doc)
+}
+fn at(bar: u64, beat: u32, tick: u32) -> Beat {
+    let place = Place { bar, beat, tick };
+    let meter = Meter::default();
+    Beat { place, meter }
+}
+fn frame(doc: &Session, tick: u64) -> Result<u64> {
+    Score::compile(doc)?.frame_at_tick(tick)
+}
+
+#[test]
+fn a_real_tempo_change_is_never_taken_for_a_step() -> Result<()> {
+    let mut doc = paced(48_000, &[(0, 500_000), (960, 499_999)])?;
+    let spot = at(1, 3, 0);
+    doc.identify_beat(50_000..50_000, spot, spot)?;
+    assert_eq!((frame(&doc, 960)?, frame(&doc, 1_920)?), (24_000, 50_000));
+    // Set by hand, a step counts as a change.
+    let step = doc.song.as_ref().unwrap().spread[0];
+    doc.set_tempo(step, Some(450_000))?;
+    assert!(!doc.song.as_ref().unwrap().spread.contains(&step));
+    Ok(())
+}
+#[test]
+fn a_range_named_again_takes_its_steps_along() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.identify_beat(0..96_000, bar(1), bar(2))?;
+    doc.identify_beat(176_001..176_001, bar(3), bar(3))?;
+    assert!(!doc.song.as_ref().unwrap().spread.is_empty());
+    doc.identify_beat(0..160_000, bar(1), bar(2))?;
+    assert_eq!((quarter(&doc, 4)?, quarter(&doc, 8)?), (160_000, 176_001));
+    Ok(())
+}
+#[test]
+fn places_are_exact_whatever_came_before() -> Result<()> {
+    let mut doc = paced(44_100, &[(0, 500_040), (17, 400_000)])?;
+    let spot = at(1, 2, 0);
+    doc.identify_beat(22_055..22_055, spot, spot)?;
+    assert_eq!((frame(&doc, 17)?, frame(&doc, 960)?), (390, 22_055));
+
+    let mut doc = paced(48_000, &[(0, 500_010), (480, 500_015), (960, 400_000)])?;
+    let spot = at(1, 1, 240);
+    doc.identify_beat(6_000..6_000, spot, spot)?;
+    let all = [240, 480, 960].map(|t| frame(&doc, t).unwrap());
+    assert_eq!(all, [6_000, 12_000, 24_001]);
+    Ok(())
+}
+#[test]
+fn every_other_change_keeps_its_sample_at_any_tempo() -> Result<()> {
+    let mut dice = Dice(0xace);
+    let mut done = 0;
+    for turn in 0..3_000 {
+        let rate = RATES[turn % 6];
+        let mut tempos = vec![(0, 300_000 + dice.roll(500_000) as u32)];
+        for n in 1..8 {
+            tempos.push((
+                n * 960 + dice.roll(900),
+                300_000 + dice.roll(500_000) as u32,
+            ));
+        }
+        let mut doc = paced(rate, &tempos)?;
+        let was = Score::compile(&doc)?;
+        for _ in 0..3 {
+            let tick = dice.roll(9) * 480;
+            let frame = was.frame_at_tick(tick)? + dice.roll(4_000);
+            let place = at(
+                1 + tick / 3_840,
+                1 + (tick % 3_840 / 960) as u32,
+                (tick % 960) as u32,
+            );
+            let before = Score::compile(&doc)?;
+            let spread = doc.song.as_ref().map_or(vec![], |s| s.spread.clone());
+            let start = doc.song.as_ref().map_or(0, |s| s.start);
+            if doc.identify_beat(frame..frame, place, place).is_err() {
+                continue;
+            }
+            done += 1;
+            let after = Score::compile(&doc)?;
+            assert_eq!(after.frame_at_tick(tick)?, frame);
+            for (at, micros) in before.tempos() {
+                let t = before.tick_at_frame(at)?;
+                let own = before.frame_at_tick(t)? == at && at != frame && t != tick;
+                if own && !spread.contains(&t) && (t > 0 || at == start) {
+                    let now = after.frame_at_tick(t)?;
+                    assert_eq!(now, at, "{turn}: tick {t}, {micros}");
+                }
+            }
+        }
+    }
+    assert!(done > 1_000, "{done}");
+    Ok(())
+}
+#[test]
+fn a_place_counts_from_the_meters_that_stay() -> Result<()> {
+    let three = |b| meter(bar(b), 3, 4);
+    let mut doc = session(48_000);
+    doc.identify_beat(0..96_000, bar(1), three(2))?;
+    // The cursor is on the change to three, which is now called bar 3.
+    doc.identify_beat(96_000..96_000, three(3), three(3))?;
+    assert_eq!(quarter(&doc, 8)?, 96_000);
+    let song = doc.song.as_ref().unwrap();
+    let meters = song.events.iter().filter(|e| e.meta == Some(0x58));
+    let meters = meters.map(|e| (e.tick, e.data[0])).collect::<Vec<_>>();
+    assert_eq!(meters, [(0, 4), (7_680, 3)]);
+    // A meter ahead of it that would come later than it.
+    refused(&doc, 200_000..200_000, bar(2), bar(2), "earlier meter");
+    // One further on that begins there too, but is not the one chosen.
+    let mut doc = session(48_000);
+    doc.identify_beat(480_000..480_000, three(6), three(6))?;
+    refused(&doc, 400_000..400_000, bar(6), bar(6), "later meter");
+    Ok(())
+}
+#[test]
+fn a_tick_that_no_note_can_have_is_refused() -> Result<()> {
+    let mut doc = session(48_000);
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(MidiTrack::empty(480, "Keys"));
+    doc.tracks.push(keys);
+    refused(&doc, 0..25, at(1, 1, 0), at(1, 1, 1), "no such tick");
+    Ok(())
+}
+#[test]
+fn far_away_meters_do_no_harm() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.identify_beat(0..0, bar(1), bar(1))?;
+    let song = doc.song.as_mut().unwrap();
+    let mut far = song
+        .events
+        .iter()
+        .find(|e| e.meta == Some(0x58))
+        .unwrap()
+        .clone();
+    far.tick = 1 << 58;
+    song.events.push(far);
+    doc.identify_beat(96_000..96_000, bar(2), bar(2))?;
+    assert_eq!(quarter(&doc, 4)?, 96_000);
+    Ok(())
+}
+#[test]
+fn keys_stay_on_their_tracks_with_all_their_bytes() -> Result<()> {
+    let key = |data: &[u8]| Event {
+        tick: 0,
+        status: 0xff,
+        meta: Some(0x59),
+        data: data.into(),
+    };
+    let mut doc = paced(48_000, &[])?;
+    let mut other = doc.tracks[1].clone();
+    other.name = "Horns".into();
+    doc.tracks.push(other);
+    for (i, data) in [(1, &[0u8, 0][..]), (2, &[2, 0]), (2, &[1, 2, 3])] {
+        let midi = doc.tracks[i].midi.as_mut().unwrap();
+        Arc::make_mut(&mut midi.events).insert(1, key(data));
+    }
+    let was = doc.tracks.clone();
+    doc.identify_beat(500..96_000, bar(1), bar(2))?;
+    assert_eq!(doc.tracks, was);
+    Ok(())
+}
+/// Bar 1 at one second, with a note at its start and one a second later.
+fn late_start() -> Result<Session> {
+    let mut doc = paced(48_000, &[])?;
+    let note = |tick, status, key| Event {
+        tick,
+        status,
+        meta: None,
+        data: vec![key, 100],
+    };
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let all = [
+        (0, 0x90, 60),
+        (960, 0x80, 60),
+        (1_920, 0x90, 62),
+        (2_880, 0x80, 62),
+    ];
+    events.splice(1..1, all.map(|(t, s, k)| note(t, s, k)));
+    events.last_mut().unwrap().tick = 2_880;
+    doc.identify_beat(48_000..48_000, bar(1), bar(1))?;
+    Ok(doc)
+}
+fn starts(doc: &Session) -> Result<Vec<u64>> {
+    let score = Score::compile(doc)?;
+    Ok(score.notes[1].iter().map(|n| n.start).collect())
+}
+#[test]
+fn notes_are_copied_with_the_time_ahead_of_bar_one() -> Result<()> {
+    use brotools_engine::{Close, Paste};
+    let doc = late_start()?;
+    assert_eq!(starts(&doc)?, [48_000, 96_000]);
+    assert!(!doc.holds_ticks(&(0..48_000))?);
+    assert!(doc.holds_ticks(&(0..96_000))?);
+    let new = doc.copy_notes(1, 0..144_000)?;
+    let mut next = doc.clone();
+    next.paste_phrase(1, 192_000, &new, Paste::Replace)?;
+    assert_eq!(starts(&next)?, [48_000, 96_000, 240_000, 288_000]);
+    next.paste_once(&[(1, &new)], 480_000..624_000, Paste::Replace)?;
+    assert_eq!(starts(&next)?[4..], [528_000, 576_000]);
+    // Nothing begins ahead of bar 1, and nothing there is erased for it.
+    let mut next = doc.clone();
+    let error = next.paste_phrase(1, 0, &new, Paste::Replace).unwrap_err();
+    assert!(error.to_string().contains("ahead of bar 1"), "{error}");
+    assert!(
+        next.paste_once(&[(1, &new)], 0..144_000, Paste::Replace)
+            .is_err()
+    );
+    assert!(
+        next.paste_notes(1, 0..144_000, &new, Paste::Replace)
+            .is_err()
+    );
+    assert!(next.paste_controllers(1, 0..144_000, &new).is_err());
+    assert!(doc.phrase_range(0, &new).is_err());
+    assert_eq!(next, doc);
+    // Later notes move with audio, but not to where there are no bars.
+    let all = std::collections::BTreeSet::from([1]);
+    next.slide_notes(&all, 0..0, 24_000, Close::WithAudio)?;
+    assert_eq!(starts(&next)?, [72_000, 120_000]);
+    assert!(
+        next.slide_notes(&all, 0..60_000, 0, Close::WithAudio)
+            .is_err()
+    );
+    let mut next = doc.clone();
+    next.clear_notes(&all, 0..72_000, Close::Leave)?;
+    assert_eq!(starts(&next)?, [96_000]);
+    Ok(())
+}
+#[test]
+fn automation_keeps_the_time_ahead_of_bar_one() -> Result<()> {
+    use brotools_engine::{GainPoint, Moves};
+    let mut doc = late_start()?;
+    let point = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    doc.tracks[1].gain_points = [point(0, 0.), point(96_000, 1.)].into();
+    let range = 24_000..144_000;
+    let beats = doc.beats_of(&range)?;
+    let part = doc.copy_automation(1, range, Moves::All)?;
+    let to = 240_000..360_000;
+    assert_eq!(part.fitted(&doc, &beats, to)?, part);
+    Ok(())
+}
