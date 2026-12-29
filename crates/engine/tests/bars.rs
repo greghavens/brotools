@@ -3,7 +3,7 @@ use brotools_engine::{
     Beat, Clip, GainPoint, Location, Meter, Place, Reach, Realign, Result, Session, Shifts, Track,
     midi::{Event, MidiTrack, Score},
 };
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 const ALL: Realign = Realign::Bars { samples: true };
 const THREE: Meter = Meter { beats: 3, unit: 4 };
@@ -700,15 +700,14 @@ fn a_cut_right_behind_a_new_tempo_spares_the_note_at_it() -> Result<()> {
     assert_eq!(notes(&doc), notes(&was));
     Ok(())
 }
-#[test]
-fn a_cut_leaves_no_note_without_a_sound() -> Result<()> {
+/// The only notes of a very finely timed track.
+fn fine(all: &[Range<u64>]) -> Session {
     let mut doc = session(48_000);
     let midi = doc.tracks[1].midi.as_mut().unwrap();
     midi.ppq = 32_000;
     let events = Arc::make_mut(&mut midi.events);
     events.retain(|e| e.status == 0xff);
-    // It plays from sample 3 to 4, and would play from 2 to 2.
-    for (tick, status) in [(4, 0x90), (5, 0x80)] {
+    for (tick, status) in all.iter().flat_map(|n| [(n.start, 0x90), (n.end, 0x80)]) {
         let event = Event {
             tick,
             status,
@@ -718,12 +717,42 @@ fn a_cut_leaves_no_note_without_a_sound() -> Result<()> {
         let at = events.partition_point(|x| x.tick <= tick);
         events.insert(at, event);
     }
-    let was = doc.clone();
-    let heard = &Score::compile(&doc)?.notes[1][0];
-    assert_eq!((heard.start, heard.stop), (3, 4));
-    let error = doc.cut_frames(1..2, EVERY).unwrap_err().to_string();
-    assert!(error.contains("too short"), "{error}");
-    assert_eq!(doc, was);
+    doc
+}
+#[test]
+fn no_note_loses_its_sound() -> Result<()> {
+    let heard = |doc: &Session| -> Result<Vec<_>> {
+        let score = Score::compile(doc)?;
+        Ok(score.notes[1].iter().map(|n| (n.start, n.stop)).collect())
+    };
+    let refused = |mut doc: Session, range, shifts| {
+        let was = doc.clone();
+        let error = doc.cut_frames(range, shifts).unwrap_err().to_string();
+        assert!(error.contains("too short"), "{error}");
+        assert_eq!(doc, was);
+    };
+    // It would play from sample 2 to 2.
+    let doc = fine(&[4..5]);
+    assert_eq!(heard(&doc)?, [(3, 4)]);
+    refused(doc, 1..2, EVERY);
+    // Another note that would be heard for the first time makes up for nothing.
+    let doc = fine(&[4..5, 6..7]);
+    assert_eq!(heard(&doc)?, [(3, 4), (5, 5)]);
+    refused(doc, 1..2, EVERY);
+    // A faster tempo reaches a note that stays where it is.
+    let mut doc = fine(&[2..3]);
+    doc.set_tempo(0, Some(1_000_000))?;
+    doc.set_tempo(8, Some(500_000))?;
+    assert_eq!(heard(&doc)?, [(3, 5)]);
+    let rulers = Shifts {
+        rulers: true,
+        notes: false,
+        samples: false,
+    };
+    refused(doc, 0..12, rulers);
+    // A note that was silent before stops no edit.
+    let mut doc = fine(&[6..7]);
+    doc.cut_frames(100..200, EVERY)?;
     Ok(())
 }
 #[test]
