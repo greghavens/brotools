@@ -87,11 +87,12 @@ fn track(name: &str, channels: &[u16]) -> Vec<u8> {
     channels.iter().for_each(|c| body.extend(c.to_le_bytes()));
     body.extend([0, 0, 0, 0, 0x2a, 0, 0, 0]);
     body.extend([name.len() as u8; 8]);
-    body.extend([0; 7]);
+    let wide = u8::from(channels.len() > 1);
+    body.extend([wide, 0, wide, 0, 0, 0, 0]);
     // Newer sessions have the playlists twice.
     let again = channels.iter().map(|c| u32::from(*c).to_le_bytes());
     body.extend(again.flatten());
-    body.extend([0; 5]);
+    body.extend([wide, 0, 0, 0, 0]);
     block(0x1014, 6, &body)
 }
 fn media(files: &[(&str, u8, u64)]) -> Vec<u8> {
