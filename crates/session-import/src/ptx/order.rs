@@ -346,7 +346,7 @@ fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) ->
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
     let instruments = own_rows(mixer, order, Kind::Instrument);
-    if has_inputs(c)? && !instruments.is_sorted() {
+    if !instruments.is_sorted() && has_inputs(c)? {
         return Err(unknown());
     }
     for (kind, table, row) in [
@@ -430,8 +430,12 @@ pub(super) struct Group {
 pub(super) fn has_master(c: &Container, doc: &Document) -> Result<bool> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
+    // Groups that cannot be read do not hide it.
+    if strips.iter().any(|s| s.kind == Kind::Vca) {
+        return Ok(true);
+    }
     let groups = group_tracks(c, strips.len())?;
-    Ok(strips.iter().any(|s| s.kind == Kind::Vca) || groups.iter().any(|g| g.master))
+    Ok(groups.iter().any(|g| g.master))
 }
 /// Whether instruments are linked to MIDI inputs. Their strips say which row of this
 /// list is theirs, in any order, and nothing writes that yet. So they stay in place.
@@ -462,6 +466,9 @@ pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
         // Behind the tracks are ten bytes, and the row of the master or none.
         r.skip(10)?;
         let master = r.u16()? != u16::MAX;
+        if !r.rest().is_empty() {
+            return Err(unknown());
+        }
         out.push(Group {
             tracks,
             start,
