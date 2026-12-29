@@ -114,7 +114,7 @@ impl Room {
         }
         out
     }
-    fn press(&mut self, i: usize, how: fn(arm::Reach) -> arm::Press) {
+    pub fn press(&mut self, i: usize, how: fn(arm::Reach) -> arm::Press) {
         self.studio.arm(i, how(arm::Reach::One));
     }
     pub fn level(&self, i: usize) -> [[f32; 2]; 2] {
