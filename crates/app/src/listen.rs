@@ -22,9 +22,9 @@ impl Intake {
     {
         // Whatever happened since the last block, happened to the last take.
         let last = &self.take;
-        self.line.trouble.take(|kind| {
+        self.line.trouble.take(|kind, count| {
             if let Some(take) = last {
-                take.shared.fault(kind);
+                take.shared.faults(kind, count);
             }
         });
         if let Some(old) = self.take.take_if(|t| t.over()) {
