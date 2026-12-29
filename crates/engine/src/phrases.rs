@@ -682,7 +682,6 @@ impl Session {
             _ => ticks.start,
         };
         let gap = ticks.end - to;
-        let length = end - score.frame_at_tick(to)?;
         self.sheets(tracks, |_, sheet| {
             sheet.clear(&ticks);
             if close == Close::Leave {
@@ -690,9 +689,15 @@ impl Session {
             }
             if close == Close::WithAudio {
                 for (e, _) in sheet.events.iter().filter(|x| sheet.moves(x, ticks.end)) {
-                    let own = score.frame_at_tick(e.tick)? - score.frame_at_tick(e.tick - gap)?;
-                    // Each place is rounded to a frame.
-                    if own.abs_diff(length) > 1 {
+                    let wanted = score.frame_at_tick(e.tick)? - (range.end - range.start);
+                    let off = |tick| {
+                        Ok::<_, Box<dyn std::error::Error>>(
+                            score.frame_at_tick(tick)?.abs_diff(wanted),
+                        )
+                    };
+                    // No tick may be closer to the audio, but for places that
+                    // are rounded to frames before and after.
+                    if off(e.tick - gap)? > off(score.tick_at_frame(wanted)?)? + 2 {
                         return Err(APART.into());
                     }
                 }
