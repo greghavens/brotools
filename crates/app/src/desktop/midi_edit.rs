@@ -544,7 +544,9 @@ impl Studio {
         let beats = Some(brotools_engine::plugins::Role::Beats);
         one.inserts.retain(|i| i.key.is_none() && i.role() != beats);
         let old = own.midi.as_ref().ok_or("missing instrument")?;
-        let mut midi = brotools_engine::midi::MidiTrack::empty(480, &one.name);
+        let mut midi = brotools_engine::midi::MidiTrack::empty(old.ppq, &one.name);
+        // The song counts in the same clock.
+        midi.format = old.format;
         midi.patch = old.patch;
         one.midi = Some(midi);
         let mut small = Session {
@@ -559,13 +561,13 @@ impl Studio {
             key,
             velocity,
             tick: 0,
-            length: 288,
+            length: (u64::from(old.ppq) * 3 / 5).max(1),
         };
         small.edit_note(0, None, Some(note))?;
         let player = small.audition(&self.path, &mut self.pool)?;
         self.editors.heard += 1;
-        self.editors.hush();
-        if cfg!(test) {
+        self.quiet_auditions();
+        if self.deaf() {
             return Ok(());
         }
         let ring = self.start_audition(player)?;
