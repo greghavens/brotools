@@ -822,7 +822,7 @@ impl Studio {
         let place = Rect::from_center_size(place, vec2(32., 12.));
         let on = self.board.focus == focus::Focus::Clips;
         if field(ui, place, "Clip List Keyboard Focus", "a–z", on).clicked() {
-            self.board.focus.press(focus::Focus::Clips);
+            self.board.press_focus(focus::Focus::Clips);
         }
         let Some(doc) = &self.doc else { return };
         let mut go = None;
