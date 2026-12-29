@@ -585,42 +585,44 @@ fn a_closed_folder_never_passes_a_paste_on_to_the_tracks_below() -> Result<()> {
     Ok(())
 }
 #[test]
-fn notes_pasted_with_audio_stay_inside_its_range() -> Result<()> {
+fn notes_pasted_with_audio_only_replace_what_is_in_its_range() -> Result<()> {
     // A second at 120 beats a minute, put where the tempo is another.
-    for (bpm, kept) in [(60, vec![(72, 5000)]), (240, vec![(72, 5000)])] {
+    for bpm in [60, 240] {
         let mut w = two_keys()?;
-        set(&mut w, |d| {
-            play(d, 3, &[(60, 0, 100), (61, 700, 800)]);
-            play(d, 4, &[(72, 5000, 5100)]);
+        let score = |d: &Session| brotools_engine::midi::Score::compile(d);
+        let doc = set(&mut w, |d| {
+            // One note just inside the range that is replaced, and one behind it.
+            let own = [
+                (60, 0, 100),
+                (61, 700, 800),
+                (71, 4990, 4995),
+                (72, 5000, 5100),
+            ];
+            play(d, 3, &own);
             tempo(d, 3, 960, bpm);
         })?;
-        let doc = w.now();
-        // The place of tick 5000 there, and a range that ends just before it.
-        let score = brotools_engine::midi::Score::compile(&doc)?;
-        let at = score.frame_at_tick(5000)? - 48_100;
+        let at = score(&doc)?.frame_at_tick(5000)? - 48_100;
         w.mark(0..48_000, (0, 3));
         w.studio.action(Action::Copy(false));
-        w.mark(at..at, (0, 0));
-        w.studio.paste_target = None;
-        let before = w.now();
-        // Notes go to the first instrument, which plays nothing there.
+        w.mark(at..at, (0, 3));
         w.studio.action(Action::Paste);
         w.fine();
         let made = w.now();
         assert_eq!(w.studio.span.as_ref().unwrap().range(), at..at + 48_000);
-        let new = notes(&made, 3).split_off(notes(&before, 3).len());
-        assert_eq!(new.len(), if bpm == 60 { 1 } else { 2 });
-        let score = brotools_engine::midi::Score::compile(&made)?;
-        for (_, tick) in &new {
-            assert!((at..at + 48_000).contains(&score.frame_at_tick(*tick)?));
-        }
-        // On the other one, what sounds after the range stays.
-        w.studio.action(Action::Undo(false));
-        let mut goal = tools::Span::new(4, at);
-        goal.extend(4, at);
-        w.studio.span = Some(goal);
-        w.studio.action(Action::Paste);
-        assert_eq!(notes(&w.now(), 4), kept);
+        let score = score(&made)?;
+        let new = notes(&made, 3).split_off(2);
+        let find = |key| {
+            let own = new.iter().filter(|n| n.0 == key).map(|n| n.1);
+            own.collect::<Vec<_>>()
+        };
+        assert_eq!(find(72), [5000]);
+        // It starts 900 frames ahead of the end at 60, and 150 at 240.
+        assert!(find(71).is_empty());
+        let (first, last) = (find(60)[0], find(61)[0]);
+        assert_eq!((new.len(), last - first), (3, 700));
+        // At half the tempo the second one starts past the end.
+        let inside = score.frame_at_tick(last)? < at + 48_000;
+        assert_eq!(inside, bpm == 240);
     }
     Ok(())
 }
@@ -727,7 +729,7 @@ fn a_place_between_ticks_costs_no_note() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_slower_tempo_puts_nothing_past_the_end() -> Result<()> {
+fn a_slower_tempo_costs_no_note() -> Result<()> {
     let mut w = two_keys()?;
     // Two ticks of 50 frames go where one tick lasts 100.
     set(&mut w, |d| {
@@ -739,7 +741,7 @@ fn a_slower_tempo_puts_nothing_past_the_end() -> Result<()> {
     w.mark(24_000..24_000, (0, 3));
     w.studio.action(Action::Paste);
     w.fine();
-    let all = [(60, 0), (61, 1), (60, 480), (62, 481)];
+    let all = [(60, 0), (61, 1), (60, 480), (62, 481), (61, 481)];
     assert_eq!(notes(&w.now(), 3), all);
     Ok(())
 }
@@ -1047,6 +1049,44 @@ fn a_duplicate_of_the_same_bar_is_selected() -> Result<()> {
     w.studio.action(Action::Extend);
     w.fine();
     assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..48_000);
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn a_copy_shorter_than_a_tick_here_keeps_its_notes() -> Result<()> {
+    let mut w = two_keys()?;
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 0, 1), (62, 481, 490)]);
+        tempo(d, 3, 480, 60);
+    })?;
+    // One tick of 50 frames goes inside one of 100.
+    w.mark(0..50, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(24_010..24_010, (0, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let all = [(60, 0), (62, 481), (60, 481)];
+    assert_eq!(notes(&w.now(), 3), all);
+    Ok(())
+}
+#[test]
+fn a_note_that_finds_no_place_refuses_the_whole_paste() -> Result<()> {
+    let mut w = two_keys()?;
+    // The second note would start inside a held one of its key past the end.
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 0, 10), (61, 400, 450), (61, 750, 1000)]);
+        tempo(d, 3, 480, 60);
+    })?;
+    let before = w.now();
+    w.mark(0..24_000, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(24_000..24_000, (0, 3));
+    w.studio.action(Action::Paste);
+    assert!(
+        w.studio.status.contains("a note on Keys"),
+        "{}",
+        w.studio.status
+    );
     assert_eq!(w.now(), before);
     Ok(())
 }
