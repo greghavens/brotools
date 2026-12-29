@@ -218,6 +218,172 @@ fn amounts_are_typed_in_the_transport() -> Result<()> {
     assert_eq!(bar.studio.rolls.on, [false; 2]);
     Ok(())
 }
+/// The beats of the first bar, and of all others, last this long.
+fn paced(studio: &mut Studio, [first, then]: [u32; 2]) -> Result<()> {
+    let tempo = |tick, micros: u32| brotools_engine::midi::Event {
+        tick,
+        status: 255,
+        meta: Some(0x51),
+        data: micros.to_be_bytes()[1..].to_vec(),
+    };
+    let doc = studio.doc.as_mut().unwrap();
+    doc.song = Some(Box::new(brotools_engine::Song {
+        ppq: 480,
+        start: 0,
+        events: vec![tempo(0, first), tempo(1920, then)],
+        spread: vec![],
+    }));
+    studio.score = brotools_engine::midi::Score::compile(doc)?;
+    Ok(())
+}
+#[test]
+fn a_pre_roll_is_counted_up_to_the_selection() -> Result<()> {
+    let mut w = Window::new()?;
+    paced(&mut w.studio, [500_000, 1_000_000])?;
+    select(&mut w, 96_000..144_000);
+    let mut bar = Bar {
+        ctx: egui::Context::default(),
+        studio: std::mem::take(&mut w.studio),
+    };
+    for (first, second, wanted) in [
+        ("Pre-roll amount", "Post-roll amount", [96_000, 192_000]),
+        ("Post-roll amount", "Pre-roll amount", [96_000, 192_000]),
+    ] {
+        bar.studio.rolls.amounts = [0; 2];
+        bar.press(first);
+        bar.write("1");
+        bar.write("/");
+        bar.write("1");
+        bar.key(Key::Enter);
+        assert_eq!(bar.studio.rolls.amounts, wanted, "{first} {second}");
+    }
+    let bars = Bars::new(bar.studio.doc.as_ref().unwrap(), &bar.studio.score);
+    assert_eq!(written(Units::Bars, 0, 96_000, 96_000, &bars), "1|0|000");
+    assert_eq!(written(Units::Bars, 1, 96_000, 192_000, &bars), "1|0|000");
+    // A session that starts too late for it does not refuse it.
+    assert_eq!(read(Units::Bars, 0, 24_000, "1", &bars), Some(120_000));
+    assert_eq!(written(Units::Bars, 0, 24_000, 120_000, &bars), "1|0|000");
+    // It does not fit there either, though on from here it is shorter.
+    paced(&mut bar.studio, [1_000_000, 500_000])?;
+    let bars = Bars::new(bar.studio.doc.as_ref().unwrap(), &bar.studio.score);
+    assert_eq!(read(Units::Bars, 0, 191_000, "1", &bars), Some(191_000));
+    Ok(())
+}
+#[test]
+fn an_untouched_amount_is_not_rounded() -> Result<()> {
+    let mut w = Window::new()?;
+    select(&mut w, 24_000..36_000);
+    let mut bar = Bar {
+        ctx: egui::Context::default(),
+        studio: std::mem::take(&mut w.studio),
+    };
+    bar.studio.units = Units::Minutes;
+    bar.studio.rolls.amounts = [1000, 20];
+    bar.press("Pre-roll amount");
+    bar.write("/");
+    assert!(bar.studio.rolls.typed.as_ref().is_some_and(|t| t.n == 1));
+    bar.key(Key::Enter);
+    assert!(bar.studio.rolls.typed.is_none());
+    assert_eq!(bar.studio.rolls.amounts, [1000, 20]);
+    // A click beside it ends typing as well.
+    bar.press("Post-roll amount");
+    let at = pos2(600., 280.);
+    bar.frame(vec![Event::PointerMoved(at)]);
+    bar.frame(vec![button(at, true, Modifiers::NONE)]);
+    bar.frame(vec![button(at, false, Modifiers::NONE)]);
+    bar.frame(vec![]);
+    assert!(bar.studio.rolls.typed.is_none());
+    assert_eq!(bar.studio.rolls.amounts, [1000, 20]);
+    assert!(!bar.studio.status.starts_with("Error"));
+    // What was typed is read in the units it was typed in.
+    bar.press("Pre-roll amount");
+    bar.write("0.5");
+    bar.studio.units = Units::Samples;
+    bar.key(Key::Enter);
+    assert_eq!(bar.studio.rolls.amounts, [24_000, 20]);
+    Ok(())
+}
+#[test]
+fn a_slash_in_an_amount_does_not_nudge() -> Result<()> {
+    let mut w = Window::new()?;
+    select(&mut w, 24_000..36_000);
+    let mut bar = Bar {
+        ctx: egui::Context::default(),
+        studio: std::mem::take(&mut w.studio),
+    };
+    bar.studio.board.focus = focus::Focus::Commands;
+    let slash = |bar: &mut Bar| {
+        let key = Event::Key {
+            key: Key::Slash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        bar.frame(vec![key, Event::Text("/".into())]);
+        bar.frame(vec![]);
+        bar.studio.rolled()
+    };
+    bar.press("Pre-roll amount");
+    assert_eq!(slash(&mut bar), 24_000..36_000);
+    assert_eq!(slash(&mut bar), 24_000..36_000);
+    bar.key(Key::Enter);
+    assert!(slash(&mut bar).start > 24_000);
+    Ok(())
+}
+#[test]
+fn an_empty_selection_does_not_hold_them_where_it_was() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.tool = tools::Tool::Select;
+    select(&mut w, 19_200..19_200);
+    w.studio.run(Action::Seek(38_400))?;
+    assert_eq!(w.studio.rolled(), 38_400..38_400);
+    let at = w.at(0.7, 0, 0.7);
+    click(&mut w, at, Modifiers::ALT);
+    let rolls = &w.studio.rolls;
+    assert!(rolls.amounts[0].abs_diff(4800) < 60, "{:?}", rolls.amounts);
+    assert_eq!((rolls.amounts[1], rolls.on), (0, [true, false]));
+    w.studio.point_rolls();
+    assert!(w.studio.status.starts_with("The cursor"));
+    Ok(())
+}
+#[test]
+fn a_click_within_takes_the_nearer_one() {
+    for (at, n) in [(100, 0), (102, 0), (103, 1), (105, 1)] {
+        let mut rolls = Rolls {
+            amounts: [7; 2],
+            on: [true; 2],
+            typed: None,
+        };
+        rolls.point(&(100..105), at);
+        assert_eq!((rolls.amounts[n], rolls.on[n]), (0, false), "{at}");
+        assert_eq!((rolls.amounts[1 - n], rolls.on[1 - n]), (7, true), "{at}");
+    }
+}
+#[test]
+fn a_flag_at_the_edge_of_the_view_can_be_dragged_back() -> Result<()> {
+    let mut w = Window::new()?;
+    select(&mut w, 19_200..28_800);
+    // The first reaches beyond the start of the session.
+    w.studio.rolls.amounts = [96_000, 19_200];
+    let end = w.studio.end;
+    assert_eq!(end, 48_000);
+    for (from, side, to) in [(0., 3., 0.2), (1., -3., 0.8)] {
+        let from = pos2(w.at(from, 0, 0.).x + side, 5.);
+        let to = pos2(w.at(to, 0, 0.).x, 5.);
+        let none = Modifiers::NONE;
+        w.run(vec![Event::PointerMoved(from)], none);
+        w.run(vec![button(from, true, none)], none);
+        w.run(vec![Event::PointerMoved(from.lerp(to, 0.5))], none);
+        w.run(vec![Event::PointerMoved(to)], none);
+        w.run(vec![button(to, false, none)], none);
+        w.run(vec![], none);
+    }
+    let [before, after] = w.studio.rolls.amounts;
+    assert!(before.abs_diff(9600) < 60 && after.abs_diff(9600) < 60);
+    assert_eq!(w.studio.rolled(), 19_200..28_800);
+    Ok(())
+}
 #[test]
 fn a_length_reads_back_as_it_is_shown() {
     let mut doc = blank();
@@ -228,11 +394,13 @@ fn a_length_reads_back_as_it_is_shown() {
         for from in [0, 1001, 2_880_000] {
             for (units, name) in Units::ALL {
                 for length in [0, 1, 777, 48_000, 1_234_567] {
-                    let shown = rulers::show_length(units, from, from + length, &bars);
-                    let read = read_length(units, &shown, from, &bars).unwrap();
-                    assert!(read.abs_diff(length) < 2100, "{name} {shown}: {read}");
-                    let again = rulers::show_length(units, from, from + read, &bars);
-                    assert_eq!(again, shown, "{name} {from} {length}");
+                    for n in [0, 1] {
+                        let shown = written(units, n, from, length, &bars);
+                        let read = read(units, n, from, &shown, &bars).unwrap();
+                        assert!(read.abs_diff(length) < 2100, "{name} {shown}: {read}");
+                        let again = written(units, n, from, read, &bars);
+                        assert_eq!(again, shown, "{name} {n} {from} {length}");
+                    }
                 }
             }
         }
@@ -251,6 +419,8 @@ fn a_length_reads_back_as_it_is_shown() {
         (Units::Bars, "1|1|1|1", None),
         (Units::Samples, "", None),
     ] {
-        assert_eq!(read_length(units, text, 0, &bars), wanted, "{text}");
+        for n in [0, 1] {
+            assert_eq!(read(units, n, 0, text, &bars), wanted, "{text}");
+        }
     }
 }
