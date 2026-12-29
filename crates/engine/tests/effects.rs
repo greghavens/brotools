@@ -899,3 +899,35 @@ fn a_chosen_impulse_file_is_checked() -> Result<()> {
     assert!(near.check(&song, RATE).is_err());
     Ok(())
 }
+#[test]
+fn nothing_starts_after_an_early_end_and_held_notes_are_let_go() -> Result<()> {
+    // One note ends in time, one goes on past the end, one starts just behind.
+    let all = [(0, 100, 60, 100), (300, 2000, 64, 100), (481, 900, 72, 127)];
+    for wait in [false, true] {
+        let mut chain = vec![Insert::new("layers")];
+        if wait {
+            // A delay ahead of it brings its notes later.
+            chain.insert(0, with("gate", &[("look_ahead", 1.), ("range", 0.)]));
+        }
+        let play = |notes: &[_], end: Option<u64>| -> Result<(Vec<Frame>, bool)> {
+            let bench = Bench::notes(RATE, notes, &chain)?;
+            let mut p = bench.doc.prepare(&bench.dir.path().join("mix.json"))?;
+            end.into_iter().for_each(|end| p.end_at(end));
+            let mut out = vec![[0.; 2]; 480_000];
+            p.play();
+            out.chunks_mut(333).for_each(|part| p.render(part));
+            Ok((out, p.finished()))
+        };
+        // The same as if the second note had ended there, and no third come.
+        let (cut, finished) = play(&all, Some(24_000))?;
+        let mut short = all[..2].to_vec();
+        short[1].1 = 480;
+        let (wanted, _) = play(&short, None)?;
+        assert!(finished && wanted[24_000..30_000].iter().any(|f| f[0] != 0.));
+        let same = |(a, b): (&Frame, &Frame)| (a[0] - b[0]).abs() < 1e-6;
+        let until = 24_000 + 24_000;
+        assert!(std::iter::zip(&cut[..until], &wanted).all(same), "{wait}");
+        assert!(cut[400_000..].iter().all(|f| *f == [0.; 2]));
+    }
+    Ok(())
+}
