@@ -484,6 +484,92 @@ fn a_note_and_the_rest_of_its_step_are_one_edit() -> Result<()> {
     assert_eq!(w.studio.end, w.studio.cursor);
     Ok(())
 }
+fn at_least(w: &mut Shown, frames: Option<u64>) -> Result<()> {
+    let mut doc = w.studio.doc.clone().unwrap();
+    doc.minimum_frames = frames;
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)
+}
+#[test]
+fn undoing_a_rest_takes_a_selection_in_it_along() -> Result<()> {
+    let mut w = window()?;
+    let music = w.studio.end;
+    w.studio.action(Action::Seek(music));
+    w.frame(vec![]);
+    w.studio.step_press(Press::Next)?;
+    w.frame(vec![]);
+    let long = w.studio.end;
+    w.studio.span = Some(tools::Span::over(0..=0, &(music + 1_000..long)));
+    w.studio.picked();
+    w.frame(vec![]);
+    w.studio.run(Action::Undo(false))?;
+    w.frame(vec![]);
+    assert_eq!((w.studio.end, w.studio.cursor), (music, music));
+    assert!(w.studio.span.is_none());
+    w.studio.run(Action::Undo(true))?;
+    assert_eq!((w.studio.end, w.studio.cursor), (long, long));
+    Ok(())
+}
+#[test]
+fn a_length_that_the_history_brings_back_is_still_ours() -> Result<()> {
+    for own in [false, true] {
+        let mut w = window()?;
+        let music = w.studio.end;
+        let least = own.then_some(music);
+        at_least(&mut w, least)?;
+        w.studio.action(Action::Seek(music));
+        w.frame(vec![]);
+        w.studio.step_press(Press::Next)?;
+        w.studio.step_press(Press::Undo)?;
+        assert_eq!(w.studio.end, music);
+        // It comes back without the window seeing where the cursor goes.
+        let walk = w.studio.editing.steps.walk.take();
+        w.studio.run(Action::Undo(false))?;
+        assert!(w.studio.end > music);
+        w.studio.editing.steps.walk = walk;
+        w.studio.cursor = music;
+        w.studio.step_press(Press::Redo)?;
+        w.studio.step_press(Press::Undo)?;
+        let doc = w.studio.doc.as_ref().unwrap();
+        assert_eq!((w.studio.end, doc.minimum_frames), (music, least));
+    }
+    Ok(())
+}
+#[test]
+fn a_step_that_fails_leaves_a_pause_alone() -> Result<()> {
+    let mut w = window()?;
+    silent(&mut w);
+    w.studio.editing.steps.note = 2;
+    strike(&mut w, 60);
+    w.studio.run(Action::Play)?;
+    w.studio.run(Action::Play)?;
+    w.studio.action(Action::Seek(12_000));
+    let ctx = w.ctx.clone();
+    w.studio.poll_playback(&ctx);
+    w.studio.cursor = 12_000;
+    w.studio.editing.steps.note = 8;
+    let (end, done) = (w.studio.end, w.studio.history.done());
+    strike(&mut w, 60);
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert!(w.studio.paused && w.studio.playback.is_some());
+    assert_eq!((w.studio.end, w.studio.history.done()), (end, done));
+    Ok(())
+}
+#[test]
+fn steps_go_back_to_the_very_frame() -> Result<()> {
+    let mut w = window()?;
+    // Closer to the tick behind it.
+    let end = w.studio.end + 99;
+    at_least(&mut w, Some(end))?;
+    let before = w.studio.doc.clone();
+    w.studio.action(Action::Seek(end));
+    w.studio.step_press(Press::Next)?;
+    assert!(w.studio.end > end + 1_000);
+    w.studio.step_press(Press::Undo)?;
+    assert_eq!((w.studio.cursor, w.studio.end), (end, end));
+    assert!(w.studio.doc == before);
+    Ok(())
+}
 #[test]
 fn a_new_destination_counts_at_once() -> Result<()> {
     for held in [false, true] {
