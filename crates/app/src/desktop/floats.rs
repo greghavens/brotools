@@ -254,7 +254,6 @@ impl Studio {
         }
         for (left, name, art, on) in [
             (11., "Wait for Note", "wait-for-note", false),
-            (81., "MIDI Merge", "midi-merge", false),
             // The session always follows its tempo map.
             (116., "Tempo Ruler Enable", "conductor", true),
         ] {
@@ -263,6 +262,9 @@ impl Studio {
             let ink = if on { C::WHITE } else { LABEL };
             icons::mark(ui, place, art, ink.gamma_multiply(0.4));
         }
+        let looped = self.tape.mode == live::Mode::Loop;
+        let place = at(o, top, 81., 20., 31.);
+        self.inputs.take.merge_button(ui, place, looped);
     }
     fn output_meter(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
         let (area, bars) = match full {
