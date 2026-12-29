@@ -285,3 +285,104 @@ fn an_unchanged_file_does_not_mention_it() {
     let doc = serde_json::from_str::<Session>(&bad).unwrap();
     assert!(Score::compile(&doc).is_err());
 }
+#[test]
+fn a_note_that_ends_too_early_is_refused() {
+    let mut doc = session(&[(250, 300, 60, 90), (1_000, 1_100, 62, 90)]);
+    let own = all(&doc);
+    doc.quantize_notes(&own, &eighths(), 0).unwrap();
+    assert_eq!(notes(&doc)[0], (240, 290, 60, 90));
+    let on = all(&doc).first().unwrap().1;
+    let new = NoteEdit {
+        channel: 0,
+        key: 60,
+        velocity: 90,
+        tick: 240,
+        length: 5,
+    };
+    doc.edit_note(1, Some(on), Some(new)).unwrap();
+    let before = doc.clone();
+    let timing = Performed {
+        timing: true,
+        ..NONE
+    };
+    let own = all(&doc);
+    let said = doc.restore_notes(&own, timing).unwrap_err().to_string();
+    assert!(said.contains("Restore the duration too"), "{said}");
+    assert_eq!(doc, before);
+    doc.restore_notes(&own, ALL).unwrap();
+    assert_eq!(notes(&doc)[0], (250, 300, 60, 90));
+}
+#[test]
+fn quantize_to_grid_comes_back_after_a_nudge() {
+    let mut doc = session(&[]);
+    let clips = Clips::from([(0, 0), (0, 1)]);
+    doc.quantize_clips(&clips, brotools_engine::midi::Grid::Quarter)
+        .unwrap();
+    let starts = |d: &Session| {
+        d.tracks[0]
+            .clips
+            .iter()
+            .map(|c| c.start)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(&doc), [0, 48_000]);
+    doc.nudge_clips(&Clips::from([(0, 0)]), 500).unwrap();
+    doc.restore_audio(&clips).unwrap();
+    assert_eq!(starts(&doc), [11_500, 37_000]);
+}
+#[test]
+fn a_release_changed_by_hand_comes_back() {
+    use brotools_engine::Release;
+    let mut doc = session(&[(0, 100, 60, 90)]);
+    let same = NoteEdit {
+        channel: 0,
+        key: 60,
+        velocity: 90,
+        tick: 0,
+        length: 100,
+    };
+    let first = doc.clone();
+    let release = |d: &Session| {
+        let m = d.tracks[1].midi.as_ref().unwrap();
+        m.release(2).map(|r| (r.off, r.velocity))
+    };
+    let end = |off, velocity| Some(Release { off, velocity });
+    doc.edit_released(1, &[((Some(1), Some(same)), end(true, 20))])
+        .unwrap();
+    assert_eq!(release(&doc), Some((true, 20)));
+    let back = doc.clone();
+    // Changed back by hand, nothing is left to remember.
+    doc.edit_released(1, &[((Some(1), Some(same)), end(true, 64))])
+        .unwrap();
+    assert_eq!(doc, first);
+    // A note on that ends the note has no velocity to hold the old one.
+    let mut doc = back;
+    doc.edit_released(1, &[((Some(1), Some(same)), end(false, 0))])
+        .unwrap();
+    assert_eq!(release(&doc), Some((false, 0)));
+    let own = all(&doc);
+    doc.restore_notes(&own, ALL).unwrap();
+    assert_eq!(release(&doc), Some((true, 64)));
+    assert_eq!(doc, first);
+}
+#[test]
+fn a_note_without_a_length_is_not_given_one() {
+    let mut doc = session(&[(1_000, 1_100, 62, 90)]);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    events.insert(1, event(100, 0x90, &[60, 90]));
+    events.insert(2, event(100, 0x80, &[60, 64]));
+    let own = all(&doc);
+    assert_eq!(own.len(), 2);
+    let before = doc.clone();
+    assert!(doc.change_duration(&own, duration(120), 0).is_err());
+    assert_eq!(doc, before);
+    // The others go on as ever, and velocity does not make it longer.
+    let one = own.iter().skip(1).copied().collect();
+    doc.change_duration(&one, duration(120), 0).unwrap();
+    let own = all(&doc);
+    doc.change_velocity(&own, velocity(40), 0).unwrap();
+    let own = all(&doc);
+    doc.restore_notes(&own, ALL).unwrap();
+    assert_eq!(doc, before);
+}
