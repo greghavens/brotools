@@ -1996,6 +1996,48 @@ fn a_reverb_opened_by_the_last_frames_still_rings() -> Result<()> {
     }
     Ok(())
 }
+/// The plug-ins of a key can ring on where nobody hears it.
+#[test]
+fn a_reverb_that_leads_nowhere_keeps_no_key_going() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let quiet = || vec![0f32; 5000];
+    let files = vec![("Voice", quiet()), ("Band", quiet()), ("Tone", quiet())];
+    let (project, mut doc) = session(dir.path(), files)?;
+    doc.tracks[0].inserts = keyed("comp", "Band", &[]);
+    doc.tracks[0]
+        .inserts
+        .extend(keyed("comp", "Tone", &[("key_listen", 1.)]));
+    doc.tracks[1].inserts = vec![with("hall", &[("mix", 0.)])];
+    doc.tracks[1].routing.output = Some("Bus".into());
+    doc.tracks[2].inserts = vec![with("signal", &[])];
+    doc.tracks
+        .push(brotools_engine::Track::auxiliary("Bus".into()));
+    // Frozen, it takes in nothing more.
+    doc.freeze_tracks(
+        &project,
+        &mut brotools_engine::MediaPool::default(),
+        &[(3, None)],
+        &Default::default(),
+        &Default::default(),
+    )?;
+    let mut insert = doc.tracks[1].inserts[0].clone();
+    let hall = spec("hall").unwrap();
+    let mix = hall.params.iter().find(|p| p.id == "mix").unwrap();
+    let act = |n: usize, amid: bool, player: &mut Both| {
+        if (n, amid) == (9, false) {
+            insert.set(mix, 100.);
+            player.turn((1, 0), &insert);
+        }
+    };
+    let all = beside((&project, &doc), (&[0], false), |_| 0., 20, act)?;
+    let loud = |block: &[Frame]| block.iter().any(|x| x[0].abs() > 0.05);
+    assert!(loud(&all[9][1][..300]) && !loud(&all[9][1][5000 - 9 * 512..]));
+    for (n, [own, out]) in all.iter().enumerate() {
+        let off = furthest(own, out);
+        assert!(off < 1e-4, "block {n}: {off}");
+    }
+    Ok(())
+}
 #[test]
 fn a_mute_before_the_first_block_leaks_nothing() -> Result<()> {
     let dir = tempfile::tempdir()?;
