@@ -426,10 +426,9 @@ impl Renderer {
         self.transition.restart(self.player.sample_rate());
         self.share[1] = self.share[0];
     }
-    /// What the next `count` frames hold for the key inputs of live strips, if
-    /// there are any.
-    fn keys(&mut self, count: usize, live: bool) -> Option<&brotools_engine::Feed> {
-        self.player.render_keys(count, self.carries && live)
+    /// What the next `count` frames hold for the key inputs of live strips.
+    fn keys(&mut self, count: usize) -> Option<&brotools_engine::Feed> {
+        self.carries.then(|| self.player.render_keys(count))?
     }
     /// Notes in `taken` how much of the live inputs each frame holds, so that
     /// their own buses can make up for the rest.
