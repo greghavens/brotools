@@ -157,6 +157,27 @@ impl<T: Copy> Hands<T> {
             self.sounds.extend(keys);
         }
     }
+    /// Go on as if the pass began here, without the keys that it has no strike
+    /// of. The last strike of each key that is held, and all its pressure.
+    fn anew(&mut self) -> Vec<&Down<T>> {
+        self.ring.clear();
+        for (key, port) in &mut self.sounds {
+            if let Some(last) = self.down.get(key).and_then(|all| all.last()) {
+                *port = last.port.clone();
+            }
+        }
+        let mut all = self.all();
+        all.retain(|d| {
+            let key = (0x90 | d.bytes[0] & 15, d.bytes[1]);
+            let last = || self.down[&key].last().map(|l| l.count);
+            match d.bytes[0] >> 4 {
+                9 => self.sounds.contains_key(&key) && last() == Some(d.count),
+                0xa => self.sounds.contains_key(&key),
+                _ => false,
+            }
+        });
+        all
+    }
     fn release(&mut self, key: Kind, port: &Arc<str>, off: [u8; 3], say: &mut impl FnMut([u8; 3])) {
         let channel = key.0 & 15;
         let pressure = (0xa0 | channel, key.1);
@@ -307,6 +328,20 @@ impl Ears {
     }
 }
 
+/// How many notes that began in a pass were over by the end of `played`.
+fn over(played: &[Struck], start: u64) -> usize {
+    let (mut on, mut all) = (BTreeMap::new(), 0);
+    for s in played.iter().filter(|s| matches!(s.bytes[0] >> 4, 8 | 9)) {
+        let key = (s.bytes[0] & 15, s.bytes[1]);
+        let gone = match s.bytes[0] >> 4 == 9 && s.bytes[2] > 0 {
+            true => on.insert(key, s.frame),
+            false => on.remove(&key),
+        };
+        all += usize::from(gone.is_some_and(|at| i128::from(at) >= i128::from(start)));
+    }
+    all
+}
+
 /// Cut what was played into passes, for `Session::record_midi`. `clock` tells
 /// where the take was when something was played, below zero ahead of it. None if
 /// it cannot tell.
@@ -341,6 +376,8 @@ fn cut(
     let mut hands = Hands::default();
     let mut rounds = Vec::with_capacity(passes.len());
     let (mut last, mut held) = (None, 0);
+    // Expression is a volume, and only followed for the sake of resets.
+    let expression = |d: &&Down<i64>| d.bytes[0] >> 4 == 0xb && d.bytes[1] == 11;
     for pass in passes {
         while let Some((at, p)) = all.next_if(|p| p.0 < pass.from) {
             hands.play(&p.port, at, p.bytes, |_| {});
@@ -353,9 +390,25 @@ fn cut(
             if held > most {
                 return Err("Too many keys are held in too many passes".into());
             }
-            // Expression is a volume, and only followed for the sake of resets.
-            let expression = |d: &&Down<i64>| d.bytes[0] >> 4 == 0xb && d.bytes[1] == 11;
             for d in hands.all().into_iter().filter(|d| !expression(d)) {
+                played.push(Struck {
+                    frame: pass.place(d.at)?,
+                    bytes: d.bytes,
+                });
+            }
+        }
+        let mut left_out = 0;
+        if (pass.range.start..pass.range.end).contains(&bar) && pass.range.start < bar {
+            let ahead = i128::from(pass.from) + i128::from(bar - pass.range.start);
+            while let Some((at, p)) = all.next_if(|p| i128::from(p.0) < ahead) {
+                let frame = pass.place(at)?;
+                let say = |bytes| played.push(Struck { frame, bytes });
+                hands.play(&p.port, at, p.bytes, say);
+            }
+            left_out = over(&played, pass.range.start);
+            // Bar 1 finds what is held there, whoever struck it before.
+            played.retain(|s| !matches!(s.bytes[0] >> 4, 8..=0xa));
+            for d in hands.anew() {
                 played.push(Struck {
                     frame: pass.place(d.at)?,
                     bytes: d.bytes,
@@ -366,14 +419,12 @@ fn cut(
             let frame = pass.place(at)?;
             let say = |bytes| played.push(Struck { frame, bytes });
             hands.play(&p.port, at, p.bytes, say);
-            if i128::from(frame) < i128::from(bar) {
-                hands.ring.clear();
-            }
         }
         last = Some(pass.end());
         rounds.push(Round {
             range: pass.range.clone(),
             played,
+            left_out,
         });
     }
     Ok(rounds)
