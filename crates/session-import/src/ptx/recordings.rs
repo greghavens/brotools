@@ -46,9 +46,9 @@ pub(super) struct New {
 }
 /// Where new recordings went in the list, and their contents.
 pub(super) type Added = BTreeMap<PathBuf, (usize, String)>;
-/// Recordings by the name the session has for them, and why it cannot have them.
-pub(super) type Refused = Vec<(String, &'static str)>;
-/// The files next to a session.
+/// Recordings the session cannot have, and why.
+pub(super) type Refused = Vec<(PathBuf, &'static str)>;
+/// The files next to a session, and what is known of them.
 pub(super) struct Shelf<'a> {
     /// What media paths are relative to.
     pub home: &'a Path,
@@ -56,6 +56,8 @@ pub(super) struct Shelf<'a> {
     pub local: BTreeMap<String, Vec<PathBuf>>,
     /// The times that an earlier save gave to recordings, by their identity.
     pub times: BTreeMap<[u8; 16], u64>,
+    /// Bytes the document may take.
+    pub most: usize,
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
@@ -453,10 +455,7 @@ pub(super) fn add(
         );
     }
     for (media, new) in new {
-        let mut no = |why| {
-            let name = media.file_name().unwrap_or_default();
-            refused.push((name.to_string_lossy().into_owned(), why));
-        };
+        let mut no = |why| refused.push((media.clone(), why));
         match Facts::of(media, new, shelf, doc.rate) {
             Ok(facts) if !names.insert(facts.name.to_lowercase()) => {
                 no("new recording, the session has one of that name");
@@ -505,7 +504,7 @@ pub(super) fn add(
                 let clips_size = rows.iter().map(|r| r.1.size()).sum::<usize>();
                 let size = record.size() + clips_size + facts.name.len() + 13;
                 let Some(left) = room.checked_sub(size) else {
-                    refused.push((facts.name.clone(), LARGE));
+                    refused.push((media.to_path_buf(), LARGE));
                     continue;
                 };
                 room = left;
@@ -517,12 +516,12 @@ pub(super) fn add(
                     clips.push(row);
                 }
             }
-            None => refused.push((facts.name.clone(), ALONE)),
+            None => refused.push((media.to_path_buf(), ALONE)),
         }
     }
     if !added.is_empty() && put(tree, &listed, records, clips).is_none() {
         let why = "new recording, the list of recordings has an unknown layout";
-        refused.extend(listed.iter().map(|n| ((*n).to_owned(), why)));
+        refused.extend(added.keys().map(|media| (media.clone(), why)));
         added.clear();
     }
     (added, refused)
