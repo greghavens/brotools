@@ -290,13 +290,30 @@ pub(super) fn mute_group(
     set_muted(doc, &clips, new.muted, allow)?;
     Ok(true)
 }
+/// All that a picked clip stands for.
+pub(super) fn picked(doc: &Session, one: (usize, usize)) -> Result<Clips> {
+    let mut clips = doc.whole_clips(&Clips::from([one]))?;
+    let tracks = clips.iter().map(|c| c.0).collect::<BTreeSet<_>>();
+    // On the other tracks of an edit group, what lies inside its time.
+    let others = &board::reach(doc, tracks.iter().copied()) - &tracks;
+    if !others.is_empty() {
+        let more = doc.clips_in(&others, &doc.clip_range(&clips)?);
+        clips.extend(doc.whole_clips(&more)?);
+    }
+    Ok(clips)
+}
 /// Whether two sessions have the same tracks in the same order.
 pub(super) fn same_tracks(a: &Session, b: &Session) -> bool {
     let row = |d: &Session| {
-        let rows = d.tracks.iter().map(|t| (t.name.clone(), t.take, t.origin));
+        let rows = d.tracks.iter().map(|t| (t.take, t.origin));
         rows.collect::<Vec<_>>()
     };
+    let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     row(a) == row(b)
+        && match b.places_since(a) {
+            Some(places) => places.iter().enumerate().all(|(i, p)| *p == Some(i)),
+            None => names(a) == names(b),
+        }
 }
 /// Where a clip went in an edit that may have added or removed others.
 fn follow(
@@ -382,7 +399,9 @@ pub(super) fn edges(
         let one = |&(t, c): &(usize, usize)| {
             let clip = &doc.tracks[t].clips[c];
             let media = pool.length(path, doc.sample_rate, clip);
-            Ok(((t, c), tools::drag_edge(clip, zone, to, media)?))
+            // One that cannot be read is known to reach as far as it plays.
+            let media = media.unwrap_or(clip.offset + clip.frames);
+            Ok(((t, c), tools::drag_edge(clip, zone, to, Some(media))?))
         };
         all.iter().map(one).collect::<Result<Vec<_>>>()
     };
@@ -486,16 +505,10 @@ impl Studio {
         if !doc.is_shown(one.0) {
             return Err(HIDDEN.into());
         }
-        let mut clips = doc.whole_clips(&Clips::from([one]))?;
-        let tracks = clips.iter().map(|c| c.0).collect::<BTreeSet<_>>();
-        let own = tracks.first().zip(tracks.last());
-        let own = own.map(|(a, b)| (*a, *b)).ok_or("choose a clip")?;
-        // On the other tracks of an edit group, what lies inside its time.
-        let others = &board::reach(doc, tracks.iter().copied()) - &tracks;
-        if !others.is_empty() {
-            let more = doc.clips_in(&others, &doc.clip_range(&clips)?);
-            clips.extend(doc.whole_clips(&more)?);
-        }
+        let whole = doc.whole_clips(&Clips::from([one]))?;
+        let own = whole.first().zip(whole.last());
+        let own = own.map(|(a, b)| (a.0, b.0)).ok_or("choose a clip")?;
+        let clips = picked(doc, one)?;
         Ok(Area {
             tracks: clips.iter().map(|c| c.0).collect(),
             own,
@@ -767,7 +780,7 @@ impl Studio {
                     }
                     Cut::StartToInsertion | Cut::EndToInsertion => {
                         let tracks = self.under_cursor()?;
-                        let hit = |&t: &usize| Some((t, top(&doc.tracks[t].clips, self.cursor)?));
+                        let hit = |&t: &usize| Some((t, doc.top_clip(t, self.cursor)?));
                         if hidden(doc, &tracks.iter().filter_map(hit).collect())? {
                             return Err(HIDDEN.into());
                         }
@@ -871,6 +884,9 @@ impl Studio {
                 self.kept("Unlooped")?
             }
             Command::Rename(names) => {
+                if hidden(doc, &names.iter().map(|n| n.0).collect())? {
+                    return Err(HIDDEN.into());
+                }
                 for (clip, name) in names {
                     doc.rename_clips(&Clips::from([*clip]), name)?;
                 }
