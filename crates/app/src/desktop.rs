@@ -1185,7 +1185,11 @@ impl Studio {
             }
             Action::Duplicate if self.repeats() => {
                 self.command(edits::Command::Repeat(1))?;
-                self.cursor = self.area()?.range.start.min(self.end);
+                let at = match self.span.as_ref().filter(|_| self.ranged()) {
+                    Some(span) => span.range().start,
+                    None => self.area()?.range.start,
+                };
+                self.cursor = at.min(self.end);
             }
             Action::Paste if self.holds_curves() => {
                 self.command(edits::Command::Special(special::Special::Paste {
@@ -1205,16 +1209,18 @@ impl Studio {
                     held.map_or(*span.tracks().start(), |h| h.upper(&before, span))
                 };
                 let goal = match &self.span {
-                    Some(span) => Some((upper(span), span.range().start)),
+                    Some(span) => Some((upper(span), span.range())),
                     None => {
                         let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
-                        chosen.map(|i| (i, self.cursor))
+                        chosen.map(|i| (i, self.cursor..self.cursor))
                     }
                 };
+                let shuffle = self.mode == tools::Mode::Shuffle;
                 if let Some(audio) = held.filter(|a| a.is_range()) {
-                    let (track, at) = goal.ok_or("click the target lane first")?;
+                    let (track, old) = goal.ok_or("click the target lane first")?;
+                    let at = old.start;
                     let pasted = edits::permit(self.allowed(), &mut next, |doc| {
-                        audio.replace(doc, track, at)
+                        audio.replace(doc, track, old, shuffle)
                     })?;
                     if next != before {
                         self.refresh(next, self.path.clone(), self.pool.clone())?;
@@ -1242,16 +1248,16 @@ impl Studio {
                         .start
                         .checked_add(source.frames)
                         .ok_or("timeline overflow")?;
-                    audio.paste(&mut next, i, at)?
+                    audio.paste(&mut next, i, at..at, false)?
                 } else {
-                    let (i, at) = goal.ok_or("click the target lane first")?;
+                    let (i, old) = goal.ok_or("click the target lane first")?;
                     if !before.is_shown(i) {
                         return Err("this track is hidden. Show it first.".into());
                     }
-                    self.clipboard
-                        .as_ref()
-                        .ok_or("copy an audio clip first")?
-                        .paste(&mut next, i, at)?
+                    let held = held.ok_or("copy an audio clip first")?;
+                    edits::permit(self.allowed(), &mut next, |doc| {
+                        held.paste(doc, i, old, shuffle)
+                    })?
                 };
                 let clip = &next.tracks[chosen.0].clips[chosen.1];
                 let end = clip
