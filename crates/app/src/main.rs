@@ -303,15 +303,12 @@ struct Renderer {
     fed: bool,
     /// How much of them its output holds, now and when it last changed over.
     share: [f32; 2],
-    /// Frames until they come in at full level.
-    coming: usize,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
         player.enable_monitoring();
         ctrl.position.store(player.position(), Relaxed);
         player.play();
-        let coming = (player.sample_rate() / 200).max(1) as usize;
         Self {
             player,
             ctrl,
@@ -324,7 +321,6 @@ impl Renderer {
             carries: false,
             fed: false,
             share: [0.; 2],
-            coming,
         }
     }
     /// Asked to end, and silent by now.
@@ -397,14 +393,11 @@ impl Renderer {
     ) {
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
+        // Plug-ins may hold them back for a while after a seek.
+        let level = self.player.live_level();
         self.player.render_with(frames, live);
-        let length = (self.player.sample_rate() / 200).max(1) as usize;
         for (n, taken) in taken.iter_mut().enumerate() {
-            self.coming = self.coming.saturating_sub(1);
-            let level = match self.carries {
-                true => 1. - self.coming as f32 / length as f32,
-                false => 0.,
-            };
+            let level = if self.carries { level(n) } else { 0. };
             let old = self.transition.left(n);
             self.share[0] = self.share[1] * old + level * (1. - old);
             *taken += self.share[0];
