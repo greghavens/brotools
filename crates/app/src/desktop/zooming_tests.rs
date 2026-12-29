@@ -276,3 +276,70 @@ fn a_drag_that_changes_nothing_keeps_the_view_before() -> Result<()> {
     assert_eq!(w.studio.zoom, 4.);
     Ok(())
 }
+#[test]
+fn a_drag_and_its_way_back_change_nothing() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.look(Look::Closer(4.));
+    let was = w.studio.sight();
+    for (from, far) in [
+        (pos2(41., 21.), pos2(41., -400.)),
+        (pos2(89., 29.), pos2(900., 29.)),
+    ] {
+        part(&mut w, vec![Event::PointerMoved(from)]);
+        part(&mut w, vec![button(from, true, Modifiers::NONE)]);
+        // Past the limit, and back in uneven steps.
+        for at in [far, from.lerp(far, 0.37), from.lerp(far, 0.011), from] {
+            part(&mut w, vec![Event::PointerMoved(at)]);
+        }
+        part(&mut w, vec![button(from, false, Modifiers::NONE)]);
+        assert!(w.studio.sight().alike(&was), "{:?}", w.studio.sight());
+    }
+    w.studio.look(Look::Back);
+    assert_eq!((w.studio.zoom, w.studio.zooming.tall), (1., 1.));
+    Ok(())
+}
+#[test]
+fn zooming_out_does_not_lower_the_limit() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.end = 172_800_000;
+    w.studio.show_from(90_000_000., 480.);
+    w.studio.cursor = 90_000_240;
+    w.studio.look(Look::Closer(0.5));
+    w.studio.look(Look::Closer(2.));
+    same(&w, 90_000_000., 480.);
+    Ok(())
+}
+#[test]
+fn a_height_alone_leaves_time_and_playback_as_they_are() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.look(Look::Closer(8.));
+    w.studio.look(Look::Taller(STEP));
+    w.studio.scrolling.watch(true);
+    w.studio.look(Look::Back);
+    assert_eq!((w.studio.zoom, w.studio.zooming.tall), (8., 1.));
+    assert!(!w.studio.scrolling.holds());
+    w.studio.look(Look::Whole(true));
+    w.studio.look(Look::Back);
+    assert!(w.studio.scrolling.holds());
+    // A session that was empty then has no part to go back to.
+    let mut w = Window::new()?;
+    let end = std::mem::take(&mut w.studio.end);
+    w.studio.look(Look::Taller(STEP));
+    w.studio.end = end;
+    w.studio.look(Look::Back);
+    assert_eq!((w.studio.zoom, w.studio.zooming.tall), (1., 1.));
+    Ok(())
+}
+#[test]
+fn alt_counts_as_it_was_when_a_track_was_clicked() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.tool = tools::Tool::Zoom;
+    w.studio.look(Look::Closer(4.));
+    let at = w.at(0.5, 0, 0.5);
+    w.quick(vec![Event::PointerMoved(at)]);
+    w.quick(vec![button(at, true, Modifiers::ALT)]);
+    // The window no longer sees Alt when it is drawn.
+    w.quick(vec![button(at, false, Modifiers::ALT)]);
+    assert_eq!(w.studio.zoom, 2.);
+    Ok(())
+}
