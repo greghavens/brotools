@@ -2,12 +2,12 @@
 //! what changed are touched, and the result is read again before it counts.
 use super::{
     Clock, Placed, Position,
-    clips::{self, Heard, Unused},
+    clips::{self, Changes, Heard, Unit, Written},
     desk::level,
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
     names,
-    recordings::{self, Shelf},
+    recordings::{self, New, Shelf},
     tree::{Document, Node},
 };
 use brotools_engine::{
@@ -257,42 +257,45 @@ pub(super) fn rewrite(
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
-    let mut able = clips::unknown(lanes, before, &tracks);
-    let mut new = able.clone();
-    let mut files;
-    loop {
+    let changes = Changes::between(lanes, before, &tracks);
+    let units = changes.units();
+    let mut new = changes.recordings(&units, before);
+    let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
         let mut trial = tree.clone();
-        let added;
         let room = trial.room().unwrap_or(0);
-        // Only the last round counts. One that had to go can make room for
-        // another of the same name.
-        (added, files) = recordings::add(&mut trial, doc, &new, shelf, room);
+        let (added, files) = recordings::add(&mut trial, doc, new, shelf, room);
         // The new rows count like those that were there.
         let longer = match added.is_empty() {
             true => None,
             false => Some(document::Document::decode(&trial.write()?)?),
         };
         let doc = longer.as_ref().unwrap_or(doc);
-        let Unused { all: unused, short } =
-            clips::relay(&mut trial, doc, lanes, clock, before, &tracks, &added)?;
-        if unused.is_empty() {
-            tree = trial;
-            break;
+        let from = (lanes, before);
+        let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, &added)?;
+        written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
+        Ok(Round {
+            tree: trial,
+            files,
+            written,
+        })
+    };
+    // A recording has no place in the list if its track cannot be written. Only
+    // the last round counts, as one that goes can make way for another of the
+    // same name.
+    let last = loop {
+        let round = attempt(&units, &new)?;
+        if round.written.short {
+            break fit(units, |units| {
+                attempt(units, &changes.recordings(units, before))
+            })?;
         }
-        // A recording has no place in the list if its track cannot be written.
-        // Those that made room for it get another chance then.
-        if unused.iter().any(|media| !short.contains(media)) {
-            able.retain(|media, _| short.contains(media) || !unused.contains(media));
-            new.clone_from(&able);
-            continue;
+        if round.written.unused.is_empty() {
+            break round;
         }
-        // Where only room was missing, those that go make some for the others,
-        // so they go a few at a time.
-        let few = short.len().div_ceil(8);
-        for media in short.iter().rev().take(few) {
-            new.remove(media);
-        }
-    }
+        new.retain(|media, _| !round.written.unused.contains(media));
+    };
+    tree = last.tree;
+    let files = last.files;
     refused.extend(
         files
             .into_iter()
@@ -300,6 +303,37 @@ pub(super) fn rewrite(
     );
     markers::write(&mut tree, clock, before, now);
     Ok((tree.write()?, refused))
+}
+/// The document after one attempt.
+struct Round {
+    tree: Document,
+    files: recordings::Refused,
+    written: Written,
+}
+/// Takes in tracks as long as there is room. A group of them comes in if all of
+/// it is written next to those that are in already, and is split otherwise. So
+/// only tracks stay out that cannot be written next to those.
+fn fit(units: Vec<Unit>, attempt: impl Fn(&[Unit]) -> Result<Round>) -> Result<Round> {
+    let mut taken = Vec::new();
+    let mut best = attempt(&taken)?;
+    let mut files = Vec::new();
+    let mut groups = vec![units];
+    while let Some(mut group) = groups.pop() {
+        let all = [&taken[..], &group].concat();
+        let round = attempt(&all)?;
+        if all.iter().all(|unit| round.written.units.contains(unit)) {
+            (taken, best) = (all, round);
+        } else if group.len() > 1 {
+            let rest = group.split_off(group.len().div_ceil(2));
+            groups.extend([rest, group]);
+        } else {
+            files.extend(round.files);
+        }
+    }
+    files.sort();
+    files.dedup();
+    best.files = files;
+    Ok(best)
 }
 fn faders(
     tree: &mut Document,
