@@ -1,6 +1,6 @@
 //! Modulation, echo and drive in the manner of pedals. Original designs.
 use super::{
-    Frame, Process,
+    Ending, Frame, Process,
     filter::{Cut, Line, Section, Shape, gain, narrow, settle},
 };
 use std::f64::consts::{LN_2, TAU};
@@ -198,6 +198,7 @@ pub struct Echo {
     wow: f64,
     hiss: f64,
     noise: u32,
+    ending: Ending,
     ring: f64,
     /// Highest gain of the tone control.
     boost: f64,
@@ -222,6 +223,7 @@ impl Echo {
             wow: 0.,
             hiss: 0.,
             noise: Self::SEED,
+            ending: Ending::default(),
             ring: 0.,
             boost: 1.,
         }
@@ -258,6 +260,7 @@ impl Process for Echo {
             let drift = swing(self.phase[0]) * 0.8 + swing(self.phase[1]) * 0.2;
             // The line holds past input, so the latest entry is one frame old.
             let late = (self.delay + self.wow * drift - 1.).max(0.);
+            let level = self.hiss * self.ending.step();
             for (ch, x) in f.iter_mut().enumerate() {
                 let dry = f64::from(*x) * self.trims[0];
                 let mut wet = self.lines[ch].tap_between(late);
@@ -267,7 +270,7 @@ impl Process for Echo {
                 self.noise ^= self.noise << 13;
                 self.noise ^= self.noise >> 17;
                 self.noise ^= self.noise << 5;
-                let hiss = (f64::from(self.noise) / f64::from(u32::MAX) - 0.5) * self.hiss;
+                let hiss = (f64::from(self.noise) / f64::from(u32::MAX) - 0.5) * level;
                 let into = (dry + wet * self.feedback) * self.record;
                 self.lines[ch].push(self.soft[ch].run(into) / self.record + hiss);
                 *x = narrow((dry * (1. - self.mix) + wet * self.mix) * self.trims[1]);
@@ -282,6 +285,9 @@ impl Process for Echo {
         self.soft = Default::default();
         self.phase = [0.; 2];
         self.noise = Self::SEED;
+    }
+    fn ending(&mut self, ending: Ending) {
+        self.ending = ending;
     }
     fn tail(&self) -> f64 {
         if self.mix == 0. {

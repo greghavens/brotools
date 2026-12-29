@@ -321,12 +321,16 @@ impl Studio {
     }
     pub(super) fn update_inserts(&mut self) {
         let Some(doc) = &self.doc else { return };
-        let playing = self.playback.as_ref().map(|p| &p.inserts);
-        for all in playing.into_iter().chain(self.ears.controls()) {
-            for (track, live) in doc.tracks.iter().zip(all.iter()) {
+        let playing = self.playback.as_ref().map(|p| (&p.inserts, true));
+        let ears = self.ears.controls().into_iter().map(|all| (all, false));
+        let take = self.tape.live.as_ref();
+        for (all, plays) in playing.into_iter().chain(ears) {
+            for (i, (track, live)) in doc.tracks.iter().zip(all.iter()).enumerate() {
                 for (insert, live) in track.inserts.iter().zip(live) {
-                    if let Some(live) = live {
-                        live.update(insert);
+                    match (live, take.filter(|_| plays)) {
+                        (Some(live), Some(take)) => live.update(&take.heard(i, insert)),
+                        (Some(live), None) => live.update(insert),
+                        _ => {}
                     }
                 }
             }

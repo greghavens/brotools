@@ -489,6 +489,7 @@ impl Studio {
         start: u64,
         passes: Option<Passes>,
         heard: &BTreeSet<usize>,
+        rolls: Option<([u64; 2], Gates)>,
     ) -> Result<(Multitrack, Playback)> {
         self.open_out(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -508,12 +509,15 @@ impl Studio {
         let (Some((_, ear)), Some((_, out))) = (&mut self.ears.ear, &mut self.ears.out) else {
             return Err("no input".into());
         };
-        Multitrack::overdub(armed, ear, out, player, start, passes)
+        Multitrack::overdub(armed, ear, out, player, start, passes, rolls)
     }
     /// Keeps recordings silent on tracks in Input Only, and their inputs open.
     pub(super) fn poll_ears(&mut self, ctx: &egui::Context) {
         if self.ears.only != *self.arm.only() {
             self.ears.only = self.arm.only().clone();
+            if let Some(live) = &self.tape.live {
+                live.cue(self.arm.only());
+            }
             self.mix();
         }
         #[cfg(test)]
@@ -537,7 +541,8 @@ impl Studio {
         let (live, stopped) = (self.tape.live.as_ref(), self.stopped());
         let hears = |i: &usize| {
             let taken = live.is_some_and(|t| t.takes_over(*i));
-            self.arm.only().contains(i) || taken || stopped && self.arm.has(*i)
+            let cued = live.is_some_and(|t| t.cued(*i));
+            self.arm.only().contains(i) || taken || cued || stopped && self.arm.has(*i)
         };
         list.iter().map(|l| l.track).filter(hears).collect()
     }

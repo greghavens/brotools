@@ -114,12 +114,12 @@ impl Run {
     }
 }
 /// The run that times most of a take, which starts and ends at the frames
-/// `ends` gives for an estimate of frame zero. A gap soon after the start
+/// `ends` gives by the timing of a run. A gap soon after the start
 /// moves nearly all of it. One past the end moves nothing.
-fn choose(runs: &[Run], slack: u64, ends: impl Fn(i64) -> (i64, i64)) -> Option<&Run> {
+fn choose(runs: &[Run], slack: u64, ends: impl Fn(&Run) -> (i64, i64)) -> Option<&Run> {
     let mut run = runs.first()?;
     for next in &runs[1..] {
-        let (start, end) = ends(run.zero());
+        let (start, end) = ends(run);
         let gap = next.began as i64;
         if gap > start.saturating_add(slack as i64) || gap >= end {
             break;
@@ -262,13 +262,17 @@ pub struct Clock {
     played: AtomicU64,
     /// Timeline frames the take is planned to cover.
     planned: AtomicU64,
+    /// Frames that play before the take and after it.
+    pub rolls: [u64; 2],
     moved: AtomicU64,
     lost: AtomicU64,
 }
 /// What `Clock::spare` tells, before there is a clock.
-pub fn spare(rate: u32, delay: u64, independent: bool, total: u64) -> u64 {
-    let drift = if independent { total / 500 } else { 0 };
-    5 * u64::from(rate) + delay + drift
+pub fn spare(rate: u32, delay: u64, independent: bool, total: u64, rolls: [u64; 2]) -> u64 {
+    let around = rolls[0].saturating_add(rolls[1]);
+    let all = total.saturating_add(around);
+    let drift = if independent { all / 500 } else { 0 };
+    around.saturating_add(5 * u64::from(rate) + delay + drift)
 }
 /// Callbacks use only what is atomic here: `captured`, `playing`, the two that
 /// report a gap, `lose` and `moved`. The rest reads the history.
@@ -284,14 +288,15 @@ impl Clock {
             history: Mutex::default(),
             played: AtomicU64::new(0),
             planned: AtomicU64::new(u64::MAX),
+            rolls: [0; 2],
             moved: AtomicU64::new(u64::MAX),
             lost: AtomicU64::new(u64::MAX),
         }
     }
     /// Frames to reserve beside a take of `total` for what is captured before
-    /// playback is heard, and for drift.
+    /// playback is heard and around the take, and for drift through all of it.
     pub fn spare(&self, total: u64) -> u64 {
-        spare(self.rate, self.delay, self.independent, total)
+        spare(self.rate, self.delay, self.independent, total, self.rolls)
     }
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64
@@ -414,7 +419,10 @@ impl Clock {
     /// A gap came before the drift could be measured.
     pub fn unmeasured(&self) -> bool {
         self.view(|v| {
-            let gap = v.lead().is_some_and(|l| v.broken(u64::MAX, l..i64::MAX));
+            let start = |lead: i64| lead.saturating_add_unsigned(self.rolls[0]);
+            let gap = v
+                .lead()
+                .is_some_and(|l| v.broken(u64::MAX, start(l)..i64::MAX));
             self.independent && v.warp().is_none() && gap
         })
     }
@@ -459,19 +467,28 @@ impl<'a> View<'a> {
     fn slack(&self) -> u64 {
         u64::from(self.clock.rate / 20)
     }
+    /// The take itself among `total` played frames, without what is played
+    /// before and after it.
+    fn own(&self, total: u64) -> std::ops::Range<u64> {
+        let [before, after] = self.clock.rolls;
+        let planned = self.clock.planned.load(Relaxed);
+        before..total.min(planned.saturating_sub(after)).max(before)
+    }
     /// The output run that places a take of `total`.
     fn heard(&self, total: u64) -> Option<&'a Run> {
         let delay = self.clock.delay as i64;
-        let end = delay.saturating_add_unsigned(total);
-        choose(self.output, self.slack(), |_| (delay, end))
+        let own = self.own(total);
+        let ends = [own.start, own.end].map(|n| delay.saturating_add_unsigned(n));
+        choose(self.output, self.slack(), |_| ends.into())
     }
     /// The input and output runs that place the take.
     fn runs(&self) -> Option<(&'a Run, &'a Run)> {
         let total = self.clock.planned.load(Relaxed).min(self.span());
         let output = self.heard(total)?;
-        let input = choose(self.input, self.slack(), |taken| {
-            let lead = self.frames(output.zero() - taken) + self.clock.delay as i64;
-            (lead, lead.saturating_add_unsigned(total))
+        let input = choose(self.input, self.slack(), |input| {
+            let at = |n: u64| self.taken((input, output), self.clock.delay.saturating_add(n));
+            let own = self.own(total);
+            [own.start, own.end].map(at).into()
         })?;
         Some((input, output))
     }
@@ -479,8 +496,30 @@ impl<'a> View<'a> {
         let frames = i128::from(nanos) * i128::from(self.clock.rate);
         (frames + 500_000_000).div_euclid(1_000_000_000) as i64
     }
+    /// Captured frames by the time the frame `at` of the output was heard. Both
+    /// converters may have drifted a long way by then.
+    fn taken(&self, (input, output): (&Run, &Run), at: u64) -> i64 {
+        if !self.clock.independent {
+            let lead = self.frames(output.zero() - input.zero());
+            return lead.saturating_add_unsigned(at);
+        }
+        let line = |run: &Run| {
+            let line = run.line(self.clock.rate);
+            line.unwrap_or((run.zero() as f64, 0.))
+        };
+        let ((heard, slow), (taken, fast)) = (line(output), line(input));
+        let period = 1e9 / f64::from(self.clock.rate);
+        let time = heard - taken + at as f64 * (period + slow);
+        (time / (period + fast)).round() as i64
+    }
     fn lead(&self) -> Option<i64> {
         let (input, output) = self.runs()?;
+        let before = self.clock.rolls[0];
+        if before > 0 {
+            // As it is when the take begins, not when playback does.
+            let at = self.taken((input, output), self.clock.delay.saturating_add(before));
+            return Some(at.saturating_sub_unsigned(before));
+        }
         Some(self.frames(output.zero() - input.zero()) + self.clock.delay as i64)
     }
     fn warp(&self) -> Option<Warp> {
@@ -507,7 +546,8 @@ impl<'a> View<'a> {
             return false;
         };
         let missed = i64::try_from(input.gap(read.start)).unwrap_or(i64::MAX);
-        missed < read.end || output.gap(self.clock.delay as i64) < given
+        let start = self.clock.delay.saturating_add(self.clock.rolls[0]);
+        missed < read.end || output.gap(start as i64) < given
     }
     fn span(&self) -> u64 {
         let clock = self.clock;
@@ -1305,9 +1345,121 @@ mod tests {
                 }
                 let warp = clock.warp().unwrap();
                 assert!((warp.origin - 2048. - f64::from(before)).abs() < 1.);
-                let read = warp.first()..warp.needed(240_000) as i64;
+                let read = warp.first(0)..warp.needed(240_000) as i64;
                 assert_eq!(clock.broken(240_000, read), broken, "{ppm} {before}");
             }
+        }
+    }
+    #[test]
+    fn a_gap_ahead_of_the_punch_in_moves_the_whole_take() {
+        // Where a stream loses 20 ms, in hundredths of a second.
+        for (input, at, lead) in [
+            (false, 100, 960),
+            (true, 100, -960),
+            (false, 350, 0),
+            (true, 350, 0),
+        ] {
+            for independent in [false, true] {
+                let mut clock = Clock::new(48000, 480, independent);
+                // Two seconds before a take of one, and two after it.
+                clock.rolls = [96_000; 2];
+                clock.plan(240_000);
+                let time = |ms| clock.base + Duration::from_millis(ms);
+                for n in 0..520u64 {
+                    let late = 20 * u64::from(n >= at);
+                    if n == at && input {
+                        clock.missed_input(n * 480);
+                    } else if n == at {
+                        clock.missed_output();
+                    }
+                    let [taken, heard] = if input { [late, 0] } else { [0, late] };
+                    clock.captured(n * 480, time(n * 10 + taken), Duration::ZERO);
+                    clock.playing(480, time(n * 10 + heard), Duration::ZERO);
+                }
+                let case = (input, at, independent);
+                assert_eq!(clock.lead(), Some(480 + lead), "{case:?}");
+                let first = 480 + lead + 96_000;
+                assert!(!clock.broken(144_000, first..first + 48_000), "{case:?}");
+                assert!(clock.broken(240_000, first..first + 144_000) == (at == 350));
+                // The file began before the gap, so its time is not known.
+                assert_eq!(clock.unbroken(), at == 350, "{case:?}");
+                if let Some(end) = clock.captured_by(144_000) {
+                    assert!(end >= (144_480 + lead) as u64, "{case:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_long_pre_roll_drifts_and_its_gaps_are_told_apart() {
+        // Two minutes, then ten seconds of a take, and more after it.
+        let (before, own) = (120 * 48_000, 480_000);
+        for ppm in [-1000., 1000.] {
+            let real = 48_000. * (1. + ppm * 1e-6);
+            // 20 ms are lost until 5 ms before the punch-in, or as long after the
+            // end.
+            for (lost, ahead) in [(120. - 0.025, true), (130. + 0.005, false)] {
+                let mut clock = Clock::new(48_000, 0, true);
+                clock.rolls = [before, 96_000];
+                clock.plan(before + own + 96_000);
+                let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+                let missed = (lost * real) as u64;
+                let mut told = false;
+                for n in 0..26_300u64 {
+                    let played = n * 240;
+                    clock.playing(240, at(1. + played as f64 / 48_000.), Duration::ZERO);
+                    let late = if played >= missed { 0.02 } else { 0. };
+                    if late > 0. && !told {
+                        clock.missed_input(missed);
+                        told = true;
+                    }
+                    clock.captured(played, at(1. + played as f64 / real + late), Duration::ZERO);
+                    if n % 1000 == 0 {
+                        clock.follow();
+                    }
+                }
+                let case = (ppm, ahead);
+                let gone = if ahead { 0.02 } else { 0. };
+                let punched = (120. - gone) * real;
+                let lead = clock.lead().unwrap() + before as i64;
+                assert!(
+                    (lead as f64 - punched).abs() < 3.,
+                    "{case:?} {lead} {punched}"
+                );
+                let warp = clock.warp().unwrap();
+                let read = warp.first(before)..warp.needed(before + own) as i64;
+                assert!(!clock.broken(before + own, read), "{case:?}");
+                assert_eq!(clock.unbroken(), !ahead);
+            }
+        }
+    }
+    #[test]
+    fn drift_through_the_rolls_has_its_room_as_well() {
+        let (length, before) = (7_719_000, 300_000_000);
+        let spare = |total| spare(48_000, 0, true, total, [before, 0]);
+        let passes = record::Passes::endless(length, 1, spare);
+        let needed = (passes.total() + before) as f64 * 1.0019;
+        assert!(needed < record::riff_limit(1) as f64 && passes.count > 90);
+    }
+    #[test]
+    fn a_gap_right_behind_a_short_take_leaves_it_in_place() {
+        for input in [false, true] {
+            let mut clock = Clock::new(48000, 480, false);
+            clock.rolls = [96_000; 2];
+            // The take itself is one block long.
+            clock.plan(192_480);
+            let time = |ms| clock.base + Duration::from_millis(ms);
+            for n in 0..420u64 {
+                let late = 20 * u64::from(n >= 202);
+                if n == 202 && input {
+                    clock.missed_input(n * 480);
+                } else if n == 202 {
+                    clock.missed_output();
+                }
+                let [taken, heard] = if input { [late, 0] } else { [0, late] };
+                clock.captured(n * 480, time(n * 10 + taken), Duration::ZERO);
+                clock.playing(480, time(n * 10 + heard), Duration::ZERO);
+            }
+            assert_eq!(clock.lead(), Some(480), "{input}");
         }
     }
     #[test]

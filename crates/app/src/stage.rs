@@ -176,6 +176,40 @@ struct Voice {
 pub type Channels = (usize, [usize; 2]);
 /// Whether each of the routes is heard now.
 pub type Gates = Arc<[AtomicBool]>;
+/// When a take lets its inputs in, exact to the sample. Before and after, the
+/// recordings of its tracks are heard, which its player holds only there.
+pub struct Cue {
+    /// The tracks this goes for, which may change their mind.
+    pub tracks: Arc<[AtomicBool]>,
+    /// In frames that the player has given out.
+    pub open: std::ops::Range<u64>,
+    /// How many of those there were.
+    pub gone: u64,
+    /// Frames from silence to full level.
+    pub fade: u64,
+}
+impl Cue {
+    fn holds(&self, track: usize) -> bool {
+        self.tracks.get(track).is_some_and(|t| t.load(Relaxed))
+    }
+    /// How far the inputs are open in a frame of the next chunk.
+    fn level(&self, n: usize) -> f32 {
+        let at = self.gone + n as u64;
+        let ramp = |since: u64, fade: u64| (since + 1).min(fade) as f32 / fade as f32;
+        let (from, end) = (self.open.start, self.open.end);
+        let opened = |at: u64| match from {
+            0 => 1.,
+            _ => ramp(at - from, self.fade),
+        };
+        match at {
+            // A short take may not have opened them all the way.
+            _ if at >= end => opened(end.max(from + 1) - 1) * (1. - ramp(at - end, self.fade)),
+            _ if at >= from => opened(at),
+            // They were heard until playback began.
+            _ => 1. - ramp(at, self.fade.min(from)),
+        }
+    }
+}
 impl Voice {
     fn start(&mut self) {
         let (of, gates) = (&self.routes_of, &self.gates);
@@ -195,12 +229,15 @@ impl Voice {
         [own, bus]: [&mut [[f32; 2]]; 2],
         heard: Heard,
         keys: Option<&brotools_engine::Feed>,
+        cue: Option<&Cue>,
         into: bool,
     ) {
         let (of, routes, gates) = (&self.routes_of, &self.routes, &self.gates);
         // Channels that came another way may be those of another device.
         let heard = heard.filter(|h| h.2 == self.way);
         let open = |track: usize| of[track].is_some_and(|n| gates[n].load(Relaxed));
+        // What is let in now is heard this much later.
+        let late = self.strips.latency();
         self.strips
             .render(own, bus, keys, open, |track, from, out| {
                 let (Some((all, width, _)), Some(n)) = (heard, of[track]) else {
@@ -209,6 +246,12 @@ impl Voice {
                 let pair = routes[n].1;
                 for (x, own) in out.iter_mut().zip(all[from * width..].chunks_exact(width)) {
                     *x = pair.map(|c| own[c]);
+                }
+                if let Some(cue) = cue.filter(|c| c.holds(track)) {
+                    for (n, x) in out.iter_mut().enumerate() {
+                        let level = cue.level(from + n + late);
+                        *x = x.map(|x| x * level);
+                    }
                 }
             });
         let [length, left] = self.fade;
@@ -371,13 +414,16 @@ impl Stage {
                 let (width, way) = (h.channels, h.way);
                 h.read(count).map(|all| (all, width, way))
             });
-            let keys = self.now.as_mut().and_then(|p| p.keys(count));
+            let (keys, cue) = match &mut self.now {
+                Some(p) => p.beside(count),
+                None => (None, None),
+            };
             let mut feeds = [None; 2];
             let voices = [(&mut self.voice, true), (&mut self.before, false)];
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
                 if let Some(voice) = voice {
                     let spare = [&mut one[..count], &mut two[..count]];
-                    voice.add([live, buses], spare, heard, keys, into);
+                    voice.add([live, buses], spare, heard, keys, cue, into);
                     *feed = Some(&voice.strips.feed);
                 }
             }
@@ -495,6 +541,15 @@ impl Out {
     /// Starts with the next block, while whatever played until then fades. A
     /// clock ties it to a take.
     pub fn play(&mut self, player: Player, clock: Option<Arc<Clock>>) -> Result<Playback> {
+        self.play_cued(player, clock, None)
+    }
+    /// The same, with inputs that are only heard for a part of it.
+    pub fn play_cued(
+        &mut self,
+        player: Player,
+        clock: Option<Arc<Clock>>,
+        cue: Option<Cue>,
+    ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
         }
@@ -507,6 +562,7 @@ impl Out {
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
         program.player.lead();
+        program.cue = cue;
         self.programs.send(Box::new(program))?;
         Ok(playback)
     }

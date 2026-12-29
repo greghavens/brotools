@@ -1,6 +1,6 @@
 //! Tape, preamplifier, amplifier and rectifier colors. Original designs.
 use super::{
-    Frame, Process,
+    Ending, Frame, Process,
     dynamics::{peak, rest},
     filter::{Cut, Section, Shape, db, gain, narrow, pole},
     pedals::{Soft, swing},
@@ -41,6 +41,7 @@ pub struct Tape {
     level: f64,
     hiss: f64,
     noise: Noise,
+    ending: Ending,
 }
 impl Tape {
     const SEED: Noise = Noise::new(0x1f12_3bb5);
@@ -57,6 +58,7 @@ impl Tape {
             level: 1.,
             hiss: 0.,
             noise: Self::SEED,
+            ending: Ending::default(),
         }
     }
 }
@@ -84,10 +86,11 @@ impl Process for Tape {
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         for f in audio {
+            let hiss = self.hiss * self.ending.step();
             for (ch, x) in f.iter_mut().enumerate() {
                 let mut y = self.tilt.run(ch, f64::from(*x));
-                if self.hiss > 0. {
-                    y += self.noise.next() * self.hiss;
+                if hiss > 0. {
+                    y += self.noise.next() * hiss;
                 }
                 y = self.soft[ch].run(y * self.push) / self.push;
                 y = self.edge.run(ch, self.bump.run(ch, y));
@@ -110,6 +113,9 @@ impl Process for Tape {
         }
         self.soft = Default::default();
         self.noise = Self::SEED;
+    }
+    fn ending(&mut self, ending: Ending) {
+        self.ending = ending;
     }
     fn tail(&self) -> f64 {
         let all = [&self.bump, &self.tilt, &self.edge, &self.floor];
