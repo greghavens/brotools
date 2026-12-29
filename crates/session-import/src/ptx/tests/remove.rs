@@ -231,6 +231,8 @@ fn an_unknown_layout_keeps_its_tracks() {
         let mut blocks = tables(&[]);
         edit(find(&mut blocks, kind));
         keeps_its_tracks(what, &blocks, &["Hall", "Room"]);
+        // Not even a track that has nothing to do with it.
+        keeps_its_tracks(what, &blocks, &["Mono"]);
     }
     // Numbers that count in another way.
     let mut blocks = tables(&[]);
