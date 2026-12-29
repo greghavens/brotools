@@ -817,6 +817,7 @@ fn midi(
                 status,
                 meta,
                 data,
+                was: None,
             },
         ));
     };
@@ -911,6 +912,7 @@ fn midi(
         status: 0xff,
         meta: Some(0x2f),
         data: vec![],
+        was: None,
     });
     let mut out = track(list.name.clone(), 0., vec![]);
     out.midi = Some(MidiTrack {
