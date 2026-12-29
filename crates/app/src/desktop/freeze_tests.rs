@@ -241,3 +241,14 @@ fn all_tracks_means_the_takes_that_play() -> Result<()> {
     assert!(!w.studio.any_frozen());
     Ok(())
 }
+#[test]
+fn cancel_comes_before_a_result_of_the_same_frame() -> Result<()> {
+    let mut w = Window::new()?;
+    let before = doc(&w).clone();
+    let files = finished(&mut w);
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    assert_eq!(w.studio.status, "Freeze cancelled");
+    assert_eq!(doc(&w), &before);
+    assert!(files.iter().all(|f| !f.exists()));
+    Ok(())
+}
