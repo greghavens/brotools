@@ -233,6 +233,8 @@ pub(super) struct Short {
     pub number: u32,
 }
 const ROW: u16 = 0x251a;
+/// What a window layout has for each track.
+pub(super) const LAYOUT: u16 = 0x2589;
 /// The short form comes ahead of both sets of rows.
 pub(super) fn short_list(
     c: &Container,
@@ -372,7 +374,7 @@ fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) ->
 const LISTS: [&[u16]; 3] = [
     &[0x2030, 0x2077, 0x2506],
     &[0x271a, 0x2030, 0x2077, 0x2506],
-    &[0x2587, 0x2551, 0x258b, 0x258a, 0x2589],
+    &[0x2587, 0x2551, 0x258b, 0x258a, LAYOUT],
 ];
 fn along<'a>(blocks: &'a [Block], path: &[u16], out: &mut Vec<&'a Block>) {
     for block in blocks.iter().filter(|b| b.kind == path[0]) {
