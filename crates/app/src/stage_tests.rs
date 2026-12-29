@@ -45,6 +45,7 @@ impl Desk {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             split_stereo: false,
+            container: Default::default(),
             minimum_frames: None,
         };
         let all = (0..list.len()).collect();
@@ -119,6 +120,7 @@ impl Desk {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             split_stereo: false,
+            container: Default::default(),
             minimum_frames: Some(frames),
         };
         doc.prepare(&self.dir.path().join("Silence.brotools"))
@@ -607,6 +609,7 @@ fn bused() -> Result<(Desk, Session)> {
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         split_stereo: false,
+        container: Default::default(),
         minimum_frames: Some(4800),
     };
     desk.tune(&doc)?;
