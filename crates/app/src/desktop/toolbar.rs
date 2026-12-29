@@ -474,13 +474,16 @@ impl Studio {
                 .enabled(open),
         );
         icons::mark(ui, place, art, if playing { C::WHITE } else { NUMBER });
-        if press.clicked() && !playing {
+        // Play also ends a running take.
+        if press.clicked() && (!playing || self.tape.live.is_some()) {
             act = Some(Action::Play);
         }
         let place = at(o, 58., 267., 20., 31.);
         // Flashes until it records.
-        let color = if self.tape.ready { arm::flash(ui) } else { RED };
-        let lit = rolling || self.tape.ready;
+        let live = self.tape.live.as_ref();
+        let waits = self.tape.ready || live.is_some_and(|l| !l.records_now());
+        let color = if waits { arm::flash(ui) } else { RED };
+        let lit = rolling || waits;
         let press = key(
             ui,
             place,
@@ -491,16 +494,17 @@ impl Studio {
             .lit(lit, color),
         );
         icons::mark(ui, place, "record", if lit { C::WHITE } else { RED });
-        if self.tape.mode == live::Mode::Loop {
-            // Stands in for the loop symbol.
+        let letter = self.tape.mode.letter();
+        if !letter.is_empty() {
             let spot = place.right_top() + vec2(-3., 2.);
             let ink = if lit { C::WHITE } else { LABEL };
             let font = FontId::proportional(8.);
-            ui.painter().text(spot, Align2::RIGHT_TOP, "L", font, ink);
+            ui.painter()
+                .text(spot, Align2::RIGHT_TOP, letter, font, ink);
         }
         if !rolling {
             press.context_menu(|ui| {
-                for (mode, name) in [(live::Mode::Normal, "Normal"), (live::Mode::Loop, "Loop")] {
+                for (mode, name) in live::Mode::ALL {
                     if ui.radio(self.tape.mode == mode, name).clicked() {
                         self.tape.mode = mode;
                         ui.close();
