@@ -1300,7 +1300,7 @@ fn a_fade_never_reaches_into_a_punch() -> Result<()> {
     };
     // A locked clip keeps another one under the punch, and it ends there.
     let old = [0..7200, 8160..8640];
-    let clips = softened(&old, 1, &[4800..9600])?;
+    let clips = softened(&old, 1, std::slice::from_ref(&(4800..9600)))?;
     assert!(hard(&clips));
     assert_eq!(spans(&clips), [0..7200, 4800..9600, 8160..8640]);
     // Silence between two punches stays silent, and they do not blend.
