@@ -70,6 +70,8 @@ pub struct Line {
     changing: AtomicBool,
     /// A block that may read is on its way.
     reading: AtomicBool,
+    /// Frames of the longest block so far.
+    longest: AtomicU64,
 }
 impl Default for Line {
     fn default() -> Self {
@@ -82,6 +84,7 @@ impl Default for Line {
             trouble: Trouble::default(),
             changing: AtomicBool::new(false),
             reading: AtomicBool::new(false),
+            longest: AtomicU64::new(0),
         }
     }
 }
@@ -92,10 +95,10 @@ impl Change {
     /// The block that may be reading ends first. One that takes longer than
     /// `most` has long been heard as a dropout, and may then see half of the
     /// change. That is accepted, as the window must not hang with a driver.
-    fn new(line: Arc<Line>, most: Duration) -> Self {
+    fn new(line: Arc<Line>, most: impl Fn(&Line) -> Duration) -> Self {
         line.changing.store(true, SeqCst);
         let since = Instant::now();
-        while line.reading.load(SeqCst) && since.elapsed() < most {
+        while line.reading.load(SeqCst) && since.elapsed() < most(&line) {
             std::thread::sleep(Duration::from_micros(50));
         }
         Self(line)
@@ -107,9 +110,17 @@ impl Drop for Change {
     }
 }
 impl Line {
-    /// The callback's end, which never waits. Returns whether this block has to
-    /// keep to what it knows.
-    fn enter(&self) -> bool {
+    /// Longer than any block can take without a dropout, even if the driver
+    /// keeps a few of them ahead.
+    fn patience(&self, rate: u32) -> Duration {
+        let four = 4 * self.longest.load(SeqCst);
+        let four = Duration::from_secs_f64(four as f64 / f64::from(rate.max(1)));
+        four.max(Duration::from_millis(100))
+    }
+    /// The callback's end, which never waits. Returns whether this block of so
+    /// many frames has to keep to what it knows.
+    fn enter(&self, frames: usize) -> bool {
+        self.longest.fetch_max(frames as u64, SeqCst);
         self.reading.store(true, SeqCst);
         let held = self.changing.load(SeqCst);
         if held {
@@ -293,7 +304,7 @@ impl Stage {
                 p.trouble(kind, count);
             }
         });
-        let held = self.line.enter();
+        let held = self.line.enter(out.len() / self.channels);
         if !held {
             // Whoever is new has yet to read everything.
             self.turn();
@@ -396,6 +407,8 @@ pub struct Out {
     /// None without a device, in tests.
     _stream: Option<cpal::Stream>,
     pub id: String,
+    /// Frames in a second.
+    rate: u32,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
     inputs: Feed<MonitorOut>,
@@ -432,6 +445,7 @@ impl Out {
         };
         stream.play()?;
         out._stream = Some(stream);
+        out.rate = rate;
         Ok(out)
     }
     /// Everything but the device.
@@ -458,6 +472,7 @@ impl Out {
         let out = Self {
             _stream: None,
             id,
+            rate: 48000,
             line,
             programs,
             inputs,
@@ -519,7 +534,7 @@ impl Out {
     }
     /// Call this before setting faders and gates that have to change together.
     pub fn change(&self) -> Change {
-        Change::new(self.line.clone(), Duration::from_millis(100))
+        Change::new(self.line.clone(), |line| line.patience(self.rate))
     }
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
