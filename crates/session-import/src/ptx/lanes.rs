@@ -175,8 +175,8 @@ fn shifted(lane: &Lane, clock: &Clock, by: i32) -> Option<Vec<(Position, i32)>> 
     for &(at, v) in &lane.points {
         let to = match v {
             LOWEST => LOWEST,
-            v if v + by > HIGHEST => return None,
-            v => (v + by).max(LOWEST),
+            v if v.saturating_add(by) > HIGHEST => return None,
+            v => v.saturating_add(by).max(LOWEST),
         };
         let from: Option<(Position, i32)> = last.replace((at, v));
         let Some((before, u)) = from.filter(|f| (f.1 == LOWEST) != (v == LOWEST)) else {
