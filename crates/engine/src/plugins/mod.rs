@@ -484,17 +484,13 @@ impl Rack {
         let active = self.slots.iter().filter(|s| s.sounds());
         active.map(|s| s.process.tail()).sum()
     }
-    /// The slot that reads this key buffer.
-    pub fn listener(&self, key: usize) -> Option<usize> {
-        self.slots.iter().position(|s| s.key == Some(key))
-    }
-    /// Whether this slot passes its key on as audio, or will by the end of the
-    /// block.
-    pub fn hears(&self, slot: usize) -> bool {
-        self.slots.get(slot).is_some_and(|s| {
+    /// Whether the insert reading this key buffer passes it on as audio, or
+    /// will by the end of the block.
+    pub fn hears(&self, key: usize) -> bool {
+        self.slots.iter().any(|s| {
             let listen = s.spec.params.iter().position(|p| p.id == "key_listen");
             let on = |i: usize| s.current[i].max(s.want[i]) > 0.5;
-            s.sounds() && listen.is_some_and(on)
+            s.sounds() && s.key == Some(key) && listen.is_some_and(on)
         })
     }
 }
