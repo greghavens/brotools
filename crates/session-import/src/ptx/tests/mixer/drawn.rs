@@ -666,3 +666,38 @@ fn a_silent_strip_below_a_vca_master_does_not_tell_its_share() {
         assert_eq!(volumes(&raw, "Wide"), (-60, Some(-60), vec![-60]));
     }
 }
+#[test]
+fn damaged_lane_levels_hold_only_the_fader_back() {
+    for (moves, sound) in [
+        ([(0, i32::MIN), (10_000, -1440)], false),
+        ([(0, -1440), (10_000, i32::MIN)], false),
+        ([(0, i32::MIN), (10_000, -60)], false),
+        ([(0, -60), (10_000, i32::MIN)], false),
+        ([(0, i32::MAX), (10_000, -1440)], false),
+        ([(0, -1441), (10_000, -60)], false),
+        ([(0, -60), (10_000, 121)], false),
+        ([(0, -1440), (10_000, -60)], true),
+    ] {
+        for gain in [0., 0.25, 0.5] {
+            let mono = Feed {
+                volume: -60,
+                volumes: &moves,
+                ..PLAIN_FEED
+            };
+            let mut desk = Desk::new(&sources(vec![mono], vec![PLAIN_FEED]));
+            let old = volumes(&desk.raw, "Mono");
+            assert_eq!(old.2, moves.map(|m| m.1), "the lane is not wide");
+            let mono = desk.track("Mono");
+            mono.mute = true;
+            mono.gain *= gain;
+            let (raw, lost) = desk.save();
+            assert!(feed(&raw, "Mono").mute);
+            if !sound {
+                let named = ["Mono: fader", "Mono: volume automation"];
+                let named = lost.iter().any(|l| named.contains(&l.as_str()));
+                assert!(named, "{moves:?} {gain}: {lost:?}");
+                assert_eq!(volumes(&raw, "Mono"), old);
+            }
+        }
+    }
+}
