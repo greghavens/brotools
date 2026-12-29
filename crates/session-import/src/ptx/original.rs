@@ -19,8 +19,9 @@ use tempfile::NamedTempFile;
 pub enum Strips {
     /// Nothing to say about them.
     Fine,
-    /// They look wrong and are still as they were.
-    Repairable,
+    /// They look wrong and are still as they were. Without `tracks`, only those of
+    /// other playlists do.
+    Repairable { tracks: bool },
     /// They looked wrong and follow the order of the strips now.
     Repaired,
     /// They are wrong, and the right ones cannot be told.
