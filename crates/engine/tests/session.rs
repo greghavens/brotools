@@ -2513,3 +2513,54 @@ fn a_size_cut_off_at_any_byte_leaves_a_file_that_opens() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn imported_audio_never_reaches_past_the_file_size() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("import.wav");
+    let opens = || Session::stems(&dir.path().join("mix.json"), std::slice::from_ref(&wav)).is_ok();
+    let format = |bits: u16, tag: u16| hound::WavSpec {
+        channels: 1,
+        sample_rate: 48000,
+        bits_per_sample: bits,
+        sample_format: if tag == 3 {
+            hound::SampleFormat::Float
+        } else {
+            hound::SampleFormat::Int
+        },
+    };
+    for (bits, tag) in [(16, 1), (32, 3)] {
+        let mut writer = hound::WavWriter::create(&wav, format(bits, tag))?;
+        if tag == 3 {
+            writer.write_sample(0.5f32)?;
+        } else {
+            writer.write_sample(5i16)?;
+        }
+        writer.finalize()?;
+        assert!(opens());
+        // Metadata after the end of the file, and an audio size that takes it in.
+        let mut bytes = fs::read(&wav)?;
+        let size = bytes.windows(4).position(|w| w == b"data").unwrap() + 4;
+        bytes[size] += 12;
+        bytes.extend(b"JUNK\x04\0\0\0abcd");
+        fs::write(&wav, &bytes)?;
+        assert!(!opens(), "{bits} bits");
+    }
+    // Nor for one of ours with half a frame.
+    let mut take = brotools_engine::WavTake::new(fs::File::create(&wav)?, 2, 48000)?;
+    for _ in 0..8 {
+        take.write_sample(0.5)?;
+    }
+    take.finalize()?;
+    let whole = fs::read(&wav)?;
+    for (audio, fine) in [(32, true), (28, false)] {
+        let mut bytes = whole.clone();
+        let head = brotools_engine::HEAD as usize;
+        bytes[head - 4] = audio;
+        // The size of the file ends ahead of the audio.
+        bytes[4..8].copy_from_slice(&(head as u32 - 8).to_le_bytes());
+        fs::write(&wav, &bytes)?;
+        assert_eq!(opens(), fine, "{audio}");
+    }
+    Ok(())
+}
