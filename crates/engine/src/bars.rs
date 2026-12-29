@@ -384,7 +384,7 @@ impl Session {
         let none = self.tracks.iter().all(|t| t.midi.is_none());
         match shifts.rulers && (shifts.notes || none) {
             true => Ok(()),
-            false => Err("ahead of bar 1 the rulers and MIDI tracks move together".into()),
+            false => Err("ahead of the first bar the rulers and MIDI tracks move together".into()),
         }
     }
     /// The tracks that move in frames. Of MIDI tracks that is the automation.
