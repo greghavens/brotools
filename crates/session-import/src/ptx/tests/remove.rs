@@ -2,7 +2,7 @@
 use super::super::mixer::Kind;
 use super::index::{Song, tables_with};
 use super::order::{
-    folder, group, indexed, instruments, names, numbered, odd_layouts, put, tables,
+    folder, group, indexed, instruments, layout_with, names, numbered, odd_layouts, put, tables,
 };
 use super::*;
 
@@ -234,6 +234,12 @@ fn an_unknown_layout_keeps_its_tracks() {
         // Not even a track that has nothing to do with it.
         keeps_its_tracks(what, &blocks, &["Mono"]);
     }
+    // Numbers in a window layout that are there twice, or beyond the tracks.
+    for numbers in [[3, 0, 5, 1, 4, 3], [3, 0, 6, 1, 4, 2]] {
+        let mut blocks = tables(&[]);
+        *find(&mut blocks, 0x2587) = layout_with(&numbers);
+        keeps_its_tracks("windows", &blocks, &["Mono"]);
+    }
     // Numbers that count in another way.
     let mut blocks = tables(&[]);
     numbered(&mut blocks, [1, 3, 2, 4, 5, 6]);
@@ -282,6 +288,17 @@ fn both_ends_of_audio_tracks_are_known() {
         assert_eq!(out.missing, Vec::<String>::new());
         assert_eq!(check::order::shortened(&raw, &out.bytes), ["Mono"]);
     }
+}
+#[test]
+fn tracks_close_ranks_in_window_layouts() {
+    let raw = document(&tables(&[]), 0xc5);
+    assert_eq!(check::order::tracks(&raw).layouts, [[3, 0, 5, 1, 4, 2]]);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Mono", "Room"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    assert_eq!(check::order::tracks(&out.bytes).layouts, [[1, 3, 2, 0]]);
 }
 #[test]
 fn hidden_tracks_stay_without_a_number() {
