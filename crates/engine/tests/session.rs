@@ -2470,24 +2470,26 @@ fn a_header_counts_whole_frames_only() -> Result<()> {
 
 #[test]
 fn a_size_cut_off_at_any_byte_leaves_a_file_that_opens() -> Result<()> {
-    use brotools_engine::{HEAD, WavTake};
+    use brotools_engine::{Depth, HEAD, WavBatch, WavTake};
     let dir = tempfile::tempdir()?;
     let wav = dir.path().join("take.wav");
     let paths = std::slice::from_ref(&wav);
     let head = HEAD as usize;
     // Sizes that differ in one byte, in several, and with a carry.
-    for (old, new) in [
+    let sizes = [
         (10, 20),
-        (60, 70),
-        (8000, 8300),
+        (61, 71),
+        (8000, 8301),
         (48_000, 96_000),
         (16_300, 16_500),
-    ] {
+    ];
+    let forms = Depth::ALL.into_iter().flat_map(|d| [(d, 1), (d, 2)]);
+    for ((depth, sides), (old, new)) in forms.flat_map(|f| sizes.map(|s| (f, s))) {
         let take = |frames: u32| -> Result<Vec<u8>> {
             let mut disk = std::io::Cursor::new(vec![]);
-            let mut take = WavTake::new(&mut disk, 2, 48000)?;
-            for n in 0..frames * 2 {
-                take.write_sample(n as f32)?;
+            let mut take = WavTake::with_depth(&mut disk, sides, 48000, depth)?;
+            for n in 0..frames * u32::from(sides) {
+                take.write_sample(n as f32 / 262_144.)?;
             }
             take.finalize()?;
             drop(take);
@@ -2508,9 +2510,20 @@ fn a_size_cut_off_at_any_byte_leaves_a_file_that_opens() -> Result<()> {
                 8 => assert_eq!(frames, u64::from(new), "{old}"),
                 _ => assert!(frames <= u64::from(new), "{old} {new} {cut}"),
             }
+            let seen = &WavBatch::inspect(paths).files[0];
+            assert!(seen.audio_error.is_none() && seen.frames == Some(frames));
+            // What is shown is the audio itself.
+            let mut player = doc.prepare(&dir.path().join("mix.json"))?;
+            player.play();
+            let mut heard = vec![[0.; 2]; frames.min(64) as usize];
+            player.render(&mut heard);
+            for (n, frame) in heard.iter().enumerate() {
+                let sent = (n * usize::from(sides)) as f32 / 262_144.;
+                assert!((frame[0] - sent).abs() <= 2f32.powi(-16));
+            }
         }
         // Audio that is not there is still refused.
-        fs::write(&wav, &after[..after.len() - 4])?;
+        fs::write(&wav, &after[..after.len() - 8])?;
         assert!(Session::stems(&dir.path().join("mix.json"), paths).is_err());
         let mut short = before.clone();
         short[head - 4..head].copy_from_slice(&after[head - 4..head]);
@@ -2552,21 +2565,22 @@ fn imported_audio_never_reaches_past_the_file_size() -> Result<()> {
         fs::write(&wav, &bytes)?;
         assert!(!opens(), "{bits} bits");
     }
-    // Nor for one of ours with half a frame.
+    // One of ours opens without the half of a frame that its size may count.
     let mut take = brotools_engine::WavTake::new(fs::File::create(&wav)?, 2, 48000)?;
     for _ in 0..8 {
         take.write_sample(0.5)?;
     }
     take.finalize()?;
     let whole = fs::read(&wav)?;
-    for (audio, fine) in [(32, true), (28, false)] {
+    for (audio, frames) in [(32, 4), (28, 3)] {
         let mut bytes = whole.clone();
         let head = brotools_engine::HEAD as usize;
         bytes[head - 4] = audio;
         // The size of the file ends ahead of the audio.
         bytes[4..8].copy_from_slice(&(head as u32 - 8).to_le_bytes());
         fs::write(&wav, &bytes)?;
-        assert_eq!(opens(), fine, "{audio}");
+        assert!(opens());
+        assert_eq!(brotools_engine::inspect_wav(&wav)?.1, frames);
         // Another program may write a header just like it. Anything in the
         // room tells that this is no recording cut off.
         for (tag, at) in [(b"bext", 20), (b"bext", 621), (b"JUNK", 20), (b"JUNK", 358)] {
@@ -2630,5 +2644,46 @@ fn takes_keep_every_sample_at_each_bit_depth() -> Result<()> {
         let seen = brotools_engine::inspect_wav(&path)?.1;
         assert_eq!(seen, 7, "{depth:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_take_without_its_padding_is_a_failure_that_can_be_mended() -> Result<()> {
+    use brotools_engine::{Depth, HEAD, WavTake};
+    use std::io::{Error, SeekFrom, Write};
+    /// A disk that is full right after the audio.
+    struct Full(
+        std::rc::Rc<std::cell::RefCell<std::io::Cursor<Vec<u8>>>>,
+        u64,
+    );
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut disk = self.0.borrow_mut();
+            if disk.position() + bytes.len() as u64 > self.1 {
+                return Err(Error::other("full"));
+            }
+            disk.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl std::io::Seek for Full {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.0.borrow_mut().seek(to)
+        }
+    }
+    let disk = std::rc::Rc::<std::cell::RefCell<std::io::Cursor<Vec<u8>>>>::default();
+    let out = Full(disk.clone(), u64::from(HEAD) + 15);
+    let mut take = WavTake::with_depth(out, 1, 48000, Depth::Int24)?;
+    for _ in 0..5 {
+        take.write_sample(0.5)?;
+    }
+    assert!(take.finalize().is_err());
+    take.mend()?;
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("take.wav");
+    fs::write(&wav, disk.borrow().get_ref())?;
+    assert_eq!(brotools_engine::inspect_wav(&wav)?.1, 5);
     Ok(())
 }
