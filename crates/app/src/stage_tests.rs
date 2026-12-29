@@ -145,7 +145,8 @@ fn a_heard_input_never_stops_for_playback_or_a_take() -> Result<()> {
             let armed = [desk.arm(&format!("{take}.wav"), Inputs::Mono(2))];
             let player = desk.silence(48000)?;
             let (ear, out) = (&mut desk.ear, &mut desk.out);
-            let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None, None)?;
+            let (take, playback) =
+                Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
             heard.extend(desk.steps(20));
             playback.ctrl.command.store(PAUSE, SeqCst);
             heard.extend(desk.steps(3));
@@ -332,6 +333,7 @@ fn a_cue_never_jumps_however_short_its_parts_are() {
             open: before..before + own,
             gone: 0,
             fade: 240,
+            wait: 0,
         };
         let level = |n: u64| cue.level(n as usize);
         let steps = |range: std::ops::Range<u64>, fade: u64| {
@@ -415,7 +417,8 @@ fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
     ];
     let from = desk.rig.now;
     let (ear, out) = (&mut desk.ear, &mut desk.out);
-    let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 900, None, None)?;
+    let (take, playback) =
+        Multitrack::overdub(&armed, ear, out, player, 900, None, Default::default())?;
     desk.steps(100);
     playback.ctrl.command.store(PAUSE, SeqCst);
     desk.steps(5);
@@ -512,7 +515,8 @@ fn a_failed_device_ends_what_runs_on_it() -> Result<()> {
         let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
         let player = desk.silence(48000)?;
         let (ear, out) = (&mut desk.ear, &mut desk.out);
-        let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None, None)?;
+        let (take, playback) =
+            Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
         desk.steps(40);
         assert!(!take.failed() && !playback.failed());
         match lost {
@@ -543,7 +547,8 @@ fn a_failure_reaches_the_player_and_the_take() -> Result<()> {
     let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
     let player = desk.silence(48000)?;
     let (ear, out) = (&mut desk.ear, &mut desk.out);
-    let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None, None)?;
+    let (take, playback) =
+        Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
     desk.steps(4);
     desk.ear.unplug();
     desk.out.unplug();
@@ -561,7 +566,8 @@ fn trouble_after_a_take_is_none_of_its_business() -> Result<()> {
     let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
     let player = desk.silence(48000)?;
     let (ear, out) = (&mut desk.ear, &mut desk.out);
-    let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None, None)?;
+    let (take, playback) =
+        Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
     desk.steps(40);
     playback.ctrl.command.store(PAUSE, SeqCst);
     desk.steps(4);
@@ -668,7 +674,8 @@ fn nothing_plays_for_a_take_that_hears_nothing() -> Result<()> {
             desk.ear.unplug();
         }
         let (ear, out) = (&mut desk.ear, &mut desk.out);
-        let Err(e) = Multitrack::overdub(&armed, ear, out, player, 0, None, None) else {
+        let Err(e) = Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())
+        else {
             panic!("it recorded");
         };
         let told = "recording could not start: the input delivers no audio";
@@ -904,4 +911,71 @@ fn a_stop_ends_all_that_follow_each_other() -> Result<()> {
     desk.steps(2);
     assert!(next.ctrl.position.load(Relaxed) > 0);
     Ok(())
+}
+/// The player starts right after the count-off, wherever that ends in a block,
+/// and inputs are heard all along.
+#[test]
+fn a_count_off_ends_exact_to_the_sample() -> Result<()> {
+    for (block, wait) in [(64, 1), (256, 1000), (1024, 4096), (480, 12_345)] {
+        let mut desk = Desk::new(4, 0, block, &[listen(Inputs::Mono(3), 1.)])?;
+        desk.constant = Some(0.25);
+        let (music, player) = backing(desk.dir.path(), 48000, 40_000)?;
+        desk.steps(20);
+        let playing = desk.out.play_cued(player, None, None, wait)?;
+        assert_eq!(playing.ctrl.waits.load(Relaxed), wait);
+        let heard = desk.steps(20_000 / block);
+        let left = heard.as_chunks::<4>().0.iter().map(|f| f[0]);
+        let wanted = (0..wait).map(|_| 0.).chain(music.iter().map(|m| m[0]));
+        let wanted = wanted.map(|x| (x + 0.25).clamp(-1., 1.));
+        for (n, (a, b)) in left.zip(wanted).enumerate() {
+            assert!((a - b).abs() < 1e-6, "{block} {wait} {n}: {a} {b}");
+        }
+        assert_eq!(playing.ctrl.waits.load(Relaxed), 0);
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_ends_the_count_off_and_a_seek_leaves_it() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 256, &[])?;
+    let (_, player) = backing(desk.dir.path(), 48000, 40_000)?;
+    let playing = desk.out.play_cued(player, None, None, 5000)?;
+    desk.steps(4);
+    playing.ctrl.seek(9000);
+    desk.steps(4);
+    assert_eq!(playing.ctrl.waits.load(Relaxed), 5000 - 8 * 256);
+    assert_eq!(playing.ctrl.cursor(), 9000);
+    playing.ctrl.command.store(PAUSE, SeqCst);
+    let heard = desk.steps(40);
+    assert!(heard.iter().all(|x| *x == 0.));
+    assert_eq!(playing.ctrl.waits.load(Relaxed), 0);
+    assert_eq!(playing.ctrl.cursor(), 9000);
+    Ok(())
+}
+#[test]
+fn a_player_that_follows_goes_on_with_the_count_off() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 256, &[])?;
+    let (music, player) = backing(desk.dir.path(), 48000, 40_000)?;
+    let mut old = desk.out.play_cued(player, None, None, 5000)?;
+    let mut heard = desk.steps(4);
+    let (_, player) = backing(desk.dir.path(), 48000, 40_000)?;
+    let next = desk.out.follow(player, &mut old)?;
+    assert_eq!(next.ctrl.waits.load(Relaxed), 5000 - 4 * 256);
+    heard.extend(desk.steps(40));
+    let left = heard.as_chunks::<4>().0.iter().map(|f| f[0]);
+    let wanted = (0..5000).map(|_| 0.).chain(music.iter().map(|m| m[0]));
+    assert!(left.zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6));
+    Ok(())
+}
+#[test]
+fn a_cue_hears_the_inputs_in_the_count_off() {
+    let cue = |wait| Cue {
+        tracks: Arc::from([]),
+        open: 1000..2000,
+        gone: 0,
+        fade: 240,
+        wait,
+    };
+    let (plain, late) = (cue(0), cue(700));
+    assert!((0..700).all(|n| late.level(n) == 1.));
+    assert!((0..4000).all(|n| late.level(n + 700) == plain.level(n)));
 }
