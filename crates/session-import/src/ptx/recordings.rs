@@ -38,6 +38,7 @@ const LABEL: [u8; 16] = [
 const EPOCH: u64 = 11_644_473_600;
 
 /// A recording that the document does not list yet.
+#[derive(Clone)]
 pub(super) struct New {
     pub sha256: Option<String>,
     /// Where the first clip of it would start with all of its material. Files
