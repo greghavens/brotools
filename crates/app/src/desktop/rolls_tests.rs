@@ -133,6 +133,36 @@ fn flags_are_dragged_in_the_ruler_alone_or_together() -> Result<()> {
     assert!(range.start.abs_diff(4800) < 60 && range.end.abs_diff(9600) < 60);
     Ok(())
 }
+#[test]
+fn escape_puts_a_dragged_flag_back() -> Result<()> {
+    let mut w = Window::new()?;
+    select(&mut w, 19_200..28_800);
+    w.studio.rolls.amounts = [4800, 9600];
+    let ruler = |w: &Window, second: f32| pos2(w.at(second, 0, 0.).x, 5.);
+    let (from, to) = (ruler(&w, 0.3) + vec2(-3., 0.), ruler(&w, 0.1));
+    let held = Modifiers::ALT;
+    w.run(vec![Event::PointerMoved(from)], held);
+    w.run(vec![button(from, true, held)], held);
+    w.run(vec![Event::PointerMoved(from.lerp(to, 0.5))], held);
+    w.run(vec![Event::PointerMoved(to)], held);
+    assert_ne!(w.studio.rolls.amounts, [4800, 9600]);
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    w.run(vec![escape], Modifiers::NONE);
+    w.run(
+        vec![Event::PointerMoved(from.lerp(to, 0.7))],
+        Modifiers::NONE,
+    );
+    w.run(vec![button(to, false, Modifiers::NONE)], Modifiers::NONE);
+    w.run(vec![], Modifiers::NONE);
+    assert_eq!(w.studio.rolls.amounts, [4800, 9600]);
+    Ok(())
+}
 /// The transport by itself, then the keys of the window.
 struct Bar {
     ctx: egui::Context,
