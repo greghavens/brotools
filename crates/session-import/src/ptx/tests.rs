@@ -11,6 +11,7 @@ use std::{fs, path::Path};
 mod check;
 mod mixer;
 mod original;
+mod recordings;
 mod save;
 
 const ORIGIN: u64 = 1_000_000_000_000;
@@ -300,6 +301,7 @@ fn listed_sessions_match_a_separate_reading() {
         automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
         original::survives_in_place(Path::new(song), Path::new(audio), &raw);
+        recordings::survive_saving(Path::new(song), Path::new(audio), &raw);
     }
 }
 
