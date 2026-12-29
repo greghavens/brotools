@@ -36,6 +36,11 @@ pub(super) enum Press {
     Copy(bool),
     Paste,
     Separate,
+    /// By the Nudge value, or by the next larger one.
+    Nudge {
+        later: bool,
+        far: bool,
+    },
     /// A key of this mode that has no command yet. It does nothing, rather
     /// than what it does without the focus.
     None,
@@ -67,7 +72,23 @@ fn press(key: Key, shift: bool) -> Option<Press> {
         (Key::C, false) => Press::Copy(false),
         (Key::V, false) => Press::Paste,
         (Key::B, false) => Press::Separate,
-        (Key::E | Key::M | Key::N | Key::O, false) => Press::None,
+        (Key::Comma | Key::Backslash, false) => Press::Nudge {
+            later: false,
+            far: false,
+        },
+        (Key::Period, false) => Press::Nudge {
+            later: true,
+            far: false,
+        },
+        (Key::M, false) => Press::Nudge {
+            later: false,
+            far: true,
+        },
+        (Key::Slash, false) => Press::Nudge {
+            later: true,
+            far: true,
+        },
+        (Key::E | Key::N | Key::O, false) => Press::None,
         _ => return None,
     })
 }
@@ -134,7 +155,10 @@ impl Studio {
         });
         for (what, repeat) in struck {
             // Held down, only a key that goes somewhere keeps going.
-            let moves = matches!(what, Press::Zoom(_) | Press::Track(_) | Press::Edit(_));
+            let moves = matches!(
+                what,
+                Press::Zoom(_) | Press::Track(_) | Press::Edit(_) | Press::Nudge { .. }
+            );
             if self.doc.is_some() && (moves || !repeat) {
                 self.strike(what);
             }
@@ -157,6 +181,12 @@ impl Studio {
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
                 let range = range.unwrap_or(self.cursor..self.cursor);
                 return self.magnify(if start { range.start } else { range.end }, 1.);
+            }
+            Press::Nudge { later, far } => {
+                let code = self.doc.as_ref().map(|d| d.timecode).unwrap_or_default();
+                let by = self.nudge_value();
+                let by = if far { by.larger(code) } else { by };
+                return self.nudge_selection(nudge::What::Clips, later, by);
             }
             Press::Edit(back) => {
                 if let Err(e) = self.next_edit(back) {

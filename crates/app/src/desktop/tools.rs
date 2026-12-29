@@ -437,8 +437,11 @@ pub(super) mod tests {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
                     studio.edit_dialog(ctx);
-                } else if !studio.strip_window(ctx) {
-                    studio.shortcuts(ctx);
+                } else {
+                    studio.times_window(ctx);
+                    if !studio.strip_window(ctx) {
+                        studio.shortcuts(ctx);
+                    }
                 }
                 let frame = egui::Frame::NONE;
                 let panel = egui::CentralPanel::default().frame(frame);

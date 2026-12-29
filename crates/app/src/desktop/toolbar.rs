@@ -380,6 +380,47 @@ impl Studio {
                     }
                 });
             });
+        // The Nudge value below it.
+        let row = 45.;
+        let left = at(o, row, 14., 14., 36.);
+        text(
+            ui,
+            left.center(),
+            Align2::CENTER_CENTER,
+            9.,
+            C::WHITE,
+            "Nudge",
+        );
+        let value = self.nudge_value();
+        let art = match value {
+            nudge::Value::Note(4, nudge::Feel::Straight) => Some("note-quarter"),
+            nudge::Value::Note(8, nudge::Feel::Straight) => Some("note-eighth"),
+            nudge::Value::Note(8, nudge::Feel::Triplet) => Some("note-eighth-triplet"),
+            nudge::Value::Note(16, nudge::Feel::Straight) => Some("note-sixteenth"),
+            nudge::Value::Note(32, nudge::Feel::Straight) => Some("note-thirtysecond"),
+            _ => None,
+        };
+        let place = at(o, row, 54., 14., 98.);
+        let press = ui.interact(place, ui.id().with("nudge value"), egui::Sense::click());
+        press.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Nudge value")
+        });
+        if let Some(art) = art {
+            icons::mark(ui, at(o, row, 54., 14., 14.), art, NUMBER);
+        }
+        text(
+            ui,
+            pos2(place.right() - 13., place.center().y),
+            Align2::RIGHT_CENTER,
+            11.,
+            NUMBER,
+            &value.name(),
+        );
+        icons::mark(ui, at(o, row, 142., 14., 9.), "dropdown", LABEL);
+        let press = press.on_hover_text("Nudge value · Ctrl+Alt with Plus or Minus changes it");
+        egui::Popup::menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.nudge_menu(ui));
     }
     /// Pre-roll, the timeline selection and their lengths.
     fn readouts(&mut self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {

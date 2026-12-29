@@ -326,7 +326,8 @@ impl Stage {
     }
     /// Changes over to what is new.
     fn start(&mut self) {
-        if let Some(new) = self.coming.take() {
+        if let Some(mut new) = self.coming.take() {
+            new.catch_up();
             if let Some(old) = self.leaving.take() {
                 old.ctrl.done.store(true, Relaxed);
                 self.programs.give_back(old);
@@ -550,17 +551,40 @@ impl Out {
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
     ) -> Result<Playback> {
+        self.take_on(player, clock, cue, None)
+    }
+    /// The same, from exactly where the last one is by then. That one plays
+    /// until the new one starts, even if it is dropped before.
+    pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
+        let next = self.take_on(player, None, None, Some(last.ctrl.clone()))?;
+        last.followed = true;
+        Ok(next)
+    }
+    fn take_on(
+        &mut self,
+        player: Player,
+        clock: Option<Arc<Clock>>,
+        cue: Option<Cue>,
+        follows: Option<Arc<Control>>,
+    ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
         }
+        let halt = follows.as_ref().map(|last| last.halt.clone());
+        let ctrl = Control {
+            halt: halt.unwrap_or_default(),
+            ..Default::default()
+        };
         let playback = Playback {
-            ctrl: Arc::default(),
+            ctrl: Arc::new(ctrl),
             mixer: player.mixer(),
             inserts: player.controls(),
             line: self.line.clone(),
             clock: clock.clone(),
+            followed: false,
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
+        program.follows = follows;
         program.player.lead();
         program.cue = cue;
         self.programs.send(Box::new(program))?;
@@ -661,6 +685,8 @@ pub struct Playback {
     pub inserts: brotools_engine::plugins::Controls,
     line: Arc<Line>,
     clock: Option<Arc<Clock>>,
+    /// The stage ends it when the next one starts.
+    followed: bool,
 }
 impl Playback {
     pub fn failed(&self) -> bool {
@@ -677,7 +703,9 @@ impl Playback {
 }
 impl Drop for Playback {
     fn drop(&mut self) {
-        self.ctrl.retire.store(true, Relaxed);
+        if !self.followed {
+            self.ctrl.end();
+        }
     }
 }
 

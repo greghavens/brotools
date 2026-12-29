@@ -77,6 +77,68 @@ impl<'a> Bars<'a> {
     pub fn rate(&self) -> u32 {
         self.rate
     }
+    pub fn ppq(&self) -> u64 {
+        self.ppq
+    }
+    /// Where a place goes that moves by this many ticks, given as a fraction,
+    /// or nothing ahead of the session. The first tempo also holds before the
+    /// first bar. All of it is exact until the last rounding.
+    pub fn along(&self, at: u64, (many, parts): (u64, u32), later: bool) -> Option<u64> {
+        let tempos = self.score.tempo_events();
+        let own =
+            |to: &dyn Fn(&(u64, u128, u32)) -> bool| tempos[tempos.partition_point(to).max(1) - 1];
+        let (rate, parts) = (i128::from(self.rate), i128::from(parts));
+        // A frame in the units of the clock, and the place since the first tick.
+        let frame = i128::from(self.ppq) * 1_000_000;
+        let first = i128::from(self.score.start()) * frame;
+        let now = i128::from(at) * frame - first;
+        let past = |base: u128| Some(i128::try_from(base).ok()? * rate);
+        let (tick, base, tempo) = own(&|t| past(t.1).is_some_and(|p| p <= now));
+        // In these parts of a tick the place and the distance are whole.
+        let pace = i128::from(tempo) * rate;
+        let whole = parts * pace;
+        let by = i128::from(many).checked_mul(pace)?;
+        let since = (now - past(base)?).checked_mul(parts)?;
+        let place = i128::from(tick).checked_mul(whole)?.checked_add(since)?;
+        let to = if later {
+            place.checked_add(by)?
+        } else {
+            place - by
+        };
+        let (tick, base, tempo) = own(&|t| i128::from(t.0) * whole <= to);
+        let since = (to - i128::from(tick) * whole).checked_mul(i128::from(tempo) * rate)?;
+        let to = (first + past(base)?)
+            .checked_mul(whole)?
+            .checked_add(since)?;
+        let unit = whole * frame;
+        let (to, rest) = (to.div_euclid(unit), to.rem_euclid(unit));
+        u64::try_from(to + i128::from(rest >= unit - rest)).ok()
+    }
+    /// Parts of a tick from here to the same place this many bars on or back,
+    /// or to the end of a shorter bar. Before the first there are more like it,
+    /// numbered down from zero.
+    pub fn bars_away(&self, at: u64, by: u32, later: bool) -> (u64, u32) {
+        let first = self.meters[0].length(self.ppq) as i128;
+        let edge = |bar: i64| match u64::try_from(bar) {
+            Ok(bar @ 1..) => self.edge(bar) as i128,
+            _ => i128::from(bar - 1) * first,
+        };
+        let ahead = self.score.start().saturating_sub(at);
+        let (bar, place) = if ahead > 0 {
+            // To the nearest tick, as behind the first bar.
+            let tick = u128::from(self.score.tempo_events()[0].2) * u128::from(self.rate);
+            let past = u128::from(ahead) * u128::from(self.ppq) * 1_000_000;
+            let place = -(fine(narrow((past + tick / 2) / tick)) as i128);
+            (place.div_euclid(first) as i64 + 1, place)
+        } else {
+            let tick = self.tick(at);
+            (self.bar(tick) as i64, fine(tick) as i128)
+        };
+        let by = i64::from(by);
+        let to = if later { bar + by } else { bar - by };
+        let there = (edge(to) + place - edge(bar)).min(edge(to + 1));
+        (narrow((there - place).unsigned_abs()), FINE as u32)
+    }
     pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
             let second = u128::from(self.rate.max(1));
@@ -102,7 +164,13 @@ impl<'a> Bars<'a> {
         let m = self.meter(bar);
         fine(m.tick) + u128::from(bar.saturating_sub(m.bar)) * m.length(self.ppq)
     }
-    fn first(&self, bar: u64) -> u64 {
+    /// The bar that begins closest to a frame.
+    pub fn near(&self, frame: u64) -> u64 {
+        let bar = self.place(frame).0;
+        let back = frame.saturating_sub(self.first(bar));
+        bar + u64::from(self.first(bar + 1).saturating_sub(frame) <= back)
+    }
+    pub fn first(&self, bar: u64) -> u64 {
         self.frame(narrow(self.edge(bar).div_ceil(FINE)))
     }
     /// The bar at a tick.

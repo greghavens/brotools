@@ -501,7 +501,7 @@ fn strips_that_cannot_be_made_silence_only_what_changed() -> Result<()> {
     let mut doc = room.studio.doc.clone().unwrap();
     doc.tracks[2].inserts.clear();
     let player = room.studio.player(&doc)?;
-    room.studio.playback = Some(room.studio.start(player)?);
+    room.studio.playback = Some(room.studio.start(player, None)?);
     room.studio.paused = false;
     assert!(every(&room.step(12), [0.; 2]));
     room.studio.end_playback("Stopped");
@@ -696,6 +696,110 @@ fn a_track_that_plays_drives_the_plug_ins_of_an_input() -> Result<()> {
     let ducked = room.step(40);
     let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
     assert!(left > 0. && left < 0.25, "{left}");
+    Ok(())
+}
+fn nudge(room: &mut Room, by: u32, later: bool) {
+    let by = nudge::Value::Samples(by);
+    room.studio.nudge_selection(nudge::What::Clips, later, by);
+}
+/// Moves the clip, which another player has to take over for.
+fn nudge_clip(room: &mut Room) {
+    let old = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let from = starts(room);
+    room.studio.pick_clip(0, 0);
+    nudge(room, 100, true);
+    assert_eq!(starts(room), from + 100);
+    let new = &room.studio.playback.as_ref().unwrap().ctrl;
+    assert!(!Arc::ptr_eq(&old, new));
+}
+fn starts(room: &Room) -> u64 {
+    room.studio.doc.as_ref().unwrap().tracks[0].clips[0].start
+}
+#[test]
+fn a_nudge_lets_the_session_play_on() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.studio.pick_clip(0, 0);
+    // As many steps as can be undone, and more.
+    for i in 0..132 {
+        nudge(&mut room, 10, i % 2 == 0);
+    }
+    room.play()?;
+    room.step(20);
+    // Punching was turned on since. A nudge starts no recording.
+    room.studio.tape.mode = live::Mode::Quick;
+    let before = room.studio.cursor;
+    assert!(before > 0);
+    nudge(&mut room, 100, true);
+    assert_eq!(starts(&room), 100);
+    assert!(room.studio.playback.is_some() && !room.studio.paused);
+    assert!(room.studio.tape.live.is_none());
+    assert!(room.studio.cursor >= before);
+    room.step(20);
+    assert!(room.studio.cursor > before);
+    // The same for a locked clip, once the user allows it.
+    room.studio.action(edits::Command::EditLock.into());
+    assert!(room.studio.playback.is_none());
+    room.studio.tape.mode = live::Mode::Normal;
+    room.play()?;
+    room.step(10);
+    nudge(&mut room, 100, true);
+    assert_eq!(starts(&room), 100);
+    let Some(edit_dialogs::Dialog::Locked(edit)) = room.studio.editing.dialog.take() else {
+        panic!("{}", room.studio.status);
+    };
+    room.step(10);
+    let before = room.studio.cursor;
+    room.studio.allow(*edit);
+    assert_eq!(starts(&room), 200);
+    assert!(room.studio.playback.is_some());
+    assert!(room.studio.cursor >= before);
+    // One that is paused stays where it is, and does not go on.
+    room.play()?;
+    assert!(room.studio.paused);
+    room.studio.action(edits::Command::EditLock.into());
+    nudge(&mut room, 100, true);
+    assert_eq!(starts(&room), 300);
+    assert!(room.studio.playback.is_none());
+    Ok(())
+}
+#[test]
+fn playback_stops_where_a_nudge_ends_the_session() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.span = Some(tools::Span::over(0..=1, &(0..RATE.into())));
+    nudge(&mut room, 20_000, true);
+    assert_eq!(room.studio.end, 68_000);
+    room.studio.run(Action::Seek(60_000))?;
+    room.play()?;
+    room.step(2);
+    nudge(&mut room, 20_000, false);
+    assert_eq!(room.studio.end, 48_000);
+    assert!(room.studio.playback.is_none());
+    assert_eq!(room.studio.cursor, 48_000);
+    Ok(())
+}
+/// The window learns of the end only later.
+#[test]
+fn a_nudge_right_after_the_end_leaves_the_cursor_there() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.pick_clip(0, 0);
+    room.studio.run(Action::Seek(46_000))?;
+    room.play()?;
+    let over = |s: &Studio| {
+        s.playback
+            .as_ref()
+            .is_none_or(|p| p.ctrl.done.load(Relaxed))
+    };
+    for _ in 0..200 {
+        if !over(&room.studio) {
+            room.step(1);
+        }
+    }
+    assert!(room.studio.playback.is_some() && over(&room.studio));
+    nudge(&mut room, 100, true);
+    assert_eq!(room.studio.end, 48_100);
+    assert!(room.studio.playback.is_none());
+    assert_eq!(room.studio.cursor, 48_000);
     Ok(())
 }
 /// Selects this on Kick, with so much to play before and after.
@@ -983,6 +1087,51 @@ fn play_ends_with_the_selection_and_returns_to_it() -> Result<()> {
     room.play()?;
     assert_eq!(room.studio.playback.as_ref().unwrap().ctrl.cursor(), 16_000);
     room.step(80);
+    assert!((20_000..30_000).contains(&room.studio.cursor));
+    Ok(())
+}
+#[test]
+fn a_nudge_leaves_a_selection_its_end_and_its_start() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 10_000..14_000, [4000, 3000]);
+    room.play()?;
+    room.step(12);
+    let part = room.studio.part.clone();
+    assert_eq!(part, Some(10_000..17_000));
+    // On the way there, and past its own end.
+    for blocks in [20, 1] {
+        nudge_clip(&mut room);
+        assert_eq!(room.studio.part, part);
+        room.step(blocks);
+    }
+    let mut far = 0;
+    for _ in 0..100 {
+        room.step(1);
+        let Some(p) = &room.studio.playback else {
+            break;
+        };
+        far = far.max(p.ctrl.position.load(Relaxed));
+    }
+    assert_eq!(far, 17_000);
+    assert!(room.studio.playback.is_none() && room.studio.part.is_none());
+    assert_eq!(room.studio.cursor, 10_000);
+    Ok(())
+}
+#[test]
+fn a_nudge_ahead_of_a_loop_does_not_jump_into_it() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.cycle.recall(Some(20_000..30_000));
+    rolled(&mut room, 20_000..30_000, [10_000, 0]);
+    room.play()?;
+    room.step(8);
+    nudge_clip(&mut room);
+    room.step(4);
+    assert!(
+        (12_000..14_000).contains(&room.studio.cursor),
+        "{}",
+        room.studio.cursor
+    );
+    room.step(200);
     assert!((20_000..30_000).contains(&room.studio.cursor));
     Ok(())
 }

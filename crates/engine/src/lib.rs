@@ -50,7 +50,9 @@ mod stretch;
 mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
+mod bars;
 mod song;
+pub use bars::{Reach, Realign};
 pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;
@@ -947,6 +949,14 @@ impl Player {
         self.pos = self.locate(frame);
         if let Some(keys) = &mut self.keys {
             keys.approach(frame);
+        }
+    }
+    /// Goes on from where another player is. One that has not reached the loop
+    /// yet plays up to it.
+    pub fn go_on(&mut self, frame: u64) {
+        match self.repeat.as_ref().is_some_and(|r| frame < r.start) {
+            true => self.approach(frame),
+            false => self.seek(frame),
         }
     }
     /// Ends here instead of at the end of the session. What sounds then fades

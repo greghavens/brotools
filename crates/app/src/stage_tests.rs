@@ -816,3 +816,92 @@ fn a_live_bus_keeps_its_level_while_delays_fill() -> Result<()> {
     }
     Ok(())
 }
+/// Whatever the last one still plays before the next one starts.
+#[test]
+fn a_player_follows_the_last_one_to_the_frame() -> Result<()> {
+    for retired in [false, true] {
+        let mut desk = Desk::new(2, 0, 256, &[])?;
+        let player = desk.silence(48_000)?;
+        let mut last = desk.out.play(player, None)?;
+        desk.steps(4);
+        let seen = last.ctrl.position.load(Relaxed);
+        assert!(seen > 0);
+        // A change holds the next one back while the last one plays.
+        let change = desk.out.change();
+        let player = desk.silence(48_000)?;
+        let next = desk.out.follow(player, &mut last)?;
+        desk.step();
+        let one = last.ctrl.position.load(Relaxed) - seen;
+        assert!(one > 0);
+        if retired {
+            last.ctrl.retire.store(true, Relaxed);
+            desk.step();
+        }
+        drop(change);
+        desk.step();
+        assert_eq!(next.ctrl.position.load(Relaxed), seen + 2 * one);
+        assert!(last.ctrl.retire.load(Relaxed));
+    }
+    Ok(())
+}
+/// Two follow each other before either has started.
+#[test]
+fn what_is_heard_plays_until_the_next_one_starts() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 256, &[])?;
+    let player = desk.silence(48_000)?;
+    let mut a = desk.out.play(player, None)?;
+    desk.steps(4);
+    let first = a.ctrl.clone();
+    let change = desk.out.change();
+    let player = desk.silence(48_000)?;
+    let mut b = desk.out.follow(player, &mut a)?;
+    drop(a);
+    let player = desk.silence(48_000)?;
+    let c = desk.out.follow(player, &mut b)?;
+    let second = b.ctrl.clone();
+    drop(b);
+    let mut at = first.position.load(Relaxed);
+    for _ in 0..3 {
+        desk.step();
+        let now = first.position.load(Relaxed);
+        assert!(now > at && !first.retire.load(Relaxed));
+        at = now;
+    }
+    drop(change);
+    desk.step();
+    assert!(first.retire.load(Relaxed));
+    assert!(second.position.load(Relaxed) > at);
+    // The last one takes over once the first is silent.
+    desk.steps(20);
+    assert!(second.retire.load(Relaxed) && !c.ctrl.retire.load(Relaxed));
+    let blocks = (c.ctrl.position.load(Relaxed) - at) / 256;
+    assert_eq!(blocks, 21);
+    Ok(())
+}
+/// Stop reaches what is heard, not only the last of those that wait.
+#[test]
+fn a_stop_ends_all_that_follow_each_other() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 256, &[])?;
+    let player = desk.silence(48_000)?;
+    let mut a = desk.out.play(player, None)?;
+    desk.steps(4);
+    let player = desk.silence(48_000)?;
+    let mut b = desk.out.follow(player, &mut a)?;
+    let player = desk.silence(48_000)?;
+    let c = desk.out.follow(player, &mut b)?;
+    let all = [&a, &b, &c].map(|p| p.ctrl.clone());
+    drop((a, b));
+    c.ctrl.end();
+    drop(c);
+    desk.step();
+    // Whoever has stopped is back at the start.
+    assert_eq!(all.each_ref().map(|c| c.position.load(Relaxed)), [0; 3]);
+    desk.steps(40);
+    assert!(all.iter().all(|c| c.done.load(Relaxed)));
+    // The next one is none of them.
+    let player = desk.silence(48_000)?;
+    let next = desk.out.play(player, None)?;
+    desk.steps(2);
+    assert!(next.ctrl.position.load(Relaxed) > 0);
+    Ok(())
+}
