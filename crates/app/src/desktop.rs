@@ -36,6 +36,7 @@ mod scrolling;
 mod skin;
 mod solo;
 mod sounds;
+mod special;
 mod strip;
 mod surfaces;
 mod templates;
@@ -1178,6 +1179,11 @@ impl Studio {
             Action::Duplicate if self.repeats() => {
                 self.command(edits::Command::Repeat(1))?;
                 self.cursor = self.area()?.range.start.min(self.end);
+            }
+            Action::Paste if self.holds_curves() => {
+                self.command(edits::Command::Special(special::Special::Paste {
+                    fill: false,
+                }))?;
             }
             Action::Paste | Action::Duplicate => {
                 let before = self.doc.clone().ok_or("open a project")?;
