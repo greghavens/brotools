@@ -520,3 +520,26 @@ fn scrub_changes_what_the_wheel_does() {
     let wheel = Wheel::Jog;
     assert_eq!(s.events(), [Event::Jog { wheel, ticks: 2 }]);
 }
+
+#[test]
+fn bars_below_zero_have_a_minus() {
+    let mut state = tracks(1);
+    let mut s = ready("units=1", &state);
+    let mut show = |bar, at| {
+        state.counter = Counter::Bars {
+            bar,
+            beat: 1,
+            tick: 0,
+        };
+        s.show(&state, ms(at));
+        s.output(0)
+    };
+    // Digits count from the right. The bar has the last three.
+    let out = show(-12, 9000);
+    for digit in [[0xb0, 0x49, 0x2d], [0xb0, 0x48, 0x31], [0xb0, 0x47, 0x72]] {
+        assert!(has(&out, &digit), "{digit:x?} in {out:x?}");
+    }
+    // Too long for its field, it is no other number.
+    let out = show(-1234, 9001);
+    assert_eq!(out, [0xb0, 0x47, 0x6d, 0xb0, 0x48, 0x2d]);
+}
