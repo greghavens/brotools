@@ -57,7 +57,7 @@ impl Event {
             _ => false,
         }
     }
-    fn on(&self) -> bool {
+    pub(super) fn on(&self) -> bool {
         self.status >> 4 == 9 && self.data[1] != 0
     }
     fn tempo(&self) -> u32 {
