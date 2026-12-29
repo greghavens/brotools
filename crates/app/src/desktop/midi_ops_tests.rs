@@ -12,6 +12,7 @@ fn event(tick: u64, status: u8, data: &[u8]) -> Event {
         status,
         meta: (status == 0xff).then_some(0x2f),
         data: data.to_vec(),
+        was: None,
     }
 }
 /// Four notes, 240 ticks apart, on a track behind the two audio ones.
@@ -441,6 +442,53 @@ fn quantize_takes_clips_and_notes_together() -> Result<()> {
     mark(&mut w, 0..48_000, (0, 0));
     press(&mut w, Page::Quantize, set);
     assert_eq!((start(&w), times(&w)[1]), (24_000, (240, 360)));
+    Ok(())
+}
+#[test]
+fn a_performance_comes_back_with_its_clips_or_is_kept() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let clip = &mut doc.tracks[0].clips[0];
+    (clip.start, clip.offset, clip.frames) = (20_000, 0, 2_000);
+    // Edits only make a track longer.
+    let midi = doc.tracks[2].midi.as_mut().unwrap();
+    let events = std::sync::Arc::make_mut(&mut midi.events);
+    events.last_mut().unwrap().tick = 2_000;
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc.clone(), path, pool)?;
+    let start = |w: &Shown| w.studio.doc.as_ref().unwrap().tracks[0].clips[0].start;
+    let quantize = |w: &mut Shown| {
+        mark(w, 0..96_000, (0, 2));
+        press(w, Page::Quantize, |o| {
+            o.settings.note = Some((4, Shape::Straight));
+            o.settings.audio = true;
+        });
+        mark(w, 0..96_000, (0, 2));
+        assert_eq!((start(w), times(w)[1]), (24_000, (480, 600)));
+    };
+    quantize(&mut w);
+    press(&mut w, Page::Restore, |_| ());
+    assert_eq!(w.studio.status, "Restored 2 clips and 4 notes");
+    assert_eq!(w.studio.doc, Some(doc));
+    assert_eq!(w.studio.history.done(), 2);
+    // Only the timing was changed.
+    quantize(&mut w);
+    press(&mut w, Page::Flatten, |o| o.performed.timing = false);
+    assert_eq!(w.studio.status, "Nothing to change in the selection");
+    press(&mut w, Page::Flatten, |o| o.performed.timing = true);
+    assert_eq!(w.studio.status, "Flattened 2 clips and 4 notes");
+    press(&mut w, Page::Restore, |_| ());
+    assert_eq!((start(&w), times(&w)[1]), (24_000, (480, 600)));
+    // Nothing is chosen.
+    let window = &mut w.studio.editing.midi_ops;
+    window.performed = Performed {
+        timing: false,
+        duration: false,
+        velocity: false,
+        pitch: false,
+    };
+    press(&mut w, Page::Restore, |_| ());
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
     Ok(())
 }
 #[test]
