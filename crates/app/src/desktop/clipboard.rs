@@ -1,12 +1,15 @@
 //! Session-local clipboard. Save As can rebase paths, so only keep references
 //! inside the document whose root supplied them.
 use super::*;
-use brotools_engine::{Automation, Clip, Clips, Close, Kind, Moves, Paste, Phrase};
-use std::{collections::BTreeSet, ops::Range};
+use brotools_engine::{Automation, Beats, Clip, Clips, Close, Kind, Moves, Paste, Phrase};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 pub(super) enum Audio {
     /// One clip, or both sides of a stereo clip, with their automation.
-    Clip(Vec<Clip>, Vec<Automation>),
+    Clip(Vec<Clip>, Vec<Curves>),
     Range {
         frames: u64,
         lanes: Vec<Lane>,
@@ -14,11 +17,15 @@ pub(super) enum Audio {
         dense: bool,
         tunes: Tunes,
         /// The automation of the lanes and then of the notes, or none.
-        curves: Vec<Automation>,
+        curves: Vec<Curves>,
+        /// The musical positions, for notes without audio.
+        beats: Option<Beats>,
     },
     /// Automation without its clips.
     Curves(special::Curves),
 }
+/// The automation of a track in pieces, and where each one begins.
+type Curves = Vec<(u64, Automation)>;
 pub(super) struct Lane {
     /// The mark of the track it came from.
     from: Option<u64>,
@@ -37,6 +44,8 @@ pub(super) struct Pasted {
     /// Selects the same again, if any selection does.
     pub span: Option<tools::Span>,
     pub clips: Clips,
+    /// Automation of sends that are missing there was left out.
+    pub short: bool,
 }
 /// What a track holds. Each kind goes to tracks of its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,17 +187,18 @@ pub(super) fn clear(
         false => Close::Leave,
     };
     let mut changed = false;
-    if !audio.is_empty() {
-        changed |= doc.clear_range(&audio, span.range(), close)?;
-    }
-    if !notes.is_empty() {
-        changed |= doc.clear_notes(&notes, span.range(), gap)?;
-    }
+    // Ahead of the clips, which must be where the locks hold them.
     if follow {
         changed |= match close {
             true => doc.close_along(&all, span.range())?,
             false => doc.clear_automation(&all, span.range(), Moves::All)?,
         };
+    }
+    if !audio.is_empty() {
+        changed |= doc.clear_range(&audio, span.range(), close)?;
+    }
+    if !notes.is_empty() {
+        changed |= doc.clear_notes(&notes, span.range(), gap)?;
     }
     Ok(changed)
 }
@@ -236,11 +246,31 @@ pub(super) fn repeat(
 ) -> Result<Range<u64>> {
     let audio = Holds::Audio.reach(doc, span.tracks());
     let all = &tuned(doc, span, !audio.is_empty())? | &audio;
+    let range = span.range();
+    if follow && !audio.is_empty() {
+        repeat_curves(doc, &all, &range, times, shuffle)?;
+    }
     let made = repeat_held(doc, span, times, shuffle)?;
-    if follow {
-        doc.repeat_automation(&all, span.range(), made.clone(), shuffle)?;
+    if follow && audio.is_empty() {
+        doc.repeat_automation(&all, range, made.clone(), shuffle, true)?;
     }
     Ok(made)
+}
+/// Put automation where that many copies of its clips will go.
+pub(super) fn repeat_curves(
+    doc: &mut Session,
+    tracks: &BTreeSet<usize>,
+    range: &Range<u64>,
+    times: u32,
+    shuffle: bool,
+) -> Result<()> {
+    let length = (range.end - range.start).checked_mul(times.into());
+    let end = length.and_then(|n| range.end.checked_add(n));
+    let after = range.end..end.ok_or("repeats exceed the timeline")?;
+    if !after.is_empty() {
+        doc.repeat_automation(tracks, range.clone(), after, shuffle, false)?;
+    }
+    Ok(())
 }
 fn repeat_held(
     doc: &mut Session,
@@ -323,27 +353,40 @@ fn curves(
     tracks: impl IntoIterator<Item = usize>,
     range: &Range<u64>,
     follow: bool,
-) -> Result<Vec<Automation>> {
+) -> Result<Vec<Curves>> {
     let tracks = tracks.into_iter().filter(|_| follow);
-    let all = tracks.map(|i| doc.copy_automation(i, range.clone(), Moves::All));
+    let all = tracks.map(|i| {
+        let own = doc.copy_automation(i, range.clone(), Moves::All)?;
+        Ok(vec![(0, own)])
+    });
     all.collect()
 }
 /// Put copied automation on these tracks, for as long as it is and no longer
-/// than this range.
+/// than this range. Returns whether any was for sends they do not have.
 fn lay(
     doc: &mut Session,
     tracks: impl IntoIterator<Item = usize>,
-    curves: &[Automation],
+    curves: &[Curves],
     range: &Range<u64>,
-) -> Result<()> {
-    let rows = tracks.into_iter().zip(curves).filter(|r| !r.1.is_empty());
-    let rows = rows.collect::<Vec<_>>();
-    let Some(frames) = rows.iter().map(|r| r.1.frames).max() else {
-        return Ok(());
-    };
-    let end = range.end.min(range.start.saturating_add(frames));
-    doc.paste_automation(&rows, range.start..end)?;
-    Ok(())
+) -> Result<bool> {
+    // Pieces of the same time go in together. A side of a pair that has none
+    // counts too, or it would take the other's.
+    let mut pieces = BTreeMap::<_, Vec<_>>::new();
+    for (i, own) in tracks.into_iter().zip(curves) {
+        for (at, new) in own {
+            pieces.entry((*at, new.frames)).or_default().push((i, new));
+        }
+    }
+    let mut short = false;
+    for ((at, frames), rows) in pieces {
+        let start = range.start.saturating_add(at);
+        let end = range.end.min(start.saturating_add(frames));
+        if start < end && rows.iter().any(|r| !r.1.is_empty()) {
+            short |= rows.iter().any(|(i, new)| new.misses(&doc.tracks[*i]));
+            doc.paste_automation(&rows, start..end)?;
+        }
+    }
+    Ok(short)
 }
 
 impl Audio {
@@ -376,7 +419,9 @@ impl Audio {
             let from = doc.tracks[i].props.mark.id();
             Ok((from, doc.copy_notes(i, range.clone())?))
         });
+        let alone = follow && tracks.is_empty();
         Ok(Self::Range {
+            beats: alone.then(|| doc.beats_of(&range)).transpose()?,
             frames: range.end - range.start,
             lanes: lanes.collect::<Result<_>>()?,
             dense: Holds::Audio.dense(doc, &tracks),
@@ -405,12 +450,24 @@ impl Audio {
                 clips: clips.collect(),
             }
         });
+        // Of the clips alone, too.
+        let moved = doc.carried(&area.clips.iter().map(|&c| (c, 0)).collect());
+        let pieces = |i: &usize| {
+            let own = moved.get(i).into_iter().flatten();
+            let own = own.map(|(span, _)| {
+                let new = doc.copy_automation(*i, span.clone(), Moves::All)?;
+                Ok((span.start - area.range.start, new))
+            });
+            own.collect::<Result<Curves>>()
+        };
+        let curves = area.tracks.iter().filter(|_| follow).map(pieces);
         Ok(Self::Range {
+            beats: None,
             frames: area.range.end - area.range.start,
             lanes: lanes.collect(),
             dense: Holds::Audio.dense(doc, &area.tracks),
             tunes: Tunes::default(),
-            curves: curves(doc, area.tracks.iter().copied(), &area.range, follow)?,
+            curves: curves.collect::<Result<_>>()?,
         })
     }
     pub fn is_range(&self) -> bool {
@@ -477,6 +534,7 @@ impl Audio {
             dense,
             tunes,
             curves,
+            beats,
         } = self
         else {
             return Err("copy a range first".into());
@@ -508,14 +566,35 @@ impl Audio {
         if !notes.is_empty() {
             doc.paste_once(&notes, range.clone(), how)?;
         }
+        let mut short = false;
         if follow {
             let rows = targets.iter().copied().chain(notes.iter().map(|n| n.0));
-            lay(doc, rows, curves, &range)?;
+            short = match beats {
+                None => lay(doc, rows, curves, &range)?,
+                Some(beats) => {
+                    let fit = |(at, new): &(u64, Automation)| {
+                        Ok((*at, new.fitted(doc, beats, range.clone())?))
+                    };
+                    let all = curves.iter().map(|own| own.iter().map(fit).collect());
+                    let all = all.collect::<Result<Vec<Curves>>>()?;
+                    lay(doc, rows, &all, &range)?
+                }
+            };
         }
         Ok(Pasted {
             span: again(doc, &audio, &own, range),
             clips,
+            short,
         })
+    }
+    /// Lay the automation of audio alone, from this position on.
+    pub fn lay(&self, doc: &mut Session, targets: &[usize], at: u64) -> Result<bool> {
+        match self {
+            Self::Range { curves, .. } => {
+                lay(doc, targets.iter().copied(), curves, &(at..u64::MAX))
+            }
+            _ => Ok(false),
+        }
     }
     /// The same on tracks that are known to fit.
     pub fn put(&self, doc: &mut Session, targets: &[usize], at: u64) -> Result<Clips> {
@@ -546,7 +625,7 @@ impl Audio {
         old: Range<u64>,
         shuffle: bool,
         follow: bool,
-    ) -> Result<((usize, usize), Clips)> {
+    ) -> Result<((usize, usize), Clips, bool)> {
         let at = old.start;
         let Self::Clip(clips, curves) = self else {
             return Err("copy a clip first".into());
@@ -594,9 +673,7 @@ impl Audio {
             made.insert((i, doc.tracks[i].clips.len()));
             doc.tracks[i].clips.push(clip);
         }
-        if follow {
-            lay(doc, tracks, curves, &(at..u64::MAX))?;
-        }
-        Ok((selected, made))
+        let short = follow && lay(doc, tracks, curves, &(at..u64::MAX))?;
+        Ok((selected, made, short))
     }
 }
