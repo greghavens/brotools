@@ -574,7 +574,8 @@ impl Studio {
     /// What was set in the mixer is one edit. What is being written goes into
     /// the session, and becomes one ahead of the next edit.
     fn commit_pending_mix(&mut self) {
-        self.write_rides();
+        // The stream can be further than the window has seen.
+        self.follow_ride();
         self.settle_mix();
     }
     /// No control is held any more. A move that waits for the first block may
