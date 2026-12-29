@@ -382,21 +382,27 @@ impl Clock {
     pub fn warp(&self) -> Option<Warp> {
         self.view(|v| v.warp())
     }
-    /// Captured frames by the time `span` timeline frames were heard.
-    pub fn captured_by(&self, span: u64) -> Option<u64> {
+    /// Where capture may end once `span` timeline frames were heard, and what
+    /// says so, as far as two devices ran against each other.
+    pub fn ending(&self, span: u64) -> Option<(u64, Option<(i64, Warp)>)> {
         let (lead, warp) = self.view(|v| (v.lead(), v.warp()));
-        let end = span.saturating_add_signed(lead?);
+        let (lead, warp) = (lead?, warp.filter(Warp::plausible));
+        Some((self.reach(span, lead, warp), warp.map(|w| (lead, w))))
+    }
+    /// Captured frames that hold `span` timeline frames by these estimates.
+    pub fn reach(&self, span: u64, lead: i64, warp: Option<Warp>) -> u64 {
+        let end = span.saturating_add_signed(lead);
         if !self.independent {
-            return Some(end);
+            return end;
         }
         // A corrected copy must reach the last frame, by an estimate that
         // can still shift a little.
-        let last = match warp.filter(Warp::plausible) {
+        let last = match warp {
             Some(w) => (w.origin + span as f64 * w.step).ceil() as u64,
             // Until then, allow for the most that would be corrected.
             None => end.saturating_add(span / 500),
         };
-        Some(end.max(last).saturating_add(u64::from(self.rate / 200)))
+        end.max(last).saturating_add(u64::from(self.rate / 200))
     }
     /// The output has been given the first `span` timeline frames. Until then
     /// a gap could still delay them.
@@ -673,6 +679,9 @@ mod tests {
     use super::*;
 
     impl Clock {
+        fn captured_by(&self, span: u64) -> Option<u64> {
+            self.ending(span).map(|e| e.0)
+        }
         fn gaps(&self, heard: u64, read: u64) -> bool {
             let lead = self.lead();
             lead.is_some_and(|l| self.broken(heard, l..read as i64))
