@@ -1034,6 +1034,17 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
         let now = Duration::from_secs_f64(from / 48000.);
         renderer.render(&mut out, [2, 0], time, epoch + now);
         thread::sleep(Duration::from_micros(200));
+        // In real time the writer keeps the queue near empty, and sets the end
+        // long before capture gets there. It may have hardly run yet here.
+        let since = Instant::now();
+        let room = capture.queue.buffer().capacity() / 2;
+        let ending = passes.is_some() && n >= 1010;
+        while capture.queue.slots() < room
+            || ending && take.shared.limit.load(Acquire) == take.shared.ceiling
+        {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(1));
+        }
     }
     assert_eq!(take.reached_out(), passes.is_some());
     let takes = takes(take.finish());
@@ -1084,6 +1095,60 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             let off = take.place(captured.into()) as f64 - heard * 48000.;
             assert!(off.abs() < 3., "{ppm} ppm: {off}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_writer_held_up_across_the_punch_out_leaves_the_take_as_planned() -> Result<()> {
+    let passes = Some(Passes {
+        frames: 48_000,
+        count: 1,
+    });
+    let armed = [Inputs::Stereo(0, 1)];
+    for independent in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (audio, player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        let (take, mut capture, mut renderer) = rolled(
+            &arm(dir.path(), &armed),
+            &rig,
+            player,
+            2000,
+            passes,
+            [0; 2],
+            independent,
+        )?;
+        // In real time, as an interface runs.
+        let began = Instant::now();
+        while !take.reached_out() {
+            assert!(rig.now < 960_000);
+            rig.step(&mut capture, Some(&mut renderer));
+            let held = (36_000..120_000).contains(&rig.now);
+            take.shared.held.store(held, Release);
+            // From here on it sets no end.
+            let since = Instant::now();
+            while held && !take.shared.waits.load(Acquire) {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_micros(100));
+            }
+            thread::sleep(rig.time(rig.now).saturating_sub(began.elapsed()));
+        }
+        // Nobody told the input where to end, so it ran on for long.
+        assert!(take.frames() >= 120_000);
+        let take = takes(take.finish()).remove(0);
+        assert!(!take.partial && take.notices.is_empty());
+        // The window places a single pass like this, so only the span ends it.
+        let take = TrackTake {
+            passes: None,
+            ..take
+        };
+        let placed = take.placements(120_000);
+        assert_eq!((placed[0].start, placed[0].frames), (2000, 48_000));
+        let heard = replay(&take, dir.path(), 0, 60_000)?;
+        let silent = |frames: &[[f32; 2]]| frames.iter().all(|f| *f == [0.; 2]);
+        assert!(silent(&heard[..2000]) && silent(&heard[50_000..]));
+        assert!(heard[2000..50_000] == audio[2000..50_000]);
     }
     Ok(())
 }
