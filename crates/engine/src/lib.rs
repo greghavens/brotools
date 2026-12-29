@@ -27,6 +27,7 @@ mod stems;
 mod steps;
 mod stereo;
 mod strips;
+pub use routing::Feed;
 pub use stereo::Side;
 pub use strips::Strips;
 mod takes;
@@ -450,6 +451,7 @@ impl Session {
             rate: self.sample_rate,
             fed: false,
             drained: 0,
+            live: automation::Trim::fixed([1.; 2]),
         })
     }
 }
@@ -551,6 +553,8 @@ pub struct Player {
     fed: bool,
     /// Frames rendered past the end to let plug-ins finish.
     drained: u64,
+    /// Level of what live inputs send to the buses.
+    live: automation::Trim,
 }
 impl Player {
     pub fn into_score(self) -> midi::Score {
@@ -596,7 +600,7 @@ impl Player {
     /// Offline rendering of at most one tile, past the session end if needed.
     fn step(&mut self, out: &mut [Frame]) {
         out.fill([0.; 2]);
-        self.render_span(out, 0);
+        self.render_span(out, 0, &[], 0);
     }
     pub fn sample_rate(&self) -> u32 {
         self.rate
@@ -609,6 +613,9 @@ impl Player {
     }
     /// Call on the control thread before handing the player to the device.
     pub fn enable_monitoring(&mut self) {
+        // The inputs come over from their own buses while the player starts.
+        self.live = automation::Trim::fixed([0.; 2]);
+        self.live.retarget([1.; 2], (self.rate / 200).max(1));
         self.monitor = Some(
             (0..self.curves.len())
                 .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
@@ -648,8 +655,20 @@ impl Player {
     }
     /// Render into caller storage. Trailing frames and paused blocks are silent.
     pub fn render(&mut self, out: &mut [Frame]) {
+        self.render_with(out, &[]);
+    }
+    /// Whether it can process what live inputs send to the buses.
+    pub fn takes_live(&self) -> bool {
+        self.graph.is_some()
+    }
+    /// The same with live inputs on its buses. Those go on after the end.
+    pub fn render_with(&mut self, out: &mut [Frame], live: &[&Feed]) {
+        self.mix(out, live);
+        self.live.advance(out.len());
+    }
+    fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) {
         out.fill([0.; 2]);
-        if !self.playing {
+        if !self.playing && (live.is_empty() || !self.finished()) {
             return;
         }
         if let Some(trims) = &mut self.monitor {
@@ -675,10 +694,11 @@ impl Player {
                     .chunks_mut(routing::TILE)
                     .enumerate()
                 {
-                    self.render_span(tile, i * routing::TILE);
+                    let i = i * routing::TILE;
+                    self.render_span(tile, i, live, offset + i);
                 }
             } else {
-                self.render_span(&mut out[offset..offset + count], 0);
+                self.render_span(&mut out[offset..offset + count], 0, &[], 0);
             }
             offset += count;
             let mut advanced = count;
@@ -688,7 +708,12 @@ impl Player {
                 self.pos = range.start;
                 // A full stateless cycle with stable faders is periodic. Copy
                 // within this block instead of rescheduling very short loops.
-                if !processed && !ramping && from == range.start && offset < out.len() {
+                if live.is_empty()
+                    && !processed
+                    && !ramping
+                    && from == range.start
+                    && offset < out.len()
+                {
                     let remaining = out.len() - offset;
                     let base = offset - count;
                     while offset < out.len() {
@@ -697,7 +722,8 @@ impl Player {
                         offset += n;
                     }
                     self.pos += (remaining % count) as u64;
-                } else if !processed
+                } else if live.is_empty()
+                    && !processed
                     && ramping
                     && from == range.start
                     && count <= routing::TILE / 2
@@ -714,9 +740,9 @@ impl Player {
                             tile,
                             range.clone(),
                             advanced,
-                            &self.mixer,
-                            self.monitor.as_deref(),
+                            (&self.mixer, self.monitor.as_deref()),
                             &self.curves,
+                            routing::Link::None,
                         );
                         advanced += tile.len();
                     }
@@ -733,25 +759,29 @@ impl Player {
             }
         }
         if self.pos == self.end && self.repeat.is_none() {
-            self.drain(&mut out[offset..]);
+            self.drain(out, offset, live);
         }
     }
     /// Let latency and tails sound after the last source, then stop.
-    fn drain(&mut self, out: &mut [Frame]) {
+    fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
         let total = if self.fed {
             self.latency() as u64 + self.tail()
         } else {
             0
         };
-        for tile in out.chunks_mut(routing::TILE) {
-            let count = total.saturating_sub(self.drained).min(tile.len() as u64);
+        for tile in out[from..].chunks_mut(routing::TILE) {
+            let count = match live.is_empty() {
+                true => total.saturating_sub(self.drained).min(tile.len() as u64),
+                false => tile.len() as u64,
+            };
             if count == 0 {
                 break;
             }
             self.pos = self.end + self.drained;
-            self.render_span(&mut tile[..count as usize], 0);
+            self.render_span(&mut tile[..count as usize], 0, live, from);
             self.pos = self.end;
             self.drained += count;
+            from += count as usize;
             for trim in self.monitor.iter_mut().flatten().flatten() {
                 trim.advance(count as usize);
             }
@@ -760,7 +790,14 @@ impl Player {
             self.pause();
         }
     }
-    fn render_span(&mut self, master: &mut [Frame], tile_offset: usize) {
+    /// `from` is the place of these frames in what the inputs send.
+    fn render_span(
+        &mut self,
+        master: &mut [Frame],
+        tile_offset: usize,
+        live: &[&Feed],
+        from: usize,
+    ) {
         if let Some(graph) = &mut self.graph {
             self.fed |= graph.processed;
             graph.clear(master.len());
@@ -835,9 +872,16 @@ impl Player {
                 master,
                 self.pos..next,
                 tile_offset,
-                &self.mixer,
-                self.monitor.as_deref(),
+                (&self.mixer, self.monitor.as_deref()),
                 &self.curves,
+                match live.is_empty() {
+                    true => routing::Link::None,
+                    false => {
+                        let mut gain = self.live;
+                        gain.advance(from);
+                        routing::Link::Take(live, from, gain)
+                    }
+                },
             );
         }
         self.pos = next;
