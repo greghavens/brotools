@@ -1,8 +1,8 @@
 //! The Time Operations window. It stays open and follows the selection.
 use super::*;
-use brotools_engine::{Meter, Reach, Realign};
+use brotools_engine::{Meter, Reach, Realign, Shifts};
 use edits::Command;
-use rulers::Bars;
+use rulers::{Bars, Units};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum To {
@@ -37,6 +37,11 @@ pub(super) struct Window {
     from: String,
     until: String,
     length: String,
+    /// The same in samples, exact however it is written, and None for what
+    /// cannot be read.
+    frames: Option<std::ops::Range<u64>>,
+    units: Units,
+    shifts: Shifts,
     /// Whether the new time gets the meter.
     signed: bool,
     meter: Meter,
@@ -74,6 +79,13 @@ impl Default for Window {
             from: String::new(),
             until: String::new(),
             length: String::new(),
+            frames: None,
+            units: Units::Bars,
+            shifts: Shifts {
+                rulers: true,
+                notes: true,
+                samples: true,
+            },
             signed: false,
             meter: Meter::default(),
             to: To::Selection,
@@ -88,17 +100,20 @@ impl Default for Window {
     }
 }
 impl Window {
-    fn follow(&mut self, doc: &Session, bars: &Bars, range: std::ops::Range<u64>) {
+    fn follow(&mut self, doc: &Session, bars: &Bars, range: std::ops::Range<u64>, units: Units) {
         let seen = Seen::new(doc, bars, range);
-        if self.seen.as_ref() != Some(&seen) {
+        if self.seen.as_ref() != Some(&seen) || self.units != units {
+            self.units = units;
             self.bar = seen.bars.0;
             self.old = seen.bars.1.saturating_sub(self.bar).max(1);
             let (from, mut to) = (seen.range.start, seen.range.end);
             if from == to {
                 to = bars.turned(from, true);
             }
-            (self.from, self.until) = (bars.written(from), bars.written(to));
-            self.length = bars.length(from, to);
+            let show = |at| rulers::show(units, at, bars);
+            (self.from, self.until) = (show(from), show(to));
+            self.length = rulers::show_length(units, from, to, bars);
+            self.frames = Some(from..to);
             (self.seen, self.fitted) = (Some(seen), None);
         }
         let new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
@@ -112,6 +127,13 @@ impl Window {
         self.seen.as_ref().is_some_and(|s| !s.range.is_empty())
     }
     fn command(&self) -> Result<Command> {
+        if self.units != Units::Bars && self.page != Page::Meter {
+            let range = self.frames.clone().ok_or("this is no time")?;
+            return Ok(match self.page {
+                Page::Cut => Command::CutFrames(range, self.shifts),
+                _ => Command::InsertFrames(range, self.shifts),
+            });
+        }
         let ends = || {
             Ok::<_, Box<dyn std::error::Error>>((
                 beats::place(&self.from)?,
@@ -146,16 +168,37 @@ impl Window {
         })
     }
     /// Typing the length moves the end, and typing a place changes the length.
-    fn typed(&mut self, bars: &Bars, length: bool) {
-        let frame = |text: &str| beats::parts(text, [1, 1, 0]).map(|p| bars.at(p));
-        let Ok(from) = frame(&self.from) else { return };
+    fn typed(&mut self, bars: &Bars, start: bool, length: bool) {
+        let old = self.frames.take();
+        let read = |text: &str| rulers::read(self.units, text, bars);
+        // A place that was not typed is as exact as before.
+        let kept = |at: Option<u64>, text: &str| at.or_else(|| read(text));
+        let from = match start {
+            true => read(&self.from),
+            false => kept(old.as_ref().map(|r| r.start), &self.from),
+        };
+        let Some(from) = from else { return };
+        let to = if length {
+            let long = match self.units {
+                Units::Bars => {
+                    let long = beats::parts(&self.length, [0; 3]).ok();
+                    long.map(|l| bars.on(from, l).saturating_sub(from))
+                }
+                units => edit_dialogs::read_length(units, &self.length, from, true, bars),
+            };
+            long.and_then(|l| from.checked_add(l))
+        } else if start {
+            kept(old.map(|r| r.end), &self.until)
+        } else {
+            read(&self.until)
+        };
+        let Some(to) = to else { return };
         if length {
-            if let Ok(long) = beats::parts(&self.length, [0; 3]) {
-                self.until = bars.written(bars.on(from, long));
-            }
-        } else if let Ok(to) = frame(&self.until) {
-            self.length = bars.length(from, to.max(from));
+            self.until = rulers::show(self.units, to, bars);
+        } else {
+            self.length = rulers::show_length(self.units, from, to.max(from), bars);
         }
+        self.frames = Some(from..to);
     }
     fn places(&mut self, ui: &mut egui::Ui, bars: &Bars) {
         egui::Grid::new("stretch of time")
@@ -168,12 +211,13 @@ impl Window {
                     ui.end_row();
                     changed
                 };
-                let place = row("Start:", &mut self.from) | row("End:", &mut self.until);
+                let start = row("Start:", &mut self.from);
+                let end = row("End:", &mut self.until);
                 let length = row("Length:", &mut self.length);
-                if place || length {
-                    self.typed(bars, length);
+                if start || end || length {
+                    self.typed(bars, start, length);
                 }
-                if self.page == Page::Insert {
+                if self.page == Page::Insert && self.units == Units::Bars {
                     ui.checkbox(&mut self.signed, "Set Meter:");
                     ui.add_enabled_ui(self.signed, |ui| {
                         beats::meter_fields(ui, &mut self.meter, 0);
@@ -235,6 +279,13 @@ impl Window {
     fn realigns(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         ui.label("Realign");
+        if self.units != Units::Bars && self.page != Page::Meter {
+            ui.checkbox(&mut self.shifts.rulers, "Meter, Tempo and Key Rulers");
+            ui.checkbox(&mut self.shifts.notes, "MIDI Tracks");
+            let name = "Audio Tracks and Memory Locations";
+            ui.checkbox(&mut self.shifts.samples, name);
+            return;
+        }
         ui.radio_value(&mut self.ruler_only, true, "Meter Ruler Only");
         ui.radio_value(
             &mut self.ruler_only,
@@ -277,7 +328,12 @@ impl Studio {
         let span = self.span.as_ref().map(|s| s.range());
         let clip = || Some(self.area().ok()?.range);
         let range = span.filter(|r| !r.is_empty()).or_else(clip);
-        window.follow(doc, &bars, range.unwrap_or(self.cursor..self.cursor));
+        window.follow(
+            doc,
+            &bars,
+            range.unwrap_or(self.cursor..self.cursor),
+            self.units,
+        );
         let (mut open, mut apply) = (true, false);
         egui::Window::new("Time Operations")
             .open(&mut open)
@@ -386,13 +442,13 @@ mod tests {
         assert_eq!((&*window.from, &*window.until), ("1|1|000", "2|1|000"));
         assert_eq!(window.length, "1|0|000");
         window.length = "2".into();
-        window.typed(&Bars::new(&was, &w.studio.score), true);
+        window.typed(&Bars::new(&was, &w.studio.score), false, true);
         assert_eq!(window.until, "3|1|000");
         window.until = "2|3".into();
-        window.typed(&Bars::new(&was, &w.studio.score), false);
+        window.typed(&Bars::new(&was, &w.studio.score), false, false);
         assert_eq!(window.length, "1|2|000");
         window.length = "2|0|0".into();
-        window.typed(&Bars::new(&was, &w.studio.score), true);
+        window.typed(&Bars::new(&was, &w.studio.score), false, true);
         w.studio.editing.times = Some(window);
         let starts = |d: &Session| {
             d.tracks[0]
@@ -421,6 +477,48 @@ mod tests {
         w.studio.run(Action::Undo(false))?;
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, Some(was));
+        Ok(())
+    }
+    #[test]
+    fn time_is_typed_in_the_units_of_the_main_scale() -> Result<()> {
+        let mut w = Shown::new()?;
+        let was = w.studio.doc.clone().unwrap();
+        let rate = u64::from(was.sample_rate);
+        // Not on a whole millisecond.
+        w.studio.cursor = 1;
+        for (units, text, long) in [
+            (Units::Minutes, "0:01.500", rate * 3 / 2),
+            (Units::Samples, "10007", 10_007),
+        ] {
+            w.studio.units = units;
+            w.studio.open_times(Some(Page::Insert));
+            w.frame(vec![]);
+            let mut window = w.studio.editing.times.take().unwrap();
+            window.length = text.into();
+            window.typed(&Bars::new(&was, &w.studio.score), false, true);
+            assert_eq!(window.frames, Some(1..1 + long));
+            window.shifts = Shifts {
+                rulers: false,
+                notes: false,
+                samples: true,
+            };
+            let command = window.command()?;
+            window.length = "x".into();
+            window.typed(&Bars::new(&was, &w.studio.score), false, true);
+            assert!(window.command().is_err());
+            w.studio.editing.times = Some(window);
+            w.studio.action(Action::Command(command));
+            let last = |d: &Session| d.tracks[0].clips.iter().map(|c| c.start).max();
+            let doc = w.studio.doc.as_ref().unwrap();
+            assert_eq!(
+                last(doc),
+                last(&was).map(|s| s.max(1) + long),
+                "{}",
+                w.studio.status
+            );
+            w.studio.run(Action::Undo(false))?;
+            assert_eq!(w.studio.doc.as_ref(), Some(&was));
+        }
         Ok(())
     }
     #[test]
