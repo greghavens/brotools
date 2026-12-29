@@ -1108,7 +1108,10 @@ impl Studio {
             ed.from = f64::from(to) * whole;
         }
 
-        if let Some((at, stopped, start)) = ruled {
+        // The toolkit ends a drag on Escape as if the button had been let go.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ed.ruled = None;
+        } else if let Some((at, stopped, start)) = ruled {
             let first = if start { at } else { ed.ruled.unwrap_or(at) };
             ed.ruled = (!stopped).then_some(first);
             let range = first.min(at)..first.max(at);
