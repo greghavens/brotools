@@ -168,9 +168,10 @@ fn discard(files: &[PathBuf]) {
     }
 }
 /// Where this clip is among the clips after a render: itself, or else the print
-/// that has taken its place.
+/// that has taken its place. Of clips that are all alike one is gone then.
 fn successor(
     old: &brotools_engine::Clip,
+    before: &[brotools_engine::Clip],
     clips: &[brotools_engine::Clip],
     files: &[PathBuf],
 ) -> Option<usize> {
@@ -181,7 +182,9 @@ fn successor(
     let prints = clips.iter().enumerate();
     let prints = prints.filter(|(_, c)| printed(c) && meets(c));
     let near = prints.min_by_key(|(_, c)| c.start.abs_diff(old.start));
-    let same = clips.iter().position(|c| c == old);
+    let alike = |all: &[brotools_engine::Clip]| all.iter().filter(|c| *c == old).count();
+    let stays = alike(clips) >= alike(before);
+    let same = clips.iter().position(|c| stays && c == old);
     same.or(near.map(|(n, _)| n))
 }
 /// A reversed preview holds the print and then the sound as it was. Bypass
@@ -434,8 +437,9 @@ impl Studio {
         }
         let span = self.span.clone();
         let selection = self.selection.and_then(|(t, c)| {
-            let clip = before.tracks.get(t)?.clips.get(c)?;
-            Some((t, successor(clip, &next.tracks[t].clips, files)?))
+            let all = &before.tracks.get(t)?.clips;
+            let clip = all.get(c)?;
+            Some((t, successor(clip, all, &next.tracks[t].clips, files)?))
         });
         self.refresh(next, self.path.clone(), pool)?;
         self.history.record(before);
