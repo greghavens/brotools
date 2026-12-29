@@ -6,7 +6,7 @@ use midi::{Event, Score};
 use std::{collections::BTreeMap, ops::Range};
 
 const TEMPO: u8 = 0x51;
-const METER: u8 = 0x58;
+pub(super) const METER: u8 = 0x58;
 const KEY: u8 = 0x59;
 /// Microseconds in a quarter note. Beyond 1000 BPM the bars were misnamed.
 const TEMPOS: Range<u32> = 60_000..1 << 24;
@@ -37,7 +37,7 @@ impl Song {
         }
     }
 }
-fn sign(tick: u64, kind: u8, data: Vec<u8>) -> Event {
+pub(super) fn sign(tick: u64, kind: u8, data: Vec<u8>) -> Event {
     Event {
         tick,
         status: 0xff,
@@ -58,7 +58,7 @@ impl Default for Meter {
     }
 }
 impl Meter {
-    fn check(self) -> Result<()> {
+    pub(super) fn check(self) -> Result<()> {
         let unit = self.unit.is_power_of_two() && self.unit <= 64;
         match (1..=99).contains(&self.beats) && unit {
             true => Ok(()),
@@ -69,10 +69,11 @@ impl Meter {
     fn beat(self, ppq: u16) -> u64 {
         u64::from(ppq) * 4 * 64 / u64::from(self.unit.max(1))
     }
-    fn bar(self, ppq: u16) -> u64 {
+    /// Ticks in a bar, times 64.
+    pub(super) fn bar(self, ppq: u16) -> u64 {
         self.beat(ppq) * u64::from(self.beats.max(1))
     }
-    fn data(self) -> Vec<u8> {
+    pub(super) fn data(self) -> Vec<u8> {
         vec![self.beats, self.unit.ilog2() as u8, 24, 8]
     }
     fn read(data: &[u8]) -> Self {
@@ -96,8 +97,12 @@ pub struct Beat {
     pub meter: Meter,
 }
 
+pub(super) fn meters(song: &Song) -> BTreeMap<u64, Meter> {
+    let all = song.events.iter().filter(|e| e.meta == Some(METER));
+    all.map(|e| (e.tick, Meter::read(&e.data))).collect()
+}
 /// The tick of a place. A meter inside a bar cuts that bar short.
-fn tick_of(meters: &BTreeMap<u64, Meter>, ppq: u16, place: Place) -> Result<u64> {
+pub(super) fn tick_of(meters: &BTreeMap<u64, Meter>, ppq: u16, place: Place) -> Result<u64> {
     const FAR: &str = "this bar is too far away";
     if place.bar == 0 || place.beat == 0 {
         return Err("bars and beats count from 1".into());
@@ -137,7 +142,7 @@ impl Session {
     }
     /// The tempo map as one, whatever tracks its parts are on. Of two changes
     /// at one place the later track wins.
-    fn gathered(&self) -> Song {
+    pub(super) fn gathered(&self) -> Song {
         let signs = self.conductor().into_iter();
         let mut events = signs
             .map(|((kind, tick), data)| sign(tick, kind, data.to_vec()))
@@ -150,7 +155,7 @@ impl Session {
         }
     }
     /// Give the session this tempo map in place of what its tracks say.
-    fn put_song(&mut self, mut song: Song) -> Result<()> {
+    pub(super) fn put_song(&mut self, mut song: Song) -> Result<()> {
         song.events.sort_by_key(|e| e.tick);
         for midi in self.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
             midi.format = 1;
@@ -175,10 +180,7 @@ impl Session {
             let mut song = doc.gathered();
             let score = Score::compile(doc)?;
             let ppq = song.ppq;
-            let mut meters = BTreeMap::new();
-            for e in song.events.iter().filter(|e| e.meta == Some(METER)) {
-                meters.insert(e.tick, Meter::read(&e.data));
-            }
+            let meters = meters(&song);
             let first = tick_of(&meters, ppq, from.place)?;
             if first > 0 && range.start <= song.start {
                 return Err("bar 1 would lie before the start of the session".into());
