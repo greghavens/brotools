@@ -1028,6 +1028,7 @@ impl Studio {
                     bit_depth: Depth::Int24,
                     song: None,
                     split_stereo: false,
+                    bar_offset: 0,
                     container: Default::default(),
                     version: 1,
                     locations: vec![],
@@ -2063,7 +2064,7 @@ impl Studio {
         if self.show.bars || none {
             let marks = lines
                 .iter()
-                .map(|(bar, at)| (*at, bar.to_string()))
+                .map(|(bar, at)| (*at, bars.number(*bar).to_string()))
                 .collect::<Vec<_>>();
             ruler("Bars|Beats", plain.0, plain.1, &marks);
         }
@@ -2936,6 +2937,7 @@ fn blank() -> Session {
         bit_depth: Default::default(),
         song: None,
         split_stereo: false,
+        bar_offset: 0,
         container: Default::default(),
         locations: vec![],
         minimum_frames: None,
@@ -3472,6 +3474,7 @@ mod tests {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            bar_offset: 0,
             container: Default::default(),
             version: 1,
             sample_rate: 48000,

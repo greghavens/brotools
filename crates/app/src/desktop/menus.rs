@@ -143,13 +143,13 @@ impl Studio {
                         ("Change Meter…", Some(times::Page::Meter)),
                         ("Insert Time…", Some(times::Page::Insert)),
                         ("Cut Time…", Some(times::Page::Cut)),
+                        ("Move Song Start…", Some(times::Page::Start)),
                     ] {
                         if ui.add_enabled(open, egui::Button::new(name)).clicked() {
                             ui.close();
                             self.open_times(page);
                         }
                     }
-                    later(ui, &["Move Song Start…"]);
                 });
                 later(ui, &["Event Operations"]);
                 later(ui, &["Beat Detective"]);
@@ -158,7 +158,14 @@ impl Studio {
                     ui.close();
                     self.ask_beat();
                 }
-                later(ui, &["Renumber Bars…", "All MIDI Notes Off"]);
+                if ui
+                    .add_enabled(open, egui::Button::new("Renumber Bars…"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.ask_number();
+                }
+                later(ui, &["All MIDI Notes Off"]);
             });
             ui.menu_button("AudioSuite", |ui| {
                 // Its renders are not ready for sessions yet.

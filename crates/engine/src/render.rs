@@ -861,6 +861,7 @@ mod tests {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            bar_offset: 0,
             container: Default::default(),
         };
         // One by itself, the other through its folder.

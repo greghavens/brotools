@@ -343,3 +343,24 @@ fn several_units_share_one_bank_and_fail_alone() {
     }
     assert_eq!(s.events(), [Event::Link { unit: 2, up: false }]);
 }
+
+#[test]
+fn bars_below_zero_are_blank_without_a_minus() {
+    let mut state = tracks(1);
+    let mut s = ready(&state);
+    let mut show = |bar, at| {
+        state.counter = Counter::Bars {
+            bar,
+            beat: 1,
+            tick: 20,
+        };
+        s.show(&state, ms(at));
+        s.output(0)
+    };
+    // From the right: ticks, the beat with its point, then the bar.
+    let zero = [0x11, 0, 2, 0, 0x11, 0x20, 0x10, 0x20, 0x20, 0xf7];
+    assert!(has(&show(0, 1), &zero));
+    let blank = [0x11, 0, 2, 0, 0x11, 0x20, 0x20, 0x20, 0x20, 0xf7];
+    assert!(has(&show(-1, 2), &blank));
+    assert!(!has(&show(-1234, 3), &[0x11]), "still blank");
+}

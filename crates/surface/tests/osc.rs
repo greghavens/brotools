@@ -347,3 +347,19 @@ fn a_program_on_this_computer_is_reached_over_udp() {
     let size = tablet.recv(&mut bytes).unwrap();
     assert_eq!(bytes[..size], float("/strip/1/fader", 0.));
 }
+
+#[test]
+fn bars_below_zero_are_sent_in_full() {
+    let mut now = state(8);
+    let mut s = Surface::new(&built("tablet")).unwrap();
+    s.connect(0, ms(0));
+    s.receive(0, &framed(&packet("/refresh", ",", &[])), ms(1));
+    now.counter = Counter::Bars {
+        bar: -999_999,
+        beat: 1,
+        tick: 20,
+    };
+    s.show(&now, ms(1));
+    let counter = packet("/counter", ",s", &text("-999999|1|020"));
+    assert!(has(&s.output(0), &counter));
+}

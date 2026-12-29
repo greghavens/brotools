@@ -46,6 +46,8 @@ mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
 mod sound;
 pub use sound::Sound;
+mod start;
+pub use start::Along;
 mod stems;
 mod steps;
 mod stereo;
@@ -108,6 +110,9 @@ pub struct Session {
     /// The tempo map, unless it is on MIDI tracks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub song: Option<Box<Song>>,
+    /// How much higher the bars are numbered than they are counted.
+    #[serde(default, skip_serializing_if = "start::is_zero")]
+    pub bar_offset: i64,
     /// New stereo recordings get a mono file for each side.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_stereo: bool,
@@ -317,6 +322,7 @@ impl Session {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            bar_offset: 0,
             container: Default::default(),
         })
     }
@@ -407,6 +413,7 @@ impl Session {
         end: u64,
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
+        self.check_number()?;
         self.timecode.validate()?;
         self.check_strips()?;
         if let std::borrow::Cow::Owned(doc) = self.played()? {

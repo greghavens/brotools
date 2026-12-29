@@ -73,6 +73,7 @@ fn session(rate: u32) -> Session {
         container: Default::default(),
         song: None,
         split_stereo: false,
+        bar_offset: 0,
     }
 }
 /// The key and tick of every note.

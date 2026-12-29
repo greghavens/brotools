@@ -414,6 +414,7 @@ fn a_tempo_map_of_its_own_is_exported() -> Result<()> {
         bit_depth: Default::default(),
         song: None,
         split_stereo: false,
+        bar_offset: 0,
         container: Default::default(),
     };
     let mut keys = brotools_engine::Track::auxiliary("Keys".into());

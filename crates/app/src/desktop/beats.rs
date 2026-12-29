@@ -84,15 +84,26 @@ pub(super) fn parts(text: &str, rest: [u64; 3]) -> Result<[u64; 3]> {
     }
     Ok(parts.try_into().map_err(|_| error)?)
 }
-pub(super) fn place(text: &str) -> Result<Place> {
-    let [bar, beat, tick] = parts(text, [1, 1, 0])?;
+/// A bar, beat and tick, with the bar counted from 1 whatever its number is.
+pub(super) fn spot(text: &str, bars: &Bars) -> Result<[u64; 3]> {
+    let (bar, rest) = text.split_once('|').unwrap_or((text, "1|0"));
+    let number = bar
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| "type bar|beat|tick")?;
+    let bar = bars.numbered(number);
+    let bar = bar.ok_or_else(|| format!("the first bar is number {}", bars.number(1)))?;
+    parts(&format!("{bar}|{rest}"), [1, 1, 0])
+}
+pub(super) fn place(text: &str, bars: &Bars) -> Result<Place> {
+    let [bar, beat, tick] = spot(text, bars)?;
     let (beat, tick) = (u32::try_from(beat)?, u32::try_from(tick)?);
     Ok(Place { bar, beat, tick })
 }
 impl End {
-    fn read(&self) -> Result<Beat> {
+    fn read(&self, bars: &Bars) -> Result<Beat> {
         Ok(Beat {
-            place: place(&self.place)?,
+            place: place(&self.place, bars)?,
             meter: self.meter,
         })
     }
@@ -119,10 +130,12 @@ impl Studio {
         }
     }
     fn identified(&mut self, ask: &Ask) -> Result<()> {
-        let from = ask.ends[0].read()?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let bars = Bars::new(doc, &self.score);
+        let from = ask.ends[0].read(&bars)?;
         let to = match ask.range.is_empty() {
             true => from,
-            false => ask.ends[1].read()?,
+            false => ask.ends[1].read(&bars)?,
         };
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
