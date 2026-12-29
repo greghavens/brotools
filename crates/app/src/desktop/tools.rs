@@ -327,7 +327,7 @@ pub(super) mod tests {
         _dir: tempfile::TempDir,
     }
     impl Window {
-        const WIDTH: f32 = 1_200.;
+        pub const WIDTH: f32 = 1_200.;
         pub fn new() -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let mut files = Vec::new();
