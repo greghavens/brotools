@@ -2,8 +2,8 @@
 use super::super::mixer::Kind;
 use super::index::{Song, tables_with};
 use super::order::{
-    bused, folder, group, held, indexed, instruments, layout_with, names, numbered, odd_layouts,
-    over_both, put, several, tables,
+    INPUTS, MASTER, bused, folder, group, group_of, has_master, held, indexed, instruments,
+    layout_with, names, numbered, odd_layouts, over_both, put, several, tables,
 };
 use super::*;
 
@@ -197,7 +197,7 @@ fn folders_go_with_their_tracks() {
 }
 #[test]
 fn the_instrument_with_the_tempo_stays() {
-    let raw = document(&instruments(2), 0xc5);
+    let raw = document(&instruments(0), 0xc5);
     let song = Song::new(&raw);
     let (mut now, original) = song.open();
     delete(&mut now, &["Bass"]);
@@ -402,7 +402,7 @@ fn unclear_inputs_hold_only_instruments_back() {
     let (mut now, original) = song.open();
     delete(&mut now, &["Bass", "Mono"]);
     let out = original.rewrite(&now).unwrap();
-    assert_eq!(out.missing, ["Bass: removed track"]);
+    assert_eq!(out.missing, ["Bass: removed track", INPUTS]);
     assert_eq!(check::order::shortened(&raw, &out.bytes), ["Mono"]);
 }
 #[test]
@@ -504,17 +504,29 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
             names.len(),
             lost.len()
         );
-        let mut kinds = std::collections::BTreeMap::new();
+        let mut count = std::collections::BTreeMap::new();
         for line in &lost {
             let kind = line.rsplit_once(": ").map_or(line.as_str(), |l| l.1);
-            *kinds.entry(kind).or_insert(0) += 1;
+            *count.entry(kind).or_insert(0) += 1;
         }
-        println!("  lost: {kinds:?}");
-        assert!(names.is_empty() || !gone.is_empty());
+        println!("  lost: {count:?}");
+        // The reasons are given if they apply, and only then.
+        let master = has_master(raw);
+        let linked = check::order::tracks(raw).inputs.0 > 0;
+        let notes = linked && instruments_in(raw, &names);
+        assert_eq!(
+            lost.iter().any(|l| l == MASTER),
+            master && !named.is_empty()
+        );
+        assert_eq!(lost.iter().any(|l| l == INPUTS), !master && notes);
+        assert!(!master || (gone.is_empty() && bytes == raw));
         for line in &lost {
             let known = [": removed track", ": output and sends"];
             let known = known.iter().any(|k| line.ends_with(k));
-            assert!(known || line == "Track order", "{line}");
+            assert!(
+                known || ["Track order", MASTER, INPUTS].contains(&line.as_str()),
+                "{line}"
+            );
         }
         let out = tempfile::tempdir().unwrap();
         let again = out.path().join("Again.ptx");
@@ -523,6 +535,13 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
         convert(&again, audio, &folder).unwrap();
         check::matches(&bytes, &folder, audio);
     }
+}
+/// Whether any of these strips is an instrument.
+fn instruments_in(raw: &[u8], names: &[(String, Vec<String>)]) -> bool {
+    let doc = Document::decode(raw).unwrap();
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
+    let mut notes = strips.iter().filter(|s| s.kind == Kind::Instrument);
+    notes.any(|s| names.iter().any(|n| n.0 == s.name))
 }
 /// The session without some strips, and their names with those of their tracks.
 type Thinned = (Session, Vec<(String, Vec<String>)>);
@@ -627,4 +646,91 @@ fn a_track_with_several_playlists_stays() {
     let out = original.rewrite(&now).unwrap();
     assert_eq!(out.missing, ["Mono: removed track"]);
     assert!(out.bytes == raw);
+}
+/// Hall, Mono, Wide, Room, Keys and Master Fader, with Room in charge of two.
+fn with_master() -> Vec<u8> {
+    with_groups(&[], &[group_of("VCA", &[1, 4], 3)])
+}
+#[test]
+fn tracks_stay_beside_a_vca_master() {
+    let raw = with_master();
+    // The track above the master, its first and last member, itself, and one below.
+    for gone in ["Hall", "Mono", "Room", "Wide"] {
+        let song = Song::new(&raw);
+        let (mut now, original) = song.open();
+        delete(&mut now, &[gone]);
+        let out = original.rewrite(&now).unwrap();
+        let first = format!("{gone}: removed track");
+        assert_eq!(out.missing.first(), Some(&first));
+        assert_eq!(out.missing.last().unwrap(), MASTER);
+        assert!(out.bytes == raw, "{gone}");
+    }
+}
+#[test]
+fn no_track_moves_beside_a_vca_master() {
+    let raw = with_master();
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    let hall = now.tracks.remove(0);
+    now.tracks.insert(1, hall);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Track order", MASTER]);
+    assert!(out.bytes == raw);
+}
+#[test]
+fn a_vca_master_holds_no_other_edit_back() {
+    let raw = with_master();
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    let wide = now.tracks.iter_mut().find(|t| t.name == "Wide").unwrap();
+    wide.gain = 0.5;
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    assert!(out.bytes != raw);
+}
+#[test]
+fn a_vca_master_without_a_group_keeps_the_tracks() {
+    let mut blocks = tables(&[]);
+    let strips = find(&mut blocks, 0x2624);
+    let kind = 0x261du16.to_le_bytes();
+    let at = (7..strips.len()).find(|&n| strips[n - 7] == 0x5a && strips[n..n + 2] == kind);
+    let at = at.unwrap();
+    strips[at..at + 2].copy_from_slice(&0x261fu16.to_le_bytes());
+    let raw = document(&blocks, 0xc5);
+    assert!(has_master(&raw));
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Mono"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Mono: removed track", MASTER]);
+    assert!(out.bytes == raw);
+}
+#[test]
+fn inputs_are_no_reason_for_other_tracks() {
+    // Mono is all of a group, which keeps it.
+    let mut blocks = instruments(2);
+    let one = [&1u32.to_le_bytes()[..], &group("One", &[1])].concat();
+    blocks.push(block(0x202b, 1, &[&one[..], &one, &[0, 0]].concat()));
+    let raw = document(&blocks, 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Mono"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Mono: removed track"]);
+    assert!(out.bytes == raw);
+}
+#[test]
+fn two_lists_of_inputs_stop_no_other_edit() {
+    let mut blocks = instruments(2);
+    let again = find(&mut blocks, 0x2004).clone();
+    blocks.push(again);
+    let raw = document(&blocks, 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    let wide = now.tracks.iter_mut().find(|t| t.name == "Wide").unwrap();
+    wide.gain = 0.5;
+    delete(&mut now, &["Bass"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Bass: removed track"]);
+    assert!(out.bytes != raw);
 }
