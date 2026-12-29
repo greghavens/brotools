@@ -283,7 +283,8 @@ impl Stage {
     }
     /// Changes over to what is new.
     fn start(&mut self) {
-        if let Some(new) = self.coming.take() {
+        if let Some(mut new) = self.coming.take() {
+            new.catch_up();
             if let Some(old) = self.leaving.take() {
                 old.ctrl.done.store(true, Relaxed);
                 self.programs.give_back(old);
@@ -495,6 +496,19 @@ impl Out {
     /// Starts with the next block, while whatever played until then fades. A
     /// clock ties it to a take.
     pub fn play(&mut self, player: Player, clock: Option<Arc<Clock>>) -> Result<Playback> {
+        self.take_on(player, clock, None)
+    }
+    /// The same, from exactly where the last one is by then. That one must not
+    /// be told to retire, which happens here once the new one plays.
+    pub fn follow(&mut self, player: Player, last: &Playback) -> Result<Playback> {
+        self.take_on(player, None, Some(last.ctrl.clone()))
+    }
+    fn take_on(
+        &mut self,
+        player: Player,
+        clock: Option<Arc<Clock>>,
+        follows: Option<Arc<Control>>,
+    ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
         }
@@ -506,6 +520,7 @@ impl Out {
             clock: clock.clone(),
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
+        program.follows = follows;
         program.player.lead();
         self.programs.send(Box::new(program))?;
         Ok(playback)
