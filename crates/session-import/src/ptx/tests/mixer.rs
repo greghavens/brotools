@@ -225,7 +225,7 @@ fn plugin(name: &str, codes: &[u8; 12]) -> Vec<u8> {
 }
 fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
     let mut names = vec![0; 16];
-    names.extend((strips.len() as u32).to_le_bytes());
+    let mut listed = (strips.len() as u32).to_le_bytes().to_vec();
     let mut rows = Vec::new();
     for (n, s) in (1..).zip(strips) {
         let mut row = vec![0, 0];
@@ -233,9 +233,11 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
         row.extend([0; 6]);
         row.extend(TAG);
         row.extend(id(n));
-        names.extend(block(0x251a, 1, &row));
+        listed.extend(block(0x251a, 1, &row));
         rows.push(s.bytes(n));
     }
+    // All tracks are in there twice.
+    names.extend([&listed[..], &listed].concat());
     vec![
         list(
             0x2603,
