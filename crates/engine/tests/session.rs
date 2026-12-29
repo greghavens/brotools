@@ -2295,3 +2295,281 @@ fn passes_are_added_in_one_step_or_not_at_all() -> Result<()> {
     assert_eq!(doc, pair);
     Ok(())
 }
+
+#[test]
+fn a_stamped_recording_keeps_its_audio_and_tells_its_time() -> Result<()> {
+    use brotools_engine::{HEAD, WavBatch, WavTake, stamp};
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("take.wav");
+    let paths = std::slice::from_ref(&wav);
+    let audio = (0..100).map(|n| n as f32 / 100.).collect::<Vec<_>>();
+    let holds = |frames: usize| {
+        let stems = Session::stems(&dir.path().join("mix.json"), paths).unwrap();
+        assert_eq!(stems.tracks[0].clips[0].frames, frames as u64);
+        let read = hound::WavReader::open(&wav).unwrap();
+        assert_eq!((read.spec().channels, read.spec().sample_rate), (1, 48000));
+        let read = read.into_samples::<f32>().map(|x| x.unwrap());
+        assert!(read.eq(audio[..frames].iter().copied()));
+    };
+    let open = || fs::File::options().read(true).write(true).open(&wav);
+    let time = || WavBatch::inspect(paths).files[0].spot_frame;
+    let mut writer = WavTake::new(fs::File::create(&wav)?, 1, 48000)?;
+    for x in &audio[..60] {
+        writer.write_sample(*x)?;
+    }
+    writer.flush()?;
+    holds(60);
+    for x in &audio[60..] {
+        writer.write_sample(*x)?;
+    }
+    writer.finalize()?;
+    holds(100);
+    let plain = fs::read(&wav)?;
+    assert_eq!((plain.len(), time()), (HEAD as usize + 400, None));
+    stamp(&open()?, 4_147_199_999)?;
+    let bytes = fs::read(&wav)?;
+    assert_eq!(time(), Some(4_147_199_999));
+    holds(100);
+    // Not one size changed.
+    assert_eq!(bytes.len(), plain.len());
+    assert!(bytes[..12] == plain[..12] && bytes[16..20] == plain[16..20]);
+    assert_eq!(bytes[622..], plain[622..]);
+    // It is written once.
+    assert!(stamp(&open()?, 5).is_err());
+    assert_eq!(fs::read(&wav)?, bytes);
+    // Wherever writing stops, body first and then its name, the audio is safe
+    // and no wrong time shows.
+    for end in (20..=622).chain(13..16) {
+        let mut torn = plain.clone();
+        if end < 20 {
+            torn[20..622].copy_from_slice(&bytes[20..622]);
+            torn[12..end].copy_from_slice(&bytes[12..end]);
+        } else {
+            torn[20..end].copy_from_slice(&bytes[20..end]);
+        }
+        fs::write(&wav, &torn)?;
+        assert_eq!(time(), None);
+        holds(100);
+    }
+    Ok(())
+}
+
+/// A disk on which one access fails, or that and all later ones.
+struct Faulty {
+    disk: std::rc::Rc<std::cell::RefCell<std::io::Cursor<Vec<u8>>>>,
+    left: usize,
+    lasting: bool,
+}
+impl Faulty {
+    fn fails(&mut self) -> bool {
+        let now = self.left == 0;
+        self.left = match self.left {
+            0 if self.lasting => 0,
+            n => n.wrapping_sub(1),
+        };
+        now
+    }
+}
+impl std::io::Write for Faulty {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.fails() {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        // Audio goes in uneven parts.
+        let part = if data.len() > 1000 {
+            data.len().min(30_001)
+        } else {
+            data.len()
+        };
+        self.disk.borrow_mut().write(&data[..part])
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl std::io::Seek for Faulty {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        if self.fails() {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        self.disk.borrow_mut().seek(to)
+    }
+}
+#[test]
+fn a_failed_writer_leaves_every_frame_it_wrote() -> Result<()> {
+    use brotools_engine::{HEAD, WavTake};
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("take.wav");
+    let audio = (0..60_000).map(|n| n as f32).collect::<Vec<_>>();
+    let mut failures = 0;
+    for (lasting, fail) in [false, true]
+        .into_iter()
+        .flat_map(|l| (1..60).map(move |n| (l, n)))
+    {
+        let disk = std::rc::Rc::<std::cell::RefCell<std::io::Cursor<Vec<u8>>>>::default();
+        let out = Faulty {
+            disk: disk.clone(),
+            left: fail,
+            lasting,
+        };
+        let mut take = WavTake::new(out, 2, 48000)?;
+        let mut safe = 0;
+        let mut run = || -> Result<()> {
+            for (n, x) in audio.iter().enumerate() {
+                take.write_sample(*x)?;
+                if (n + 1) % 14_000 == 0 {
+                    take.flush()?;
+                    safe = n + 1;
+                }
+            }
+            take.finalize()?;
+            safe = audio.len();
+            Ok(())
+        };
+        let failed = run().is_err();
+        failures += usize::from(failed);
+        let mended = failed && take.mend().is_ok();
+        assert_eq!(mended, failed && !lasting, "access {fail}");
+        let bytes = disk.borrow().get_ref().clone();
+        let whole = (bytes.len() - HEAD as usize) / 8 * 2;
+        fs::write(&wav, &bytes)?;
+        let read = hound::WavReader::open(&wav)?.into_samples::<f32>();
+        let read = read.map(|x| x.unwrap()).take(whole).collect::<Vec<_>>();
+        assert!(
+            read.len() >= safe && read == audio[..read.len()],
+            "access {fail}"
+        );
+        if mended {
+            assert_eq!(read.len(), whole);
+        }
+        assert!(Session::stems(&dir.path().join("mix.json"), std::slice::from_ref(&wav)).is_ok());
+    }
+    assert!(failures > 40);
+    Ok(())
+}
+#[test]
+fn a_header_counts_whole_frames_only() -> Result<()> {
+    let mut disk = std::io::Cursor::new(vec![]);
+    let mut take = brotools_engine::WavTake::new(&mut disk, 2, 48000)?;
+    take.write_sample(0.5)?;
+    assert!(take.flush().is_err());
+    take.write_sample(0.25)?;
+    take.finalize()?;
+    drop(take);
+    let bytes = disk.into_inner();
+    let head = brotools_engine::HEAD as usize;
+    assert_eq!((bytes.len(), bytes[head - 4]), (head + 8, 8));
+    Ok(())
+}
+
+#[test]
+fn a_size_cut_off_at_any_byte_leaves_a_file_that_opens() -> Result<()> {
+    use brotools_engine::{HEAD, WavTake};
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("take.wav");
+    let paths = std::slice::from_ref(&wav);
+    let head = HEAD as usize;
+    // Sizes that differ in one byte, in several, and with a carry.
+    for (old, new) in [
+        (10, 20),
+        (60, 70),
+        (8000, 8300),
+        (48_000, 96_000),
+        (16_300, 16_500),
+    ] {
+        let take = |frames: u32| -> Result<Vec<u8>> {
+            let mut disk = std::io::Cursor::new(vec![]);
+            let mut take = WavTake::new(&mut disk, 2, 48000)?;
+            for n in 0..frames * 2 {
+                take.write_sample(n as f32)?;
+            }
+            take.finalize()?;
+            drop(take);
+            Ok(disk.into_inner())
+        };
+        let (before, after) = (take(old)?, take(new)?);
+        for cut in 0..=8 {
+            let mut torn = after.clone();
+            let (file, audio) = (cut.min(4), cut.max(4) - 4);
+            torn[4 + file..8].copy_from_slice(&before[4 + file..8]);
+            torn[head - 4 + audio..head].copy_from_slice(&before[head - 4 + audio..head]);
+            fs::write(&wav, &torn)?;
+            let doc = Session::stems(&dir.path().join("mix.json"), paths)?;
+            let frames = doc.tracks[0].clips[0].frames;
+            // Failing amid the size of the audio, it may show less of it.
+            match cut {
+                0..=4 => assert_eq!(frames, u64::from(old), "{new} {cut}"),
+                8 => assert_eq!(frames, u64::from(new), "{old}"),
+                _ => assert!(frames <= u64::from(new), "{old} {new} {cut}"),
+            }
+        }
+        // Audio that is not there is still refused.
+        fs::write(&wav, &after[..after.len() - 4])?;
+        assert!(Session::stems(&dir.path().join("mix.json"), paths).is_err());
+        let mut short = before.clone();
+        short[head - 4..head].copy_from_slice(&after[head - 4..head]);
+        fs::write(&wav, &short)?;
+        assert!(Session::stems(&dir.path().join("mix.json"), paths).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_audio_never_reaches_past_the_file_size() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("import.wav");
+    let opens = || Session::stems(&dir.path().join("mix.json"), std::slice::from_ref(&wav)).is_ok();
+    let format = |bits: u16, tag: u16| hound::WavSpec {
+        channels: 1,
+        sample_rate: 48000,
+        bits_per_sample: bits,
+        sample_format: if tag == 3 {
+            hound::SampleFormat::Float
+        } else {
+            hound::SampleFormat::Int
+        },
+    };
+    for (bits, tag) in [(16, 1), (32, 3)] {
+        let mut writer = hound::WavWriter::create(&wav, format(bits, tag))?;
+        if tag == 3 {
+            writer.write_sample(0.5f32)?;
+        } else {
+            writer.write_sample(5i16)?;
+        }
+        writer.finalize()?;
+        assert!(opens());
+        // Metadata after the end of the file, and an audio size that takes it in.
+        let mut bytes = fs::read(&wav)?;
+        let size = bytes.windows(4).position(|w| w == b"data").unwrap() + 4;
+        bytes[size] += 12;
+        bytes.extend(b"JUNK\x04\0\0\0abcd");
+        fs::write(&wav, &bytes)?;
+        assert!(!opens(), "{bits} bits");
+    }
+    // Nor for one of ours with half a frame.
+    let mut take = brotools_engine::WavTake::new(fs::File::create(&wav)?, 2, 48000)?;
+    for _ in 0..8 {
+        take.write_sample(0.5)?;
+    }
+    take.finalize()?;
+    let whole = fs::read(&wav)?;
+    for (audio, fine) in [(32, true), (28, false)] {
+        let mut bytes = whole.clone();
+        let head = brotools_engine::HEAD as usize;
+        bytes[head - 4] = audio;
+        // The size of the file ends ahead of the audio.
+        bytes[4..8].copy_from_slice(&(head as u32 - 8).to_le_bytes());
+        fs::write(&wav, &bytes)?;
+        assert_eq!(opens(), fine, "{audio}");
+        // Another program may write a header just like it. Anything in the
+        // room tells that this is no recording cut off.
+        for (tag, at) in [(b"bext", 20), (b"bext", 621), (b"JUNK", 20), (b"JUNK", 358)] {
+            let mut other = bytes.clone();
+            other[12..16].copy_from_slice(tag);
+            other[at] = b'x';
+            fs::write(&wav, &other)?;
+            assert!(!opens(), "{at}");
+        }
+    }
+    Ok(())
+}

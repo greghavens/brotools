@@ -3,6 +3,7 @@
 //! The callback owns no file handles or blocking primitives.
 use super::*;
 use brotools_engine::Reserved;
+use brotools_engine::WavTake;
 use cpal::Sample;
 use listen::Ear;
 use overdub::Clock;
@@ -10,7 +11,7 @@ use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use stage::Line;
 use std::{
-    io::{BufWriter, Seek, Write},
+    io::{Seek, Write},
     sync::{
         OnceLock,
         atomic::{
@@ -334,7 +335,9 @@ struct File {
     channels: u16,
 }
 /// Where each take ended up, or why it did not.
-type Written = Vec<std::result::Result<PathBuf, String>>;
+type Written = Vec<std::result::Result<Kept, String>>;
+/// A recording, and the open file itself, since another one may get its name.
+type Kept = (PathBuf, Option<std::fs::File>);
 
 /// Move everything queued to disk until told to stop, then publish each file.
 fn write(
@@ -357,7 +360,7 @@ fn write(
         if shared.cancelled.load(Acquire) {
             let gone = file.temp.close();
             return gone
-                .map(|()| retained.clone())
+                .map(|()| (retained.clone(), None))
                 .map_err(|e| format!("could not delete {}: {e}", retained.display()));
         }
         if let Some(e) = fault {
@@ -368,20 +371,20 @@ fn write(
         }
         // The caller was already told where these are.
         if shared.stalled.load(Acquire) {
-            return Ok(retained);
+            return Ok((retained, None));
         }
         if frames == 0 {
             let _ = file.temp.close();
             return Err("capture stopped before receiving any audio".into());
         }
-        Ok(settle(file.temp, &file.path, shared.reserved()).unwrap_or(retained))
+        Ok(settle(file.temp, &file.path, shared.reserved()))
     };
     let written = files.into_iter().zip(faults).map(publish).collect();
     (frames, written)
 }
 
 /// Give the file its name, or a free one beside it.
-fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Option<PathBuf> {
+fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Kept {
     let folder = path.parent().and_then(|p| p.canonicalize().ok());
     let barred = |target: &Path| {
         let whole = folder.as_ref().zip(target.file_name());
@@ -398,7 +401,7 @@ fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -
             continue;
         }
         match temp.persist_noclobber(&target) {
-            Ok(_) => return Some(target),
+            Ok(file) => return (target, Some(file)),
             Err(e) => {
                 temp = e.file;
                 if !target.exists() {
@@ -407,8 +410,11 @@ fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -
             }
         }
     }
-    let _ = temp.keep();
-    None
+    let retained = temp.path().to_owned();
+    match temp.keep() {
+        Ok((file, path)) => (path, Some(file)),
+        Err(_) => (retained, None),
+    }
 }
 
 fn fill(
@@ -429,13 +435,7 @@ fn fill(
         .iter_mut()
         .zip(&mut faults)
         .map(|(file, fault)| {
-            let spec = hound::WavSpec {
-                channels: file.channels,
-                sample_rate: rate,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            };
-            let writer = hound::WavWriter::new(BufWriter::new(file.temp.as_file_mut()), spec);
+            let writer = WavTake::new(file.temp.as_file_mut(), file.channels, rate);
             writer.map_err(|e| *fault = Some(e.to_string())).ok()
         })
         .collect::<Vec<_>>();
@@ -469,10 +469,8 @@ fn fill(
             }
             let (first, second) = chunk.as_slices();
             for (x, i) in first.iter().chain(second).zip(owner.iter().cycle()) {
-                if let Some(Err(e)) = writers[*i].as_mut().map(|w| w.write_sample(*x)) {
+                if !attempt(&mut writers[*i], &mut faults[*i], |w| w.write_sample(*x)) {
                     // The other tracks keep what is already queued.
-                    faults[*i] = Some(e.to_string());
-                    writers[*i] = None;
                     shared.failed.store(true, Release);
                 }
             }
@@ -493,10 +491,8 @@ fn fill(
     if frames != shared.frames.load(Acquire) {
         shared.failed.store(true, Release);
     }
-    for (writer, fault) in writers.into_iter().zip(&mut faults) {
-        if let Some(Err(e)) = writer.map(hound::WavWriter::finalize) {
-            fault.get_or_insert(e.to_string());
-        }
+    for (writer, fault) in writers.iter_mut().zip(&mut faults) {
+        attempt(writer, fault, WavTake::finalize);
     }
     for (file, fault) in files.iter().zip(&mut faults) {
         if let Err(e) = file.temp.as_file().sync_all() {
@@ -505,15 +501,27 @@ fn fill(
     }
     (frames, faults)
 }
-fn flush<W: Write + Seek>(
-    writers: &mut [Option<hound::WavWriter<W>>],
-    faults: &mut [Option<String>],
-) {
+fn flush<W: Write + Seek>(writers: &mut [Option<WavTake<W>>], faults: &mut [Option<String>]) {
     for (writer, fault) in writers.iter_mut().zip(faults) {
-        if let Some(Err(e)) = writer.as_mut().map(hound::WavWriter::flush) {
-            fault.get_or_insert(e.to_string());
-        }
+        attempt(writer, fault, WavTake::flush);
     }
+}
+/// A writer that fails is done. Anything more could land in the wrong place,
+/// so its file only gets a header for the audio it holds. False if it failed.
+fn attempt<W: Write + Seek>(
+    writer: &mut Option<WavTake<W>>,
+    fault: &mut Option<String>,
+    act: impl FnOnce(&mut WavTake<W>) -> Result<()>,
+) -> bool {
+    let Some(Err(e)) = writer.as_mut().map(act) else {
+        return true;
+    };
+    fault.get_or_insert(e.to_string());
+    if let Some(Err(e)) = writer.take().map(WavTake::mend) {
+        let told = fault.get_or_insert_default();
+        told.push_str(&format!(", and its header was not updated: {e}"));
+    }
+    false
 }
 
 /// Part of a recording and where it belongs on the timeline.
@@ -956,9 +964,9 @@ impl Multitrack {
         if clock.is_some_and(|c| c.lead().is_none()) {
             add(&mut notices, "latency not measured");
         }
-        let warp = clock.and_then(|c| c.warp());
+        let fit = clock.and_then(|c| c.warp());
         // Under half a millisecond may be nothing but timing noise.
-        let warp = warp.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
+        let warp = fit.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
         let mut fixed = None;
         // A gap cannot be stretched away, unless it follows the take.
         let whole = |w: &retime::Warp| {
@@ -973,9 +981,12 @@ impl Multitrack {
         if clock.is_some_and(|c| c.unmeasured()) {
             add(&mut notices, "clock drift not measured");
         }
+        let timed = clock.is_none_or(|c| c.unbroken());
+        // Clocks that disagree this much tell no time.
+        let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
         for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
-            let take = result.and_then(|raw| {
+            let take = result.and_then(|(raw, raw_file)| {
                 let mut take = TrackTake {
                     track: *track,
                     path: raw,
@@ -989,14 +1000,18 @@ impl Multitrack {
                     partial: self.failed(),
                     notices: notices.clone(),
                 };
+                // Once measured, drift tells better when capture began.
+                let begun = fit.map_or(take.lead, |w| w.begun());
+                let mut times = vec![(raw_file, begun)];
                 let mut total = frames;
                 if let Some(warp) = warp {
                     // Two devices always drift a little. Once corrected, that
                     // is no news.
-                    if let Some((path, length)) = fixed {
+                    if let Some(((path, file), length)) = fixed {
                         take.original = Some(std::mem::replace(&mut take.path, path));
                         (take.lead, total) = (warp.lead, length);
                         take.warp = Some(warp);
+                        times.push((file, take.lead));
                     } else if warp.plausible() {
                         let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
                         let note = format!("{slip:.1} ms of clock drift not corrected");
@@ -1024,6 +1039,15 @@ impl Multitrack {
                         "recording ended before playback was heard. Audio kept at {kept}"
                     ));
                 }
+                for (file, lead) in times.iter().filter(|_| timed) {
+                    let Some(first) = first_frame(take.start, *lead, self.rate) else {
+                        continue;
+                    };
+                    let file = file.as_ref().ok_or_else(|| "no access".into());
+                    if let Err(e) = file.and_then(|f| brotools_engine::stamp(f, first)) {
+                        add(&mut take.notices, &format!("capture time not written: {e}"));
+                    }
+                }
                 Ok(take)
             });
             match take {
@@ -1033,6 +1057,12 @@ impl Multitrack {
         }
         done
     }
+}
+/// Timeline frame of a file's first sample, `lead` frames ahead of the start.
+/// No file can tell of one before the timeline or past its first day.
+fn first_frame(start: u64, lead: i64, rate: u32) -> Option<u64> {
+    let first = u64::try_from(i128::from(start) - i128::from(lead)).ok()?;
+    (first < brotools_engine::day(rate)).then_some(first)
 }
 fn add(notices: &mut String, note: &str) {
     if !notices.is_empty() {
@@ -1045,7 +1075,7 @@ fn correct(
     written: &Written,
     warp: retime::Warp,
     reserved: &Reserved,
-) -> Option<Vec<Option<(PathBuf, u64)>>> {
+) -> Option<Vec<Option<(Kept, u64)>>> {
     let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
         let folder = raw.parent().ok_or("no take directory")?;
         let temp = tempfile::Builder::new()
@@ -1055,7 +1085,8 @@ fn correct(
         let length = retime::retime(raw, temp.as_file(), warp)?;
         Ok((temp, length))
     };
-    let raws = written.iter().flatten().collect::<Vec<_>>();
+    let raws = written.iter().flatten().map(|(raw, _)| raw);
+    let raws = raws.collect::<Vec<_>>();
     let mut copies = Vec::with_capacity(raws.len());
     let workers = thread::available_parallelism().map_or(1, |n| n.get());
     for group in raws.chunks(workers) {
@@ -1071,13 +1102,12 @@ fn correct(
         let (temp, length) = copies.next()?;
         let stem = raw.file_stem().unwrap_or_default().to_string_lossy();
         let target = raw.with_file_name(format!("{stem} in time.wav"));
-        let retained = temp.path().to_owned();
-        Some((settle(temp, &target, reserved).unwrap_or(retained), length))
+        Some((settle(temp, &target, reserved), length))
     };
     Some(
         written
             .iter()
-            .map(|raw| raw.as_ref().ok().and_then(&mut name))
+            .map(|raw| raw.as_ref().ok().and_then(|(raw, _)| name(raw)))
             .collect(),
     )
 }
