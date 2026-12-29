@@ -77,7 +77,8 @@ impl Phrase {
     }
     /// How many ticks each event moves back in a range that audio takes up, which
     /// can lie between ticks, because it would start past the end by that alone.
-    fn early(&self, score: &Score, range: &Range<u64>) -> Result<Vec<u64>> {
+    /// None for what the tempo puts there.
+    fn early(&self, score: &Score, range: &Range<u64>) -> Result<Vec<Option<u64>>> {
         let (at, end) = (
             first_tick(score, range.start)?,
             first_tick(score, range.end)?,
@@ -91,32 +92,32 @@ impl Phrase {
             let spot = x.1.map_or(*spot, |n| *starts[n].get_or_insert(*spot));
             let tick = at.checked_add(self.begins(x)).ok_or(FAR)?;
             if tick < end || tick <= last {
-                return Ok(0);
+                return Ok(Some(0));
             }
             let place = score.frame_at_tick(tick)?;
             let near = tick == last + 1 || place <= edge + 1;
             // Both places in time are rounded to a frame.
             let same = place - range.start <= spot + late + 2;
             let inside = place - late < range.end;
-            Ok(if same || near && inside {
-                tick - last
-            } else {
-                0
-            })
+            Ok((same || near && inside).then_some(tick - last))
         });
         all.collect()
     }
     /// How far all of these move back together, so that what starts at once on
-    /// several tracks still does. None if there is no room ahead.
-    fn together(all: &[&Self], score: &Score, range: &Range<u64>) -> Result<Option<u64>> {
-        let mut most = 0;
+    /// several tracks still does, or none if there is no room ahead. Then the
+    /// first start that stays past the end, which no later one may overtake.
+    fn together(all: &[&Self], score: &Score, range: &Range<u64>) -> Result<(Option<u64>, u64)> {
+        let mut starts = Vec::new();
         for new in all {
-            most = most.max(new.early(score, range)?.into_iter().max().unwrap_or(0));
+            let begins = new.events.iter().map(|x| new.begins(x));
+            starts.extend(begins.zip(new.early(score, range)?));
         }
-        let mut begins = all
-            .iter()
-            .flat_map(|p| p.events.iter().map(|x| p.begins(x)));
-        Ok(begins.all(|b| b >= most).then_some(most))
+        let stays = starts.iter().filter(|s| s.1.is_none()).map(|s| s.0);
+        let stays = stays.min().unwrap_or(u64::MAX);
+        let moves = starts.iter().filter(|s| s.0 < stays).filter_map(|s| s.1);
+        let most = moves.max().unwrap_or(0);
+        let room = starts.iter().all(|s| s.0 >= most);
+        Ok((room.then_some(most), stays))
     }
     /// Where the events go in a range that audio takes up. What starts past its
     /// end only because that lies between ticks moves back by a tick, with all
@@ -126,13 +127,16 @@ impl Phrase {
         &self,
         score: &Score,
         range: &Range<u64>,
-        together: Option<u64>,
+        (together, stays): (Option<u64>, u64),
     ) -> Result<Vec<Place>> {
         let at = first_tick(score, range.start)?;
-        let moves = self.early(score, range)?.into_iter();
-        Ok(moves
-            .map(|own| Some((at, together.unwrap_or(own))))
-            .collect())
+        let moves = self.early(score, range)?.into_iter().zip(&self.events);
+        let back = moves.map(|(own, x)| match own {
+            _ if together.is_some() => together.unwrap_or(0),
+            Some(own) if self.begins(x) < stays => own,
+            _ => 0,
+        });
+        Ok(back.map(|back| Some((at, back))).collect())
     }
     /// How often this goes into a length, unless that makes too much.
     fn copies(&self, length: u64, own: u64) -> Result<u64> {
