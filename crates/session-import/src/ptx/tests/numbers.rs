@@ -54,7 +54,7 @@ pub(super) fn comes_right(audio: &Path, raw: &[u8], good: &[u8]) {
         .session;
     now.bind_media(&project).unwrap();
     for (repair, bytes, strips) in [
-        (false, &bad[..], Strips::Repairable),
+        (false, &bad[..], Strips::Repairable { tracks: true }),
         (true, good, Strips::Repaired),
     ] {
         let earlier = super::super::Earlier {
@@ -99,7 +99,7 @@ fn only_a_chosen_repair_puts_old_numbers_right() {
         assert!(bad != good);
         // An order that differs in a consistent way stays without the answer.
         let (bytes, lost, named) = kept(&bad);
-        assert_eq!((lost, named), (vec![], Strips::Repairable));
+        assert_eq!((lost, named), (vec![], Strips::Repairable { tracks: true }));
         assert!(bytes == bad);
         let (bytes, lost, named) = mended(&bad);
         assert_eq!((lost, named), (vec![], Strips::Repaired));
@@ -238,12 +238,28 @@ fn other_edits_leave_old_numbers_alone() {
         let mono = now.tracks.iter_mut().find(|t| t.origin.is_some());
         mono.unwrap().name = name.into();
         let out = original.rewrite(&now).unwrap();
-        assert_eq!((out.missing.len(), out.strips), (0, Strips::Repairable));
+        assert_eq!(
+            (out.missing.len(), out.strips),
+            (0, Strips::Repairable { tracks: true })
+        );
         let right = original.rewrite_repaired(&now).unwrap().bytes;
         assert!(out.bytes != bad && right != out.bytes);
         assert_eq!(numbers(&out.bytes, &right), before);
         original.replace(out).unwrap();
     }
+}
+#[test]
+fn an_old_number_of_a_playlist_alone_is_told_apart() {
+    // The last track was an audio track, and went.
+    let raw = document(&several(&[("Mono", 3)]), 0xc5);
+    let (bytes, lost, strips) = kept(&raw);
+    assert_eq!(
+        (lost, strips),
+        (vec![], Strips::Repairable { tracks: false })
+    );
+    assert!(bytes == raw);
+    let right = document(&several(&[("Mono", 2)]), 0xc5);
+    assert!(mended(&raw).0 == right);
 }
 /// A session whose tracks moved without their numbers.
 fn old_numbers() -> Vec<u8> {
@@ -261,6 +277,7 @@ fn the_samples_of_the_app_are_these_sessions() {
     for (name, raw) in [
         ("old-numbers.dat", old_numbers()),
         ("lost-numbers.dat", document(&nobody(9), 0xc5)),
+        ("old-playlist.dat", document(&several(&[("Mono", 3)]), 0xc5)),
     ] {
         let path = folder.join(name);
         if std::env::var_os("BROTOOLS_WRITE_SAMPLES").is_some() {
