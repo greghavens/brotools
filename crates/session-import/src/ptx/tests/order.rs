@@ -34,6 +34,21 @@ fn each(kind: u16, count: usize, seed: u8) -> Vec<u8> {
     let row = |n: usize| block(kind, 1, &vec![seed + n as u8; 4 + n]);
     (0..count).map(row).collect::<Vec<_>>().concat()
 }
+/// Rows of a window layout, which start with a number for each track.
+fn windows(numbers: &[u8]) -> Vec<u8> {
+    let row = |n: &u8| {
+        block(
+            0x2589,
+            1,
+            &[&[*n, 0][..], &vec![60 + n; 2 + usize::from(*n)]].concat(),
+        )
+    };
+    let rows = numbers.iter().map(row).collect::<Vec<_>>().concat();
+    [&(numbers.len() as u32).to_le_bytes()[..], &rows].concat()
+}
+pub(super) fn layout_with(numbers: &[u8]) -> Vec<u8> {
+    layout(&windows(numbers))
+}
 fn layout(rows: &[u8]) -> Vec<u8> {
     let list = block(0x258b, 1, &block(0x258a, 1, rows));
     block(0x2587, 1, &block(0x2551, 1, &list))
@@ -46,8 +61,7 @@ pub(super) fn tables(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("Two", &[1, 4])];
     let half = [&2u32.to_le_bytes()[..], &groups.concat()].concat();
     blocks.push(block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat()));
-    let rows = [&6u32.to_le_bytes()[..], &each(0x2589, count, 60)].concat();
-    blocks.push(layout(&rows));
+    blocks.push(layout_with(&[3, 0, 5, 1, 4, 2]));
     let list = [&(folders.len() as u32).to_le_bytes()[..], &folders.concat()].concat();
     blocks.push(block(0x210c, 1, &list));
     let markers = blocks.iter_mut().find(|b| b[7..9] == [0x30, 0x20]).unwrap();
@@ -210,8 +224,7 @@ pub(super) fn odd_layouts() -> [Edit; 11] {
             *b = block(0x2107, 1, &[0; 12]);
         }),
         ("fewer in a layout", 0x2587, |b| {
-            let rows = [&5u32.to_le_bytes()[..], &each(0x2589, 5, 60)].concat();
-            *b = layout(&rows);
+            *b = layout_with(&[3, 0, 1, 4, 2]);
         }),
         ("fewer in a marker", 0x2030, fewer_in_a_marker),
         ("group without a track", 0x202b, |b| {
