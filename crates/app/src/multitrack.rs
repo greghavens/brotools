@@ -108,6 +108,8 @@ enum Cause {
 }
 /// Beside the cause: the output had failed by then.
 const GONE: u32 = 1 << 8;
+/// The input had, with more of the take to come.
+const DRY: u32 = 1 << 9;
 const OUTPUT: &str = "the playback device failed";
 const WHY: [&str; 8] = [
     "",
@@ -138,7 +140,7 @@ pub struct Shared {
     peaks: Vec<AtomicU32>,
     notices: Notices,
     failed: AtomicBool,
-    /// A `Cause`, perhaps with `GONE`, or zero.
+    /// A `Cause`, perhaps with `GONE` and `DRY`, or zero.
     cause: AtomicU32,
     stop: AtomicBool,
     /// The callback is adding a block. It adds none once it sees `stop`.
@@ -173,7 +175,8 @@ impl Shared {
         let lost = |line: &Arc<Line>| line.failed.load(Acquire);
         let gone =
             self.output.get().is_some_and(lost) || self.clock.as_ref().is_some_and(|c| c.lost());
-        let cause = cause as u32 | if gone { GONE } else { 0 };
+        let dry = self.input.get().is_some_and(lost) && self.frames.load(Acquire) < self.limit();
+        let cause = cause as u32 | if gone { GONE } else { 0 } | if dry { DRY } else { 0 };
         let _ = self.cause.compare_exchange(0, cause, Relaxed, Relaxed);
         self.failed.store(true, Release);
     }
@@ -185,15 +188,21 @@ impl Shared {
         let cause = self.cause.load(Relaxed);
         self.lose();
         let lost = |line: &OnceLock<Arc<Line>>| line.get()?.lost();
-        let first = lost(&self.input).zip(lost(&self.output));
+        let both = lost(&self.input).zip(lost(&self.output));
         // Who looks first may be late, but both devices tell when they failed.
-        if cause & GONE != 0 && first.is_some_and(|(input, output)| input <= output) {
-            return WHY[Cause::Input as usize];
-        }
-        if cause & GONE != 0 && self.clock.as_ref().is_some_and(|c| c.cut(self.planned())) {
+        let first = cause & DRY != 0 && both.is_some_and(|(input, output)| input <= output);
+        if cause & GONE != 0 && !first && self.cut() {
             return OUTPUT;
         }
+        if cause & DRY != 0 {
+            return WHY[Cause::Input as usize];
+        }
         WHY[(cause & !GONE) as usize]
+    }
+    /// The output was lost inside the take itself. Never for a callback.
+    fn cut(&self) -> bool {
+        self.lose();
+        self.clock.as_ref().is_some_and(|c| c.cut(self.planned()))
     }
     /// Has the clock know of a lost output. Never for a callback.
     fn lose(&self) {
@@ -299,9 +308,9 @@ impl Shared {
     /// Follow the clock from the writer thread.
     fn bound(&self) {
         let Some(clock) = &self.clock else { return };
-        self.lose();
         clock.follow();
-        if clock.cut(self.total()) {
+        // After the end of the take, the last of it may still come in.
+        if self.cut() {
             self.fail(Cause::Output);
         }
         let span = self.span();
@@ -1228,6 +1237,10 @@ impl Multitrack {
         let gone = self.shared.input.get().is_some_and(|s| s.lost().is_some());
         if gone && !self.shared.failed.load(Acquire) {
             self.shared.fault(cpal::ErrorKind::DeviceNotAvailable);
+        }
+        // The writer may be too slow to tell.
+        if !self.shared.failed.load(Acquire) && self.shared.cut() {
+            self.shared.fail(Cause::Output);
         }
         self.shared.failed.load(Acquire)
     }
