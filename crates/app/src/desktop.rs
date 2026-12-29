@@ -55,6 +55,7 @@ mod universe;
 mod usage;
 mod waves;
 mod window;
+mod zoom_toggle;
 mod zooming;
 use super::*;
 use brotools_engine::{Depth, History, MediaPool};
@@ -739,6 +740,7 @@ impl Studio {
             // Lights and heights belong to tracks that may have moved.
             self.meters.clear();
             self.heights.clear();
+            self.zooming.toggle.forget_rows();
         }
         let kept = |d: &Session| edits::same_tracks(d, &doc);
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
@@ -968,7 +970,7 @@ impl Studio {
                 self.cursor = 0;
                 self.zoom = 1.;
                 self.scroll = 0.;
-                self.zooming.reset();
+                self.forget_zoom();
                 self.status = if snapshot {
                     note
                 } else if foreign {
@@ -1878,6 +1880,7 @@ impl Studio {
             Some(_) if !self.ranged() => self.area().map(|a| a.clips).unwrap_or_default(),
             one => one.into_iter().collect(),
         };
+        self.follow_zoom();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -2257,7 +2260,9 @@ impl Studio {
                     ui.allocate_exact_size(vec2(width + head, high), egui::Sense::hover());
                 if self.reveal == Some(i) {
                     self.reveal = None;
-                    ui.scroll_to_rect(row, None);
+                    // One that fills the window shows nothing of the others.
+                    let full = high >= self.zooming.deep - 1.;
+                    ui.scroll_to_rect(row, full.then_some(egui::Align::Min));
                 }
                 if !ui.is_rect_visible(row) {
                     continue;
@@ -2693,6 +2698,7 @@ impl Studio {
         });
         let all = self.end.max(1) as f64;
         let part = start / all..(start + visible) / all;
+        self.zooming.deep = pane.inner_rect.height();
         self.universe
             .seen(pane.state.offset.y, pane.inner_rect.height(), part);
         if matches!(self.drag, Some(tools::Drag::Select)) {
