@@ -1100,6 +1100,49 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
 }
 
 #[test]
+fn a_writer_held_up_across_the_punch_out_leaves_the_take_as_planned() -> Result<()> {
+    let passes = Some(Passes {
+        frames: 48_000,
+        count: 1,
+    });
+    let armed = [Inputs::Stereo(0, 1)];
+    for independent in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (audio, player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        let (take, mut capture, mut renderer) = rolled(
+            &arm(dir.path(), &armed),
+            &rig,
+            player,
+            2000,
+            passes,
+            [0; 2],
+            independent,
+        )?;
+        // In real time, as an interface runs.
+        let began = Instant::now();
+        while !take.reached_out() {
+            assert!(rig.now < 960_000);
+            rig.step(&mut capture, Some(&mut renderer));
+            let held = (36_000..120_000).contains(&rig.now);
+            take.shared.held.store(held, Release);
+            thread::sleep(rig.time(rig.now).saturating_sub(began.elapsed()));
+        }
+        // Nobody told the input where to end, so it ran on for long.
+        assert!(take.frames() >= 120_000);
+        let take = takes(take.finish()).remove(0);
+        assert!(!take.partial && take.notices.is_empty());
+        let placed = take.placements(120_000);
+        assert_eq!((placed[0].start, placed[0].frames), (2000, 48_000));
+        let heard = replay(&take, dir.path(), 0, 60_000)?;
+        let silent = |frames: &[[f32; 2]]| frames.iter().all(|f| *f == [0.; 2]);
+        assert!(silent(&heard[..2000]) && silent(&heard[50_000..]));
+        assert!(heard[2000..50_000] == audio[2000..50_000]);
+    }
+    Ok(())
+}
+
+#[test]
 fn separate_converters_are_brought_back_together() -> Result<()> {
     let passes = Passes {
         frames: 480_000,
