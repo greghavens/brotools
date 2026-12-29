@@ -270,19 +270,21 @@ impl Studio {
     /// Remember the window that notes were chosen in last.
     fn note_turn(&mut self, ed: &mut Editor) {
         let turned = std::mem::replace(&mut ed.turned, ed.hand.turn) != ed.hand.turn;
-        if turned && !ed.hand.chosen.is_empty() {
+        if turned && (ed.hand.span.is_some() || !ed.hand.chosen.is_empty()) {
             self.editors.recent = Some((ed.id, self.elsewhere()));
         }
     }
     /// The notes chosen last, in the Edit window or in a MIDI Editor. A range
-    /// of the timeline comes without them.
+    /// of the timeline comes without them, and so does time in a MIDI Editor
+    /// where no note begins.
     pub(super) fn chosen_notes(&self) -> Option<(Source, BTreeSet<roll::Id>)> {
         let doc = self.doc.as_ref()?;
         let window = self.editors.recent.as_ref().and_then(|(id, then)| {
             let ed = self.editors.open.iter().find(|e| e.id == *id)?;
             let notes = ed.hand.current(doc, &self.score, &list(&ed.shown));
             let last = *then == self.elsewhere();
-            (!notes.is_empty()).then_some((last, Source::Window(*id), notes))
+            let counts = !notes.is_empty() || last && ed.hand.span.is_some();
+            counts.then_some((last, Source::Window(*id), notes))
         });
         if let Some((true, source, notes)) = window {
             return Some((source, notes));

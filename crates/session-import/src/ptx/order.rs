@@ -24,10 +24,10 @@ use std::{collections::BTreeMap, ops::Range};
 /// Tag, version, size and kind of a block.
 const AHEAD: usize = 9;
 
-fn unknown() -> Box<dyn std::error::Error> {
+pub(super) fn unknown() -> Box<dyn std::error::Error> {
     "the order of the tracks has an unknown layout".into()
 }
-fn whole(block: &Block) -> Range<usize> {
+pub(super) fn whole(block: &Block) -> Range<usize> {
     block.body.start - AHEAD..block.body.end
 }
 /// Old places in their new order, turned into the new place of each.
@@ -67,7 +67,7 @@ fn single(session: &Session) -> Vec<u64> {
 }
 
 /// A folder and the tracks right inside.
-type Folder = (usize, Vec<usize>);
+pub(super) type Folder = (usize, Vec<usize>);
 
 /// The place of each strip in a list of tracks. None for those not in it.
 fn ranks(homes: &Homes, count: usize, tracks: &[u64]) -> Option<Vec<Option<usize>>> {
@@ -97,32 +97,7 @@ fn sorted(tracks: &[usize], places: &[Option<usize>]) -> Vec<usize> {
 /// would leave its folder.
 fn wanted(mixer: &Mixer, folders: &[Folder], homes: &Homes, order: &Order) -> Option<Vec<usize>> {
     let count = mixer.strips.len();
-    // The last one holds those that are in no folder.
-    let mut inside = vec![vec![]; count + 1];
-    let mut top = vec![true; count];
-    for (folder, tracks) in folders {
-        for &track in tracks {
-            // Folders lie ahead of what they hold, so there are no circles.
-            if track <= *folder || !std::mem::replace(&mut top[track], false) {
-                return None;
-            }
-        }
-        inside[*folder].clone_from(tracks);
-    }
-    inside[count] = (0..count).filter(|&n| top[n]).collect();
-    let flat = |inside: &[Vec<usize>]| {
-        let mut left = inside[count].clone();
-        left.reverse();
-        let mut out = Vec::with_capacity(count);
-        while let Some(n) = left.pop() {
-            out.push(n);
-            left.extend(inside[n].iter().rev());
-        }
-        out
-    };
-    if !flat(&inside).is_sorted() {
-        return None;
-    }
+    let mut inside = nested(count, folders)?;
     // First as they were saved, then as they are now.
     for tracks in [&order.last, &order.now] {
         let mut first = ranks(homes, count, tracks)?;
@@ -139,6 +114,33 @@ fn wanted(mixer: &Mixer, folders: &[Folder], homes: &Homes, order: &Order) -> Op
     let order = flat(&inside);
     let shown = order.iter().filter_map(|&n| own[n]);
     shown.is_sorted().then_some(order)
+}
+/// What is right inside of each track. The last one holds those that are in no
+/// folder. None if folders do not lie around their tracks.
+pub(super) fn nested(count: usize, folders: &[Folder]) -> Option<Vec<Vec<usize>>> {
+    let mut inside = vec![vec![]; count + 1];
+    let mut top = vec![true; count];
+    for (folder, tracks) in folders {
+        for &track in tracks {
+            // Folders lie ahead of what they hold, so there are no circles.
+            if track <= *folder || !std::mem::replace(&mut top[track], false) {
+                return None;
+            }
+        }
+        inside[*folder].clone_from(tracks);
+    }
+    inside[count] = (0..count).filter(|&n| top[n]).collect();
+    flat(&inside).is_sorted().then_some(inside)
+}
+fn flat(inside: &[Vec<usize>]) -> Vec<usize> {
+    let mut left = inside.last().cloned().unwrap_or_default();
+    left.reverse();
+    let mut out = Vec::with_capacity(inside.len());
+    while let Some(n) = left.pop() {
+        out.push(n);
+        left.extend(inside[n].iter().rev());
+    }
+    out
 }
 
 /// The document with everything that has moved in it.
@@ -208,7 +210,7 @@ fn named(r: &mut Cursor, end: usize) -> Result<Named> {
     Ok(Named { id, end })
 }
 /// The number that shows next to a track counts those in sight. Others have none.
-fn numbered(old: &[u32], order: &[usize]) -> Result<Vec<u32>> {
+pub(super) fn numbered(old: &[u32], order: &[usize]) -> Result<Vec<u32>> {
     let count = |numbers: &mut dyn Iterator<Item = u32>| {
         let mut last = 0;
         let next = |n| {
@@ -223,65 +225,97 @@ fn numbered(old: &[u32], order: &[usize]) -> Result<Vec<u32>> {
     Ok(count(&mut order.iter().map(|&n| old[n])))
 }
 
-fn track_list(c: &Container, ids: &[Id], order: &[usize], out: &mut Moves) -> Result<()> {
-    const ROW: u16 = 0x251a;
-    let list = c.top(0x2519)?.ok_or_else(unknown)?;
-    let rows = list.of(ROW).collect::<Vec<_>>();
+/// A track in the short form of the list.
+pub(super) struct Short {
+    pub span: Range<usize>,
+    /// Place of its number, which has two bytes here.
+    pub at: usize,
+    pub number: u32,
+}
+const ROW: u16 = 0x251a;
+/// What a window layout has for each track.
+pub(super) const LAYOUT: u16 = 0x2589;
+/// The short form comes ahead of both sets of rows.
+pub(super) fn short_list(
+    c: &Container,
+    list: &Block,
+    rows: &[&Block],
+    ids: &[Id],
+) -> Result<Vec<Short>> {
     let all = ids.len();
-    if rows.len() != 2 * all || list.children[..2 * all].iter().any(|b| b.kind != ROW) {
+    let sets = list.children.get(..2 * all).ok_or_else(unknown)?;
+    if all == 0 || rows.len() != 2 * all || sets.iter().any(|b| b.kind != ROW) {
         return Err(unknown());
     }
-    // A short form of the list comes first.
     let end = whole(rows[0]).start;
     let mut r = c.cursor(list.body.start..end);
     r.skip(16)?;
     if r.u32()? as usize != all {
         return Err(unknown());
     }
-    let mut short = Vec::new();
-    let mut shown = Vec::new();
+    let mut out = Vec::new();
     for id in ids {
         let start = end - r.rest().len();
         let track = named(&mut r, end)?;
-        shown.push(u32::from(r.u16()?));
+        let number = u32::from(r.u16()?);
         if track.id != *id || r.u8()? != 0 {
             return Err(unknown());
         }
-        short.push((start..end - r.rest().len(), track.end));
+        out.push(Short {
+            span: start..end - r.rest().len(),
+            at: track.end,
+            number,
+        });
     }
-    if !r.rest().is_empty() {
-        return Err(unknown());
+    match r.rest() {
+        [] => Ok(out),
+        _ => Err(unknown()),
     }
+}
+/// Where a row of the list has the number of its track, which has four bytes here.
+pub(super) fn number_in(c: &Container, row: &Block, id: &Id, number: u32) -> Result<usize> {
+    let track = named(&mut c.read(row), row.body.end)?;
+    let said = c.cursor(track.end..row.body.end).u32()?;
+    match track.id == *id && said == number {
+        true => Ok(track.end),
+        false => Err(unknown()),
+    }
+}
+fn track_list(c: &Container, ids: &[Id], order: &[usize], out: &mut Moves) -> Result<()> {
+    let list = c.top(0x2519)?.ok_or_else(unknown)?;
+    let rows = list.of(ROW).collect::<Vec<_>>();
+    let short = short_list(c, list, &rows, ids)?;
+    let shown = short.iter().map(|s| s.number).collect::<Vec<_>>();
     let numbers = numbered(&shown, order)?;
-    let mut at = short.first().map_or(end, |s| s.0.start);
-    let base = at;
+    let base = short[0].span.start;
+    let end = short[short.len() - 1].span.end;
     let old = out.data[base..end].to_vec();
+    let mut at = base;
     for (&track, number) in order.iter().zip(&numbers) {
-        let (from, end) = &short[track];
-        let spot = at + end - from.start;
-        let own = from.start - base..from.end - base;
-        out.data[at..at + from.len()].copy_from_slice(&old[own]);
+        let Short { span, at: own, .. } = &short[track];
+        let spot = at + own - span.start;
+        let bytes = &old[span.start - base..span.end - base];
+        out.data[at..at + bytes.len()].copy_from_slice(bytes);
         out.data[spot..spot + 2].copy_from_slice(&u16::try_from(*number)?.to_le_bytes());
-        at += from.len();
+        at += span.len();
     }
-    for (half, listed) in [(&rows[..all], false), (&rows[all..], true)] {
+    let new = places(order);
+    let (first, second) = rows.split_at(ids.len());
+    for (half, listed) in [(first, false), (second, true)] {
         for (n, row) in half.iter().enumerate() {
-            let track = named(&mut c.read(row), row.body.end)?;
-            let said = c.cursor(track.end..row.body.end).u32()?;
-            if track.id != ids[n] || said != shown[n] {
-                return Err(unknown());
-            }
-            let number = numbers[order.iter().position(|&o| o == n).ok_or_else(unknown)?];
-            out.data[track.end..track.end + 4].copy_from_slice(&number.to_le_bytes());
+            let at = number_in(c, row, &ids[n], shown[n])?;
+            out.data[at..at + 4].copy_from_slice(&numbers[new[n]].to_le_bytes());
         }
         out.shuffle(half, order, listed)?;
     }
     Ok(())
 }
+/// A list with one row for each track.
+pub(super) type Listed<'a> = (&'a Block, Vec<&'a Block>);
 /// Newer sessions list all tracks once more.
-fn all_tracks(c: &Container, ids: &[Id], order: &[usize], out: &mut Moves) -> Result<()> {
+pub(super) fn all_tracks<'a>(c: &'a Container, ids: &[Id]) -> Result<Option<Listed<'a>>> {
     let Some(list) = c.top(0x2107)? else {
-        return Ok(());
+        return Ok(None);
     };
     let rows = list.children.iter().collect::<Vec<_>>();
     if rows.len() != ids.len() {
@@ -296,7 +330,7 @@ fn all_tracks(c: &Container, ids: &[Id], order: &[usize], out: &mut Moves) -> Re
             return Err(unknown());
         }
     }
-    out.shuffle(&rows, order, false)
+    Ok(Some((list, rows)))
 }
 /// The rows of tracks of one kind. Playlists without a track can follow them.
 fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) -> Result<()> {
@@ -340,7 +374,7 @@ fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) ->
 const LISTS: [&[u16]; 3] = [
     &[0x2030, 0x2077, 0x2506],
     &[0x271a, 0x2030, 0x2077, 0x2506],
-    &[0x2587, 0x2551, 0x258b, 0x258a, 0x2589],
+    &[0x2587, 0x2551, 0x258b, 0x258a, LAYOUT],
 ];
 fn along<'a>(blocks: &'a [Block], path: &[u16], out: &mut Vec<&'a Block>) {
     for block in blocks.iter().filter(|b| b.kind == path[0]) {
@@ -359,21 +393,18 @@ fn lists(blocks: &[Block]) -> usize {
     let inside = blocks.iter().map(|b| lists(&b.children)).sum::<usize>();
     blocks.iter().filter(own).count() + inside
 }
-fn marks_and_layouts(c: &Container, order: &[usize], out: &mut Moves) -> Result<()> {
-    let mut known = 0;
+pub(super) fn marks_and_layouts(c: &Container, count: usize) -> Result<Vec<Listed<'_>>> {
+    let mut out = Vec::new();
     for path in LISTS {
         let mut found = Vec::new();
         along(&c.blocks, path, &mut found);
         for list in found {
             let rows = list.of(path[path.len() - 1]).collect::<Vec<_>>();
-            if rows.is_empty() {
-                continue;
+            match rows.len() {
+                0 => {}
+                n if n == count => out.push((list, rows)),
+                _ => return Err(unknown()),
             }
-            if rows.len() != order.len() {
-                return Err(unknown());
-            }
-            out.shuffle(&rows, order, false)?;
-            known += 1;
         }
     }
     // Settings of plug-ins can hold anything, and go along with their strip.
@@ -381,17 +412,22 @@ fn marks_and_layouts(c: &Container, order: &[usize], out: &mut Moves) -> Result<
     let all = others
         .map(|b| lists(std::slice::from_ref(b)))
         .sum::<usize>();
-    match all == known {
-        true => Ok(()),
+    match all == out.len() {
+        true => Ok(out),
         false => Err(unknown()),
     }
 }
-/// Groups count tracks by their places, in order.
-fn groups(c: &Container, order: &[usize], out: &mut Moves) -> Result<()> {
+/// The tracks of a group by their places, which are in order.
+pub(super) struct Group {
+    pub tracks: Vec<usize>,
+    /// Where the first of them is, right behind their number.
+    pub start: usize,
+}
+pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
     let Some(list) = c.top(0x202b)? else {
-        return Ok(());
+        return Ok(vec![]);
     };
-    let new = places(order);
+    let mut out = Vec::new();
     for group in &list.children {
         if group.kind != 0x202a {
             return Err(unknown());
@@ -399,18 +435,26 @@ fn groups(c: &Container, order: &[usize], out: &mut Moves) -> Result<()> {
         let mut r = c.read(group);
         r.text()?;
         r.skip(7)?;
-        let count = r.u32()? as usize;
+        let all = r.u32()? as usize;
         let start = group.body.end - r.rest().len();
-        let mut r = Cursor::new(r.take(2 * count)?);
-        let old = (0..count).map(|_| r.u16()).collect::<Result<Vec<_>>>()?;
-        let to = old.iter().map(|&n| new.get(usize::from(n)).copied());
-        let mut to = to.collect::<Option<Vec<_>>>().ok_or_else(unknown)?;
-        if !old.is_sorted_by(|a, b| a < b) {
+        let bytes = r.take(all.checked_mul(2).ok_or_else(unknown)?)?;
+        let tracks = bytes.as_chunks().0.iter();
+        let tracks = tracks.map(|n| usize::from(u16::from_le_bytes(*n)));
+        let tracks = tracks.collect::<Vec<_>>();
+        if !tracks.is_sorted_by(|a, b| a < b) || tracks.last().is_some_and(|n| *n >= count) {
             return Err(unknown());
         }
+        out.push(Group { tracks, start });
+    }
+    Ok(out)
+}
+fn groups(c: &Container, order: &[usize], out: &mut Moves) -> Result<()> {
+    let new = places(order);
+    for group in group_tracks(c, order.len())? {
+        let mut to = group.tracks.iter().map(|&n| new[n]).collect::<Vec<_>>();
         to.sort_unstable();
         for (n, to) in to.into_iter().enumerate() {
-            let at = start + 2 * n;
+            let at = group.start + 2 * n;
             out.data[at..at + 2].copy_from_slice(&u16::try_from(to)?.to_le_bytes());
         }
     }
@@ -419,7 +463,7 @@ fn groups(c: &Container, order: &[usize], out: &mut Moves) -> Result<()> {
 
 /// Folders in the order of their tracks, each `0u8, 0u32, tag, identifier`, a
 /// count, and the tracks right inside in the same form.
-fn folders(c: &Container, ids: &[Id]) -> Result<Vec<Folder>> {
+pub(super) fn folders(c: &Container, ids: &[Id]) -> Result<Vec<Folder>> {
     let Some(list) = c.top(0x210c)? else {
         return Ok(vec![]);
     };
@@ -504,7 +548,9 @@ pub(super) fn arrange(
         rows: BTreeMap::new(),
     };
     track_list(&c, &ids, &order, &mut out)?;
-    all_tracks(&c, &ids, &order, &mut out)?;
+    if let Some((_, rows)) = all_tracks(&c, &ids)? {
+        out.shuffle(&rows, &order, false)?;
+    }
     let strips = c.top(0x2624)?.ok_or_else(unknown)?;
     let rows = strips.children.iter().collect::<Vec<_>>();
     if rows.len() != ids.len() {
@@ -512,7 +558,9 @@ pub(super) fn arrange(
     }
     out.shuffle(&rows, &order, true)?;
     own_lists(&c, doc, &order, &mut out)?;
-    marks_and_layouts(&c, &order, &mut out)?;
+    for (_, rows) in marks_and_layouts(&c, ids.len())? {
+        out.shuffle(&rows, &order, false)?;
+    }
     groups(&c, &order, &mut out)?;
     put_folders(&c, &ids, folders, &order, &mut out)?;
     let table = c.blocks.last().ok_or_else(unknown)?;

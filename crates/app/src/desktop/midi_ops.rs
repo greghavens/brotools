@@ -514,8 +514,12 @@ impl Studio {
     }
     /// The notes that an operation changes.
     pub(super) fn picked_notes(&self) -> Result<Notes> {
-        if let Some((_, notes)) = self.chosen_notes().filter(|(_, n)| !n.is_empty()) {
-            return Ok(notes);
+        match self.chosen_notes() {
+            Some((midi_editor::Source::Window(_), notes)) if notes.is_empty() => {
+                return Err("no MIDI notes begin in the selection".into());
+            }
+            Some((_, notes)) if !notes.is_empty() => return Ok(notes),
+            _ => {}
         }
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let span = self.span.as_ref().filter(|s| !s.range().is_empty());

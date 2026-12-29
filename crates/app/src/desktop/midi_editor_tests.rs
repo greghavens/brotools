@@ -1027,3 +1027,40 @@ fn operations_open_from_the_window() {
     assert!(rig.studio.editing.midi_ops.open);
     assert!(rig.studio.editing.midi_ops.page == midi_ops::Page::Duration);
 }
+/// Lay down time in the window, as a drag along its ruler does.
+fn lay(rig: &mut Rig, range: Range<u64>) {
+    rig.ed.hand.time(Some(range));
+    rig.frame(vec![]);
+    rig.studio.note_turn(&mut rig.ed);
+}
+fn first_bar_of_the_timeline(rig: &mut Rig) {
+    let mut span = tools::Span::new(0, 0);
+    span.extend(0, 100);
+    rig.studio.span = Some(span);
+}
+#[test]
+fn a_range_of_the_timeline_stays_the_last_choice_after_an_edit() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 960, 240)]);
+    let keys = |rig: &Rig| rig.notes(0).iter().map(|n| n.0).collect::<Vec<_>>();
+    lay(&mut rig, 900..1200);
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    first_bar_of_the_timeline(&mut rig);
+    // The window finds its notes again after each one, which is no choice.
+    for key in [72, 84] {
+        operate(&mut rig, octave());
+        assert_eq!(keys(&rig), [key, 62], "{}", rig.studio.status);
+        assert_eq!(rig.ed.hand.chosen.len(), 1);
+    }
+}
+#[test]
+fn time_without_notes_in_the_window_leaves_older_notes_alone() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 1920, 240)]);
+    first_bar_of_the_timeline(&mut rig);
+    lay(&mut rig, 900..1200);
+    assert!(rig.ed.hand.chosen.is_empty());
+    let (before, steps) = (rig.notes(0), rig.steps());
+    operate(&mut rig, octave());
+    assert_eq!((rig.notes(0), rig.steps()), (before, steps));
+    let status = &rig.studio.status;
+    assert!(status.contains("no MIDI notes begin"), "{status}");
+}

@@ -721,6 +721,9 @@ impl Hand {
     }
     pub fn choose(&mut self, doc: &Session, chosen: BTreeSet<Id>) {
         self.turn += 1;
+        self.hold(doc, chosen);
+    }
+    fn hold(&mut self, doc: &Session, chosen: BTreeSet<Id>) {
         self.seen.clear();
         for (t, _) in &chosen {
             if let Some(m) = doc.tracks.get(*t).and_then(|t| t.midi.as_ref()) {
@@ -747,14 +750,15 @@ impl Hand {
         (!self.covered(&[track]).is_empty()).then_some(span)
     }
     /// Chosen time stands for every note that begins in it, whatever happened
-    /// to those tracks since. Commands never see one without the other.
+    /// to those tracks since. Commands never see one without the other. Nobody
+    /// chose anything by that, so it is no turn.
     pub fn fill(&mut self, doc: &Session, score: &Score, tracks: &[usize]) {
         let Some(span) = self.span.clone() else {
             return;
         };
         let found = begun(doc, score, &self.covered(tracks), &span);
         if found != self.chosen {
-            self.choose(doc, found);
+            self.hold(doc, found);
         }
     }
     pub fn let_go(&mut self) {

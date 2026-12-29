@@ -9,6 +9,7 @@ use super::{
     names,
     order::{self, Order},
     recordings::{self, New, Shelf},
+    remove,
     tree::{Document, Node},
 };
 use brotools_engine::{
@@ -304,7 +305,15 @@ pub(super) fn rewrite(
             .map(|(media, what)| Lost::file(media, what)),
     );
     markers::write(&mut tree, clock, before, now);
-    let bytes = tree.write()?;
+    let mut bytes = tree.write()?;
+    let shorter = remove::tracks(&bytes, doc, homes, now)?;
+    let (doc, homes) = match &shorter {
+        Some((_, doc, homes)) => (doc, homes),
+        None => (doc, homes),
+    };
+    if let Some((shorter, _, _)) = &shorter {
+        bytes.clone_from(shorter);
+    }
     // Tracks that cannot move stay, and the comparison afterwards says so.
     let moved = order::arrange(&bytes, doc, homes, order);
     let stuck = moved.is_err();
@@ -580,6 +589,10 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session
     }
     for old in &last.tracks {
         let Some(origin) = old.origin else { continue };
+        let gone = |l: &Lost| l.meets(&Lost::of(old, "removed track"));
+        if !used.contains_key(&origin) && !lost.iter().any(gone) {
+            continue;
+        }
         if used.get(&origin) != Some(&1) {
             // Removed, or copied so that none of them is the original. `Order`
             // says where it goes.
@@ -721,9 +734,16 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
         .collect::<BTreeSet<_>>();
     for track in left.into_iter().map(|n| &reopened.tracks[n]) {
         // A master fader that left unity gets a second track for its inserts.
-        // One that was there before is missed.
-        let made = |o| racks.contains(&o) && find(&before.tracks, o).is_none();
-        if !track.origin.is_some_and(made) {
+        // Buses are made up for tracks that lead nowhere now, and those tracks
+        // are named. Either is missed if it was there before.
+        let made = match track.origin {
+            Some(o) => racks.contains(&o) && find(&before.tracks, o).is_none(),
+            None => {
+                let same = |t: &Track| t.origin.is_none() && t.name == track.name;
+                track.routing.auxiliary && !before.tracks.iter().any(same)
+            }
+        };
+        if !made {
             out.push(Lost::of(track, "removed track"));
         }
     }
