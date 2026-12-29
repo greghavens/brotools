@@ -202,7 +202,8 @@ impl Studio {
             });
             ui.menu_button("Options", |ui| {
                 let playing = self.playback.is_some() && !self.paused;
-                self.cycle.controls(ui, self.end, self.cursor, playing);
+                let end = self.music_end();
+                self.cycle.controls(ui, end, self.cursor.min(end), playing);
                 ui.checkbox(&mut self.meters.ahead, "Pre-Fader Metering");
                 let mut on = !self.editing.apart;
                 if ui.checkbox(&mut on, follow::NAME).changed() {
