@@ -1223,6 +1223,15 @@ impl Ended {
             self.end = if limit < shared.ceiling { limit } else { 0 };
         }
     }
+    /// The writer waits from here on.
+    fn hold(&self) {
+        let (shared, since) = (&self.take.shared, Instant::now());
+        shared.held.store(true, Release);
+        while !shared.waits.load(Acquire) {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     /// Goes on until capture came up to that end.
     fn until_shut(&mut self, late: f64) {
         while self.take.shared.limit.load(Acquire) & SHUT == 0 {
@@ -1427,7 +1436,7 @@ fn an_end_put_off_during_a_block_is_not_shut() {
     let shared = Shared::new(&armed, 48000, None, Some(clock));
     // The callback saw 8160, but the writer was quicker.
     shared.limit.store(10_080, Release);
-    assert_eq!(shared.room(8160, 7680, 480), shared.ceiling - 7680);
+    assert_eq!(shared.room(8160, 7680, 480), 2400);
     assert_eq!(shared.limit.load(Acquire), 10_080);
     assert_eq!(shared.room(10_080, 8160, 480), 1920);
     assert_eq!(shared.limit.load(Acquire), 10_080);
@@ -1438,6 +1447,61 @@ fn an_end_put_off_during_a_block_is_not_shut() {
     shared.limit.store(9000 | SHUT, Release);
     assert_eq!(shared.room(10_080 | SHUT, 10_080, 480), 0);
     assert_eq!(shared.limit.load(Acquire), 9000 | SHUT);
+    // Moved within the block, either way. A full queue has no room for more.
+    for (saw, now) in [(7780, 7900), (7900, 7780)] {
+        shared.limit.store(now, Release);
+        assert_eq!(shared.room(saw, 7680, 480), now - 7680);
+        assert_eq!(shared.limit.load(Acquire), now | SHUT);
+    }
+}
+#[test]
+fn only_drift_that_matters_is_corrected() {
+    let clock = Arc::new(Clock::new(48000, 0, true));
+    let armed = arm(Path::new(""), &[Inputs::Mono(0)]);
+    let shared = Shared::new(&armed, 48000, None, Some(clock));
+    // Half a millisecond over ten seconds is 24 frames of 480000.
+    for (step, corrects) in [
+        (1.00004, false),
+        (1.00006, true),
+        (1.0019, true),
+        (1.003, false),
+    ] {
+        let warp = retime::Warp {
+            origin: 480.,
+            lead: 480,
+            step,
+        };
+        assert_eq!(shared.corrects(&warp, 480_000), corrects, "{step}");
+    }
+}
+#[test]
+fn a_gap_that_rules_out_correction_needs_no_room_for_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Ended::new(dir.path(), 240_000, |_| 0.011, Some(507))?;
+    run.until_shut(0.021);
+    let shared = run.take.shared.clone();
+    let clock = shared.clock.as_ref().unwrap();
+    let (kept, most) = (shared.lead(), shared.limit());
+    run.hold();
+    // The take begins later, so that the gap comes in its first 50 ms.
+    run.heard = 46;
+    for _ in 0..90 {
+        run.step(0.021, true);
+    }
+    let (lead, fit) = clock.ending().unwrap();
+    let least = |warp| clock.least(720_000, lead, warp);
+    assert!(least(None) <= most && least(fit.map(|f| f.warp)) > most);
+    assert!((lead - kept).abs() > 48);
+    shared.held.store(false, Release);
+    let take = takes(run.take.finish()).remove(0);
+    assert_eq!((take.lead, take.original.is_none()), (lead + 240_000, true));
+    let audio = samples(&take.path);
+    let placed = take.placements(audio.len() as u64);
+    assert!(!take.partial && placed[0].frames == 480_000);
+    // Behind the gap the input is 21 ms late.
+    let end = placed[0].offset + placed[0].frames - 1;
+    assert_eq!(audio[end as usize] * RAMP, (end + 1008) as f32);
+    Ok(())
 }
 #[test]
 fn a_gap_just_before_the_take_moves_it() -> Result<()> {
@@ -1453,11 +1517,8 @@ fn a_gap_just_before_the_take_moves_it() -> Result<()> {
         while run.n < at + 20 {
             run.step(0.01, true);
         }
-        shared.held.store(held, Release);
-        let since = Instant::now();
-        while held && !shared.waits.load(Acquire) {
-            assert!(since.elapsed() < Duration::from_secs(20));
-            thread::sleep(Duration::from_millis(1));
+        if held {
+            run.hold();
         }
         // 20 ms of the input are missing.
         shared.fault(ErrorKind::Xrun);
