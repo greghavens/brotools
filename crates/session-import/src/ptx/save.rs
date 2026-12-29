@@ -10,7 +10,7 @@ use super::{
     tree::{Document, Node},
 };
 use brotools_engine::{
-    Clip, Pan, Result, Session, Track,
+    Clip, Pan, Result, Session, Track, TrackProps,
     midi::{self, MidiTrack},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -378,12 +378,42 @@ impl std::fmt::Display for Lost {
         }
     }
 }
-/// The color of a stereo track and its clips is one loss, not one per side.
+/// What a track has beside its sound, and whether two tracks agree in it. Every
+/// part has a name of its own, so that the user reads exactly what gets lost.
+/// The mark only lives while the program runs.
+fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 9] {
+    let TrackProps {
+        folder,
+        within,
+        vca,
+        groups,
+        inactive,
+        hidden,
+        over,
+        color,
+        comments,
+        mark: _,
+    } = a;
+    [
+        ("folder", *folder == b.folder),
+        ("place in a folder", *within == b.within),
+        ("VCA", *vca == b.vca),
+        ("groups", *groups == b.groups),
+        ("active or inactive", *inactive == b.inactive),
+        ("shown or hidden", *hidden == b.hidden),
+        ("grouped controls beyond their ends", *over == b.over),
+        ("color", *color == b.color),
+        ("comments", *comments == b.comments),
+    ]
+}
+/// The state of a stereo track and its clips is one loss, not one per side.
 /// `whole` holds the tracks the user sees, with the origins of their sides.
 pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Vec<Lost> {
+    let plain = TrackProps::default();
+    let states = states(&plain, &plain).map(|s| s.0);
     let mut out = Vec::<Lost>::new();
     for mut one in lost {
-        if ["color", "clip colors"].contains(&one.what)
+        if (one.what == "clip colors" || states.contains(&one.what))
             && let Some((Some(origin), _)) = one.track
             && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
         {
@@ -568,7 +598,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
         .collect::<BTreeSet<_>>();
     for track in left.into_iter().map(|n| &reopened.tracks[n]) {
         // A master fader that left unity gets a second track for its inserts.
-        if !track.origin.is_some_and(|o| racks.contains(&o)) {
+        // One that was there before is missed.
+        let made = |o| racks.contains(&o) && find(&before.tracks, o).is_none();
+        if !track.origin.is_some_and(made) {
             out.push(Lost::of(track, "removed track"));
         }
     }
@@ -638,8 +670,6 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     plain.clips = clips::uncolored(&a.clips);
     b.clips = clips::uncolored(&b.clips);
     let a = &plain;
-    let color = a.props.color == b.props.color;
-    b.props.color = a.props.color;
     // Tracks made up on opening have no place in the file, so nothing of them is
     // rounded there.
     if a.origin.is_some() {
@@ -656,10 +686,11 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("notes", a.midi == b.midi),
         ("output and sends", a.routing == b.routing),
         ("plug-ins", a.inserts == b.inserts),
-        ("folder, groups and state", a.props == b.props),
-        ("color", color),
         ("clip colors", !painted),
-    ] {
+    ]
+    .into_iter()
+    .chain(states(&a.props, &b.props))
+    {
         if !same {
             out.push(Lost::of(a, what));
         }
