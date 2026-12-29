@@ -1272,6 +1272,30 @@ fn a_fader_moved_before_anything_plays_writes_nothing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_desk_that_lets_go_before_anything_plays_writes_nothing() -> Result<()> {
+    let ramp = points(&[(0, 0.2, false), (40_000, 1., false)]);
+    for (start, latch) in STARTS.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points = ramp.clone();
+        mode(&mut room, 0, if latch { LATCH } else { TOUCH });
+        let before = doc(&room).clone();
+        begin(&mut room, start)?;
+        let own = Hand::Desk(0, 0);
+        room.studio.riding.hand = own;
+        room.studio.touch(0);
+        pull(&mut room, 0, 0.5);
+        room.studio.riding.hand = Hand::Window;
+        // Another control is still held, so the mixer settles much later.
+        room.studio.let_go(|hand, _| hand == own);
+        room.step(20);
+        room.studio.settle_mix();
+        room.studio.run(Action::Stop)?;
+        room.step(1);
+        assert_eq!(doc(&room), &before, "{start:?} {latch}");
+    }
+    Ok(())
+}
+#[test]
 fn a_fader_held_from_before_the_first_block_is_written_as_held() -> Result<()> {
     let ramp = points(&[(0, 0.2, false), (47_000, 1., false)]);
     for start in STARTS {
@@ -1303,6 +1327,71 @@ fn a_fader_held_from_before_the_first_block_is_written_as_held() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+#[test]
+fn a_pre_roll_is_written_from_where_it_starts() -> Result<()> {
+    // The hand is there before the first block, or comes before the window has
+    // seen it.
+    for late in [false, true] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 1., false), (47_000, 1., false)]);
+        mode(&mut room, 0, TOUCH);
+        room.studio.rolls.on = [true, false];
+        room.studio.rolls.amounts = [4_000; 2];
+        room.studio.cursor = 20_000;
+        room.play()?;
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        assert_eq!(ctrl.cursor(), 16_000);
+        if late {
+            room.stall(1);
+        }
+        let from = ctrl.cursor();
+        pull(&mut room, 0, 0.5);
+        room.stall(8);
+        let to = ctrl.cursor();
+        release(&mut room);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        near(track.level_at(from - 100), 1.);
+        for at in [from + 1, from + 1_000, to - 1] {
+            near(track.level_at(at), 0.5);
+        }
+        near(track.level_at(to + 12_100), 1.);
+    }
+    Ok(())
+}
+#[test]
+fn a_group_moved_before_anything_plays_is_one_step() -> Result<()> {
+    // Let go, or cut short by a command.
+    for cut in [false, true] {
+        let mut room = Room::new()?;
+        let session = room.studio.doc.as_mut().unwrap();
+        session.grouping.groups.push(Group::new(1, "Both"));
+        // Each keeps its own mode.
+        session.grouping.globals.remove(&Attribute::AutomationMode);
+        for track in &mut session.tracks[..2] {
+            track.props.groups.insert(1);
+        }
+        mode(&mut room, 0, TOUCH);
+        assert_eq!(
+            doc(&room).tracks[1].props.automation.mode,
+            AutomationMode::Read
+        );
+        let steps = room.studio.history.done();
+        room.play()?;
+        pull(&mut room, 0, 0.5);
+        if !cut {
+            release(&mut room);
+        }
+        room.studio.run(Action::Stop)?;
+        let levels = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].gain);
+        assert_eq!(levels(&room), [0.5; 2]);
+        assert_eq!(room.studio.history.done(), steps + 1);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(levels(&room), [1.; 2]);
     }
     Ok(())
 }
