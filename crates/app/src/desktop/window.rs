@@ -57,6 +57,11 @@ pub(super) fn show(
         })
     })
 }
+/// Whether a key is being held down in this frame.
+pub(super) fn repeats(i: &egui::InputState) -> bool {
+    let held = |e: &egui::Event| matches!(e, egui::Event::Key { repeat: true, .. });
+    i.events.iter().any(held)
+}
 
 /// What was held as this key went down. A quick hand has let go of everything
 /// by the time the frame is drawn, so the frame's own state would mislead.
