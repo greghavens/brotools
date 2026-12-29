@@ -48,6 +48,8 @@ mod stretch;
 mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
+mod song;
+pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;
 mod takes;
@@ -96,6 +98,9 @@ pub struct Session {
     /// was made when all of them were in float.
     #[serde(default, skip_serializing_if = "Depth::is_plain")]
     pub bit_depth: Depth,
+    /// The tempo map, unless it is on MIDI tracks alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song: Option<Box<Song>>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -297,6 +302,7 @@ impl Session {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
