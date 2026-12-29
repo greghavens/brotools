@@ -75,6 +75,14 @@
 <pre tabindex="0"><code>brotools import-midi Song.brotools Song.mid 96000
 brotools export-midi Song.brotools Revised.mid</code></pre>
 <p>Opening a .mid file on its own creates a 48 kHz project. Use import-midi to choose a sample rate. Both routes embed events in the project.</p>
+<h2 id="midi-operations">Changing many notes</h2>
+<p>Select a range on one or more MIDI tracks and choose an operation under <strong>Event → MIDI Operations</strong>. It changes the notes that begin in the range. Notes selected in the MIDI Editor or on a track in the Edit window work too: the selection you made last counts, and the notes stay selected. The window stays open and follows the selection. <strong>Apply</strong> changes the notes in one undo step, and <kbd>Enter</kbd> in a field also closes the window.</p>
+<ul>
+<li><strong>Change Velocity</strong> sets, adds, subtracts or scales how hard notes are played, or changes it smoothly from the first note to the last. It can apply to note on, note off or both.</li>
+<li><strong>Change Duration</strong> (<kbd>Alt</kbd>+<kbd>P</kbd>) does the same with lengths, written as quarter notes and ticks: <code>1|480</code> is a note and a half. <strong>Legato</strong> extends each note to the next one. <strong>Remove overlap</strong> shortens notes that last into the next one of the same key. <strong>Transform sustain pedal</strong> turns what the pedal holds into length.</li>
+<li><strong>Transpose</strong> (<kbd>Alt</kbd>+<kbd>T</kbd>) moves notes by octaves and semitones, by the distance between two notes, to one note, or by steps of the key signature. Without a key signature it uses C major. Type a note as <code>F#3</code> or as a number; middle C is <code>C3</code>.</li>
+</ul>
+<p><strong>Limit to</strong> keeps the results in a range. <strong>Randomize</strong> varies them: 50% goes up to a quarter above and below. If a note would leave the MIDI range or end another note of its key, nothing changes and the status line says why.</p>
 <h2 id="tempo-changes">Tempo changes</h2>
 <p>Choose <strong>MIDI → Edit tempo map…</strong> in a session with a MIDI track. Use <strong>Cursor</strong> for the nearest tick, enter a tempo in beats per minute and apply. Click a listed event to replace or remove it.</p>
 <p>For audio recorded without a click, select a stretch that is a whole number of bars or beats and choose <strong>Event → Identify Beat…</strong> (<kbd>Ctrl</kbd>+<kbd>I</kbd>). Type the bar and beat it starts and ends at. The bars and MIDI notes move to fit, and the audio stays where it is. With no selection, it names the place at the cursor.</p>
@@ -90,6 +98,7 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#midi-sequence-editing">MIDI sequence editing</a>
+      <a href="#midi-operations">Changing many notes</a>
       <a href="#tempo-changes">Tempo changes</a>
     </nav>
   </div>

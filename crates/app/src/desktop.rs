@@ -28,6 +28,7 @@ mod media;
 mod menus;
 mod midi_edit;
 mod midi_editor;
+mod midi_ops;
 mod midi_track;
 mod mix;
 mod names;
@@ -1233,7 +1234,15 @@ impl Studio {
                     edits::Command::Meter(bar, ..) => Some(bar),
                     _ => None,
                 };
+                self.editors.changed.take();
+                let source = match command {
+                    edits::Command::Notes(_) => self.chosen_notes().map(|(source, _)| source),
+                    _ => None,
+                };
                 self.command(command)?;
+                if let Some(source) = source {
+                    self.keep_chosen(source);
+                }
                 if let Some(bar) = bar {
                     self.metered(bar)?;
                 }
@@ -1752,11 +1761,9 @@ impl Studio {
                         batch: held.alt,
                         linear: held.shift,
                     })
-                } else if let Some(held) = without(Key::T) {
+                } else if let Some(held) = without(Key::T).filter(|m| !m.alt) {
                     self.selection.map(|(track, _)| {
-                        if held.alt {
-                            Action::CompTake(track)
-                        } else if held.shift {
+                        if held.shift {
                             Action::DuplicateTake(track)
                         } else {
                             Action::ChooseTake(track)
@@ -3180,6 +3187,7 @@ impl eframe::App for Studio {
             }
             free = true;
             self.times_window(ctx);
+            self.midi_ops_window(ctx);
             if !self.strip_window(ctx) {
                 self.shortcuts(ctx);
             }

@@ -33,6 +33,24 @@ pub(super) struct Editors {
     pub pending: Option<Action>,
     /// How many notes were sounded.
     pub heard: usize,
+    /// The window that notes were chosen in last, and what was chosen in the
+    /// Edit window then.
+    recent: Option<(u64, Elsewhere)>,
+    /// Where the notes are that an operation changed.
+    pub changed: std::cell::RefCell<Option<BTreeSet<roll::Id>>>,
+}
+/// What is chosen in the Edit window: time on tracks, a clip, or notes.
+type Elsewhere = (
+    Option<((usize, usize), Range<u64>)>,
+    Option<(usize, usize)>,
+    u64,
+);
+/// Where the notes of an operation were chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Timeline,
+    Tracks,
+    Window(u64),
 }
 impl Editors {
     /// Fade out what still sounds and forget what is over.
@@ -53,6 +71,8 @@ impl Editors {
     pub fn reset(&mut self) {
         self.open.clear();
         self.edit.let_go();
+        self.recent = None;
+        self.changed.take();
         self.held = None;
         self.spot = None;
         self.mark = None;
@@ -140,6 +160,8 @@ pub(super) struct Editor {
     /// The Edit window's view when it was last followed.
     seen: Option<(f32, f64)>,
     played: bool,
+    /// The last turn of the hand that was noted.
+    turned: u64,
     /// Where time was taken hold of on the ruler.
     ruled: Option<u64>,
     hover: Option<(u64, u8)>,
@@ -179,6 +201,7 @@ impl Editor {
             fresh: true,
             seen: None,
             played: false,
+            turned: 0,
             ruled: None,
             hover: None,
         }
@@ -209,6 +232,7 @@ impl Editor {
 
 /// What a window asks of the program around it.
 enum Ask {
+    Operations,
     Twin,
     Target,
     Command(Do),
@@ -238,6 +262,68 @@ impl Studio {
         self.editors.next += 1;
         self.editors.open.push(Editor::new(id, track));
     }
+    fn elsewhere(&self) -> Elsewhere {
+        let span = self.span.as_ref();
+        let span = span.map(|s| (s.tracks().into_inner(), s.range()));
+        (span, self.selection, self.editors.edit.turn)
+    }
+    /// Remember the window that notes were chosen in last.
+    fn note_turn(&mut self, ed: &mut Editor) {
+        let turned = std::mem::replace(&mut ed.turned, ed.hand.turn) != ed.hand.turn;
+        if turned && !ed.hand.chosen.is_empty() {
+            self.editors.recent = Some((ed.id, self.elsewhere()));
+        }
+    }
+    /// The notes chosen last, in the Edit window or in a MIDI Editor. A range
+    /// of the timeline comes without them.
+    pub(super) fn chosen_notes(&self) -> Option<(Source, BTreeSet<roll::Id>)> {
+        let doc = self.doc.as_ref()?;
+        let window = self.editors.recent.as_ref().and_then(|(id, then)| {
+            let ed = self.editors.open.iter().find(|e| e.id == *id)?;
+            let notes = ed.hand.current(doc, &self.score, &list(&ed.shown));
+            let last = *then == self.elsewhere();
+            (!notes.is_empty()).then_some((last, Source::Window(*id), notes))
+        });
+        if let Some((true, source, notes)) = window {
+            return Some((source, notes));
+        }
+        if self.ranged() {
+            return Some((Source::Timeline, BTreeSet::new()));
+        }
+        let hand = &self.editors.edit;
+        let notes = hand.current(doc, &self.score, &self.instruments());
+        if !notes.is_empty() {
+            return Some((Source::Tracks, notes));
+        }
+        window.map(|(_, source, notes)| (source, notes))
+    }
+    /// An operation may move its notes to other places in their tracks. They
+    /// stay chosen where they were.
+    pub(super) fn keep_chosen(&mut self, source: Source) {
+        let Some((notes, doc)) = self.editors.changed.take().zip(self.doc.as_ref()) else {
+            return;
+        };
+        match source {
+            Source::Timeline => {}
+            Source::Tracks => self.editors.edit.choose(doc, notes),
+            Source::Window(id) => {
+                let mut open = self.editors.open.iter_mut();
+                let Some(ed) = open.find(|e| e.id == id) else {
+                    return;
+                };
+                ed.hand.choose(doc, notes);
+                ed.turned = ed.hand.turn;
+                self.editors.recent = Some((id, self.elsewhere()));
+            }
+        }
+    }
+    /// The MIDI Operations window belongs to the Edit window.
+    fn operations(&mut self, ctx: &egui::Context, page: Option<midi_ops::Page>) {
+        self.open_midi_ops(page);
+        let root = egui::ViewportId::ROOT;
+        ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Focus);
+        ctx.request_repaint_of(root);
+    }
     /// The chosen track, or the first one with notes.
     pub(super) fn midi_track(&self) -> Option<usize> {
         let doc = self.doc.as_ref()?;
@@ -259,6 +345,7 @@ impl Studio {
             let mut ed = self.editors.open.remove(n);
             let id = ed.id;
             let stays = self.midi_window(ctx, &mut ed, free, &mut space);
+            self.note_turn(&mut ed);
             // Opening another session closes every window at once.
             if stays && self.doc.is_some() {
                 self.editors.open.insert(n, ed);
@@ -347,6 +434,19 @@ impl Studio {
                 // Paste only arrives while the system's clipboard holds text.
                 ctx.copy_text("Bro Tools notes".into());
             }
+            return;
+        }
+        let page = ctx.input(|i| {
+            if i.modifiers != egui::Modifiers::ALT {
+                None
+            } else if i.key_pressed(Key::P) {
+                Some(midi_ops::Page::Duration)
+            } else {
+                i.key_pressed(Key::T).then_some(midi_ops::Page::Transpose)
+            }
+        });
+        if page.is_some() {
+            self.operations(ctx, page);
             return;
         }
         let action = ctx.input(|i| {
@@ -468,6 +568,7 @@ impl Studio {
         self.spot_note(ui.ctx(), Some(ed.id), &mut hand);
         ed.hand = hand;
         match asked {
+            Some(Ask::Operations) => self.operations(ui.ctx(), None),
             Some(Ask::Twin) => {
                 let id = self.editors.next;
                 self.editors.next += 1;
@@ -543,7 +644,7 @@ impl Studio {
             "TRACKS",
         );
         let place = Rect::from_min_size(head.min + vec2(52., 0.), vec2(98., 18.));
-        let tab = ui.interact(place, ui.id().with("operations"), egui::Sense::hover());
+        let tab = ui.interact(place, ui.id().with("operations"), egui::Sense::click());
         let dim = LABEL.gamma_multiply(0.4);
         text(
             ui,
@@ -553,7 +654,8 @@ impl Studio {
             dim,
             "MIDI OPERATIONS",
         );
-        tab.on_hover_text("MIDI Operations are not available yet");
+        let tab = tab.on_hover_text("Open the MIDI Operations window");
+        let operate = tab.clicked();
         let list_area = Rect::from_min_max(head.left_bottom(), area.max);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list_area));
         inner.set_clip_rect(list_area);
@@ -646,6 +748,9 @@ impl Studio {
         });
         if ed.pencil.is_empty() {
             ed.pencil.extend(ed.shown.first());
+        }
+        if operate {
+            self.operations(ui.ctx(), None);
         }
     }
 
@@ -1934,8 +2039,12 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
             ui.close();
         }
     }
-    for name in ["Mute", "MIDI Real-Time Properties", "MIDI Operations"] {
+    for name in ["Mute", "MIDI Real-Time Properties"] {
         ui.add_enabled(false, egui::Button::new(name));
+    }
+    if ui.button("MIDI Operations").clicked() {
+        *asked = Some(Ask::Operations);
+        ui.close();
     }
     ui.separator();
     ui.add_enabled(false, egui::Button::new("Open In Docked MIDI Editor"));

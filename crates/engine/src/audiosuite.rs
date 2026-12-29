@@ -261,7 +261,7 @@ impl AudioSuite {
             let room = work.room(&pieces, 0);
             let gain = pieces[0].clips[0].gain;
             let same = pieces[0].clips.iter().all(|c| c.gain == gain);
-            after = Some(gain).filter(|_| same && !self.reverse);
+            after = (same && !self.reverse).then_some(gain);
             pieces.truncate(1);
             span = pieces[0].start - room.grow[0]..pieces[0].end + room.grow[1];
         }

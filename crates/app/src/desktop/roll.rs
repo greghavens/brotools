@@ -679,6 +679,8 @@ pub(super) enum Did {
 /// The notes and time chosen in one pane, and the drag in progress there.
 #[derive(Clone, Default)]
 pub(super) struct Hand {
+    /// Grows whenever something else may be chosen.
+    pub turn: u64,
     pub chosen: BTreeSet<Id>,
     /// Chosen time takes the controllers along.
     pub span: Option<Range<u64>>,
@@ -703,7 +705,22 @@ impl Hand {
             self.drag = None;
         }
     }
+    /// The notes chosen now, or that chosen time covers, that have an end.
+    pub fn current(&self, doc: &Session, score: &Score, tracks: &[usize]) -> BTreeSet<Id> {
+        let mut all = match &self.span {
+            Some(span) => begun(doc, score, &self.covered(tracks), span),
+            None => self.chosen.clone(),
+        };
+        let same = |t: usize| {
+            let now = doc.tracks.get(t).and_then(|t| t.midi.as_ref());
+            let old = self.seen.get(&t);
+            now.zip(old).is_some_and(|(n, o)| Arc::ptr_eq(&n.events, o))
+        };
+        all.retain(|id| (self.span.is_some() || same(id.0)) && read(doc, score, *id).is_some());
+        all
+    }
     pub fn choose(&mut self, doc: &Session, chosen: BTreeSet<Id>) {
+        self.turn += 1;
         self.seen.clear();
         for (t, _) in &chosen {
             if let Some(m) = doc.tracks.get(*t).and_then(|t| t.midi.as_ref()) {
@@ -714,6 +731,7 @@ impl Hand {
     }
     /// Choose time by hand, which means every track in view.
     pub fn time(&mut self, range: Option<Range<u64>>) {
+        self.turn += 1;
         self.span = range.filter(|r| !r.is_empty());
         self.scope = None;
     }
@@ -740,7 +758,10 @@ impl Hand {
         }
     }
     pub fn let_go(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            turn: self.turn + 1,
+            ..Self::default()
+        };
     }
     pub fn dragging(&self) -> bool {
         self.drag.is_some()

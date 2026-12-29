@@ -151,7 +151,27 @@ impl Studio {
                         }
                     }
                 });
-                later(ui, &["Event Operations"]);
+                ui.menu_button("MIDI Operations", |ui| {
+                    let mut item = |ui: &mut egui::Ui, name, keys, page| {
+                        let button = egui::Button::new(name).shortcut_text(keys);
+                        if ui.add_enabled(open, button).clicked() {
+                            ui.close();
+                            self.open_midi_ops(page);
+                        }
+                    };
+                    item(ui, "MIDI Operations Window", "", None);
+                    later(ui, &["Quantize…", "Restore Performance…"]);
+                    later(ui, &["Flatten Performance…"]);
+                    for (name, keys, page) in [
+                        ("Change Velocity…", "", midi_ops::Page::Velocity),
+                        ("Change Duration…", "Alt+P", midi_ops::Page::Duration),
+                        ("Transpose…", "Alt+T", midi_ops::Page::Transpose),
+                    ] {
+                        item(ui, name, keys, Some(page));
+                    }
+                    later(ui, &["Select/Split Notes…", "Input Quantize…"]);
+                    later(ui, &["Step Input…"]);
+                });
                 later(ui, &["Beat Detective"]);
                 let identify = egui::Button::new("Identify Beat…").shortcut_text("Ctrl+I");
                 if ui.add_enabled(open, identify).clicked() {

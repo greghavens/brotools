@@ -231,7 +231,7 @@ impl Studio {
         done
     }
     /// Every track that can hold notes.
-    fn instruments(&self) -> Vec<usize> {
+    pub(super) fn instruments(&self) -> Vec<usize> {
         let tracks = self.doc.iter().flat_map(|d| d.tracks.iter().enumerate());
         let own = tracks.filter(|(_, t)| t.midi.is_some());
         own.map(|(i, _)| i).collect()

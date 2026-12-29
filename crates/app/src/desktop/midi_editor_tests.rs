@@ -976,3 +976,54 @@ fn an_alt_click_among_notes_sets_the_pre_roll_and_a_drag_still_selects() {
     assert_eq!(rig.studio.editors.edit.chosen.len(), 1);
     assert_eq!(rig.studio.rolls.amounts, amounts);
 }
+/// Carry out an operation as its window does, with the editor in the list.
+fn operate(rig: &mut Rig, change: midi_ops::Change) {
+    rig.studio.note_turn(&mut rig.ed);
+    let blank = Editor::new(99, 0);
+    let ed = std::mem::replace(&mut rig.ed, blank);
+    let id = ed.id;
+    rig.studio.editors.open.push(ed);
+    let command = edits::Command::Notes(change);
+    rig.studio.action(Action::Command(command));
+    let open = &mut rig.studio.editors.open;
+    let at = open.iter().position(|e| e.id == id).unwrap();
+    rig.ed = open.remove(at);
+    rig.frame(vec![]);
+}
+fn octave() -> midi_ops::Change {
+    midi_ops::Change::Transpose(brotools_engine::Pitch::By(12))
+}
+#[test]
+fn operations_change_the_notes_chosen_last_and_keep_them() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 960, 240), note(64, 1920, 240)]);
+    rig.click(rig.at(1000, 62));
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    operate(&mut rig, octave());
+    let keys = |rig: &Rig| rig.notes(0).iter().map(|n| n.0).collect::<Vec<_>>();
+    assert_eq!(keys(&rig), [60, 74, 64], "{}", rig.studio.status);
+    // The same note is still chosen, so a second one goes on with it.
+    operate(&mut rig, octave());
+    assert_eq!(keys(&rig), [60, 86, 64]);
+    assert_eq!(rig.steps(), 2);
+    // A range laid down on the timeline later counts, and not the window.
+    let mut span = tools::Span::new(0, 0);
+    span.extend(0, 100);
+    rig.studio.span = Some(span);
+    operate(&mut rig, octave());
+    assert_eq!(keys(&rig), [72, 86, 64]);
+    // Until something is chosen in the window again.
+    rig.click(rig.at(2000, 64));
+    operate(&mut rig, octave());
+    assert_eq!(keys(&rig), [72, 86, 76]);
+}
+#[test]
+fn operations_open_from_the_window() {
+    let mut rig = Rig::new(&[note(60, 0, 240)]);
+    rig.key(Key::T, Modifiers::ALT);
+    let window = &mut rig.studio.editing.midi_ops;
+    assert!(std::mem::take(&mut window.open));
+    assert!(window.page == midi_ops::Page::Transpose);
+    rig.key(Key::P, Modifiers::ALT);
+    assert!(rig.studio.editing.midi_ops.open);
+    assert!(rig.studio.editing.midi_ops.page == midi_ops::Page::Duration);
+}
