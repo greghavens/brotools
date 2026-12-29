@@ -1,4 +1,8 @@
 //! Edits that go back into the session they were made in.
+use super::super::{
+    clips::Heard,
+    tree::{Node, Part},
+};
 use super::*;
 use brotools_engine::{Clip, FadeShape, Fades, Location, Track};
 use std::path::PathBuf;
@@ -286,14 +290,35 @@ fn tracks_are_recognized_after_renaming_removing_and_copying() {
     assert_eq!(lost, ["Sample rate", "Mono: clips", "Twin: new track"]);
 }
 
+/// Whether a clip record has more than the one straight line of plain clips.
+fn warped(node: &Node) -> bool {
+    node.parts.iter().any(|p| match p {
+        Part::Node(n) => warped(n),
+        Part::Bytes(b) => node.kind == 0x2636 && b.len() != 62,
+    })
+}
 /// Moves a clip on every track of a real session, and cuts another in two.
 pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
     let doc = Document::decode(raw).unwrap();
     let opened = super::super::assemble(&doc, audio, true, super::super::Place::Keep(&project));
-    let mut now = opened.unwrap().session;
+    let opened = opened.unwrap();
+    let mut now = opened.session;
+    let mut tree = super::super::tree::Document::read(raw).unwrap();
+    let records = tree.table(0x262a).unwrap().clone();
+    let lists = tree.table(0x1054).unwrap().clone();
+    let stretched = |origin: Option<u64>| {
+        let lane = opened.lanes.iter().find(|l| Some(l.origin) == origin);
+        let lane = lane.unwrap();
+        let event = lane.events[0];
+        let index = doc.playlists[lane.list].events[event].index;
+        let list = lists.of(0x1052).nth(lane.list).unwrap();
+        let row = list.of(0x1050).nth(event).unwrap();
+        row.of(0x104f).any(|c| c.parts.len() > 1) || warped(records.of(0x2629).nth(index).unwrap())
+    };
     now.bind_media(&project).unwrap();
     let (mut moved, mut cut) = (0, 0);
+    let mut beyond = Vec::new();
     for track in now.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
         let end = track
             .clips
@@ -303,6 +328,12 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             .unwrap();
         let mut again = track.clips[0].clone();
         again.fades = None;
+        // No part can be cut out of a stretched clip, and there is no place yet
+        // for the gain and the effects of one.
+        let bent = again.frames > 1_000 && stretched(track.origin);
+        if bent || Heard::of(&again).is_none() {
+            beyond.push(format!("{}: clips", track.name));
+        }
         again.start = end + 48_000;
         track.clips.push(again.clone());
         moved += 1;
@@ -321,6 +352,7 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         lost.len()
     );
     lost.iter().take(12).for_each(|l| println!("  {l}"));
+    assert_eq!(lost, beyond);
     let out = tempfile::tempdir().unwrap();
     let again = out.path().join("Again.ptx");
     fs::write(&again, &bytes).unwrap();
@@ -530,4 +562,54 @@ fn markers_without_a_place_are_named() {
         desk.now.locations.push(long.clone());
         assert_eq!(desk.save(), (desk.raw.clone(), vec!["Markers".into()]));
     }
+}
+
+#[test]
+fn a_marker_is_told_from_others_with_its_number() {
+    // Opening skips the first row, which has no name.
+    let rows = [
+        full_marker(7, " ", 48_000, &[1]),
+        full_marker(7, "Verse", 96_000, &[2]),
+        full_marker(8, "Hook", 144_000, &[3]),
+    ];
+    let mut desk = marked(&rows, &[]);
+    assert_eq!(desk.now.locations.len(), 2);
+    desk.now.locations[0].name = "Bridge".into();
+    let (saved, lost) = desk.save();
+    assert_eq!(lost, Vec::<String>::new());
+    let doc = Document::decode(&saved).unwrap();
+    let all = doc.markers.iter().map(|m| m.name.as_str());
+    assert_eq!(all.collect::<Vec<_>>(), [" ", "Bridge", "Hook"]);
+}
+
+#[test]
+fn a_marker_beyond_the_timeline_stops_all_markers_and_nothing_else() {
+    let mut desk = marked(&some_markers(), &[]);
+    desk.now.locations[0].name = "Start".into();
+    desk.now.locations[1].start = (1 << 53) + 1;
+    desk.track("Mono").clips[2].start += 5;
+    let (saved, lost) = desk.save();
+    assert_eq!(lost, ["Markers"]);
+    assert!(saved != desk.raw);
+    let doc = Document::decode(&saved).unwrap();
+    let all = doc.markers.iter().map(|m| m.name.as_str());
+    assert_eq!(all.collect::<Vec<_>>(), ["Intro", "Verse", "Hook"]);
+}
+
+#[test]
+fn small_moves_without_a_mixer_are_not_taken_for_saved() {
+    use brotools_engine::GainPoint;
+    let mut desk = Desk::new(&sample());
+    let up = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    desk.track("Mono").gain_points = vec![up(0, 1.), up(48_000, 0.99)].into();
+    let (saved, lost) = desk.save();
+    assert!(saved == desk.raw);
+    assert_eq!(lost, ["Mono: volume automation"]);
+    desk.track("Mono").gain_points = vec![].into();
+    desk.track("Mono").gain = 0.999;
+    assert_eq!(desk.save().1, ["Mono: fader"]);
 }
