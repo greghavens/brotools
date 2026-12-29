@@ -1228,3 +1228,26 @@ fn a_closer_look_leaves_the_chosen_tracks() -> Result<()> {
     assert_eq!(w.studio.chosen(), set([1]));
     Ok(())
 }
+#[test]
+fn a_closed_folder_shows_its_tracks_in_the_universe() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        Ok(set([d.move_to_new_folder(
+            &set([0, 1]),
+            "F",
+            false,
+            false,
+        )?]))
+    })?;
+    act(&mut w, Do::FoldThis(0));
+    w.studio.universe.open = true;
+    let inks = [1, 2].map(|i| tracks::color(doc(&w), i));
+    let bars = w.shapes(vec![]).into_iter().filter_map(|s| match s {
+        // The first line starts at the top of the window.
+        egui::Shape::Rect(r) if r.rect.top() == 1.5 => Some(r.fill),
+        _ => None,
+    });
+    let bars = bars.collect::<Vec<_>>();
+    assert!(inks.iter().any(|ink| bars.contains(ink)), "{bars:?}");
+    Ok(())
+}
