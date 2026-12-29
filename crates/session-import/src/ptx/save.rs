@@ -523,7 +523,10 @@ pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Ve
     let states = states(&plain, &plain).map(|s| s.0);
     let mut out = Vec::<Lost>::new();
     for mut one in lost {
-        if (one.what == "clip colors" || one.what == "input" || states.contains(&one.what))
+        if (one.what == "clip colors"
+            || one.what == "performance to restore"
+            || one.what == "input"
+            || states.contains(&one.what))
             && let Some((Some(origin), _)) = one.track
             && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
         {
@@ -755,6 +758,16 @@ fn titled(midi: &MidiTrack) -> Option<(&[u8], &[midi::Event])> {
     let title = first.tick == 0 && first.meta == Some(TITLE);
     title.then_some((&*first.data, rest))
 }
+/// The notes without how they were played, which is reported on its own.
+fn unmarked(midi: &MidiTrack) -> MidiTrack {
+    let mut midi = midi.clone();
+    if midi.events.iter().any(|e| e.was.is_some()) {
+        for e in std::sync::Arc::make_mut(&mut midi.events) {
+            e.was = None;
+        }
+    }
+    midi
+}
 /// Gives `b` the values of `a` that the original format cannot tell apart.
 fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     // The original format is coarser than ours. Half a step is no loss.
@@ -784,10 +797,11 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     }
     if same_clips(&clips::uncolored(&a.clips), &clips::uncolored(&b.clips)) {
         // The file has no place for the colors, so they are not taken along.
-        let kept = b.clips.iter().map(|c| c.props.color).collect::<Vec<_>>();
+        let kept = b.clips.iter().map(|c| (c.props.color, c.props.moved));
+        let kept = kept.collect::<Vec<_>>();
         b.clips.clone_from(&a.clips);
-        for (clip, color) in b.clips.iter_mut().zip(kept) {
-            clip.props.color = color;
+        for (clip, own) in b.clips.iter_mut().zip(kept) {
+            (clip.props.color, clip.props.moved) = own;
         }
     }
     if let (Some(x), Some(y)) = (&a.midi, &mut b.midi) {
@@ -829,7 +843,12 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     } = a;
     // The format has no place for them.
     let painted = a.clips.iter().any(|c| c.props.color.is_some());
+    let changed = |m: &MidiTrack| m.events.iter().any(|e| e.was.is_some());
+    let changed =
+        a.midi.as_ref().is_some_and(changed) || a.clips.iter().any(|c| c.props.moved != 0);
     let (mut plain, mut b) = (a.clone(), b.clone());
+    plain.midi = a.midi.as_ref().map(unmarked);
+    b.midi = b.midi.as_ref().map(unmarked);
     plain.clips = clips::uncolored(&a.clips);
     b.clips = clips::uncolored(&b.clips);
     let a = &plain;
@@ -852,6 +871,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("output and sends", a.routing == b.routing),
         ("plug-ins", a.inserts == b.inserts),
         ("clip colors", !painted),
+        ("performance to restore", !changed),
     ]
     .into_iter()
     .chain(states(&a.props, &b.props))
