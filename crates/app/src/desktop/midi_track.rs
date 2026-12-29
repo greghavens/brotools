@@ -102,8 +102,11 @@ impl Strip<'_> {
             }
             return false;
         }
+        let drew = hand.drawing();
         did.extend(hand.touch(ui, touch, &pane, self.mode == tools::Mode::Spot));
-        if touch.clicked() || touch.drag_started() {
+        // What a stroke of the pencil will choose is there when it ends.
+        let took = touch.drag_started() && !hand.drawing();
+        if touch.clicked() || took || drew && touch.drag_stopped() {
             // The track is chosen, whatever became of its notes.
             hand.turn += 1;
             *lane = Some(self.track);
@@ -208,9 +211,13 @@ impl Studio {
         if did.is_empty() {
             return;
         }
-        // Notes were taken hold of, so nothing else is.
-        self.selection = None;
-        self.span = None;
+        // Notes were taken hold of, so nothing else is. A stroke of the pencil
+        // chooses its notes once it wrote them.
+        let nothing = |d: &Did| matches!(d, Did::Preview(..) | Did::Crowd);
+        if !did.iter().all(nothing) {
+            self.selection = None;
+            self.span = None;
+        }
         let mut hand = std::mem::take(&mut self.editors.edit);
         self.editors.away = true;
         self.obey(&mut hand, None, did);
