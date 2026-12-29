@@ -397,7 +397,7 @@ impl Studio {
             .show(|ui| self.nudge_menu(ui));
     }
     /// Pre-roll, the timeline selection and their lengths.
-    fn readouts(&self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
+    fn readouts(&mut self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
         let (area, first, step, columns) = match form {
             Form::Bar => (at(o, 7., 10., 45., 300.), 16., 13., [80., 152., 204., 302.]),
             Form::Full => (
@@ -419,7 +419,7 @@ impl Studio {
             .map_or(self.cursor..self.cursor, tools::Span::range);
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
         let none = rulers::show_length(self.units, 0, 0, &bars);
-        let rolls = ["Pre-roll", "Post-roll", "Fade-in"];
+        let rolls = [rolls::NAMES[0], rolls::NAMES[1], "Fade-in"];
         let selection = [
             ("Start", read(range.start)),
             ("End", read(range.end)),
@@ -433,7 +433,15 @@ impl Studio {
                 (columns[2], 9., C::WHITE, name),
                 (columns[3], 11., NUMBER, &*value),
             ] {
+                if n < 2 && (x == columns[0] || x == columns[1]) {
+                    continue;
+                }
                 text(ui, o + vec2(x, y), Align2::RIGHT_CENTER, size, ink, words);
+            }
+            if n < 2 {
+                let row = |from: f32, to: f32| at(o, y - step / 2., from, step, to - from);
+                let button = row(columns[0] - 38., columns[0] + 2.);
+                self.roll_field(ui, n, button, row(columns[0] + 4., columns[1] + 2.));
             }
         }
     }
