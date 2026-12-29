@@ -711,7 +711,15 @@ impl Studio {
             }
             &Command::Color(Paint::Tracks, color) => {
                 let tracks = self.painted_tracks().ok_or("select a track first")?;
-                doc.set_color(&tracks, color)?;
+                if self.span.is_some() {
+                    // The lanes in the range, without other takes of them.
+                    let rows = &doc.linked(tracks.iter().copied()) | &tracks;
+                    for t in rows {
+                        doc.tracks[t].props.color = color;
+                    }
+                } else {
+                    doc.set_color(&tracks, color)?;
+                }
                 "Colored the track".into()
             }
             &Command::Color(Paint::Clips, color) => {
