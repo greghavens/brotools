@@ -425,8 +425,11 @@ mod tests {
         assert_eq!(bars.length(from, to), "1|1|000");
         assert_eq!(bars.on(from, [1, 1, 0]), to);
         // Here the second bar is cut short.
-        for signs in [sixth, [(0, 4, 2), (ppq * 5, 6, 3), (ppq * 8, 3, 1)]] {
-            let doc = session(&signs);
+        let short = [(0, 4, 2), (ppq * 5, 6, 3), (ppq * 8, 3, 1)];
+        for (signs, finer) in [(sixth, 1), (short, 1), (sixth, 4), (short, 4)] {
+            let mut doc = session(&signs.map(|(tick, b, u)| (tick * finer, b, u)));
+            let ppq = ppq * finer;
+            doc.tracks[0].midi.as_mut().unwrap().ppq = ppq as u16;
             let score = Score::compile(&doc).unwrap();
             let bars = Bars::new(&doc, &score);
             for from in 0..20 {
@@ -434,6 +437,12 @@ mod tests {
                     let (from, to) = (bars.frame(from * ppq / 2), bars.frame(to * ppq / 2));
                     let long = beats::parts(&bars.length(from, to), [0; 3]).unwrap();
                     assert_eq!(bars.on(from, long), to, "{long:?}");
+                    // The counter has 960 ticks. What lies between them is
+                    // left out, as it is of every place.
+                    if finer == 4 {
+                        let odd = bars.frame(bars.tick(to) + 1);
+                        assert_eq!(bars.length(from, odd), bars.length(from, to));
+                    }
                 }
             }
         }
