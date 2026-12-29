@@ -185,7 +185,15 @@ impl Held {
         was.release = midi::first(was.release, old.off.1, &self.off.1);
         self.was = was.boxed();
     }
-    fn on(&self) -> Event {
+    /// End it earlier. The length it was played with no longer says anything.
+    pub fn shorten(&mut self, stop: u64) {
+        self.stop = stop;
+        if let Some(mut was) = self.was.take() {
+            was.length = None;
+            self.was = was.boxed();
+        }
+    }
+    pub fn on(&self) -> Event {
         Event {
             tick: self.start,
             status: 0x90 | self.key.0,
@@ -194,7 +202,7 @@ impl Held {
             was: self.was.clone(),
         }
     }
-    fn end(&self) -> Event {
+    pub fn end(&self) -> Event {
         Event {
             tick: self.stop,
             status: self.off.0 | self.key.0,
@@ -227,7 +235,7 @@ pub enum Close {
 type Place = Option<(u64, u64)>;
 
 /// The channel and kind of an event, with the number of a controller or key.
-fn kind(e: &Event) -> (u8, Option<u8>) {
+pub(super) fn kind(e: &Event) -> (u8, Option<u8>) {
     let numbered = matches!(e.status >> 4, 0xa | 0xb);
     (e.status, e.data.first().copied().filter(|_| numbered))
 }
@@ -315,7 +323,7 @@ impl Sheet {
         event.meta.is_none()
     }
     /// Whether an event goes with this range, as its note does.
-    fn within(&self, (e, n): &Part, range: &Range<u64>) -> bool {
+    pub fn within(&self, (e, n): &Part, range: &Range<u64>) -> bool {
         match n {
             Some(n) => range.contains(&self.notes[*n].start),
             None => Self::plays(e) && range.contains(&e.tick),
@@ -480,7 +488,7 @@ impl Sheet {
     }
     /// The first end of a key is that of its first note. Where several of a key
     /// begin or end at one tick, put them in the order that says so.
-    fn pair(&mut self, notes: &BTreeSet<usize>) {
+    pub fn pair(&mut self, notes: &BTreeSet<usize>) {
         self.order(notes, true);
         self.order(notes, false);
     }
@@ -548,7 +556,7 @@ impl Sheet {
     /// Add events that keep their own order too. At one tick, those up to the
     /// last end of a note go ahead of what was there and the rest behind it.
     /// Those that find the events they came from take their old places.
-    fn add(&mut self, notes: Vec<Held>, mut new: Vec<(Part, Option<usize>)>) {
+    pub fn add(&mut self, notes: Vec<Held>, mut new: Vec<(Part, Option<usize>)>) {
         new.sort_by_key(|((e, _), _)| e.tick);
         // Events from several places can meet at one tick. Their own order
         // counts more than where each of them was among others.
@@ -574,6 +582,23 @@ impl Sheet {
         let new = new.collect();
         self.merge(new);
         self.notes.extend(notes);
+    }
+    /// Give a note without an end one, which `pair` puts in order.
+    pub fn finish(&mut self, on: &Event, stop: u64) -> Option<usize> {
+        let id = self.notes.len();
+        let open = |(e, n): &&mut Part| n.is_none() && e == on;
+        self.events.iter_mut().find(open)?.1 = Some(id);
+        let note = Held {
+            start: on.tick,
+            stop,
+            key: (on.status & 15, on.data[0]),
+            velocity: on.data[1],
+            off: (0x80, 64),
+            was: on.was.clone(),
+        };
+        self.merge(vec![(Among::Before, (note.end(), Some(id)))]);
+        self.notes.push(note);
+        Some(id)
     }
     /// Cut the notes that sound across any of these ticks.
     fn cut(&mut self, at: &BTreeSet<u64>) -> Result<()> {
