@@ -275,8 +275,11 @@ fn only_right_numbers_are_read() {
 #[test]
 fn rows_in_another_order_than_the_strips_are_left_alone() {
     // The strips point at the right names, and only their order is another one.
-    let blocks = tables(&[]);
+    let blocks = several(&[]);
     let read = check::order::tracks(&document(&blocks, 0xc5));
+    let [_, mono, _, wide, _] = read.order[..] else {
+        panic!("not five tracks")
+    };
     let mut turned = blocks.clone();
     let own = turned.iter_mut().find(|b| b[7..9] == [0x15, 0x10]).unwrap();
     let rows = check::blocks(own, (9, own.len()));
@@ -287,8 +290,8 @@ fn rows_in_another_order_than_the_strips_are_left_alone() {
     rows.reverse();
     *own = super::list(0x1015, &rows);
     let mut data = unmask(&document(&turned, 0xc5));
-    let mono = &read.spots[&read.order[1]];
-    let wide = &read.spots[&read.order[3]];
+    let (mono, wide) = (&read.spots[&mono], &read.spots[&wide]);
+    assert_eq!([mono.len(), wide.len()], [4, 4]);
     for (spots, place, row) in [(mono, 4u32, 1u32), (wide, 2, 0)] {
         for (n, at) in spots.iter().enumerate() {
             let value = if n == 0 { place } else { row };
