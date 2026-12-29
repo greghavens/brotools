@@ -413,7 +413,7 @@ impl Score {
 
     /// The same by tick, with the microseconds up to there times the ticks in
     /// a quarter note.
-    pub(super) fn tempo_events(&self) -> Vec<(u64, u128, u32)> {
+    pub fn tempo_events(&self) -> Vec<(u64, u128, u32)> {
         let all = self.clock.as_ref().map(|c| c.segments.clone());
         all.unwrap_or_else(|| vec![(0, 0, 500_000)])
     }

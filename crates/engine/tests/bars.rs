@@ -1,0 +1,506 @@
+//! Change Meter, through the public session API.
+use brotools_engine::{
+    Beat, Clip, GainPoint, Location, Meter, Place, Reach, Realign, Result, Session, Track,
+    midi::{Event, MidiTrack, Score},
+};
+use std::sync::Arc;
+
+const ALL: Realign = Realign::Bars { samples: true };
+const THREE: Meter = Meter { beats: 3, unit: 4 };
+const FOUR: Meter = Meter { beats: 4, unit: 4 };
+
+fn clip(start: u64, frames: u64) -> Clip {
+    Clip {
+        muted: false,
+        sha256: None,
+        media: "a.wav".into(),
+        right: None,
+        start,
+        offset: 0,
+        frames,
+        gain: 1.,
+        fades: None,
+        props: Default::default(),
+    }
+}
+/// A note and a clip on every beat of eight bars at 120, a quarter being 480
+/// ticks and half a second.
+fn session(rate: u32) -> Session {
+    let mut audio = Track::auxiliary("Audio".into());
+    audio.routing.auxiliary = false;
+    let beat = u64::from(rate) / 2;
+    audio.clips = (0..32).map(|n| clip(n * beat, beat)).collect();
+    let point = |n: u64| GainPoint {
+        frame: n * beat,
+        gain: n as f32 / 32.,
+        step: true,
+    };
+    audio.gain_points = (0..32).map(point).collect();
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let mut midi = MidiTrack::empty(480, "Keys");
+    let note = |n: u64| {
+        let key = 36 + n as u8;
+        let event = |tick, status, velocity| Event {
+            tick,
+            status,
+            meta: None,
+            data: vec![key, velocity],
+        };
+        [event(n * 480, 0x90, 100), event(n * 480 + 240, 0x80, 0)]
+    };
+    let events = Arc::make_mut(&mut midi.events);
+    events.splice(1..1, (0..32).flat_map(note));
+    events.last_mut().unwrap().tick = 32 * 480;
+    keys.midi = Some(midi);
+    let spot = |number, bar: u64| Location {
+        number,
+        name: format!("Bar {bar}"),
+        start: (bar - 1) * beat * 4,
+        end: None,
+        comments: String::new(),
+    };
+    Session {
+        version: 1,
+        sample_rate: rate,
+        locations: vec![spot(1, 1), spot(2, 3), spot(3, 7)],
+        minimum_frames: None,
+        tracks: vec![audio, keys],
+        grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
+        bit_depth: Default::default(),
+        container: Default::default(),
+        song: None,
+        split_stereo: false,
+    }
+}
+/// The key and tick of every note.
+fn notes(doc: &Session) -> Vec<(u8, u64)> {
+    let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+    let on = events.iter().filter(|e| e.status == 0x90);
+    on.map(|e| (e.data[0] - 36, e.tick)).collect()
+}
+fn meters(doc: &Session) -> Vec<(u64, u8, u8)> {
+    let song = doc.song.as_ref().unwrap();
+    let all = song.events.iter().filter(|e| e.meta == Some(0x58));
+    all.map(|e| (e.tick, e.data[0], 1 << e.data[1])).collect()
+}
+/// Notes and clips that began together still do.
+fn aligned(doc: &Session, slack: u64) -> Result<()> {
+    let score = Score::compile(doc)?;
+    for (key, tick) in notes(doc) {
+        let at = score.frame_at_tick(tick)?;
+        // Each step of the volume names its beat.
+        let points = &doc.tracks[0].gain_points;
+        let next = points.partition_point(|p| p.frame <= at + slack);
+        let heard = points[next - 1].gain * 32.;
+        assert_eq!(heard.round() as u8, key, "the volume at {at}");
+        let clips = &doc.tracks[0].clips;
+        let near = clips.iter().any(|c| c.start.abs_diff(at) <= slack);
+        assert!(near, "no clip at note {key}, {at}");
+    }
+    Ok(())
+}
+
+#[test]
+fn bars_get_a_meter_and_what_follows_moves_up() -> Result<()> {
+    for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+        let was = session(rate);
+        let mut doc = was.clone();
+        // Two bars of four become two of three, so two beats go.
+        assert_eq!(doc.bars_for(3, 2, THREE)?, 3);
+        let reach = Reach::Bars { old: 2, new: 2 };
+        assert_eq!(doc.change_meter(3, THREE, reach, ALL)?, 5);
+        assert_eq!(meters(&doc), [(8 * 480, 3, 4), (14 * 480, 4, 4)]);
+        let kept = notes(&doc);
+        assert_eq!(kept.len(), 30);
+        assert_eq!((kept[13], kept[14]), ((13, 13 * 480), (16, 14 * 480)));
+        aligned(&doc, 0)?;
+        let beat = u64::from(rate) / 2;
+        assert_eq!(doc.tracks[0].clips.len(), 30);
+        let spots = doc.locations.iter().map(|l| l.start / beat);
+        assert_eq!(spots.collect::<Vec<_>>(), [0, 8, 22]);
+        // Three bars of three are longer than two of four by one beat.
+        let mut doc = was.clone();
+        let reach = Reach::Bars { old: 2, new: 3 };
+        assert_eq!(doc.change_meter(3, THREE, reach, ALL)?, 6);
+        assert_eq!(notes(&doc)[16], (16, 17 * 480));
+        assert_eq!(meters(&doc), [(8 * 480, 3, 4), (17 * 480, 4, 4)]);
+        assert_eq!(doc.tracks[0].clips[16].start, 17 * beat);
+    }
+    Ok(())
+}
+#[test]
+fn the_ruler_alone_leaves_music_in_place() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.change_meter(5, THREE, Reach::End, Realign::Meter)?;
+    let was = doc.clone();
+    doc.change_meter(3, THREE, Reach::Bars { old: 1, new: 1 }, Realign::Meter)?;
+    // The later change moves up by the missing beat.
+    let all = [(8 * 480, 3, 4), (11 * 480, 4, 4), (15 * 480, 3, 4)];
+    assert_eq!(meters(&doc), all);
+    assert_eq!((&doc.tracks, &doc.locations), (&was.tracks, &was.locations));
+    let tempos = |doc: &Session| Score::compile(doc).map(|s| s.tempos());
+    assert_eq!(tempos(&doc)?, tempos(&was)?);
+    Ok(())
+}
+#[test]
+fn a_meter_can_reach_the_next_one_or_the_end() -> Result<()> {
+    let six = Meter { beats: 6, unit: 8 };
+    let mut doc = session(48_000);
+    doc.change_meter(5, THREE, Reach::Meter, ALL)?;
+    assert_eq!(meters(&doc), [(16 * 480, 3, 4)]);
+    let mut other = doc.clone();
+    // Four bars of four are closest to five of six eighths.
+    assert_eq!(doc.change_meter(1, six, Reach::Meter, ALL)?, 6);
+    assert_eq!(meters(&doc), [(0, 6, 8), (15 * 480, 3, 4)]);
+    aligned(&doc, 0)?;
+    other.change_meter(2, six, Reach::End, ALL)?;
+    assert_eq!(meters(&other), [(4 * 480, 6, 8)]);
+    assert_eq!(notes(&other), notes(&session(48_000)));
+    // Back to what it was before leaves no needless change.
+    other.change_meter(2, FOUR, Reach::End, ALL)?;
+    assert_eq!(meters(&other), []);
+    Ok(())
+}
+#[test]
+fn audio_stays_if_it_is_told_to() -> Result<()> {
+    let mut doc = session(48_000);
+    let was = doc.clone();
+    let reach = Reach::Bars { old: 1, new: 1 };
+    let only = Realign::Bars { samples: false };
+    doc.change_meter(1, THREE, reach, only)?;
+    assert_eq!(doc.tracks[0], was.tracks[0]);
+    assert_eq!(doc.locations, was.locations);
+    assert_eq!(notes(&doc)[3], (4, 3 * 480));
+    Ok(())
+}
+#[test]
+fn a_long_note_stays_whole_and_a_clip_is_cut() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.tracks[0].clips = vec![clip(0, 16 * 24_000)];
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    // The first note sounds for eight beats.
+    let off = events.iter().position(|e| e.status == 0x80).unwrap();
+    let mut end = events.remove(off);
+    end.tick = 8 * 480;
+    let at = events.partition_point(|e| e.tick < end.tick);
+    events.insert(at, end);
+    doc.change_meter(1, THREE, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    let score = Score::compile(&doc)?;
+    let long = score.notes[1].iter().find(|n| n.key == 36).unwrap();
+    assert_eq!((long.start, long.stop), (0, 8 * 24_000));
+    let clips = doc.tracks[0].clips.iter();
+    let clips = clips.map(|c| (c.start, c.offset, c.frames));
+    let parts = [(0, 0, 72_000), (72_000, 96_000, 12 * 24_000)];
+    assert_eq!(clips.collect::<Vec<_>>(), parts);
+    Ok(())
+}
+#[test]
+fn what_cannot_move_refuses_all_of_it() -> Result<()> {
+    let reach = Reach::Bars { old: 1, new: 1 };
+    let refused = |doc: &Session, bar, meter, reach, why: &str| {
+        let mut next = doc.clone();
+        let error = next.change_meter(bar, meter, reach, ALL).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        assert_eq!(&next, doc);
+    };
+    let mut doc = session(48_000);
+    refused(&doc, 0, THREE, reach, "count from 1");
+    refused(&doc, u64::MAX, THREE, reach, "too far");
+    refused(&doc, 1, Meter { beats: 0, unit: 4 }, reach, "a meter has");
+    refused(
+        &doc,
+        1,
+        THREE,
+        Reach::Bars { old: 0, new: 1 },
+        "one or more",
+    );
+    refused(
+        &doc,
+        1,
+        THREE,
+        Reach::Bars { old: 1, new: 0 },
+        "one or more",
+    );
+    let far = Reach::Bars {
+        old: 1,
+        new: u64::MAX / 2,
+    };
+    refused(&doc, 1, THREE, far, "past the end");
+    doc.tracks[0].clips[20].props.lock.time = true;
+    refused(&doc, 1, THREE, reach, "time locked");
+    // Behind it nothing moves the clip.
+    doc.change_meter(6, THREE, reach, ALL)?;
+    doc.tracks[0].clips.last_mut().unwrap().props.lock.edit = true;
+    refused(&doc, 6, FOUR, reach, "edit locked");
+    doc.allow_locked(|d| d.change_meter(6, FOUR, reach, ALL))?;
+    Ok(())
+}
+#[test]
+fn controllers_of_a_cut_beat_still_count() -> Result<()> {
+    let mut doc = session(48_000);
+    let event = |tick, status, data: &[u8]| Event {
+        tick,
+        status,
+        meta: None,
+        data: data.to_vec(),
+    };
+    // The pedal goes down in the third beat and up in the fourth, and a bank
+    // is chosen ahead of a program and another one behind it.
+    let new = [
+        event(970, 0xb0, &[64, 127]),
+        event(1450, 0xb0, &[64, 0]),
+        event(1460, 0xb0, &[0, 1]),
+        event(1470, 0xc0, &[5]),
+        event(1480, 0xe0, &[0, 10]),
+        event(1490, 0xe0, &[0, 64]),
+        event(1500, 0xb0, &[0, 2]),
+    ];
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    for e in new {
+        let at = events.partition_point(|x| x.tick <= e.tick);
+        events.insert(at, e);
+    }
+    doc.change_meter(1, THREE, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+    let there = events.iter().filter(|e| e.tick == 1440);
+    let there = there
+        .map(|e| (e.status, e.data.clone()))
+        .collect::<Vec<_>>();
+    let wanted = [
+        (0xb0, vec![64, 0]),
+        (0xb0, vec![0, 1]),
+        (0xc0, vec![5]),
+        (0xe0, vec![0, 64]),
+        (0xb0, vec![0, 2]),
+        // The first note of the next bar comes behind them.
+        (0x90, vec![40, 100]),
+    ];
+    assert_eq!(there, wanted);
+    Ok(())
+}
+#[test]
+fn a_pedal_that_goes_up_in_a_cut_ends_its_notes() -> Result<()> {
+    let mut doc = session(48_000);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    // It goes up and down again in the beat that is cut.
+    for (tick, value) in [(970, 127), (1450, 0), (1500, 127), (2400, 0)] {
+        let pedal = Event {
+            tick,
+            status: 0xb0,
+            meta: None,
+            data: vec![64, value],
+        };
+        let at = events.partition_point(|x| x.tick <= tick);
+        events.insert(at, pedal);
+    }
+    doc.change_meter(1, THREE, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    let score = Score::compile(&doc)?;
+    let stop = |key| score.notes[1].iter().find(|n| n.key == key).unwrap().stop;
+    // The third note ends at the cut. The fifth, now there, is held a beat.
+    assert_eq!((stop(38), stop(40)), (3 * 24_000, 4 * 24_000));
+    Ok(())
+}
+#[test]
+fn bars_that_no_tick_can_end_are_refused() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.tracks[1].midi.as_mut().unwrap().ppq = 100;
+    let was = doc.clone();
+    let meter = Meter { beats: 3, unit: 32 };
+    // One bar is 37.5 ticks, two are 75.
+    let one = doc.change_meter(1, meter, Reach::Bars { old: 1, new: 1 }, Realign::Meter);
+    let error = one.unwrap_err().to_string();
+    assert!(error.contains("no tick"), "{error}");
+    assert_eq!(doc, was);
+    let two = Reach::Bars { old: 1, new: 2 };
+    assert_eq!(doc.change_meter(1, meter, two, Realign::Meter)?, 3);
+    assert_eq!(meters(&doc), [(0, 3, 32), (75, 4, 4)]);
+    Ok(())
+}
+#[test]
+fn the_meter_behind_comes_back_as_it_was() -> Result<()> {
+    let one = Reach::Bars { old: 1, new: 1 };
+    let mut doc = session(48_000);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let data = vec![4, 7, 12, 8];
+    let first = Event {
+        tick: 0,
+        status: 0xff,
+        meta: Some(0x58),
+        data: data.clone(),
+    };
+    Arc::make_mut(&mut midi.events).insert(0, first);
+    // Its bars have 60 ticks, so the second note moves by 1380.
+    let mut moved = doc.clone();
+    moved.change_meter(1, THREE, one, Realign::Bars { samples: false })?;
+    assert_eq!(notes(&moved)[1], (1, 480 + 1380));
+    doc.change_meter(1, THREE, one, Realign::Meter)?;
+    assert_eq!(meters(&doc), [(0, 3, 4), (1440, 4, 128)]);
+    let events = &doc.song.as_ref().unwrap().events;
+    let last = events.iter().rfind(|e| e.meta == Some(0x58)).unwrap();
+    assert_eq!(last.data, data);
+    Ok(())
+}
+#[test]
+fn a_meter_with_bytes_of_its_own_ends_where_it_did() -> Result<()> {
+    let mut doc = session(48_000);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let data = [[4, 2, 12, 8], [3, 2, 24, 8], [4, 2, 24, 8]];
+    for (tick, data) in [0, 1920, 3360].into_iter().zip(data) {
+        let sign = Event {
+            tick,
+            status: 0xff,
+            meta: Some(0x58),
+            data: data.to_vec(),
+        };
+        let at = events.partition_point(|x| x.tick < tick);
+        events.insert(at, sign);
+    }
+    // Bars 2 and 3 get the meter of the first, which clicks otherwise.
+    doc.change_meter(2, FOUR, Reach::Bars { old: 2, new: 2 }, ALL)?;
+    let events = &doc.song.as_ref().unwrap().events;
+    let signs = events.iter().filter(|e| e.meta == Some(0x58));
+    let signs = signs.map(|e| (e.tick, &e.data[..])).collect::<Vec<_>>();
+    assert_eq!(signs, [(0, &data[0][..]), (5760, &data[2][..])]);
+    Ok(())
+}
+#[test]
+fn a_bar_behind_a_short_one_keeps_its_place() -> Result<()> {
+    let mut doc = session(48_000);
+    let sign = Event {
+        tick: 960,
+        status: 0xff,
+        meta: Some(0x58),
+        data: THREE_BYTES.to_vec(),
+    };
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let at = events.partition_point(|x| x.tick < 960);
+    events.insert(at, sign);
+    // The first bar has only two beats. The second gets the meter of the first.
+    doc.change_meter(2, FOUR, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    assert_eq!(meters(&doc), [(960, 4, 4), (960 + 1920, 3, 4)]);
+    let was = doc.clone();
+    // What is so already changes nothing.
+    let same = Reach::Bars { old: 1, new: 1 };
+    assert_eq!(doc.change_meter(2, FOUR, same, ALL)?, 3);
+    assert_eq!(doc, was);
+    Ok(())
+}
+const THREE_BYTES: [u8; 4] = [3, 2, 24, 8];
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+#[test]
+fn notes_and_audio_stay_together_through_any_changes() -> Result<()> {
+    let mut dice = Dice(0xbeef);
+    for turn in 0..300 {
+        let rate = [44_100, 48_000, 192_000][turn % 3];
+        let mut doc = session(rate);
+        // A tempo of its own behind bar 3, where the audio is laid out anew.
+        doc.set_tempo(8 * 480, Some(300_000 + dice.roll(400_000) as u32))?;
+        let score = Score::compile(&doc)?;
+        let at = |n: u64| score.frame_at_tick(n * 480);
+        let clips = (0..32).map(|n| Ok(clip(at(n)?, at(n + 1)? - at(n)?)));
+        doc.tracks[0].clips = clips.collect::<Result<_>>()?;
+        let mut points = doc.tracks[0].gain_points.to_vec();
+        for (n, p) in points.iter_mut().enumerate() {
+            p.frame = at(n as u64)?;
+        }
+        doc.tracks[0].gain_points = points.into();
+        for done in 1..=3 {
+            let meter = Meter {
+                beats: 1 + dice.roll(7) as u8,
+                unit: [2, 4][dice.roll(2) as usize],
+            };
+            let bar = 1 + dice.roll(6);
+            let old = 1 + dice.roll(3);
+            let new = doc.bars_for(bar, old, meter)?;
+            let end = doc.change_meter(bar, meter, Reach::Bars { old, new }, ALL)?;
+            assert_eq!(end, bar + new);
+            // Each change rounds what moves to a sample once.
+            aligned(&doc, done)?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_changed_meter_names_the_right_places() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.change_meter(2, THREE, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    // Bar 3 now begins at beat 7.
+    let place = Place {
+        bar: 3,
+        beat: 1,
+        tick: 0,
+    };
+    let beat = Beat { place, meter: FOUR };
+    doc.identify_beat(200_000..200_000, beat, beat)?;
+    assert_eq!(Score::compile(&doc)?.frame_at_tick(7 * 480)?, 200_000);
+    Ok(())
+}
+#[test]
+fn keys_and_spread_tempos_go_along() -> Result<()> {
+    let mut doc = session(48_000);
+    let place = |bar| Beat {
+        place: Place {
+            bar,
+            beat: 1,
+            tick: 0,
+        },
+        meter: FOUR,
+    };
+    // The bars from the third on meet their samples by a spread step.
+    doc.identify_beat(192_000..420_007, place(3), place(5))?;
+    let steps = |d: &Session| d.song.as_ref().unwrap().spread.clone();
+    let was = steps(&doc);
+    assert!(!was.is_empty());
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let key = |tick, sharps| Event {
+        tick,
+        status: 0xff,
+        meta: Some(0x59),
+        data: vec![sharps, 0],
+    };
+    for e in [
+        key(0, 1),
+        key(2 * 480, 2),
+        key(3 * 480, 3),
+        key(24 * 480, 4),
+    ] {
+        let at = events.partition_point(|x| x.tick <= e.tick);
+        events.insert(at.min(events.len() - 1), e);
+    }
+    let keys = |doc: &Session| {
+        let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+        let all = events.iter().filter(|e| e.meta == Some(0x59));
+        all.map(|e| (e.tick / 480, e.data[0])).collect::<Vec<_>>()
+    };
+    // The first bar loses its last two beats, and gets them back.
+    let two = Meter { beats: 2, unit: 4 };
+    let one = Reach::Bars { old: 1, new: 1 };
+    doc.change_meter(1, two, one, ALL)?;
+    assert_eq!(keys(&doc), [(0, 1), (2, 3), (22, 4)]);
+    let less = was.iter().map(|t| t - 960).collect::<Vec<_>>();
+    assert_eq!(steps(&doc), less);
+    doc.change_meter(1, FOUR, one, ALL)?;
+    assert_eq!(keys(&doc), [(0, 1), (4, 3), (24, 4)]);
+    assert_eq!(steps(&doc), was);
+    let score = Score::compile(&doc)?;
+    assert_eq!(score.frame_at_tick(8 * 480)?, 192_000);
+    assert_eq!(score.frame_at_tick(16 * 480)?, 420_007);
+    Ok(())
+}

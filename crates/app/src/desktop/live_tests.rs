@@ -2033,3 +2033,204 @@ fn recordings_tell_when_they_were_made_wherever_the_clips_go() -> Result<()> {
     }
     Ok(())
 }
+/// Records over this range, with so much to play before and after.
+fn rolled(desk: &mut Desk, range: Range<u64>, amounts: [u64; 2]) -> Result<()> {
+    desk.studio.span = Some(tools::Span::over(1..=1, &range));
+    desk.studio.cursor = range.start;
+    (desk.studio.rolls.amounts, desk.studio.rolls.on) = (amounts, [true; 2]);
+    desk.record()
+}
+#[test]
+fn a_take_with_pre_and_post_roll_fills_the_selection_only() -> Result<()> {
+    let mut desk = Desk::new()?;
+    // An old recording lies on the track all along.
+    let old = desk.clips(0)[0].clone();
+    desk.studio.doc.as_mut().unwrap().tracks[1].clips = vec![old];
+    desk.arm(&[1]);
+    // One is stopped after its end, one runs out.
+    for stopped in [true, false] {
+        rolled(&mut desk, 9000..17_000, [4000, 6000])?;
+        let mut told = vec![desk.studio.transport_status.clone()];
+        let mut furthest = 0;
+        for _ in 0..200 {
+            desk.step(1);
+            let Some(live) = desk.studio.tape.live.as_ref().filter(|l| l.take.is_some()) else {
+                break;
+            };
+            assert_eq!(live.records_now(), (9000..17_000).contains(&live.at));
+            furthest = furthest.max(live.at);
+            if told.last() != Some(&desk.studio.transport_status) {
+                told.push(desk.studio.transport_status.clone());
+            }
+            if stopped && furthest > 19_000 {
+                break;
+            }
+        }
+        told.retain(|t| t != "Finishing the take");
+        assert_eq!(told, ["Pre-roll", "Recording", "Post-roll"]);
+        assert!(furthest > 19_000 && (stopped || furthest > 22_000));
+        if stopped {
+            desk.studio.run(Action::Play)?;
+        }
+        desk.land();
+        assert!(
+            !desk.studio.status.contains("Partial"),
+            "{}",
+            desk.studio.status
+        );
+        let mut clips = desk.clips(1).to_vec();
+        clips.sort_by_key(|c| c.start);
+        let places = clips
+            .iter()
+            .map(|c| (c.start, c.frames))
+            .collect::<Vec<_>>();
+        assert_eq!(places, [(0, 9000), (9000, 8000), (17_000, 31_000)]);
+        // It hears the music through the cable.
+        let taken = desk.audio(&clips[1]);
+        let off = |(x, wanted): (&f32, &[f32; 2])| (x - wanted[0]).abs() > 1e-4;
+        let own = taken.iter().zip(&desk.music[9000..]);
+        assert!(own.filter(|x| off(*x)).count() < 8);
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_in_the_pre_roll_leaves_everything_as_it_was() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    let before = desk.studio.doc.clone();
+    rolled(&mut desk, 20_000..30_000, [15_000, 0])?;
+    desk.step(20);
+    let at = desk.studio.tape.live.as_ref().unwrap().at;
+    assert!((5000..20_000).contains(&at), "{at}");
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Stopped before the take began");
+    assert!(desk.studio.doc == before && desk.studio.cursor == 20_000);
+    let folder = desk.dir.path().join("Audio Files");
+    assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    Ok(())
+}
+#[test]
+fn a_long_pre_roll_leaves_room_for_fewer_passes() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.tape.mode = Mode::Loop;
+    let (length, before) = (1_000_000, 300_000_000);
+    rolled(&mut desk, 400_000_000..400_000_000 + length, [before, 0])?;
+    let live = desk.studio.tape.live.as_ref().unwrap();
+    let (_, pass) = live.take.as_ref().unwrap().pass_position();
+    let count = u64::from(pass.unwrap().1);
+    let fits = |count: u64| {
+        let own = count * length;
+        own + overdub::spare(RATE, 0, true, own, [before, 0]) <= record::riff_limit(1)
+    };
+    assert!(fits(count) && !fits(count + 1), "{count}");
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_stop_right_at_the_punch_in_leaves_nothing() -> Result<()> {
+    // Of a loop there is a whole pass by then, though it stands there again.
+    for looped in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        let range = if looped {
+            10_240..58_368
+        } else {
+            10_240..20_480
+        };
+        if looped {
+            desk.studio.tape.mode = Mode::Loop;
+        }
+        let end = range.end;
+        rolled(&mut desk, range, [1024, 0])?;
+        let blocks = if looped { 4 + (end - 10_240) / 256 } else { 4 };
+        desk.step(blocks as usize);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        let folder = desk.dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), usize::from(looped));
+        assert_eq!(desk.clips(1).len(), usize::from(looped));
+        if !looped {
+            assert_eq!(desk.studio.status, "Stopped before the take began");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_waits_for_audio_that_is_still_on_its_way() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    rolled(&mut desk, 10_240..20_480, [1024, 0])?;
+    desk.step(3);
+    // The output is a block into the take, and then stops. The input is late.
+    let mut held = Vec::new();
+    for n in 0..4 {
+        if n == 2 {
+            desk.studio.run(Action::Stop)?;
+        }
+        let ends = desk.ends.clone();
+        desk.rig.turn(
+            |out, time, now| ends.borrow_mut().0.as_mut().unwrap().render(out, time, now),
+            |data, now, late| held.push((data.to_vec(), now, late)),
+        );
+        for _ in 0..20 {
+            desk.poll();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        assert!(live.early && !live.cancelled && live.take.is_some());
+    }
+    let ends = desk.ends.clone();
+    for (data, now, late) in held {
+        let mut ends = ends.borrow_mut();
+        ends.1.as_mut().unwrap().push(&data, now, late);
+    }
+    desk.land();
+    let [clip] = desk.clips(1) else {
+        panic!("{}", desk.studio.status);
+    };
+    assert_eq!((clip.start, clip.frames), (10_240, 256));
+    Ok(())
+}
+#[test]
+fn a_loop_is_led_into_once() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.tape.mode = Mode::Loop;
+    rolled(&mut desk, 10_000..58_000, [6000, 9000])?;
+    let mut lowest = [u64::MAX; 3];
+    for _ in 0..460 {
+        desk.step(1);
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        let pass = live.pass as usize - 1;
+        lowest[pass] = lowest[pass].min(live.at);
+        assert!(live.at < 58_000);
+    }
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert!(lowest[0] < 5000 && lowest[1] >= 10_000, "{lowest:?}");
+    let clip = &desk.clips(1)[0];
+    assert_eq!((clip.start, clip.frames), (10_000, 48_000));
+    Ok(())
+}
+#[test]
+fn a_pass_for_punches_is_led_into_unless_it_records_at_once() -> Result<()> {
+    for at_once in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.tape.mode = Mode::Quick;
+        desk.studio.rolls.on = [true; 2];
+        desk.studio.rolls.amounts = [4000; 2];
+        desk.studio.cursor = 10_000;
+        desk.rig = Rig::new(4, RATE, 256);
+        desk.studio.tape.ready = at_once;
+        desk.studio.run(Action::Play)?;
+        let start = if at_once { 10_000 } else { 6000 };
+        assert_eq!(desk.studio.tape.live.as_ref().unwrap().start, start);
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}

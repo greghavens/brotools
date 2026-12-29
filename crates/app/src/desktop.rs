@@ -14,6 +14,7 @@ mod edit_menus;
 mod edits;
 mod faces;
 mod floats;
+mod focus;
 mod follow;
 mod freeze;
 mod groups;
@@ -26,12 +27,14 @@ mod menus;
 mod mix;
 mod names;
 mod notes;
+mod nudge;
 mod palette;
 mod plugins;
 mod preflight;
 mod presets;
 mod protools;
 mod recovery;
+mod rolls;
 mod routes;
 mod rulers;
 mod scrolling;
@@ -44,6 +47,7 @@ mod strip;
 mod surfaces;
 mod templates;
 mod tempo;
+mod times;
 mod toolbar;
 mod tools;
 mod tracks;
@@ -193,6 +197,7 @@ struct Studio {
     score: brotools_engine::midi::Score,
     /// Grid value used by the Grid mode.
     grid: brotools_engine::midi::Grid,
+    nudge: nudge::Nudge,
     view: mix::View,
     meters: mix::Meters,
     mode: tools::Mode,
@@ -225,6 +230,9 @@ struct Studio {
     playback: Option<Playback>,
     /// The open stream waits with its echoes intact.
     paused: bool,
+    rolls: rolls::Rolls,
+    /// The selection that plays by itself, with its post-roll.
+    part: Option<std::ops::Range<u64>>,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
@@ -692,6 +700,16 @@ impl Studio {
             return Err(live::BUSY.into());
         }
         let steady = std::mem::take(&mut self.editing.steady);
+        let carry = std::mem::take(&mut self.editing.carry);
+        // An edit that leaves the clips alone leaves those of the last trim too.
+        let alike = |old: &Session| {
+            let clips = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).collect::<Vec<_>>();
+            let mut pairs = old.tracks.iter().zip(&doc.tracks);
+            clips(old) == clips(&doc) && pairs.all(|(a, b)| a.clips == b.clips)
+        };
+        if self.path != path || !self.doc.as_ref().is_some_and(alike) {
+            self.editing.trims = None;
+        }
         self.commit_pending_mix();
         // Two tracks that differ only in color can have changed places.
         let still = |old: &Session| {
@@ -762,16 +780,24 @@ impl Studio {
             }
         }
         doc.mark_tracks();
-        self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
         self.pool = pool;
         self.path = path;
-        self.doc = Some(doc);
-        self.ears.stale();
-        self.recovery.changed();
         self.end = end;
         self.cycle.resize(end);
+        let carry = carry && !self.paused && self.playback.is_some();
+        self.doc = Some(doc.clone());
+        // The old one plays on meanwhile.
+        let next = carry.then(|| self.successor(&doc));
+        // Once it is over it moves no more, so where it got to is read after.
+        let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
+        let rolls = self.playback.as_ref().is_some_and(rolling);
+        if let Some(p) = self.playback.as_ref().filter(|_| carry) {
+            self.cursor = p.ctrl.reached();
+        }
+        self.ears.stale();
+        self.recovery.changed();
         self.cursor = self.cursor.min(end);
         self.selection = None;
         self.paste_target = None;
@@ -780,6 +806,46 @@ impl Studio {
         self.span = None;
         self.inspector = None;
         self.mix_before = None;
+        // At the end there is nothing left to play.
+        if let Some(next) = next.filter(|_| rolls && self.cursor < end)
+            && let Some(mut old) = self.playback.take()
+        {
+            match next.and_then(|p| self.roll(p, Some(&mut old))) {
+                // It fades as soon as the new one plays.
+                Ok(()) => self.retiring = Some((old, Instant::now())),
+                Err(e) => {
+                    self.cursor = old.ctrl.reached().min(end);
+                    self.playback = Some(old);
+                    self.end_playback("Stopped");
+                    // The edit itself is done.
+                    self.playback_warning = format!("Playback stopped: {e}");
+                }
+            }
+        } else {
+            self.end_playback("Stopped");
+        }
+        // A selection that ended returns to its start.
+        self.cursor = self.cursor.min(end);
+        Ok(())
+    }
+    /// A player for the edited session that ends where the current one does.
+    fn successor(&mut self, doc: &Session) -> Result<Player> {
+        let mut p = self.player(doc)?;
+        p.set_loop(self.cycle.active())?;
+        if let Some(part) = &self.part {
+            p.end_at(part.end);
+        }
+        p.go_on(self.cursor);
+        Ok(p)
+    }
+    /// Play this, or have it go on from the last one. It neither records nor
+    /// punches.
+    fn roll(&mut self, p: Player, last: Option<&mut Playback>) -> Result<()> {
+        self.playback = Some(self.start(p, last)?);
+        self.paused = false;
+        self.prepared = self.setup();
+        self.transport_status = "Playing".into();
+        self.playback_warning.clear();
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -1042,9 +1108,14 @@ impl Studio {
             Action::Play => {
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
+                    if self.part.is_some() {
+                        self.end_playback("Stopped");
+                        return Ok(());
+                    }
                     if !self.paused {
                         play.ctrl.command.store(PAUSE, SeqCst);
                         self.paused = true;
+                        self.settle_point();
                         self.transport_status = "Paused".into();
                         return Ok(());
                     }
@@ -1066,24 +1137,43 @@ impl Studio {
                     self.cursor = 0;
                 }
                 let mut p = self.player(&doc.clone())?;
-                p.set_loop(self.cycle.active())?;
-                p.seek(self.cursor);
-                self.playback = Some(self.start(p)?);
-                self.paused = false;
+                let looped = self.cycle.active();
+                p.set_loop(looped.clone())?;
+                let [before, after] = self.rolls.active();
+                // A selection plays alone, unless the cursor was moved away.
+                let part = self.loopable().filter(|_| looped.is_none());
+                let part = part.filter(|r| r.start == self.cursor);
+                if let Some(part) = &part {
+                    p.end_at(part.end.saturating_add(after));
+                }
+                match looped {
+                    Some(range) if range.start < self.cursor && self.cursor < range.end => {
+                        p.seek(self.cursor);
+                    }
+                    Some(range) => p.approach(range.start.saturating_sub(before)),
+                    None => p.seek(self.cursor.saturating_sub(before)),
+                }
+                self.roll(p, None)?;
+                self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
-                self.prepared = self.setup();
-                self.transport_status = "Playing".into();
-                self.playback_warning.clear();
             }
             Action::Stop => {
                 self.tape.ready = false;
                 self.end_playback("Stopped");
                 self.cursor = 0;
+                self.settle_point();
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
                 self.cursor = frame.min(self.end);
+                if self.part.is_some() {
+                    // Its playback ends with the selection, but this goes on.
+                    let to = self.cursor;
+                    self.end_playback("Stopped");
+                    self.cursor = to;
+                    return self.play_on();
+                }
                 if self.paused && self.prepared != self.setup() {
                     // This stream still folds positions into its old loop.
                     self.end_playback("Paused");
@@ -1091,6 +1181,7 @@ impl Studio {
                 if let Some(p) = &self.playback {
                     p.ctrl.seek(self.cursor);
                 }
+                self.settle_point();
             }
             Action::Undo(redo) => {
                 let done = self.history.done();
@@ -1104,7 +1195,16 @@ impl Studio {
                 }
             }
             Action::Recall(done) => self.travel(done)?,
-            Action::Command(command) => self.command(command)?,
+            Action::Command(command) => {
+                let bar = match command {
+                    edits::Command::Meter(bar, ..) => Some(bar),
+                    _ => None,
+                };
+                self.command(command)?;
+                if let Some(bar) = bar {
+                    self.metered(bar)?;
+                }
+            }
             Action::Split => self.command(edits::Command::Split)?,
             Action::Delete => self.command(edits::Command::Delete)?,
             Action::ToggleClipMute => self.command(edits::Command::Mute)?,
@@ -1379,19 +1479,37 @@ impl Studio {
         }
         Ok(player)
     }
+    /// Play from the cursor to the end of the session, whatever else the Play
+    /// button would do now.
+    fn play_on(&mut self) -> Result<()> {
+        let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
+            return Ok(());
+        };
+        let mut player = self.player(&doc)?;
+        player.seek(self.cursor);
+        self.playback = Some(self.start(player, None)?);
+        self.scrolling.watch(true);
+        self.transport_status = "Playing".into();
+        self.playback_warning.clear();
+        Ok(())
+    }
     fn end_playback(&mut self, reason: &str) {
         if let Some(live) = &mut self.tape.live {
             // The stream has to stay until the take is finished.
             return live.stop();
         }
         self.paused = false;
+        if let Some(part) = self.part.take() {
+            self.cursor = part.start;
+        }
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
             if !p.failed() && !p.ctrl.done.load(Relaxed) {
-                p.ctrl.retire.store(true, Relaxed);
+                p.ctrl.end();
                 self.retiring = Some((p, Instant::now()));
             }
             self.transport_status = reason.into();
+            self.settle_point();
         }
     }
     fn poll_playback(&mut self, ctx: &egui::Context) {
@@ -1409,6 +1527,8 @@ impl Studio {
             } else if p.ctrl.done.load(Relaxed) {
                 let reason = if p.ctrl.requested_seek().is_some() {
                     "Stopped at seek target"
+                } else if self.part.is_some() {
+                    "End of selection"
                 } else {
                     "End of session"
                 };
@@ -1454,7 +1574,8 @@ impl Studio {
         self.show_copied(ctx);
         if !ctx.wants_keyboard_input() {
             if self.render_keys(ctx)
-                || self.group_keys(ctx)
+                || self.focus_keys(ctx)
+                || self.nudge_keys(ctx)
                 || self.track_shortcuts(ctx)
                 || self.edit_shortcuts(ctx)
             {
@@ -2041,7 +2162,8 @@ impl Studio {
             let row = lane(0);
             let (tip, back) = match side {
                 scrolling::Side::Before => (left + 2., left + 11.),
-                scrolling::Side::After => (r.right() - 2., r.right() - 11.),
+                // Beside the button of the Keyboard Focus.
+                scrolling::Side::After => (r.right() - 32., r.right() - 41.),
             };
             let corners = [
                 pos2(tip, row.center().y),
@@ -2056,6 +2178,13 @@ impl Studio {
             ));
             let mark = Rect::from_points(&corners).expand(3.);
             found = response.clicked() && pointer_at.is_some_and(|at| mark.contains(at));
+        }
+        let corner = lane(0);
+        let place = pos2(corner.right() - 15., corner.center().y);
+        let place = Rect::from_center_size(place, vec2(26., 12.));
+        let on = self.board.focus == focus::Focus::Commands;
+        if tracks::field(ui, place, "Commands Keyboard Focus", "a–z", on).clicked() {
+            self.board.press_focus(focus::Focus::Commands);
         }
         if found {
             action = None;
@@ -2968,6 +3097,7 @@ impl eframe::App for Studio {
                 self.action(Action::Import(files, false));
             }
             free = true;
+            self.times_window(ctx);
             if !self.strip_window(ctx) {
                 self.shortcuts(ctx);
             }

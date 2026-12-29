@@ -22,7 +22,7 @@ use std::{
         Arc,
         atomic::{
             AtomicBool, AtomicU64,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
     thread,
@@ -191,10 +191,19 @@ struct Control {
     seek_target: AtomicU64,
     seek_applied: AtomicU64,
     retire: AtomicBool,
+    /// One more than the frame it was told to retire at, once it has seen that.
+    left: AtomicU64,
+    /// Ends this one, those it follows and those that follow it.
+    halt: Arc<AtomicBool>,
     done: AtomicBool,
     heartbeat: AtomicU64,
 }
 impl Control {
+    /// Ends the playback, whichever of its players is heard by now.
+    fn end(&self) {
+        self.retire.store(true, Relaxed);
+        self.halt.store(true, Relaxed);
+    }
     // The desktop is the sole producer. Odd generations mean an update is
     // in flight. The callback defers a contested read instead of spinning.
     fn seek(&self, frame: u64) {
@@ -250,6 +259,15 @@ impl Control {
     fn cursor(&self) -> u64 {
         self.requested_seek()
             .map_or_else(|| self.position.load(Relaxed), |(_, frame)| frame)
+    }
+    /// How far it has played, or is to go on from. Between two blocks this is
+    /// exact, for a player that takes its place.
+    fn reached(&self) -> u64 {
+        let played = || match self.left.load(Relaxed) {
+            0 => self.position.load(Relaxed),
+            left => left - 1,
+        };
+        self.requested_seek().map_or_else(played, |s| s.1)
     }
     fn publish_position(&self, frame: u64, applied: Option<u64>) {
         self.position.store(frame, Relaxed);
@@ -335,6 +353,8 @@ struct Renderer {
     ctrl: Arc<Control>,
     /// Ties a take to what is heard.
     clock: Option<Arc<overdub::Clock>>,
+    /// It goes on from where this one is when it starts.
+    follows: Option<Arc<Control>>,
     drain_until: Option<cpal::StreamInstant>,
     transition: monitor::Transition,
     retiring: bool,
@@ -346,6 +366,8 @@ struct Renderer {
     fed: bool,
     /// How much of them its output holds, now and when it last changed over.
     share: [f32; 2],
+    /// When its take lets the inputs in, if not all the time.
+    cue: Option<stage::Cue>,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
@@ -356,6 +378,7 @@ impl Renderer {
             player,
             ctrl,
             clock,
+            follows: None,
             drain_until: None,
             transition: monitor::Transition::default(),
             retiring: false,
@@ -364,6 +387,15 @@ impl Renderer {
             carries: false,
             fed: false,
             share: [0.; 2],
+            cue: None,
+        }
+    }
+    /// Between two blocks, before its first one.
+    fn catch_up(&mut self) {
+        if let Some(old) = &self.follows {
+            self.player.go_on(old.reached());
+            self.player.play();
+            self.ctrl.position.store(self.player.position(), Relaxed);
         }
     }
     /// Asked to end, and silent by now.
@@ -385,8 +417,10 @@ impl Renderer {
         let rt = &self.ctrl;
         rt.heartbeat.fetch_add(1, Relaxed);
         self.applied = None;
-        let commands = if !self.retiring && rt.retire.load(Relaxed) {
+        let commands = if !self.retiring && (rt.retire.load(Relaxed) || rt.halt.load(Relaxed)) {
             self.retiring = true;
+            // Stopping goes back to the start.
+            rt.left.store(self.player.position() + 1, Relaxed);
             [STOP, 0]
         } else if self.retiring || rt.done.load(Relaxed) {
             [0; 2]
@@ -410,7 +444,8 @@ impl Renderer {
             transport_command(&mut self.player, &mut self.playing, command);
         }
         if self.drain_until.is_some_and(|end| time.callback >= end) {
-            self.ctrl.done.store(true, Relaxed)
+            // Whoever sees this also sees how far it got.
+            self.ctrl.done.store(true, Release)
         }
         // Past the end the inputs go back to their own buses.
         let goes_on = self.playing && !self.retiring && !self.player.finished();
@@ -426,9 +461,14 @@ impl Renderer {
         self.transition.restart(self.player.sample_rate());
         self.share[1] = self.share[0];
     }
-    /// What the next `count` frames hold for the key inputs of live strips.
-    fn keys(&mut self, count: usize) -> Option<&brotools_engine::Feed> {
-        self.carries.then(|| self.player.render_keys(count))?
+    /// What the next `count` frames hold for the key inputs of live strips, and
+    /// when those strips hear their inputs.
+    fn beside(&mut self, count: usize) -> (Option<&brotools_engine::Feed>, Option<&stage::Cue>) {
+        let keys = match self.carries {
+            true => self.player.render_keys(count),
+            false => None,
+        };
+        (keys, self.cue.as_ref())
     }
     /// Notes in `taken` how much of the live inputs each frame holds, so that
     /// their own buses can make up for the rest.
@@ -443,6 +483,9 @@ impl Renderer {
         // Plug-ins may hold them back for a while after a seek.
         let level = self.player.live_level();
         self.player.render_with(frames, live);
+        if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
+            cue.gone += frames.len() as u64;
+        }
         for (n, taken) in taken.iter_mut().enumerate() {
             let level = if self.carries { level(n) } else { 0. };
             let old = self.transition.left(n);

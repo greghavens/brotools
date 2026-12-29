@@ -778,6 +778,16 @@ fn letters_switch_groups_only_with_the_keyboard_on_them() -> Result<()> {
     }
     assert!(!on(&w));
     w.frame(key(Key::Num1, Modifiers::COMMAND | Modifiers::ALT));
+    // Still held from before, so it is no new press.
+    w.frame(key(Key::B, Modifiers::NONE));
+    assert_eq!(w.studio.history.done(), steps);
+    w.frame(vec![Event::Key {
+        key: Key::B,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
     w.frame(key(Key::B, Modifiers::NONE));
     assert_eq!(w.studio.history.done(), steps + 1);
     Ok(())
