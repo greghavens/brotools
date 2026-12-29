@@ -11,6 +11,7 @@ use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use stage::Line;
 use std::{
+    collections::BTreeSet,
     io::{Seek, Write},
     sync::{
         OnceLock,
@@ -87,6 +88,8 @@ pub struct Shared {
     stalled: AtomicBool,
     /// The writer deletes its files, however late it gets to it.
     cancelled: AtomicBool,
+    /// Tracks, by their place in the take, whose files nobody wants.
+    unwanted: OnceLock<Vec<bool>>,
     /// The output that the session plays on.
     output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
@@ -95,6 +98,9 @@ pub struct Shared {
     code: OnceLock<Timecode>,
 }
 impl Shared {
+    fn unwanted(&self, n: usize) -> bool {
+        self.unwanted.get().is_some_and(|u| u.get(n) == Some(&true))
+    }
     fn reserved(&self) -> &Reserved {
         self.reserved.get_or_init(Reserved::default)
     }
@@ -122,6 +128,7 @@ impl Shared {
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            unwanted: OnceLock::new(),
         }
     }
     /// Heard frames the take may cover.
@@ -360,13 +367,19 @@ fn write(
     if faults.iter().any(Option::is_some) {
         shared.failed.store(true, Release);
     }
-    let publish = |(file, fault): (File, Option<String>)| {
+    let publish = |(n, (file, fault)): (usize, (File, Option<String>))| {
         let retained = file.temp.path().to_owned();
-        if shared.cancelled.load(Acquire) {
-            let gone = file.temp.close();
-            return gone
-                .map(|()| (retained.clone(), None))
-                .map_err(|e| format!("could not delete {}: {e}", retained.display()));
+        if shared.cancelled.load(Acquire) || shared.unwanted(n) {
+            let gone = file.temp.close().err();
+            let gone = gone.map(|e| format!("could not delete {}: {e}", retained.display()));
+            // This ended the other recordings too.
+            let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+            let fault = fault.map(|e| format!("recording write failed for {name}: {e}"));
+            let told = [fault, gone].into_iter().flatten().collect::<Vec<_>>();
+            return match told.is_empty() {
+                true => Ok((retained, None)),
+                false => Err(told.join(". ")),
+            };
         }
         if let Some(e) = fault {
             let kept = retained.display();
@@ -384,7 +397,12 @@ fn write(
         }
         Ok(settle(file.temp, &file.path, shared.reserved()))
     };
-    let written = files.into_iter().zip(faults).map(publish).collect();
+    let written = files
+        .into_iter()
+        .zip(faults)
+        .enumerate()
+        .map(publish)
+        .collect();
     (frames, written)
 }
 
@@ -953,7 +971,13 @@ impl Multitrack {
     }
     /// Stop, and wait for every file to reach the disk. Takes from separate
     /// devices are resampled here, so a long one needs a moment.
-    pub fn finish(mut self) -> Finished {
+    pub fn finish(self) -> Finished {
+        self.finish_without(&BTreeSet::new())
+    }
+    /// The same, but the files of these tracks are deleted.
+    pub fn finish_without(mut self, unwanted: &BTreeSet<usize>) -> Finished {
+        let list = self.tracks.iter().map(|t| unwanted.contains(t)).collect();
+        let _ = self.shared.unwanted.set(list);
         let mut done = Finished {
             takes: vec![],
             errors: vec![],
@@ -967,9 +991,17 @@ impl Multitrack {
                     format!("{cause}. Unfinished take retained at {kept}"),
                 )
             };
-            done.errors = self.tracks.iter().zip(&self.spools).map(lost).collect();
+            let all = self.tracks.iter().zip(&self.spools);
+            done.errors = all
+                .filter(|(track, _)| !unwanted.contains(track))
+                .map(lost)
+                .collect();
             return done;
         };
+        // What could not be deleted is told.
+        let all = std::mem::take(&mut self.tracks).into_iter().zip(written);
+        let all = all.filter(|(track, w)| w.is_err() || !unwanted.contains(track));
+        let (tracks, written): (Vec<_>, Vec<_>) = all.unzip();
         self.shared.bound();
         let mut notices = self.notices();
         let clock = self.shared.clock.as_ref();
@@ -997,7 +1029,7 @@ impl Multitrack {
         // Clocks that disagree this much tell no time.
         let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
-        for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
+        for ((track, result), fixed) in tracks.iter().zip(written).zip(fixed) {
             let take = result.and_then(|(raw, raw_file)| {
                 let mut take = TrackTake {
                     track: *track,

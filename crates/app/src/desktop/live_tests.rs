@@ -275,7 +275,8 @@ fn the_record_button_arms_and_play_starts() -> Result<()> {
     // Play now asks for a take, which nothing is armed for.
     let refused = studio.run(Action::Play).unwrap_err().to_string();
     assert_eq!(refused, "record-enable a track first");
-    assert!(!studio.tape.ready && studio.playback.is_none());
+    // Record stays down for another try.
+    assert!(studio.tape.ready && studio.playback.is_none());
     studio.doc.as_mut().unwrap().tracks[1].input = None;
     desk.arm(&[1]);
     let refused = desk.studio.record().unwrap_err().to_string();
@@ -1112,6 +1113,192 @@ fn an_input_lost_before_any_punch_is_told() -> Result<()> {
     assert!(desk.studio.status.starts_with("Error · "));
     Ok(())
 }
+/// A TrackPunch pass that records these tracks and has punched none.
+fn by_track(desk: &mut Desk, tracks: &[usize]) -> Result<()> {
+    desk.studio.tape.mode = Mode::Track;
+    for &i in tracks {
+        desk.studio.arm(i, arm::Press::Punch(arm::Reach::One));
+    }
+    desk.studio.press_record()?;
+    desk.rig = Rig::new(4, RATE, 256);
+    desk.studio.run(Action::Play)
+}
+#[test]
+fn each_track_is_punched_by_its_own_button() -> Result<()> {
+    let mut desk = Desk::new()?;
+    by_track(&mut desk, &[1, 2, 3])?;
+    let at = |desk: &Desk| desk.studio.tape.live.as_ref().unwrap().at;
+    let heard = |desk: &Desk| [1, 2, 3].map(|i| desk.studio.ears.hears(i));
+    desk.step(20);
+    assert_eq!(heard(&desk), [false; 3]);
+    assert_eq!(
+        desk.studio.transport_status,
+        "Playing · Record Enable punches a track in"
+    );
+    desk.arm(&[1]);
+    let first = at(&desk);
+    desk.step(20);
+    // It is recorded, and the others play on.
+    assert_eq!(heard(&desk), [true, false, false]);
+    assert!(desk.studio.silent(1, &Track::auxiliary("".into())));
+    assert!(!desk.studio.silent(2, &Track::auxiliary("".into())));
+    desk.arm(&[2]);
+    let second = at(&desk);
+    desk.step(20);
+    desk.arm(&[1]);
+    let third = at(&desk);
+    desk.step(20);
+    assert_eq!(heard(&desk), [false, true, false]);
+    // Record punches all that are armed out and in again at one moment.
+    desk.arm(&[1]);
+    let fourth = at(&desk);
+    desk.step(20);
+    desk.studio.run(Action::Record)?;
+    let fifth = at(&desk);
+    desk.step(20);
+    assert_eq!(heard(&desk), [false; 3]);
+    desk.studio.run(Action::Record)?;
+    let sixth = at(&desk);
+    desk.step(20);
+    assert_eq!(heard(&desk), [true, true, false]);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    let spans = |i: usize| {
+        let clips = desk.clips(i).iter();
+        clips
+            .map(|c| (c.start, c.start + c.frames))
+            .collect::<Vec<_>>()
+    };
+    let [kick, snare] = [1, 2].map(spans);
+    assert_eq!((kick.len(), snare.len()), (3, 2));
+    assert_eq!(kick[..2], [(first, third), (fourth, fifth)]);
+    assert_eq!(snare[0], (second, fifth));
+    assert_eq!([kick[2].0, snare[1].0], [sixth; 2]);
+    let names = desk.clips(1).iter().map(tracks::title).collect::<Vec<_>>();
+    assert_eq!(names, ["Kick_01-01", "Kick_01-02", "Kick_01-03"]);
+    // In time with the session, as the cable carries it.
+    for clip in desk.clips(1) {
+        let taken = desk.audio(clip);
+        let off = taken.iter().zip(&desk.music[clip.start as usize..]);
+        assert!(off.filter(|(a, b)| **a != b[0]).count() < 3);
+    }
+    // The track that was never punched leaves no file.
+    assert!(desk.clips(3).is_empty());
+    let folder = desk.dir.path().join("Audio Files");
+    let files = std::fs::read_dir(folder)?.map(|f| Ok(f?.file_name().into_string().unwrap()));
+    let files = files.collect::<Result<BTreeSet<_>>>()?;
+    assert_eq!(
+        files,
+        ["Kick_01.wav", "Snare_01.wav"].map(String::from).into()
+    );
+    desk.studio.run(Action::Undo(false))?;
+    assert!(desk.clips(1).is_empty() && desk.clips(2).is_empty());
+    Ok(())
+}
+#[test]
+fn a_pass_can_begin_with_the_armed_tracks_punched() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.tape.mode = Mode::Track;
+    // A plain click makes a track ready to be punched too.
+    desk.arm(&[1]);
+    desk.studio.arm(2, arm::Press::Punch(arm::Reach::One));
+    desk.record()?;
+    desk.step(1);
+    assert!(desk.studio.ears.hears(1) && !desk.studio.ears.hears(2));
+    desk.step(20);
+    desk.arm(&[2]);
+    desk.step(20);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let [kick, snare] = [1, 2].map(|i| desk.clips(i)[0].clone());
+    assert_eq!(kick.start, 0);
+    assert!(snare.start > 4000 && kick.start + kick.frames == snare.start + snare.frames);
+    // Without the Record button a pass plays, until it is pressed.
+    desk.rig = Rig::new(4, RATE, 256);
+    desk.studio.cursor = 0;
+    desk.studio.run(Action::Play)?;
+    desk.step(10);
+    assert!(!desk.studio.tape.live.as_ref().unwrap().records_now());
+    // A button does nothing by itself then.
+    desk.arm(&[1, 1]);
+    assert!(!desk.studio.tape.live.as_ref().unwrap().records_now());
+    desk.studio.run(Action::Record)?;
+    assert!(desk.studio.tape.live.as_ref().unwrap().records_now());
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    assert_eq!((desk.clips(1), desk.clips(2)), (&[kick][..], &[snare][..]));
+    Ok(())
+}
+#[test]
+fn a_pass_punches_only_the_tracks_that_it_records() -> Result<()> {
+    let mut desk = Desk::new()?;
+    by_track(&mut desk, &[1])?;
+    desk.step(10);
+    desk.arm(&[2]);
+    assert!(
+        desk.studio.status.contains("before Play"),
+        "{}",
+        desk.studio.status
+    );
+    for press in [
+        arm::Press::Punch(arm::Reach::One),
+        arm::Press::Safe(arm::Reach::One),
+    ] {
+        desk.studio.arm(1, press);
+        assert!(desk.studio.status.ends_with(BUSY));
+    }
+    // All of them means those.
+    let all = arm::Press::Record(arm::Reach::Every);
+    desk.studio.arm(1, all);
+    let armed = |desk: &Desk| {
+        (0..4)
+            .filter(|&i| desk.studio.arm.has(i))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(armed(&desk), [1]);
+    desk.studio.arm(1, all);
+    assert!(armed(&desk).is_empty());
+    // With no punch left the button stays as it was.
+    let live = desk.studio.tape.live.as_mut().unwrap();
+    live.lanes[0].punches.done.resize(200, mark(0)..mark(0));
+    desk.arm(&[1]);
+    assert!(armed(&desk).is_empty() && desk.studio.status.contains("200 punches"));
+    // A stopping pass takes no more punches.
+    desk.studio.run(Action::Stop)?;
+    desk.studio.tape.live.as_mut().unwrap().lanes[0]
+        .punches
+        .done
+        .clear();
+    desk.arm(&[1]);
+    assert!(armed(&desk).is_empty() && desk.studio.status.ends_with(BUSY));
+    desk.land();
+    assert_eq!(desk.studio.status, "Stopped · nothing was punched in");
+    Ok(())
+}
+#[test]
+fn one_button_punches_both_sides_of_a_split_pair() -> Result<()> {
+    let mut desk = Desk::new()?;
+    split_pair(&mut desk)?;
+    by_track(&mut desk, &[1])?;
+    assert_eq!(desk.studio.tape.live.as_ref().unwrap().lanes.len(), 2);
+    desk.step(20);
+    desk.arm(&[1]);
+    desk.step(20);
+    desk.arm(&[1]);
+    desk.step(10);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    let doc = desk.studio.doc.as_ref().unwrap();
+    let sides = doc.linked([1]).into_iter().map(|i| {
+        let clip = &doc.tracks[i].clips[0];
+        (clip.start, clip.frames)
+    });
+    let sides = sides.collect::<BTreeSet<_>>();
+    assert_eq!(sides.len(), 1);
+    Ok(())
+}
 fn mark(at: u64) -> Mark {
     Mark { at, taken: at }
 }
@@ -1134,15 +1321,15 @@ fn the_record_key_punches_and_space_ends_the_pass() -> Result<()> {
     quick(&mut desk)?;
     desk.step(10);
     let press = |desk: &mut Desk, key| {
-        let event = egui::Event::Key {
+        let event = |pressed| egui::Event::Key {
             key,
             physical_key: None,
-            pressed: true,
+            pressed,
             repeat: false,
             modifiers: Modifiers::NONE,
         };
         let input = egui::RawInput {
-            events: vec![event],
+            events: vec![event(true), event(false)],
             ..Default::default()
         };
         let _ = desk
@@ -1159,6 +1346,155 @@ fn the_record_key_punches_and_space_ends_the_pass() -> Result<()> {
     assert_eq!(press(&mut desk, Key::Space), (false, true));
     desk.land();
     assert_eq!(desk.clips(1).len(), 1);
+    Ok(())
+}
+#[test]
+fn a_held_key_counts_once() -> Result<()> {
+    use egui::{Event, Key, Modifiers};
+    let ctx = egui::Context::default();
+    let frame = |own: Option<Key>, modifiers| {
+        let event = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            // egui itself tells which ones repeat.
+            repeat: false,
+            modifiers,
+        };
+        let input = egui::RawInput {
+            events: own.map(event).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut seen = [false; 2];
+        let _ = ctx.run(input, |ctx| {
+            seen = ctx.input_mut(|i| [record_key(i), play_key(i)]);
+            // A repeat is no news to anything else either.
+            assert!(!ctx.input(|i| own.is_some_and(|k| i.key_pressed(k))));
+        });
+        seen
+    };
+    assert_eq!(frame(Some(Key::F12), Modifiers::NONE), [true, false]);
+    assert_eq!(frame(Some(Key::F12), Modifiers::NONE), [false; 2]);
+    assert_eq!(frame(Some(Key::Space), Modifiers::COMMAND), [true, false]);
+    // Control is let go first.
+    assert_eq!(frame(Some(Key::Space), Modifiers::NONE), [false; 2]);
+    Ok(())
+}
+#[test]
+fn a_punch_trades_the_recording_for_the_input_before_the_next_frame() -> Result<()> {
+    for (split, own) in [(false, vec![1]), (true, vec![])] {
+        let mut desk = Desk::new()?;
+        if split {
+            split_pair(&mut desk)?;
+        }
+        by_track(&mut desk, &[1])?;
+        desk.step(20);
+        let own = match split {
+            true => desk.studio.doc.as_ref().unwrap().linked([1]),
+            false => own.into_iter().collect(),
+        };
+        for on in [true, false, true] {
+            // The gates and mutes, with no frame of the window in between.
+            desk.arm(&[1]);
+            for &i in &own {
+                assert_eq!(desk.studio.ears.open(i), on);
+                assert_eq!(desk.studio.silent(i, &Track::auxiliary("".into())), on);
+            }
+            desk.step(5);
+        }
+        // Both sides are set within one change, which is over by now.
+        let changes = desk.studio.ears.changes();
+        desk.studio.run(Action::Record)?;
+        assert_eq!(desk.studio.ears.changes(), changes + 2);
+        assert!(own.iter().all(|&i| !desk.studio.ears.open(i)));
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_pass_that_could_not_start_still_records_on_the_next_try() -> Result<()> {
+    for mode in [Mode::Normal, Mode::Track] {
+        let mut desk = Desk::new()?;
+        desk.studio.tape.mode = mode;
+        desk.arm(&[1, 2]);
+        let input = desk.studio.doc.as_mut().unwrap().tracks[2].input.take();
+        desk.studio.press_record()?;
+        assert!(desk.studio.run(Action::Play).is_err());
+        assert!(desk.studio.tape.ready && desk.studio.tape.live.is_none());
+        desk.studio.doc.as_mut().unwrap().tracks[2].input = input;
+        desk.rig = Rig::new(4, RATE, 256);
+        desk.studio.run(Action::Play)?;
+        assert!(desk.studio.tape.live.as_ref().unwrap().records_now());
+        assert!(!desk.studio.tape.ready);
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_track_armed_before_the_mode_stays_ready_all_through_the_pass() -> Result<()> {
+    let mut desk = Desk::new()?;
+    // Not enabled for TrackPunch, only armed.
+    desk.arm(&[1]);
+    desk.studio.tape.mode = Mode::Track;
+    desk.record()?;
+    desk.step(20);
+    let ready = |desk: &Desk| desk.studio.ears.ready(1);
+    assert!(ready(&desk));
+    desk.arm(&[1]);
+    desk.step(20);
+    assert!(ready(&desk) && !desk.studio.ears.hears(1));
+    let lamp = desk.studio.arm.lamp_now(1, None, &desk.studio.tape);
+    assert!(lamp.punch && !lamp.now);
+    desk.arm(&[1]);
+    assert!(desk.studio.ears.open(1));
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_surface_shows_that_record_is_down() -> Result<()> {
+    use brotools_surface::Button;
+    for down in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.studio.tape.mode = Mode::Track;
+        desk.studio.arm(1, arm::Press::Punch(arm::Reach::One));
+        if down {
+            desk.studio.press_record()?;
+        }
+        desk.rig = Rig::new(4, RATE, 256);
+        desk.studio.run(Action::Play)?;
+        desk.step(10);
+        assert!(!desk.studio.tape.live.as_ref().unwrap().records_now());
+        let lights = desk.studio.shown().lights;
+        assert_eq!(lights.contains(&Button::Record), down);
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn every_track_tells_its_own_missing_punches() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1, 2]);
+    quick(&mut desk)?;
+    desk.step(20);
+    punch(&mut desk, 20)?;
+    let live = desk.studio.tape.live.as_mut().unwrap();
+    let far = mark(10_000_000)..mark(10_000_100);
+    live.lanes[0]
+        .punches
+        .done
+        .extend([far.clone(), far.clone()]);
+    live.lanes[1].punches.done.insert(0, far);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let status = &desk.studio.status;
+    for told in ["Kick: no audio in punch 2, 3", "Snare: no audio in punch 1"] {
+        assert!(status.contains(told), "{status}");
+    }
+    assert_eq!((desk.clips(1).len(), desk.clips(2).len()), (1, 1));
     Ok(())
 }
 #[test]
@@ -1191,15 +1527,12 @@ fn a_punch_without_audio_is_told_and_the_recording_kept() -> Result<()> {
         // As with an input whose clock runs far too slow.
         let live = desk.studio.tape.live.as_mut().unwrap();
         let far = mark(10_000_000)..mark(10_000_100);
-        live.punches.as_mut().unwrap().done.push(far);
+        live.lanes[0].punches.done.push(far);
         desk.studio.run(Action::Stop)?;
         desk.land();
         let status = &desk.studio.status;
-        let count = 1 + usize::from(real);
-        assert!(
-            status.contains(&format!("1 of {count} punches hold no audio")),
-            "{status}"
-        );
+        let told = format!("Kick: no audio in punch {}", 1 + usize::from(real));
+        assert!(status.contains(&told), "{status}");
         assert!(status.starts_with("Error"), "{status}");
         assert_eq!(desk.clips(1).len(), usize::from(real));
         let folder = desk.dir.path().join("Audio Files");
@@ -1237,7 +1570,7 @@ fn a_punch_that_was_asked_for_never_deletes_the_pass() -> Result<()> {
         let file = desk.dir.path().join("Audio Files/Kick_01.wav");
         assert!(file.exists(), "{case}: {status}");
         if desk.clips(1).is_empty() {
-            assert!(status.contains("1 of 1 punches hold no audio"), "{status}");
+            assert!(status.contains("Kick: no audio in punch 1"), "{status}");
             assert!(status.contains("Open "), "{status}");
         }
         assert!(case != 0 || desk.clips(1).is_empty());
@@ -1356,7 +1689,8 @@ fn punches_follow_the_corrected_recording() -> Result<()> {
             taken(31_600_000.)..u64::MAX,
         ];
         let mut new = [(1, vec![whole])];
-        assert_eq!(cut(&mut new, &[take.clone()], &punches), 0);
+        let punches = Cuts::from([(1, punches.to_vec())]);
+        assert!(cut(&mut new, &[take.clone()], &punches).is_empty());
         let got = new[0].1.iter().map(|c| (c.start, c.offset, c.frames));
         let wanted = [
             (28_805_000, 28_800_800, 48_000),
@@ -1472,7 +1806,7 @@ fn many_punches_draw_only_their_own_columns() -> Result<()> {
     live.lanes[0].loud = vec![[0.5; 2]; 72_000];
     let each = hour / 200;
     let parts = (0..200).map(|n| mark(n * each)..mark(n * each + each / 2));
-    live.punches.as_mut().unwrap().done = parts.collect();
+    live.lanes[0].punches.done = parts.collect();
     let (asked, bars) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
     let lane = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 50.));
     let out = desk.ctx.clone().run(Default::default(), |ctx| {

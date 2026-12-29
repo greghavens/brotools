@@ -90,6 +90,14 @@
   <li><p>The whole pass is recorded in the background, so you can trim a clip outwards to recover an early or late punch. A pass without a punch leaves no file.</p></li>
 </ul>
 <p>To begin inside a punch, press <strong>Record</strong> before <strong>Play</strong>. A pass starts at the cursor and ignores the selection and loop playback.</p>
+<h2 id="trackpunch">TrackPunch</h2>
+<p>Punch each track in and out by itself. Choose <strong>Options → TrackPunch</strong>, press <kbd>Ctrl+Shift+T</kbd> (<kbd>Command+Shift+T</kbd> on a Mac), or right-click <strong>Record</strong> in the transport and choose <strong>TrackPunch</strong>. A “T” appears on the button.</p>
+<ul>
+  <li><p>Before the pass, make each track ready: right-click its <strong>Record Enable</strong> button and choose <strong>TrackPunch Enable</strong>. On a Mac you can <kbd>Control</kbd>-click it. The button turns blue. A plain click makes the track ready and arms it too, and the button flashes blue and red.</p></li>
+  <li><p>Press <strong>Record</strong>, then <strong>Play</strong>. Armed tracks record from the start. The others play their recordings.</p></li>
+  <li><p>Click <strong>Record Enable</strong> on a track to punch it in, and again to punch it out. A track that is recording has a solid red button. <strong>Record</strong> or <kbd>F12</kbd> punches all armed tracks out or in together.</p></li>
+</ul>
+<p>Only tracks that were ready before <strong>Play</strong> can be punched in that pass. Clips, crossfades, the limit of 200 punches for each track and <strong>Undo</strong> work as in QuickPunch. A track that was never punched leaves no file.</p>
 <h2 id="record-loop-passes">Record loop passes</h2>
 <p>Define the in and exclusive out points in <strong>Loop</strong>, enable repeat, then choose <strong>Media → Record loop passes…</strong>. Set 1 to 128 passes. Choose a new WAV.</p>
 <p>This records the selected input continuously with playback stopped. Each pass begins at the loop in point on a separate linked take lane. The first pass is audible. Choose <strong>T</strong> on a lane to audition alternatives or build a comp.</p>
@@ -110,6 +118,8 @@
       <p>On this page</p>
       <a href="#record-a-take">Record a take</a>
       <a href="#loop-record">Loop record</a>
+      <a href="#quickpunch">QuickPunch</a>
+      <a href="#trackpunch">TrackPunch</a>
       <a href="#record-loop-passes">Record loop passes</a>
       <a href="#takes-and-comping">Takes and comping</a>
     </nav>
