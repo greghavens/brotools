@@ -6,7 +6,7 @@ use brotools_engine::timecode::Timecode;
 use brotools_engine::{Container, Depth, Reserved, WavTake};
 use cpal::Sample;
 use listen::Ear;
-use overdub::Clock;
+use overdub::{Clock, Fit};
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use stage::Line;
@@ -17,7 +17,7 @@ use std::{
         OnceLock,
         atomic::{
             AtomicU32,
-            Ordering::{Acquire, Release},
+            Ordering::{AcqRel, Acquire, Release},
         },
     },
 };
@@ -92,11 +92,15 @@ pub fn widest(armed: &[Armed]) -> u16 {
     files.map(|(_, channels)| channels).max().unwrap_or(1)
 }
 
+/// A block came up to the limit, so from then on it can only become less.
+const SHUT: u64 = 1 << 63;
+
 /// What one take shares between its callback, its writer and the desktop.
 pub struct Shared {
     passes: Option<Passes>,
     clock: Option<Arc<Clock>>,
     /// Captured frames after which the take is complete.
+    /// Perhaps with `SHUT`.
     limit: AtomicU64,
     /// Most frames any of the files can hold.
     ceiling: u64,
@@ -126,7 +130,7 @@ pub struct Shared {
     waits: AtomicBool,
     /// The lead and drift that set the end. Estimates go on moving, but the
     /// take is placed by these, as it holds no more. The callback never looks.
-    ended: OnceLock<(i64, retime::Warp)>,
+    ended: OnceLock<Fit>,
     /// The output that the session plays on.
     output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
@@ -172,6 +176,10 @@ impl Shared {
             waits: AtomicBool::new(false),
         }
     }
+    /// Captured frames that end the take.
+    fn limit(&self) -> u64 {
+        self.limit.load(Acquire) & !SHUT
+    }
     fn rolls(&self) -> [u64; 2] {
         self.clock.as_ref().map_or([0; 2], |c| c.rolls)
     }
@@ -213,7 +221,7 @@ impl Shared {
         {
             clock.missed_input(frames);
         }
-        if frames < self.limit.load(Relaxed) && !self.notices.add(kind, count, frames) {
+        if frames < self.limit() && !self.notices.add(kind, count, frames) {
             self.failed.store(true, Release);
         }
     }
@@ -227,7 +235,7 @@ impl Shared {
         if clock.cut(self.total()) {
             self.failed.store(true, Release);
         }
-        if self.frames.load(Acquire) >= self.limit.load(Relaxed) {
+        if self.frames.load(Acquire) >= self.limit() {
             return;
         }
         let span = self.span();
@@ -235,8 +243,9 @@ impl Shared {
             return;
         }
         // Once settled, only hearing less than planned moves the end.
-        let end = if let Some((lead, warp)) = self.ended.get() {
-            clock.reach(span, *lead, Some(*warp))
+        let mut kept = None;
+        let end = if let Some(fit) = self.ended.get() {
+            clock.reach(span, fit.lead, Some(fit.warp))
         } else {
             let Some((end, by)) = clock.ending(span) else {
                 return;
@@ -245,17 +254,25 @@ impl Shared {
                 // Allow for the first estimates being off.
                 end.saturating_add(u64::from(self.rate / 10))
             } else {
-                if let Some(by) = by.filter(|_| end <= self.limit.load(Relaxed)) {
-                    let _ = self.ended.set(by);
-                }
+                kept = by;
                 end
             }
         };
         if end < self.ceiling {
             self.open.store(false, Release);
         }
-        // Capture may have stopped there by now, so it is never put off.
-        self.limit.fetch_min(end, Release);
+        // Capture may have stopped at the old one by now.
+        let end = end.min(self.ceiling);
+        let set = |old: u64| match old & SHUT {
+            0 => Some(end),
+            _ => Some((old & !SHUT).min(end) | SHUT),
+        };
+        let old = self.limit.fetch_update(AcqRel, Acquire, set);
+        let old = old.unwrap_or_else(|old| old);
+        let holds = old & SHUT == 0 || old & !SHUT >= end;
+        if let Some(fit) = kept.filter(|_| holds) {
+            let _ = self.ended.set(fit);
+        }
     }
 }
 
@@ -319,11 +336,15 @@ impl Capture {
         if shared.failed.load(Relaxed) {
             return;
         }
-        let room = shared
-            .limit
-            .load(Acquire)
-            .saturating_sub(shared.frames.load(Relaxed));
         let frames = data.chunks_exact(self.channels);
+        let taken = shared.frames.load(Relaxed);
+        let mut limit = shared.limit();
+        if taken + frames.len() as u64 >= limit {
+            // What is left out here cannot come back, so the writer must not
+            // put the end off any more. It may just have done so.
+            limit = shared.limit.fetch_or(SHUT, AcqRel) & !SHUT;
+        }
+        let room = limit.saturating_sub(taken);
         let mut count = frames
             .len()
             .min(usize::try_from(room).unwrap_or(usize::MAX));
@@ -1034,7 +1055,7 @@ impl Multitrack {
     }
     /// The planned passes are complete, or the transport moved.
     pub fn reached_out(&self) -> bool {
-        self.frames() >= self.shared.limit.load(Relaxed)
+        self.frames() >= self.shared.limit()
     }
     /// Timeline position, with the current pass and pass count.
     pub fn pass_position(&self) -> (u64, Option<(u32, u32)>) {
@@ -1179,9 +1200,11 @@ impl Multitrack {
         }
         // What set the end of the take also places it.
         let ended = self.shared.ended.get();
-        let fit = ended.map(|e| e.1);
-        let fit = fit.or_else(|| clock.and_then(|c| c.warp()));
-        let lead = ended.map_or_else(|| self.shared.lead(), |e| e.0);
+        let last = clock.and_then(|c| c.warp());
+        // Unless the devices turned out to disagree too much.
+        let odd = last.is_some_and(|w| !w.plausible());
+        let fit = ended.filter(|_| !odd).map(|e| e.warp).or(last);
+        let lead = ended.map_or_else(|| self.shared.lead(), |e| e.lead);
         // Under half a millisecond may be nothing but timing noise.
         let warp = fit.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
         let mut fixed = None;
@@ -1198,7 +1221,9 @@ impl Multitrack {
         if clock.is_some_and(|c| c.unmeasured()) {
             add(&mut notices, "clock drift not measured");
         }
-        let timed = clock.is_none_or(|c| c.unbroken());
+        // Whether a gap moved it is told from the runs that place it now.
+        let still = ended.is_none_or(|e| clock.is_some_and(|c| c.still(e)));
+        let timed = still && clock.is_none_or(|c| c.unbroken());
         // Clocks that disagree this much tell no time.
         let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
