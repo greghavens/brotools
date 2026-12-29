@@ -3,7 +3,10 @@
 //! them is whatever makes the bars fit.
 use super::*;
 use midi::{Event, Score};
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::BTreeMap,
+    ops::{Bound, Range},
+};
 
 const TEMPO: u8 = 0x51;
 pub(super) const METER: u8 = 0x58;
@@ -11,7 +14,7 @@ const KEY: u8 = 0x59;
 /// Microseconds in a quarter note. Beyond 1000 BPM the bars were misnamed.
 const TEMPOS: Range<u32> = 60_000..1 << 24;
 
-/// Tempo, meter and key changes, and the frame that the first bar begins at.
+/// Tempo and meter changes, and the frame that the first bar begins at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Song {
@@ -20,6 +23,10 @@ pub struct Song {
     pub ppq: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Event>,
+    /// Ticks of tempos that are no change of their own. They make the one ahead
+    /// end on its sample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spread: Vec<u64>,
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -27,7 +34,7 @@ fn is_zero(n: &u64) -> bool {
 impl Song {
     pub(super) fn validate(&self) -> Result<()> {
         let signs = |e: &Event| {
-            let known = matches!(e.meta, Some(TEMPO | METER | KEY));
+            let known = matches!(e.meta, Some(TEMPO | METER));
             e.status == 0xff && known && e.valid()
         };
         let sorted = self.events.windows(2).all(|e| e[0].tick <= e[1].tick);
@@ -109,8 +116,9 @@ pub(super) fn tick_of(meters: &BTreeMap<u64, Meter>, ppq: u16, place: Place) -> 
     }
     let mut from = (0, 1, Meter::default());
     for (&tick, &meter) in meters {
-        let bar = from.1 + ((tick - from.0) * 64).div_ceil(from.2.bar(ppq));
-        if bar > place.bar {
+        let past = u128::from(tick - from.0) * 64;
+        let bar = from.1 + past.div_ceil(from.2.bar(ppq).into());
+        if bar > place.bar.into() {
             break;
         }
         from = (tick, bar, meter);
@@ -123,15 +131,105 @@ pub(super) fn tick_of(meters: &BTreeMap<u64, Meter>, ppq: u16, place: Place) -> 
     if into >= meter.beat(ppq) {
         return Err("a beat here has fewer ticks".into());
     }
-    let bars = (place.bar - bar).checked_mul(meter.bar(ppq)).ok_or(FAR)?;
-    let beats = u64::from(place.beat - 1) * meter.beat(ppq);
-    let ticks = bars.checked_add(beats + into).ok_or(FAR)?.div_ceil(64);
-    let tick = at.checked_add(ticks).ok_or(FAR)?;
-    let next = meters.range(at + 1..).next();
+    let bars = (u128::from(place.bar) - bar).checked_mul(meter.bar(ppq).into());
+    let beat = u128::from(u64::from(place.beat - 1) * meter.beat(ppq));
+    let beat = bars.and_then(|b| b.checked_add(beat)).ok_or(FAR)?;
+    let ticks = beat.checked_add(into.into()).ok_or(FAR)?.div_ceil(64);
+    // The counter has to read the same there.
+    let shown = (ticks * 64 - beat) * 960 / (64 * u128::from(ppq));
+    if place.tick > 0 && shown != place.tick.into() {
+        return Err("the notes of this session have no such tick. Choose one next to it".into());
+    }
+    let tick = u64::try_from(ticks).ok().and_then(|t| at.checked_add(t));
+    let tick = tick.ok_or(FAR)?;
+    let after = (Bound::Excluded(at), Bound::Unbounded);
+    let next = meters.range(after).next();
     match next.is_some_and(|n| tick >= *n.0) {
         true => Err("a new meter begins before this place".into()),
         false => Ok(tick),
     }
+}
+
+/// A tempo that begins at a tick and a frame.
+#[derive(Clone, Copy)]
+struct Spot {
+    tick: u64,
+    frame: u64,
+    /// The time up to it, as the clock counts it, unless it is a new place.
+    base: Option<u128>,
+}
+/// What the tempos between places come to.
+struct Fitted {
+    start: u64,
+    tempos: BTreeMap<u64, u32>,
+    spread: Vec<u64>,
+}
+/// Lay tempos between places so that each is on its frame. Where neither end
+/// is new, they stay as they were. `late` rounds the time of what stays behind
+/// a new start up.
+fn fit(spots: &[Spot], song: &Song, score: &Score, rate: u32, late: bool) -> Result<Fitted> {
+    const NONE: &str = "no tempo fits. Check the bars and beats";
+    let old = score.tempo_events();
+    let start = spots[0].frame;
+    let unit = u128::from(song.ppq) * 1_000_000;
+    let rate = u128::from(rate);
+    let base = |spot: &Spot| match spot.base {
+        None => Ok((u128::from(spot.frame - start) * unit + rate / 2) / rate),
+        Some(base) => {
+            // Counted from the old start.
+            let time = base * rate + u128::from(song.start) * unit;
+            let time = time.checked_sub(u128::from(start) * unit).ok_or(NONE)?;
+            Ok::<_, Box<dyn std::error::Error>>(time / rate + u128::from(late && time % rate > 0))
+        }
+    };
+    let mut out = Fitted {
+        start,
+        tempos: BTreeMap::new(),
+        spread: vec![],
+    };
+    let mut heard = score.tempo_at_tick(
+        spots
+            .iter()
+            .find(|s| s.base.is_none())
+            .map_or(0, |s| s.tick),
+    );
+    for (n, spot) in spots.iter().enumerate() {
+        let next = spots.get(n + 1);
+        let new = |s: &Spot| s.base.is_none();
+        let Some(end) = next.filter(|s| new(spot) || new(s)) else {
+            if new(spot) {
+                // Behind the last place it goes on as before it.
+                out.tempos.insert(spot.tick, heard);
+                continue;
+            }
+            let until = next.map_or(u64::MAX, |s| s.tick);
+            for s in old.iter().filter(|s| (spot.tick..until).contains(&s.0)) {
+                out.tempos.insert(s.0, s.2);
+                if song.spread.contains(&s.0) {
+                    out.spread.push(s.0);
+                }
+            }
+            continue;
+        };
+        // Whole microseconds rarely fit, so the last one is spread: some ticks
+        // take one more, and the end is met exactly.
+        let ticks = u128::from(end.tick - spot.tick);
+        let time = base(end)?.checked_sub(base(spot)?).ok_or(NONE)?;
+        let more = (time % ticks) as u64;
+        let fits = |m: u128| u32::try_from(m).ok().filter(|m| TEMPOS.contains(m));
+        let short = fits(time / ticks).ok_or(NONE)?;
+        let long = fits(u128::from(short) + 1).ok_or(NONE)?;
+        if more > 0 {
+            out.tempos.insert(spot.tick, long);
+            out.spread.push(spot.tick + more);
+        }
+        out.tempos.insert(spot.tick + more, short);
+        heard = match u128::from(more) * 2 >= ticks {
+            true => long,
+            false => short,
+        };
+    }
+    Ok(out)
 }
 
 impl Session {
@@ -145,16 +243,33 @@ impl Session {
     pub(super) fn gathered(&self) -> Song {
         let signs = self.conductor().into_iter();
         let mut events = signs
+            .filter(|((kind, _), _)| *kind != KEY)
             .map(|((kind, tick), data)| sign(tick, kind, data.to_vec()))
             .collect::<Vec<_>>();
         events.sort_by_key(|e| e.tick);
+        let own = self.song.as_ref();
         Song {
-            start: self.song.as_ref().map_or(0, |s| s.start),
+            start: own.map_or(0, |s| s.start),
             ppq: self.ppq().unwrap_or(960),
             events,
+            spread: own.map_or(vec![], |s| s.spread.clone()),
         }
     }
-    /// Give the session this tempo map in place of what its tracks say.
+    /// The meters as they are heard, without changes that change nothing.
+    pub(super) fn accents(&self) -> Vec<(u64, Meter)> {
+        let mut out = vec![(0, Meter::default())];
+        for ((_, tick), data) in self.conductor().range((METER, 0)..=(METER, u64::MAX)) {
+            let meter = Meter::read(data);
+            if *tick == 0 {
+                out[0].1 = meter;
+            } else if out[out.len() - 1].1 != meter {
+                out.push((*tick, meter));
+            }
+        }
+        out
+    }
+    /// Give the session this tempo map in place of what its tracks say. Keys
+    /// stay on their tracks.
     pub(super) fn put_song(&mut self, mut song: Song) -> Result<()> {
         song.events.sort_by_key(|e| e.tick);
         for midi in self.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
@@ -168,7 +283,9 @@ impl Session {
     }
     /// Say which bar and beat the ends of a range of audio are, or a lone spot
     /// if it is empty. The tempo inside follows, and every other tempo change
-    /// stays on its sample and its beat. Notes move along with the bars.
+    /// stays on its sample and its tick. Notes move along with the bars. Later
+    /// meters stay on their ticks as well, so the numbers of later bars change
+    /// if the new meter is longer or shorter.
     pub fn identify_beat(&mut self, range: Range<u64>, from: Beat, to: Beat) -> Result<()> {
         let one = range.start == range.end;
         if range.start > range.end {
@@ -176,144 +293,122 @@ impl Session {
         }
         from.meter.check()?;
         to.meter.check()?;
+        let to = if one { from } else { to };
         self.staged(|doc| {
             let mut song = doc.gathered();
+            doc.put_song(song.clone())?;
             let score = Score::compile(doc)?;
             let ppq = song.ppq;
-            let meters = meters(&song);
-            let first = tick_of(&meters, ppq, from.place)?;
+            // Places count from the meters ahead. Those in the range go.
+            let (mut kept, mut later) = (BTreeMap::new(), BTreeMap::new());
+            for e in song.events.iter().filter(|e| e.meta == Some(METER)) {
+                let frame = score.frame_at_tick(e.tick)?;
+                if frame < range.start {
+                    kept.insert(e.tick, Meter::read(&e.data));
+                } else if frame > range.end {
+                    later.insert(e.tick, Meter::read(&e.data));
+                }
+            }
+            let first = tick_of(&kept, ppq, from.place)?;
             if first > 0 && range.start <= song.start {
                 return Err("bar 1 would lie before the start of the session".into());
             }
-            // The end counts in the new meter.
-            let inside = |frame: u64| range.start <= frame && frame <= range.end;
-            let spot = |tick: u64| match score.has_clock() {
-                true => score.frame_at_tick(tick),
-                false => Ok(tick * u64::from(doc.sample_rate) / (2 * u64::from(ppq))),
-            };
-            let before = meters.range(..first).next_back().map(|m| *m.1);
-            let before = before.unwrap_or_default();
-            let mut kept = BTreeMap::new();
-            for (&tick, &meter) in &meters {
-                if tick != first && !inside(spot(tick)?) {
-                    kept.insert(tick, meter);
-                }
+            if kept.last_key_value().is_some_and(|m| *m.0 > first) {
+                return Err("an earlier meter lies on a later beat".into());
             }
+            kept.remove(&first);
+            let before = kept.last_key_value().map(|m| *m.1).unwrap_or_default();
+            let opens = |b: Beat| match b.place.beat == 1 && b.place.tick == 0 {
+                true => Ok(()),
+                false => Err("a new meter begins at the start of a bar"),
+            };
             if before != from.meter || first == 0 {
-                if from.place.beat != 1 || from.place.tick != 0 {
-                    return Err("a new meter begins at the start of a bar".into());
-                }
+                opens(from)?;
                 kept.insert(first, from.meter);
             }
-            let mut last = first;
-            if !one {
-                let ahead = kept.range(..=first).map(|m| (*m.0, *m.1)).collect();
-                last = tick_of(&ahead, ppq, to.place)?;
-                if last <= first {
-                    return Err("the end must be a later beat than the start".into());
-                }
-                if kept.range(first + 1..=last).next().is_some() {
+            let last = if one {
+                first
+            } else {
+                tick_of(&kept, ppq, to.place)?
+            };
+            if !one && last <= first {
+                return Err("the end must be a later beat than the start".into());
+            }
+            if to.meter != from.meter {
+                opens(to)?;
+                kept.insert(last, to.meter);
+            }
+            for (tick, meter) in later {
+                if tick < last || tick == last && meter != to.meter {
                     return Err("a later meter lies on a beat in between".into());
                 }
-                if to.meter != from.meter {
-                    if to.place.beat != 1 || to.place.tick != 0 {
-                        return Err("a new meter begins at the start of a bar".into());
-                    }
-                    kept.insert(last, to.meter);
+                kept.insert(tick, meter);
+            }
+            for (beat, tick) in [(from, first), (to, last)] {
+                if tick_of(&kept, ppq, beat.place).ok() != Some(tick) {
+                    return Err("the meters around leave no such bar".into());
                 }
             }
-            // Tempo changes as places that hold still, with the tempo from there.
-            let old = score.tempo_events();
-            let mut spots = Vec::<(u64, u64, u32, bool)>::new();
-            for (tick, micros) in old {
-                let frame = spot(tick)?;
-                if !inside(frame) && tick != first && tick != last {
-                    spots.push((tick, frame, micros, false));
+
+            // Tempo changes are places that hold still.
+            let mut spots = Vec::new();
+            for (tick, base, _) in score.tempo_events() {
+                let frame = score.frame_at_tick(tick)?;
+                let inside = range.start <= frame && frame <= range.end;
+                let named = tick == first || tick == last;
+                if !inside && !named && !song.spread.contains(&tick) {
+                    let base = Some(base);
+                    spots.push(Spot { tick, frame, base });
                 }
             }
-            let tempo = score.tempo_at_tick(first);
-            if first > 0 && !spots.iter().any(|s| s.0 == 0) {
-                spots.push((0, song.start, score.tempo_at_tick(0), false));
-            }
-            spots.push((first, range.start, tempo, true));
-            if !one {
-                spots.push((last, range.end, tempo, true));
-            }
-            spots.sort_unstable();
-            // A step down by one is where a tempo was spread, so it goes with it.
-            let spread = |n: usize| n > 0 && !spots[n].3 && spots[n].2 + 1 == spots[n - 1].2;
-            let near = |mut around: std::iter::Skip<std::slice::Iter<(u64, u64, u32, bool)>>| {
-                around.next().is_some_and(|s| s.3)
-            };
-            let gone = (0..spots.len())
-                .filter(|&n| spread(n) && (spots[n - 1].3 || near(spots.iter().skip(n + 1))))
-                .collect::<Vec<_>>();
-            for n in gone.into_iter().rev() {
-                spots.remove(n);
-            }
+            let mut new = vec![(first, range.start), (last, range.end)];
+            new.dedup();
+            let base = None;
+            spots.extend(
+                new.into_iter()
+                    .map(|(tick, frame)| Spot { tick, frame, base }),
+            );
+            spots.sort_by_key(|s| (s.tick, s.frame));
             if spots
                 .windows(2)
-                .any(|s| s[1].0 <= s[0].0 || s[1].1 <= s[0].1)
+                .any(|s| s[1].tick <= s[0].tick || s[1].frame <= s[0].frame)
             {
                 return Err("another tempo change lies in between, on a later beat".into());
             }
-            song.start = spots[0].1;
-            let unit = u128::from(ppq) * 1_000_000;
-            let rate = u128::from(doc.sample_rate);
-            let base = |frame: u64| {
-                let past = u128::from(frame - song.start) * unit;
-                (past + rate / 2) / rate
-            };
-            let mut tempos = BTreeMap::new();
-            let mut heard = tempo;
-            for n in 0..spots.len() {
-                let (tick, frame, micros, new) = spots[n];
-                let next = spots.get(n + 1);
-                let Some(&(end, until, _, moved)) = next.filter(|s| new || s.3) else {
-                    // Behind the last place it goes on as before it.
-                    let on = if new && next.is_none() { heard } else { micros };
-                    tempos.insert(tick, on);
-                    continue;
-                };
-                debug_assert!(new || moved);
-                // Whole microseconds rarely fit, so the last one is spread: some
-                // ticks take one more, and the end is met exactly.
-                let (ticks, time) = (u128::from(end - tick), base(until) - base(frame));
-                let (short, more) = (time / ticks, (time % ticks) as u64);
-                let fits = |m: u128| u32::try_from(m).ok().filter(|m| TEMPOS.contains(m));
-                let error = "no tempo fits. Check the bars and beats";
-                let short = fits(short).ok_or(error)?;
-                let long = fits(u128::from(short) + 1).ok_or(error)?;
-                if more > 0 {
-                    tempos.insert(tick, long);
-                }
-                tempos.insert(tick + more, short);
-                let near = if u128::from(more) * 2 >= ticks {
-                    long
-                } else {
-                    short
-                };
-                heard = near;
-            }
+
             // A meter that stays keeps its bytes.
-            song.events.retain(|e| match e.meta {
-                Some(METER) => {
-                    let stays = kept.get(&e.tick) == Some(&Meter::read(&e.data));
-                    stays && kept.remove(&e.tick).is_some()
-                }
-                kind => kind == Some(KEY),
+            song.events.retain(|e| {
+                let stays =
+                    e.meta == Some(METER) && kept.get(&e.tick) == Some(&Meter::read(&e.data));
+                stays && kept.remove(&e.tick).is_some()
             });
-            let tempos = tempos
+            let new = kept
                 .into_iter()
-                .map(|(tick, micros)| sign(tick, TEMPO, micros.to_be_bytes()[1..].to_vec()));
-            song.events.extend(tempos);
-            let kept = kept.into_iter();
-            song.events
-                .extend(kept.map(|(tick, m)| sign(tick, METER, m.data())));
-            doc.put_song(song)
+                .map(|(tick, m)| sign(tick, METER, m.data()));
+            song.events.extend(new);
+            for late in [false, true] {
+                let fitted = fit(&spots, &doc.gathered(), &score, doc.sample_rate, late)?;
+                let mut song = song.clone();
+                (song.start, song.spread) = (fitted.start, fitted.spread);
+                let tempos = fitted.tempos.into_iter();
+                song.events.extend(
+                    tempos.map(|(tick, micros)| {
+                        sign(tick, TEMPO, micros.to_be_bytes()[1..].to_vec())
+                    }),
+                );
+                let mut next = doc.clone();
+                next.put_song(song)?;
+                let made = Score::compile(&next)?;
+                let held = |s: &Spot| made.frame_at_tick(s.tick).ok() == Some(s.frame);
+                if spots.iter().all(held) {
+                    *doc = next;
+                    return Ok(());
+                }
+            }
+            Err("the other tempo changes cannot keep their places".into())
         })
     }
 }
 fn is_sign(e: &Event) -> bool {
-    e.status == 0xff && matches!(e.meta, Some(TEMPO | METER | KEY))
+    e.status == 0xff && matches!(e.meta, Some(TEMPO | METER))
 }

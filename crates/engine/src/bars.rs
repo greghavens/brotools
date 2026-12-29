@@ -95,12 +95,20 @@ impl Session {
     pub(super) fn put_ticks(&mut self, at: u64, length: u64, realign: Realign) -> Result<()> {
         self.staged(|doc| {
             let mut song = doc.gathered();
-            for e in &mut song.events {
+            let place = |tick: &mut u64| -> Result<()> {
                 // What the session begins with counts for the new time as well.
-                let goes = realign != Realign::Meter || e.meta == Some(METER);
-                if goes && e.tick >= at && e.tick > 0 {
-                    e.tick = e.tick.checked_add(length).ok_or(FAR)?;
+                if *tick >= at && *tick > 0 {
+                    *tick = tick.checked_add(length).ok_or(FAR)?;
                 }
+                Ok(())
+            };
+            for e in &mut song.events {
+                if realign != Realign::Meter || e.meta == Some(METER) {
+                    place(&mut e.tick)?;
+                }
+            }
+            if realign != Realign::Meter {
+                song.spread.iter_mut().try_for_each(place)?;
             }
             let Realign::Bars { samples } = realign else {
                 return doc.put_song(song);
@@ -140,6 +148,13 @@ impl Session {
             }
             events.extend(last.into_values());
             song.events = events;
+            if realign != Realign::Meter {
+                // The step that a tempo ended in is all there is of it now.
+                song.spread
+                    .retain(|t| !range.contains(t) && *t != range.end);
+                let later = song.spread.iter_mut().filter(|t| **t > range.end);
+                later.for_each(|t| *t -= length);
+            }
             let Realign::Bars { samples } = realign else {
                 return doc.put_song(song);
             };

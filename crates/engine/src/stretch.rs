@@ -70,8 +70,11 @@ impl Beats {
         (a.0 as f64 + (b.0 - a.0) as f64 * part).round() as u64
     }
 }
-/// The musical position of a frame, between ticks too.
-fn tick_of(score: &Score, frame: u64) -> Result<f64> {
+/// The musical position of a frame, between ticks and ahead of the first too.
+pub(super) fn tick_of(score: &Score, frame: u64) -> Result<f64> {
+    if let Some(ahead) = score.start().checked_sub(frame).filter(|a| *a > 0) {
+        return Ok(-(ahead as f64) * score.first_pace());
+    }
     let next = phrases::first_tick(score, frame.checked_add(1).ok_or("no time left")?)?;
     let tick = next
         .checked_sub(1)
@@ -627,7 +630,9 @@ impl Session {
         let score = Score::compile(self)?;
         let first = phrases::first_tick(&score, range.start)?;
         let end = phrases::first_tick(&score, range.end)?;
-        let start = first as f64;
+        // Time ahead of bar 1 counts as the notes in it do.
+        let lead = phrases::lead(&score, range)?;
+        let start = first as f64 - lead as f64;
         let mut spots = vec![(0, tick_of(&score, range.start)? - start)];
         for (frame, _) in score.tempos() {
             if range.start < frame && frame < range.end {
@@ -637,7 +642,7 @@ impl Session {
         spots.push((range.end - range.start, tick_of(&score, range.end)? - start));
         spots.dedup_by_key(|s| s.0);
         Ok(Beats {
-            ticks: end - first,
+            ticks: end - first + lead,
             spots,
         })
     }

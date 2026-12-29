@@ -1346,3 +1346,28 @@ fn a_printed_fader_comes_before_the_inserts_that_stay() -> Result<()> {
     assert!(pairs.any(|(a, b)| (a[0] - b[0]).abs() > 0.01));
     Ok(())
 }
+
+#[test]
+fn a_frozen_click_holds_the_meter() -> Result<()> {
+    use brotools_engine::{Beat, Meter, Place};
+    let place = Place {
+        bar: 1,
+        beat: 1,
+        tick: 0,
+    };
+    let meter = Meter { beats: 3, unit: 4 };
+    let beat = Beat { place, meter };
+    for (plugin, holds) in [("click", true), ("moddelay", false)] {
+        let mut b = Bench::new(48_000, &[("A", 1)])?;
+        b.doc.tracks[0].inserts = vec![with(plugin, &[])];
+        b.freeze(&[(0, None)])?;
+        let mut next = b.doc.clone();
+        assert_eq!(next.identify_beat(0..0, beat, beat).is_err(), holds);
+        assert_eq!(next == b.doc, holds);
+        // Another tempo is refused with or without a click.
+        let two = Place { bar: 2, ..place };
+        let to = Beat { place: two, meter };
+        assert!(b.doc.clone().identify_beat(0..90_000, beat, to).is_err());
+    }
+    Ok(())
+}
