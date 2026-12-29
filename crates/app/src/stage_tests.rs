@@ -795,3 +795,30 @@ fn what_is_heard_plays_until_the_next_one_starts() -> Result<()> {
     assert_eq!(blocks, 21);
     Ok(())
 }
+/// Stop reaches what is heard, not only the last of those that wait.
+#[test]
+fn a_stop_ends_all_that_follow_each_other() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 256, &[])?;
+    let player = desk.silence(48_000)?;
+    let mut a = desk.out.play(player, None)?;
+    desk.steps(4);
+    let player = desk.silence(48_000)?;
+    let mut b = desk.out.follow(player, &mut a)?;
+    let player = desk.silence(48_000)?;
+    let c = desk.out.follow(player, &mut b)?;
+    let all = [&a, &b, &c].map(|p| p.ctrl.clone());
+    drop((a, b));
+    c.ctrl.end();
+    drop(c);
+    desk.step();
+    // Whoever has stopped is back at the start.
+    assert_eq!(all.each_ref().map(|c| c.position.load(Relaxed)), [0; 3]);
+    desk.steps(40);
+    assert!(all.iter().all(|c| c.done.load(Relaxed)));
+    // The next one is none of them.
+    let player = desk.silence(48_000)?;
+    let next = desk.out.play(player, None)?;
+    desk.steps(2);
+    assert!(next.ctrl.position.load(Relaxed) > 0);
+    Ok(())
+}
