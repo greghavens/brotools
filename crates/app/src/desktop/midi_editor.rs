@@ -268,7 +268,7 @@ impl Studio {
         (span, self.selection, self.editors.edit.turn)
     }
     /// Remember the window that notes were chosen in last.
-    fn note_turn(&mut self, ed: &mut Editor) {
+    pub(super) fn note_turn(&mut self, ed: &mut Editor) {
         let turned = std::mem::replace(&mut ed.turned, ed.hand.turn) != ed.hand.turn;
         if turned && (ed.hand.span.is_some() || !ed.hand.chosen.is_empty()) {
             self.editors.recent = Some((ed.id, self.elsewhere()));
@@ -319,13 +319,16 @@ impl Studio {
         };
         match source {
             Source::Timeline => {}
-            Source::Tracks => self.editors.edit.choose(doc, notes),
+            Source::Tracks => {
+                let tracks = self.instruments();
+                self.editors.edit.keep(doc, &self.score, &tracks, notes);
+            }
             Source::Window(id) => {
                 let mut open = self.editors.open.iter_mut();
                 let Some(ed) = open.find(|e| e.id == id) else {
                     return;
                 };
-                ed.hand.choose(doc, notes);
+                ed.hand.keep(doc, &self.score, &list(&ed.shown), notes);
                 ed.turned = ed.hand.turn;
                 self.editors.recent = Some((id, self.elsewhere()));
             }
@@ -450,23 +453,29 @@ impl Studio {
             }
             return;
         }
-        let both = egui::Modifiers::ALT | egui::Modifiers::COMMAND;
-        if ctx.input(|i| i.modifiers.matches_exact(both) && i.key_pressed(Key::Num0)) {
+        // What counts is what was held with the key, as in the Edit window.
+        let (alt, both) = (
+            egui::Modifiers::ALT,
+            egui::Modifiers::ALT | egui::Modifiers::COMMAND,
+        );
+        let pressed = |held: egui::Modifiers, own: Key| {
+            let hit = |e: &egui::Event| {
+                matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if *key == own && modifiers.matches_exact(held))
+            };
+            ctx.input(|i| i.events.iter().any(hit))
+        };
+        if pressed(both, Key::Num0) {
             self.quantize_now();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
         }
-        let page = ctx.input(|i| {
-            if i.modifiers != egui::Modifiers::ALT {
-                None
-            } else if i.key_pressed(Key::Num0) {
-                Some(midi_ops::Page::Quantize)
-            } else if i.key_pressed(Key::P) {
-                Some(midi_ops::Page::Duration)
-            } else {
-                i.key_pressed(Key::T).then_some(midi_ops::Page::Transpose)
-            }
-        });
+        let page = [
+            (Key::Num0, midi_ops::Page::Quantize),
+            (Key::P, midi_ops::Page::Duration),
+            (Key::T, midi_ops::Page::Transpose),
+        ];
+        let page = page.into_iter().find(|p| pressed(alt, p.0)).map(|p| p.1);
         if page.is_some() {
             self.operations(ctx, page);
             return;
