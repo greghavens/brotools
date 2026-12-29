@@ -550,11 +550,9 @@ impl Studio {
     /// Ends what is being written, as an undo comes next. What is played after
     /// that belongs to another state, so no track goes on by itself.
     pub(super) fn break_rides(&mut self) {
+        let held = !self.riding.holds.is_empty();
         // The stream may begin with these at any time now.
-        if self.riding.holds.iter().any(|h| h.fresh) {
-            self.drop_fresh(|_| true);
-            self.mix();
-        }
+        self.drop_fresh(|_| true);
         for hold in &mut self.riding.holds {
             hold.open = false;
         }
@@ -562,6 +560,10 @@ impl Studio {
         self.riding.spent = true;
         if let Some(doc) = &self.doc {
             self.history.close(doc);
+        }
+        if held {
+            // There may be no other state to go to.
+            self.mix();
         }
     }
     /// An edit made `next` of the session as it was a moment ago. Whatever was
