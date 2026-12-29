@@ -81,6 +81,7 @@ fn bench(rate: u32) -> Result<Bench> {
         sample_rate: rate,
         tracks,
         grouping: Default::default(),
+        timecode: Default::default(),
     };
     Ok(Bench {
         path: dir.path().join("song.brotools"),
