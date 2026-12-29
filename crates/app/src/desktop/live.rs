@@ -1,8 +1,7 @@
 //! A take on the armed tracks while the rest of the session plays. Nothing may
 //! rebuild the session until the take has its place in it.
 use super::*;
-use brotools_engine::{Clip, Track};
-use listen::Gains;
+use brotools_engine::Clip;
 use multitrack::{Armed, Inputs, Multitrack, TrackTake};
 use record::Passes;
 use std::{collections::BTreeSet, ops::Range};
@@ -137,24 +136,6 @@ impl Live {
     }
 }
 
-/// The way from the inputs to the outputs behind the fader, as far as
-/// monitoring without the strip's plug-ins can follow it.
-pub(super) fn heard(track: &Track, stereo: bool, hidden: bool) -> Gains {
-    if track.mute || hidden || !track.gain.is_finite() {
-        return Gains::default();
-    }
-    let through = match stereo {
-        true => [[1., 0.], [0., 1.]],
-        false => [[1.; 2], [0.; 2]],
-    };
-    let mut sides = track.pan.map_or(through, |p| p.spread());
-    if !stereo {
-        sides[1] = [0.; 2];
-    }
-    let b = track.balance.clamp(-1., 1.);
-    let level = [(1. - b).min(1.), (1. + b).min(1.)].map(|g| g * track.gain);
-    sides.map(|side| [side[0] * level[0], side[1] * level[1]])
-}
 /// What plays during a take. The input stands in for the whole strip of each
 /// armed track, so nothing of that strip may sound or show a level.
 fn backing(doc: &Session, armed: &BTreeSet<usize>, range: Range<u64>) -> Result<Session> {
