@@ -241,13 +241,16 @@ impl Shared {
         if span == u64::MAX || !clock.given(span) {
             return;
         }
-        let Some((end, by)) = clock.ending(span) else {
+        let Some((lead, by)) = clock.ending() else {
             return;
         };
         let settled = clock.settled();
         // Allow for the first estimates being off.
         let spare = if settled { 0 } else { self.rate / 10 };
-        let first = end.saturating_add(spare.into());
+        let warp = by.map(|f| f.warp);
+        let first = clock.reach(span, lead, warp).saturating_add(spare.into());
+        // What the take itself has to hold, if it is placed by this.
+        let least = clock.least(self.needed(), lead, warp);
         let mut ended = self.ended();
         let mut old = self.limit.load(Acquire);
         // Only the callback interferes, and only once.
@@ -258,8 +261,8 @@ impl Shared {
             // moved the take and enough was captured for that.
             let fit = match *ended {
                 _ if !shut => by.filter(|_| settled),
-                Some(fit) if end > most || clock.still(&fit) => Some(fit),
-                None if end > most || !settled => None,
+                Some(fit) if least > most || clock.still(&fit) => Some(fit),
+                None if least > most || !settled => None,
                 _ => by,
             };
             let new = fit.map_or(first, |f| clock.reach(span, f.lead, Some(f.warp)));
@@ -285,7 +288,8 @@ impl Shared {
     /// room for if `limit` is where it saw the end.
     fn room(&self, limit: u64, taken: u64, count: u64) -> u64 {
         let left = (limit & !SHUT).saturating_sub(taken);
-        if count < left {
+        // Behind what was left out nothing is added, wherever the end is now.
+        if count < left || limit & SHUT != 0 {
             return left;
         }
         // What is left out cannot come back, so from here on the writer must
