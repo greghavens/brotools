@@ -1915,6 +1915,20 @@ fn joined_sides_sound_the_same_and_come_apart_again() -> Result<()> {
     let clip = &doc.tracks[0].clips[0];
     let tiles = pool.peak_tiles(&path, 48000, clip, 8)?;
     assert!(tiles.len() == 2 && tiles[0] != tiles[1]);
+    // Its power lies between nothing and its peaks, and is kept beside them.
+    let power = pool.power_tiles(&path, 48000, clip, 8)?;
+    for (tile, power) in tiles.iter().zip(&power) {
+        for (peak, power) in tile.iter().zip(power.iter()) {
+            assert!(power[1] > 0. && power[0] == -power[1]);
+            assert!(power[1] <= peak[1].max(-peak[0]) + 1e-6);
+        }
+    }
+    let twice = pool.power_tiles(&path, 48000, clip, 8)?;
+    assert!(std::sync::Arc::ptr_eq(&power[1], &twice[1]));
+    assert!(std::sync::Arc::ptr_eq(
+        &tiles[1],
+        &pool.peak_tiles(&path, 48000, clip, 8)?[1]
+    ));
     let whole = pool.peak_tile(&path, 48000, clip, 8)?;
     assert_eq!(*whole, pool.peaks(&path, 48000, clip, 8)?);
     let again = pool.peak_tile(&path, 48000, clip, 8)?;
