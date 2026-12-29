@@ -54,13 +54,13 @@ impl Room {
             outs.opened.set([n + 1, other]);
             Ok(out)
         };
-        let input = move |_: &Want, list: &[Listen], way| {
+        let input = move |_: &Want, list: &[Inputs], out: &mut Out| {
             let [other, n] = ins.opened.get();
             ins.opened.set([other, n + 1]);
             if ins.fail.get() {
                 return Err("no such input".into());
             }
-            let (ear, intake) = Ear::prepare("one".into(), list, 4, way);
+            let (ear, intake) = Ear::prepare("one".into(), list, 4, RATE, out)?;
             ins.input.replace(Some(intake));
             Ok(ear)
         };
@@ -315,13 +315,15 @@ fn another_input_or_device_opens_only_what_changed() -> Result<()> {
     }));
     room.studio.choose_source(1, choice);
     assert!(every(&room.step(12), [0.4; 2]));
+    // The open input reaches that one as well.
+    assert_eq!(room.opened(), [1; 2]);
     room.studio.io.input = Some("other".into());
     room.step(5);
     // The output is none of its concern, until that changes too.
-    assert_eq!(room.opened(), [1, 3]);
+    assert_eq!(room.opened(), [1, 2]);
     room.studio.io.output = Some("other".into());
     assert!(every(&room.step(12), [0.4; 2]));
-    assert_eq!(room.opened(), [2, 4]);
+    assert_eq!(room.opened(), [2, 3]);
     Ok(())
 }
 #[test]
@@ -345,5 +347,126 @@ fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     // Said once.
     room.step(5);
     assert!(room.studio.status.is_empty());
+    Ok(())
+}
+#[test]
+fn a_lost_input_leaves_playback_alone() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(2, arm::Press::Record);
+    room.step(5);
+    room.play()?;
+    room.step(5);
+    room.studio.ears.unplug();
+    let at = room.studio.cursor;
+    let out = room.step(5);
+    assert!(room.studio.cursor > at && out.iter().any(|x| *x != 0.));
+    assert!(room.studio.playback.is_some());
+    assert_eq!((room.open(), room.opened()), ([true, false], [1; 2]));
+    assert!(room.studio.status.ends_with("the default input stopped"));
+    // Found again, while the same playback goes on.
+    room.studio.io.scans += 1;
+    room.press(2, arm::Press::Input);
+    room.studio.doc.as_mut().unwrap().tracks[0].mute = true;
+    room.studio.doc.as_mut().unwrap().tracks[1].mute = true;
+    room.studio.mix();
+    assert!(every(&room.step(12), [0.3, 0.4]));
+    assert_eq!(room.opened(), [1, 2]);
+    assert!(room.studio.playback.is_some());
+    Ok(())
+}
+#[test]
+fn a_failure_names_the_device_it_happened_to() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(2, arm::Press::Record);
+    room.step(5);
+    room.play()?;
+    room.step(5);
+    // Chosen meanwhile, for the next playback.
+    room.studio.io.output = Some("other".into());
+    room.step(2);
+    room.studio.ears.out.as_ref().unwrap().1.unplug();
+    room.step(1);
+    let status = &room.studio.status;
+    assert!(!status.contains("other"), "{status}");
+    // The other one is not to blame, and opens by itself.
+    room.studio.retiring = None;
+    assert!(every(&room.step(12), [0.3, 0.4]));
+    assert_eq!(room.opened()[0], 2);
+    Ok(())
+}
+#[test]
+fn a_performer_is_heard_while_loop_takes_find_their_place() -> Result<()> {
+    let mut room = Room::new()?;
+    for track in &mut room.studio.doc.as_mut().unwrap().tracks[..2] {
+        track.mute = true;
+    }
+    room.press(2, arm::Press::Record);
+    room.step(10);
+    let mut span = tools::Span::new(2, 0);
+    span.extend(2, u64::from(RATE));
+    room.studio.span = Some(span);
+    room.studio.tape.mode = live::Mode::Loop;
+    room.studio.record()?;
+    let near = |out: &[f32]| every(out, [0.3, 0.4]);
+    for _ in 0..500 {
+        assert!(near(&room.step(1)));
+    }
+    room.studio.run(Action::Stop)?;
+    let since = Instant::now();
+    while room.studio.tape.live.is_some() {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        assert!(near(&room.step(1)));
+        thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..30 {
+        assert!(near(&room.step(1)));
+    }
+    let tracks = &room.studio.doc.as_ref().unwrap().tracks;
+    assert!(tracks.len() > 3, "{}", room.studio.status);
+    assert_eq!(room.opened(), [1; 2]);
+    Ok(())
+}
+#[test]
+fn an_input_is_heard_through_the_inserts_and_sends_of_its_track() -> Result<()> {
+    use brotools_engine::{Send, plugins::Insert};
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    let mut bus = Track::auxiliary("Verb".into());
+    bus.gain = 0.5;
+    doc.tracks.push(bus);
+    doc.tracks[2].routing.sends = vec![Send {
+        bus: "Verb".into(),
+        gain: 1.,
+        ..Default::default()
+    }];
+    room.press(2, arm::Press::Record);
+    // Once dry, and once through a bus at half its level.
+    assert!(every(&room.step(12), [0.45, 0.6]));
+    assert_eq!(room.level(3)[1], [0.15, 0.2]);
+    // Faders move without new strips, also on the bus.
+    let moved = |room: &mut Room, i: usize, gain| {
+        let mut next = room.studio.doc.as_ref().unwrap().tracks[i].clone();
+        next.gain = gain;
+        room.studio.answer(i, tracks::Ask::Mix(Box::new(next)));
+    };
+    let made = |room: &Room| {
+        let sound = room.studio.ears.sound.as_ref().unwrap();
+        Arc::as_ptr(&sound.gates).cast::<u8>()
+    };
+    let first = made(&room);
+    moved(&mut room, 3, 0.);
+    assert!(every(&room.step(12), [0.3, 0.4]));
+    // Another edit does not cost the tail of a reverb either.
+    room.studio.ears.stale();
+    room.step(5);
+    assert_eq!(made(&room), first);
+    // A plug-in does.
+    room.studio.doc.as_mut().unwrap().tracks[2].inserts = vec![Insert::new("hall")];
+    room.studio.ears.stale();
+    room.step(40);
+    assert_ne!(made(&room), first);
+    assert!(!every(&room.step(1), [0.3, 0.4]));
+    assert!(room.studio.ears.controls().is_some_and(|c| c[2].len() == 1));
+    assert_eq!(room.opened(), [1; 2]);
     Ok(())
 }
