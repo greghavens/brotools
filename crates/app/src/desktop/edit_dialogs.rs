@@ -74,8 +74,11 @@ fn read_length(units: Units, text: &str, from: u64, later: bool, bars: &Bars) ->
     match units {
         Units::Samples => text.parse().ok(),
         Units::Timecode => {
-            let rate = bars.code.rate;
-            Some(rate.sample_of(rate.read(text)?, bars.rate()))
+            let by = i64::try_from(bars.code.rate.read(text)?).ok()?;
+            let to = bars
+                .code
+                .step(from, if later { by } else { -by }, bars.rate())?;
+            Some(to.abs_diff(from))
         }
         Units::Minutes => {
             let (minutes, seconds) = text.rsplit_once(':').unwrap_or(("0", text));
