@@ -236,6 +236,8 @@ struct Studio {
     paused: bool,
     rolls: rolls::Rolls,
     count: count::Count,
+    /// Beats and frames of the last count-off.
+    counted: (u64, u64),
     /// The selection that plays by itself, with its post-roll.
     part: Option<std::ops::Range<u64>>,
     /// Loop and device the open stream was prepared for.
@@ -1133,6 +1135,7 @@ impl Studio {
                 }
             }
             Action::Play => {
+                let mut resumed = false;
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
                     if self.part.is_some() {
@@ -1148,7 +1151,8 @@ impl Studio {
                     }
                     // A count-off comes before every start.
                     let counts = self.count.on && !self.count.recording;
-                    if !counts && self.prepared == self.setup() {
+                    resumed = self.prepared == self.setup();
+                    if !counts && resumed {
                         play.ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
                         self.scrolling.watch(true);
@@ -1158,14 +1162,16 @@ impl Studio {
                     // The loop or device changed, so prepare a new stream.
                     self.end_playback("Paused");
                 }
-                let Some(doc) = &self.doc else { return Ok(()) };
+                let Some(doc) = self.doc.clone() else {
+                    return Ok(());
+                };
                 if self.end == 0 {
                     return Ok(());
                 }
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
-                let mut p = self.player(&doc.clone())?;
+                let mut p = self.player(&doc)?;
                 let looped = self.cycle.active();
                 p.set_loop(looped.clone())?;
                 let [before, after] = self.rolls.active();
@@ -1175,15 +1181,18 @@ impl Studio {
                 if let Some(part) = &part {
                     p.end_at(part.end.saturating_add(after));
                 }
+                // What was paused goes on from there, only counted off again.
+                let resumed = resumed && part.is_none();
+                let before = if resumed { 0 } else { before };
                 match looped {
                     Some(range) if range.start < self.cursor && self.cursor < range.end => {
                         p.seek(self.cursor);
                     }
+                    Some(range) if resumed => p.approach(range.start.min(self.cursor)),
                     Some(range) => p.approach(range.start.saturating_sub(before)),
                     None => p.seek(self.cursor.saturating_sub(before)),
                 }
-                let doc = self.doc.as_ref();
-                let count = doc.map_or(0, |d| self.count_off(d, p.position(), false));
+                let count = self.count_off(&doc, p.position(), false);
                 self.roll(p, None, count)?;
                 self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
