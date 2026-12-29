@@ -11,6 +11,7 @@ fn event(tick: u64, status: u8, data: &[u8]) -> Event {
         status,
         meta: None,
         data: data.to_vec(),
+        was: None,
     }
 }
 /// Start, stop, key and velocity, on a track with a program and a pedal.
