@@ -96,6 +96,8 @@ pub(super) struct Ears {
     /// Outlives the players on it while anything is heard.
     out: Option<(Route, Out)>,
     sound: Option<Sound>,
+    /// Strips before those, which the output may still wait for or fade.
+    past: Vec<(Vec<Channels>, Gates)>,
     /// What no strips could be made for.
     unmade: Option<Unmade>,
     /// Tracks heard now.
@@ -120,6 +122,7 @@ impl Ears {
     fn shut(&mut self) {
         self.close();
         (self.out, self.sound, self.unmade) = (None, None, None);
+        self.past.clear();
     }
     /// Whether the input and then the output has failed.
     fn lost(&self) -> [bool; 2] {
@@ -132,6 +135,20 @@ impl Ears {
             [_, true] => self.shut(),
             [true, _] => self.close(),
             _ => {}
+        }
+    }
+    /// Lets out nothing but these tracks, whichever strips are in use.
+    fn hush(&mut self, on: &BTreeSet<usize>) {
+        // The output gives back what it is done with.
+        self.past.retain(|p| Arc::strong_count(&p.1) > 1);
+        let past = self.past.iter().map(|(routes, gates)| (routes, gates));
+        let now = self.sound.iter().map(|s| (&s.routes, &s.gates));
+        for (routes, gates) in past.chain(now) {
+            for (route, gate) in routes.iter().zip(gates.iter()) {
+                if !on.contains(&route.0) {
+                    gate.store(false, Relaxed);
+                }
+            }
         }
     }
     pub fn hears(&self, track: usize) -> bool {
@@ -290,6 +307,7 @@ impl Studio {
         ready: BTreeSet<usize>,
         on: &BTreeSet<usize>,
     ) -> Result<()> {
+        self.ears.hush(on);
         let (Some(doc), Some((_, ear)), Some((_, out))) =
             (&self.doc, &self.ears.ear, &mut self.ears.out)
         else {
@@ -376,6 +394,8 @@ impl Studio {
         let sent = out.tune(strips, routes, gates, way);
         if sent.is_err() {
             self.ears.sound = last;
+        } else if let Some(last) = last {
+            self.ears.past.push((last.routes, last.gates));
         }
         sent
     }
