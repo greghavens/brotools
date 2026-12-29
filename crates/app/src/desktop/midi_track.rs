@@ -81,6 +81,11 @@ impl Strip<'_> {
         if self.doc.tracks[self.track].frozen.is_some() {
             return false;
         }
+        // Such a click sets the pre-roll or the post-roll, and chooses no notes.
+        let rolls = self.tool == tools::Tool::Select && touch.clicked();
+        if rolls && zooming::clicked_with(ui.ctx()).alt {
+            return false;
+        }
         let m = ui.input(|i| i.modifiers);
         let origin = ui.input(|i| i.pointer.press_origin());
         let at = origin.or(touch.hover_pos());
