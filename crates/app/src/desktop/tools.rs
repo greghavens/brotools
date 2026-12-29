@@ -385,6 +385,8 @@ pub(super) mod tests {
                 // As the window does, with one dialog at a time.
                 if studio.dialog.is_some() {
                     studio.dialog_window(ctx);
+                } else if studio.freezer.busy() {
+                    studio.freezer_window(ctx);
                 } else if studio.board.dialog.is_some() {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
