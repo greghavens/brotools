@@ -1,0 +1,240 @@
+//! Time put into the bars or taken out of them, and meters for stretches of
+//! whole bars. What follows keeps its place in its bar.
+use super::*;
+use midi::{Event, Score};
+use song::{METER, meters, tick_of};
+use std::{collections::BTreeSet, ops::Range};
+
+/// What moves with the meters when time is put in or taken out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Realign {
+    Meter,
+    /// Tempos, keys and MIDI tracks too, and with `samples` the audio tracks
+    /// and memory locations.
+    Bars {
+        samples: bool,
+    },
+}
+/// How far a new meter goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    End,
+    /// As many whole bars as come closest to the next change of meter.
+    Meter,
+    /// This many bars become that many of the new meter.
+    Bars {
+        old: u64,
+        new: u64,
+    },
+}
+
+impl Session {
+    /// The number of bars of a meter that comes closest to these bars.
+    pub fn bars_for(&self, bar: u64, count: u64, meter: Meter) -> Result<u64> {
+        meter.check()?;
+        let song = self.gathered();
+        let range = bar_range(&song, bar, count)?;
+        Ok(fitting(range.end - range.start, meter, song.ppq))
+    }
+    /// Give a stretch of bars another meter. What it is longer or shorter by is
+    /// put in or taken out at its end. Returns the bar behind the new ones.
+    pub fn change_meter(
+        &mut self,
+        bar: u64,
+        meter: Meter,
+        reach: Reach,
+        realign: Realign,
+    ) -> Result<u64> {
+        meter.check()?;
+        self.staged(|doc| {
+            let song = doc.gathered();
+            let old = meters(&song);
+            let from = tick_of(&old, song.ppq, first(bar))?;
+            let next = old.range(from + 1..).next().map(|m| *m.0);
+            let (end, new) = match (reach, next) {
+                (Reach::End, _) | (Reach::Meter, None) => {
+                    doc.set_meters(from..u64::MAX, meter, None)?;
+                    return Ok(bar);
+                }
+                (Reach::Meter, Some(next)) => (next, fitting(next - from, meter, song.ppq)),
+                (Reach::Bars { old, new }, _) => (bar_range(&song, bar, old)?.end, new),
+            };
+            if new == 0 {
+                return Err("choose one or more bars".into());
+            }
+            let after = old.range(..=end).next_back().map(|m| *m.1);
+            let long = new.checked_mul(meter.bar(song.ppq)).ok_or(FAR)?;
+            let to = from.checked_add(long.div_ceil(64)).ok_or(FAR)?;
+            if to > end {
+                doc.put_ticks(end, to - end, realign)?;
+            } else if to < end {
+                doc.take_ticks(to..end, realign)?;
+            }
+            doc.set_meters(from..to, meter, Some(after.unwrap_or_default()))?;
+            bar.checked_add(new).ok_or(FAR.into())
+        })
+    }
+    /// One meter in a range, and another behind it unless one begins there.
+    fn set_meters(&mut self, range: Range<u64>, meter: Meter, after: Option<Meter>) -> Result<()> {
+        let mut song = self.gathered();
+        let all = meters(&song);
+        let before = all.range(..range.start).next_back().map(|m| *m.1);
+        let before = before.unwrap_or_default();
+        song.events
+            .retain(|e| e.meta != Some(METER) || !range.contains(&e.tick));
+        if meter != before || range.start == 0 {
+            song.events.push(meter.sign(range.start));
+        }
+        if let Some(after) = after.filter(|a| *a != meter && !all.contains_key(&range.end)) {
+            song.events.push(after.sign(range.end));
+        }
+        self.put_song(song)
+    }
+
+    /// Put time into the bars ahead of this tick.
+    pub(super) fn put_ticks(&mut self, at: u64, length: u64, realign: Realign) -> Result<()> {
+        self.staged(|doc| {
+            let mut song = doc.gathered();
+            for e in &mut song.events {
+                // What the session begins with counts for the new time as well.
+                let goes = realign != Realign::Meter || e.meta == Some(METER);
+                if goes && e.tick >= at && e.tick > 0 {
+                    e.tick = e.tick.checked_add(length).ok_or(FAR)?;
+                }
+            }
+            let Realign::Bars { samples } = realign else {
+                return doc.put_song(song);
+            };
+            let all = doc.gathered();
+            doc.put_song(all)?;
+            let to = at.checked_add(length).ok_or(FAR)?;
+            let from = Score::compile(doc)?.frame_at_tick(at)?;
+            doc.slide_ticks(at..at, to)?;
+            doc.put_song(song)?;
+            let long = Score::compile(doc)?.frame_at_tick(to)? - from;
+            doc.put_frames(from, long, samples)
+        })
+    }
+    /// Take these ticks out of the bars.
+    pub(super) fn take_ticks(&mut self, range: Range<u64>, realign: Realign) -> Result<()> {
+        self.staged(|doc| {
+            let mut song = doc.gathered();
+            let length = range.end - range.start;
+            let mut events = Vec::new();
+            // What counts behind the range goes on counting there.
+            let mut last = std::collections::BTreeMap::new();
+            for mut e in song.events {
+                let goes = realign != Realign::Meter || e.meta == Some(METER);
+                if goes && range.contains(&e.tick) {
+                    e.tick = range.start;
+                    last.insert(e.meta, e);
+                    continue;
+                }
+                if goes && e.tick >= range.end {
+                    e.tick -= length;
+                    if e.tick == range.start {
+                        last.remove(&e.meta);
+                    }
+                }
+                events.push(e);
+            }
+            events.extend(last.into_values());
+            song.events = events;
+            let Realign::Bars { samples } = realign else {
+                return doc.put_song(song);
+            };
+            let all = doc.gathered();
+            doc.put_song(all)?;
+            let score = Score::compile(doc)?;
+            let frames = score.frame_at_tick(range.start)?..score.frame_at_tick(range.end)?;
+            doc.slide_ticks(range.clone(), range.start)?;
+            doc.put_song(song)?;
+            doc.take_frames(frames, samples)
+        })
+    }
+    /// The tracks that move in frames, or only the automation of MIDI tracks.
+    fn framed(&self, samples: bool) -> BTreeSet<usize> {
+        let all = 0..self.tracks.len();
+        all.filter(|&i| samples || self.tracks[i].midi.is_some())
+            .collect()
+    }
+    /// Refuse if a clip that moves is locked, or part of the session would
+    /// stay behind.
+    fn free_from(&self, tracks: &BTreeSet<usize>, at: u64) -> Result<()> {
+        let clips = tracks.iter().flat_map(|&i| &self.tracks[i].clips);
+        clips.filter(|c| c.end() > at).try_for_each(|c| c.movable())
+    }
+    fn put_frames(&mut self, at: u64, length: u64, samples: bool) -> Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        let tracks = self.framed(samples);
+        self.free_from(&tracks, at)?;
+        self.make_room(&tracks, at, length)?;
+        self.open_automation(&tracks, at, length)?;
+        if samples {
+            let late = |frame: &mut u64| -> Result<()> {
+                *frame = frame.checked_add(length).ok_or(FAR)?;
+                Ok(())
+            };
+            for spot in &mut self.locations {
+                if spot.start >= at {
+                    late(&mut spot.start)?;
+                }
+                if let Some(end) = spot.end.as_mut().filter(|e| **e > at) {
+                    late(end)?;
+                }
+            }
+            if let Some(least) = self.minimum_frames.as_mut().filter(|m| **m > at) {
+                late(least)?;
+            }
+        }
+        Ok(())
+    }
+    fn take_frames(&mut self, range: Range<u64>, samples: bool) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let tracks = self.framed(samples);
+        self.free_from(&tracks, range.end)?;
+        self.clear_range(&tracks, range.clone(), true)?;
+        self.close_automation(&tracks, range.clone())?;
+        if samples {
+            let place = |frame: u64| match frame < range.end {
+                true => frame.min(range.start),
+                false => frame - (range.end - range.start),
+            };
+            // One goes if all of it was cut.
+            self.locations
+                .retain(|l| !range.contains(&l.start) || l.end.is_some_and(|end| end > range.end));
+            for spot in &mut self.locations {
+                spot.start = place(spot.start);
+                spot.end = spot.end.map(place);
+            }
+            self.minimum_frames = self.minimum_frames.map(place);
+        }
+        Ok(())
+    }
+}
+const FAR: &str = "this goes past the end of time";
+fn first(bar: u64) -> Place {
+    let (beat, tick) = (1, 0);
+    Place { bar, beat, tick }
+}
+fn bar_range(song: &Song, bar: u64, count: u64) -> Result<Range<u64>> {
+    if count == 0 {
+        return Err("choose one or more bars".into());
+    }
+    let all = meters(song);
+    let at = |bar| tick_of(&all, song.ppq, first(bar));
+    Ok(at(bar)?..at(bar.checked_add(count).ok_or(FAR)?)?)
+}
+fn fitting(ticks: u64, meter: Meter, ppq: u16) -> u64 {
+    let (ticks, bar) = (u128::from(ticks) * 64, u128::from(meter.bar(ppq)));
+    u64::try_from((ticks * 2 + bar) / (bar * 2)).map_or(u64::MAX, |n| n.max(1))
+}
+impl Meter {
+    fn sign(self, tick: u64) -> Event {
+        song::sign(tick, METER, self.data())
+    }
+}
