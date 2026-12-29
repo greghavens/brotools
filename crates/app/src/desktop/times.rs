@@ -1,6 +1,6 @@
 //! The Time Operations window. It stays open and follows the selection.
 use super::*;
-use brotools_engine::{Meter, Reach, Realign, Shifts};
+use brotools_engine::{Along, Meter, Reach, Realign, Shifts};
 use edits::Command;
 use rulers::{Bars, Units};
 
@@ -23,12 +23,14 @@ pub(super) enum Page {
     Meter,
     Insert,
     Cut,
+    Start,
 }
 impl Page {
-    const ALL: [(Self, &str); 3] = [
+    const ALL: [(Self, &str); 4] = [
         (Self::Meter, "Change Meter"),
         (Self::Insert, "Insert Time"),
         (Self::Cut, "Cut Time"),
+        (Self::Start, "Move Song Start"),
     ];
 }
 pub(super) struct Window {
@@ -54,6 +56,14 @@ pub(super) struct Window {
     new: u64,
     ruler_only: bool,
     samples: bool,
+    /// Where the song start goes, and the scale that is typed in.
+    start: String,
+    scale: Option<Units>,
+    /// The new number of its bar, if it gets one.
+    number: (bool, i64),
+    alone: bool,
+    /// The scale, the song start and the number of its bar that were filled in.
+    filled: Option<(Units, u64, i64)>,
     seen: Option<Seen>,
     /// The next bar to get a meter, though the cursor may not go that far.
     next: Option<u64>,
@@ -66,6 +76,7 @@ struct Seen {
     range: std::ops::Range<u64>,
     bars: (u64, u64),
     song: Option<Box<brotools_engine::Song>>,
+    first: i64,
 }
 impl Seen {
     fn new(doc: &Session, bars: &Bars, range: std::ops::Range<u64>) -> Self {
@@ -73,6 +84,7 @@ impl Seen {
             bars: (bars.near(range.start), bars.near(range.end)),
             range,
             song: doc.song.clone(),
+            first: doc.first_bar(),
         }
     }
 }
@@ -99,6 +111,11 @@ impl Default for Window {
             new: 1,
             ruler_only: false,
             samples: true,
+            start: String::new(),
+            scale: None,
+            number: (false, 1),
+            alone: false,
+            filled: None,
             seen: None,
             next: None,
             fitted: None,
@@ -127,6 +144,13 @@ impl Window {
             self.exact = [Some(from), Some(to)];
             self.seen = Some(seen);
         }
+        let scale = *self.scale.get_or_insert(units);
+        let start = doc.song.as_ref().map_or(0, |s| s.start);
+        let now = (scale, start, bars.number(1));
+        if self.filled != Some(now) {
+            self.start = rulers::show(scale, start, bars);
+            self.filled = Some(now);
+        }
         let new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
         let now = (self.bar, self.old, self.meter, new);
         if self.fitted != Some(now) {
@@ -138,6 +162,23 @@ impl Window {
         self.seen.as_ref().is_some_and(|s| !s.range.is_empty())
     }
     fn command(&self, bars: &Bars) -> Result<Command> {
+        if self.page == Page::Start {
+            // What was not typed is as exact as before.
+            let same = |f: &(Units, u64, i64)| self.start == rulers::show(f.0, f.1, bars);
+            let to = match self.filled.filter(same) {
+                Some((_, at, _)) => Some(at),
+                None => rulers::read(self.scale.unwrap_or(self.units), &self.start, bars),
+            };
+            let along = match self.alone {
+                true => Along::Nothing,
+                false => Along::Bars {
+                    samples: self.samples,
+                },
+            };
+            let number = self.number.0.then_some(self.number.1);
+            let to = to.ok_or("this place cannot be read")?;
+            return Ok(Command::SongStart(to, along, number));
+        }
         let range = self.frames.clone();
         if self.page != Page::Meter && range.is_none() {
             return Err("type the times again. One of them cannot be read".into());
@@ -157,8 +198,8 @@ impl Window {
         }
         let ends = || {
             Ok::<_, Box<dyn std::error::Error>>((
-                beats::place(&self.from)?,
-                beats::place(&self.until)?,
+                beats::place(&self.from, bars)?,
+                beats::place(&self.until, bars)?,
             ))
         };
         let reach = match self.to {
@@ -182,6 +223,7 @@ impl Window {
                 let (from, to) = ends()?;
                 Command::InsertTime(from, to, self.signed.then_some(self.meter), realign)
             }
+            Page::Start => return Err("it moves no stretch of time".into()),
             Page::Cut => {
                 let (from, to) = ends()?;
                 Command::CutTime(from, to, realign)
@@ -257,14 +299,37 @@ impl Window {
             });
         ui.separator();
         match self.page {
-            Page::Meter => self.meters(ui),
+            Page::Meter => self.meters(ui, bars),
+            Page::Start => self.song_start(ui),
             _ => self.places(ui, bars),
         }
         self.realigns(ui);
         ui.separator();
         ui.button("Apply").clicked()
     }
-    fn meters(&mut self, ui: &mut egui::Ui) {
+    fn song_start(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("song start").num_columns(2).show(ui, |ui| {
+            ui.label("Timebase:");
+            let scale = self.scale.get_or_insert(self.units);
+            let shown = Units::ALL.iter().find(|u| u.0 == *scale);
+            egui::ComboBox::from_id_salt("song start scale")
+                .selected_text(shown.map_or("", |u| u.1))
+                .show_ui(ui, |ui| {
+                    for (units, name) in Units::ALL {
+                        ui.selectable_value(scale, units, name);
+                    }
+                });
+            ui.end_row();
+            ui.label("Move Start To:");
+            ui.add(egui::TextEdit::singleline(&mut self.start).desired_width(90.));
+            ui.end_row();
+            ui.checkbox(&mut self.number.0, "Renumber Song Start To:");
+            let number = egui::DragValue::new(&mut self.number.1).range(-999_999..=999_999);
+            ui.add_enabled(self.number.0, number);
+            ui.end_row();
+        });
+    }
+    fn meters(&mut self, ui: &mut egui::Ui, bars: &Bars) {
         egui::Grid::new("change meter")
             .num_columns(2)
             .show(ui, |ui| {
@@ -272,7 +337,10 @@ impl Window {
                 beats::meter_fields(ui, &mut self.meter, 0);
                 ui.end_row();
                 ui.label("Starting at Bar:");
-                ui.add(egui::DragValue::new(&mut self.bar).range(1..=999_999));
+                let (first, last) = (bars.number(1), bars.number(999_999));
+                let mut number = bars.number(self.bar);
+                ui.add(egui::DragValue::new(&mut number).range(first..=last));
+                self.bar = bars.numbered(number).unwrap_or(1);
                 ui.end_row();
                 ui.label("Apply Change To:");
                 let shown = To::ALL.iter().find(|t| t.0 == self.to).map_or("", |t| t.1);
@@ -298,21 +366,23 @@ impl Window {
     }
     fn realigns(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.label("Realign");
-        if self.units != Units::Bars && self.page != Page::Meter {
+        let start = self.page == Page::Start;
+        ui.label(if start { "Move" } else { "Realign" });
+        if !start && self.units != Units::Bars && self.page != Page::Meter {
             ui.checkbox(&mut self.shifts.rulers, "Meter, Tempo and Key Rulers");
             ui.checkbox(&mut self.shifts.notes, "MIDI Tracks");
             let name = "Audio Tracks and Memory Locations";
             ui.checkbox(&mut self.shifts.samples, name);
             return;
         }
-        ui.radio_value(&mut self.ruler_only, true, "Meter Ruler Only");
-        ui.radio_value(
-            &mut self.ruler_only,
-            false,
-            "Tempo Rulers, MIDI Tracks and:",
-        );
-        ui.add_enabled_ui(!self.ruler_only, |ui| {
+        let (only, name) = match start {
+            true => (&mut self.alone, "Song Start Only"),
+            false => (&mut self.ruler_only, "Meter Ruler Only"),
+        };
+        ui.radio_value(only, true, name);
+        ui.radio_value(only, false, "Tempo Rulers, MIDI Tracks and:");
+        let along = !*only;
+        ui.add_enabled_ui(along, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(20.);
                 let shown = if self.samples { "All" } else { "No" };
@@ -373,6 +443,17 @@ impl Studio {
                 Err(e) => self.status = format!("Error · {e}"),
             }
         }
+    }
+    /// Ask which bar gets what number, beginning with the one at the cursor.
+    pub(super) fn ask_number(&mut self) {
+        let Some(doc) = &self.doc else {
+            self.status = "Error · open a session".into();
+            return;
+        };
+        let bars = Bars::new(doc, &self.score);
+        let at = self.span.as_ref().map_or(self.cursor, |s| s.range().start);
+        let number = bars.number(bars.place(at).0);
+        self.editing.dialog = Some(edit_dialogs::Dialog::Number(number, number));
     }
     /// The bar that a command gave a meter, once it has.
     pub(super) fn metered(&mut self, bar: u64) -> Result<()> {
@@ -448,6 +529,99 @@ mod tests {
         w.studio.run(Action::Undo(false))?;
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, was);
+        Ok(())
+    }
+    #[test]
+    fn the_song_start_moves_and_gets_a_number() -> Result<()> {
+        let mut w = Shown::new()?;
+        let was = w.studio.doc.clone().unwrap();
+        let rate = u64::from(was.sample_rate);
+        w.studio.open_times(Some(Page::Start));
+        w.frame(vec![]);
+        press(&mut w, |t| {
+            (t.scale, t.samples) = (Some(Units::Minutes), false);
+            t.number = (true, 5);
+        });
+        // The scale alone leaves the start where it is.
+        let doc = w.studio.doc.clone().unwrap();
+        assert_eq!((doc.first_bar(), &doc.song), (5, &was.song));
+        // The number that the window shows follows, so nothing moves now either.
+        press(&mut w, |t| {
+            (t.scale, t.number) = (Some(Units::Bars), (false, 1))
+        });
+        assert_eq!(w.studio.editing.times.as_ref().unwrap().start, "5|1|000");
+        press(&mut w, |t| t.number = (true, 7));
+        press(&mut w, |t| t.number = (true, 5));
+        assert_eq!(w.studio.doc, Some(doc));
+        w.studio.editing.times.as_mut().unwrap().scale = Some(Units::Minutes);
+        w.frame(vec![]);
+        press(&mut w, |t| t.start = "0:01.5".into());
+        let doc = w.studio.doc.clone().unwrap();
+        assert_eq!(
+            doc.song.as_ref().unwrap().start,
+            rate * 3 / 2,
+            "{}",
+            w.studio.status
+        );
+        assert_eq!(doc.tracks[0].clips, was.tracks[0].clips);
+        let bars = Bars::new(&doc, &w.studio.score);
+        assert_eq!(bars.written(rate * 3 / 2), "5|1|000");
+        assert_eq!(rulers::read(Units::Bars, "6", &bars), Some(rate * 7 / 2));
+        assert_eq!(rulers::read(Units::Bars, "4|1|0", &bars), None);
+        w.studio.editing.times.as_mut().unwrap().start = "x".into();
+        assert!(command(&w).is_err());
+        Ok(())
+    }
+    #[test]
+    fn bars_are_renumbered_in_one_step() -> Result<()> {
+        let mut w = Shown::new()?;
+        let was = w.studio.doc.clone();
+        // Late in the first bar, it is still that one.
+        w.studio.cursor = u64::from(was.as_ref().unwrap().sample_rate) * 7 / 4;
+        w.studio.ask_number();
+        let asked = w.studio.editing.dialog.take();
+        assert!(matches!(asked, Some(edit_dialogs::Dialog::Number(1, 1))));
+        w.studio.cursor = u64::from(was.as_ref().unwrap().sample_rate) * 2;
+        w.studio.ask_number();
+        w.frame(vec![]);
+        let Some(edit_dialogs::Dialog::Number(2, to)) = &mut w.studio.editing.dialog else {
+            panic!("the dialog is not open");
+        };
+        *to = 1;
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        w.frame(vec![key(true)]);
+        w.frame(vec![key(false)]);
+        let doc = w.studio.doc.clone().unwrap();
+        assert_eq!(doc.first_bar(), 0, "{}", w.studio.status);
+        let bars = Bars::new(&doc, &w.studio.score);
+        assert_eq!(bars.written(0), "0|1|000");
+        assert_eq!(bars.written(u64::from(doc.sample_rate) * 2), "1|1|000");
+        assert_eq!(rulers::read(Units::Bars, "0", &bars), Some(0));
+        // Places that are typed go by the new numbers.
+        assert_eq!(beats::place("1|2", &bars)?.bar, 2);
+        assert!(beats::place("-1", &bars).is_err());
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(w.studio.doc, was);
+        // Later bars can have higher numbers than the first may.
+        w.studio
+            .action(Action::Command(Command::Renumber(1, 999_999)));
+        let high = w.studio.doc.clone();
+        w.studio.cursor = u64::from(high.as_ref().unwrap().sample_rate) * 2;
+        w.studio.ask_number();
+        w.frame(vec![]);
+        let Some(edit_dialogs::Dialog::Number(from, to)) = w.studio.editing.dialog else {
+            panic!("the dialog is not open: {}", w.studio.status);
+        };
+        assert_eq!((from, to), (1_000_000, 1_000_000), "{}", w.studio.status);
+        w.frame(vec![key(true)]);
+        w.frame(vec![key(false)]);
+        assert_eq!(w.studio.doc, high);
         Ok(())
     }
     #[test]

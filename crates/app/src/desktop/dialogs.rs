@@ -233,6 +233,7 @@ impl Studio {
             bit_depth: fresh.depth,
             song: None,
             split_stereo: !fresh.interleaved,
+            bar_offset: 0,
             container: fresh.container,
             version: 1,
             locations: vec![],

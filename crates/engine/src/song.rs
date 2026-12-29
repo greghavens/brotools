@@ -317,7 +317,7 @@ impl Session {
             }
             let first = tick_of(&kept, ppq, from.place)?;
             if first > 0 && range.start <= song.start {
-                return Err("bar 1 would lie before the start of the session".into());
+                return Err("the first bar would lie before the start of the session".into());
             }
             if kept.last_key_value().is_some_and(|m| *m.0 > first) {
                 return Err("an earlier meter lies on a later beat".into());

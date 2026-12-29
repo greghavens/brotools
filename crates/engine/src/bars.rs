@@ -359,7 +359,7 @@ impl Session {
     }
     /// Refuse an edit after which one of the notes heard before is silent.
     /// Edits keep the order of the notes of a track.
-    fn sounds(&self, before: &[Vec<bool>]) -> Result<()> {
+    pub(super) fn sounds(&self, before: &[Vec<bool>]) -> Result<()> {
         let after = self.lasting(&(0..0))?;
         let kept = |(old, new): (&Vec<bool>, &Vec<bool>)| {
             old.len() == new.len() && old.iter().zip(new).all(|(old, new)| *new || !old)
@@ -384,11 +384,11 @@ impl Session {
         let none = self.tracks.iter().all(|t| t.midi.is_none());
         match shifts.rulers && (shifts.notes || none) {
             true => Ok(()),
-            false => Err("ahead of bar 1 the rulers and MIDI tracks move together".into()),
+            false => Err("ahead of the first bar the rulers and MIDI tracks move together".into()),
         }
     }
     /// The tracks that move in frames. Of MIDI tracks that is the automation.
-    fn framed(&self, notes: bool, samples: bool) -> BTreeSet<usize> {
+    pub(super) fn framed(&self, notes: bool, samples: bool) -> BTreeSet<usize> {
         let goes = |t: &Track| if t.midi.is_some() { notes } else { samples };
         let all = 0..self.tracks.len();
         all.filter(|&i| goes(&self.tracks[i])).collect()
@@ -399,7 +399,7 @@ impl Session {
         let clips = tracks.iter().flat_map(|&i| &self.tracks[i].clips);
         clips.filter(|c| c.end() > at).try_for_each(|c| c.movable())
     }
-    fn put_frames(
+    pub(super) fn put_frames(
         &mut self,
         at: u64,
         length: u64,
@@ -431,7 +431,7 @@ impl Session {
         }
         Ok(())
     }
-    fn take_frames(
+    pub(super) fn take_frames(
         &mut self,
         range: Range<u64>,
         tracks: &BTreeSet<usize>,
@@ -461,7 +461,7 @@ impl Session {
     }
 }
 /// Moves all ticks as far as this one.
-fn by(from: u64, to: u64) -> impl Fn(u64) -> Result<u64> {
+pub(super) fn by(from: u64, to: u64) -> impl Fn(u64) -> Result<u64> {
     move |t| Ok((t - from).checked_add(to).ok_or(FAR)?)
 }
 /// The closest tick. Within half a tick of the tempo ahead of it, a change of
@@ -480,7 +480,7 @@ fn closest(score: &Score, ppq: u16, rate: u32, frame: u64) -> Result<u64> {
     Ok(tick)
 }
 /// Move what comes from this tick on, which may be the meters alone.
-fn widen(song: &mut Song, at: u64, length: u64, all: bool) -> Result<()> {
+pub(super) fn widen(song: &mut Song, at: u64, length: u64, all: bool) -> Result<()> {
     let place = |tick: &mut u64| -> Result<()> {
         // What the session begins with counts for the new time as well.
         if *tick >= at && *tick > 0 {
@@ -499,7 +499,7 @@ fn widen(song: &mut Song, at: u64, length: u64, all: bool) -> Result<()> {
     Ok(())
 }
 /// Take ticks out of the rulers, or out of the meters alone.
-fn narrow(song: &mut Song, range: &Range<u64>, all: bool) {
+pub(super) fn narrow(song: &mut Song, range: &Range<u64>, all: bool) {
     let length = range.end - range.start;
     if length == 0 {
         return;
@@ -539,7 +539,7 @@ fn narrow(song: &mut Song, range: &Range<u64>, all: bool) {
 const SHORT: &str = "this is shorter than the smallest musical unit";
 const NO_TICK: &str = "the notes of this session have no tick where these bars end. \
                        Choose another meter or number of bars";
-const FAR: &str = "this goes past the end of time";
+pub(super) const FAR: &str = "this goes past the end of time";
 fn first(bar: u64) -> Place {
     let (beat, tick) = (1, 0);
     Place { bar, beat, tick }

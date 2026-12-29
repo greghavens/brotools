@@ -4,8 +4,8 @@ use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::timecode::Timecode;
 use brotools_engine::{
-    Clip, Clips, FadeShape, Locked, LoopTo, Meter, Naming, Place, Reach, Realign, Shifts, Silence,
-    Snap, Strip, Trim, Unloop,
+    Along, Clip, Clips, FadeShape, Locked, LoopTo, Meter, Naming, Place, Reach, Realign, Shifts,
+    Silence, Snap, Strip, Trim, Unloop,
     midi::{Grid, Score},
 };
 use brotools_engine::{Container, Depth, PanDepth};
@@ -72,6 +72,10 @@ pub(super) enum Command {
     CutTime(Place, Place, Realign),
     InsertFrames(Range<u64>, Shifts),
     CutFrames(Range<u64>, Shifts),
+    /// Bar 1 at another sample, maybe with another number.
+    SongStart(u64, Along, Option<i64>),
+    /// The number of a bar and its new one.
+    Renumber(i64, i64),
     /// Silences as the Strip Silence window found them.
     Strip(Vec<Silence>, Strip, Option<Naming>),
 }
@@ -795,17 +799,20 @@ impl Studio {
         Ok(match command {
             Command::Meter(bar, meter, reach, realign) => {
                 doc.change_meter(*bar, *meter, *reach, *realign)?;
+                let bar = rulers::numbered(doc.first_bar(), *bar);
                 let status = format!("{}/{} from bar {bar}", meter.beats, meter.unit);
                 status.as_str().into()
             }
             Command::InsertTime(from, to, meter, realign) => {
                 doc.insert_time(*from, *to, *meter, *realign)?;
-                let status = format!("Time inserted at {}|{}", from.bar, from.beat);
+                let bar = rulers::numbered(doc.first_bar(), from.bar);
+                let status = format!("Time inserted at {bar}|{}", from.beat);
                 status.as_str().into()
             }
             Command::CutTime(from, to, realign) => {
                 doc.cut_time(*from, *to, *realign)?;
-                let status = format!("Time cut at {}|{}", from.bar, from.beat);
+                let bar = rulers::numbered(doc.first_bar(), from.bar);
+                let status = format!("Time cut at {bar}|{}", from.beat);
                 status.as_str().into()
             }
             Command::InsertFrames(range, shifts) => {
@@ -815,6 +822,15 @@ impl Studio {
             Command::CutFrames(range, shifts) => {
                 doc.cut_frames(range.clone(), *shifts)?;
                 "Time cut".into()
+            }
+            Command::SongStart(to, along, number) => {
+                doc.move_song_start(*to, *along, *number)?;
+                "Song start moved".into()
+            }
+            Command::Renumber(from, to) => {
+                doc.renumber_bars(*from, *to)?;
+                let status = format!("Bar {from} is now bar {to}");
+                status.as_str().into()
             }
             Command::EditLock => {
                 let on = doc.toggle_edit_lock(self.work()?.whole()?)?;

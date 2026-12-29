@@ -237,7 +237,7 @@ impl Moves {
 }
 
 const FAR: &str = "the notes go past the end of time";
-const AHEAD: &str = "notes cannot begin ahead of bar 1. Choose a place behind it.";
+const AHEAD: &str = "notes cannot begin ahead of the first bar. Choose a place behind it.";
 const APART: &str = "the tempo changes later on, so notes and audio would no longer play together. \
                      Edit them one after the other, or in another edit mode.";
 /// Notes and controllers one edit may make, and the bytes they may hold.
@@ -895,10 +895,7 @@ impl Session {
             if notes {
                 sheet.clear_sounds(&ticks);
             }
-            // A text at the very start is about the track.
-            let marks = |e: &Event| {
-                notes && (matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0)
-            };
+            let marks = |e: &Event| notes && is_mark(e);
             let events = &mut sheet.events;
             let key = |e: &Event| keys && is_key(e);
             let own = |t: &u64| ticks.contains(t);
@@ -1180,6 +1177,10 @@ fn ticks(score: &Score, range: &Range<u64>) -> Result<Range<u64>> {
         return Err("the range is shorter than the smallest musical unit".into());
     }
     Ok(ticks)
+}
+/// A cue, marker or lyric. A text at the very start is about the track.
+pub(super) fn is_mark(e: &Event) -> bool {
+    matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0
 }
 /// A key that can be read. Others are kept as they are.
 fn is_key(e: &Event) -> bool {

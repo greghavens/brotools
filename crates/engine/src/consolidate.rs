@@ -53,6 +53,7 @@ impl Session {
                     bit_depth: Default::default(),
                     song: None,
                     split_stereo: false,
+                    bar_offset: 0,
                     container: Default::default(),
                 };
                 // Listen first, since two equal channels go into a mono file.
