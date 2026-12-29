@@ -166,6 +166,8 @@ pub struct Feed {
     /// the fader.
     audio: Vec<Frame>,
     most: usize,
+    /// Where in the block the next frames are noted.
+    pub(super) base: usize,
 }
 impl Feed {
     pub(super) fn new(count: usize, tracks: &BTreeSet<usize>, most: usize) -> Self {
@@ -178,6 +180,7 @@ impl Feed {
             places,
             audio: vec![[0.; 2]; tracks.len() * most],
             most,
+            base: 0,
         }
     }
     pub(super) fn clear(&mut self) {
@@ -576,16 +579,30 @@ impl Graph {
     }
     /// Seconds of sound after the last source, limited for endless settings.
     pub fn tail(&mut self) -> f64 {
+        self.tail_with(None)
+    }
+    /// The same with some strips as they are in a graph of the same tracks.
+    pub fn tail_with(&mut self, other: Option<(&Self, &[bool])>) -> f64 {
+        let racks = &self.racks;
+        let now = |i: usize| match other {
+            Some((other, theirs)) if theirs[i] => &other.racks[i],
+            _ => &racks[i],
+        };
         self.reach.fill(0.);
         let mut longest = 0f64;
         for &i in &self.order {
-            let here = (self.reach[i] + self.racks[i].tail()).min(MAX_TAIL);
+            let here = (self.reach[i] + now(i).tail()).min(MAX_TAIL);
             if self.nodes[i].master.is_some() {
                 longest = longest.max(here);
             }
             for edge in &self.nodes[i].edges {
                 // A detector only carries sound while someone listens to it.
-                if edge.key.is_some_and(|k| !self.racks[edge.target].hears(k)) {
+                let deaf = |k| {
+                    // Key buffers are counted anew in every graph.
+                    let slot = racks[edge.target].listener(k);
+                    !slot.is_some_and(|slot| now(edge.target).hears(slot))
+                };
+                if edge.key.is_some_and(deaf) {
                     continue;
                 }
                 self.reach[edge.target] = self.reach[edge.target].max(here);
@@ -702,7 +719,7 @@ impl Graph {
             // Faders, automation and pan of a resting strip are constant.
             let noted = match &mut link {
                 Link::Give(feed, from, ..) if !node.auxiliary => feed.part(i, *from, out.len()),
-                Link::Tap(feed, from) => feed.part(i, *from, out.len()),
+                Link::Tap(feed, from) => feed.part(i, feed.base + *from, out.len()),
                 _ => None,
             };
             if let Some(to) = noted {
