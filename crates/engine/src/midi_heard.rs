@@ -2,7 +2,12 @@
 //! it is cut into.
 use super::*;
 use midi_take::{Round, Struck};
-use std::{collections::BTreeMap, ops::Range, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+    time::Instant,
+};
 
 /// Messages one take can hold. No hand plays more in a day.
 const MOST: usize = 4_000_000;
@@ -53,6 +58,7 @@ type Kind = (u8, u8);
 fn rest((status, number): Kind) -> [u8; 3] {
     match status >> 4 {
         0xe => [status, 0, 64],
+        0xb if number == 11 => [status, 11, 127],
         _ => [status, number, 0],
     }
 }
@@ -67,12 +73,15 @@ struct Down<T> {
 struct Hands<T> {
     down: BTreeMap<Kind, Vec<Down<T>>>,
     count: u64,
+    /// Channels and keyboards with notes that only the pedal still holds.
+    ring: BTreeSet<(u8, Arc<str>)>,
 }
 impl<T> Default for Hands<T> {
     fn default() -> Self {
         Self {
             down: BTreeMap::new(),
             count: 0,
+            ring: BTreeSet::new(),
         }
     }
 }
@@ -106,6 +115,37 @@ impl<T: Copy> Hands<T> {
         let all = all.filter(|(_, d)| *d.port == *port);
         all.map(|(kind, d)| (d.count, *kind, d.bytes)).collect()
     }
+    /// What counts: the last of all keyboards.
+    fn now(&self, kind: Kind) -> [u8; 3] {
+        let last = self.down.get(&kind).and_then(|all| all.last());
+        last.map_or(rest(kind), |d| d.bytes)
+    }
+    fn sustains(&self, channel: u8) -> bool {
+        self.now((0xb0 | channel, 64))[2] >= 64
+    }
+    /// What another keyboard still does counts again.
+    fn give_back(&mut self, kind: Kind, port: &str, say: &mut impl FnMut([u8; 3])) {
+        let was = self.now(kind);
+        self.lift(kind, port);
+        let now = self.now(kind);
+        if now != was {
+            say(now);
+        }
+    }
+    fn release(&mut self, key: Kind, port: &Arc<str>, off: [u8; 3], say: &mut impl FnMut([u8; 3])) {
+        let channel = key.0 & 15;
+        let pressure = (0xa0 | channel, key.1);
+        let held = self.has(key, port);
+        self.lift(key, port);
+        if self.down.contains_key(&key) {
+            return self.give_back(pressure, port, say);
+        }
+        self.lift(pressure, port);
+        if held && self.sustains(channel) {
+            self.ring.insert((channel, port.clone()));
+        }
+        say(off);
+    }
     /// Follow a message, and say what a track with all keyboards gets of it.
     fn play(&mut self, port: &Arc<str>, at: T, bytes: [u8; 3], mut say: impl FnMut([u8; 3])) {
         let [status, first, second] = bytes;
@@ -113,53 +153,57 @@ impl<T: Copy> Hands<T> {
         let (key, pressure) = ((0x90 | channel, first), (0xa0 | channel, first));
         match status >> 4 {
             9 if second > 0 => {
-                self.lift(pressure, port);
                 self.put(key, port, at, bytes);
                 say(bytes);
-            }
-            8 | 9 => {
-                self.lift(pressure, port);
-                self.lift(key, port);
-                if !self.down.contains_key(&key) {
-                    say(bytes);
+                match self.down[&key].len() {
+                    1 => self.lift(pressure, port),
+                    _ => self.give_back(pressure, port, &mut say),
                 }
             }
+            8 | 9 => self.release(key, port, bytes, &mut say),
+            // It means nothing without the key.
             0xa => {
                 if self.has(key, port) {
                     self.put(pressure, port, at, bytes);
+                    say(bytes);
                 }
-                say(bytes);
             }
-            // All controllers go back.
+            // All controllers of this keyboard go back. The message itself
+            // would also move those of the others.
             0xb if first == 121 => {
                 for status in [0xa0, 0xb0, 0xd0, 0xe0] {
                     for (_, kind, bytes) in self.own(status | channel, port) {
-                        let rest = rest(kind);
-                        if bytes != rest {
-                            self.put(kind, port, at, rest);
-                            say(rest);
+                        if bytes == rest(kind) {
+                            continue;
+                        }
+                        if self.down[&kind].len() > 1 {
+                            self.give_back(kind, port, &mut say);
+                        } else {
+                            self.put(kind, port, at, rest(kind));
+                            say(rest(kind));
                         }
                     }
                 }
-                say(bytes);
             }
-            // All keys go up. That alone is written as their ends, because the
+            // All keys go up. That is written as their ends, because the
             // message would also cut what others play.
             0xb if matches!(first, 120 | 123..) => {
                 let mut all = self.own(0x90 | channel, port);
                 all.sort();
                 for (_, kind, _) in all {
-                    self.lift((0xa0 | channel, kind.1), port);
-                    self.lift(kind, port);
-                    if !self.down.contains_key(&kind) {
-                        say([0x80 | channel, kind.1, 64]);
-                    }
+                    self.release(kind, port, [0x80 | channel, kind.1, 64], &mut say);
+                }
+                // The sound stops as well, so the pedal goes up for a moment.
+                if first == 120 && self.ring.contains(&(channel, port.clone())) {
+                    self.ring.retain(|r| r.0 != channel);
+                    say([status, 64, 0]);
+                    say(self.now((status, 64)));
                 }
                 if first > 123 {
                     say(bytes);
                 }
             }
-            0xb if matches!(first, 1 | 64..=69) => {
+            0xb if matches!(first, 1 | 11 | 64..=69) => {
                 self.put((status, first), port, at, bytes);
                 say(bytes);
             }
@@ -169,15 +213,28 @@ impl<T: Copy> Hands<T> {
             }
             _ => say(bytes),
         }
+        if !self.ring.is_empty() && !self.sustains(channel) {
+            self.ring.retain(|r| r.0 != channel);
+        }
     }
     fn len(&self) -> usize {
         self.down.values().map(Vec::len).sum()
     }
-    /// In the order it was played.
+    /// In the order it was played, but pressure behind all strikes of its key.
     fn all(&self) -> Vec<&Down<T>> {
-        let mut all = self.down.values().flatten().collect::<Vec<_>>();
-        all.sort_by_key(|d| d.count);
-        all
+        let count = |(status, number): Kind, d: &Down<T>| {
+            let key = (0x90 | status & 15, number);
+            let strike = match status >> 4 {
+                0xa => self.down.get(&key).and_then(|all| all.last()),
+                _ => None,
+            };
+            strike.map_or(d.count, |s| s.count.max(d.count))
+        };
+        let all = self.down.iter();
+        let all = all.flat_map(|(kind, all)| all.iter().map(|d| (count(*kind, d), d)));
+        let mut all = all.collect::<Vec<_>>();
+        all.sort_by_key(|(count, d)| (*count, d.bytes[0] >> 4 == 0xa, d.count));
+        all.into_iter().map(|x| x.1).collect()
     }
 }
 
@@ -264,7 +321,9 @@ fn cut(
             if held > most {
                 return Err("Too many keys are held in too many passes".into());
             }
-            for d in hands.all() {
+            // Expression is a volume, and only followed for the sake of resets.
+            let expression = |d: &&Down<i64>| d.bytes[0] >> 4 == 0xb && d.bytes[1] == 11;
+            for d in hands.all().into_iter().filter(|d| !expression(d)) {
                 played.push(Struck {
                     frame: pass.place(d.at)?,
                     bytes: d.bytes,
