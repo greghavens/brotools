@@ -178,7 +178,7 @@ impl Studio {
                     let pick = Some(midi_ops::Page::Pick);
                     item(ui, "Select/Split Notes…", "Alt+Y", pick);
                     later(ui, &["Input Quantize…"]);
-                    later(ui, &["Step Input…"]);
+                    item(ui, "Step Input…", "", Some(midi_ops::Page::Step));
                 });
                 later(ui, &["Beat Detective"]);
                 let identify = egui::Button::new("Identify Beat…").shortcut_text("Ctrl+I");
