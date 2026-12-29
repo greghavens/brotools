@@ -66,6 +66,10 @@ pub struct Line {
     /// When it failed, in nanoseconds since then.
     lost: AtomicU64,
     pub trouble: Trouble,
+    /// A change is being written, and no block may read it.
+    changing: AtomicBool,
+    /// A block that may read is on its way.
+    reading: AtomicBool,
 }
 impl Default for Line {
     fn default() -> Self {
@@ -76,10 +80,44 @@ impl Default for Line {
             began: Instant::now(),
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
+            changing: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
         }
     }
 }
+/// While this lives, blocks keep to the faders and gates they had before. What
+/// is set meanwhile reaches playback and inputs with one block.
+pub struct Change(Arc<Line>);
+impl Change {
+    fn new(line: Arc<Line>) -> Self {
+        line.changing.store(true, SeqCst);
+        // The block that may be reading ends first, unless its driver hangs.
+        let since = Instant::now();
+        while line.reading.load(SeqCst) && since.elapsed() < Duration::from_millis(100) {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        Self(line)
+    }
+}
+impl Drop for Change {
+    fn drop(&mut self) {
+        self.0.changing.store(false, SeqCst);
+    }
+}
 impl Line {
+    /// The callback's end, which never waits. Returns whether this block has to
+    /// keep to what it knows.
+    fn enter(&self) -> bool {
+        self.reading.store(true, SeqCst);
+        let held = self.changing.load(SeqCst);
+        if held {
+            self.leave();
+        }
+        held
+    }
+    fn leave(&self) {
+        self.reading.store(false, SeqCst);
+    }
     /// When the device failed, if it has.
     pub fn lost(&self) -> Option<Instant> {
         let since = || Duration::from_nanos(self.lost.load(Relaxed));
@@ -253,7 +291,11 @@ impl Stage {
                 p.trouble(kind, count);
             }
         });
-        self.turn();
+        let held = self.line.enter();
+        if !held {
+            // Whoever is new has yet to read everything.
+            self.turn();
+        }
         if let Some(new) = self.inputs.next()
             && let Some(old) = self.heard.replace(new)
         {
@@ -266,6 +308,7 @@ impl Stage {
         let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
         if self.before.is_none()
             && settled
+            && !held
             && let Some(mut new) = self.voices.next()
         {
             // The gates may have moved while it waited.
@@ -277,7 +320,11 @@ impl Stage {
         }
         let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
+            p.player.hold(held);
             p.begin(count, time, now);
+        }
+        for voice in [&mut self.voice, &mut self.before].into_iter().flatten() {
+            voice.strips.hold(held);
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
@@ -333,6 +380,9 @@ impl Stage {
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
+        }
+        if !held {
+            self.line.leave();
         }
         for (shared, peak) in self.line.peak.iter().zip(peak) {
             shared.fetch_max(peak.to_bits(), Relaxed);
@@ -465,6 +515,10 @@ impl Out {
     pub fn keeps_up(&self) -> [bool; 2] {
         [self.inputs.room(), self.voices.room()]
     }
+    /// Call this before setting faders and gates that have to change together.
+    pub fn change(&self) -> Change {
+        Change::new(self.line.clone())
+    }
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
     }
@@ -481,6 +535,11 @@ impl Out {
         self.programs.sweep();
         self.inputs.sweep();
         self.voices.sweep();
+    }
+    /// As if a block were on its way.
+    #[cfg(test)]
+    pub fn read(&self, on: bool) {
+        self.line.reading.store(on, SeqCst);
     }
     #[cfg(test)]
     pub fn unplug(&self) {
