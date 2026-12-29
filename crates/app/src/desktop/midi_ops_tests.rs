@@ -473,6 +473,58 @@ fn notes_chosen_by_hand_are_quantized_without_clips() -> Result<()> {
     assert!(w.studio.span.is_none());
     Ok(())
 }
+/// Choose the second note in a MIDI Editor.
+fn choose_in_a_window(w: &mut Shown) {
+    let doc = w.studio.doc.clone().unwrap();
+    w.studio.open_midi_editor(2);
+    let mut ed = w.studio.editors.open.pop().unwrap();
+    ed.hand.choose(&doc, Notes::from([(2, 2)]));
+    w.studio.note_turn(&mut ed);
+    w.studio.editors.open.push(ed);
+}
+#[test]
+fn only_the_user_makes_a_range_the_last_choice() -> Result<()> {
+    type Step = fn(&mut Shown);
+    let freeze: Step = |w| {
+        for frozen in [true, false] {
+            w.studio.press_render(0, freeze::Press::Toggle);
+            for _ in 0..2_000 {
+                w.frame(vec![]);
+                if !w.studio.taken() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let doc = w.studio.doc.as_ref().unwrap();
+            assert_eq!(doc.tracks[0].frozen.is_some(), frozen);
+        }
+    };
+    let zoom: Step = |w| {
+        w.studio.zooming.toggle.choices.collapse = true;
+        w.studio.toggle_zoom();
+        assert!(w.studio.span.as_ref().unwrap().range().is_empty());
+        w.studio.toggle_zoom();
+    };
+    for step in [freeze, zoom] {
+        let mut w = window()?;
+        mark(&mut w, 0..5_000, (0, 2));
+        choose_in_a_window(&mut w);
+        let range = w.studio.span.clone();
+        step(&mut w);
+        assert_eq!(w.studio.span, range);
+        let set = |o: &mut Window| o.settings.note = Some((1, Shape::Straight));
+        press(&mut w, Page::Quantize, set);
+        assert_eq!(w.studio.status, "Quantized 1 note");
+        assert_ne!(times(&w), [(0, 120), (240, 360), (480, 600), (720, 840)]);
+        // Drawn by hand, the same range comes first again. Its note is on a
+        // line already, so nothing else moves.
+        let now = times(&w);
+        w.studio.mark(range.unwrap())?;
+        press(&mut w, Page::Quantize, set);
+        assert_eq!(times(&w), now, "{}", w.studio.status);
+    }
+    Ok(())
+}
 #[test]
 fn a_clip_that_cannot_be_quantized_does_not_fall_back_on_older_notes() -> Result<()> {
     let mut w = window()?;
@@ -480,13 +532,9 @@ fn a_clip_that_cannot_be_quantized_does_not_fall_back_on_older_notes() -> Result
     doc.group_clips(&std::collections::BTreeSet::from([0, 1]), 0..48_000, None)?;
     doc.tracks[1].props.hidden = true;
     let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
-    w.studio.refresh(doc.clone(), path, pool)?;
+    w.studio.refresh(doc, path, pool)?;
     (w.studio.span, w.studio.selection) = (None, None);
-    w.studio.open_midi_editor(2);
-    let mut ed = w.studio.editors.open.pop().unwrap();
-    ed.hand.choose(&doc, Notes::from([(2, 2)]));
-    w.studio.note_turn(&mut ed);
-    w.studio.editors.open.push(ed);
+    choose_in_a_window(&mut w);
     assert_eq!(w.studio.picked_notes()?.len(), 1);
     // The clip is chosen after the note.
     w.studio.selection = Some((0, 0));
