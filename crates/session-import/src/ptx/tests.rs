@@ -10,6 +10,7 @@ use std::{fs, path::Path};
 
 pub(super) mod check;
 mod index;
+mod links;
 mod mixer;
 mod original;
 mod recordings;

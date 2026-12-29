@@ -191,6 +191,16 @@ impl Studio {
         if press.clicked() {
             self.cycle.recall(range.filter(|_| !on));
         }
+        // Lit in either state, in a color of its own.
+        let place = at(o, 55., 78., 20., 31.);
+        let on = !self.editing.apart;
+        let color = if on { BLUE } else { AMBER };
+        let help = "Edits of clips and notes take automation along";
+        let press = key(ui, place, Key::new(follow::NAME, help).lit(true, color));
+        icons::mark(ui, place, "automation-follows-edit", C::WHITE);
+        if press.clicked() {
+            self.editing.apart = on;
+        }
     }
     pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, name: &str, units: &mut Units) {
         let press = ui.interact(place, ui.id().with(name), egui::Sense::click());

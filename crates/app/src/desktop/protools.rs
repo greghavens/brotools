@@ -263,8 +263,10 @@ impl Studio {
         let mut opened = brotools_session_import::open(original.path(), &choices)?;
         let read = opened.original.as_ref();
         let known = read.is_some_and(|read| read.same_version(original));
-        if let Some(saved) = self.saved.as_ref().filter(|_| known) {
-            keep_marks(&mut opened.session, saved);
+        if let (Some(saved), Some(read), true) = (&self.saved, read, known) {
+            let mut saved = saved.clone();
+            read.adopt(&mut saved, original)?;
+            keep_marks(&mut opened.session, &saved);
         }
         opened.session.mark_tracks();
         self.take_up(opened.session, opened.project, MediaPool::default())?;

@@ -11,12 +11,12 @@ use std::{ops::Range, path::PathBuf};
 const POINTER: std::ops::Range<usize> = 27..31;
 const RENAMED: &str = "Something longer";
 
-struct Song {
-    dir: tempfile::TempDir,
-    path: PathBuf,
+pub(super) struct Song {
+    pub dir: tempfile::TempDir,
+    pub path: PathBuf,
 }
 impl Song {
-    fn new(raw: &[u8]) -> Self {
+    pub fn new(raw: &[u8]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path().join("Audio Files");
         fs::create_dir(&files).unwrap();
@@ -26,7 +26,7 @@ impl Song {
         fs::write(&path, raw).unwrap();
         Self { dir, path }
     }
-    fn open(&self) -> (Session, Original) {
+    pub fn open(&self) -> (Session, Original) {
         let opened = open(&self.path, &Choices::default()).unwrap();
         (opened.session, opened.original.unwrap())
     }
@@ -62,11 +62,14 @@ fn session() -> Vec<u8> {
     session_with(mixer::names::four())
 }
 fn session_with(mixer: Vec<Vec<u8>>) -> Vec<u8> {
+    document(&tables_with(mixer), 0xc5)
+}
+pub(super) fn tables_with(mixer: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut blocks = recordings::blocks(0);
     blocks.pop();
     blocks.push(list(0x2030, &save::some_markers()));
     blocks.extend(mixer);
-    document(&blocks, 0xc5)
+    blocks
 }
 fn mono(session: &mut Session) -> &mut brotools_engine::Track {
     let mut tracks = session.tracks.iter_mut();

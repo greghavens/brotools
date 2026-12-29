@@ -8,7 +8,7 @@ pub(super) mod names;
 
 const TAG: [u8; 4] = [0x2a, 0, 0, 0];
 
-fn id(n: u8) -> [u8; 8] {
+pub(super) fn id(n: u8) -> [u8; 8] {
     [n, 1, 2, 3, 4, 5, 6, 7]
 }
 /// Each point starts a segment of its own, or all share the first one.
