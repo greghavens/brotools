@@ -734,7 +734,7 @@ impl Studio {
         });
         let first = self.selection.or(first.map(|f| f.0));
         let lined = match &command {
-            Command::Notes(midi_ops::Change::Quantize(how)) => how.audio,
+            Command::Notes(midi_ops::Change::Quantize(how)) => how.audio && !how.notes(),
             command => matches!(command, Command::Snap(_) | Command::Quantize),
         };
         let drawn = self.drawn() && !lined;
@@ -878,6 +878,8 @@ impl Studio {
                 if let Some(notes) = &notes {
                     let now = doc.quantize_notes(notes, &how.to, how.seed)?;
                     said.push(count(now.len(), "note"));
+                    let audio = audio.as_ref().map(|a| (&a.tracks, &a.clips));
+                    range = Some(self.around(doc, &now, audio)?);
                 }
                 let mut done = Done::from(format!("Quantized {}", said.join(" and ")).as_str());
                 done.range = range;
