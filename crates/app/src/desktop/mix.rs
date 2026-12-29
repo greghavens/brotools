@@ -261,7 +261,7 @@ impl Studio {
                         color: tracks::color(doc, i),
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, track),
-                        arm: self.arm.lamp(i, self.io.width(true)),
+                        arm: self.arm.lamp_now(i, self.io.width(true), &self.tape),
                         picked: chosen.contains(&i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,
