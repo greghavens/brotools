@@ -2387,6 +2387,51 @@ fn a_pause_after_a_failure_does_not_hide_it() -> Result<()> {
 }
 
 #[test]
+fn a_failure_before_playback_answers_goes_by_what_was_asked_first() -> Result<()> {
+    // Playback stands still while the input goes on, or both keep up.
+    for (stalled, asked) in [(true, false), (false, false), (false, true)] {
+        let dir = tempfile::tempdir()?;
+        let (_, player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        rig.late = [0, 0];
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let passes = stalled.then_some(Passes {
+            frames: 19_440,
+            count: 1,
+        });
+        let (take, mut capture, mut renderer) =
+            rolled(&armed, &rig, player, 0, passes, [0; 2], false)?;
+        for _ in 0..40 {
+            rig.step(&mut capture, Some(&mut renderer));
+        }
+        if stalled {
+            rig.step(&mut capture, None);
+            rig.step(&mut capture, None);
+            assert!(take.frames() > 19_440);
+        }
+        if asked {
+            take.leave();
+        }
+        capture.push(&[0.; 3], Instant::now(), Duration::ZERO);
+        // Only a stop that was asked for is waited for.
+        assert!(take.failed() && take.broken() != asked);
+        if stalled {
+            renderer.ctrl.command.store(PAUSE, SeqCst);
+            rig.step(&mut capture, Some(&mut renderer));
+        }
+        let take = takes(take.finish()).remove(0);
+        let cause = if asked {
+            ""
+        } else {
+            "the input sent an incomplete block"
+        };
+        let told = (take.partial, take.cause, take.kept);
+        assert_eq!(told, (!asked, cause, 40 * 480), "{stalled}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_output_lost_in_the_post_roll_takes_nothing_from_the_take() -> Result<()> {
     let (before, own) = (4800, 24_000);
     for arrives in [true, false] {
