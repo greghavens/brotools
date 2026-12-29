@@ -315,8 +315,9 @@ impl Session {
             }
         }
         super::publish(&native, |f| {
-            serde_json::to_writer_pretty(f, &next)?;
-            Ok(())
+            let mut out = std::io::BufWriter::new(f);
+            serde_json::to_writer_pretty(&mut out, &next)?;
+            Ok(out.flush()?)
         })?;
         let mut report = File::create_new(root.join("Media.json"))?;
         serde_json::to_writer_pretty(&mut report, &records)?;
