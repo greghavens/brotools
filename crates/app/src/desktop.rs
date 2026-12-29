@@ -565,14 +565,11 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
 }
 
 impl Studio {
-    /// What was set in the mixer is one edit, and so is what was written so
-    /// far. The writing goes on.
+    /// What was set in the mixer is one edit. What is being written goes into
+    /// the session, and becomes one ahead of the next edit.
     fn commit_pending_mix(&mut self) {
-        self.write_rides(true);
+        self.write_rides();
         self.settle_mix();
-        if let Some(doc) = &self.doc {
-            self.history.close(doc);
-        }
     }
     fn settle_mix(&mut self) {
         if let Some(before) = self.mix_before.take()
@@ -772,6 +769,11 @@ impl Studio {
         let end = plan.end();
         let score = plan.into_score();
         let peaks = waves::load(&doc, &path, &pool)?;
+        let carry = carry && !self.paused && self.playback.is_some();
+        if self.path == path {
+            // Nothing can fail from here on.
+            self.carry_rides(&mut doc, carry);
+        }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
         if !same {
@@ -844,7 +846,6 @@ impl Studio {
         self.path = path;
         self.end = end;
         self.cycle.resize(end);
-        let carry = carry && !self.paused && self.playback.is_some();
         self.doc = Some(doc.clone());
         // The old one plays on meanwhile.
         let next = carry.then(|| self.successor(&doc));
@@ -882,17 +883,14 @@ impl Studio {
                 Err(e) => {
                     self.cursor = old.ctrl.reached().min(end);
                     self.playback = Some(old);
-                    self.riding.joins = true;
+                    self.give_up();
                     self.end_playback("Stopped");
-                    self.riding.joins = false;
                     // The edit itself is done.
                     self.playback_warning = format!("Playback stopped: {e}");
                 }
             }
         } else {
-            self.riding.joins = true;
             self.end_playback("Stopped");
-            self.riding.joins = false;
         }
         // A selection that ended returns to its start.
         self.cursor = self.cursor.min(end);
@@ -910,22 +908,26 @@ impl Studio {
     }
     /// Play this after a count-off, or have it go on from the last one. It
     /// neither records nor punches.
-    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: stage::Count) -> Result<()> {
-        let playback = self.start_after(p, last, count)?;
+    fn roll(
+        &mut self,
+        mut p: Player,
+        last: Option<&mut Playback>,
+        count: stage::Count,
+    ) -> Result<()> {
+        let goes_on = last.is_some();
+        let playback = self
+            .arm_rides(&mut p, goes_on)
+            .and_then(|()| self.start_after(p, last, count));
+        let playback = playback.inspect_err(|_| self.disarm_rides())?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
+        self.riding.begin(&playback.ctrl, goes_on);
         self.playback = Some(playback);
-        self.riding.goes_on();
         self.paused = false;
         self.aside = false;
         self.prepared = self.setup();
         let told = if counting { count::TOLD } else { "Playing" };
         self.transport_status = told.into();
         self.playback_warning.clear();
-        if self.riding.waits() {
-            // It was made from what is written, which returns to the earlier
-            // automation. Faders that are still held do not.
-            self.mix();
-        }
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -1612,10 +1614,8 @@ impl Studio {
         self.click.records = false;
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
-        self.playback = Some(self.start(player, None)?);
+        self.roll(player, None, Default::default())?;
         self.scrolling.watch(true);
-        self.transport_status = "Playing".into();
-        self.playback_warning.clear();
         Ok(())
     }
     fn end_playback(&mut self, reason: &str) {
@@ -1657,7 +1657,7 @@ impl Studio {
             self.ride();
         } else {
             // They may have waited for a dialog.
-            self.write_rides(false);
+            self.end_step();
         }
         if let Some(p) = &self.playback {
             if p.failed() {
@@ -3416,7 +3416,6 @@ impl Studio {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        self.write_rides(true);
         let changed = self.dirty()
             || self.clip_draft_changed()
             || self.gain_draft_changed()
