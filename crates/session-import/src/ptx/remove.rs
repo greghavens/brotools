@@ -5,8 +5,8 @@
 //! their playlists, and folders the identifiers. This is how five real sessions
 //! are, and any other layout keeps its tracks.
 //!
-//! Clips and recordings stay in the session, which can have some that no track
-//! uses. Clips can also say which track they were made on. Real sessions have such
+//! Clips and recordings of the opened file stay in it, which can have some that no
+//! track uses. Those that came later go with their last clip, however that went. Clips can also say which track they were made on. Real sessions have such
 //! marks for tracks that are gone, so they stay as well. Sends lead to buses and
 //! not to tracks.
 use super::{
@@ -25,8 +25,31 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Cuts {
     data: Vec<u8>,
     spans: BTreeMap<usize, usize>,
-    /// Which rows of a list stay, by where it starts.
-    lists: BTreeMap<u32, Vec<bool>>,
+    /// How many of the first rows of a list stay, by where it starts.
+    lists: BTreeMap<u32, Vec<u32>>,
+}
+/// What goes, in order, with the bytes that go ahead of each.
+struct Gaps(Vec<(usize, usize, usize)>);
+impl Gaps {
+    fn new(spans: &BTreeMap<usize, usize>) -> Self {
+        let mut all = 0;
+        let sum = spans.iter().map(|(from, to)| {
+            all += to - from;
+            (*from, *to, all - (to - from))
+        });
+        Self(sum.collect())
+    }
+    /// The last one that starts ahead of this place.
+    fn near(&self, at: usize) -> Option<&(usize, usize, usize)> {
+        self.0[..self.0.partition_point(|g| g.0 < at)].last()
+    }
+    fn gone(&self, at: usize) -> bool {
+        self.near(at + 1).is_some_and(|g| at < g.1)
+    }
+    /// Bytes of those that start ahead of this place.
+    fn ahead(&self, at: usize) -> usize {
+        self.near(at).map_or(0, |(from, to, sum)| sum + to - from)
+    }
 }
 impl Cuts {
     fn put(&mut self, at: usize, bytes: &[u8]) {
@@ -54,29 +77,27 @@ impl Cuts {
             self.spans.insert(span.start, span.end);
         }
         let start = u32::try_from(whole(list).start)?;
-        self.lists.insert(start, stay.to_vec());
+        let mut left = 0;
+        let counts = stay.iter().map(|stay| {
+            left += u32::from(*stay);
+            left
+        });
+        self.lists
+            .insert(start, [0].into_iter().chain(counts).collect());
         Ok(())
     }
-    fn gone(&self, at: usize) -> bool {
-        let near = self.spans.range(..=at).next_back();
-        near.is_some_and(|(_, end)| at < *end)
-    }
-    /// Bytes that go between two places.
-    fn lack(&self, from: usize, to: usize) -> usize {
-        self.spans.range(from..to).map(|(a, z)| z - a).sum()
-    }
     /// Blocks around something that goes get smaller.
-    fn shrink(&mut self, blocks: &[Block]) -> Result<()> {
+    fn shrink(&mut self, gaps: &Gaps, blocks: &[Block]) -> Result<()> {
         for block in blocks {
             let span = whole(block);
-            let lack = self.lack(span.start + 1, span.end);
-            if self.gone(span.start) || lack == 0 {
+            let lack = gaps.ahead(span.end) - gaps.ahead(span.start + 1);
+            if lack == 0 || gaps.gone(span.start) {
                 continue;
             }
             // Counts the kind as well.
             let size = u32::try_from(block.body.len() + 2 - lack)?;
             self.put(span.start + 3, &size.to_le_bytes());
-            self.shrink(&block.children)?;
+            self.shrink(gaps, &block.children)?;
         }
         Ok(())
     }
@@ -127,12 +148,11 @@ fn track_list(c: &Container, ids: &[Id], stay: &[bool], cuts: &mut Cuts) -> Resu
     let all = ids.len();
     let short = order::short_list(c, list, &rows, ids)?;
     let left = stay.iter().filter(|s| **s).count();
-    let mut last = 0;
-    let numbers = short.iter().zip(stay).map(|(row, stay)| {
-        last += u32::from(*stay && row.number > 0);
-        if row.number > 0 { last } else { 0 }
-    });
-    let numbers = numbers.collect::<Vec<_>>();
+    let mut numbers = short.iter().map(|s| s.number).collect::<Vec<_>>();
+    let rest = (0..all).filter(|&n| stay[n]).collect::<Vec<_>>();
+    for (n, new) in rest.iter().zip(order::numbered(&numbers, &rest)?) {
+        numbers[*n] = new;
+    }
     cuts.count(list.body.start + 16, all, left)?;
     for (n, row) in short.iter().enumerate() {
         cuts.put(row.at, &u16::try_from(numbers[n])?.to_le_bytes());
@@ -192,14 +212,22 @@ fn audio(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Resul
         if !same {
             return Err(unknown());
         }
-        r.skip(4)?;
-        if r.u32()? != TAG {
+        if r.u32()? != 0 || r.u32()? != TAG {
             return Err(unknown());
         }
-        // Newer sessions have the numbers once more behind the identifier.
-        r.skip(8 + 7)?;
+        r.skip(8)?;
+        let wide = r.take(7)?.to_vec();
+        if wide != [wide[0], 0, wide[0], 0, 0, 0, 0] {
+            return Err(unknown());
+        }
+        // Newer sessions have the numbers once more, and then one of these ends.
         let again = row.body.end - r.rest().len();
         let twice = !r.rest().is_empty();
+        let ends = [[wide[0], 0, 0, 0, 0, 0]; 2];
+        let end = r.rest().get(4 * count..).unwrap_or(&[1]);
+        if twice && end != &ends[0][..5] && end != ends[1] {
+            return Err(unknown());
+        }
         for (n, &old) in track.channels.iter().enumerate() {
             cuts.put(first + 2 * n, &u16::try_from(new(old))?.to_le_bytes());
             if twice {
@@ -269,6 +297,7 @@ fn groups(c: &Container, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
 /// Folders go with all that is in them. One that got empty was never seen.
 fn folders(c: &Container, ids: &[Id], stay: &[bool], cuts: &mut Cuts) -> Result<()> {
     let folders = order::folders(c, ids)?;
+    order::nested(ids.len(), &folders).ok_or_else(unknown)?;
     let Some(list) = c.top(0x210c)? else {
         return Ok(());
     };
@@ -301,8 +330,7 @@ fn folders(c: &Container, ids: &[Id], stay: &[bool], cuts: &mut Cuts) -> Result<
 }
 
 /// The document without these strips, or an error if some list cannot do that.
-fn without(raw: &[u8], doc: &Document, gone: &[usize]) -> Result<Vec<u8>> {
-    let c = Container::parse(raw)?;
+fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<u8>> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
     let ids = mixer.strips.iter().map(|s| s.id).collect::<Vec<_>>();
@@ -325,30 +353,31 @@ fn without(raw: &[u8], doc: &Document, gone: &[usize]) -> Result<Vec<u8>> {
         spans: BTreeMap::new(),
         lists: BTreeMap::new(),
     };
-    track_list(&c, &ids, &stay, &mut cuts)?;
-    if let Some((list, rows)) = order::all_tracks(&c, &ids)? {
+    track_list(c, &ids, &stay, &mut cuts)?;
+    if let Some((list, rows)) = order::all_tracks(c, &ids)? {
         cuts.rows(list, &rows, &stay)?;
     }
     let strips = c.top(0x2624)?.ok_or_else(unknown)?;
     cuts.rows(strips, &strips.children.iter().collect::<Vec<_>>(), &stay)?;
-    audio(&c, doc, &of(Kind::Audio, doc.tracks.len()), &mut cuts)?;
+    audio(c, doc, &of(Kind::Audio, doc.tracks.len()), &mut cuts)?;
     midi(
-        &c,
+        c,
         doc,
         &of(Kind::Instrument, doc.midi_playlists.len()),
         &mut cuts,
     )?;
-    for (list, rows) in order::marks_and_layouts(&c, ids.len())? {
+    for (list, rows) in order::marks_and_layouts(c, ids.len())? {
         cuts.rows(list, &rows, &stay)?;
     }
-    groups(&c, &stay, &mut cuts)?;
-    folders(&c, &ids, &stay, &mut cuts)?;
+    groups(c, &stay, &mut cuts)?;
+    folders(c, &ids, &stay, &mut cuts)?;
     let (index, tables) = c.blocks.split_last().ok_or_else(unknown)?;
-    cuts.shrink(tables)?;
-    let place = |old: u32| Ok(old - u32::try_from(cuts.lack(0, old as usize))?);
-    let gone = |old: u32| cuts.gone(old as usize);
+    let gaps = Gaps::new(&cuts.spans);
+    cuts.shrink(&gaps, tables)?;
+    let place = |old: u32| Ok(old - u32::try_from(gaps.ahead(old as usize))?);
+    let gone = |old: u32| gaps.gone(old as usize);
     let rows = |list: u32, row: u32| match cuts.lists.get(&list) {
-        Some(stay) => stay.iter().take(row as usize).filter(|s| **s).count() as u32,
+        Some(left) => left[left.len().min(row as usize + 1) - 1],
         None => row,
     };
     let index = index::shorten(c.data(), index, gone, place, rows)?;
@@ -382,21 +411,28 @@ pub(super) fn tracks(
     if missing.is_empty() {
         return Ok(None);
     }
-    let mut gone = missing.clone();
-    let mut out = without(raw, doc, &gone).ok();
-    if out.is_none() {
-        gone.clear();
-        for strip in missing {
-            let more = [&gone[..], &[strip]].concat();
-            if let Ok(bytes) = without(raw, doc, &more) {
+    let c = Container::parse(raw)?;
+    let mut gone = BTreeSet::new();
+    let mut out = None;
+    // Those that go together do. A set that cannot is tried in halves, and what is
+    // left once more, as a folder has to wait for its tracks.
+    for _ in 0..2 {
+        let left = missing.iter().filter(|n| !gone.contains(*n));
+        let mut sets = vec![left.copied().collect::<Vec<_>>()];
+        while let Some(mut set) = sets.pop().filter(|s| !s.is_empty()) {
+            let more = gone.iter().chain(&set).copied().collect();
+            if let Ok(bytes) = without(&c, doc, &more) {
                 (gone, out) = (more, Some(bytes));
+            } else if set.len() > 1 {
+                let rest = set.split_off(set.len().div_ceil(2));
+                sets.extend([rest, set]);
             }
         }
     }
     let Some(bytes) = out else { return Ok(None) };
     let left = homes.iter().filter(|h| !gone.contains(&h.strip));
     let left = left.map(|h| Home {
-        strip: h.strip - gone.iter().filter(|g| **g < h.strip).count(),
+        strip: h.strip - gone.range(..h.strip).count(),
         ..*h
     });
     let left = left.collect();
