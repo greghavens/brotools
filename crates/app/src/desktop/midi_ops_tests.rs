@@ -309,3 +309,36 @@ fn enter_on_a_switch_only_turns_it() -> Result<()> {
     }
     panic!("the switch was not reached");
 }
+#[test]
+fn a_page_chosen_in_the_window_shows_its_mark_at_once() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 0..48_000, (2, 2));
+    w.studio.open_midi_ops(Some(Page::Duration));
+    w.frame(vec![]);
+    write(&mut w, 1, "1|x");
+    key(&mut w, Key::Enter, Modifiers::NONE);
+    w.studio.open_midi_ops(Some(Page::Transpose));
+    w.frame(vec![]);
+    assert!(!wrong(&w));
+    // Through the list of pages, which comes ahead of all fields.
+    for _ in 0..20 {
+        for step in [Key::Tab, Key::Enter] {
+            for pressed in [true, false] {
+                w.frame(vec![egui::Event::Key {
+                    key: step,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+                let ops = &mut w.studio.editing.midi_ops;
+                if ops.page == Page::Duration {
+                    assert!(wrong(&w));
+                    return Ok(());
+                }
+                ops.open = true;
+            }
+        }
+    }
+    panic!("the page was not reached");
+}
