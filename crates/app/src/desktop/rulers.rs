@@ -240,7 +240,12 @@ impl<'a> Bars<'a> {
         self.frame(self.onward(bar.saturating_add(bars), into, beats, ticks))
     }
     fn onward(&self, bar: u64, into: u128, beats: u64, ticks: u64) -> u64 {
-        let start = (self.edge(bar) + into).min(self.edge(bar.saturating_add(1)));
+        let (start, end) = (self.edge(bar) + into, self.edge(bar.saturating_add(1)));
+        // A shorter bar passes the rest on to the one behind it.
+        let (start, bar) = match start < end {
+            true => (start, bar),
+            false => (end, bar.saturating_add(1)),
+        };
         let beat = u128::from(beats) * self.meter(bar).beat(self.ppq);
         let rest = u128::from(ticks) * u128::from(self.ppq) * FINE / u128::from(TICKS);
         narrow((start + beat + rest).div_ceil(FINE))
@@ -302,7 +307,14 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
 pub(super) fn read(units: Units, text: &str, bars: &Bars) -> Option<u64> {
     match units {
         Units::Bars => Some(bars.at(beats::parts(text, [1, 1, 0]).ok()?)),
-        Units::Timecode => bars.code.spot(bars.code.rate.read(text.trim())?, bars.rate),
+        Units::Timecode => {
+            let (code, day) = (bars.code, bars.code.rate.day());
+            let frame = code.rate.read(text)?;
+            // Past midnight, unless it is nearer to the time before the start.
+            let next = (frame + day).saturating_sub(code.start) < day / 2;
+            let frame = frame + if frame < code.start && next { day } else { 0 };
+            code.spot(frame, bars.rate)
+        }
         _ => edit_dialogs::read_length(units, text, 0, true, bars),
     }
 }
@@ -400,6 +412,51 @@ mod tests {
             );
         }
         doc
+    }
+    #[test]
+    fn a_length_ends_where_it_was_read() {
+        let ppq = u64::from(session(&[]).tracks[0].midi.as_ref().unwrap().ppq);
+        // Bars of four and two quarters, then six eighths.
+        let sixth = [(0, 4, 2), (ppq * 4, 2, 2), (ppq * 6, 6, 3)];
+        let doc = session(&sixth);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let (from, to) = (bars.at([1, 4, 0]), bars.at([3, 2, 0]));
+        assert_eq!(bars.length(from, to), "1|1|000");
+        assert_eq!(bars.on(from, [1, 1, 0]), to);
+        // Here the second bar is cut short.
+        for signs in [sixth, [(0, 4, 2), (ppq * 5, 6, 3), (ppq * 8, 3, 1)]] {
+            let doc = session(&signs);
+            let score = Score::compile(&doc).unwrap();
+            let bars = Bars::new(&doc, &score);
+            for from in 0..20 {
+                for to in from..60 {
+                    let (from, to) = (bars.frame(from * ppq / 2), bars.frame(to * ppq / 2));
+                    let long = beats::parts(&bars.length(from, to), [0; 3]).unwrap();
+                    assert_eq!(bars.on(from, long), to, "{long:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn typed_timecodes_pass_midnight() {
+        use brotools_engine::timecode::Rate;
+        let mut doc = session(&[]);
+        let second = u64::from(doc.sample_rate);
+        let score = Score::default();
+        let rate = Rate::ALL[0].0;
+        let mut at = |[h, m]: [u32; 2], text| {
+            let start = rate.frame([h, m, 0, 0]).unwrap();
+            doc.timecode = Timecode { rate, start };
+            read(Units::Timecode, text, &Bars::new(&doc, &score))
+        };
+        let late = at([23, 59], "00:00:10:00").unwrap();
+        assert!(late.abs_diff(70 * second) < second / 10, "{late}");
+        assert_eq!(at([23, 59], "23:59:00:00"), Some(0));
+        // These are ahead of the start, not a day behind it.
+        assert_eq!(at([23, 59], "23:58:00:00"), None);
+        assert_eq!(at([1, 0], "00:59:59:00"), None);
+        assert_eq!(at([0, 0], "00:00:00:00"), Some(0));
     }
     #[test]
     fn timecodes_are_round_and_never_crowded() {
