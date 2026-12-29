@@ -4,7 +4,7 @@
 use super::*;
 use midi::{Event, Score};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
 };
 
@@ -492,18 +492,42 @@ impl Sheet {
     /// The first end of a key is that of its first note. Where several of a key
     /// begin or end at one tick, put them in the order that says so.
     pub fn pair(&mut self, notes: &BTreeSet<usize>) {
-        self.order(notes, true);
-        self.order(notes, false);
+        self.order(notes, true, &BTreeSet::new());
+        self.order(notes, false, &BTreeSet::new());
     }
-    /// The same for beginnings or for ends. Only these notes give way: others
+    /// Give the ends of these keys to their notes in the order a file is read,
+    /// and move none.
+    pub fn read_ends(&mut self, keys: &BTreeSet<(u8, u8)>) {
+        let mut open = BTreeMap::<_, VecDeque<usize>>::new();
+        for (e, n) in &mut self.events {
+            let Some(id) = n.as_mut() else { continue };
+            let key = self.notes[*id].key;
+            if !keys.contains(&key) {
+                continue;
+            }
+            let open = open.entry(key).or_default();
+            if e.on() {
+                open.push_back(*id);
+            } else if let Some(first) = open.pop_front().filter(|first| first != id) {
+                let note = &mut self.notes[first];
+                if note.stop != e.tick {
+                    note.shorten(e.tick);
+                }
+                note.off = (e.status & 0xf0, e.data[1]);
+                *id = first;
+            }
+        }
+    }
+    /// The same for beginnings or for ends, but for those that stay apart. Only these notes give way: others
     /// stay where they are among pedals and programs.
-    fn order(&mut self, notes: &BTreeSet<usize>, on: bool) {
+    pub fn order(&mut self, notes: &BTreeSet<usize>, on: bool, apart: &BTreeSet<usize>) {
         let keys = notes.iter().map(|&n| self.notes[n].key);
         let keys = keys.collect::<BTreeSet<_>>();
         let mut rank = self.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
         let mut all = BTreeMap::<_, Vec<(usize, usize)>>::new();
         for (i, (e, n)) in self.events.iter().enumerate() {
-            let Some(n) = n.filter(|n| keys.contains(&self.notes[*n].key)) else {
+            let meant = |n: &usize| keys.contains(&self.notes[*n].key) && !apart.contains(n);
+            let Some(n) = n.filter(meant) else {
                 continue;
             };
             if !on && e.on() {
