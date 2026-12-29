@@ -1527,10 +1527,9 @@ impl Studio {
             visible,
             hidden,
             cursor: self.cursor,
-            playing: self.playback.is_some() && !self.paused,
-            chosen: self.span.as_ref().map(tools::Span::range),
+            chosen: (self.selection, self.span.as_ref().map(tools::Span::range)),
         };
-        sight.chosen = sight.chosen.filter(|c| !c.is_empty());
+        sight.chosen.1 = sight.chosen.1.filter(|c| !c.is_empty());
         sight.scroll = self.scrolling.follow(&sight);
         self.scroll = sight.scroll;
         let start = hidden * self.scroll as f64;
@@ -2457,6 +2456,8 @@ impl eframe::App for Studio {
             };
         }
         self.poll_playback(ctx);
+        let playing = self.playback.is_some() && !self.paused;
+        self.scrolling.watch(playing);
         if !self.confirm_close
             && (self.roll.is_some() || self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
