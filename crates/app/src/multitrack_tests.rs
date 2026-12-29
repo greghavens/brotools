@@ -1033,7 +1033,7 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
             // In real time the writer sets the end long before capture gets
             // there. It may have hardly run yet here.
             let since = Instant::now();
-            while n >= 999 && take.shared.open.load(Acquire) {
+            while n >= 999 && take.shared.limit.load(Acquire) == take.shared.ceiling {
                 assert!(since.elapsed() < Duration::from_secs(60));
                 thread::sleep(Duration::from_millis(1));
             }
