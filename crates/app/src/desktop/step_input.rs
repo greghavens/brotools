@@ -9,6 +9,7 @@ use brotools_engine::{
 use brotools_surface::keys::Message;
 use egui::Key;
 use midi_ops::{switched, typed, upto, velocity, whole};
+use std::collections::BTreeSet;
 
 const STEPS: [&str; 3] = ["Undo Step", "Next Step", "Redo Step"];
 const NOTES: [u8; 7] = [1, 2, 4, 8, 16, 32, 64];
@@ -134,7 +135,7 @@ impl StepInput {
             let on = new
                 .iter()
                 .filter_map(|e| match (e.status >> 4, &e.data[..]) {
-                    (9, &[key, hard @ 1..]) => Some((e.tick, e.status & 15, key, hard)),
+                    (9, &[key, hard]) if hard > 0 => Some((e.tick, e.status & 15, key, hard)),
                     _ => None,
                 });
             let there: BTreeSet<Begin> = on.filter(|b| walk.own.contains(b)).collect();
