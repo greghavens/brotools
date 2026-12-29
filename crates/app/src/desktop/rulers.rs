@@ -205,8 +205,8 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
         Units::Bars => bars.length(from, to),
         // A length does not count from where the session starts.
         Units::Timecode => {
-            let rate = bars.code.rate;
-            rate.show(rate.frame_at(to - from, bars.rate))
+            let at = |sample| bars.code.at(sample, bars.rate);
+            bars.code.rate.show(at(to) - at(from))
         }
         other => show(other, to - from, bars),
     }
@@ -217,37 +217,28 @@ pub(super) fn timecodes(
     bars: &Bars,
     most: usize,
 ) -> Vec<(u64, String)> {
-    let (rate, start, hz) = (bars.code.rate, bars.code.start, bars.rate);
-    let (first, last) = (rate.frame_at(view.start, hz), rate.frame_at(view.end, hz));
+    let (code, rate, hz) = (bars.code, bars.code.rate, bars.rate);
+    let (first, last) = (code.at(view.start, hz), code.at(view.end, hz));
     let most = most.max(1) as u64;
     let count = u64::from(rate.count());
     let place = |frame: u64| {
-        let at = frame.checked_sub(start)?;
-        (at <= last).then(|| (rate.sample_of(at, hz), rate.show(frame)))
+        let at = code.spot(frame, hz).filter(|_| frame <= last)?;
+        Some((at, rate.show(frame)))
     };
     // Parts of a second that come out even.
-    let parts = (1..count).filter(|n| count % n == 0);
-    if let Some(step) = { parts }.find(|n| (last - first) / n <= most) {
+    let mut parts = (1..count).filter(|n| count % n == 0);
+    if let Some(step) = parts.find(|n| (last - first) / n <= most) {
         let even = |f: &u64| u64::from(rate.label(*f)[3]) % step == 0;
-        let frames = (start + first..=start + last).filter(even);
-        return frames.filter_map(place).collect();
+        return (first..=last).filter(even).filter_map(place).collect();
     }
-    let seconds = |frame: u64| {
-        let [h, m, s, _] = rate.label(frame).map(u64::from);
-        frame / rate.day() * 86_400 + h * 3600 + m * 60 + s
-    };
-    let (from, to) = (seconds(start + first), seconds(start + last));
-    let steps = [1, 2, 5, 10, 30, 60, 300, 600, 3600, 10_800];
-    let step = { steps }.into_iter().find(|n| (to - from) / n <= most);
-    let step = step.unwrap_or(43_200);
+    let (from, to) = (rate.second(first), rate.second(last));
+    let steps = [1, 2, 5, 10, 30, 60, 300, 600, 3600, 10_800, 43_200];
+    let fits = |n: &u64| (to - from) / n <= most;
+    // Beyond a day, whole days, however long the timeline is.
+    let days = || ((to - from) / most).div_ceil(86_400) * 86_400;
+    let step = steps.into_iter().find(fits).unwrap_or_else(days);
     (from / step..=to / step)
-        .filter_map(|k| {
-            let second = k * step;
-            let label =
-                |f| [second / 3600 % 24, second / 60 % 60, second % 60, f].map(|v| v as u32);
-            let frame = (0..count).find_map(|f| rate.frame(label(f)))?;
-            place(second / 86_400 * rate.day() + frame)
-        })
+        .filter_map(|k| place(rate.second_starts(k * step)?))
         .collect()
 }
 /// Round clock distances in view: whole seconds, or tenths when zoomed in.
@@ -340,6 +331,15 @@ mod tests {
                 }
             }
         }
+        // A timeline of many centuries has no more marks than any other.
+        let end = 100_000_000_000_000_000;
+        let score = Score::default();
+        assert!(timecodes(0..end, &Bars::new(&doc, &score), 20).len() <= 22);
+        doc.timecode.rate = Rate::ALL[3].0;
+        doc.timecode.start = 0;
+        let bars = Bars::new(&doc, &score);
+        let one = show_length(Units::Timecode, 3204, 4805, &bars);
+        assert_eq!(one, "00:00:00:01");
         let rate = Rate::ALL[4].0;
         doc.timecode = Timecode { rate, start: 0 };
         let score = Score::default();
