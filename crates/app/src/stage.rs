@@ -313,7 +313,8 @@ pub struct Stage {
     /// Starts once its faders were read together with all others.
     coming: Option<Box<Renderer>>,
     curves: Slot<Turning>,
-    /// Taken in, but its player is not there yet or has older ones to finish.
+    /// Taken in, but its player is not there yet, or some strips still have
+    /// older ones to finish.
     turning: Option<Turning>,
     inputs: Slot<MonitorOut>,
     heard: Option<MonitorOut>,
@@ -342,11 +343,6 @@ impl Stage {
             let done = |p: &mut Box<Renderer>| p.ctrl.done.load(Relaxed);
             if let Some(old) = place.take_if(done) {
                 self.programs.give_back(old);
-            }
-        }
-        for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
-            if let Some(old) = p.player.spent() {
-                self.curves.give_back((p.ctrl.clone(), old));
             }
         }
         let room = self.leaving.as_ref().is_none_or(|p| p.faded());
@@ -415,18 +411,22 @@ impl Stage {
             let turning = self.turning.as_ref();
             turning.is_some_and(|t| Arc::ptr_eq(&t.0, &p.ctrl))
         };
-        let mut owner = players.iter_mut().filter_map(|p| p.as_mut()).find(owns);
-        // Older curves still fade, and the faders wait with the new ones.
-        let ready = owner.as_ref().is_none_or(|p| p.player.ready());
-        if whole && ready {
-            let new = owner.as_ref().and_then(|_| self.turning.take());
-            if let (Some(p), Some((ctrl, curves))) = (&mut owner, new)
-                && let Some(old) = p.player.turn_over(curves)
-            {
-                self.curves.give_back((ctrl, old));
+        if whole {
+            let owner = players.iter_mut().filter_map(|p| p.as_mut()).find(owns);
+            let mut done = false;
+            if let (Some(p), Some((_, curves))) = (owner, &mut self.turning) {
+                done = p.player.turn_over(curves);
             }
             for p in players.into_iter().flatten() {
-                p.players().for_each(Player::accept);
+                // Only what still fades waits with its fader.
+                let own = self.turning.as_ref().filter(|t| Arc::ptr_eq(&t.0, &p.ctrl));
+                p.player.accept_with(own.map(|t| &t.1));
+                if let Some(clicks) = &mut p.clicks {
+                    clicks.player.accept();
+                }
+            }
+            if done && let Some(old) = self.turning.take() {
+                self.curves.give_back(old);
             }
             for voice in voices.into_iter().flatten() {
                 voice.strips.accept();
@@ -658,6 +658,7 @@ impl Out {
         // It goes on with what the last one has left of its count-off.
         let left = follows.as_ref().map(|last| last.waits.load(Relaxed));
         let ctrl = Control {
+            prior: follows.as_ref().map(Arc::downgrade),
             waits: AtomicU64::new(left.unwrap_or(count.frames)),
             halt: halt.unwrap_or_default(),
             ..Default::default()
@@ -672,6 +673,7 @@ impl Out {
             followed: false,
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
+        program.player.expect_curves()?;
         program.follows = follows;
         program.cue = cue;
         program.count(count);
