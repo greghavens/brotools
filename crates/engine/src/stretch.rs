@@ -5,6 +5,7 @@
 //! shorter. The level there changes by less than 0.001, but by more beside hard
 //! left and right, where the pan law is steep and long pieces miss it most.
 use super::*;
+use midi::Score;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -42,6 +43,89 @@ pub struct Automation {
 impl Automation {
     pub fn is_empty(&self) -> bool {
         self.volume.is_empty() && self.pan.is_empty() && self.sends.is_empty()
+    }
+}
+
+/// Where the musical positions in a stretch lie.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Beats {
+    /// Frames and ticks from its start, at every tempo change and both ends.
+    spots: Vec<(u64, f64)>,
+}
+impl Beats {
+    fn tick(&self, frame: u64) -> f64 {
+        let next = self.spots.partition_point(|s| s.0 <= frame);
+        let next = next.clamp(1, self.spots.len() - 1);
+        let (a, b) = (self.spots[next - 1], self.spots[next]);
+        a.1 + (b.1 - a.1) * (frame as f64 - a.0 as f64) / (b.0 - a.0) as f64
+    }
+    /// Where the stretch ends if it starts at this frame.
+    pub fn end(&self, doc: &Session, at: u64) -> Result<u64> {
+        let score = Score::compile(doc)?;
+        let ticks = self.spots.last().map_or(0., |s| s.1);
+        frame_of(&score, tick_of(&score, at)? + ticks)
+    }
+}
+/// The musical position of a frame, between ticks too.
+fn tick_of(score: &Score, frame: u64) -> Result<f64> {
+    let next = phrases::first_tick(score, frame.checked_add(1).ok_or("no time left")?)?;
+    let tick = next
+        .checked_sub(1)
+        .ok_or("a frame ahead of the first tick")?;
+    let (at, end) = (score.frame_at_tick(tick)?, score.frame_at_tick(next)?);
+    Ok(tick as f64 + (frame - at) as f64 / (end - at) as f64)
+}
+fn frame_of(score: &Score, tick: f64) -> Result<u64> {
+    let whole = tick.floor();
+    let (at, end) = (whole as u64, whole as u64 + 1);
+    let (at, end) = (score.frame_at_tick(at)?, score.frame_at_tick(end)?);
+    Ok(at + ((end - at) as f64 * (tick - whole)).round() as u64)
+}
+fn fitted<P: Point>(points: &[P], places: &impl Fn(u64) -> Result<u64>) -> Result<Vec<P>> {
+    let mut out = Vec::<P>::with_capacity(points.len());
+    for p in points {
+        let new = p.with(places(p.frame())?, p.spot(), p.step());
+        // Two at one frame leave the later one, but the start keeps its value.
+        match out.last_mut().filter(|o| o.frame() >= new.frame()) {
+            Some(old) if old.frame() > 0 => *old = new,
+            Some(_) => {}
+            None => out.push(new),
+        }
+    }
+    Ok(out)
+}
+impl Automation {
+    /// The same at the tempo of this range, as notes copied along with it.
+    pub fn fitted(&self, doc: &Session, beats: &Beats, to: Range<u64>) -> Result<Self> {
+        if to.is_empty() {
+            return Err("select a range first".into());
+        }
+        let score = Score::compile(doc)?;
+        let start = tick_of(&score, to.start)?;
+        let last = to.end - to.start - 1;
+        let place = |frame: u64| {
+            let new = frame_of(&score, start + beats.tick(frame))?;
+            let new = new.saturating_sub(to.start);
+            // Places are rounded to frames before and after.
+            Ok(if new.abs_diff(frame) <= 1 { frame } else { new }.min(last))
+        };
+        let send = |(bus, nth, gains, pans): &(String, usize, Vec<_>, Vec<_>)| {
+            let new = (fitted(gains, &place)?, fitted(pans, &place)?);
+            Ok((bus.clone(), *nth, new.0, new.1))
+        };
+        Ok(Self {
+            frames: to.end - to.start,
+            volume: fitted(&self.volume, &place)?,
+            pan: fitted(&self.pan, &place)?,
+            sends: self.sends.iter().map(send).collect::<Result<_>>()?,
+        })
+    }
+    /// Whether it is for sends too that this track does not have.
+    pub fn misses(&self, track: &Track) -> bool {
+        self.sends.iter().any(|(bus, nth, ..)| {
+            let own = track.routing.sends.iter().filter(|s| s.bus == *bus);
+            own.count() <= *nth
+        })
     }
 }
 
@@ -308,6 +392,12 @@ fn thinned<P: Point>(points: &[P], range: &Range<u64>, share: f64) -> Vec<P> {
 }
 
 impl Track {
+    /// Whether it has any automation.
+    pub(super) fn rides(&self) -> bool {
+        let mut sends = self.routing.sends.iter();
+        let own = !(self.gain_points.is_empty() && self.pan_points.is_empty());
+        own || sends.any(|s| !(s.gain_points.is_empty() && s.pan_points.is_empty()))
+    }
     fn lanes(
         &mut self,
         what: Moves,
@@ -336,6 +426,23 @@ impl Track {
     }
 }
 impl Session {
+    /// The musical positions in a range.
+    pub fn beats_of(&self, range: &Range<u64>) -> Result<Beats> {
+        if range.is_empty() {
+            return Err("select a range first".into());
+        }
+        let score = Score::compile(self)?;
+        let start = tick_of(&score, range.start)?;
+        let mut spots = vec![(0, 0.)];
+        for (frame, _) in score.tempos() {
+            if range.start < frame && frame < range.end {
+                spots.push((frame - range.start, tick_of(&score, frame)? - start));
+            }
+        }
+        spots.push((range.end - range.start, tick_of(&score, range.end)? - start));
+        spots.dedup_by_key(|s| s.0);
+        Ok(Beats { spots })
+    }
     /// The automation of a track in this range, with its value at both ends.
     pub fn copy_automation(
         &self,
@@ -501,6 +608,9 @@ impl Session {
             let Some(all) = moved.get(&i) else {
                 return Ok(());
             };
+            if t.rides() && all.iter().any(|m| m.1 != 0) {
+                t.thawed()?;
+            }
             t.lanes(Moves::All, &mut |p| carried(p, all), &mut |p| {
                 carried(p, all)
             })
