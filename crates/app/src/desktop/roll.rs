@@ -84,9 +84,6 @@ fn noise(n: u64) -> f32 {
     ((n ^ (n >> 31)) >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Far more than the finest grid has on the widest view.
-const MOST_EDGES: usize = 1 << 20;
-
 /// A note value: a bar, or a part of a whole note.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Value {
@@ -168,7 +165,7 @@ impl Value {
     pub fn edges(self, stroke: &std::ops::RangeInclusive<u64>, bars: &Bars) -> Vec<u64> {
         let mut out = vec![*stroke.start()];
         let mut bar = bars.measure(*stroke.start());
-        while out.len() < MOST_EDGES {
+        loop {
             let (n, d) = self.size(bars.ppq(), &bar);
             let along = u128::from(stroke.start().saturating_sub(bar.start));
             for count in along * d / n.. {
@@ -181,16 +178,15 @@ impl Value {
                         return out;
                     }
                 }
-                if line == bar.end || out.len() >= MOST_EDGES {
+                if line == bar.end {
                     break;
                 }
             }
             if bar.end == u64::MAX {
-                break;
+                return out;
             }
             bar = bars.measure(bar.end);
         }
-        out
     }
     /// The nearest line of the grid, which begins again with every bar.
     pub fn snap(self, tick: u64, bars: &Bars) -> u64 {
@@ -1061,8 +1057,8 @@ mod tests {
             assert_eq!(v, 50., "{end}");
         }
         // The finest grid over the widest view keeps every line.
-        let long = edges(64, 0..=30 * 200_000);
-        assert_eq!(long.len(), 200_002);
+        let long = edges(64, 0..=30 * 1_100_000);
+        assert_eq!(long.len(), 1_100_002);
         assert!(long.windows(2).all(|w| w[1] - w[0] == 30));
     }
     #[test]
