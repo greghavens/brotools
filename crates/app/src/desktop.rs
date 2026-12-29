@@ -1712,13 +1712,10 @@ impl Studio {
                 }
             }
             for (tool, _, _, key) in tools::Tool::ALL {
-                if plain(key) {
-                    // The same key goes through the kinds of a tool.
-                    for _ in 0..ctx.input(|i| window::presses(i, key)) {
-                        if tool == tools::Tool::Pencil && self.tool == tool {
-                            self.editors.shape = self.editors.shape.next();
-                        }
-                        self.tool = tool;
+                // The same key goes through the kinds of a tool.
+                for _ in 0..ctx.input(|i| window::presses(i, key)) {
+                    if tool == tools::Tool::Pencil && self.tool == tool {
+                        self.editors.shape = self.editors.shape.next();
                     }
                     self.tool = tool;
                 }
