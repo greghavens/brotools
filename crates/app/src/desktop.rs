@@ -1812,6 +1812,8 @@ impl Studio {
             Some(_) if !self.ranged() => self.area().map(|a| a.clips).unwrap_or_default(),
             one => one.into_iter().collect(),
         };
+        let rolled = self.rolled();
+        let still = !rolled.is_empty() || self.stopped();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -2037,6 +2039,31 @@ impl Studio {
                 }
             }
         }
+        // Without a selection they stand at the cursor, unless that moves.
+        let row = lane(0);
+        let flags = self.rolls.flags(&rolled).map(x);
+        let flags = [(flags[0], -7.), (flags[1], 7.)].map(|(at, wide)| {
+            Rect::from_two_pos(pos2(at, row.top() + 1.), pos2(at + wide, row.top() + 9.))
+        });
+        for (n, flag) in flags.iter().enumerate().filter(|_| still) {
+            let ink = match self.rolls.on[n] {
+                true => arm::GREEN,
+                false => C::from_gray(130),
+            };
+            let (pole, tip) = match n {
+                0 => (flag.right(), flag.left()),
+                _ => (flag.left(), flag.right()),
+            };
+            let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
+            p.vline(pole, row.y_range(), Stroke::new(1_f32, ink));
+            let corners = [
+                pos2(pole, flag.top()),
+                pos2(tip, flag.center().y),
+                pos2(pole, flag.bottom()),
+            ];
+            let shape = egui::Shape::convex_polygon(corners.to_vec(), ink, Stroke::NONE);
+            p.add(shape);
+        }
         // The columns are named beside the lowest ruler.
         let base = lane(n.max(1) - 1);
         let mut column = base.left() + head;
@@ -2132,6 +2159,14 @@ impl Studio {
             .filter(|_| last < doc.tracks.len())
         {
             if response.drag_started()
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && from.x >= left
+                && let Some(n) = flags
+                    .iter()
+                    .position(|f| still && f.expand(2.).contains(from))
+            {
+                self.drag = Some(tools::Drag::Roll(n));
+            } else if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
             {
@@ -2391,6 +2426,8 @@ impl Studio {
                     if zone == tools::Zone::Zoom {
                         // Looking closer selects nothing.
                         zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
+                    } else if alt && zone == tools::Zone::Select {
+                        self.rolls.point(&rolled, pointer_frame(at.x));
                     } else {
                         self.paste_target = Some(i);
                         self.board.pick(i);
@@ -2625,6 +2662,15 @@ impl Studio {
         let part = start / all..(start + visible) / all;
         self.universe
             .seen(pane.state.offset.y, pane.inner_rect.height(), part);
+        if let Some(tools::Drag::Roll(n)) = self.drag {
+            if let Some(at) = pointer {
+                let to = pointer_frame(at.x.clamp(left, r.right()));
+                self.rolls.drag(n, &rolled, to, alt);
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.drag = None;
+            }
+        }
         if matches!(self.drag, Some(tools::Drag::Select)) {
             let at = pointer.map_or(left, |p| p.x.clamp(left, r.right()));
             let over_ruler = pointer.is_some_and(|p| r.y_range().contains(p.y));
