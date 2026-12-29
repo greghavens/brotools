@@ -645,3 +645,61 @@ fn ticks_that_play_together_stay_apart() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn shifted_controllers_never_change_places() -> Result<()> {
+    // Sustain goes down and up in one frame at 0.6 frames a tick.
+    let tempo = mark(0, 0x51, &[0x06, 0x1a, 0x80]);
+    let more = [
+        tempo,
+        event(3, 0xb0, &[64, 127]),
+        event(4, 0xb0, &[64, 0]),
+        event(90_000, 0xb0, &[64, 0]),
+    ];
+    let mut keys = track(&[(10, 14, 60)], &more);
+    keys.midi.as_mut().unwrap().ppq = 32_000;
+    let mut doc = session(vec![keys])?;
+    let stop = |d: &Session| Score::compile(d).unwrap().notes[0][0].stop;
+    let before = stop(&doc);
+    let own = doc.copy_controllers(0, 1..3, Moves::All)?;
+    assert!(doc.paste_controllers(0, 12..14, &own)?);
+    assert_eq!(stop(&doc), before);
+
+    // Each controller has a number of its own to tell them by.
+    let mut tried = 0;
+    for seed in 0..3_000 {
+        let mut dice = Dice(seed);
+        let speed = |dice: &mut Dice| (100_000 + dice.roll(900_000) as u32).to_be_bytes();
+        let (slow, fast) = (speed(&mut dice), speed(&mut dice));
+        let mut more = vec![mark(0, 0x51, &slow[1..]), mark(400, 0x51, &fast[1..])];
+        let mut tick = 0;
+        for n in 0..12 {
+            tick += dice.roll(4);
+            more.push(event(tick, 0xb0, &[1, n]));
+        }
+        let mut both = vec![track(&[], &more), track(&[], &[])];
+        let ppq = [480, 9_600, 32_000][dice.roll(3) as usize];
+        for t in &mut both {
+            t.midi.as_mut().unwrap().ppq = ppq;
+        }
+        let mut doc = session(both)?;
+        let from = dice.roll(20);
+        let range = from..from + 1 + dice.roll(400);
+        let Ok(own) = doc.copy_controllers(0, range.clone(), Moves::All) else {
+            continue;
+        };
+        let at = dice.roll(3_000);
+        if doc
+            .paste_controllers(1, at..at + range.end - range.start, &own)
+            .is_err()
+        {
+            continue;
+        }
+        tried += 1;
+        let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+        let made = events.iter().filter(|e| e.status == 0xb0);
+        let made = made.map(|e| e.data[1]).collect::<Vec<_>>();
+        assert!(made.is_sorted(), "{seed}: {made:?}");
+    }
+    assert!(tried > 1_000, "{tried}");
+    Ok(())
+}
