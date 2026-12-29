@@ -1,7 +1,7 @@
 //! Session-local clipboard. Save As can rebase paths, so only keep references
 //! inside the document whose root supplied them.
 use super::*;
-use brotools_engine::{Clip, Clips, Kind, Paste, Phrase};
+use brotools_engine::{Clip, Clips, Close, Kind, Paste, Phrase};
 use std::{collections::BTreeSet, ops::Range};
 
 pub(super) enum Audio {
@@ -136,8 +136,6 @@ impl Holds {
     }
 }
 pub(super) const SHORT: &str = "the range is shorter than the smallest musical unit";
-const APART: &str = "the tempo changes later on, so closing the gap would part notes from \
-                     audio. Clear them one after the other, or in another edit mode.";
 const UNLIKE: &str = "the tracks here do not match the copied ones";
 
 /// The MIDI tracks that an edit of this range changes. A range too short for
@@ -166,16 +164,17 @@ pub(super) fn clear(doc: &mut Session, span: &tools::Span, close: bool) -> Resul
         }
         notes = full;
     }
-    let both = !audio.is_empty() && !notes.is_empty();
-    if close && both && !doc.closes_evenly(&notes, &span.range())? {
-        return Err(APART.into());
-    }
+    let gap = match close {
+        true if audio.is_empty() => Close::Gap,
+        true => Close::WithAudio,
+        false => Close::Leave,
+    };
     let mut changed = false;
     if !audio.is_empty() {
         changed |= doc.clear_range(&audio, span.range(), close)?;
     }
     if !notes.is_empty() {
-        changed |= doc.clear_notes(&notes, span.range(), close)?;
+        changed |= doc.clear_notes(&notes, span.range(), gap)?;
     }
     Ok(changed)
 }
