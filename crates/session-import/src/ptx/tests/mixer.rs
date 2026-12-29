@@ -13,7 +13,7 @@ pub(super) fn id(n: u8) -> [u8; 8] {
 }
 /// Each point starts a segment of its own, or all share the first one.
 fn lane(kind: u16, points: &[(u64, i32)], packed: bool) -> Vec<u8> {
-    let wide = kind == 0x260b;
+    let wide = kind == 0x260b || points.iter().any(|p| i16::try_from(p.1).is_err());
     let value = |v: i32| {
         let bytes = v.to_le_bytes();
         bytes[..if wide { 4 } else { 2 }].to_vec()
