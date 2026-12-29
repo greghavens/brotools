@@ -433,8 +433,8 @@ impl Audio {
             true => Clips::new(),
             false => self.put(doc, &targets, at)?,
         };
-        for (i, new) in &notes {
-            doc.paste_once(*i, range.clone(), new, how)?;
+        if !notes.is_empty() {
+            doc.paste_once(&notes, range.clone(), how)?;
         }
         Ok(Pasted {
             span: again(doc, &audio, &own, range),
