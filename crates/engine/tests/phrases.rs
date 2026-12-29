@@ -1,6 +1,6 @@
 //! Notes of a stretch of time through the public session API.
 use brotools_engine::{
-    History, Moves, Paste, Phrase, Result, Session, Track,
+    Close, History, Moves, Paste, Phrase, Result, Session, Track,
     midi::{Event, MidiTrack, Score},
 };
 use std::collections::BTreeSet;
@@ -81,7 +81,7 @@ fn a_note_belongs_where_it_starts() -> Result<()> {
     let taken = doc.copy_notes(0, frames(480, 960))?;
     assert!(!taken.is_empty() && taken.ticks == 480);
     let mut next = doc.clone();
-    assert!(next.clear_notes(&one(0), frames(480, 960), false)?);
+    assert!(next.clear_notes(&one(0), frames(480, 960), Close::Leave)?);
     // The one from before still reaches into the range.
     assert_eq!(notes(&next, 0), [TUNE[0], TUNE[1], TUNE[3]]);
     let events = &next.tracks[0].midi.as_ref().unwrap().events;
@@ -98,7 +98,7 @@ fn time_closes_and_opens_around_notes() -> Result<()> {
     let marker = mark(960, 6, b"Verse");
     let doc = session(vec![track(&TUNE, std::slice::from_ref(&marker))])?;
     let mut next = doc.clone();
-    assert!(next.clear_notes(&one(0), frames(480, 960), true)?);
+    assert!(next.clear_notes(&one(0), frames(480, 960), Close::Gap)?);
     assert_eq!(
         notes(&next, 0),
         [(0, 300, 60), (240, 480, 64), (480, 480, 67)]
@@ -114,7 +114,7 @@ fn time_closes_and_opens_around_notes() -> Result<()> {
         (1440, 480, 67),
     ];
     assert_eq!(notes(&next, 0), wanted);
-    assert!(next.clear_notes(&one(0), frames(480, 960), true)?);
+    assert!(next.clear_notes(&one(0), frames(480, 960), Close::Gap)?);
     assert_eq!(notes(&next, 0)[2..], TUNE[2..]);
     Ok(())
 }
@@ -187,8 +187,11 @@ fn refusals_leave_all_notes_alone() -> Result<()> {
     let taken = doc.copy_notes(0, frames(0, 480))?;
     let late = u64::MAX / 2;
     assert!(doc.paste_phrase(0, late, &taken, Paste::Merge).is_err());
-    assert!(doc.clear_notes(&one(5), frames(0, 480), false).is_err());
-    assert!(doc.clear_notes(&one(0), 10..10, false).is_err());
+    assert!(
+        doc.clear_notes(&one(5), frames(0, 480), Close::Leave)
+            .is_err()
+    );
+    assert!(doc.clear_notes(&one(0), 10..10, Close::Leave).is_err());
     assert_eq!(doc, before);
     Ok(())
 }
@@ -244,7 +247,7 @@ fn every_edit_moves_only_what_it_should() -> Result<()> {
         };
 
         let mut next = doc.clone();
-        next.clear_notes(&one(0), range.clone(), false)?;
+        next.clear_notes(&one(0), range.clone(), Close::Leave)?;
         assert_eq!(notes(&next, 0), kept().collect::<Vec<_>>(), "clear {seed}");
         whole(&next)?;
 
@@ -265,7 +268,7 @@ fn every_edit_moves_only_what_it_should() -> Result<()> {
         let near = |n: (u64, u64, u8)| (if n.0 < to { n.0 } else { n.0 - length }, n.1, n.2);
         let mut moved = kept().map(near).collect::<Vec<_>>();
         moved.sort_unstable();
-        match next.clear_notes(&one(0), range.clone(), true) {
+        match next.clear_notes(&one(0), range.clone(), Close::Gap) {
             Ok(_) => assert_eq!(notes(&next, 0), moved, "close {seed}"),
             Err(_) => assert!(nested(&moved) && next == doc, "close {seed}"),
         }
@@ -362,7 +365,7 @@ fn a_range_holds_what_plays_in_it() -> Result<()> {
     let doc = session(vec![track(&all, &[])])?;
     let left = |range| -> Result<Vec<_>> {
         let mut next = doc.clone();
-        next.clear_notes(&one(0), range, false)?;
+        next.clear_notes(&one(0), range, Close::Leave)?;
         Ok(notes(&next, 0))
     };
     assert_eq!(left(51..151)?, [all[0], all[2]]);
