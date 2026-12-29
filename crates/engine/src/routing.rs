@@ -100,6 +100,8 @@ struct Node {
     auxiliary: bool,
     /// The strip places each side itself.
     placed: bool,
+    /// Frames its input trails the timeline.
+    arrive: usize,
     /// Holds local audio until the slowest input of the strip arrives.
     entry: Pad,
     /// Automation travels with the audio it belongs to, through loops too.
@@ -188,11 +190,26 @@ impl Feed {
         }
     }
 }
+/// How live inputs come into a graph that was silent. They enter each bus along
+/// with the first local audio, so all of them reach the output together.
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    /// Frames rendered since the silence.
+    pub since: u64,
+    pub length: usize,
+}
+impl Entry {
+    /// Level after `n` more frames, where audio arrives `late` frames late.
+    pub fn at(&self, n: usize, late: usize) -> f32 {
+        let gone = (self.since + n as u64).saturating_sub(late as u64);
+        gone.min(self.length as u64) as f32 / self.length as f32
+    }
+}
 /// How a graph works together with that of live inputs.
 pub(super) enum Link<'a> {
     None,
     /// Adds what these hold from this frame on.
-    Take(&'a [&'a Feed], usize, Trim),
+    Take(&'a [&'a Feed], usize, Entry),
     /// Notes what goes to the buses and keys from this frame on. The buses
     /// themselves sound apart from the rest.
     Give(&'a mut Feed, usize, &'a mut [Frame]),
@@ -304,6 +321,7 @@ impl Graph {
             nodes.push(Node {
                 auxiliary: t.routing.auxiliary,
                 placed: t.pan.is_some(),
+                arrive: 0,
                 entry: Pad::new(0),
                 level: Pad::new(0),
                 path: lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?,
@@ -387,6 +405,7 @@ impl Graph {
         plugins::check_storage(lines + frames * size_of::<Frame>() as f64)?;
         let (racks, controls) = build(&arrive);
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
+            node.arrive = arrive[i];
             if !node.auxiliary {
                 node.entry = Pad::new(arrive[i]);
             }
@@ -516,14 +535,15 @@ impl Graph {
             keys,
             buffers,
             metered,
+            late,
             ..
         } = self;
         if let Link::Take(feeds, from, gain) = &link {
-            for (i, _) in nodes.iter().enumerate().filter(|(_, n)| n.auxiliary) {
+            for (i, node) in nodes.iter().enumerate().filter(|(_, n)| n.auxiliary) {
                 for feed in feeds.iter() {
                     let sent = feed.read(i, *from, out.len());
                     for (n, (x, own)) in buffers[i].iter_mut().zip(sent).enumerate() {
-                        let g = gain.at(n + 1)[0];
+                        let g = gain.at(n + 1, node.arrive);
                         *x = [x[0] + own[0] * g, x[1] + own[1] * g];
                     }
                 }
@@ -661,7 +681,7 @@ impl Graph {
                         && !node.auxiliary
                     {
                         // What it plays live. A bus has that in it already.
-                        let g = gain.at(n + 1)[0];
+                        let g = gain.at(n + 1, late[i]);
                         let taps = feeds.iter().filter_map(|f| f.read(i, from + n, 1).first());
                         for tap in taps {
                             signal = [signal[0] + tap[0] * g, signal[1] + tap[1] * g];
