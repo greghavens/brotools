@@ -6,9 +6,10 @@ const WRONG: &str = "Mixer strips: track numbers are wrong and were not repaired
     A copy from before the first moved or deleted track can have the right ones: \
     a brotools-backup-….ptx next to the file, or the original after Save As";
 
-const SHARE: &str = "the second value is an old one and was not repaired, because a VCA master can \
-    be part of it. A copy from before the fader was moved can have the right one: \
-    a brotools-backup-….ptx next to the file, or the original after Save As";
+const SHARE: &str = "two different values were found and not repaired. An earlier edit can have \
+    left the second one behind, but a VCA master can be part of it too. A copy from before the \
+    fader was moved can have the right one: a brotools-backup-….ptx next to the file, or the \
+    original after Save As";
 
 /// What to do with track numbers that look wrong.
 #[derive(Clone, Copy, PartialEq)]
@@ -34,6 +35,12 @@ impl Unwritten {
     /// What stays wrong in the file. The user is told on every save.
     fn wrong(&self) -> Vec<String> {
         wrong(&self.out)
+    }
+    /// The volumes that stay as they are and the edits that get lost, one per line.
+    fn rows(&self) -> Vec<String> {
+        let stuck = self.out.seconds.stuck.iter();
+        let stuck = stuck.map(|s| format!("{} keeps two different values", s.name));
+        stuck.chain(self.lines.iter().cloned()).collect()
     }
 }
 struct Target {
@@ -169,40 +176,49 @@ fn numbers_text(file: &str, tracks: bool) -> [String; 2] {
 }
 fn wrong(out: &Rewritten) -> Vec<String> {
     let numbers = (out.strips == Strips::Wrong).then(|| WRONG.to_owned());
-    let stuck = listed(&out.seconds.stuck);
-    let shares = (!stuck.is_empty()).then(|| format!("{stuck}: {SHARE}"));
+    let stuck = &out.seconds.stuck;
+    let shares = (!stuck.is_empty()).then(|| format!("{}: {SHARE}", listed(stuck)));
     numbers.into_iter().chain(shares).collect()
 }
-/// The answer, once one is clicked. None in it is to cancel.
+/// The answer, once one is clicked. None in it is to cancel. Enter clicks the button
+/// that has the focus, and that is no answer about the file.
 fn repair_buttons(ui: &mut egui::Ui) -> Option<Option<bool>> {
     let mut answer = None;
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
     ui.horizontal(|ui| {
         for (label, with) in [
             ("Cancel", None),
             ("Repair and save", Some(true)),
             ("Save without repairing", Some(false)),
         ] {
-            if ui.button(label).clicked() {
+            if ui.button(label).clicked() && !(enter && with.is_some()) {
                 answer = Some(with);
             }
         }
     });
     answer
 }
+/// The first few of them. The window has all.
 fn listed(all: &[Second]) -> String {
-    let names = all.iter().map(|s| &*s.name).collect::<Vec<_>>();
-    names.join(", ")
+    let names = all.iter().take(3).map(|s| &*s.name).collect::<Vec<_>>();
+    let more = all.len() - names.len();
+    let names = names.join(", ");
+    match more {
+        0 => names,
+        n => format!("{names} and {n} more"),
+    }
 }
 /// What looks wrong in the controls of a strip, and what the answers do.
 fn seconds_text(file: &str) -> [String; 2] {
     [
         format!(
             "{file} holds every fader, mute and pan twice. These have two values that differ. An \
-             earlier version of Bro Tools left the second one behind when the control was changed, \
-             but another program can have meant both."
+             earlier version of Bro Tools can have left the second one behind when the control was \
+             changed, but another program can have meant both."
         ),
-        "Repair sets the second value to the first, which is the one that Bro Tools shows. It is \
-         not known which one Pro Tools reads. Without it both stay as they are. Nothing is saved yet."
+        "Repair sets the second value to the first, which is also where the automation of the \
+         control starts in the file. It is not known which one Pro Tools reads. Without it both \
+         stay as they are. Nothing is saved yet."
             .into(),
     ]
 }
@@ -306,11 +322,11 @@ impl Studio {
         let reasons = asked.out.missing.len() - asked.out.edits;
         self.status = match asked.lines.len() - reasons {
             _ if numbers => format!("Not saved yet · Track numbers in {file} look wrong"),
-            _ if seconds => format!("Not saved yet · Controls in {file} have old values"),
+            _ if seconds => format!("Not saved yet · Controls in {file} have two different values"),
             0 if asked.out.strips == Strips::Wrong => {
                 format!("Not saved yet · Track numbers in {file} are wrong")
             }
-            0 => format!("Not saved yet · Volumes in {file} have old values"),
+            0 => format!("Not saved yet · Volumes in {file} have two different values"),
             1 => format!("Not saved yet · 1 thing cannot go into {file}"),
             n => format!("Not saved yet · {n} things cannot go into {file}"),
         };
@@ -365,7 +381,7 @@ impl Studio {
         }
         egui::Modal::new("second values".into()).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
-            ui.heading("Some controls have old values");
+            ui.heading("Some controls have two different values");
             let [what, repair] = seconds_text(file);
             ui.label(what);
             egui::ScrollArea::vertical()
@@ -425,10 +441,10 @@ impl Studio {
             Strips::Wrong => String::new(),
         };
         if !out.seconds.repaired.is_empty() {
-            said += " · Old values of controls were repaired";
+            said += " · Second values of controls were repaired";
         }
         if !out.seconds.left.is_empty() {
-            said += " · Old values of controls were not repaired";
+            said += " · Second values of controls were not repaired";
         }
         for wrong in wrong(&out) {
             said += &format!(" · {wrong}");
@@ -506,7 +522,7 @@ impl Studio {
 
     pub(super) fn unwritten_window(&mut self, ctx: &egui::Context) {
         let Some(asked) = &self.unwritten else { return };
-        let (lines, wrong) = (&asked.lines, asked.wrong());
+        let (lines, wrong, rows) = (&asked.lines, asked.wrong(), asked.rows());
         let open = self.original.as_ref().map(|o| o.path());
         let file = asked
             .to
@@ -533,19 +549,19 @@ impl Studio {
             ui.heading(match missing {
                 true => "Not everything can be saved",
                 false if numbers => "The file has wrong track numbers",
-                false => "The file has old volumes",
+                false => "Some volumes have two different values",
             });
             for wrong in &wrong {
                 ui.label(format!("{wrong}."));
             }
             ui.label(match missing {
-                true => format!("These will be missing from {file}. Nothing is saved yet."),
+                true => format!("These edits will be missing from {file}. Nothing is saved yet."),
                 false => format!("Your edits can go into {file}. Nothing is saved yet."),
             });
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.45)
-                .show_rows(ui, 18., lines.len(), |ui, rows| {
-                    for line in &lines[rows] {
+                .show_rows(ui, 18., rows.len(), |ui, seen| {
+                    for line in &rows[seen] {
                         ui.add(egui::Label::new(line).truncate());
                     }
                 });
@@ -559,7 +575,7 @@ impl Studio {
                 save = ui.button(label).clicked();
                 native = ui.button("Save as a Bro Tools session…").clicked();
                 if ui.button("Copy list").clicked() {
-                    let all = wrong.iter().chain(lines).map(|l| &**l);
+                    let all = wrong.iter().chain(&rows).map(|l| &**l);
                     ctx.copy_text(all.collect::<Vec<_>>().join("\n"));
                 }
             });
@@ -1533,10 +1549,11 @@ mod tests {
     /// second one, the volume belongs to a strip below a VCA master.
     const SECONDS: &[u8] = include_bytes!("../../../session-import/src/ptx/tests/old-seconds.dat");
     const SHARED: &[u8] = include_bytes!("../../../session-import/src/ptx/tests/old-share.dat");
-    const NAMES: [&str; 5] = [
+    const NAMES: [&str; 6] = [
         "Mono: volume",
         "Mono: mute",
-        "Wide: pan",
+        "Wide: left pan",
+        "Wide: right pan",
         "Hall: volume",
         "Keys: mute",
     ];
@@ -1580,7 +1597,7 @@ mod tests {
         // Told once, and not undone by the next save.
         rename(studio, "New");
         studio.run(Action::Save(false))?;
-        assert!(studio.unwritten.is_none() && !studio.status.contains("Old values"));
+        assert!(studio.unwritten.is_none() && !studio.status.contains("Second values"));
         assert_eq!(old_values(&song.path)?, [0, 0]);
         Ok(())
     }
@@ -1617,6 +1634,109 @@ mod tests {
     }
 
     #[test]
+    fn enter_repairs_nothing_when_a_button_has_the_focus() -> Result<()> {
+        for raw in [SECONDS, OLD] {
+            for (tabs, key, open) in [
+                (1, egui::Key::Enter, false),
+                (2, egui::Key::Enter, true),
+                (3, egui::Key::Enter, true),
+                // The focus is really there.
+                (2, egui::Key::Space, false),
+                (3, egui::Key::Space, false),
+            ] {
+                let mut song = numbered(raw)?;
+                let studio = &mut song.studio;
+                studio.run(Action::Save(false))?;
+                assert!(asked(studio) || asked_seconds(studio));
+                let ctx = egui::Context::default();
+                let keys = std::iter::repeat_n(egui::Key::Tab, tabs).chain([key]);
+                let _ = ctx.run(Default::default(), |ctx| studio.unwritten_window(ctx));
+                for (key, pressed) in keys.flat_map(|k| [(k, true), (k, false)]) {
+                    let event = egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    };
+                    let input = egui::RawInput {
+                        events: vec![event],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| studio.unwritten_window(ctx));
+                }
+                assert_eq!(studio.unwritten.is_some(), open, "{tabs} {key:?}");
+                let canceled = studio.status == "Nothing was saved";
+                assert_eq!(canceled, tabs == 1);
+                if key == egui::Key::Enter {
+                    assert!(std::fs::read(&song.path)? == song.raw);
+                } else {
+                    assert!(studio.status.contains("repaired"), "{}", studio.status);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn many_long_names_leave_the_buttons_in_the_smallest_window() -> Result<()> {
+        let mut song = numbered(SHARED)?;
+        let studio = &mut song.studio;
+        studio.run(Action::Save(false))?;
+        let names = |second: &Second| -> Vec<Second> {
+            let long = |n| {
+                let mut second = second.clone();
+                second.name = format!("{} {n}: volume", "Long ".repeat(12));
+                second
+            };
+            (0..60).map(long).collect()
+        };
+        let screen = egui::Rect::from_min_size(Default::default(), egui::vec2(960., 540.));
+        for stuck in [false, true] {
+            let asked = studio.unwritten.as_mut().unwrap();
+            if stuck {
+                let all = names(&asked.out.seconds.stuck[0]);
+                asked.out.seconds.stuck = all;
+                asked.out.seconds.open.clear();
+                // The other warning that can be there takes the most room.
+                asked.out.strips = Strips::Wrong;
+                asked.lines = vec!["Mono: fader".into()];
+            } else {
+                asked.out.seconds.open = names(&asked.out.seconds.open[0]);
+            }
+            let ctx = egui::Context::default();
+            let mut shapes = vec![];
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                shapes = ctx.run(input, |ctx| studio.unwritten_window(ctx)).shapes;
+            }
+            let seen = |label: &str| {
+                shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let place = t.galley.rect.translate(t.pos.to_vec2());
+                        s.clip_rect.intersect(screen).contains_rect(place)
+                    }
+                    _ => false,
+                })
+            };
+            let buttons = match stuck {
+                true => ["Cancel", "Save without these", "Copy list"],
+                false => ["Cancel", "Repair and save", "Save without repairing"],
+            };
+            for label in buttons {
+                assert!(seen(label), "{label}");
+            }
+        }
+        let asked = studio.unwritten.as_ref().unwrap();
+        assert_eq!(asked.rows().len(), 61);
+        assert!(asked.wrong()[1].contains("and 57 more"));
+        Ok(())
+    }
+
+    #[test]
     fn old_values_stay_if_the_user_says_so() -> Result<()> {
         let mut song = numbered(SECONDS)?;
         let studio = &mut song.studio;
@@ -1625,7 +1745,7 @@ mod tests {
         studio.answer_seconds(Some(false))?;
         assert!(studio.unwritten.is_none() && !studio.dirty());
         assert!(studio.status.contains("controls were not repaired"));
-        assert_eq!(old_values(&song.path)?, [5, 0]);
+        assert_eq!(old_values(&song.path)?, [6, 0]);
         rename(studio, "Newer");
         studio.run(Action::Save(false))?;
         assert!(studio.unwritten.is_none() && !studio.dirty());
@@ -1657,7 +1777,7 @@ mod tests {
             studio.save_without()?;
             assert!(!asked_seconds(studio));
             studio.save_without()?;
-            assert_eq!(old_values(&song.path)?, [if repair { 0 } else { 5 }, 0]);
+            assert_eq!(old_values(&song.path)?, [if repair { 0 } else { 6 }, 0]);
             studio.run(Action::Save(false))?;
             assert!(!asked_seconds(studio));
         }
@@ -1696,9 +1816,9 @@ mod tests {
             let told = format!("{name}: volume: {SHARE}");
             assert!(!asked_seconds(studio));
             assert_eq!(studio.unwritten.as_ref().unwrap().wrong(), [&*told]);
-            assert!(studio.status.contains("have old values"));
+            assert!(studio.status.contains("two different values"));
             let shown = shown(studio);
-            assert!(shown.contains(&"The file has old volumes".into()));
+            assert!(shown.contains(&"Some volumes have two different values".into()));
             assert!(shown.contains(&format!("{told}.")), "{shown:?}");
             studio.save_without()?;
             assert!(studio.unwritten.is_none() && studio.status.contains(&told));
@@ -1721,7 +1841,7 @@ mod tests {
             assert!(shown(studio).contains(&"Track numbers look wrong".into()));
             studio.answer_numbers(Some(numbers))?;
             assert!(!asked(studio) && asked_seconds(studio));
-            assert!(shown(studio).contains(&"Some controls have old values".into()));
+            assert!(shown(studio).contains(&"Some controls have two different values".into()));
             assert!(std::fs::read(&song.path)? == song.raw);
             studio.answer_seconds(Some(seconds))?;
             assert!(studio.unwritten.is_none() && !studio.dirty());
