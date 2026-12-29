@@ -200,8 +200,129 @@ fn a_name_selects_its_clip() -> Result<()> {
     w.time += 5.;
     typed(&mut w, Key::O, "o");
     assert_eq!(w.studio.selection, Some((0, 0)));
+    // After a pause Space is no part of a name. It plays, every time.
+    for _ in 0..2 {
+        w.time += 5.;
+        let word = w.studio.board.typed.0.clone();
+        typed(&mut w, Key::Space, " ");
+        assert!(!w.studio.board.typed.0.contains(' '), "{word}");
+    }
+    // Letting go of a letter takes nothing from another command.
+    w.studio.span = None;
+    let up = Event::Key {
+        key: Key::O,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let all = Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    w.frame(vec![up, all]);
+    assert!(w.studio.span.is_some());
     // No letter edits.
     typed(&mut w, Key::B, "b");
     assert_eq!(w.studio.history.done(), steps);
+    Ok(())
+}
+#[test]
+fn a_group_past_the_first_letters_has_a_number_ahead() -> Result<()> {
+    let mut w = window(0)?;
+    w.studio.board.focus = Focus::Groups;
+    w.studio.arrange("", |d| {
+        for id in [1, 27] {
+            let group = brotools_engine::Group::new(id, "Some");
+            d.put_group(group, &[0, 1].into(), None, true)?;
+        }
+        Ok(())
+    })?;
+    let on = |w: &Window| {
+        let doc = w.studio.doc.as_ref().unwrap();
+        [1, 27].map(|id| doc.group(id).unwrap().edit_on)
+    };
+    let was = on(&w);
+    press(&mut w, Key::Num2, Modifiers::NONE);
+    press(&mut w, Key::A, Modifiers::NONE);
+    assert_eq!(on(&w), [was[0], !was[1]]);
+    // The number counts for one letter, and not for long.
+    press(&mut w, Key::A, Modifiers::NONE);
+    assert_eq!(on(&w), [!was[0], !was[1]]);
+    press(&mut w, Key::Num2, Modifiers::NONE);
+    w.time += 5.;
+    press(&mut w, Key::A, Modifiers::NONE);
+    assert_eq!(on(&w), [was[0], !was[1]]);
+    Ok(())
+}
+#[test]
+fn holding_the_key_of_all_tracks_switches_them_once() -> Result<()> {
+    let mut w = window(0)?;
+    w.studio.board.focus = Focus::Groups;
+    let steps = w.studio.history.done();
+    for repeat in [false, true, true] {
+        let down = Event::Key {
+            key: Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::SHIFT,
+        };
+        w.frame(vec![down, Event::Text("!".into())]);
+    }
+    assert_eq!(w.studio.history.done(), steps + 1);
+    Ok(())
+}
+/// Each piece of a split keeps the ramp of the whole until it gets its own.
+#[test]
+fn a_fade_starts_at_the_edge_that_a_split_left() -> Result<()> {
+    let mut w = window(10_000)?;
+    press(&mut w, Key::D, Modifiers::NONE);
+    w.studio.cursor = 20_000;
+    press(&mut w, Key::B, Modifiers::NONE);
+    w.studio.pick(0);
+    w.studio.selection = None;
+    w.studio.cursor = 30_000;
+    let steps = w.studio.history.done();
+    // As long as the ramp the piece came with.
+    press(&mut w, Key::D, Modifiers::NONE);
+    ok(&w);
+    assert_eq!(w.studio.history.done(), steps + 1);
+    let clips = &w.studio.doc.as_ref().unwrap().tracks[0].clips;
+    let right = clips.iter().find(|c| c.start == 20_000).unwrap();
+    let fades = right.fades.unwrap();
+    assert_eq!((fades.first, fades.fade_in), (20_000, 10_000));
+    assert!(fades.level(20_000) < 0.01 && fades.level(29_999) > 0.99);
+    Ok(())
+}
+#[test]
+fn sides_that_disagree_are_not_crossfaded() -> Result<()> {
+    let mut w = window(0)?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    for (t, starts) in [[0, 20_000], [0, 24_000]].into_iter().enumerate() {
+        let track = &mut doc.tracks[t];
+        track.take = Some(brotools_engine::Take {
+            group: 1,
+            lane: 0,
+            side: t as u8 + 1,
+        });
+        let one = track.clips[0].clone();
+        track.clips = starts
+            .map(|start| brotools_engine::Clip {
+                start,
+                offset: start / 10,
+                frames: 30_000,
+                ..one.clone()
+            })
+            .to_vec();
+    }
+    w.studio.cursor = 26_000;
+    let before = w.studio.doc.clone();
+    let refused = w.studio.command(Command::Crossfade).unwrap_err();
+    assert!(refused.to_string().contains("disagree"), "{refused}");
+    assert_eq!(w.studio.doc, before);
     Ok(())
 }
