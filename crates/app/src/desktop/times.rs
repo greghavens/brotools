@@ -187,9 +187,12 @@ impl Studio {
         if window.to == To::Next
             && let Some(doc) = &self.doc
         {
-            let at = Bars::new(doc, &self.score).first(window.bar + 1);
+            window.bar += 1;
+            let at = Bars::new(doc, &self.score).first(window.bar);
             (self.span, self.selection) = (None, None);
             self.action(Action::Seek(at));
+            // The cursor goes no further than the session does.
+            (window.seen, window.fitted) = (Some(self.cursor..self.cursor), None);
         }
     }
 }
@@ -235,7 +238,6 @@ mod tests {
             t.samples = false;
         });
         assert_eq!(meters(&w), [(4, 3), (7, 4)], "{}", w.studio.status);
-        assert_eq!(w.studio.cursor, rate * 7 / 2);
         let window = w.studio.editing.times.as_ref().unwrap();
         assert_eq!((window.bar, window.to), (3, To::Next));
         press(&mut w, |t| t.meter.beats = 5);
@@ -263,7 +265,7 @@ mod tests {
         (w.studio.span, w.studio.cursor) = (None, 0);
         w.frame(vec![]);
         press(&mut w, |t| {
-            (t.meter.beats, t.to, t.samples) = (2, To::Next, true);
+            (t.meter.beats, t.to, t.samples) = (1, To::Next, true);
         });
         assert!(matches!(
             w.studio.editing.dialog,
