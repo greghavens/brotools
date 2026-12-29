@@ -19,7 +19,7 @@ fn pull(room: &mut Room, i: usize, gain: f32) {
 /// The window lets go of the controls once no button is down.
 fn release(room: &mut Room) {
     room.studio.settle_mix();
-    room.studio.riding.let_go();
+    room.studio.let_go(|hand, _| hand == Hand::Window);
 }
 /// What the strip does to the sound, once it has settled.
 fn heard(room: &mut Room, i: usize) -> f32 {
@@ -48,12 +48,15 @@ fn touch_writes_while_the_fader_is_held() -> Result<()> {
     pull(&mut room, 0, 0.25);
     near(heard(&mut room, 0), 0.25);
     near(shown(&room, 0), 0.25);
-    // Nothing is written yet, and the fader itself has not moved.
-    assert_eq!(doc(&room).tracks[0].gain, 1.);
+    // It is written as it goes, and the fader itself has not moved.
+    let track = &doc(&room).tracks[0];
+    assert_eq!(track.gain, 1.);
+    near(track.level_at(from + 300), 0.25);
     let to = room.studio.cursor;
     release(&mut room);
     room.step(1);
-    assert_eq!(room.studio.history.done(), steps + 1);
+    // The step ends with the pass.
+    assert_eq!(room.studio.history.done(), steps);
     let track = doc(&room).tracks[0].clone();
     near(track.level_at(from - 512), 1.);
     near(track.level_at((from + to) / 2), 0.25);
@@ -209,7 +212,9 @@ fn an_edit_in_the_middle_keeps_what_was_moved() -> Result<()> {
             let mut next = doc(&room).clone();
             next.tracks.swap(0, 2);
             let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
+            room.studio.editing.carry = true;
             room.studio.refresh(next, path, pool)?;
+            assert!(room.studio.playback.is_some());
         } else {
             room.studio.selection = Some((1, 0));
             room.studio.run(Action::Delete)?;
@@ -218,7 +223,13 @@ fn an_edit_in_the_middle_keeps_what_was_moved() -> Result<()> {
         }
         let ridden = if quiet { 2 } else { 0 };
         near(doc(&room).tracks[ridden].level_at(inside), 0.25);
-        assert!(room.studio.riding.held.is_empty());
+        if !quiet {
+            // The edit has stopped playback.
+            room.studio.run(Action::Seek(inside - 2_048))?;
+            room.play()?;
+        }
+        // The fader stays where it was put, on the track wherever it went.
+        near(heard(&mut room, ridden), 0.25);
     }
     Ok(())
 }
@@ -299,5 +310,437 @@ fn automation_goes_off_and_on_while_playing() -> Result<()> {
     mode(&mut room, 0, AutomationMode::Read);
     near(heard(&mut room, 0), 0.1);
     near(shown(&room, 0), 0.1);
+    Ok(())
+}
+
+const TOUCH: AutomationMode = AutomationMode::Touch;
+const LATCH: AutomationMode = AutomationMode::Latch;
+const WRITE: AutomationMode = AutomationMode::Write;
+fn points(all: &[(u64, f32, bool)]) -> Points {
+    let point =
+        |&(frame, gain, step): &(u64, f32, bool)| brotools_engine::GainPoint { frame, gain, step };
+    all.iter().map(point).collect()
+}
+fn change(room: &mut Room, change: impl FnOnce(&mut Session)) -> Result<()> {
+    let mut next = doc(room).clone();
+    change(&mut next);
+    let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
+    room.studio.refresh(next, path, pool)
+}
+#[test]
+fn a_ride_counts_as_a_change_before_playback_stops() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, LATCH);
+    room.studio.commit_pending_mix();
+    room.studio.saved = room.studio.doc.clone();
+    room.play()?;
+    room.step(4);
+    assert!(!room.studio.dirty());
+    pull(&mut room, 0, 0.5);
+    assert!(room.studio.dirty());
+    release(&mut room);
+    room.step(1);
+    assert!(room.studio.dirty());
+    assert!(!doc(&room).tracks[0].gain_points.is_empty());
+    Ok(())
+}
+#[test]
+fn a_refused_edit_leaves_the_ride_alone() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, LATCH);
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    room.step(2);
+    let refused = change(&mut room, |doc| {
+        doc.tracks[2].routing.output = Some("Nowhere".into());
+    });
+    assert!(refused.is_err());
+    near(heard(&mut room, 0), 0.5);
+    let to = room.studio.cursor;
+    room.studio.run(Action::Stop)?;
+    near(doc(&room).tracks[0].level_at(to - 512), 0.5);
+    Ok(())
+}
+#[test]
+fn an_edit_during_a_pass_is_a_step_of_its_own() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, LATCH);
+    let steps = room.studio.history.done();
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    room.step(10);
+    let inside = room.studio.cursor - 512;
+    // This one asks for nothing before it.
+    let before = doc(&room).clone();
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("New".into()))
+    })?;
+    room.studio.history.record(before);
+    assert_eq!(room.studio.history.done(), steps + 2);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room).tracks.len(), 3);
+    near(doc(&room).tracks[0].level_at(inside), 0.5);
+    room.studio.run(Action::Undo(false))?;
+    assert!(doc(&room).tracks[0].gain_points.is_empty());
+    Ok(())
+}
+#[test]
+fn a_dialog_with_an_older_session_loses_no_ride() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, LATCH);
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    room.step(2);
+    room.studio.open_routes();
+    let draft = doc(&room).clone();
+    room.step(20);
+    // Even its end waits, and the fader shows it all the same.
+    let to = room.studio.cursor;
+    room.studio.end_playback("Stopped");
+    room.step(2);
+    assert_eq!(doc(&room), &draft);
+    room.studio.cursor = to - 512;
+    near(shown(&room, 0), 0.5);
+    change(&mut room, |doc| {
+        *doc = draft;
+        doc.tracks[1].routing.output = None;
+        doc.tracks[1].name = "Snare".into();
+    })?;
+    room.studio.routes = None;
+    room.step(1);
+    near(doc(&room).tracks[0].level_at(to - 512), 0.5);
+    assert_eq!(doc(&room).tracks[1].name, "Snare");
+    assert!(!room.studio.riding.waits() && !room.studio.history.is_open());
+    Ok(())
+}
+#[test]
+fn write_stays_armed_until_a_pass_and_through_edits_in_it() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[1].gain_points = points(&[(0, 0.5, false)]);
+    mode(&mut room, 0, WRITE);
+    // Nothing plays, so no pass is over.
+    change(&mut room, |doc| {
+        doc.tracks[2].props.comments = "later".into()
+    })?;
+    room.studio.end_playback("Stopped");
+    assert_eq!(doc(&room).tracks[0].props.automation.mode, WRITE);
+    room.play()?;
+    room.step(6);
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    // Playback goes on through this.
+    mode(&mut room, 1, AutomationMode::Off);
+    room.step(10);
+    let to = room.studio.cursor;
+    near(heard(&mut room, 0), 0.5);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    assert_eq!(track.props.automation.mode, TOUCH);
+    near(track.level_at(to), 0.5);
+    Ok(())
+}
+#[test]
+fn saving_and_other_tracks_do_not_end_a_ride() -> Result<()> {
+    for how in 0..2 {
+        let mut room = Room::new()?;
+        let doc_ = room.studio.doc.as_mut().unwrap();
+        doc_.tracks[0].gain_points = points(&[(0, 1., false)]);
+        mode(&mut room, 0, LATCH);
+        room.play()?;
+        room.step(4);
+        pull(&mut room, 0, 0.25);
+        release(&mut room);
+        room.step(2);
+        match how {
+            0 => room.studio.commit_pending_mix(),
+            _ => mode(&mut room, 1, TOUCH),
+        }
+        room.step(80);
+        near(heard(&mut room, 0), 0.25);
+        near(shown(&room, 0), 0.25);
+    }
+    Ok(())
+}
+#[test]
+fn every_turn_of_a_loop_ends_a_pass_however_short() -> Result<()> {
+    // The transport stands at the same frame after each of these blocks.
+    for (range, stall) in [(8_000..8_256, 1), (8_000..8_128, 1), (8_000..12_000, 60)] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.5, false), (40_000, 0.5, false)]);
+        mode(&mut room, 0, WRITE);
+        room.studio.cursor = range.start;
+        room.studio.cycle.recall(Some(range.clone()));
+        room.play()?;
+        room.stall(stall);
+        room.step(1);
+        room.stall(stall);
+        room.step(2);
+        let track = &doc(&room).tracks[0];
+        assert_eq!(track.props.automation.mode, TOUCH, "{range:?}");
+        // To the last frame, and from the first.
+        let inside = track.gain_points.iter().map(|p| p.frame);
+        let inside = inside.collect::<Vec<_>>();
+        assert!(inside.contains(&range.start), "{inside:?}");
+        assert!(inside.contains(&(range.end - 1)), "{inside:?}");
+        assert!(room.studio.riding.holds.is_empty());
+    }
+    Ok(())
+}
+#[test]
+fn a_hand_stays_on_through_turns_that_nobody_saw() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    room.studio.cycle.recall(Some(8_000..12_000));
+    room.studio.cursor = 8_000;
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.25);
+    room.stall(60);
+    room.step(1);
+    let track = &doc(&room).tracks[0];
+    for frame in [8_000, 8_100, 10_000, 11_999] {
+        near(track.level_at(frame), 0.25);
+    }
+    near(heard(&mut room, 0), 0.25);
+    let held = |room: &Room| {
+        let mut open = room.studio.riding.holds.iter().filter(|h| h.open);
+        open.any(|h| h.hands.contains_key(&Hand::Window))
+    };
+    assert!(held(&room));
+    release(&mut room);
+    assert!(!held(&room));
+    Ok(())
+}
+#[test]
+fn a_stop_counts_what_the_window_has_not_seen() -> Result<()> {
+    // It stops before the window looks for the first time, and right after a
+    // turn of the loop.
+    for (seen, unseen) in [(0, 6), (4, 14)] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.5, false), (40_000, 1., false)]);
+        mode(&mut room, 0, WRITE);
+        room.studio.cycle.recall(Some(8_000..12_000));
+        room.studio.cursor = 8_000;
+        room.play()?;
+        room.step(seen);
+        room.stall(unseen);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        assert_eq!(track.props.automation.mode, TOUCH);
+        let frames = track.gain_points.iter().map(|p| p.frame);
+        let frames = frames.collect::<Vec<_>>();
+        assert!(frames.contains(&8_000), "{frames:?}");
+        assert_eq!(frames.contains(&11_999), seen > 0, "{frames:?}");
+    }
+    Ok(())
+}
+#[test]
+fn moves_that_the_stream_had_no_room_for_follow() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    // The output takes nothing in between.
+    for gain in [0.25, 0.5, 0.25, 0.5] {
+        pull(&mut room, 0, gain);
+        release(&mut room);
+    }
+    assert!(room.studio.riding.late);
+    room.step(100);
+    assert!(!room.studio.riding.late);
+    near(heard(&mut room, 0), 1.);
+    Ok(())
+}
+#[test]
+fn a_short_selection_is_written_from_end_to_end() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+        points(&[(0, 0., false), (48_000, 1., false)]);
+    mode(&mut room, 0, WRITE);
+    room.studio.span = Some(tools::Span::over(0..=0, &(24_000..26_000)));
+    room.studio.cursor = 24_000;
+    room.play()?;
+    // It is over before the window looks for the first time.
+    room.stall(100);
+    room.step(2);
+    assert!(room.studio.playback.is_none());
+    let track = &doc(&room).tracks[0];
+    near(track.level_at(24_000), 0.5);
+    near(track.level_at(25_999), 0.5);
+    near(track.level_at(23_000), 23. / 48.);
+    assert_eq!(track.props.automation.mode, TOUCH);
+    Ok(())
+}
+#[test]
+fn each_fader_goes_with_its_own_hand() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    mode(&mut room, 1, TOUCH);
+    room.play()?;
+    room.step(4);
+    for (n, i) in [(1, 0), (2, 1)] {
+        room.studio.riding.hand = Hand::Desk(0, n);
+        pull(&mut room, i, 0.25);
+        room.studio.riding.holds[i]
+            .hands
+            .insert(Hand::Desk(0, n), None);
+    }
+    room.studio.riding.hand = Hand::Window;
+    room.step(10);
+    let to = room.studio.cursor;
+    room.studio.let_go(|hand, _| hand == Hand::Desk(0, 1));
+    release(&mut room);
+    room.step(80);
+    near(shown(&room, 0), 1.);
+    near(shown(&room, 1), 0.25);
+    // Not a frame longer than it was held.
+    let track = &doc(&room).tracks[0];
+    let quarter = track.gain_points.iter().filter(|p| p.gain < 0.3);
+    assert_eq!(quarter.map(|p| p.frame).max(), Some(to));
+    Ok(())
+}
+#[test]
+fn a_fader_that_may_not_move_moves_nothing() -> Result<()> {
+    let mut room = Room::new()?;
+    let session = room.studio.doc.as_mut().unwrap();
+    session.grouping.groups.push(Group::new(1, "Band"));
+    for track in &mut session.tracks {
+        track.props.groups.insert(1);
+    }
+    session.tracks[0].gain_points = points(&[(0, 0.5, false)]);
+    session.tracks[1].props.automation.mode = TOUCH;
+    room.play()?;
+    room.step(4);
+    let before = doc(&room).clone();
+    pull(&mut room, 0, 0.1);
+    room.step(4);
+    release(&mut room);
+    room.step(4);
+    assert_eq!(doc(&room), &before);
+    assert!(room.studio.status.contains("follows its volume automation"));
+    Ok(())
+}
+#[test]
+fn what_follows_a_ride_plays_while_the_window_hangs() -> Result<()> {
+    for member in [false, true] {
+        let mut room = Room::new()?;
+        let session = room.studio.doc.as_mut().unwrap();
+        session.tracks[1].mute = true;
+        // A short silence, well after the fader is back.
+        let gap = [(0, 1., true), (24_000, 0., true), (30_000, 1., true)];
+        session.tracks[0].gain_points = points(&gap);
+        session.grouping.groups.push(Group::new(1, "Band"));
+        session.tracks[0].props.groups.insert(1);
+        let mut master = Track::auxiliary("VCA".into());
+        master.routing.auxiliary = false;
+        master.props.vca = Some(brotools_engine::Vca { group: Some(1) });
+        session.tracks.push(master);
+        change(&mut room, |_| ())?;
+        let ridden = if member { 3 } else { 0 };
+        mode(&mut room, ridden, TOUCH);
+        room.play()?;
+        room.step(10);
+        pull(&mut room, ridden, 0.5);
+        room.step(4);
+        if !member {
+            release(&mut room);
+        }
+        room.step(2);
+        let loud = |out: &[f32]| out.iter().any(|x| *x != 0.);
+        let at = room.studio.cursor.div_ceil(256) as usize;
+        assert!(loud(&room.stall(90 - at)));
+        // The master is still held, and the gap is there all the same.
+        assert!(!loud(&room.stall(10)));
+        assert!(loud(&room.stall(30)));
+    }
+    Ok(())
+}
+#[test]
+fn an_input_follows_the_hand_too() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 1, TOUCH);
+    room.studio.arm(1, arm::Press::Record(arm::Reach::One));
+    room.studio.arm(1, arm::Press::Input(arm::Reach::One));
+    room.studio.doc.as_mut().unwrap().tracks[0].mute = true;
+    room.studio.mix();
+    room.play()?;
+    room.step(20);
+    let out = room.step(1);
+    near(out[0], 0.1);
+    pull(&mut room, 1, 0.5);
+    room.step(10);
+    near(room.step(1)[0] * 10., 0.5);
+    release(&mut room);
+    room.step(10);
+    near(room.step(1)[0] * 10., 1.);
+    Ok(())
+}
+#[test]
+fn two_touches_are_one_step() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    let steps = room.studio.history.done();
+    room.play()?;
+    for level in [0.5, 0.25] {
+        room.step(6);
+        pull(&mut room, 0, level);
+        room.step(6);
+        release(&mut room);
+        room.step(60);
+    }
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.history.done(), steps + 1);
+    room.studio.run(Action::Undo(false))?;
+    assert!(doc(&room).tracks[0].gain_points.is_empty());
+    Ok(())
+}
+#[test]
+fn a_routing_folder_is_written_like_any_strip() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.add_folder("Bus", 0, true).unwrap();
+        doc.add_folder("Plain", 0, false).unwrap();
+        for track in &mut doc.tracks {
+            track.props.automation.mode = WRITE;
+        }
+    })?;
+    room.play()?;
+    room.step(4);
+    room.studio.run(Action::Stop)?;
+    for track in &doc(&room).tracks {
+        let bare = track.kind() == Kind::Folder;
+        assert_eq!(track.gain_points.is_empty(), bare, "{}", track.name);
+    }
+    Ok(())
+}
+#[test]
+fn only_what_changed_in_a_send_is_set() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc.tracks[0].routing.sends = vec![brotools_engine::Send {
+            bus: "Verb".into(),
+            gain: 1.,
+            gain_points: points(&[(0, 0.25, false)]),
+            ..Default::default()
+        }];
+    })?;
+    mode(&mut room, 0, AutomationMode::Off);
+    let mut next = groups::resting(&doc(&room).tracks[0].routing.sends[0]);
+    assert_eq!(next.gain, 0.25);
+    next.pre_fader = true;
+    let mut set = doc(&room).clone();
+    groups::set_send(&mut set, 0, 0, next)?;
+    let send = &set.tracks[0].routing.sends[0];
+    assert_eq!((send.gain, send.still.unwrap().gain), (1., 0.25));
+    assert!(send.pre_fader);
     Ok(())
 }
