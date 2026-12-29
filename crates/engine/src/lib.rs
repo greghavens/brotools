@@ -35,7 +35,7 @@ pub use stereo::Side;
 mod takes;
 pub use takes::Take;
 mod tracks;
-pub use tracks::{Duplicate, Folder, Kind, TrackProps, Vca};
+pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
 mod trim;
 pub use trim::{Edge, Trim};
 mod wav;
