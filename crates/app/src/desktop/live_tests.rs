@@ -495,6 +495,35 @@ fn an_input_that_falls_silent_during_a_stop_is_told() -> Result<()> {
     Ok(())
 }
 #[test]
+fn trouble_counts_unless_stop_was_pressed_before() -> Result<()> {
+    for pressed in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[2]);
+        desk.record()?;
+        // Everything that was asked for has come in.
+        desk.rig.late = [0, 0];
+        desk.step(40);
+        if pressed {
+            desk.studio.run(Action::Stop)?;
+        }
+        // Half a frame, before playback hears of the stop.
+        let ends = desk.ends.clone();
+        let half = [0.; 3];
+        let now = Instant::now();
+        let mut ends = ends.borrow_mut();
+        ends.1.as_mut().unwrap().push(&half, now, Duration::ZERO);
+        drop(ends);
+        desk.land();
+        let kept = clock(desk.clips(2)[0].frames, RATE);
+        let told = format!(
+            "Recorded 1 track · Snare cut short, {kept} kept: the input sent an incomplete block"
+        );
+        let whole = "Recorded 1 track";
+        assert_eq!(desk.studio.status, if pressed { whole } else { &told });
+    }
+    Ok(())
+}
+#[test]
 fn playback_that_falls_silent_is_not_blamed_on_the_input() -> Result<()> {
     for looped in [false, true] {
         let mut desk = Desk::new()?;
