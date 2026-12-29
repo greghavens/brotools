@@ -15,13 +15,13 @@ const ORDER: [(&str, u8); 6] = [
 fn entry(n: u8) -> Vec<u8> {
     [&[0; 5][..], &[0x2a, 0, 0, 0], &mixer::id(n)].concat()
 }
-fn folder(n: u8, inside: &[u8]) -> Vec<u8> {
+pub(super) fn folder(n: u8, inside: &[u8]) -> Vec<u8> {
     let mut out = entry(n);
     out.extend((inside.len() as u32).to_le_bytes());
     inside.iter().for_each(|n| out.extend(entry(*n)));
     out
 }
-fn group(name: &str, tracks: &[u16]) -> Vec<u8> {
+pub(super) fn group(name: &str, tracks: &[u16]) -> Vec<u8> {
     let mut body = text(name);
     body.extend([1, 2, 0, 0, 0, 0, 0]);
     body.extend((tracks.len() as u32).to_le_bytes());
@@ -40,7 +40,7 @@ fn layout(rows: &[u8]) -> Vec<u8> {
 }
 /// A session with everything that knows the order of its tracks. Hall and Room
 /// are folders here if the list says so.
-fn tables(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
+pub(super) fn tables(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut blocks = tables_with(mixer::names::with(&ORDER));
     let count = ORDER.len();
     let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("Two", &[1, 4])];
@@ -53,10 +53,21 @@ fn tables(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let markers = blocks.iter_mut().find(|b| b[7..9] == [0x30, 0x20]).unwrap();
     let mut rows = Vec::new();
     for (n, span) in (1..).zip(check::blocks(markers, (9, markers.len()))) {
-        let row = [&markers[span.1.0..span.1.1], &each(0x2506, count, 9 * n)].concat();
+        let own = &markers[span.1.0..span.1.1];
+        let number = (count as u32).to_le_bytes();
+        let row = [own, &number, &each(0x2506, count, 9 * n)].concat();
         rows.push(block(0x2077, 14, &row));
     }
     *markers = super::list(0x2030, &rows);
+    blocks
+}
+/// The same, but every track is all of a group, so none of them can go.
+fn held(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut blocks = tables(folders);
+    let groups = (0..6).map(|n| group("Alone", &[n])).collect::<Vec<_>>();
+    let half = [&6u32.to_le_bytes()[..], &groups.concat()].concat();
+    let own = blocks.iter_mut().find(|b| b[7..9] == [0x2b, 0x20]);
+    *own.unwrap() = block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat());
     blocks
 }
 /// Gives the tracks these numbers in all three lists.
@@ -71,7 +82,7 @@ fn numbered(blocks: &mut [Vec<u8>], numbers: [u8; 6]) {
     }
 }
 /// The document with an index made for it from nothing.
-fn indexed(raw: &[u8]) -> Vec<u8> {
+pub(super) fn indexed(raw: &[u8]) -> Vec<u8> {
     let plain = super::super::container::unmask(raw);
     let all = check::blocks(&plain, (20, plain.len()));
     let own = all[3..all.len() - 1].iter();
@@ -84,7 +95,7 @@ fn song(blocks: &[Vec<u8>]) -> (Song, Vec<u8>) {
 }
 /// The session with these tracks in this order. The inserts of the master stay
 /// behind it.
-fn put(session: &mut Session, names: &[&str]) {
+pub(super) fn put(session: &mut Session, names: &[&str]) {
     let place = |t: &Track| {
         let name = t.name.trim_end_matches(" inserts");
         names.iter().position(|n| *n == name)
@@ -93,7 +104,7 @@ fn put(session: &mut Session, names: &[&str]) {
         .tracks
         .sort_by_key(|t| place(t).unwrap_or(usize::MAX));
 }
-fn names(session: &Session) -> Vec<&str> {
+pub(super) fn names(session: &Session) -> Vec<&str> {
     let names = session.tracks.iter().map(|t| t.name.as_str());
     names.filter(|n| !n.ends_with(" inserts")).collect()
 }
@@ -308,7 +319,7 @@ fn tracks_with_one_identifier_stay() {
 }
 
 /// Two instruments, and this many rows of inputs for them.
-fn instruments(count: u8) -> Vec<Vec<u8>> {
+pub(super) fn instruments(count: u8) -> Vec<Vec<u8>> {
     let order = [("Keys", 1), ("Mono", 2), ("Bass", 3), ("Wide", 4)];
     let midi = |name| playlist(0x1057, 0x1056, name, &[At(0, MUSICAL | ORIGIN, PLAIN)]);
     let mut blocks = tables_with(mixer::names::with(&order));
@@ -380,7 +391,7 @@ fn a_track_that_cannot_be_removed_keeps_its_place() {
     let first = ["Wide", "Hall", "Mono", "Room", "Keys", "Master Fader"];
     // Hall holds Mono, and Room holds Keys.
     for folders in [vec![], vec![folder(1, &[2]), folder(4, &[5])]] {
-        let (song, raw) = song(&tables(&folders));
+        let (song, raw) = song(&held(&folders));
         let first = match folders.is_empty() {
             true => first,
             false => ["Room", "Keys", "Wide", "Hall", "Mono", "Master Fader"],
@@ -395,7 +406,7 @@ fn a_track_that_cannot_be_removed_keeps_its_place() {
             assert!(left.len() > 6 && left[6..].iter().all(named));
         }
     }
-    let (song, raw) = song(&tables(&[]));
+    let (song, raw) = song(&held(&[]));
     // Others can still go anywhere, and it stays behind the one it followed.
     let left = over(&song, &raw, &first, |now| {
         now.tracks.retain(|t| t.name != "Mono");
@@ -408,7 +419,7 @@ fn a_track_that_cannot_be_removed_keeps_its_place() {
 #[test]
 fn a_kept_track_holds_up_no_folder() {
     // Room holds Keys and Master, and Keys is removed while Room moves.
-    let (song, raw) = song(&tables(&[folder(4, &[5, 6])]));
+    let (song, raw) = song(&held(&[folder(4, &[5, 6])]));
     let left = over(&song, &raw, &ALL, |now| {
         now.tracks.retain(|t| t.name != "Keys");
         put(now, &["Room", "Master Fader", "Hall", "Mono", "Wide"]);
@@ -420,7 +431,7 @@ fn a_kept_track_holds_up_no_folder() {
 #[test]
 fn a_kept_track_holds_up_no_other() {
     // Room follows Wide, which goes ahead of Mono inside of Hall.
-    let (song, raw) = song(&tables(&[folder(1, &[2, 3])]));
+    let (song, raw) = song(&held(&[folder(1, &[2, 3])]));
     let left = over(&song, &raw, &ALL, |now| {
         now.tracks.retain(|t| t.name != "Room");
         put(now, &["Hall", "Wide", "Mono", "Keys", "Master Fader"]);
@@ -429,7 +440,7 @@ fn a_kept_track_holds_up_no_other() {
     assert_eq!(left[..6], new);
     assert_eq!(left[6..], ["Room: removed track"]);
     // Room holds Keys, which is removed, and Master, which goes to the end.
-    let blocks = tables(&[folder(4, &[5, 6])]);
+    let blocks = held(&[folder(4, &[5, 6])]);
     let (song, raw) = self::song(&blocks);
     let first = ["Hall", "Room", "Keys", "Master Fader", "Mono", "Wide"];
     let left = over(&song, &raw, &first, |now| {
@@ -456,7 +467,7 @@ fn an_order_that_cannot_be_saved_leaves_the_one_before() {
 #[test]
 fn a_kept_track_stays_among_its_own() {
     // Hall and Mono are removed, and Wide takes their folder to the front.
-    let (song, raw) = song(&tables(&[folder(1, &[2, 3])]));
+    let (song, raw) = song(&held(&[folder(1, &[2, 3])]));
     let first = ["Room", "Hall", "Mono", "Wide", "Keys", "Master Fader"];
     let left = over(&song, &raw, &first, |now| {
         now.tracks
@@ -491,7 +502,7 @@ fn a_kept_track_can_be_what_stops_an_order() {
 #[test]
 fn an_order_that_goes_back_to_the_first_is_named() {
     // The only marker does not have all tracks, so no order can be saved with it.
-    let mut blocks = tables(&[]);
+    let mut blocks = held(&[]);
     let own = blocks.iter_mut().find(|b| b[7..9] == [0x30, 0x20]);
     fewer_in_a_marker(own.unwrap());
     let (song, raw) = song(&blocks);
