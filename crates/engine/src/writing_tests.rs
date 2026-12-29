@@ -14,6 +14,17 @@ fn track(gain: f32, points: &[(u64, f32)]) -> Track {
     track.gain_points = points.iter().map(|p| point(p.0, p.1)).collect();
     track
 }
+fn moves(levels: &[(u64, f32)]) -> Ride {
+    let mut ride = Ride::default();
+    levels.iter().for_each(|l| ride.note(l.0, l.1));
+    ride
+}
+impl Track {
+    fn write_volume(&mut self, ride: &[(u64, f32)], back: u64) -> Result<()> {
+        (self.gain, self.gain_points) = write(&self.volume(), &moves(ride), back)?;
+        Ok(())
+    }
+}
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-4 + b.abs() * 0.0061
 }
@@ -42,6 +53,39 @@ fn a_ride_changes_nothing_outside_and_returns_to_the_curve() -> Result<()> {
         let picked = usize::from(old.level_at(2_000) != 0.3);
         assert_eq!(new.gain_points.len(), 6 + picked);
         assert_eq!(new.gain, gain);
+    }
+    Ok(())
+}
+#[test]
+fn the_way_back_keeps_what_the_automation_does() -> Result<()> {
+    let steps = [
+        (0, 0.5),
+        (2_000, 0.9),
+        (2_050, 0.2),
+        (2_500, 0.6),
+        (4_000, 1.),
+    ];
+    for step in [false, true] {
+        let mut old = track(1., &steps);
+        let points = old.gain_points.iter().map(|p| GainPoint { step, ..*p });
+        old.gain_points = points.collect();
+        // Put where it is already, it changes nothing at all.
+        let mut new = old.clone();
+        let level = old.level_at(1_500);
+        new.write_volume(&[(1_500, level)], 1_000)?;
+        for frame in 1_500..4_500 {
+            let (is, was) = (new.level_at(frame), old.level_at(frame));
+            assert!((is - was).abs() < 1e-5, "{step} {frame}: {is} {was}");
+        }
+        // Elsewhere, only the difference fades.
+        let mut new = old.clone();
+        new.write_volume(&[(1_500, level + 0.4)], 1_000)?;
+        for frame in 1_500..4_500 {
+            let left = 1. - (frame.min(2_500) - 1_500) as f32 / 1_000.;
+            let want = old.level_at(frame) + 0.4 * left;
+            let is = new.level_at(frame);
+            assert!((is - want).abs() < 1e-3, "{step} {frame}: {is} {want}");
+        }
     }
     Ok(())
 }
@@ -90,10 +134,8 @@ fn held_steps_stay_steps() -> Result<()> {
 fn what_makes_no_sense_is_refused() {
     let old = track(1., &[]);
     for ride in [
-        vec![(5, 1.), (5, 1.)],
-        vec![(5, 1.), (4, 1.)],
         vec![(5, -1.)],
-        vec![(5, 4.5)],
+        vec![(5, f32::INFINITY)],
         vec![(5, f32::NAN)],
         vec![(u64::MAX, 1.)],
     ] {
@@ -113,7 +155,7 @@ fn thinning_keeps_every_move_close() {
         (n * 800, level)
     });
     let ride = ride.collect::<Vec<_>>();
-    let thin = thin(&ride);
+    let thin = moves(&ride).lines();
     assert!(thin.len() < ride.len() && thin.last() == ride.last());
     let points = thin.iter().map(|p| point(p.0, p.1)).collect::<Vec<_>>();
     for (frame, level) in &ride {
@@ -123,7 +165,33 @@ fn thinning_keeps_every_move_close() {
         );
     }
     let still = [(0, 0.7), (10, 0.7), (20, 0.7), (30, 0.)];
-    assert_eq!(super::thin(&still), [(0, 0.7), (20, 0.7), (30, 0.)]);
+    assert_eq!(moves(&still).lines(), [(0, 0.7), (20, 0.7), (30, 0.)]);
+}
+#[test]
+fn the_last_level_of_a_frame_counts() {
+    // It was set several times, also at a corner and at the very start.
+    let ride = [
+        (0, 0.9),
+        (0, 0.5),
+        (10, 0.5),
+        (20, 0.1),
+        (20, 0.5),
+        (30, 0.7),
+    ];
+    let mut all = moves(&ride);
+    let plain = moves(&[(0, 0.5), (10, 0.5), (20, 0.5), (30, 0.7)]);
+    assert_eq!(all.lines(), plain.lines());
+    assert_eq!(all.lines(), [(0, 0.5), (20, 0.5), (30, 0.7)]);
+    // Only the level that replaced another one makes a corner.
+    let bent = [(0, 0.5), (10, 0.5), (20, 0.5), (20, 0.9), (30, 0.5)];
+    let corners = [(0, 0.5), (10, 0.5), (20, 0.9), (30, 0.5)];
+    assert_eq!(moves(&bent).lines(), corners);
+    // The past stays as it is.
+    all.note(25, 0.6);
+    assert_eq!(all.lines().last(), Some(&(30, 0.6)));
+    all.restart();
+    all.note(40, 0.6);
+    assert_eq!(all.lines(), [(30, 0.6), (40, 0.6)]);
 }
 
 fn session(tracks: Vec<Track>) -> Session {
@@ -223,6 +291,97 @@ fn a_vca_master_with_automation_off_holds_its_members() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_fader_and_its_points_can_be_louder_than_either() -> Result<()> {
+    let mut vox = track(2., &[(0, 3.)]);
+    vox.routing.sends = vec![Send {
+        bus: "Verb".into(),
+        gain: 4.,
+        gain_points: vec![point(0, 4.)].into(),
+        ..Default::default()
+    }];
+    let mut doc = session(vec![vox, Track::auxiliary("Verb".into())]);
+    // A ride that starts there keeps all of it.
+    let mut ridden = doc.tracks[0].clone();
+    ridden.write_volume(&[(1_000, 6.), (2_000, 15.)], 100)?;
+    for (frame, level) in [(0, 6.), (1_000, 6.), (2_000, 15.), (2_100, 6.)] {
+        assert!(close(ridden.level_at(frame), level), "{frame}");
+    }
+    assert!(ridden.gain_points.iter().all(|p| p.gain <= MAX_GAIN));
+    doc.set_automation(0, AutomationMode::Off, 0)?;
+    doc.check_strips()?;
+    let heard = doc.heard()?;
+    let now = &heard.tracks[0];
+    assert_eq!((now.gain, now.routing.sends[0].gain), (6., 16.));
+    Ok(())
+}
+#[test]
+fn a_loud_plain_fader_can_be_written() -> Result<()> {
+    let mut new = track(12., &[]);
+    new.write_volume(&[(100, 0.5), (200, 9.)], 1)?;
+    for (frame, level) in [(0, 12.), (100, 0.5), (200, 9.), (300, 12.)] {
+        assert!(close(new.level_at(frame), level), "{frame}");
+    }
+    assert!(new.gain_points.iter().all(|p| p.gain <= MAX_GAIN));
+    Ok(())
+}
+#[test]
+fn a_mode_and_its_resting_controls_belong_together() -> Result<()> {
+    let mut doc = session(vec![track(0.5, &[(0, 0.5)])]);
+    doc.set_automation(0, AutomationMode::Off, 0)?;
+    let mut plain = doc.tracks[0].clone();
+    plain.rest();
+    let left = &plain.props.automation;
+    assert_eq!((left.mode, left.still), (AutomationMode::Read, None));
+    doc.check_strips()?;
+    doc.tracks[0].props.automation.still = None;
+    assert!(doc.check_strips().is_err());
+    Ok(())
+}
+/// A VCA master over one member, each with these levels.
+fn led(master: f32, member: f32) -> Session {
+    let mut vca = track(master, &[]);
+    vca.name = "VCA".into();
+    vca.props.vca = Some(Vca { group: Some(1) });
+    let mut vox = track(member, &[]);
+    vox.props.groups.insert(1);
+    let mut doc = session(vec![vca, vox]);
+    doc.grouping.groups.push(crate::Group::new(1, "Band"));
+    doc
+}
+#[test]
+fn coalescing_sounds_the_same_with_automation_off() -> Result<()> {
+    for off in [vec![0], vec![1], vec![0, 1]] {
+        let mut doc = led(0.5, 0.8);
+        for &i in &off {
+            doc.tracks[i].set_mode(AutomationMode::Off, 0);
+        }
+        doc.coalesce_vca(0)?;
+        doc.check_strips()?;
+        assert!((doc.fader(1) - 0.4).abs() < 1e-6, "{off:?}");
+        assert!((doc.heard()?.tracks[1].gain - 0.4).abs() < 1e-6);
+        assert_eq!((doc.fader(0), doc.tracks[0].gain), (1., 1.));
+        // The automation comes back at the same level.
+        for i in off {
+            doc.tracks[i].set_mode(AutomationMode::Read, 0);
+        }
+        assert!((doc.fader(1) - 0.4).abs() < 1e-6);
+    }
+    Ok(())
+}
+#[test]
+fn a_track_that_is_off_takes_no_moves_over() -> Result<()> {
+    let mut doc = led(1., 0.8);
+    doc.tracks[0].gain_points = vec![point(0, 0.5), point(1_000, 1.)].into();
+    doc.tracks[1].set_mode(AutomationMode::Off, 0);
+    let kept = doc.clone();
+    let told = doc.coalesce_vca(0).unwrap_err().to_string();
+    assert!(told.contains("Vox") && told.contains("VCA"), "{told}");
+    assert_eq!(doc, kept);
+    doc.tracks[1].set_mode(AutomationMode::Read, 0);
+    doc.coalesce_vca(0)
+}
+
 /// A constant signal of one, so that the output is the level.
 fn steady(tracks: usize) -> (tempfile::TempDir, std::path::PathBuf, Session) {
     let dir = tempfile::tempdir().unwrap();
@@ -240,61 +399,106 @@ fn steady(tracks: usize) -> (tempfile::TempDir, std::path::PathBuf, Session) {
     let doc = session(vec![one.tracks[0].clone(); tracks]);
     (dir, path, doc)
 }
+/// The levels and curves that `doc` now has, as the window hands them on.
+fn hand_on(player: &mut crate::Player, doc: &Session) -> Result<()> {
+    let heard = doc.heard()?;
+    for (i, track) in heard.tracks.iter().enumerate() {
+        assert!(player.mixer().set(i, track));
+    }
+    let curves = heard.tracks.iter().map(|t| t.gain_points.clone());
+    assert!(player.ready());
+    player.look();
+    player.accept();
+    assert!(
+        player
+            .turn_over(crate::Curves::new(curves.collect()))
+            .is_none()
+    );
+    Ok(())
+}
 #[test]
-fn a_held_fader_takes_over_from_the_curve_without_a_jump() -> Result<()> {
-    let (_dir, path, mut doc) = steady(1);
-    for (gain, balance) in [(1., 0.), (0.5, 0.), (1., 0.5)] {
+fn a_fader_changes_over_from_one_curve_to_another_without_a_jump() -> Result<()> {
+    let (_dir, path, mut doc) = steady(2);
+    doc.tracks[1].mute = true;
+    for (gain, balance, late, bare) in [
+        (1., 0., 0, false),
+        (0.5, 0., 0, false),
+        (1., 0.5, 0, false),
+        (0.5, 0., 1, false),
+        (0.5, 0., 1, true),
+        (0.5, 0., 0, true),
+    ] {
         doc.tracks[0].gain = gain;
         doc.tracks[0].balance = balance;
         doc.tracks[0].gain_points = vec![point(0, 0.2), point(48_000, 0.2)].into();
+        // Bypassed, it only delays.
+        let mut limiter = crate::plugins::Insert::new("limiter");
+        limiter.bypass = true;
+        doc.tracks[0].inserts = vec![limiter; late];
+        let written = doc.tracks[0].clone();
+        if bare {
+            // The first curve comes while it plays.
+            doc.tracks[0].stand(0.2 * gain);
+        }
         let mut player = doc.metered(&path, &mut MediaPool::default())?;
-        player.enable_monitoring();
-        let mixer = player.mixer();
+        assert_eq!(player.latency() > 0, late > 0);
+        player.lead();
         player.play();
         let mut last = None;
-        let mut block = |player: &mut crate::Player, want: f32, n: usize| {
+        let mut spent = 0;
+        let mut block = |player: &mut crate::Player, want: Option<f32>, n: usize| {
             let mut out = vec![[0.; 2]; n];
             player.render(&mut out);
-            for x in &out {
+            spent += usize::from(player.spent().is_some());
+            let before = last;
+            for x in out.iter().skip(if last.is_none() { 1_000 } else { 0 }) {
                 let step = (x[1] - last.unwrap_or(x[1])).abs();
                 assert!(step < 0.01, "jumps by {step}");
+                // It does not even dip where both sides are at one level.
+                let flat = before.zip(want).is_some_and(|(a, b)| (a - b).abs() < 1e-4);
+                assert!(!flat || (x[1] - before.unwrap_or(x[1])).abs() < 1e-3);
                 last = Some(x[1]);
             }
-            let end = out[n - 1];
-            assert!((end[1] - want).abs() < 1e-6, "{} instead of {want}", end[1]);
-            assert!((end[0] - want * (1. - balance)).abs() < 1e-6);
+            if let Some(want) = want {
+                let end = out[n - 1];
+                assert!((end[1] - want).abs() < 1e-4, "{} not {want}", end[1]);
+                assert!((end[0] - want * (1. - balance)).abs() < 1e-4);
+            }
         };
         let start = 0.2 * gain;
-        mixer.hold(0, start, false);
-        block(&mut player, start, 512);
-        // Taking hold of it changes nothing.
-        mixer.hold(0, start, true);
-        block(&mut player, start, 512);
-        mixer.hold(0, 0.9, true);
-        block(&mut player, 0.9, 512);
-        block(&mut player, 0.9, 512);
-        mixer.hold(0, 0.9, false);
-        block(&mut player, start, 512);
+        block(&mut player, Some(start), 4_096);
+        // Held: the fader stands at its level, which moves by itself.
+        doc.tracks[0].stand(start);
+        hand_on(&mut player, &doc)?;
+        block(&mut player, Some(start), 2_048);
+        doc.tracks[0].gain = 0.9;
+        player.mixer().set(0, &doc.tracks[0]);
+        player.look();
+        player.accept();
+        block(&mut player, Some(0.9), 2_048);
+        // A curve where there was none, with audio on its way.
+        doc.tracks[0] = written;
+        hand_on(&mut player, &doc)?;
+        block(&mut player, Some(start), 2_048);
         // A mute is still a mute.
         doc.tracks[0].mute = true;
-        mixer.hold(0, 0.9, true);
-        mixer.set(0, &doc.tracks[0]);
+        doc.tracks[0].stand(0.9);
+        hand_on(&mut player, &doc)?;
+        block(&mut player, Some(0.), 2_048);
         doc.tracks[0].mute = false;
-        let mut out = vec![[0.; 2]; 1_024];
-        player.render(&mut out);
-        assert_eq!(out[1_023], [0.; 2]);
+        assert_eq!(spent, 3);
     }
     Ok(())
 }
 #[test]
-fn a_held_fader_reaches_the_sends_behind_it() -> Result<()> {
+fn new_curves_reach_the_sends_and_loops() -> Result<()> {
     let (_dir, path, mut doc) = steady(1);
     let mut bus = Track::auxiliary("Verb".into());
     bus.gain = 1.;
     doc.tracks.push(bus);
-    doc.tracks[0].gain_points = vec![point(0, 0.2)].into();
     doc.tracks[0].routing.output = Some("Verb".into());
-    for pre_fader in [false, true] {
+    for (pre_fader, frames) in [(false, 1), (true, 1), (false, 100), (true, 700)] {
+        doc.tracks[0].gain_points = vec![point(0, 0.2)].into();
         doc.tracks[0].routing.sends = vec![Send {
             bus: "Verb".into(),
             gain: 1.,
@@ -302,12 +506,22 @@ fn a_held_fader_reaches_the_sends_behind_it() -> Result<()> {
             ..Default::default()
         }];
         let mut player = doc.metered(&path, &mut MediaPool::default())?;
-        player.mixer().hold(0, 0.6, true);
+        player.set_loop(Some(100..100 + frames))?;
+        player.lead();
         player.play();
-        let mut out = vec![[0.; 2]; 256];
+        let mut out = vec![[0.; 2]; 512];
+        player.render(&mut out);
+        doc.tracks[0].gain_points = vec![point(0, 0.6)].into();
+        hand_on(&mut player, &doc)?;
         player.render(&mut out);
         let want = if pre_fader { 1.6 } else { 1.2 };
-        assert!((out[255][0] - want).abs() < 1e-5, "{}", out[255][0]);
+        assert!((out[511][0] - want).abs() < 1e-5, "{}", out[511][0]);
+        // Every turn counts, however they are rendered.
+        let gone = (player.turns() * frames) + player.position() - 100;
+        assert_eq!(gone, 1_024, "{frames}");
+        player.render(&mut out);
+        let gone = (player.turns() * frames) + player.position() - 100;
+        assert_eq!(gone, 1_536, "{frames}");
     }
     Ok(())
 }
@@ -398,5 +612,58 @@ fn copies_and_mono_halves_of_a_track_that_is_off_sound_like_it() -> Result<()> {
         assert_eq!(doc.fader(i), 0.3);
     }
     doc.check_strips()?;
+    Ok(())
+}
+#[test]
+fn copies_keep_the_level_without_their_group() -> Result<()> {
+    for automation in [false, true] {
+        let mut doc = led(0.5, 0.8);
+        doc.tracks[1].set_mode(AutomationMode::Off, 0);
+        let what = crate::Duplicate {
+            automation,
+            groups: false,
+            ..Default::default()
+        };
+        let made = doc.duplicate_tracks(&BTreeSet::from([1]), &what)?;
+        doc.check_strips()?;
+        let &copy = made.first().ok_or("no copy")?;
+        assert!((doc.fader(copy) - 0.4).abs() < 1e-6);
+        assert!((doc.heard()?.tracks[copy].gain - 0.4).abs() < 1e-6);
+        assert_eq!(doc.tracks[copy].is_automation_off(), automation);
+    }
+    Ok(())
+}
+#[test]
+fn a_committed_track_keeps_the_level_of_its_master() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    let mut vca = track(0.5, &[]);
+    vca.name = "VCA".into();
+    vca.props.vca = Some(Vca { group: Some(1) });
+    doc.tracks[0].props.groups.insert(1);
+    doc.tracks.push(vca);
+    doc.grouping.groups.push(crate::Group::new(1, "Band"));
+    doc.tracks[0].set_mode(AutomationMode::Off, 0);
+    let options = crate::Commit {
+        tracks: BTreeSet::from([0]),
+        up_to: None,
+        range: None,
+        consolidate: false,
+        volume: false,
+        pan: false,
+        sends: true,
+        groups: false,
+        after_last: false,
+        source: Default::default(),
+    };
+    let made = doc.commit_tracks(
+        &path,
+        &mut MediaPool::default(),
+        &options,
+        &Default::default(),
+        &Default::default(),
+    )?;
+    let &new = made.tracks.first().ok_or("nothing made")?;
+    assert!((doc.fader(new) - 0.5).abs() < 1e-6, "{}", doc.fader(new));
+    assert!((doc.heard()?.tracks[new].gain - 0.5).abs() < 1e-6);
     Ok(())
 }
