@@ -84,8 +84,6 @@ struct Edge {
     key: Option<usize>,
     /// That of a bus.
     bus: bool,
-    /// The bus sends on what it hears there.
-    passed: bool,
     pad: Pad,
     /// The same for what a player plays into a key.
     played: Pad,
@@ -103,7 +101,6 @@ impl Edge {
             pre: false,
             key: None,
             bus: false,
-            passed: false,
             pad: Pad::new(0),
             played: Pad::new(0),
             place: None,
@@ -153,6 +150,8 @@ pub(super) struct Graph {
     order: Vec<usize>,
     racks: Vec<Rack>,
     keys: Vec<[Frame; TILE]>,
+    /// What live strips let a listener have of each key.
+    own: Vec<[Frame; TILE]>,
     pub buffers: Vec<[Frame; TILE]>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
@@ -502,7 +501,9 @@ impl Graph {
             frames += (lanes.count() * 2 * late[i]) as f64;
             for edge in &node.edges {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
-                frames += (arrive[edge.target] + extra - late[i]) as f64;
+                // A key has a second line, for what is played into it.
+                let lines = 1 + usize::from(edge.key.is_some());
+                frames += (lines * (arrive[edge.target] + extra - late[i])) as f64;
             }
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
@@ -547,6 +548,7 @@ impl Graph {
                 order,
                 racks,
                 keys: vec![[[0.; 2]; TILE]; key_count],
+                own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
                 reach: vec![0.; tracks.len()],
             }),
@@ -657,6 +659,7 @@ impl Graph {
             order,
             racks,
             keys: detectors,
+            own: heard,
             buffers,
             metered,
             late,
@@ -682,7 +685,11 @@ impl Graph {
             }
         }
         for &i in order.iter() {
-            racks[i].run(&mut buffers[i][..out.len()], detectors, timeline.start);
+            let own = match &link {
+                Link::Give(..) => &heard[..],
+                _ => &[],
+            };
+            racks[i].run(&mut buffers[i][..out.len()], detectors, own, timeline.start);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
             if *metered {
@@ -750,14 +757,6 @@ impl Graph {
                 }
                 continue;
             }
-            if let Link::Give(_, _, _, Some(_)) = &link {
-                // A listener that passes the key on has it in what the player
-                // notes for the bus, so the live one goes without.
-                for edge in &mut node.edges {
-                    let racks = &racks[edge.target];
-                    edge.passed = edge.bus && edge.key.is_some_and(|k| racks.hears(k));
-                }
-            }
             let mut curve = Curve::new(&curves[i], timeline.start);
             let period = (timeline.end - timeline.start) as usize;
             let held = (period == 1).then(|| curve.sample());
@@ -819,17 +818,17 @@ impl Graph {
                         }
                     }
                     let mut signal = edge.pad.step(signal);
-                    if let Link::Give(_, from, _, Some(played)) = &link
-                        && edge.key.is_some()
-                        && let Some(x) = played.read(i, from + n, 1).first()
-                    {
-                        // Whether it belongs here shows once it arrives.
-                        let x = edge.played.step(*x);
-                        if !edge.passed {
-                            signal = [signal[0] + x[0], signal[1] + x[1]];
-                        }
-                    }
                     if let Some(key) = edge.key {
+                        if let Link::Give(_, from, _, played) = &link {
+                            let x = played.and_then(|p| p.read(i, from + n, 1).first());
+                            // It goes on moving while nothing plays.
+                            let x = edge.played.step(x.copied().unwrap_or_default());
+                            let both = [signal[0] + x[0], signal[1] + x[1]];
+                            // What a bus lets one listen to of a played key is in
+                            // what the player notes for that bus.
+                            heard[key][n] = if edge.bus { signal } else { both };
+                            signal = both;
+                        }
                         detectors[key][n] = signal;
                         continue;
                     }
