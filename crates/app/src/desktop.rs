@@ -1109,12 +1109,11 @@ impl Studio {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
                 let mut next = before.clone();
-                let tracks = board::reach(&next, span.tracks());
                 let clear = matches!(a, Action::ClearRange);
                 let close = self.mode == tools::Mode::Shuffle;
                 let changed = edits::permit(self.allowed(), &mut next, |doc| match clear {
-                    true => doc.clear_range(&tracks, span.range(), close),
-                    false => doc.separate_range(&tracks, span.range()),
+                    true => clipboard::clear(doc, &span, close),
+                    false => clipboard::separate(doc, &span),
                 })?;
                 if !changed {
                     self.status = "Nothing to edit in the selection".into();
@@ -1132,9 +1131,8 @@ impl Studio {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
                 let range = span.range();
-                let tracks = board::reach(doc, span.tracks());
-                let upper = tracks.first().copied();
-                let audio = clipboard::Audio::range(doc, tracks, range.clone())?;
+                let audio = clipboard::Audio::range(doc, &span)?;
+                let upper = Some(audio.upper(doc, &span));
                 if cut {
                     self.run(Action::ClearRange)?;
                     self.span = None;
@@ -1185,11 +1183,10 @@ impl Studio {
                     Action::Duplicate => None,
                     _ => self.clipboard.as_ref(),
                 };
-                // A selected range is where the audio goes.
-                // Instruments and auxiliaries above it hold no audio.
+                // A selected range is where it goes. Tracks above that hold
+                // nothing of the kind do not count.
                 let upper = |span: &tools::Span| {
-                    let audio = board::reach(&before, span.tracks());
-                    audio.first().map_or(*span.tracks().start(), |i| *i)
+                    held.map_or(*span.tracks().start(), |h| h.upper(&before, span))
                 };
                 let goal = match &self.span {
                     Some(span) => Some((upper(span), span.range().start)),
