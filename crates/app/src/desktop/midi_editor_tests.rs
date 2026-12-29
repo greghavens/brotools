@@ -297,6 +297,19 @@ fn the_pencil_draws_controllers_and_the_trimmer_scales_them() {
     assert_eq!(rig.steps(), 2);
 }
 #[test]
+fn a_drawn_pattern_turns_on_the_grid() {
+    let mut rig = Rig::new(&[note(60, 0, 3840)]);
+    let wheel = Controller::Number(1);
+    rig.ed.lanes = vec![Lane::new(What::Values(0, wheel, 0))];
+    rig.ed.kit = Kit::Pencil;
+    rig.ed.shape = Shape::Square;
+    rig.ed.grid = Value::new(4);
+    let from = pos2(rig.x(480), rig.value(0.));
+    rig.drag(from, pos2(rig.x(1680), rig.value(1.)));
+    let drawn = rig.values(wheel);
+    assert_eq!(drawn, [(480, 0), (960, 127), (1440, 0)]);
+}
+#[test]
 fn an_impossible_edit_says_so_and_changes_nothing() {
     // One pitch cannot hold a note inside another.
     let mut rig = Rig::new(&[note(60, 0, 1920), note(62, 480, 240)]);
