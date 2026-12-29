@@ -67,16 +67,14 @@ impl Studio {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: brotools_engine::Depth::Int24,
+            song: None,
             version: 1,
             locations: vec![],
             minimum_frames: None,
             sample_rate: 48000,
             tracks: vec![],
         });
-        let current = next
-            .tracks
-            .iter()
-            .find_map(|t| t.midi.as_ref().map(|m| m.ppq));
+        let current = next.ppq();
         let first = next.tracks.len();
         if let Some(input) = path {
             if current.is_some() {
