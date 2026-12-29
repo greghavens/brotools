@@ -7,8 +7,8 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread::JoinHandle,
@@ -78,12 +78,18 @@ impl Gate {
     }
 }
 
+/// An input in a list: what it is called, and the system's name and identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub port: (String, String),
+}
 /// The ports of a computer, or of a test.
 pub trait Source: Send + Sync + 'static {
     /// All inputs, by names that stay the same.
-    fn names(&self) -> Result<Vec<String>, String>;
-    /// The names that will be opened.
-    fn expect(&self, names: &[String]);
+    fn names(&self) -> Result<Vec<Found>, String>;
+    /// The names that will be opened, and the list they were chosen from.
+    fn expect(&self, names: &[String], seen: &[Found]);
     fn open(&self, name: &str, gate: Gate) -> Result<Box<dyn Line>, String>;
 }
 /// An open port. It closes when dropped.
@@ -239,16 +245,66 @@ pub enum Status {
     /// Why it cannot be played. It is tried again all the time.
     Lost(String),
 }
+/// What a keyboard's thread shall do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wish {
+    /// Wait for what the others say.
+    Held,
+    /// Play. The number changes each time it is switched on.
+    On(u64),
+    Off,
+    /// It has ended and cannot be called back.
+    Ended,
+}
 struct Shared {
     status: Mutex<Status>,
-    stop: AtomicBool,
+    wish: Mutex<Wish>,
+    turns: AtomicU64,
 }
 impl Shared {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(Status::Opening),
+            wish: Mutex::new(Wish::Held),
+            turns: AtomicU64::new(0),
+        }
+    }
+    fn wish(&self) -> MutexGuard<'_, Wish> {
+        self.wish.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Keeps a thread that was about to end. Not if it has.
+    fn hold(&self) -> bool {
+        let mut wish = self.wish();
+        if *wish != Wish::Ended {
+            *wish = Wish::Held;
+        }
+        *wish == Wish::Held
+    }
+    fn begin(&self) {
+        self.set(Status::Opening);
+        let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+        *self.wish() = Wish::On(turn);
+    }
+    fn off(&self) {
+        let mut wish = self.wish();
+        if *wish != Wish::Ended {
+            *wish = Wish::Off;
+        }
+    }
+    /// What to do next. A thread that `can_end` when switched off cannot be
+    /// called back after that.
+    fn next(&self, can_end: bool) -> Wish {
+        let mut wish = self.wish();
+        if *wish == Wish::Off && can_end {
+            *wish = Wish::Ended;
+        }
+        *wish
+    }
     fn set(&self, status: Status) {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
     }
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+    fn plays(&self, turn: u64) -> bool {
+        *self.wish() == Wish::On(turn)
     }
 }
 
@@ -306,15 +362,24 @@ const HANGS: &str = "the MIDI system does not answer";
 fn run(source: &dyn Source, shared: &Shared, mut out: Out) {
     let name = out.port.clone();
     let mut checker: Option<JoinHandle<()>> = None;
-    let rest = || {
-        let again = Instant::now() + RETRY;
-        while !shared.stopped() && Instant::now() < again {
-            std::thread::sleep(SLICE);
-        }
-    };
-    while !shared.stopped() {
-        // One that hangs has to come back first, so they never pile up.
-        if checker.as_ref().is_some_and(|c| !c.is_finished()) {
+    loop {
+        // A check that hangs has to come back first, so they never pile up.
+        let hangs = checker.as_ref().is_some_and(|c| !c.is_finished());
+        let turn = match shared.next(!hangs) {
+            Wish::On(turn) => turn,
+            Wish::Ended => return,
+            Wish::Held | Wish::Off => {
+                std::thread::sleep(SLICE);
+                continue;
+            }
+        };
+        let rest = || {
+            let again = Instant::now() + RETRY;
+            while shared.plays(turn) && Instant::now() < again {
+                std::thread::sleep(SLICE);
+            }
+        };
+        if hangs {
             shared.set(Status::Lost(HANGS.into()));
             rest();
             continue;
@@ -330,7 +395,8 @@ fn run(source: &dyn Source, shared: &Shared, mut out: Out) {
                 Ok((checks, thread)) => {
                     checker = Some(thread);
                     shared.set(Status::Open);
-                    let trouble = play(line, checks, &from, &full, shared, &mut out);
+                    let trouble =
+                        play(line, checks, &from, &full, &|| shared.plays(turn), &mut out);
                     shared.set(Status::Lost(trouble));
                 }
                 Err(e) => shared.set(Status::Lost(e)),
@@ -346,12 +412,12 @@ fn play(
     mut checks: Checks,
     from: &Receiver<Raw>,
     full: &AtomicBool,
-    shared: &Shared,
+    wanted: &dyn Fn() -> bool,
     out: &mut Out,
 ) -> String {
     let mut clock = Clock::default();
     let trouble = loop {
-        if shared.stopped() {
+        if !wanted() {
             break String::new();
         }
         match from.recv_timeout(SLICE) {
@@ -394,7 +460,7 @@ struct Keyboard {
 impl Drop for Keyboard {
     /// Its thread closes the port. Nobody waits for that.
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.off();
     }
 }
 
@@ -409,6 +475,9 @@ pub struct Keyboards {
     source: Arc<dyn Source>,
     wake: Arc<dyn Fn() + Send + Sync>,
     on: Vec<Keyboard>,
+    /// Switched off, but a thread is still there. The same one goes on if its
+    /// keyboard is wanted again, so threads that hang never pile up.
+    old: Vec<Keyboard>,
     to: SyncSender<Message>,
     from: Receiver<Message>,
     spawn: fn(Work) -> std::io::Result<()>,
@@ -421,6 +490,7 @@ impl Keyboards {
             source: Arc::new(source),
             wake: Arc::new(wake),
             on: vec![],
+            old: vec![],
             to,
             from,
             spawn,
@@ -428,7 +498,7 @@ impl Keyboards {
     }
     /// Asks for the names of all inputs. The answer comes later, because a
     /// system can take its time.
-    pub fn names(&self) -> Receiver<Result<Vec<String>, String>> {
+    pub fn names(&self) -> Receiver<Result<Vec<Found>, String>> {
         let (to, from) = sync_channel(1);
         let (source, wake) = (self.source.clone(), self.wake.clone());
         // Without a thread the answer is a closed channel.
@@ -441,20 +511,23 @@ impl Keyboards {
         from
     }
     /// The keyboards to play from now on. Those already open stay open. If it
-    /// fails, nothing changes.
-    pub fn choose(&mut self, names: &[String]) -> Result<(), String> {
+    /// fails, nothing changes. New names mean the ports they were `seen` with.
+    pub fn choose(&mut self, names: &[String], seen: &[Found]) -> Result<(), String> {
         if names.len() > MOST {
             return Err(format!("At most {MOST} MIDI inputs can be used at once"));
         }
+        self.old.retain(|k| *k.shared.wish() != Wish::Ended);
         let mut new = vec![];
         for name in names {
             if self.status(name).is_some() {
                 continue;
             }
-            let shared = Arc::new(Shared {
-                status: Mutex::new(Status::Opening),
-                stop: AtomicBool::new(false),
-            });
+            let same = |k: &Keyboard| k.name == *name && k.shared.hold();
+            if let Some(at) = self.old.iter().position(same) {
+                new.push(self.old.swap_remove(at));
+                continue;
+            }
+            let shared = Arc::new(Shared::new());
             let out = Out {
                 port: name.as_str().into(),
                 to: self.to.clone(),
@@ -467,23 +540,30 @@ impl Keyboards {
             };
             let (source, theirs) = (self.source.clone(), shared.clone());
             // It begins once all the others are there too.
-            let (go, begin) = sync_channel::<()>(1);
-            let work = move || {
-                if begin.recv().is_ok() {
-                    run(&*source, &theirs, out);
-                }
-            };
-            (self.spawn)(Box::new(work)).map_err(|e| e.to_string())?;
+            let work = move || run(&*source, &theirs, out);
+            if let Err(e) = (self.spawn)(Box::new(work)) {
+                self.retire(new);
+                return Err(e.to_string());
+            }
             let name = name.clone();
-            new.push((Keyboard { name, shared }, go));
+            new.push(Keyboard { name, shared });
         }
-        self.source.expect(names);
-        self.on.retain(|k| names.contains(&k.name));
-        for (keyboard, go) in new {
-            self.on.push(keyboard);
-            let _ = go.send(());
+        self.source.expect(names, seen);
+        let on = std::mem::take(&mut self.on).into_iter();
+        let (on, off) = on.partition(|k| names.contains(&k.name));
+        self.on = on;
+        self.retire(off);
+        for keyboard in &new {
+            keyboard.shared.begin();
         }
+        self.on.extend(new);
         Ok(())
+    }
+    fn retire(&mut self, all: Vec<Keyboard>) {
+        for keyboard in &all {
+            keyboard.shared.off();
+        }
+        self.old.extend(all);
     }
     /// How a keyboard is doing, if it is switched on.
     pub fn status(&self, name: &str) -> Option<Status> {
@@ -504,10 +584,10 @@ mod tests {
 
     struct Still;
     impl Source for Still {
-        fn names(&self) -> Result<Vec<String>, String> {
+        fn names(&self) -> Result<Vec<Found>, String> {
             Ok(vec![])
         }
-        fn expect(&self, names: &[String]) {
+        fn expect(&self, names: &[String], _: &[Found]) {
             assert!(!names.contains(&"C".to_owned()));
         }
         fn open(&self, _: &str, _: Gate) -> Result<Box<dyn Line>, String> {
@@ -523,9 +603,13 @@ mod tests {
             2.. => Err(std::io::Error::other("no more threads")),
             _ => spawn(work),
         };
-        keys.choose(&["A".into()]).unwrap();
+        keys.choose(&["A".into()], &[]).unwrap();
         let all = ["B".to_owned(), "C".to_owned()];
-        assert!(keys.choose(&all).unwrap_err().contains("no more threads"));
+        assert!(
+            keys.choose(&all, &[])
+                .unwrap_err()
+                .contains("no more threads")
+        );
         assert!(keys.status("A").is_some());
         assert!(keys.status("B").is_none() && keys.status("C").is_none());
     }
