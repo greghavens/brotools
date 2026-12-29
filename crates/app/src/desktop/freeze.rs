@@ -697,13 +697,6 @@ impl Studio {
     }
     fn progress(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.freezer.job else { return };
-        if job.worker.as_ref().is_none_or(|w| w.is_finished()) {
-            if let Err(e) = self.finish_render() {
-                self.status = format!("Error · {e}");
-            }
-            ctx.request_repaint();
-            return;
-        }
         let mut stop = ctx.input(|i| i.key_pressed(Button::Escape));
         egui::Modal::new("track render progress".into()).show(ctx, |ui| {
             ui.set_width(320.);
@@ -716,8 +709,16 @@ impl Studio {
                 stop |= ui.add(egui::Button::new("Cancel").min_size(size)).clicked();
             });
         });
+        // Ahead of the result, which can come in the same frame.
         if stop {
             job.watch.cancel();
+        }
+        if job.worker.as_ref().is_none_or(|w| w.is_finished()) {
+            if let Err(e) = self.finish_render() {
+                self.status = format!("Error · {e}");
+            }
+            ctx.request_repaint();
+            return;
         }
         ctx.request_repaint_after(Duration::from_millis(50));
     }
