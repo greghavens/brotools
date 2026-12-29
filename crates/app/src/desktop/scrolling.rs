@@ -19,6 +19,8 @@ impl Mode {
         (Self::Continuous, "Continuous"),
     ];
 }
+/// A selected clip and the selected time.
+pub(super) type Chosen = (Option<(usize, usize)>, Option<Range<u64>>);
 /// What the window shows of the session, in frames.
 #[derive(Clone, Debug)]
 pub(super) struct View {
@@ -29,9 +31,7 @@ pub(super) struct View {
     /// Frames that do not fit into the window.
     pub hidden: f64,
     pub cursor: u64,
-    pub playing: bool,
-    /// The time that is selected.
-    pub chosen: Option<Range<u64>>,
+    pub chosen: Chosen,
 }
 impl View {
     fn starting(&self, at: f64) -> f32 {
@@ -43,12 +43,22 @@ impl View {
     fn centered(&self) -> f32 {
         self.starting(self.cursor as f64 - self.visible / 2.)
     }
+    /// The first frame in view, and how far off that can be, as the scroll bar
+    /// is too coarse for single frames in a long session.
+    fn start(&self) -> (f64, f64) {
+        let start = self.hidden * f64::from(self.scroll);
+        (start, self.hidden * f64::from(f32::EPSILON))
+    }
+    /// Whether the cursor is through with this page and there is another.
+    fn through(&self) -> bool {
+        let (start, slack) = self.start();
+        let reached = self.cursor as f64 >= start + self.visible - slack;
+        self.away().is_some() || reached && self.scroll < 1.
+    }
     /// Whether the playback cursor lies before or after the window.
     pub fn away(&self) -> Option<Side> {
-        let start = self.hidden * f64::from(self.scroll);
+        let (start, slack) = self.start();
         let at = self.cursor as f64;
-        // The scroll bar is too coarse for single frames in a long session.
-        let slack = self.visible / 1000.;
         if at < start - slack {
             Some(Side::Before)
         } else if at > start + self.visible + slack {
@@ -68,8 +78,11 @@ pub(super) struct Scrolling {
     pub mode: Mode,
     /// The user looks elsewhere until the cursor is asked for.
     held: bool,
+    playing: bool,
+    /// Playback has ended and the window was not drawn since.
+    ended: bool,
     /// Zoom, scroll and selection when the window was last drawn in playback.
-    last: Option<(f32, f32, Option<Range<u64>>)>,
+    last: Option<(f32, f32, Chosen)>,
 }
 impl Scrolling {
     /// Follow the cursor again.
@@ -77,24 +90,33 @@ impl Scrolling {
         self.held = false;
         self.last = None;
     }
+    /// Every frame, whichever window shows.
+    pub fn watch(&mut self, playing: bool) {
+        if playing != self.playing {
+            self.resume();
+            (self.playing, self.ended) = (playing, !playing);
+        }
+    }
     /// Where the scroll bar belongs now.
     pub fn follow(&mut self, view: &View) -> f32 {
-        if !view.playing {
-            let ended = self.last.take().is_some();
-            self.held = false;
+        if !self.playing {
+            let ended = std::mem::take(&mut self.ended);
             let show = ended && self.mode == Mode::After && view.away().is_some();
             return if show { view.centered() } else { view.scroll };
         }
         if let Some((zoom, scroll, chosen)) = &self.last {
             // Zooming moves the window too, but looks at the same place.
             let moved = *zoom == view.zoom && *scroll != view.scroll;
-            let picked = view.chosen.is_some() && *chosen != view.chosen;
+            // Dropping a selection is no new one.
+            let clip = view.chosen.0.is_some() && chosen.0 != view.chosen.0;
+            let time = view.chosen.1.is_some() && chosen.1 != view.chosen.1;
+            let picked = clip || time;
             self.held |= moved || picked;
         }
         let to = match self.mode {
             _ if self.held => view.scroll,
             Mode::Still | Mode::After => view.scroll,
-            Mode::Page if view.away().is_some() => view.starting(view.cursor as f64),
+            Mode::Page if view.through() => view.starting(view.cursor as f64),
             Mode::Page => view.scroll,
             Mode::Continuous => view.centered(),
         };
@@ -115,8 +137,7 @@ mod tests {
             visible: 1000.,
             hidden: 9000.,
             cursor,
-            playing: true,
-            chosen: None,
+            chosen: Default::default(),
         }
     }
     fn first(scroll: f32) -> f64 {
@@ -125,6 +146,7 @@ mod tests {
     fn with(mode: Mode) -> Scrolling {
         Scrolling {
             mode,
+            playing: true,
             ..Default::default()
         }
     }
@@ -134,11 +156,13 @@ mod tests {
         let mut s = with(Mode::Page);
         let mut v = view(990);
         assert_eq!(first(s.follow(&v)), 0.);
-        v.cursor = 1010;
+        // At the edge, not beyond it.
+        v.cursor = 1000;
+        assert_eq!(v.away(), None);
         v.scroll = s.follow(&v);
-        assert_eq!(first(v.scroll), 1010.);
+        assert_eq!(first(v.scroll), 1000.);
         v.cursor = 1900;
-        assert_eq!(first(s.follow(&v)), 1010.);
+        assert_eq!(first(s.follow(&v)), 1000.);
         // A loop goes back to where it starts.
         v.cursor = 300;
         v.scroll = s.follow(&v);
@@ -147,6 +171,11 @@ mod tests {
         v.cursor = 9990;
         v.scroll = s.follow(&v);
         assert_eq!((first(v.scroll), v.away()), (9000., None));
+        v.cursor = 10_000;
+        assert_eq!((first(s.follow(&v)), v.away()), (9000., None));
+        v.scroll = 0.;
+        v.cursor = 1001;
+        assert_eq!(v.away(), Some(Side::After));
     }
     #[test]
     fn the_cursor_stays_in_the_middle() {
@@ -174,13 +203,24 @@ mod tests {
             v.scroll = s.follow(&v);
             assert_ne!(v.scroll, 0.9);
             // By selecting, though not by dropping a selection.
-            v.chosen = Some(2900..3100);
+            v.chosen.1 = Some(2900..3100);
             v.cursor = 6000;
             assert_eq!((s.follow(&v), v.away()), (v.scroll, Some(Side::After)));
             // The next playback follows again.
-            v.playing = false;
+            s.watch(false);
             assert_eq!(s.follow(&v), v.scroll);
-            v.playing = true;
+            s.watch(true);
+            v.scroll = s.follow(&v);
+            assert_eq!(v.away(), None);
+            // A clip is a selection as well.
+            (v.chosen, v.cursor) = ((Some((0, 1)), None), 6100);
+            assert_eq!(s.follow(&v), v.scroll);
+            v.cursor = 9500;
+            assert_eq!(s.follow(&v), v.scroll);
+            // Dropping it changes nothing.
+            s.resume();
+            v.scroll = s.follow(&v);
+            (v.chosen, v.cursor) = (Default::default(), 3000);
             assert_ne!(s.follow(&v), v.scroll);
             // Zooming does not count.
             let mut s = with(mode);
@@ -199,12 +239,17 @@ mod tests {
             let mut s = with(mode);
             let mut v = view(5000);
             assert_eq!(s.follow(&v), 0.);
-            v.playing = false;
+            s.watch(false);
             v.scroll = s.follow(&v);
             assert_eq!(first(v.scroll), start);
             // Only once.
             v.scroll = 0.;
             assert_eq!(s.follow(&v), 0.);
+            // Played while another window showed.
+            s.watch(true);
+            s.watch(true);
+            s.watch(false);
+            assert_eq!(first(s.follow(&v)), start);
         }
     }
     #[test]
