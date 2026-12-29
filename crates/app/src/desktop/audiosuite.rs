@@ -1,6 +1,7 @@
 //! The AudioSuite windows: a plug-in with everything that decides how it is
 //! printed into new files, a preview, and the wait for a render.
 use super::*;
+use brotools_engine::Track;
 use brotools_engine::{
     audiosuite::{AudioSuite, Files, Handles, MAX_HANDLE, Pass, Progress, Target, rings, suits},
     plugins::{CATALOG, Insert, Spec, spec},
@@ -160,6 +161,41 @@ impl Suites {
         Some(play)
     }
 }
+/// Only files made just now, which nothing refers to.
+fn discard(files: &[PathBuf]) {
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+}
+/// Where this clip is among the clips after a render: itself, or else the print
+/// that has taken its place.
+fn successor(
+    old: &brotools_engine::Clip,
+    clips: &[brotools_engine::Clip],
+    files: &[PathBuf],
+) -> Option<usize> {
+    let printed = |c: &brotools_engine::Clip| files.iter().any(|f| f.ends_with(&c.media));
+    let meets = |c: &brotools_engine::Clip| {
+        c.start < old.start + old.frames && old.start < c.start + c.frames
+    };
+    let prints = clips.iter().enumerate();
+    let prints = prints.filter(|(_, c)| printed(c) && meets(c));
+    let near = prints.min_by_key(|(_, c)| c.start.abs_diff(old.start));
+    let same = clips.iter().position(|c| c == old);
+    same.or(near.map(|(n, _)| n))
+}
+/// A reversed preview holds the print and then the sound as it was. Bypass
+/// turns one of them down.
+fn turned(doc: &Session, reverse: bool, bypass: bool) -> Vec<(usize, Track)> {
+    let parts = doc.tracks.len() - 1;
+    let mut out = Vec::new();
+    for n in (0..parts).filter(|_| reverse) {
+        let mut track = doc.tracks[n].clone();
+        track.gain = if (n >= parts / 2) == bypass { 1. } else { 0. };
+        out.push((n, track));
+    }
+    out
+}
 impl Drop for Work {
     fn drop(&mut self) {
         self.progress.cancel();
@@ -207,10 +243,25 @@ impl Studio {
             clip: Some(index),
         })
     }
+    /// Render from an open window, on locked clips too once that was allowed.
+    pub(super) fn render_audiosuite(&mut self, id: u64) -> Result<()> {
+        let at = self.suites.open.iter().position(|s| s.id == id);
+        let own = self.suites.open.remove(at.ok_or("the window is closed")?);
+        let done = self.begin_audiosuite(&own, false);
+        self.suites.open.insert(at.unwrap_or(0), own);
+        done
+    }
     fn begin_audiosuite(&mut self, own: &Suite, preview: bool) -> Result<()> {
         self.commit_pending_mix();
         let target = self.audiosuite_target()?;
         let before = self.doc.clone().ok_or("open a session")?;
+        let allow = self.allowed();
+        if !preview {
+            // Here a lock can still be asked about.
+            edits::permit(allow, &mut before.clone(), |doc| {
+                AudioSuite::may_render(doc, &target)
+            })?;
+        }
         let job = own.order(before.sample_rate);
         let path = self.path.clone();
         if preview {
@@ -241,7 +292,12 @@ impl Studio {
                         let made = job.preview(&doc, &project, &mut pool, &target, &at, &told)?;
                         return Ok(Done::Preview(made, pool, folder, owner));
                     }
-                    let (made, files) = job.render(&doc, &project, &mut pool, &target, &told)?;
+                    let mut made = doc;
+                    let files = edits::permit(allow, &mut made, |doc| {
+                        let (next, files) = job.render(doc, &project, &mut pool, &target, &told)?;
+                        *doc = next;
+                        Ok(files)
+                    })?;
                     Ok(Done::Render(made, files, pool))
                 };
                 run().map_err(|e| e.to_string())
@@ -322,7 +378,11 @@ impl Studio {
         let cancelled = work.progress.cancelled();
         let (done, before, path) = work.join();
         let result = match done {
-            Err(_) if cancelled => {
+            // The thread may have finished before it saw the request.
+            done if cancelled => {
+                if let Ok(Done::Render(_, files, _)) = done {
+                    discard(&files);
+                }
                 self.status = "Rendering cancelled · nothing was changed".into();
                 return;
             }
@@ -336,12 +396,9 @@ impl Studio {
                 })
             }
             Ok(Done::Render(doc, files, pool)) => {
-                let result = self.place_render(&doc, &before, &path, pool);
+                let result = self.place_render(&doc, &before, &path, pool, &files);
                 if result.is_err() {
-                    // Only files made just now, which nothing refers to.
-                    for file in &files {
-                        let _ = std::fs::remove_file(file);
-                    }
+                    discard(&files);
                 }
                 result.map(|()| {
                     let s = if files.len() == 1 { "" } else { "s" };
@@ -360,6 +417,7 @@ impl Studio {
         old: &Session,
         path: &PathBuf,
         pool: MediaPool,
+        files: &[PathBuf],
     ) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
@@ -374,16 +432,16 @@ impl Studio {
         for (track, done) in next.tracks.iter_mut().zip(&done.tracks) {
             track.clips.clone_from(&done.clips);
         }
-        let (span, selection) = (self.span.clone(), self.selection);
+        let span = self.span.clone();
+        let selection = self.selection.and_then(|(t, c)| {
+            let clip = before.tracks.get(t)?.clips.get(c)?;
+            Some((t, successor(clip, &next.tracks[t].clips, files)?))
+        });
         self.refresh(next, self.path.clone(), pool)?;
         self.history.record(before);
         // The new clips stay selected for the next plug-in.
         self.span = span;
-        let there = |(t, c): &(usize, usize)| {
-            let doc = self.doc.as_ref()?;
-            doc.tracks.get(*t)?.clips.get(*c)
-        };
-        self.selection = selection.filter(|s| there(s).is_some());
+        self.selection = selection;
         Ok(())
     }
     /// The wait for a render.
@@ -521,7 +579,7 @@ impl Studio {
         match asked {
             Some(Ask::Render) => {
                 if let Err(e) = self.begin_audiosuite(own, false) {
-                    self.status = format!("Error · {e}");
+                    self.refused(Action::AudioSuite(own.id), e);
                 }
             }
             Some(Ask::Preview) => {
@@ -577,6 +635,9 @@ impl Studio {
         }
         let last = preview.doc.tracks.len() - 1;
         if let Some(play) = &preview.play {
+            for (n, track) in turned(&preview.doc, own.job.reverse, own.bypass) {
+                play.mixer.set(n, &track);
+            }
             let mut bus = preview.doc.tracks[last].clone();
             bus.gain *= 10f32.powf(own.volume / 20.);
             play.mixer.set(last, &bus);
