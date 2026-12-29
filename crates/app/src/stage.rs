@@ -159,21 +159,23 @@ impl Voice {
         [mix, buses]: [&mut [[f32; 2]]; 2],
         [own, bus]: [&mut [[f32; 2]]; 2],
         heard: Heard,
+        keys: Option<&brotools_engine::Feed>,
         into: bool,
     ) {
         let (of, routes, gates) = (&self.routes_of, &self.routes, &self.gates);
         // Channels that came another way may be those of another device.
         let heard = heard.filter(|h| h.2 == self.way);
         let open = |track: usize| of[track].is_some_and(|n| gates[n].load(Relaxed));
-        self.strips.render(own, bus, open, |track, from, out| {
-            let (Some((all, width, _)), Some(n)) = (heard, of[track]) else {
-                return;
-            };
-            let pair = routes[n].1;
-            for (x, own) in out.iter_mut().zip(all[from * width..].chunks_exact(width)) {
-                *x = pair.map(|c| own[c]);
-            }
-        });
+        self.strips
+            .render(own, bus, keys, open, |track, from, out| {
+                let (Some((all, width, _)), Some(n)) = (heard, of[track]) else {
+                    return;
+                };
+                let pair = routes[n].1;
+                for (x, own) in out.iter_mut().zip(all[from * width..].chunks_exact(width)) {
+                    *x = pair.map(|c| own[c]);
+                }
+            });
         let [length, left] = self.fade;
         let gain = |n: usize| {
             let gone = left.saturating_sub(n + 1) as f32 / length as f32;
@@ -294,12 +296,13 @@ impl Stage {
                 let (width, way) = (h.channels, h.way);
                 h.read(count).map(|all| (all, width, way))
             });
+            let keys = self.now.as_mut().and_then(|p| p.keys(count));
             let mut feeds = [None; 2];
             let voices = [(&mut self.voice, true), (&mut self.before, false)];
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
                 if let Some(voice) = voice {
                     let spare = [&mut one[..count], &mut two[..count]];
-                    voice.add([live, buses], spare, heard, into);
+                    voice.add([live, buses], spare, heard, keys, into);
                     *feed = Some(&voice.strips.feed);
                 }
             }
