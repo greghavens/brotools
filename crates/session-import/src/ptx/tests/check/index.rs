@@ -49,7 +49,8 @@ fn rows(d: &[u8], kind: usize, own: Span) -> Result<(Vec<usize>, Vec<usize>), St
     let odd = Err(format!(
         "the rows of {kind:04x} are not where they should be"
     ));
-    if inside[..found].iter().any(|b| !of(&b)) {
+    let uneven = kind == 0x2519 && found % 2 != 0;
+    if uneven || inside[..found].iter().any(|b| !of(&b)) {
         return odd;
     }
     let starts = |b: &[(u16, Span)]| b.iter().map(|b| b.1.0 - 9).collect::<Vec<_>>();
