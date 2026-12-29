@@ -477,7 +477,11 @@ impl Studio {
         }
     }
     /// Plays from the next block on. Inputs heard meanwhile go on.
-    pub(super) fn start(&mut self, player: Player, last: Option<&Playback>) -> Result<Playback> {
+    pub(super) fn start(
+        &mut self,
+        player: Player,
+        last: Option<&mut Playback>,
+    ) -> Result<Playback> {
         let out = self.open_out(player.sample_rate())?;
         match last {
             Some(last) => out.follow(player, last),
