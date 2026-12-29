@@ -748,24 +748,34 @@ fn two_lists_of_inputs_stop_no_other_edit() {
 }
 #[test]
 fn a_group_with_more_behind_it_keeps_the_tracks() {
-    // Its end looks like no master, and then a row follows.
-    let mut long = group("Long", &[1, 4])[9..].to_vec();
-    long.extend(3u16.to_le_bytes());
-    let raw = with_groups(&[], &[block(0x202a, 1, &long)]);
+    // What looks like no master has a row behind it, ahead of the last block or not.
+    let plain = group("Long", &[1, 4])[9..].to_vec();
+    let last = plain.len() - 71;
+    for at in [last, plain.len()] {
+        let mut long = plain.clone();
+        long.splice(at..at, 3u16.to_le_bytes());
+        let raw = with_groups(&[], &[block(0x202a, 1, &long)]);
+        let song = Song::new(&raw);
+        let (mut now, original) = song.open();
+        delete(&mut now, &["Hall"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Hall: removed track"]);
+        assert!(out.bytes == raw);
+        let (mut now, original) = song.open();
+        put(
+            &mut now,
+            &["Mono", "Hall", "Wide", "Room", "Keys", "Master Fader"],
+        );
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Track order"]);
+        assert!(out.bytes == raw);
+    }
+    // Nor is one known without that block.
+    let raw = with_groups(&[], &[block(0x202a, 1, &plain[..last])]);
     let song = Song::new(&raw);
     let (mut now, original) = song.open();
     delete(&mut now, &["Hall"]);
-    let out = original.rewrite(&now).unwrap();
-    assert_eq!(out.missing, ["Hall: removed track"]);
-    assert!(out.bytes == raw);
-    let (mut now, original) = song.open();
-    put(
-        &mut now,
-        &["Mono", "Hall", "Wide", "Room", "Keys", "Master Fader"],
-    );
-    let out = original.rewrite(&now).unwrap();
-    assert_eq!(out.missing, ["Track order"]);
-    assert!(out.bytes == raw);
+    assert!(original.rewrite(&now).unwrap().bytes == raw);
 }
 #[test]
 fn a_name_is_no_reason() {
