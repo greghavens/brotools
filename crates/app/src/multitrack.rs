@@ -158,6 +158,8 @@ pub struct Shared {
     /// The lead and drift that set the end. Estimates go on moving, but the
     /// take is placed by these, as it holds no more. The callback never looks.
     ended: Mutex<Option<Fit>>,
+    /// The shared input that this take is recorded from.
+    input: OnceLock<Arc<Line>>,
     /// The output that the session plays on.
     output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
@@ -182,8 +184,12 @@ impl Shared {
         }
         let cause = self.cause.load(Relaxed);
         self.lose();
-        // The writer may learn of a lost output after other trouble that
-        // followed it.
+        let lost = |line: &OnceLock<Arc<Line>>| line.get()?.lost();
+        let first = lost(&self.input).zip(lost(&self.output));
+        // Who looks first may be late, but both devices tell when they failed.
+        if cause & GONE != 0 && first.is_some_and(|(input, output)| input <= output) {
+            return WHY[Cause::Input as usize];
+        }
         if cause & GONE != 0 && self.clock.as_ref().is_some_and(|c| c.cut(self.planned())) {
             return OUTPUT;
         }
@@ -221,6 +227,7 @@ impl Shared {
             cause: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             ended: Mutex::default(),
+            input: OnceLock::new(),
             output: OnceLock::new(),
             reserved: OnceLock::new(),
             code: OnceLock::new(),
@@ -933,8 +940,6 @@ pub struct Multitrack {
     /// Where each file is written until it gets its name.
     spools: Vec<PathBuf>,
     playback: Option<Arc<Control>>,
-    /// Set once the shared input that this take is recorded from has failed.
-    source: Option<Arc<Line>>,
     capacity: usize,
 }
 impl Multitrack {
@@ -995,7 +1000,7 @@ impl Multitrack {
         let tied = Some(clock.clone());
         let (mut take, capture) =
             Self::prepare(armed, ear.channels, rate, start, passes, tied.clone())?;
-        take.source = Some(ear.attach(capture)?);
+        let _ = take.shared.input.set(ear.attach(capture)?);
         // Capture must already be running when the first note is heard.
         let since = Instant::now();
         let deaf = |take: &Self| ear.runs && take.frames() == 0;
@@ -1151,7 +1156,6 @@ impl Multitrack {
             tracks: armed.iter().map(|a| (a.track, a.files().len())).collect(),
             spools,
             playback: None,
-            source: None,
             capacity,
         };
         Ok((take, capture))
@@ -1221,7 +1225,7 @@ impl Multitrack {
     }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
-        let gone = self.source.as_ref().is_some_and(|s| s.lost().is_some());
+        let gone = self.shared.input.get().is_some_and(|s| s.lost().is_some());
         if gone && !self.shared.failed.load(Acquire) {
             self.shared.fault(cpal::ErrorKind::DeviceNotAvailable);
         }
@@ -1402,11 +1406,8 @@ impl Multitrack {
                 // Trouble after the end took nothing from the take.
                 let held = i128::from(total) - i128::from(take.lead);
                 let open = take.span == u64::MAX;
-                // Playback may never have said where it stopped.
-                let goal = match clock {
-                    Some(clock) if open => clock.asked(),
-                    _ => take.span,
-                };
+                // Playback may have stopped without a word.
+                let goal = clock.map_or(take.span, |c| take.span.min(c.asked()));
                 let short = held < i128::from(goal);
                 let cut = clock.is_some_and(|c| c.cut(self.shared.planned()));
                 let cause = if self.failed() && (short || open || cut) {
