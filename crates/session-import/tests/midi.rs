@@ -435,3 +435,30 @@ fn a_tempo_map_of_its_own_is_exported() -> Result<()> {
     assert_eq!(score.frame_at_tick(1_920)?, 80_000);
     Ok(())
 }
+#[test]
+fn a_gap_no_midi_file_can_hold_is_not_exported() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("map.mid");
+    std::fs::write(
+        &source,
+        file(&[0, 0x90, 60, 100, 96, 0x80, 60, 0, 0, 0xff, 0x2f, 0]),
+    )?;
+    let mut doc = read_midi(&source, 48_000)?;
+    let place = brotools_engine::Place {
+        bar: 1,
+        beat: 1,
+        tick: 0,
+    };
+    let beat = brotools_engine::Beat {
+        place,
+        meter: Default::default(),
+    };
+    doc.identify_beat(0..0, beat, beat)?;
+    for tick in [1 << 28, 1 << 32] {
+        let mut doc = doc.clone();
+        doc.set_tempo(tick, Some(400_000))?;
+        let path = dir.path().join("far.mid");
+        assert!(export_midi(&doc, &path).is_err() && !path.exists());
+    }
+    Ok(())
+}
