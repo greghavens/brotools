@@ -337,7 +337,8 @@ impl Studio {
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
         if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
-            self.commit_pending_mix();
+            self.settle_mix();
+            self.riding.let_go();
         }
         if let Some(turned) = self.surfaces.turned {
             match REST.saturating_sub(turned.elapsed()) {
@@ -423,6 +424,11 @@ impl Studio {
                 self.surfaces.held.retain(|h| *h != (desk, on));
                 if held {
                     self.surfaces.held.push((desk, on));
+                    if let Target::Track(id) = on
+                        && let Some(i) = self.surfaces.track(id).filter(|_| free)
+                    {
+                        self.touch(i);
+                    }
                 }
                 return;
             }
@@ -504,7 +510,7 @@ impl Studio {
         let Some(doc) = self.doc.as_ref().filter(|d| i < d.tracks.len()) else {
             return;
         };
-        let track = groups::shown(doc, i);
+        let track = self.riding.shown(doc, i, self.cursor);
         let mut next = track.clone().into_owned();
         change(&mut next);
         if next != *track {
@@ -688,7 +694,7 @@ impl Studio {
         let tracks = tracks.filter(|(i, _)| board::seen(doc, *i));
         state.tracks = tracks
             .map(|(i, (t, &id))| {
-                let gain = doc.fader(i);
+                let gain = self.riding.fader(doc, i, self.cursor);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
                 brotools_surface::Track {
