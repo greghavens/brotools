@@ -900,7 +900,7 @@ impl Session {
                 notes && (matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0)
             };
             let events = &mut sheet.events;
-            let key = |e: &Event| keys && e.meta == Some(0x59);
+            let key = |e: &Event| keys && is_key(e);
             let own = |t: &u64| ticks.contains(t);
             let last = events
                 .iter()
@@ -920,27 +920,31 @@ impl Session {
                 sheet.events.sort_by_key(|(e, _)| e.tick);
                 return Ok(());
             }
-            let live = sheet.events.iter().filter_map(|x| x.1);
-            let live = live.collect::<BTreeSet<_>>();
-            let silent = |notes: &[Held]| {
-                let empty = |n: &&usize| notes[**n].start == notes[**n].stop;
-                live.iter().filter(empty).count()
-            };
-            let before = silent(&sheet.notes);
+            // Controllers ahead of these ticks stay where they are.
             sheet.shift(ticks.start, |t| match t < ticks.end {
-                true => Some(t.min(ticks.start)),
+                _ if t < ticks.start => Some(t),
+                true => Some(ticks.start),
                 false => place(t).ok(),
-            })?;
-            match silent(&sheet.notes) > before {
-                true => Err("a note would be shorter than the smallest musical unit".into()),
-                false => Ok(()),
-            }
+            })
         })
+    }
+    /// How many notes outside these ticks last no sample at all.
+    pub(super) fn silent(&self, but: &Range<u64>) -> Result<usize> {
+        let score = Score::compile(self)?;
+        let mut all = 0;
+        for (track, notes) in self.tracks.iter().zip(&score.notes) {
+            let Some(midi) = &track.midi else { continue };
+            let silent = notes.iter().filter(|n| n.start == n.stop);
+            all += silent
+                .filter(|n| !but.contains(&midi.events[n.on].tick))
+                .count();
+        }
+        Ok(all)
     }
     /// Of the keys in these ticks leave only the one that counts behind them,
     /// whatever track it is on. At one tick the later track counts.
     fn last_key(&mut self, ticks: &Range<u64>) {
-        let key = |e: &Event| e.meta == Some(0x59);
+        let key = is_key;
         let mut last = None;
         for (i, track) in self.tracks.iter().enumerate() {
             let events = track.midi.iter().flat_map(|m| m.events.iter().enumerate());
@@ -1175,4 +1179,8 @@ fn ticks(score: &Score, range: &Range<u64>) -> Result<Range<u64>> {
         return Err("the range is shorter than the smallest musical unit".into());
     }
     Ok(ticks)
+}
+/// A key that can be read. Others are kept as they are.
+fn is_key(e: &Event) -> bool {
+    e.meta == Some(0x59) && e.data.len() == 2
 }
