@@ -69,12 +69,13 @@ impl Value {
                 bars.along(at, away, later)
             }
             Self::Note(part, feel) => {
-                let times = match feel {
-                    Feel::Straight => 1.,
-                    Feel::Dotted => 1.5,
-                    Feel::Triplet => 2. / 3.,
+                let (times, parts) = match feel {
+                    Feel::Straight => (1, 1),
+                    Feel::Dotted => (3, 2),
+                    Feel::Triplet => (2, 3),
                 };
-                bars.along(at, 4. * times / f64::from(part), later)
+                let ticks = 4 * bars.ppq() * times;
+                bars.along(at, (ticks, part * parts), later)
             }
         }
     }
