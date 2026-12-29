@@ -166,16 +166,24 @@ impl Studio {
             if !line.intersects(lines) {
                 continue;
             }
-            let track = &doc.tracks[i];
-            let clips = clip_view::order(&track.clips).into_iter().map(|j| {
-                let c = &track.clips[j];
+            let span = |c: &brotools_engine::Clip, ink| {
                 let to = c.start.saturating_add(c.frames);
-                (x(c.start), x(to), tracks::clip_color(doc, i, j))
+                (x(c.start), x(to), ink)
+            };
+            let track = &doc.tracks[i];
+            let clips = clip_view::order(&track.clips).into_iter();
+            let clips = clips.map(|j| span(&track.clips[j], tracks::clip_color(doc, i, j)));
+            // A folder shows what is in it, as its lane does.
+            let folder = track.props.folder.is_some();
+            let inside = folder.then(|| board::inside(doc, i)).unwrap_or_default();
+            let inside = inside.into_iter().flat_map(|i| {
+                let clips = doc.tracks[i].clips.iter();
+                clips.map(move |c| span(c, tracks::color(doc, i)))
             });
             let notes = self.score.notes.get(i).into_iter().flatten();
             let ink = tracks::color(doc, i);
             let notes = notes.map(|n| (x(n.start), x(n.stop), ink));
-            for (from, to, ink) in join(clips.chain(notes)) {
+            for (from, to, ink) in join(inside.chain(clips).chain(notes)) {
                 let bar = Rect::from_x_y_ranges(from..=to, line.top() + 1.5..=line.bottom() - 1.5);
                 p.rect_filled(bar, 0., ink);
             }
