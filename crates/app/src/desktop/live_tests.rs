@@ -4,7 +4,7 @@ use brotools_engine::{Input, Pan, Track};
 use listen::{Ear, Intake};
 use multitrack::tests::{Rig, backing, signal};
 use stage::Stage;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 const RATE: u32 = 48000;
 /// Both callbacks.
@@ -52,7 +52,7 @@ impl Desk {
         let ends = Rc::<RefCell<Ends>>::default();
         let (stage, intake) = (ends.clone(), ends.clone());
         let output = move |_: &hear::Route| {
-            let (out, new) = Out::prepare("one".into(), 4, 0);
+            let (out, new) = Out::prepare("one".into(), 4, 0, RATE);
             stage.borrow_mut().0 = Some(new);
             Ok(out)
         };
@@ -481,11 +481,7 @@ fn the_strip_of_an_armed_track_is_silent_in_the_backing() -> Result<()> {
     player.render(&mut out);
     assert!(out.iter().any(|f| f[0] != 0.));
     // The live strip has it instead, so here it may not sound as well.
-    let rest = super::backing(
-        desk.studio.doc.as_ref().unwrap(),
-        &BTreeSet::from([1]),
-        0..RATE.into(),
-    )?;
+    let rest = super::backing(desk.studio.doc.as_ref().unwrap(), &BTreeSet::from([1]))?;
     let mut player = desk.studio.player(&rest)?;
     player.play();
     player.render(&mut out);
@@ -823,5 +819,22 @@ fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
     assert!(desk.studio.tape.live.is_some() && desk.studio.playback.is_some());
     desk.studio.run(Action::Stop)?;
     desk.land();
+    Ok(())
+}
+#[test]
+fn an_armed_track_stays_silent_after_the_selection_too() -> Result<()> {
+    let mut desk = Desk::new()?;
+    // The backing has audio well beyond the selection.
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.tracks[0].input = Some(Input {
+        first: 3,
+        stereo: false,
+    });
+    let rest = super::backing(&doc, &BTreeSet::from([0]))?;
+    let mut player = desk.studio.player(&rest)?;
+    player.play();
+    let mut out = vec![[0.; 2]; RATE as usize];
+    player.render(&mut out);
+    assert!(out.iter().all(|f| *f == [0.; 2]));
     Ok(())
 }
