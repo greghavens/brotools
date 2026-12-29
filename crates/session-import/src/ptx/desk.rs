@@ -633,6 +633,7 @@ impl Desk<'_> {
                         } else {
                             target.fit.placed(place, strip.mono)
                         },
+                        still: None,
                     });
                 }
             }
