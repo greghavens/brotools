@@ -671,6 +671,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
     if now.pan_depth != reopened.pan_depth {
         out.push("Pan depth".into());
     }
+    if now.bit_depth != reopened.bit_depth {
+        out.push("Bit depth of new recordings".into());
+    }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
     let mut last = None;
     let mut sorted = true;
