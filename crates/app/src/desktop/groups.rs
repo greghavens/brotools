@@ -674,7 +674,7 @@ impl Studio {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Groups List menu")
         });
         icons::mark(ui, place, "menu-round", LABEL);
-        let place = place.translate(vec2(-22., 0.)).shrink2(vec2(-2., 3.));
+        let place = Rect::from_center_size(place.center() - vec2(28., 0.), vec2(32., 12.));
         let focus = tracks::field(
             ui,
             place,
