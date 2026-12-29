@@ -429,10 +429,35 @@ impl Session {
         }
         Ok(all)
     }
-    /// Whether a range is long enough to hold notes.
+    /// Whether a range lasts a whole tick or longer, and so can hold notes.
     pub fn holds_ticks(&self, range: &Range<u64>) -> Result<bool> {
         let score = Score::compile(self)?;
-        Ok(first_tick(&score, range.start)? < first_tick(&score, range.end)?)
+        let first = first_tick(&score, range.start)?;
+        let next = first.checked_add(1).ok_or(FAR)?;
+        let tick = score.frame_at_tick(next)? - score.frame_at_tick(first)?;
+        let long = range.end.saturating_sub(range.start) >= tick;
+        Ok(long && first < first_tick(&score, range.end)?)
+    }
+    /// Whether closing this range moves the later notes of these tracks by as
+    /// much time as it takes out. They move by ticks, so a change of tempo can
+    /// part them from audio.
+    pub fn closes_evenly(&self, tracks: &BTreeSet<usize>, range: &Range<u64>) -> Result<bool> {
+        let score = Score::compile(self)?;
+        let ticks = ticks(&score, range)?;
+        for &i in tracks {
+            let midi = &self.tracks.get(i).ok_or("unknown track")?.midi;
+            let events = midi.iter().flat_map(|m| m.events.iter());
+            for e in events.filter(|e| e.tick >= ticks.end && e.status != 0xff) {
+                let to = e.tick - (ticks.end - ticks.start);
+                let at = score.frame_at_tick(to)?;
+                let tick = score.frame_at_tick(to + 1)? - at;
+                let wanted = score.frame_at_tick(e.tick)? - (range.end - range.start);
+                if at.abs_diff(wanted) > tick + 1 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
     /// The range that one copy takes up here. It is as long as the one it came
     /// from, unless the tempo differs.
@@ -530,7 +555,18 @@ impl Session {
         how: Paste,
     ) -> Result<bool> {
         let ticks = ticks(&Score::compile(self)?, &range)?;
-        self.put(track, ticks, new, how)
+        self.put(track, ticks, new, how, false)
+    }
+    /// The same for a single copy, however long the range is.
+    pub fn paste_once(
+        &mut self,
+        track: usize,
+        range: Range<u64>,
+        new: &Phrase,
+        how: Paste,
+    ) -> Result<bool> {
+        let ticks = ticks(&Score::compile(self)?, &range)?;
+        self.put(track, ticks, new, how, true)
     }
     /// The same for one copy that begins here.
     pub fn paste_phrase(
@@ -542,15 +578,30 @@ impl Session {
     ) -> Result<bool> {
         let from = first_tick(&Score::compile(self)?, at)?;
         let to = from.checked_add(new.ticks).ok_or(FAR)?;
-        self.put(track, from..to, new, how)
+        self.put(track, from..to, new, how, true)
     }
-    fn put(&mut self, track: usize, ticks: Range<u64>, new: &Phrase, how: Paste) -> Result<bool> {
+    fn put(
+        &mut self,
+        track: usize,
+        ticks: Range<u64>,
+        new: &Phrase,
+        how: Paste,
+        once: bool,
+    ) -> Result<bool> {
         self.plays_notes(track)?;
         self.sheets(&BTreeSet::from([track]), |ppq, sheet| {
             if ppq != new.ppq {
                 return Err("the copied notes have another resolution".into());
             }
-            let times = new.copies(ticks.end - ticks.start, new.ticks)?;
+            let length = ticks.end - ticks.start;
+            // Between two ticks the same time can hold one tick less.
+            let length = match once {
+                true if new.ticks == length + 1 => new.ticks,
+                true => length.min(new.ticks),
+                false => length,
+            };
+            let stop = ticks.start.checked_add(length).ok_or(FAR)?;
+            let times = new.copies(length, new.ticks)?;
             if how == Paste::Replace {
                 sheet.clear(&ticks);
             }
@@ -562,7 +613,7 @@ impl Session {
                 let mut same = (None, false);
                 for ((e, note), behind) in new.events.iter().zip(&new.behind) {
                     let begins = note.map_or(e.tick, |n| new.notes[n].start);
-                    if begins >= ticks.end - at {
+                    if begins >= stop - at {
                         continue;
                     }
                     let mut id = None;
@@ -620,13 +671,14 @@ impl Session {
             })
         })
     }
-    /// Cut the notes that sound across any of these places in two.
+    /// Cut the notes that sound across any of these places in two, at the
+    /// first tick from there on, where a range begins too.
     pub fn separate_notes(&mut self, tracks: &BTreeSet<usize>, at: &[u64]) -> Result<bool> {
         if at.is_empty() {
             return Err("choose where to separate first".into());
         }
         let score = Score::compile(self)?;
-        let all = at.iter().map(|&at| score.tick_at_frame(at));
+        let all = at.iter().map(|&at| first_tick(&score, at));
         let all = all.collect::<Result<BTreeSet<_>>>()?;
         self.sheets(tracks, |_, sheet| sheet.cut(&all))
     }
