@@ -33,18 +33,17 @@ pub(super) struct Editors {
     pub pending: Option<Action>,
     /// How many notes were sounded.
     pub heard: usize,
-    /// The window that notes were chosen in last, and what was chosen in the
-    /// Edit window then.
+    /// How often the user chose tracks, clips or time in the Edit window.
+    pub picks: u64,
+    /// The window that notes were chosen in last, and how often anything had
+    /// been chosen in the Edit window then.
     recent: Option<(u64, Elsewhere)>,
     /// Where the notes are that an operation changed.
     pub changed: std::cell::RefCell<Option<BTreeSet<roll::Id>>>,
 }
-/// What is chosen in the Edit window: time on tracks, a clip, or notes.
-type Elsewhere = (
-    Option<((usize, usize), Range<u64>)>,
-    Option<(usize, usize)>,
-    u64,
-);
+/// How often the user chose something in the Edit window: anything but notes,
+/// and notes. The program selects a lot by itself, which counts for nothing.
+type Elsewhere = (u64, u64);
 /// Where the notes of an operation were chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
@@ -263,12 +262,15 @@ impl Studio {
         self.editors.open.push(Editor::new(id, track));
     }
     fn elsewhere(&self) -> Elsewhere {
-        let span = self.span.as_ref();
-        let span = span.map(|s| (s.tracks().into_inner(), s.range()));
-        (span, self.selection, self.editors.edit.turn)
+        (self.editors.picks, self.editors.edit.turn)
+    }
+    /// The user chose tracks, clips or time in the Edit window, the same ones
+    /// again included.
+    pub(super) fn picked(&mut self) {
+        self.editors.picks += 1;
     }
     /// Remember the window that notes were chosen in last.
-    fn note_turn(&mut self, ed: &mut Editor) {
+    pub(super) fn note_turn(&mut self, ed: &mut Editor) {
         let turned = std::mem::replace(&mut ed.turned, ed.hand.turn) != ed.hand.turn;
         if turned && (ed.hand.span.is_some() || !ed.hand.chosen.is_empty()) {
             self.editors.recent = Some((ed.id, self.elsewhere()));
@@ -299,6 +301,18 @@ impl Studio {
         }
         window.map(|(_, source, notes)| (source, notes))
     }
+    /// Whether notes were chosen one by one, or in a MIDI Editor, after
+    /// anything else in the Edit window.
+    pub(super) fn by_hand(&self) -> bool {
+        match self.chosen_notes() {
+            Some((Source::Tracks, _)) => true,
+            Some((Source::Window(_), _)) => {
+                let then = self.editors.recent.as_ref().map(|r| &r.1);
+                then == Some(&self.elsewhere())
+            }
+            _ => false,
+        }
+    }
     /// An operation may move its notes to other places in their tracks. They
     /// stay chosen where they were.
     pub(super) fn keep_chosen(&mut self, source: Source) {
@@ -307,13 +321,16 @@ impl Studio {
         };
         match source {
             Source::Timeline => {}
-            Source::Tracks => self.editors.edit.choose(doc, notes),
+            Source::Tracks => {
+                let tracks = self.instruments();
+                self.editors.edit.keep(doc, &self.score, &tracks, notes);
+            }
             Source::Window(id) => {
                 let mut open = self.editors.open.iter_mut();
                 let Some(ed) = open.find(|e| e.id == id) else {
                     return;
                 };
-                ed.hand.choose(doc, notes);
+                ed.hand.keep(doc, &self.score, &list(&ed.shown), notes);
                 ed.turned = ed.hand.turn;
                 self.editors.recent = Some((id, self.elsewhere()));
             }
@@ -438,15 +455,29 @@ impl Studio {
             }
             return;
         }
-        let page = ctx.input(|i| {
-            if i.modifiers != egui::Modifiers::ALT {
-                None
-            } else if i.key_pressed(Key::P) {
-                Some(midi_ops::Page::Duration)
-            } else {
-                i.key_pressed(Key::T).then_some(midi_ops::Page::Transpose)
-            }
-        });
+        // What counts is what was held with the key, as in the Edit window.
+        let (alt, both) = (
+            egui::Modifiers::ALT,
+            egui::Modifiers::ALT | egui::Modifiers::COMMAND,
+        );
+        let pressed = |held: egui::Modifiers, own: Key| {
+            let hit = |e: &egui::Event| {
+                matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if *key == own && modifiers.matches_exact(held))
+            };
+            ctx.input(|i| i.events.iter().any(hit))
+        };
+        if pressed(both, Key::Num0) {
+            self.quantize_now();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        let page = [
+            (Key::Num0, midi_ops::Page::Quantize),
+            (Key::P, midi_ops::Page::Duration),
+            (Key::T, midi_ops::Page::Transpose),
+        ];
+        let page = page.into_iter().find(|p| pressed(alt, p.0)).map(|p| p.1);
         if page.is_some() {
             self.operations(ctx, page);
             return;

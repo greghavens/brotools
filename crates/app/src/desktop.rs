@@ -578,7 +578,10 @@ impl Studio {
     fn pick(&mut self, track: usize) {
         self.span = None;
         self.selection = self.selection.filter(|s| s.0 == track);
+        // Whether this is a choice of the user is up to the caller.
+        let turn = self.editors.edit.turn;
         self.editors.edit.let_go();
+        self.editors.edit.turn = turn;
         self.paste_target = Some(track);
         self.board.pick(track);
     }
@@ -1742,6 +1745,7 @@ impl Studio {
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.picked();
                 self.span = None;
             }
             // egui-winit translates system clipboard shortcuts to semantic
@@ -2183,6 +2187,7 @@ impl Studio {
                     plain.1,
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
+                    self.editors.picks += 1;
                     action = Some(Action::Seek(at));
                 }
             }
@@ -2298,6 +2303,7 @@ impl Studio {
             && let Some(pos) = response.interact_pointer_pos()
             && pos.x >= left
         {
+            self.editors.picks += 1;
             self.span = None;
             action = Some(Action::Seek(pointer_frame(pos.x)));
         }
@@ -2321,6 +2327,7 @@ impl Studio {
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
             {
+                self.editors.picks += 1;
                 self.selection = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
                 self.drag = Some(tools::Drag::Select);
@@ -2849,6 +2856,11 @@ impl Studio {
                 .and_then(|d| d.tracks.get(i)?.clips.get(j))
         {
             let (fade_in, fade_out) = clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
+            // As a click on the clip does, which can have set a roll instead.
+            self.editors.edit.let_go();
+            self.span = None;
+            self.paste_target = Some(i);
+            self.board.pick(i);
             self.selection = Some((i, j));
             self.inspector = Some(ClipEdit {
                 original_bounds: (clip.offset, clip.frames),

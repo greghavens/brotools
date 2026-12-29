@@ -1040,9 +1040,7 @@ fn operations_change_the_notes_chosen_last_and_keep_them() {
     assert_eq!(keys(&rig), [60, 86, 64]);
     assert_eq!(rig.steps(), 2);
     // A range laid down on the timeline later counts, and not the window.
-    let mut span = tools::Span::new(0, 0);
-    span.extend(0, 100);
-    rig.studio.span = Some(span);
+    first_bar_of_the_timeline(&mut rig);
     operate(&mut rig, octave());
     assert_eq!(keys(&rig), [72, 86, 64]);
     // Until something is chosen in the window again.
@@ -1050,9 +1048,53 @@ fn operations_change_the_notes_chosen_last_and_keep_them() {
     operate(&mut rig, octave());
     assert_eq!(keys(&rig), [72, 86, 76]);
 }
+/// Starts to a straight grid, with the clips if there are any.
+fn quantize(note: u8) -> midi_ops::Change {
+    let lines = brotools_engine::Lines {
+        note,
+        kind: brotools_engine::Shape::Straight,
+        tuplet: None,
+        offset: 0,
+        swing: 0,
+    };
+    let to = brotools_engine::Quantize {
+        starts: true,
+        ends: false,
+        keep: true,
+        lines,
+        include: None,
+        exclude: None,
+        strength: 100,
+        random: 0,
+    };
+    let (audio, seed) = (true, 1);
+    midi_ops::Change::Quantize(midi_ops::Quantizing { to, audio, seed })
+}
+#[test]
+fn quantized_notes_stay_chosen_in_the_window() {
+    let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 1930, 240)]);
+    first_bar_of_the_timeline(&mut rig);
+    let range = rig.studio.span.as_ref().unwrap().range();
+    rig.click(rig.at(1100, 62));
+    let starts = |rig: &Rig| rig.notes(0).iter().map(|n| n.1).collect::<Vec<_>>();
+    operate(&mut rig, quantize(4));
+    let line = starts(&rig)[1];
+    assert_eq!(starts(&rig), [10, line, 1930], "{}", rig.studio.status);
+    assert_ne!(line, 1000);
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    // Another grid goes on with the same note, and the timeline stays.
+    operate(&mut rig, quantize(1));
+    assert_ne!(starts(&rig), [10, line, 1930]);
+    assert!(starts(&rig).contains(&10) && starts(&rig).contains(&1930));
+    assert_eq!(rig.studio.span.as_ref().unwrap().range(), range);
+}
 #[test]
 fn operations_open_from_the_window() {
     let mut rig = Rig::new(&[note(60, 0, 240)]);
+    rig.key(Key::Num0, Modifiers::ALT);
+    let window = &mut rig.studio.editing.midi_ops;
+    assert!(std::mem::take(&mut window.open));
+    assert!(window.page == midi_ops::Page::Quantize);
     rig.key(Key::T, Modifiers::ALT);
     let window = &mut rig.studio.editing.midi_ops;
     assert!(std::mem::take(&mut window.open));
@@ -1071,6 +1113,7 @@ fn first_bar_of_the_timeline(rig: &mut Rig) {
     let mut span = tools::Span::new(0, 0);
     span.extend(0, 100);
     rig.studio.span = Some(span);
+    rig.studio.picked();
 }
 #[test]
 fn a_range_of_the_timeline_stays_the_last_choice_after_an_edit() {
@@ -1097,4 +1140,92 @@ fn time_without_notes_in_the_window_leaves_older_notes_alone() {
     assert_eq!((rig.notes(0), rig.steps()), (before, steps));
     let status = &rig.studio.status;
     assert!(status.contains("no MIDI notes begin"), "{status}");
+}
+#[test]
+fn notes_chosen_by_time_stay_chosen_when_they_leave_it() {
+    let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 3000, 240)]);
+    first_bar_of_the_timeline(&mut rig);
+    let range = rig.studio.span.as_ref().unwrap().range();
+    lay(&mut rig, 900..1200);
+    let start = |rig: &Rig| rig.notes(0).iter().find(|n| n.0 == 62).unwrap().1;
+    // Time that still covers the note alone goes on.
+    operate(&mut rig, quantize(4));
+    assert_eq!((start(&rig), rig.ed.hand.chosen.len()), (960, 1));
+    assert_eq!(rig.ed.hand.span, Some(900..1200));
+    // Out of it, the note itself goes on.
+    operate(&mut rig, quantize(1));
+    assert_ne!(start(&rig), 960);
+    assert!(!(900..1200).contains(&start(&rig)));
+    assert_eq!((rig.ed.hand.chosen.len(), &rig.ed.hand.span), (1, &None));
+    operate(&mut rig, octave());
+    let keys = rig.notes(0).iter().map(|n| n.0).collect::<BTreeSet<_>>();
+    assert_eq!(keys, BTreeSet::from([60, 74, 64]), "{}", rig.studio.status);
+    assert_eq!(rig.studio.span.as_ref().unwrap().range(), range);
+}
+/// Drag along the ruler of the Edit window.
+fn rule(rig: &mut Rig, from: f32, to: f32) {
+    let left = rig.studio.show.header();
+    let y = rig.studio.show.rulers() - 4.;
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let (from, to) = (pos2(left + from, y), pos2(left + to, y));
+    edit_window(rig, vec![Event::PointerMoved(from)]);
+    edit_window(rig, vec![press(from, true)]);
+    for n in 1..=8 {
+        let at = from + (to - from) * (n as f32 / 8.);
+        edit_window(rig, vec![Event::PointerMoved(at)]);
+    }
+    edit_window(rig, vec![press(to, false)]);
+}
+#[test]
+fn the_same_range_drawn_again_is_the_last_choice() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 960, 240)]);
+    edit_window(&mut rig, vec![]);
+    rule(&mut rig, 0., 8.);
+    let first = rig.studio.span.as_ref().unwrap().range();
+    assert!(!first.is_empty());
+    rig.click(rig.at(1000, 62));
+    let keys = |rig: &Rig| rig.notes(0).iter().map(|n| n.0).collect::<Vec<_>>();
+    operate(&mut rig, octave());
+    assert_eq!(keys(&rig), [60, 74], "{}", rig.studio.status);
+    rule(&mut rig, 20., 60.);
+    assert_ne!(rig.studio.span.as_ref().unwrap().range(), first);
+    rule(&mut rig, 0., 8.);
+    assert_eq!(rig.studio.span.as_ref().unwrap().range(), first);
+    operate(&mut rig, octave());
+    assert_eq!(keys(&rig), [72, 74], "{}", rig.studio.status);
+}
+#[test]
+fn a_quick_quantize_key_in_the_window_keeps_its_modifiers() {
+    let both = Modifiers {
+        alt: true,
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    for left in [Modifiers::ALT, Modifiers::NONE] {
+        let mut rig = Rig::new(&[note(60, 10, 240)]);
+        // The keys are up again before the frame ends.
+        let mut quick = |modifiers| {
+            let press = |pressed| Event::Key {
+                key: Key::Num0,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            rig.mods = left;
+            rig.frame(vec![press(true), press(false)]);
+            rig.mods = Modifiers::NONE;
+            // The Edit window carries it out in its next frame.
+            let ops = &mut rig.studio.editing.midi_ops;
+            (std::mem::take(&mut ops.now), std::mem::take(&mut ops.open))
+        };
+        assert_eq!(quick(both), (true, false));
+        assert_eq!(quick(Modifiers::ALT), (false, true));
+    }
 }

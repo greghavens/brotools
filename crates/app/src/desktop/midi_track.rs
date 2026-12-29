@@ -100,6 +100,8 @@ impl Strip<'_> {
         }
         did.extend(hand.touch(ui, touch, &pane, self.mode == tools::Mode::Spot));
         if touch.clicked() || touch.drag_started() {
+            // The track is chosen, whatever became of its notes.
+            hand.turn += 1;
             *lane = Some(self.track);
         }
         true
