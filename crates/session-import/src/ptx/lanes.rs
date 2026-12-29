@@ -168,8 +168,16 @@ fn volumes(points: &[GainPoint], gain: f32) -> Option<Line> {
     Some(out)
 }
 /// All levels moved by the same amount. A ramp to or from silence keeps its
-/// slope, so it gets to the bottom sooner or stops short of it.
+/// slope, so it gets to the bottom sooner or stops short of it. None if a level is
+/// beyond the faders, where nothing tells what it means.
 fn shifted(lane: &Lane, clock: &Clock, by: i32) -> Option<Vec<(Position, i32)>> {
+    if lane
+        .points
+        .iter()
+        .any(|p| !(LOWEST..=HIGHEST).contains(&p.1))
+    {
+        return None;
+    }
     let mut out = Vec::with_capacity(lane.points.len());
     let mut last = None;
     for &(at, v) in &lane.points {
