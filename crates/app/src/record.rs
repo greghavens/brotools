@@ -60,6 +60,8 @@ pub struct Take {
     pub rate: u32,
     pub passes: Option<Passes>,
     pub partial: bool,
+    pub cause: &'static str,
+    pub kept: u64,
     pub notices: String,
 }
 impl Take {
@@ -76,6 +78,8 @@ impl Take {
             rate: self.rate,
             passes: self.passes,
             partial: self.partial,
+            cause: self.cause,
+            kept: self.kept,
             notices: self.notices.clone(),
         }
     }
@@ -177,6 +181,8 @@ impl Recording {
             rate: take.rate,
             passes: take.passes,
             partial: take.partial,
+            cause: take.cause,
+            kept: take.kept,
             notices: take.notices,
         })
     }
