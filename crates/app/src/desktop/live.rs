@@ -128,6 +128,8 @@ pub(super) struct Live {
     /// plays around it.
     cue: Option<stage::Gates>,
     at: u64,
+    /// Nothing of the take itself was heard yet.
+    early: bool,
     /// Frames captured by then.
     taken: u64,
     rate: u32,
@@ -258,7 +260,7 @@ impl Live {
     fn unused(&self) -> bool {
         match self.button {
             Some(_) => !self.lanes.iter().any(|l| l.punches.any()),
-            None => self.at < self.start,
+            None => self.early,
         }
     }
     /// Takes in what was captured since the last call.
@@ -267,7 +269,7 @@ impl Live {
         // Counted first, as more may arrive before the position is read.
         self.taken = take.frames();
         let (at, pass) = take.pass_position();
-        self.at = at;
+        (self.at, self.early) = (at, take.early());
         let pass = pass.map_or(1, |p| p.0);
         if pass != self.pass {
             // Each pass draws over the last one.
@@ -749,10 +751,13 @@ impl Studio {
         self.end_playback("Stopped");
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
+        if rolled && !looped && length.is_some() {
+            player.end_at(end.saturating_add(after));
+        }
         // Whether the devices share a clock shows later, so none is assumed.
         let delay = player.latency() as u64;
         // The files hold what comes before the first pass too.
-        let spare = |total| before + overdub::spare(doc.sample_rate, delay, true, total);
+        let spare = |total| overdub::spare(doc.sample_rate, delay, true, total, [before, 0]);
         let passes = length.map(|frames| match looped {
             true => Passes::endless(frames, multitrack::widest(&armed), spare),
             false => Passes { frames, count: 1 },
@@ -805,6 +810,7 @@ impl Studio {
             until,
             cue,
             at,
+            early: rolled && before > 0,
             taken: 0,
             rate: doc.sample_rate,
             end: self.end,
