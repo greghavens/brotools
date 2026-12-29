@@ -1484,6 +1484,9 @@ impl Studio {
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
             }
+            if pressed(all, Key::I) {
+                return self.ask_beat();
+            }
             if pressed(all | Modifiers::SHIFT, Key::N) {
                 return self.new_tracks();
             }
