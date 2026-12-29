@@ -382,33 +382,38 @@ impl Clock {
     pub fn warp(&self) -> Option<Warp> {
         self.view(|v| v.warp())
     }
-    /// Where capture may end once `span` timeline frames were heard, and what
-    /// says so, as far as two devices ran against each other.
-    pub fn ending(&self, span: u64) -> Option<(u64, Option<Fit>)> {
+    /// What says where capture may end, as far as two devices ran against each
+    /// other, and the lead in any case.
+    pub fn ending(&self) -> Option<(i64, Option<Fit>)> {
         let (lead, warp, runs) = self.view(|v| (v.lead(), v.warp(), v.origins()));
         let (lead, warp) = (lead?, warp.filter(Warp::plausible));
         let fit = warp.zip(runs).map(|(warp, runs)| Fit { lead, warp, runs });
-        Some((self.reach(span, lead, warp), fit))
+        Some((lead, fit))
     }
     /// The same runs still place the take. A gap close to its start can make
     /// others do so.
     pub fn still(&self, fit: &Fit) -> bool {
         self.view(|v| v.origins()) == Some(fit.runs)
     }
-    /// Captured frames that hold `span` timeline frames by these estimates.
-    pub fn reach(&self, span: u64, lead: i64, warp: Option<Warp>) -> u64 {
+    /// Captured frames that hold `span` timeline frames by these estimates, with
+    /// nothing to spare.
+    pub fn least(&self, span: u64, lead: i64, warp: Option<Warp>) -> u64 {
         let end = span.saturating_add_signed(lead);
+        let last = warp.map_or(0, |w| (w.origin + span as f64 * w.step).ceil() as u64);
+        end.max(last)
+    }
+    /// Captured frames to wait for, so that they hold `span` timeline frames.
+    pub fn reach(&self, span: u64, lead: i64, warp: Option<Warp>) -> u64 {
+        let end = self.least(span, lead, warp);
         if !self.independent {
             return end;
         }
+        // Before drift is measured, allow for the most that would be corrected.
+        let drift = warp.map_or(span / 500, |_| 0);
         // A corrected copy must reach the last frame, by an estimate that
         // can still shift a little.
-        let last = match warp {
-            Some(w) => (w.origin + span as f64 * w.step).ceil() as u64,
-            // Until then, allow for the most that would be corrected.
-            None => end.saturating_add(span / 500),
-        };
-        end.max(last).saturating_add(u64::from(self.rate / 200))
+        end.saturating_add(drift)
+            .saturating_add(u64::from(self.rate / 200))
     }
     /// The output has been given the first `span` timeline frames. Until then
     /// a gap could still delay them.
@@ -698,7 +703,8 @@ mod tests {
 
     impl Clock {
         fn captured_by(&self, span: u64) -> Option<u64> {
-            self.ending(span).map(|e| e.0)
+            let (lead, fit) = self.ending()?;
+            Some(self.reach(span, lead, fit.map(|f| f.warp)))
         }
         fn gaps(&self, heard: u64, read: u64) -> bool {
             let lead = self.lead();
