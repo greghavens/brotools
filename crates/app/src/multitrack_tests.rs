@@ -396,7 +396,7 @@ fn overload_cuts_every_track_at_the_same_frame() -> Result<()> {
     let (frames, written) = finish(capture, &mut queue, &shared, files);
     assert_eq!(frames, 8);
     for (path, inputs) in written.into_iter().zip(inputs) {
-        check(&path?, inputs, 0..8);
+        check(&path?.0, inputs, 0..8);
     }
     // A writer stalled for 1.5 seconds loses nothing at the real size.
     let armed = arm(&dir.path().join("."), &[Inputs::Mono(1); 32]);
@@ -627,7 +627,7 @@ fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     assert!(shared.failed.load(Acquire));
     let error = written[0].as_ref().unwrap_err();
     assert!(error.contains(&*kept.to_string_lossy()) && kept.is_file());
-    check(written[1].as_ref().unwrap(), Inputs::Mono(1), 0..9000);
+    check(&written[1].as_ref().unwrap().0, Inputs::Mono(1), 0..9000);
     Ok(())
 }
 
@@ -657,7 +657,7 @@ fn a_block_added_while_another_track_fails_is_kept() -> Result<()> {
     let (frames, written) = writer.join().unwrap();
     assert_eq!(frames, 200);
     for (i, path) in written.into_iter().enumerate() {
-        check(&path?, armed[i].inputs, 0..200);
+        check(&path?.0, armed[i].inputs, 0..200);
     }
     Ok(())
 }
@@ -686,7 +686,11 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
     assert!(exact.failed.load(Acquire) && exact.frames.load(Relaxed) == 100);
     let (frames, written) = finish(capture, &mut queue, &shared, files);
     assert_eq!(frames, 150);
-    check(written[0].as_ref().unwrap(), Inputs::Stereo(0, 1), 0..150);
+    check(
+        &written[0].as_ref().unwrap().0,
+        Inputs::Stereo(0, 1),
+        0..150,
+    );
     // Passes that just fit leave no room for an overdub's start.
     let passes = Some(Passes {
         frames: record::riff_limit(2),
@@ -909,11 +913,11 @@ fn one_failed_correction_leaves_every_track_as_captured() -> Result<()> {
     };
     let unwritten = Err("disk full".to_owned());
     let none = Reserved::default();
-    let fixed = correct(&vec![unwritten, Ok(good.clone())], warp, &none).unwrap();
-    assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.is_file());
+    let fixed = correct(&vec![unwritten, Ok((good.clone(), None))], warp, &none).unwrap();
+    assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.0.is_file());
     let before = std::fs::read_dir(dir.path())?.count();
     let missing = dir.path().join("Missing.wav");
-    assert!(correct(&vec![Ok(good), Ok(missing)], warp, &none).is_none());
+    assert!(correct(&vec![Ok((good, None)), Ok((missing, None))], warp, &none).is_none());
     assert_eq!(std::fs::read_dir(dir.path())?.count(), before);
     Ok(())
 }
@@ -1218,5 +1222,23 @@ fn drift_too_small_to_correct_still_tells_when_capture_began() -> Result<()> {
     // The first estimates alone would place it before the timeline.
     assert!(take.lead > 48_000 && take.original.is_none());
     assert_eq!((time(&take.path), take.notices.as_str()), (Some(0), ""));
+    Ok(())
+}
+
+#[test]
+fn the_time_goes_to_the_recording_and_not_to_its_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (mut capture, mut queue, shared, files) = queued(&armed, 9000);
+    push(&mut capture, &block(4, 0..500));
+    let (_, mut written) = finish(capture, &mut queue, &shared, files);
+    let (path, file) = written.remove(0)?;
+    // Meanwhile another recording gets the name.
+    let moved = dir.path().join("Moved.wav");
+    std::fs::rename(&path, &moved)?;
+    std::fs::copy(&moved, &path)?;
+    brotools_engine::stamp(&file.unwrap(), 700)?;
+    assert_eq!((time(&path), time(&moved)), (None, Some(700)));
+    check(&moved, Inputs::Mono(0), 0..500);
     Ok(())
 }
