@@ -53,7 +53,7 @@ impl Session {
             let next = old.range(from + 1..).next().map(|m| *m.0);
             let (end, new) = match (reach, next) {
                 (Reach::End, _) | (Reach::Meter, None) => {
-                    doc.set_meters(from..u64::MAX, meter, None)?;
+                    doc.set_meters(bar, from..u64::MAX, meter, None)?;
                     return Ok(bar);
                 }
                 (Reach::Meter, Some(next)) => (next, fitting(next - from, meter, song.ppq)),
@@ -62,7 +62,15 @@ impl Session {
             if new == 0 {
                 return Err("choose one or more bars".into());
             }
-            let after = old.range(..=end).next_back().map(|m| *m.1);
+            let there = old.range(..=from).next_back().map(|m| *m.1);
+            let one = next.is_none_or(|n| n >= end) && there.unwrap_or_default() == meter;
+            if one && matches!(reach, Reach::Bars { old, new } if old == new) {
+                return bar.checked_add(new).ok_or(FAR.into());
+            }
+            // Its bytes say more than the meter does.
+            let signs = song.events.iter().filter(|e| e.meta == Some(METER));
+            let after = signs.take_while(|e| e.tick <= end).last();
+            let after = after.map_or_else(|| Meter::default().data(), |e| e.data.clone());
             let long = new.checked_mul(meter.bar(song.ppq)).ok_or(FAR)?;
             let to = from.checked_add(long.div_ceil(64)).ok_or(FAR)?;
             if to > end {
@@ -70,23 +78,42 @@ impl Session {
             } else if to < end {
                 doc.take_ticks(to..end, realign)?;
             }
-            doc.set_meters(from..to, meter, Some(after.unwrap_or_default()))?;
-            bar.checked_add(new).ok_or(FAR.into())
+            doc.set_meters(bar, from..to, meter, Some(after))?;
+            let behind = bar.checked_add(new).ok_or(FAR)?;
+            let song = doc.gathered();
+            if tick_of(&meters(&song), song.ppq, first(behind)).ok() != Some(to) {
+                return Err(
+                    "the notes of this session have no tick where these bars end. \
+                            Choose another meter or number of bars"
+                        .into(),
+                );
+            }
+            Ok(behind)
         })
     }
     /// One meter in a range, and another behind it unless one begins there.
-    fn set_meters(&mut self, range: Range<u64>, meter: Meter, after: Option<Meter>) -> Result<()> {
+    fn set_meters(
+        &mut self,
+        bar: u64,
+        range: Range<u64>,
+        meter: Meter,
+        after: Option<Vec<u8>>,
+    ) -> Result<()> {
         let mut song = self.gathered();
         let all = meters(&song);
-        let before = all.range(..range.start).next_back().map(|m| *m.1);
-        let before = before.unwrap_or_default();
+        let ahead = all.range(..range.start).map(|m| (*m.0, *m.1));
+        let ahead = ahead.collect::<std::collections::BTreeMap<_, _>>();
+        let before = ahead.last_key_value().map(|m| *m.1).unwrap_or_default();
+        // Behind a bar that was cut short only a sign says where the next begins.
+        let falls = tick_of(&ahead, song.ppq, first(bar)).ok() == Some(range.start);
         song.events
             .retain(|e| e.meta != Some(METER) || !range.contains(&e.tick));
-        if meter != before || range.start == 0 {
+        if meter != before || range.start == 0 || !falls {
             song.events.push(meter.sign(range.start));
         }
-        if let Some(after) = after.filter(|a| *a != meter && !all.contains_key(&range.end)) {
-            song.events.push(after.sign(range.end));
+        let after = after.filter(|a| *a != meter.data() && !all.contains_key(&range.end));
+        if let Some(after) = after {
+            song.events.push(song::sign(range.end, METER, after));
         }
         self.put_song(song)
     }
