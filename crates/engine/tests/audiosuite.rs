@@ -1,6 +1,6 @@
 //! Plug-ins printed into real files.
 use brotools_engine::{
-    Clip, Fades, MediaPool, Result, Session, Take, Track,
+    Clip, Clips, Fades, GainPoint, Locked, MediaPool, Result, Session, Take, Track,
     audiosuite::{AudioSuite, Files, Handles, Pass, Progress, Target},
     file_sha256,
 };
@@ -450,4 +450,250 @@ fn a_chosen_clip_leaves_its_neighbour_alone() {
     assert_eq!(files.len(), 1);
     assert_eq!(doc.tracks[0].clips[0], rig.doc.tracks[0].clips[0]);
     assert_eq!(spans(&doc.tracks[0])[1], (800, 0, 1_000));
+}
+
+/// Every way of making files.
+const MODES: [(Files, Pass); 4] = [
+    (Files::Individual, Pass::ClipByClip),
+    (Files::Individual, Pass::Selection),
+    (Files::Continuous, Pass::ClipByClip),
+    (Files::Continuous, Pass::Selection),
+];
+/// Nothing but unity gain.
+fn unity() -> AudioSuite {
+    AudioSuite::new("trim")
+}
+/// A plug-in that changes nothing has to leave the sound as it was.
+fn unchanged(rig: &mut Rig, range: Range<u64>, modes: &[(Files, Pass)], what: &str) {
+    let doc = rig.doc.clone();
+    let before = rig.play(&doc);
+    for &(files, pass) in modes {
+        let mut job = unity();
+        (job.files, job.pass) = (files, pass);
+        for handles in [Handles::Frames(0), Handles::Frames(300)] {
+            job.handles = handles;
+            let (doc, _) = rig.render(&job, range.clone()).unwrap();
+            let after = rig.play(&doc);
+            let end = before.len().min(after.len());
+            for n in 0..end {
+                for side in 0..2 {
+                    let (a, b) = (before[n][side], after[n][side]);
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "{what} {files:?} {pass:?} {n}: {a} {b}"
+                    );
+                }
+            }
+        }
+    }
+}
+fn point(frame: u64, gain: f32, step: bool) -> GainPoint {
+    GainPoint { frame, gain, step }
+}
+#[test]
+fn overlapping_clips_keep_all_of_their_sound() {
+    let (a, b) = (
+        clip("mono.wav", 0, 0, 1_000),
+        clip("mono.wav", 600, 2_000, 1_000),
+    );
+    let mut rig = Rig::new(vec![vec![a.clone(), b.clone()]]);
+    unchanged(&mut rig, 0..1_600, &MODES, "a sum");
+    // One of them completely inside the other, and wide.
+    let small = clip("wide.wav", 300, 1_000, 200);
+    let mut rig = Rig::new(vec![vec![a.clone(), small]]);
+    unchanged(&mut rig, 0..1_000, &MODES, "inside");
+    let (mut a, mut b) = (a, b);
+    let fades = |first, end, fade_in, fade_out| {
+        Some(Fades {
+            in_shape: Default::default(),
+            out_shape: Default::default(),
+            first,
+            end,
+            fade_in,
+            fade_out,
+        })
+    };
+    a.fades = fades(0, 1_000, 0, 400);
+    b.fades = fades(2_000, 3_000, 400, 0);
+    let mut rig = Rig::new(vec![vec![a, b]]);
+    unchanged(&mut rig, 0..1_600, &MODES, "a crossfade");
+}
+#[test]
+fn a_hidden_layer_stays_hidden() {
+    let mut over = clip("mono.wav", 300, 2_000, 400);
+    over.props.layer = 1;
+    let under = clip("mono.wav", 0, 0, 1_000);
+    let mut rig = Rig::new(vec![vec![under.clone(), over.clone()]]);
+    unchanged(&mut rig, 0..1_000, &MODES, "a hole");
+    // Nothing is left of the lower one.
+    over.start = 0;
+    over.frames = 1_000;
+    let mut rig = Rig::new(vec![vec![under, over]]);
+    unchanged(&mut rig, 0..1_000, &MODES, "all of it");
+}
+#[test]
+fn gain_lines_are_heard_once() {
+    let mut one = clip("mono.wav", 500, 700, 2_000);
+    one.gain = 0.8;
+    one.props.line = [
+        point(200, 0.5, false),
+        point(1_200, 1., false),
+        point(1_800, 0.25, true),
+        point(2_400, 0.75, false),
+    ]
+    .into();
+    let mut rig = Rig::new(vec![vec![one]]);
+    for range in [500..2_500, 900..1_700] {
+        unchanged(&mut rig, range, &MODES, "a line");
+    }
+    // On its own the clip keeps the line, and the file has full level.
+    let (doc, files) = rig.render(&unity(), 500..2_500).unwrap();
+    assert!(!doc.tracks[0].clips[0].props.line.is_empty());
+    near(&read(&files[0]).1, (700..2_700).map(tone));
+    // Echoes go on behind a line that ends in silence.
+    rig.doc.tracks[0].clips[0].props.line = [point(700, 1., false), point(2_700, 0., false)].into();
+    let mut echo = AudioSuite::new("verb");
+    echo.handles = Handles::Frames(0);
+    let (doc, _) = rig.render(&echo, 500..40_000).unwrap();
+    let sound = rig.play(&doc);
+    assert!(sound[3_000..].iter().any(|x| x[0].abs() > 1e-4));
+}
+#[test]
+fn a_preview_has_the_gain_of_the_print() {
+    let mut one = clip("mono.wav", 1_000, 500, 1_000);
+    one.gain = 0.5;
+    one.props.line = [point(0, 1., false), point(1_500, 0.2, false)].into();
+    let mut rig = Rig::new(vec![vec![one]]);
+    let project = rig.project();
+    // Loud enough for a compressor, whose input must not have the gain yet.
+    for plugin in ["trim", "comp"] {
+        let Some(_) = brotools_engine::plugins::spec(plugin) else {
+            continue;
+        };
+        let job = AudioSuite::new(plugin);
+        let (doc, _) = rig.render(&job, 1_000..2_000).unwrap();
+        let print = rig.play(&doc);
+        let heard = job
+            .preview(
+                &rig.doc,
+                &project,
+                &mut rig.pool,
+                &first(1_000..2_000),
+                Path::new(""),
+                &Progress::default(),
+            )
+            .unwrap();
+        let heard = rig.play(&heard);
+        for n in 0..500 {
+            let (a, b) = (heard[n][0], print[1_000 + n][0]);
+            assert!((a - b).abs() < 1e-4, "{plugin} {n}: {a} {b}");
+        }
+    }
+}
+#[test]
+fn locked_and_frozen_clips_are_refused_before_any_file() {
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 2_000)]]);
+    rig.doc.tracks[0].clips[0].props.lock.edit = true;
+    let before = rig.names();
+    let error = rig.render(&unity(), 500..1_000).unwrap_err();
+    assert!(error.is::<Locked>(), "{error}");
+    assert_eq!(rig.names(), before);
+    // With leave it goes, and the rest stays locked.
+    let project = rig.project();
+    let mut doc = rig.doc.clone();
+    doc.allow_locked(|doc| {
+        let (pool, told) = (&mut rig.pool, Progress::default());
+        *doc = unity()
+            .render(doc, &project, pool, &first(500..1_000), &told)?
+            .0;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        spans(&doc.tracks[0]),
+        [(0, 0, 500), (500, 0, 500), (1_000, 1_000, 1_000)]
+    );
+    assert!(doc.tracks[0].clips.iter().all(|c| c.props.lock.edit));
+    // Outside of the range a lock is in nobody's way.
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 0, 0, 1_000),
+        clip("mono.wav", 1_000, 0, 1_000),
+    ]]);
+    rig.doc.tracks[0].clips[1].props.lock.edit = true;
+    rig.render(&unity(), 0..1_000).unwrap();
+}
+#[test]
+fn sync_points_and_groups_stay_in_their_place() {
+    let mut rig = Rig::new(vec![
+        vec![clip("mono.wav", 1_000, 2_000, 1_000)],
+        vec![clip("wide.wav", 1_200, 700, 500)],
+    ]);
+    rig.doc.tracks[0].clips[0].props.sync = Some(2_100);
+    rig.doc
+        .group_clips(&BTreeSet::from([0, 1]), 1_000..2_000, None)
+        .unwrap();
+    let whole = rig.doc.tracks[0].clips[0].span();
+    for (files, pass) in MODES {
+        for handles in [Handles::Frames(0), Handles::Frames(150)] {
+            let mut job = unity();
+            (job.files, job.pass, job.handles) = (files, pass, handles);
+            let (doc, _) = rig.render(&job, whole.clone()).unwrap();
+            let clips = [&doc.tracks[0].clips[0], &doc.tracks[1].clips[0]];
+            assert_eq!(clips[0].sync_point(), Some(1_100), "{files:?} {pass:?}");
+            let both = doc.whole_clips(&Clips::from([(0, 0)])).unwrap();
+            assert_eq!(both, Clips::from([(0, 0), (1, 0)]), "{files:?} {pass:?}");
+            assert_eq!(clips[0].span(), whole);
+        }
+    }
+    // Half of a group is no longer in one with the other half.
+    let (doc, _) = rig.render(&unity(), 1_000..1_400).unwrap();
+    let left = doc.whole_clips(&Clips::from([(0, 0)])).unwrap();
+    for (t, c) in left {
+        assert!(doc.tracks[t].clips[c].start < 1_400);
+    }
+}
+#[test]
+fn a_chosen_channel_is_all_there_is_in_the_print() {
+    let mut one = clip("wide.wav", 0, 0, 1_000);
+    one.props.channel = Some(1);
+    let mut rig = Rig::new(vec![vec![one]]);
+    unchanged(&mut rig, 0..1_000, &MODES, "a channel");
+}
+#[test]
+fn a_preview_takes_in_the_first_clip_alone() {
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 0, 0, 1_000),
+        clip("mono.wav", 400, 2_000, 1_000),
+    ]]);
+    let (project, folder) = (rig.project(), tempfile::tempdir().unwrap());
+    for reverse in [false, true] {
+        let mut job = if reverse {
+            AudioSuite::new("verb")
+        } else {
+            unity()
+        };
+        job.reverse = reverse;
+        let mut doc = job
+            .preview(
+                &rig.doc,
+                &project,
+                &mut rig.pool,
+                &first(0..1_400),
+                folder.path(),
+                &Progress::default(),
+            )
+            .unwrap();
+        if reverse {
+            // The sound as it was waits behind the print.
+            assert_eq!(doc.tracks.len(), 3);
+            assert_eq!((doc.tracks[0].gain, doc.tracks[1].gain), (1., 0.));
+            (doc.tracks[0].gain, doc.tracks[1].gain) = (0., 1.);
+        }
+        let sound = rig.play(&doc);
+        assert_eq!(doc.tracks[0].clips.len(), 1);
+        near(
+            &sound.iter().map(|x| x[0]).collect::<Vec<_>>()[..1_000],
+            (0..1_000).map(tone),
+        );
+    }
 }
