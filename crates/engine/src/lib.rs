@@ -917,6 +917,9 @@ impl Player {
         if frame < self.end {
             (self.end, self.until) = (frame, Some(frame));
             self.pos = self.pos.min(frame);
+            if let Some(graph) = &mut self.graph {
+                graph.end_at(frame);
+            }
             if let Some(keys) = &mut self.keys {
                 keys.end_at(frame);
             }
