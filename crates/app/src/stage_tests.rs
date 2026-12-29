@@ -268,6 +268,42 @@ fn a_change_that_runs_into_a_look_waits_for_the_next_block() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_jump_waits_for_the_faders_that_belong_to_it() -> Result<()> {
+    let mut desks = Vec::new();
+    for _ in 0..2 {
+        let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+        desk.constant = Some(0.);
+        let (_, player) = backing(desk.dir.path(), 48000, 40000)?;
+        let playing = desk.out.play(player, None)?;
+        desk.steps(20);
+        desks.push((desk, playing));
+    }
+    let [(desk, playing), (twin, other)] = &mut desks[..] else {
+        unreachable!()
+    };
+    let files = ["Backing.brotools", "Backing.wav"].map(|f| desk.dir.path().join(f));
+    let mut quiet = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
+    quiet.gain = 0.25;
+    let at = playing.ctrl.cursor();
+    // The block has read its faders, and has not looked for commands yet.
+    let (line, mixer) = (desk.out.line.clone(), playing.mixer.clone());
+    let (ctrl, track) = (playing.ctrl.clone(), quiet.clone());
+    desk.stage.after = Some(Box::new(move || {
+        let _together = Change::new(line);
+        ctrl.seek(30_000);
+        assert!(mixer.set(0, &track));
+    }));
+    assert_eq!(desk.step(), twin.step());
+    assert!(desk.stage.after.is_none());
+    assert_eq!(playing.ctrl.position.load(Relaxed), at + 64);
+    // From here on both are as if it had come between two blocks.
+    assert!(other.mixer.set(0, &quiet));
+    other.ctrl.seek(30_000);
+    assert_eq!(desk.steps(20), twin.steps(20));
+    assert_eq!(playing.ctrl.cursor(), 30_000 + 20 * 64);
+    Ok(())
+}
+#[test]
 fn a_player_runs_into_its_loop_and_ends_where_told() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // With a graph and without.
