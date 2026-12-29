@@ -498,10 +498,12 @@ impl Out {
     pub fn play(&mut self, player: Player, clock: Option<Arc<Clock>>) -> Result<Playback> {
         self.take_on(player, clock, None)
     }
-    /// The same, from exactly where the last one is by then. That one must not
-    /// be told to retire, which happens here once the new one plays.
-    pub fn follow(&mut self, player: Player, last: &Playback) -> Result<Playback> {
-        self.take_on(player, None, Some(last.ctrl.clone()))
+    /// The same, from exactly where the last one is by then. That one plays
+    /// until the new one starts, even if it is dropped before.
+    pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
+        let next = self.take_on(player, None, Some(last.ctrl.clone()))?;
+        last.followed = true;
+        Ok(next)
     }
     fn take_on(
         &mut self,
@@ -518,6 +520,7 @@ impl Out {
             inserts: player.controls(),
             line: self.line.clone(),
             clock: clock.clone(),
+            followed: false,
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
         program.follows = follows;
@@ -620,6 +623,8 @@ pub struct Playback {
     pub inserts: brotools_engine::plugins::Controls,
     line: Arc<Line>,
     clock: Option<Arc<Clock>>,
+    /// The stage ends it when the next one starts.
+    followed: bool,
 }
 impl Playback {
     pub fn failed(&self) -> bool {
@@ -636,7 +641,9 @@ impl Playback {
 }
 impl Drop for Playback {
     fn drop(&mut self) {
-        self.ctrl.retire.store(true, Relaxed);
+        if !self.followed {
+            self.ctrl.retire.store(true, Relaxed);
+        }
     }
 }
 
