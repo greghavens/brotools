@@ -75,8 +75,12 @@ fn unnumbered(
         0x2621 => {
             // From the back, where the next block starts.
             let end = last(0x2010).0 - 10;
-            let fits = |n: &usize| number(d, end - 4 * n - 2, 2) == *n;
-            let count = (1..60).find(fits).unwrap();
+            let fits = |n: &usize| {
+                let at = end - 4 * n - 2;
+                number(d, at, 2) == *n && number(d, at - 4, 4) == row
+            };
+            let most = (end - last(0x260d).1 - 6) / 4;
+            let count = (1..=most).find(fits).unwrap();
             (end - 4 * count - 6, count, last(0x2611).1 + 199)
         }
         _ => return (out, vec![], spots),
