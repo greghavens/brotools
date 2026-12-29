@@ -2,7 +2,8 @@
 //! the two dialogs, and the render that runs beside the window.
 use super::*;
 use brotools_engine::{
-    Bounce, Cancelled, Commit, CommitSource, Committed, Depth, Format, Kind, Track, Watch, discard,
+    Bounce, Cancelled, Commit, CommitSource, Committed, Depth, Format, Kind, Reserved, Track,
+    Watch, discard,
 };
 use egui::{Key as Button, Modifiers};
 use skin::*;
@@ -140,7 +141,7 @@ impl Drop for Job {
         if let Some(worker) = self.worker.take() {
             self.watch.cancel();
             if let Ok(Ok(made)) = worker.join() {
-                discard(&made.files);
+                let _ = discard(&made.files, "".into());
             }
         }
     }
@@ -354,8 +355,8 @@ impl Studio {
         self.freezer.job.is_some()
     }
     fn begin_freeze(&mut self, tracks: Vec<(usize, Option<usize>)>) -> Result<()> {
-        self.render("Freeze", move |doc, path, pool, watch| {
-            let files = doc.freeze_tracks(path, pool, &tracks, watch)?;
+        self.render("Freeze", move |doc, path, pool, reserved, watch| {
+            let files = doc.freeze_tracks(path, pool, &tracks, reserved, watch)?;
             Ok(Committed {
                 files,
                 ..Default::default()
@@ -366,7 +367,13 @@ impl Studio {
     fn render(
         &mut self,
         title: &'static str,
-        work: impl FnOnce(&mut Session, &std::path::Path, &mut MediaPool, &Watch) -> Result<Committed>
+        work: impl FnOnce(
+            &mut Session,
+            &std::path::Path,
+            &mut MediaPool,
+            &Reserved,
+            &Watch,
+        ) -> Result<Committed>
         + Send
         + 'static,
     ) -> Result<()> {
@@ -380,23 +387,24 @@ impl Studio {
         let before = self.doc.clone().ok_or("open a session")?;
         let mut doc = before.clone();
         let (path, mut pool) = (self.path.clone(), self.pool.clone());
+        let reserved = self.history.reserved(&self.path, &before);
         let watch = Arc::new(Watch::default());
         let seen = watch.clone();
         let worker = thread::Builder::new()
             .name("track-render".into())
             .spawn(move || {
                 let before = doc.clone();
-                let made = work(&mut doc, &path, &mut pool, &seen).map_err(|e| match e
-                    .is::<Cancelled>()
-                {
-                    true => String::new(),
-                    false => e.to_string(),
-                })?;
+                let made =
+                    work(&mut doc, &path, &mut pool, &reserved, &seen).map_err(|e| match e
+                        .is::<Cancelled>()
+                    {
+                        true => String::new(),
+                        false => e.to_string(),
+                    })?;
                 let new = doc != before;
                 // Decode the new audio here and not in the window.
                 if new && let Err(e) = doc.audition(&path, &mut pool) {
-                    discard(&made.files);
-                    return Err(e.to_string());
+                    return Err(discard(&made.files, e).to_string());
                 }
                 Ok(Rendered {
                     doc: new.then_some(doc),
@@ -444,10 +452,7 @@ impl Studio {
             true => self.rendered(job.before.clone(), doc, made.pool, made.tracks),
             false => Err("the session changed during the render".into()),
         };
-        if result.is_err() {
-            discard(&made.files);
-        }
-        result
+        result.map_err(|e| discard(&made.files, e))
     }
     /// Take the session over, with the new tracks chosen if there are any.
     fn rendered(
@@ -615,8 +620,8 @@ impl Studio {
             Dialog::Commit => {
                 let mut options = self.freezer.commit.clone();
                 options.range = range.filter(|_| self.freezer.edit);
-                self.render("Commit", move |doc, path, pool, watch| {
-                    doc.commit_tracks(path, pool, &options, watch)
+                self.render("Commit", move |doc, path, pool, reserved, watch| {
+                    doc.commit_tracks(path, pool, &options, reserved, watch)
                 })
             }
             Dialog::Bounce => {
@@ -630,8 +635,8 @@ impl Studio {
                         return;
                     }
                 }
-                self.render("Bounce", move |doc, path, pool, watch| {
-                    let files = doc.bounce_tracks(path, pool, &options, watch)?;
+                self.render("Bounce", move |doc, path, pool, reserved, watch| {
+                    let files = doc.bounce_tracks(path, pool, &options, reserved, watch)?;
                     Ok(Committed {
                         files,
                         ..Default::default()
