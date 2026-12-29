@@ -18,6 +18,7 @@ mod locations;
 mod media;
 mod menus;
 mod mix;
+mod names;
 mod notes;
 mod plugins;
 mod preflight;
@@ -525,6 +526,7 @@ impl Studio {
         // Solos follow every edit on the way, as single steps would have them.
         let mut solo = self.solo.clone();
         let ids = self.surfaces.ids.clone();
+        let hidden = self.board.hidden.clone();
         let mut places: Vec<_> = (0..doc.tracks.len()).map(Some).collect();
         let mut trail = plugins::Trail::new(&doc);
         while self.history.done() != done {
@@ -555,6 +557,8 @@ impl Studio {
         self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
+        self.board.hidden = hidden;
+        self.board.follow(&places);
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
@@ -566,13 +570,16 @@ impl Studio {
         let end = plan.end();
         let score = plan.into_score();
         let mut peaks = Vec::new();
-        for t in &doc.tracks {
-            peaks.push(
-                t.clips
-                    .iter()
-                    .map(|c| pool.peak_tiles(&path, doc.sample_rate, c, 8192))
-                    .collect::<Result<Vec<_>>>()?,
-            );
+        for (i, t) in doc.tracks.iter().enumerate() {
+            let own = t.clips.iter().map(|c| {
+                let tiles = pool.peak_tiles(&path, doc.sample_rate, c, 8192);
+                // What does not play may be missing.
+                match doc.is_active(i) {
+                    true => tiles,
+                    false => Ok(tiles.unwrap_or_default()),
+                }
+            });
+            peaks.push(own.collect::<Result<Vec<_>>>()?);
         }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
@@ -580,7 +587,6 @@ impl Studio {
             // Lights and heights belong to tracks that may have moved.
             self.meters.clear();
             self.heights.clear();
-            self.board.forget();
         }
         let kept = |d: &Session| edits::same_tracks(d, &doc);
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
@@ -606,10 +612,12 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.rack.follow(&places, old, &doc);
+                self.board.follow(&places);
             }
             _ => {
                 self.solo.reset();
                 self.rack.clear();
+                self.board.hidden = None;
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
@@ -625,6 +633,7 @@ impl Studio {
         self.cursor = self.cursor.min(end);
         self.selection = None;
         self.paste_target = None;
+        self.board.forget();
         self.drag = None;
         self.span = None;
         self.inspector = None;
@@ -691,6 +700,7 @@ impl Studio {
                 self.editing = Default::default();
                 self.unsaved = unsaved;
                 self.rack.clear();
+                self.board.hidden = None;
                 // Tempo rounding alone does not warrant an interruption.
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
                 self.left_out = left_out;
@@ -1014,20 +1024,19 @@ impl Studio {
                 };
                 if let Some(audio) = held.filter(|a| a.is_range()) {
                     let (track, at) = goal.ok_or("click the target lane first")?;
-                    let (span, mixed) = edits::permit(self.allowed(), &mut next, |doc| {
+                    let pasted = edits::permit(self.allowed(), &mut next, |doc| {
                         audio.replace(doc, track, at)
                     })?;
-                    let clip = audio.pasted(&next, track);
                     self.refresh(next, self.path.clone(), self.pool.clone())?;
                     self.history.record(before);
-                    self.cursor = span.range().start;
+                    self.cursor = at.min(self.end);
                     self.paste_target = Some(track);
-                    if mixed {
-                        // The range would take in audio of other tracks.
-                        self.selection = clip;
-                    } else {
-                        self.editing.made = Some(span.clone());
-                        self.span = Some(span);
+                    match pasted.span {
+                        Some(span) => {
+                            self.editing.made = Some(span.clone());
+                            self.span = Some(span);
+                        }
+                        None => self.selection = pasted.clip,
                     }
                     self.status = "Pasted range".into();
                     return Ok(());
@@ -1181,7 +1190,7 @@ impl Studio {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input() {
-            if self.track_shortcuts(ctx) || self.edit_shortcuts(ctx) {
+            if self.group_keys(ctx) || self.track_shortcuts(ctx) || self.edit_shortcuts(ctx) {
                 return;
             }
             let plain = |key| {
@@ -1952,6 +1961,7 @@ impl Studio {
                         let hit = find(from);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
                         self.paste_target = Some(i);
+                        self.board.pick(i);
                         self.selection = hit.map(|h| (i, h.0));
                         self.span = None;
                         self.drag = match (zone, hit) {
@@ -1979,6 +1989,7 @@ impl Studio {
                         let hit = find(at);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
                         self.paste_target = Some(i);
+                        self.board.pick(i);
                         self.span = None;
                         if zone == tools::Zone::Zoom {
                             zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
@@ -2050,6 +2061,10 @@ impl Studio {
                                     Stroke::new(1_f32, ink),
                                 );
                             }
+                        }
+                        if sides.is_empty() {
+                            let place = rect.shrink2(vec2(4., 0.));
+                            tracks::fitted(ui, place, 10., ink, "Offline");
                         }
                         clip_view::overlay(ui, &cp, clip, rect, x);
                         let edge = if selected { C::WHITE } else { C::BLACK };
