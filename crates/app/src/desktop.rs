@@ -1200,8 +1200,10 @@ impl Studio {
                     let pasted = edits::permit(self.allowed(), &mut next, |doc| {
                         audio.replace(doc, track, at)
                     })?;
-                    self.refresh(next, self.path.clone(), self.pool.clone())?;
-                    self.history.record(before);
+                    if next != before {
+                        self.refresh(next, self.path.clone(), self.pool.clone())?;
+                        self.history.record(before);
+                    }
                     self.cursor = at.min(self.end);
                     self.paste_target = Some(track);
                     match pasted.span {
