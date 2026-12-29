@@ -83,21 +83,21 @@ pub(super) enum Look {
     Preset(usize),
 }
 
-/// What was held when the mouse button came up, even if it was let go of
-/// before the window was drawn.
-pub(super) fn clicked_with(ctx: &egui::Context) -> Modifiers {
-    ctx.input(|i| {
-        let up = i.events.iter().rev().find_map(|e| match e {
-            egui::Event::PointerButton {
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers,
-                ..
-            } => Some(*modifiers),
-            _ => None,
-        });
-        up.unwrap_or(i.modifiers)
+/// Where the mouse button came up in this frame, and what was held then.
+/// Both can have changed again before the window is drawn.
+fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
+    i.events.iter().rev().find_map(|e| match e {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        } => Some((*pos, *modifiers)),
+        _ => None,
     })
+}
+pub(super) fn clicked_with(ctx: &egui::Context) -> Modifiers {
+    ctx.input(|i| released(i).map_or(i.modifiers, |r| r.1))
 }
 
 impl Studio {
@@ -300,14 +300,16 @@ impl Studio {
             self.look(if back { Look::Back } else { how });
         }
         // Dragged, a button goes on without steps.
-        let (origin, now) = press
-            .ctx
-            .input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+        let ends = press.drag_stopped();
+        let (origin, now) = press.ctx.input(|i| {
+            let up = released(i).filter(|_| ends).map(|r| r.0);
+            (i.pointer.press_origin(), up.or(i.pointer.latest_pos()))
+        });
         if press.drag_started() {
             self.zooming.dragged = origin.map(|at| (self.sight(), at));
         }
         // The last movement can come in the frame that ends the drag.
-        if (press.dragged() || press.drag_stopped())
+        if (press.dragged() || ends)
             && let (Some((from, origin)), Some(now)) = (self.zooming.dragged, now)
         {
             // Always from where it began, so the way back leads there again.
@@ -327,9 +329,7 @@ impl Studio {
                 _ => {}
             }
         }
-        if press.drag_stopped()
-            && let Some((was, _)) = self.zooming.dragged.take()
-        {
+        if ends && let Some((was, _)) = self.zooming.dragged.take() {
             self.keep_view(was);
         }
     }
