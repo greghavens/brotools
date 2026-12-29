@@ -54,7 +54,7 @@ impl Renderer {
         let mut frames = vec![[0.; 2]; count];
         self.begin(count, time, now);
         // As the device would ask for it.
-        frames.chunks_mut(1024).for_each(|f| self.fill(f));
+        frames.chunks_mut(1024).for_each(|f| self.fill(f, &[]));
         audio_io::place(out, channels, first, &frames);
         self.end(count, time);
     }
