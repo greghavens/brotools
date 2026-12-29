@@ -839,7 +839,7 @@ fn a_player_follows_the_last_one_to_the_frame() -> Result<()> {
         // A change holds the next one back while the last one plays.
         let change = desk.out.change();
         let player = desk.silence(48_000)?;
-        let next = desk.out.follow(player, &mut last, 0.into())?;
+        let next = desk.out.follow(player, &mut last)?;
         desk.step();
         let one = last.ctrl.position.load(Relaxed) - seen;
         assert!(one > 0);
@@ -864,10 +864,10 @@ fn what_is_heard_plays_until_the_next_one_starts() -> Result<()> {
     let first = a.ctrl.clone();
     let change = desk.out.change();
     let player = desk.silence(48_000)?;
-    let mut b = desk.out.follow(player, &mut a, 0.into())?;
+    let mut b = desk.out.follow(player, &mut a)?;
     drop(a);
     let player = desk.silence(48_000)?;
-    let c = desk.out.follow(player, &mut b, 0.into())?;
+    let c = desk.out.follow(player, &mut b)?;
     let second = b.ctrl.clone();
     drop(b);
     let mut at = first.position.load(Relaxed);
@@ -896,9 +896,9 @@ fn a_stop_ends_all_that_follow_each_other() -> Result<()> {
     let mut a = desk.out.play(player, None)?;
     desk.steps(4);
     let player = desk.silence(48_000)?;
-    let mut b = desk.out.follow(player, &mut a, 0.into())?;
+    let mut b = desk.out.follow(player, &mut a)?;
     let player = desk.silence(48_000)?;
-    let c = desk.out.follow(player, &mut b, 0.into())?;
+    let c = desk.out.follow(player, &mut b)?;
     let all = [&a, &b, &c].map(|p| p.ctrl.clone());
     drop((a, b));
     c.ctrl.end();
@@ -963,7 +963,7 @@ fn a_player_that_follows_goes_on_with_the_count_off() -> Result<()> {
     let mut old = desk.out.play_cued(player, None, None, 5000.into())?;
     let mut heard = desk.steps(4);
     let (_, player) = backing(desk.dir.path(), 48000, 40_000)?;
-    let next = desk.out.follow(player, &mut old, 0.into())?;
+    let next = desk.out.follow(player, &mut old)?;
     assert_eq!(next.ctrl.waits.load(Relaxed), 5000 - 4 * 256);
     heard.extend(desk.steps(40));
     let left = heard.as_chunks::<4>().0.iter().map(|f| f[0]);
@@ -1040,7 +1040,6 @@ fn a_change_reaches_a_count_off_with_one_block() -> Result<()> {
     muted.mute = true;
     let count = Count {
         frames: 20_000,
-        beats: 4,
         player: Some(sound),
     };
     let playing = desk
