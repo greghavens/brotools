@@ -3,7 +3,7 @@
 use super::*;
 use brotools_engine::{
     NoteChange,
-    midi::{Event, Note, NoteEdit, Score},
+    midi::{Event, MidiTrack, Note, NoteEdit, Score},
 };
 use egui::Pos2;
 use rulers::Bars;
@@ -741,8 +741,17 @@ impl Hand {
         }
         self.chosen = chosen;
     }
+    /// The same without a drag in progress.
+    pub fn at_rest(&self) -> Self {
+        Self {
+            drag: None,
+            rang: None,
+            ..self.clone()
+        }
+    }
     /// Choose what was chosen in an earlier state of the session, which has
-    /// come back.
+    /// come back. A note is known by its event, so on a track that has other
+    /// events by now it would be another note.
     pub fn again(&mut self, was: &Self, doc: &Session, shown: impl Fn(usize) -> bool) {
         let turn = self.turn + 1;
         *self = Self {
@@ -751,10 +760,13 @@ impl Hand {
             scope: was.scope.clone(),
             ..Self::default()
         };
-        let there = |(t, i): &&Id| {
-            let midi = doc.tracks.get(*t).and_then(|t| t.midi.as_ref());
-            shown(*t) && midi.is_some_and(|m| *i < m.events.len())
+        let same = |t: &usize| {
+            let now = doc.tracks.get(*t).and_then(|t| t.midi.as_ref());
+            let same = |(n, o): (&MidiTrack, _)| Arc::ptr_eq(&n.events, o) || n.events == *o;
+            shown(*t) && now.zip(was.seen.get(t)).is_some_and(same)
         };
+        let tracks: BTreeSet<usize> = was.seen.keys().copied().filter(same).collect();
+        let there = |(t, _): &&Id| tracks.contains(t);
         self.hold(doc, was.chosen.iter().filter(there).copied().collect());
     }
     /// Choose time by hand, which means every track in view.
