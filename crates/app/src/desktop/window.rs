@@ -73,12 +73,16 @@ pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modif
 }
 /// The choices of a pop-up, which scroll where the window is low.
 pub(super) fn choices(press: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
-    let room = press.ctx.content_rect().height();
-    egui::Popup::menu(press).show(|ui| {
-        egui::ScrollArea::vertical()
-            .max_height((room - 24.).max(80.))
-            .show(ui, add);
-    });
+    egui::Popup::menu(press).show(|ui| scrolled(ui, add));
+}
+/// Content of a pop-up that is never higher than its window.
+pub(super) fn scrolled(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let room = (ui.ctx().content_rect().height() - 24.).max(16.);
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        // It grows again with its window.
+        .min_scrolled_height(room)
+        .show(ui, add);
 }
 /// A lettered button at an exact place.
 pub(super) fn plate(ui: &mut egui::Ui, at: Rect, face: Key<'_>, word: &str) -> egui::Response {
