@@ -362,6 +362,11 @@ impl Pad {
     pub fn reset(&mut self) {
         self.valid = 0;
     }
+    /// As if it had held this all the time.
+    pub fn fill(&mut self, x: Frame) {
+        self.data.fill(x);
+        self.valid = self.data.len();
+    }
 }
 
 /// Frames between control updates, counted on the slot's own clock so block
