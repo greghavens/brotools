@@ -44,6 +44,8 @@ pub(super) enum Command {
     Quantize,
     /// Copy the selection of an alternate take to the main one.
     ToMain,
+    /// Automation without its clips.
+    Special(special::Special),
     /// Silences as the Strip Silence window found them.
     Strip(Vec<Silence>, Strip, Option<Naming>),
 }
@@ -69,7 +71,7 @@ impl Command {
     fn steady(&self, old: &Session, new: &Session) -> bool {
         match self {
             Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
-            Self::Color(..) => true,
+            Self::Color(..) | Self::Special(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
@@ -627,6 +629,7 @@ impl Studio {
             self.status = match command {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
+                Command::Special(_) => "No automation to change in the selection",
                 _ => "Nothing to change in the selection",
             }
             .into();
@@ -968,6 +971,7 @@ impl Studio {
                 }
                 "Copied the selection to the main playlist".into()
             }
+            Command::Special(how) => self.special(doc, *how)?.into(),
             Command::Strip(found, how, naming) => {
                 doc.strip_silence(found, *how, naming.as_ref())?;
                 self.kept(match how {
