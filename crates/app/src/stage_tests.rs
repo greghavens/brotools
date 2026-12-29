@@ -1031,3 +1031,35 @@ fn a_count_off_leaves_keys_and_live_buses_in_step() -> Result<()> {
     assert!(off.fold(0., f32::max) < 1e-4);
     Ok(())
 }
+#[test]
+fn a_change_reaches_a_count_off_with_one_block() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[])?;
+    let (_, sound) = backing(desk.dir.path(), 48000, 40_000)?;
+    let files = ["Backing.brotools", "Backing.wav"].map(|f| desk.dir.path().join(f));
+    let mut muted = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
+    muted.mute = true;
+    let count = Count {
+        frames: 20_000,
+        beats: 4,
+        player: Some(sound),
+    };
+    let playing = desk
+        .out
+        .play_cued(desk.silence(48_000)?, None, None, count)?;
+    let loud = |heard: &[f32]| heard.iter().any(|x| x.abs() > 1e-3);
+    assert!(loud(&desk.steps(20)));
+    // It runs into the look, so this block keeps what it had.
+    let out = desk.out.line.clone();
+    let mixer = playing.count.as_ref().unwrap().0.clone();
+    let held = Arc::new(std::sync::Mutex::new(None));
+    let keep = held.clone();
+    desk.stage.meddle = Some(Box::new(move || {
+        *keep.lock().unwrap() = Some(Change::new(out));
+        assert!(mixer.set(0, &muted));
+    }));
+    // As long as the change goes on, nothing of it is heard.
+    assert!(loud(&desk.steps(40).split_off(30 * 64 * 4)));
+    held.lock().unwrap().take();
+    assert!(!loud(&desk.steps(40).split_off(30 * 64 * 4)));
+    Ok(())
+}
