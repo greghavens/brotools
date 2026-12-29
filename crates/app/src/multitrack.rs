@@ -76,6 +76,11 @@ impl Armed {
         }
     }
 }
+/// Channels of the widest file, which decide how long a take can get.
+pub fn widest(armed: &[Armed]) -> u16 {
+    let files = armed.iter().flat_map(Armed::files);
+    files.map(|(_, channels)| channels).max().unwrap_or(1)
+}
 
 /// What one take shares between its callback, its writer and the desktop.
 pub struct Shared {
@@ -118,8 +123,7 @@ impl Shared {
         self.reserved.get_or_init(Reserved::default)
     }
     fn new(armed: &[Armed], rate: u32, passes: Option<Passes>, clock: Option<Arc<Clock>>) -> Self {
-        let width = armed.iter().map(|a| a.inputs.list().len() as u16).max();
-        let ceiling = record::riff_limit(width.unwrap_or(1));
+        let ceiling = record::riff_limit(widest(armed));
         // With a clock, how many frames precede the start is not yet known.
         let planned = passes.filter(|_| clock.is_none()).map(Passes::total);
         Self {
@@ -363,6 +367,11 @@ struct File {
 type Written = Vec<std::result::Result<Kept, String>>;
 /// A recording, and the open file itself, since another one may get its name.
 type Kept = (PathBuf, Option<std::fs::File>);
+
+/// A track with all of its files, or why it has no take.
+type Take = (usize, std::result::Result<Vec<Kept>, String>);
+/// The corrected files of a track and their lengths.
+type Fixes = Option<Vec<(Kept, u64)>>;
 
 /// Move everything queued to disk until told to stop, then publish each file.
 fn write(
@@ -852,9 +861,8 @@ impl Multitrack {
                 return Err("choose a new take filename".into());
             }
         }
-        let widths = armed.iter().map(|a| a.inputs.list().len() as u16);
         if let Some(p) = passes {
-            let width = widths.clone().max().unwrap_or(1);
+            let width = widest(armed);
             // An overdub also holds what was captured before playback.
             let spare = clock.as_ref().map_or(0, |c| c.spare(p.total()));
             if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
@@ -1042,7 +1050,15 @@ impl Multitrack {
         // What could not be deleted is told.
         let all = owners.into_iter().zip(written);
         let all = all.filter(|((_, track), w)| w.is_err() || !unwanted.contains(track));
-        let (owners, written): (Vec<_>, Vec<_>) = all.unzip();
+        let mut sides = all.collect::<Vec<_>>().into_iter().peekable();
+        let mut written = Vec::new();
+        while let Some((owner, file)) = sides.next() {
+            let mut files = vec![file];
+            while let Some((_, file)) = sides.next_if(|(o, _)| *o == owner) {
+                files.push(file);
+            }
+            written.push((owner.1, together(files)));
+        }
         self.shared.bound();
         let mut notices = self.notices();
         let clock = self.shared.clock.as_ref();
@@ -1070,11 +1086,8 @@ impl Multitrack {
         // Clocks that disagree this much tell no time.
         let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
-        let mut written = written.into_iter().zip(fixed);
-        for files in owners.chunk_by(|a, b| a == b) {
-            let ((_, track), files) = (files[0], files.len());
-            let (raws, fixes) = written.by_ref().take(files).unzip::<_, _, Vec<_>, Vec<_>>();
-            let take = together(raws).and_then(|raws| {
+        for ((track, files), fixes) in written.into_iter().zip(fixed) {
+            let take = files.and_then(|raws| {
                 let (paths, open) = raws.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
                 let kept = paths.iter().map(|p| p.display().to_string());
                 let kept = kept.collect::<Vec<_>>().join(" and ");
@@ -1100,7 +1113,7 @@ impl Multitrack {
                 if let Some(warp) = warp {
                     // Two devices always drift a little. Once corrected, that
                     // is no news.
-                    if let Some(fixes) = fixes.into_iter().collect::<Option<Vec<_>>>() {
+                    if let Some(fixes) = fixes {
                         take.warp = Some(warp);
                         for (side, ((path, file), length)) in fixes.into_iter().enumerate() {
                             if side == 0 {
@@ -1196,11 +1209,8 @@ fn add(notices: &mut String, note: &str) {
     notices.push_str(note);
 }
 /// Corrected copies beside the originals. All or none, so tracks stay aligned.
-fn correct(
-    written: &Written,
-    warp: retime::Warp,
-    reserved: &Reserved,
-) -> Option<Vec<Option<(Kept, u64)>>> {
+/// A track that has no take gets none.
+fn correct(written: &[Take], warp: retime::Warp, reserved: &Reserved) -> Option<Vec<Fixes>> {
     let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
         let folder = raw.parent().ok_or("no take directory")?;
         let temp = tempfile::Builder::new()
@@ -1210,7 +1220,8 @@ fn correct(
         let length = retime::retime(raw, temp.as_file(), warp)?;
         Ok((temp, length))
     };
-    let raws = written.iter().flatten().map(|(raw, _)| raw);
+    let good = written.iter().filter_map(|(_, files)| files.as_ref().ok());
+    let raws = good.flatten().map(|(raw, _)| raw);
     let raws = raws.collect::<Vec<_>>();
     let mut copies = Vec::with_capacity(raws.len());
     let workers = thread::available_parallelism().map_or(1, |n| n.get());
@@ -1229,12 +1240,11 @@ fn correct(
         let target = raw.with_file_name(format!("{stem} in time.wav"));
         Some((settle(temp, &target, reserved), length))
     };
-    Some(
-        written
-            .iter()
-            .map(|raw| raw.as_ref().ok().and_then(|(raw, _)| name(raw)))
-            .collect(),
-    )
+    let mut fixes = |(_, files): &Take| {
+        let files = files.as_ref().ok()?;
+        files.iter().map(|(raw, _)| name(raw)).collect()
+    };
+    Some(written.iter().map(&mut fixes).collect())
 }
 impl Drop for Multitrack {
     fn drop(&mut self) {
