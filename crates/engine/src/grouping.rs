@@ -59,24 +59,36 @@ impl Control {
             (-1., 1.)
         }
     }
+    /// The control as it is now, which rests elsewhere without automation.
     fn of(self, track: &mut Track) -> Option<&mut f32> {
+        let bare = track.is_control();
+        let still = track.props.automation.still.as_mut();
+        let (gain, pan) = match still {
+            Some(still) => (&mut still.gain, &mut still.pan),
+            None => (&mut track.gain, &mut track.pan),
+        };
         match self {
-            Self::Volume => Some(&mut track.gain),
-            Self::Left | Self::Right if track.is_control() => None,
-            Self::Left => match &mut track.pan {
-                Some(pan) => Some(&mut pan.left),
-                None => Some(&mut track.balance),
-            },
-            Self::Right => track.pan.as_mut()?.right.as_mut(),
-            Self::SendLevel(n) => Some(&mut track.routing.sends.get_mut(usize::from(n))?.gain),
-            Self::SendLeft(n) => {
-                let send = track.routing.sends.get_mut(usize::from(n))?;
-                Some(&mut send.pan.as_mut()?.left)
+            Self::Volume => return Some(gain),
+            Self::Left | Self::Right if bare => return None,
+            Self::Left => {
+                let balance = &mut track.balance;
+                return Some(pan.as_mut().map_or(balance, |p| &mut p.left));
             }
-            Self::SendRight(n) => {
-                let send = track.routing.sends.get_mut(usize::from(n))?;
-                send.pan.as_mut()?.right.as_mut()
-            }
+            Self::Right => return pan.as_mut()?.right.as_mut(),
+            _ => {}
+        }
+        let (Self::SendLevel(n) | Self::SendLeft(n) | Self::SendRight(n)) = self else {
+            return None;
+        };
+        let send = track.routing.sends.get_mut(usize::from(n))?;
+        let (gain, pan) = match &mut send.still {
+            Some(still) => (&mut still.gain, &mut still.pan),
+            None => (&mut send.gain, &mut send.pan),
+        };
+        match self {
+            Self::SendLevel(_) => Some(gain),
+            Self::SendLeft(_) => Some(&mut pan.as_mut()?.left),
+            _ => pan.as_mut()?.right.as_mut(),
         }
     }
 }
@@ -370,12 +382,12 @@ impl Session {
 
     /// Where the fader of a track stands, with what VCA masters add to it.
     pub fn fader(&self, track: usize) -> f32 {
-        let own = self.tracks[track].gain;
+        let own = self.tracks[track].level();
         own * self.lift(track)
     }
     fn lift(&self, track: usize) -> f32 {
         let masters = self.masters(track);
-        masters.iter().map(|&m| self.tracks[m].gain).product()
+        masters.iter().map(|&m| self.tracks[m].level()).product()
     }
     /// Move a fader or knob to a value, with its group. The others keep their
     /// distance, also after one of them ran into its end. With `absolute` they
