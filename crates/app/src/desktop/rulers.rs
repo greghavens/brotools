@@ -77,19 +77,53 @@ impl<'a> Bars<'a> {
     pub fn rate(&self) -> u32 {
         self.rate
     }
-    pub fn ppq(&self) -> u64 {
-        self.ppq
+    /// Where a place goes that moves by this many quarter notes, or nothing
+    /// ahead of the session. The first tempo also holds before the first bar.
+    pub fn along(&self, at: u64, quarters: f64, later: bool) -> Option<u64> {
+        let tempos = self.score.tempos();
+        let start = |i: usize| tempos.get(i).map(|t| t.0 as f64);
+        let long = |i: usize| f64::from(tempos[i].1) * f64::from(self.rate) / 1e6;
+        let (mut place, mut rest) = (at as f64, quarters);
+        loop {
+            let own = tempos.partition_point(|t| match later {
+                true => t.0 as f64 <= place,
+                false => (t.0 as f64) < place,
+            });
+            let own = own.max(1) - 1;
+            // Where that tempo ends on the way.
+            let edge = match later {
+                true => start(own + 1),
+                false => start(own).filter(|_| own > 0),
+            };
+            let need = rest * long(own);
+            match edge.filter(|e| (e - place).abs() < need) {
+                Some(edge) => {
+                    rest -= (edge - place).abs() / long(own);
+                    place = edge;
+                }
+                None => {
+                    let to = if later { place + need } else { place - need }.round();
+                    return (0. ..9e15).contains(&to).then_some(to as u64);
+                }
+            }
+        }
     }
-    /// The same place this many bars on or back, or the end of a shorter bar.
-    /// There is nothing ahead of the first bar.
-    pub fn bars_from(&self, tick: u64, by: u64, later: bool) -> Option<u64> {
+    /// Quarter notes from here to the same place this many bars on or back,
+    /// or to the end of a shorter bar. Before the first there are more like it.
+    pub fn bars_away(&self, at: u64, by: u64, later: bool) -> f64 {
+        let tick = self.tick(at);
         let bar = self.bar(tick);
-        let to = match later {
-            true => bar.checked_add(by)?,
-            false => bar.checked_sub(by).filter(|b| *b >= 1)?,
+        let into = fine(tick) - self.edge(bar);
+        let same = |to| (self.edge(to) + into).min(self.edge(to + 1));
+        let away = match (later, bar.checked_sub(by).filter(|b| *b >= 1)) {
+            (true, _) => same(bar + by).saturating_sub(fine(tick)),
+            (false, Some(to)) => fine(tick).saturating_sub(same(to)),
+            (false, None) => {
+                let more = u128::from(by + 1 - bar);
+                self.edge(bar) + more * self.meters[0].length(self.ppq)
+            }
         };
-        let place = self.edge(to) + (fine(tick) - self.edge(bar));
-        Some(narrow(place.min(self.edge(to + 1)).div_ceil(FINE)))
+        away as f64 / (FINE as f64 * self.ppq as f64)
     }
     pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
