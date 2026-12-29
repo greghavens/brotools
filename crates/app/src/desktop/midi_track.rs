@@ -95,7 +95,9 @@ impl Strip<'_> {
         let ours = at.is_some_and(|at| self.lane.contains(at) && hand.wants(&pane, at, m));
         // A drag belongs to the track it began on.
         if !ours || busy && !touch.dragged() && !touch.drag_stopped() {
-            if touch.clicked() || touch.drag_started() {
+            // Looking closer chooses nothing, so the notes stay chosen.
+            let looks = self.tool == tools::Tool::Zoom;
+            if !looks && (touch.clicked() || touch.drag_started()) {
                 hand.let_go();
             }
             return false;
