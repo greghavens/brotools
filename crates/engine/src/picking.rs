@@ -147,6 +147,15 @@ impl Session {
                     let part = parts.entry(how.pitches.then_some(n.key)).or_default();
                     part.extend([Some(n.on), n.off].into_iter().flatten());
                 }
+                // The copies get their own notes below. All of them at once could
+                // be more than a session can play.
+                let score = &score.notes[track];
+                let played = score.iter().flat_map(|n| [Some(n.on), n.off]);
+                let played = played.flatten().collect::<BTreeSet<_>>();
+                let bare = old.iter().enumerate();
+                let bare = bare.filter(|(n, _)| !played.contains(n));
+                let bare = bare.map(|(_, e)| e.clone()).collect();
+                doc.tracks[track].midi.as_mut().ok_or(GONE)?.events = Arc::new(bare);
                 let like = Duplicate {
                     copies: parts.len(),
                     alternates: false,
@@ -157,15 +166,14 @@ impl Session {
                 if new.len() != parts.len() || new.first() <= Some(&track) {
                     return Err(format!("{name} cannot be split").into());
                 }
-                let played = score.notes[track].iter();
-                let played = played.flat_map(|n| [Some(n.on), n.off]).flatten();
-                let played = played.collect::<BTreeSet<_>>();
                 let mut names = doc.names();
                 for (&i, (key, own)) in new.iter().zip(&parts) {
                     let last = old.len() - 1;
                     let stays = |(n, e): &(usize, &Event)| {
                         let other = !played.contains(n) && !tracks::conducts(e);
-                        let plain = e.meta.is_some() || how.controllers || sound(e);
+                        // An end that belongs to no note stays where it is.
+                        let note = e.meta.is_none() && matches!(e.status >> 4, 8 | 9);
+                        let plain = e.meta.is_some() || how.controllers && !note || sound(e);
                         *n == last || own.contains(n) || other && plain
                     };
                     let events = old.iter().enumerate().filter(stays);
@@ -178,16 +186,17 @@ impl Session {
                             tracks::free_name(&format!("{name} {}", key_name(*key)), &mut names);
                     }
                 }
+                let mut left = old;
                 if how.cut {
                     let gone = parts.into_values().flatten().collect::<BTreeSet<_>>();
-                    let events = old.iter().enumerate().filter(|(n, _)| !gone.contains(n));
-                    let events = events.map(|(_, e)| e.clone()).collect();
-                    doc.tracks[track].midi.as_mut().ok_or(GONE)?.events = Arc::new(events);
+                    let events = left.iter().enumerate().filter(|(n, _)| !gone.contains(n));
+                    left = Arc::new(events.map(|(_, e)| e.clone()).collect());
                 }
+                doc.tracks[track].midi.as_mut().ok_or(GONE)?.events = left;
                 let count = new.len();
                 made = made.into_iter().map(|i| i + count).chain(new).collect();
             }
-            Score::compile(doc)?;
+            doc.check_mix()?;
             Ok(made)
         })
     }
