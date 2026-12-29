@@ -238,7 +238,8 @@ impl Main {
 /// The session with these edits in it. Whatever has no record yet stays as it
 /// was, so compare the result with `unwritten`. Moves that were not written
 /// although they changed come back by name. They can be too small to notice in
-/// a comparison that allows for rounding.
+/// a comparison that allows for rounding. The last value says that the tracks
+/// could not get their order, and have the one of the original.
 pub(super) fn rewrite(
     raw: &[u8],
     doc: &document::Document,
@@ -247,7 +248,7 @@ pub(super) fn rewrite(
     before: &Session,
     (now, order): (&Session, &Order),
     shelf: &Shelf,
-) -> Result<(Vec<u8>, Vec<Lost>)> {
+) -> Result<(Vec<u8>, Vec<Lost>, bool)> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
     tree.most = shelf.most;
@@ -305,8 +306,9 @@ pub(super) fn rewrite(
     markers::write(&mut tree, clock, before, now);
     let bytes = tree.write()?;
     // Tracks that cannot move stay, and the comparison afterwards says so.
-    let moved = order::arrange(&bytes, doc, homes, order).ok().flatten();
-    Ok((moved.unwrap_or(bytes), refused))
+    let moved = order::arrange(&bytes, doc, homes, order);
+    let stuck = moved.is_err();
+    Ok((moved.ok().flatten().unwrap_or(bytes), refused, stuck))
 }
 /// The document after one attempt.
 struct Round {
