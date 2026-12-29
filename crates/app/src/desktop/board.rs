@@ -308,6 +308,7 @@ impl Studio {
         }
     }
     pub(super) fn choose(&mut self, tracks: BTreeSet<usize>) {
+        self.editors.edit.turn += 1;
         self.span = None;
         self.selection = None;
         self.paste_target = tracks.first().copied();
