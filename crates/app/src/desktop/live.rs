@@ -785,8 +785,9 @@ impl Studio {
                 true => &[".L", ".R"],
                 false => &[""],
             };
+            let ending = doc.container.ending();
             let mut names = (1..100_000).map(|n| {
-                let one = |side: &&str| folder.join(format!("{name}_{n:02}{side}.wav"));
+                let one = |side: &&str| folder.join(format!("{name}_{n:02}{side}.{ending}"));
                 sides.iter().map(one).collect::<Vec<_>>()
             });
             let free = |path: &PathBuf| {
