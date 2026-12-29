@@ -901,24 +901,22 @@ fn a_chosen_impulse_file_is_checked() -> Result<()> {
 }
 #[test]
 fn what_sounds_without_input_stops_at_an_early_end_and_rings_on() -> Result<()> {
-    const END: usize = 24_050;
-    let play = |samples: &[f32], chain: &[Insert], early: bool| -> Result<Vec<Frame>> {
+    let play = |samples: &[f32], chain: &[Insert], end: Option<usize>| -> Result<Vec<Frame>> {
         let bench = Bench::at(RATE, samples, chain)?;
         let mut p = bench.doc.prepare(&bench.dir.path().join("mix.json"))?;
-        if early {
-            p.end_at(END as u64);
-        }
+        end.into_iter().for_each(|end| p.end_at(end as u64));
         let mut out = vec![[0.; 2]; 72_000];
         p.play();
         out.chunks_mut(333).for_each(|part| p.render(part));
         Ok(out)
     };
     let nothing = vec![0.; 96_000];
-    let unity = play(&[1.; 96_000], &[], false)?[0][0];
+    let unity = play(&[1.; 96_000], &[], None)?[0][0];
     let verb = with("verb", &[("mix", 50.)]);
     let tone = with("signal", &[("freq", 750.)]);
-    // A delay ahead of it moves its end as well.
-    for waits in [false, true] {
+    // A delay ahead of it moves its end as well, even if all of it is shorter
+    // than the fade and hardly longer than the delay.
+    for (end, waits) in [(24_050, false), (24_050, true), (100, false), (100, true)] {
         let mut chain = vec![tone.clone(), verb.clone()];
         if waits {
             chain.insert(0, with("gate", &[("look_ahead", 1.), ("range", 0.)]));
@@ -926,27 +924,60 @@ fn what_sounds_without_input_stops_at_an_early_end_and_rings_on() -> Result<()> 
         let late = Bench::at(RATE, &nothing, &chain)?.latency()?;
         assert_eq!(late > 0, waits);
         // The same tone from a file, faded over 5 ms.
-        let mut file = play(&nothing, &chain[..chain.len() - 1], false)?;
+        let mut file = play(&nothing, &chain[..chain.len() - 1], None)?;
         for (n, x) in file.iter_mut().enumerate() {
-            let level = (END + late).saturating_sub(n).min(240) as f32 / 240.;
+            let level = (end + late).saturating_sub(n).min(240) as f32 / 240.;
             *x = x.map(|x| x / unity * level);
         }
         let file = file.iter().map(|x| x[0]).collect::<Vec<_>>();
-        let wanted = play(&file, std::slice::from_ref(&verb), false)?;
-        let got = play(&nothing, &chain, true)?;
+        let wanted = play(&file, std::slice::from_ref(&verb), None)?;
+        let got = play(&nothing, &chain, Some(end))?;
         let same = |(a, b): (&Frame, &Frame)| (a[0] - b[0]).abs() < 1e-5;
-        assert!(std::iter::zip(&got, &wanted).all(same), "{late}");
-        assert!(got[END + 1000..].iter().any(|x| x[0].abs() > 1e-3));
+        assert!(std::iter::zip(&got, &wanted).all(same), "{end} {late}");
+        assert!(got[end + 1000..].iter().any(|x| x[0].abs() > 1e-4));
     }
-    // The hiss of a tape, ahead of a reverb that adds next to nothing but keeps
+    // Hiss of a tape, ahead of a reverb that adds next to nothing but keeps
     // playback going.
-    let quiet = with("verb", &[("mix", 1.), ("gain", -24.)]);
-    let out = play(&nothing, &[with("tape", &[("noise", -24.)]), quiet], true)?;
-    let peak = |part: &[Frame]| part.iter().fold(0f32, |most, x| most.max(x[0].abs()));
-    let [before, after] = [&out[..END - 240], &out[END + 4800..]].map(peak);
+    let echo = [
+        ("hiss", 1.),
+        ("mix", 100.),
+        ("delay", 10.),
+        ("feedback", 0.),
+        ("wow", 0.),
+    ];
+    for hiss in [with("tape", &[("noise", -24.)]), with("tapeecho", &echo)] {
+        let name = hiss.plugin.clone();
+        let quiet = with("verb", &[("mix", 1.), ("gain", -24.)]);
+        let out = play(&nothing, &[hiss, quiet], Some(24_050))?;
+        let peak = |part: &[Frame]| part.iter().fold(0f32, |most, x| most.max(x[0].abs()));
+        let [before, after] = [&out[..23_810], &out[28_850..]].map(peak);
+        assert!(
+            before > 5e-5 && after > 0. && after < before / 20.,
+            "{name} {before} {after}"
+        );
+    }
+    Ok(())
+}
+/// Every other plug-in needs an input, whatever its settings are.
+#[test]
+fn only_known_plugins_sound_without_input() -> Result<()> {
+    let mut found = std::collections::BTreeSet::new();
+    for s in CATALOG.iter().filter(|s| s.role == Role::Audio) {
+        for p in s.params {
+            for value in [p.min, p.max] {
+                let mut insert = Insert::new(s.id);
+                insert.set(p, value);
+                // Longer than any delay is by default.
+                let out = Bench::new(&[0.; 24_000], insert)?.play(24_000, 512)?;
+                if out.iter().any(|f| *f != [0.; 2]) {
+                    found.insert(s.id);
+                }
+            }
+        }
+    }
     assert!(
-        before > 0.01 && after > 0. && after < before / 20.,
-        "{before} {after}"
+        found.iter().eq(&["dither", "signal", "tape", "tapeecho"]),
+        "{found:?}"
     );
     Ok(())
 }
