@@ -2024,6 +2024,14 @@ impl Studio {
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
+        // The toolkit ends a drag on Escape as if the button had been let go.
+        let held = matches!(
+            self.drag,
+            Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. })
+        );
+        if held && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.drag = None;
+        }
         let mut open_tempo = false;
         let p = ui.painter();
         let mut divisions = Vec::new();
