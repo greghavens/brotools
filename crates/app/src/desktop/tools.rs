@@ -372,6 +372,12 @@ pub(super) mod tests {
             let all = self.run(events, Default::default()).shapes;
             all.into_iter().map(|s| s.shape).collect()
         }
+        /// Whether a frame puts something on the clipboard of the system.
+        pub fn labels(&mut self) -> bool {
+            let out = self.run(vec![], Default::default());
+            let mut all = out.platform_output.commands.iter();
+            all.any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+        }
         /// Keys that went up again before the frame began.
         pub fn quick(&mut self, events: Vec<egui::Event>) {
             self.run(events, Default::default());

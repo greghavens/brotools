@@ -1,0 +1,705 @@
+//! Notes of a stretch of time through the public session API.
+use brotools_engine::{
+    History, Moves, Paste, Phrase, Result, Session, Track,
+    midi::{Event, MidiTrack, Score},
+};
+use std::collections::BTreeSet;
+
+/// At 120 beats a minute and 480 ticks a beat, one tick is this many frames.
+const TICK: u64 = 50;
+
+fn event(tick: u64, status: u8, data: &[u8]) -> Event {
+    Event {
+        tick,
+        status,
+        meta: None,
+        data: data.to_vec(),
+    }
+}
+fn mark(tick: u64, meta: u8, data: &[u8]) -> Event {
+    Event {
+        meta: Some(meta),
+        ..event(tick, 0xff, data)
+    }
+}
+/// Notes as start, length and key.
+fn track(notes: &[(u64, u64, u8)], more: &[Event]) -> Track {
+    let mut events = more.to_vec();
+    for &(start, length, key) in notes {
+        events.push(event(start + length, 0x80, &[key, 7]));
+        events.push(event(start, 0x90, &[key, 100]));
+    }
+    // Ends come ahead of starts.
+    events.sort_by_key(|e| (e.tick, e.status >> 4 == 9));
+    let last = events.last().map_or(0, |e| e.tick);
+    events.push(mark(last, 0x2f, &[]));
+    let mut track = Track::auxiliary("Keys".into());
+    track.routing.auxiliary = false;
+    track.midi = Some(MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: events.into(),
+    });
+    track
+}
+fn session(tracks: Vec<Track>) -> Result<Session> {
+    let mut doc = serde_json::from_str::<Session>(
+        r#"{"version":1,"sample_rate":48000,"minimum_frames":480000,"tracks":[]}"#,
+    )?;
+    doc.tracks = tracks;
+    Score::compile(&doc)?;
+    Ok(doc)
+}
+/// Start, length and key of each note, in order.
+fn notes(doc: &Session, track: usize) -> Vec<(u64, u64, u8)> {
+    let score = Score::compile(doc).unwrap();
+    let events = &doc.tracks[track].midi.as_ref().unwrap().events;
+    let note = |n: &brotools_engine::midi::Note| {
+        let (on, off) = (events[n.on].tick, events[n.off.unwrap()].tick);
+        (on, off - on, n.key)
+    };
+    let mut all = score.notes[track].iter().map(note).collect::<Vec<_>>();
+    all.sort_unstable();
+    all
+}
+fn frames(from: u64, to: u64) -> std::ops::Range<u64> {
+    from * TICK..to * TICK
+}
+fn one(i: usize) -> BTreeSet<usize> {
+    BTreeSet::from([i])
+}
+
+const TUNE: [(u64, u64, u8); 4] = [(0, 300, 60), (240, 480, 64), (480, 240, 60), (960, 480, 67)];
+
+#[test]
+fn a_note_belongs_where_it_starts() -> Result<()> {
+    let bend = event(500, 0xe0, &[1, 2]);
+    let tempo = mark(600, 0x51, &[0x07, 0xa1, 0x20]);
+    let doc = session(vec![track(&TUNE, &[bend, tempo.clone()])])?;
+    let before = doc.clone();
+    let taken = doc.copy_notes(0, frames(480, 960))?;
+    assert!(!taken.is_empty() && taken.ticks == 480);
+    let mut next = doc.clone();
+    assert!(next.clear_notes(&one(0), frames(480, 960), false)?);
+    // The one from before still reaches into the range.
+    assert_eq!(notes(&next, 0), [TUNE[0], TUNE[1], TUNE[3]]);
+    let events = &next.tracks[0].midi.as_ref().unwrap().events;
+    assert!(events.contains(&tempo) && !events.iter().any(|e| e.status == 0xe0));
+    let mut history = History::default();
+    history.record(before.clone());
+    assert!(next.paste_phrase(0, 480 * TICK, &taken, Paste::Merge)?);
+    assert_eq!(notes(&next, 0), TUNE);
+    assert!(history.go(&mut next, 0) && next == before);
+    Ok(())
+}
+#[test]
+fn time_closes_and_opens_around_notes() -> Result<()> {
+    let marker = mark(960, 6, b"Verse");
+    let doc = session(vec![track(&TUNE, std::slice::from_ref(&marker))])?;
+    let mut next = doc.clone();
+    assert!(next.clear_notes(&one(0), frames(480, 960), true)?);
+    assert_eq!(
+        notes(&next, 0),
+        [(0, 300, 60), (240, 480, 64), (480, 480, 67)]
+    );
+    let events = &next.tracks[0].midi.as_ref().unwrap().events;
+    assert!(events.contains(&marker));
+    let mut next = doc.clone();
+    assert!(next.open_notes(&one(0), frames(480, 960))?);
+    let wanted = [
+        (0, 300, 60),
+        (240, 480, 64),
+        (960, 240, 60),
+        (1440, 480, 67),
+    ];
+    assert_eq!(notes(&next, 0), wanted);
+    assert!(next.clear_notes(&one(0), frames(480, 960), true)?);
+    assert_eq!(notes(&next, 0)[2..], TUNE[2..]);
+    Ok(())
+}
+#[test]
+fn copies_replace_merge_and_fill() -> Result<()> {
+    let doc = session(vec![
+        track(&TUNE, &[]),
+        track(&[(0, 100, 50), (700, 100, 50)], &[]),
+    ])?;
+    let bar = doc.copy_notes(1, frames(0, 240))?;
+    let mut next = doc.clone();
+    assert!(next.paste_notes(0, frames(480, 1080), &bar, Paste::Replace)?);
+    let wanted = [
+        TUNE[0],
+        TUNE[1],
+        (480, 100, 50),
+        (720, 100, 50),
+        (960, 100, 50),
+    ];
+    assert_eq!(notes(&next, 0), wanted);
+    let mut next = doc.clone();
+    assert!(next.paste_notes(0, frames(480, 720), &bar, Paste::Merge)?);
+    assert_eq!(notes(&next, 0).len(), 5);
+    assert_eq!(next.tracks[1], doc.tracks[1]);
+    let none = doc.copy_notes(1, frames(200, 400))?;
+    assert!(none.is_empty() && !next.paste_phrase(0, 0, &none, Paste::Merge)?);
+    Ok(())
+}
+#[test]
+fn a_note_inside_another_of_its_key_is_refused() -> Result<()> {
+    let doc = session(vec![
+        track(&[(0, 960, 60)], &[]),
+        track(&[(0, 100, 60), (0, 700, 62)], &[]),
+    ])?;
+    let short = doc.copy_notes(1, frames(0, 240))?;
+    let mut next = doc.clone();
+    for how in [Paste::Merge, Paste::Replace] {
+        let error = next.paste_phrase(0, 480 * TICK, &short, how).unwrap_err();
+        assert!(error.to_string().contains("inside another"), "{error}");
+        assert_eq!(next, doc);
+    }
+    // Side by side or overlapping they are both kept.
+    assert!(next.paste_phrase(0, 900 * TICK, &short, Paste::Merge)?);
+    assert_eq!(
+        notes(&next, 0),
+        [(0, 960, 60), (900, 100, 60), (900, 700, 62)]
+    );
+    Ok(())
+}
+#[test]
+fn notes_part_where_they_are_cut() -> Result<()> {
+    let mut doc = session(vec![track(&TUNE, &[])])?;
+    assert!(doc.separate_notes(&one(0), &[480 * TICK, 1_200 * TICK])?);
+    let wanted = [
+        (0, 300, 60),
+        (240, 240, 64),
+        (480, 240, 60),
+        (480, 240, 64),
+        (960, 240, 67),
+        (1200, 240, 67),
+    ];
+    assert_eq!(notes(&doc, 0), wanted);
+    assert!(!doc.separate_notes(&one(0), &[480 * TICK])?);
+    Ok(())
+}
+#[test]
+fn refusals_leave_all_notes_alone() -> Result<()> {
+    let mut doc = session(vec![track(&TUNE, &[])])?;
+    let before = doc.clone();
+    let taken = doc.copy_notes(0, frames(0, 480))?;
+    let late = u64::MAX / 2;
+    assert!(doc.paste_phrase(0, late, &taken, Paste::Merge).is_err());
+    assert!(doc.clear_notes(&one(5), frames(0, 480), false).is_err());
+    assert!(doc.clear_notes(&one(0), 10..10, false).is_err());
+    assert_eq!(doc, before);
+    Ok(())
+}
+/// Small numbers from a seed.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, most: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (self.0 >> 33) % most
+    }
+    fn tune(&mut self) -> Track {
+        // Notes of one key follow each other, so all of them can be told apart.
+        let mut all = Vec::new();
+        for key in [60, 64, 67] {
+            let mut at = self.roll(200);
+            for _ in 0..self.roll(6) {
+                let length = 1 + self.roll(300);
+                all.push((at, length, key));
+                at += length + self.roll(200);
+            }
+        }
+        let wheel = (0..self.roll(5)).map(|n| event(self.roll(1_000), 0xb0, &[1, n as u8]));
+        let wheel = wheel.collect::<Vec<_>>();
+        track(&all, &wheel)
+    }
+}
+/// Whether a note lies inside another of its key.
+fn nested(all: &[(u64, u64, u8)]) -> bool {
+    let inside = |a: &(u64, u64, u8), b: &(u64, u64, u8)| {
+        a.2 == b.2 && a.0 <= b.0 && b.0 + b.1 <= a.0 + a.1 && a.0 + a.1 >= b.0
+    };
+    let mut pairs = all.iter().enumerate();
+    pairs.any(|(i, a)| all.iter().enumerate().any(|(j, b)| i != j && inside(a, b)))
+}
+#[test]
+fn every_edit_moves_only_what_it_should() -> Result<()> {
+    let mut refused = 0;
+    for seed in 0..1_500 {
+        let mut dice = Dice(seed);
+        let doc = session(vec![dice.tune(), dice.tune()])?;
+        let from = dice.roll(1_000);
+        let to = from + 1 + dice.roll(500);
+        let (range, length) = (frames(from, to), to - from);
+        let old = notes(&doc, 0);
+        let kept = || old.iter().copied().filter(|n| !(from..to).contains(&n.0));
+        let whole = |doc: &Session| -> Result<()> {
+            let text = serde_json::to_vec(doc)?;
+            assert_eq!(serde_json::from_slice::<Session>(&text)?, *doc);
+            Ok(())
+        };
+
+        let mut next = doc.clone();
+        next.clear_notes(&one(0), range.clone(), false)?;
+        assert_eq!(notes(&next, 0), kept().collect::<Vec<_>>(), "clear {seed}");
+        whole(&next)?;
+
+        let mut next = doc.clone();
+        next.open_notes(&one(0), range.clone())?;
+        let later = |n: (u64, u64, u8)| {
+            if n.0 < from {
+                n
+            } else {
+                (n.0 + length, n.1, n.2)
+            }
+        };
+        let moved = old.iter().copied().map(later).collect::<Vec<_>>();
+        assert_eq!(notes(&next, 0), moved, "open {seed}");
+        whole(&next)?;
+
+        let mut next = doc.clone();
+        let near = |n: (u64, u64, u8)| (if n.0 < to { n.0 } else { n.0 - length }, n.1, n.2);
+        let mut moved = kept().map(near).collect::<Vec<_>>();
+        moved.sort_unstable();
+        match next.clear_notes(&one(0), range.clone(), true) {
+            Ok(_) => assert_eq!(notes(&next, 0), moved, "close {seed}"),
+            Err(_) => assert!(nested(&moved) && next == doc, "close {seed}"),
+        }
+        whole(&next)?;
+
+        // Its own part put back changes nothing.
+        let own = doc.copy_notes(0, range.clone())?;
+        let mut next = doc.clone();
+        assert!(
+            !next.paste_notes(0, range.clone(), &own, Paste::Replace)?,
+            "own {seed}"
+        );
+        assert_eq!(next, doc);
+
+        let phrase: Phrase = doc.copy_notes(1, range.clone())?;
+        for how in [Paste::Replace, Paste::Merge] {
+            let mut next = doc.clone();
+            let own = notes(&doc, 1);
+            let own = own.into_iter().filter(|n| (from..to).contains(&n.0));
+            let mut all = match how {
+                Paste::Merge => old.clone(),
+                _ => kept().collect(),
+            };
+            all.extend(own);
+            all.sort_unstable();
+            match next.paste_notes(0, range.clone(), &phrase, how) {
+                Ok(_) => assert_eq!(notes(&next, 0), all, "paste {seed}"),
+                Err(_) => {
+                    refused += 1;
+                    assert!(nested(&all) && next == doc, "paste {seed}");
+                }
+            }
+            assert_eq!(next.tracks[1], doc.tracks[1]);
+            whole(&next)?;
+        }
+    }
+    // Most of them go through.
+    assert!(refused < 1_000, "{refused}");
+    Ok(())
+}
+#[test]
+fn a_long_range_fills_at_once() -> Result<()> {
+    let mut doc = session(vec![track(&[(0, 100, 60), (120, 100, 64)], &[])])?;
+    let bar = doc.copy_notes(0, frames(0, 240))?;
+    let begun = std::time::Instant::now();
+    assert!(doc.paste_notes(0, frames(0, 240 * 50_000), &bar, Paste::Replace)?);
+    assert_eq!(notes(&doc, 0).len(), 100_000);
+    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+    Ok(())
+}
+
+#[test]
+fn controllers_alone_are_copied_cleared_and_pasted() -> Result<()> {
+    let more = [
+        event(240, 0xb0, &[10, 20]),
+        event(300, 0xb0, &[42, 5]),
+        event(310, 0xb0, &[7, 90]),
+        event(320, 0xe0, &[0, 80]),
+        event(330, 0xc0, &[4]),
+        event(1_000, 0xb0, &[10, 99]),
+        event(1_010, 0xb0, &[7, 33]),
+    ];
+    let old = session(vec![track(&TUNE, &more), track(&TUNE, &[])])?;
+    let mut doc = old.clone();
+    let has = |doc: &Session, track: usize, e: &Event| {
+        let events = &doc.tracks[track].midi.as_ref().unwrap().events;
+        events.contains(e)
+    };
+    let range = frames(240, 480);
+    let pan = doc.copy_controllers(0, range.clone(), Moves::Pan)?;
+    assert!(!pan.is_empty());
+    // The pan at the target goes, its volume and all notes stay.
+    assert!(doc.paste_controllers(0, frames(960, 1_200), &pan)?);
+    assert!(has(&doc, 0, &event(960, 0xb0, &[10, 20])));
+    assert!(has(&doc, 0, &event(1_020, 0xb0, &[42, 5])));
+    assert!(!has(&doc, 0, &more[5]) && has(&doc, 0, &more[6]));
+    assert_eq!(notes(&doc, 0), TUNE);
+    // Clearing pan leaves the rest, clearing all leaves the program.
+    assert!(doc.clear_controllers(&one(0), range.clone(), Moves::Pan)?);
+    let left = |doc: &Session| more[..5].iter().map(|e| has(doc, 0, e)).collect::<Vec<_>>();
+    assert_eq!(left(&doc), [false, false, true, true, true]);
+    assert!(doc.clear_controllers(&one(0), range.clone(), Moves::All)?);
+    assert_eq!(left(&doc), [false, false, false, false, true]);
+    assert_eq!(notes(&doc, 0), TUNE);
+    // Nothing there is nothing to change.
+    assert!(!doc.clear_controllers(&one(1), range, Moves::All)?);
+    assert_eq!(doc.tracks[1], old.tracks[1]);
+    Ok(())
+}
+#[test]
+fn a_range_holds_what_plays_in_it() -> Result<()> {
+    // Ticks 1, 3 and 5 play at frames 50, 150 and 250.
+    let all = [(1, 1, 60), (3, 1, 60), (5, 1, 60)];
+    let doc = session(vec![track(&all, &[])])?;
+    let left = |range| -> Result<Vec<_>> {
+        let mut next = doc.clone();
+        next.clear_notes(&one(0), range, false)?;
+        Ok(notes(&next, 0))
+    };
+    assert_eq!(left(51..151)?, [all[0], all[2]]);
+    assert_eq!(left(50..150)?, [all[1], all[2]]);
+    assert_eq!(left(150..251)?, [all[0]]);
+    assert_eq!(left(49..51)?, [all[1], all[2]]);
+    Ok(())
+}
+#[test]
+fn events_of_one_tick_keep_their_order() -> Result<()> {
+    // The pedal goes down ahead of the release, so the note sounds on.
+    let mut keys = track(&[], &[]);
+    let events = vec![
+        event(0, 0x90, &[60, 100]),
+        event(100, 0xb0, &[64, 127]),
+        event(100, 0x80, &[60, 0]),
+        event(200, 0xb0, &[64, 0]),
+        mark(200, 0x2f, &[]),
+    ];
+    keys.midi.as_mut().unwrap().events = events.clone().into();
+    let mut doc = session(vec![keys, track(&[(100, 50, 60)], &[])])?;
+    let before = doc.clone();
+    let all = doc.copy_notes(0, frames(0, 201))?;
+    assert!(!doc.paste_notes(0, frames(0, 201), &all, Paste::Replace)?);
+    assert_eq!(doc, before);
+    // A release still comes ahead of the next note there.
+    assert!(doc.paste_phrase(1, 0, &all, Paste::Merge)?);
+    assert_eq!(notes(&doc, 1), [(0, 100, 60), (100, 50, 60)]);
+    let made = &doc.tracks[1].midi.as_ref().unwrap().events;
+    assert_eq!(made[..3], events[..3]);
+    // Cutting elsewhere moves nothing either.
+    let mut doc = before.clone();
+    assert!(doc.separate_notes(&one(0), &[50 * TICK])?);
+    let made = &doc.tracks[0].midi.as_ref().unwrap().events;
+    assert_eq!(made[3..], events[1..]);
+    Ok(())
+}
+#[test]
+fn a_paste_that_is_too_much_is_refused_at_once() -> Result<()> {
+    let sysex = event(0, 0xf0, &[1; 60_000]);
+    let doc = session(vec![
+        track(&[], &[sysex]),
+        track(&[(0, 90_000, 60)], &[]),
+        track(&[], &[]),
+        Track::auxiliary("Bus".into()),
+    ])?;
+    let mut next = doc.clone();
+    let begun = std::time::Instant::now();
+    let big = doc.copy_notes(0, frames(0, 1))?;
+    assert!(
+        next.paste_notes(2, frames(0, 900_000), &big, Paste::Merge)
+            .is_err()
+    );
+    // Each copy goes on for long after the next one has begun.
+    let long = doc.copy_notes(1, frames(0, 1))?;
+    let error = next.paste_notes(2, frames(0, 80_000), &long, Paste::Merge);
+    assert!(error.unwrap_err().to_string().contains("at once"));
+    // There are no notes on a bus.
+    assert!(next.paste_phrase(3, 0, &long, Paste::Merge).is_err());
+    assert!(
+        next.paste_notes(3, frames(0, 9), &long, Paste::Merge)
+            .is_err()
+    );
+    assert_eq!(next, doc);
+    assert!(next.paste_notes(2, frames(0, 900), &long, Paste::Merge)?);
+    assert_eq!(notes(&next, 2).len(), 900);
+    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+    Ok(())
+}
+#[test]
+fn a_part_put_back_in_its_place_changes_nothing() -> Result<()> {
+    let mut keys = track(&[], &[]);
+    // Two notes end between pedals at one tick.
+    let events = vec![
+        event(0, 0x90, &[60, 100]),
+        event(0, 0x90, &[62, 100]),
+        event(100, 0xb0, &[64, 127]),
+        event(100, 0x80, &[60, 0]),
+        event(100, 0xb0, &[1, 5]),
+        event(100, 0x80, &[62, 0]),
+        event(100, 0xc0, &[8]),
+        event(100, 0xb0, &[1, 6]),
+        event(100, 0x90, &[64, 90]),
+        event(150, 0x80, &[64, 0]),
+        event(200, 0xb0, &[64, 0]),
+        mark(200, 0x2f, &[]),
+    ];
+    keys.midi.as_mut().unwrap().events = events.into();
+    let doc = session(vec![keys])?;
+    for (from, to) in [(50, 201), (100, 101), (0, 100), (0, 101), (100, 300)] {
+        let mut next = doc.clone();
+        let own = next.copy_notes(0, frames(from, to))?;
+        next.paste_notes(0, frames(from, to), &own, Paste::Replace)?;
+        assert_eq!(next, doc, "{from} {to}");
+        let own = next.copy_controllers(0, frames(from, to), Moves::All)?;
+        next.paste_controllers(0, frames(from, to), &own)?;
+        assert_eq!(next, doc, "controllers {from} {to}");
+        let all = next.copy_notes(0, frames(from, to))?;
+        next.paste_controllers(0, frames(from, to), &all)?;
+        assert_eq!(next, doc, "mixed {from} {to}");
+    }
+    Ok(())
+}
+#[test]
+fn notes_that_the_pedal_holds_count_too() -> Result<()> {
+    let pedal = [event(0, 0xb0, &[64, 127]), event(200_000, 0xb0, &[64, 0])];
+    let doc = session(vec![track(&[], &pedal), track(&[(1, 1, 60)], &[])])?;
+    let short = doc.copy_notes(1, frames(0, 4))?;
+    let mut next = doc.clone();
+    let error = next.paste_notes(0, frames(0, 20_000), &short, Paste::Merge);
+    assert!(error.unwrap_err().to_string().contains("at once"));
+    assert!(next.paste_notes(0, frames(0, 2_000), &short, Paste::Merge)?);
+    // Taking away the pedals that end them asks for as much.
+    let notes = (0..3_000).map(|n| (n * 4 + 1, 1, 60)).collect::<Vec<_>>();
+    let ups = (0..120).map(|n| event(n * 100 + 99, 0xb0, &[64, 0]));
+    let downs = (0..120).map(|n| event(n * 100 + 100, 0xb0, &[64, 127]));
+    let more = pedal
+        .into_iter()
+        .chain(ups)
+        .chain(downs)
+        .collect::<Vec<_>>();
+    let mut doc = session(vec![track(&notes, &more)])?;
+    let before = doc.clone();
+    let error = doc.clear_controllers(&one(0), frames(50, 12_099), Moves::All);
+    assert!(error.unwrap_err().to_string().contains("at once"));
+    assert_eq!(doc, before);
+    assert!(doc.clear_controllers(&one(0), frames(50, 500), Moves::All)?);
+    Ok(())
+}
+#[test]
+fn controllers_go_only_for_what_comes_in() -> Result<()> {
+    let late = event(90, 0xb0, &[7, 40]);
+    let own = [
+        event(10, 0xb0, &[7, 100]),
+        event(20, 0xb0, &[10, 3]),
+        event(30, 0xc0, &[5]),
+        event(35, 0xf0, &[1, 2, 0xf7]),
+    ];
+    let mixed = [
+        event(1, 0xc0, &[9]),
+        event(2, 0xf0, &[8, 0xf7]),
+        event(3, 0xb0, &[10, 70]),
+    ];
+    let doc = session(vec![
+        track(&[], &[late]),
+        track(&[(5, 20, 60)], &own),
+        track(&[(0, 9, 72)], &mixed),
+    ])?;
+    // The one copied controller does not fit in here.
+    let mut next = doc.clone();
+    let tail = doc.copy_controllers(0, frames(0, 100), Moves::All)?;
+    assert!(!next.paste_controllers(1, frames(0, 50), &tail)?);
+    assert_eq!(next, doc);
+    // Of a mixed phrase only the controllers are taken.
+    let all = doc.copy_notes(2, frames(0, 50))?;
+    assert!(next.paste_controllers(1, frames(0, 50), &all)?);
+    let events = &next.tracks[1].midi.as_ref().unwrap().events;
+    assert!(
+        [&own[0], &own[2], &own[3], &mixed[2]]
+            .iter()
+            .all(|e| events.contains(e))
+    );
+    assert!(
+        ![&own[1], &mixed[0], &mixed[1]]
+            .iter()
+            .any(|e| events.contains(e))
+    );
+    assert_eq!(notes(&next, 1), [(5, 20, 60)]);
+    Ok(())
+}
+#[test]
+fn controllers_keep_their_time_at_another_tempo() -> Result<()> {
+    // Half as fast from tick 960 on, where a tick is 100 frames.
+    let more = [
+        event(0, 0xb0, &[1, 10]),
+        event(240, 0xb0, &[1, 20]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+        event(1_300, 0xb0, &[1, 99]),
+    ];
+    let mut doc = session(vec![track(&[], &more)])?;
+    let at = |doc: &Session| {
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        let own = events.iter().filter(|e| e.status == 0xb0);
+        own.map(|e| (e.tick, e.data[1])).collect::<Vec<_>>()
+    };
+    let own = doc.copy_controllers(0, frames(0, 480), Moves::All)?;
+    assert!(doc.paste_controllers(0, 48_000..72_000, &own)?);
+    // The one behind the end of the range is still there.
+    let wanted = [(0, 10), (240, 20), (960, 10), (1_080, 20), (1_300, 99)];
+    assert_eq!(at(&doc), wanted);
+    assert!(doc.paste_controllers(0, 48_000..96_000, &own)?);
+    let twice = [(1_200, 10), (1_320, 20)];
+    assert_eq!(at(&doc), [&wanted[..4], &twice].concat());
+    Ok(())
+}
+#[test]
+fn controllers_that_meet_at_one_tick_keep_their_order() -> Result<()> {
+    let more = [
+        event(1, 0xc0, &[7]),
+        event(1, 0xb0, &[64, 127]),
+        event(2, 0xb0, &[64, 0]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+        event(961, 0xc0, &[7]),
+    ];
+    let mut doc = session(vec![track(&[], &more)])?;
+    let own = doc.copy_controllers(0, 0..200, Moves::All)?;
+    assert!(doc.paste_controllers(0, 48_040..48_240, &own)?);
+    let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+    let late = events.iter().filter(|e| e.tick >= 960 && e.status == 0xb0);
+    let pedal = late.map(|e| (e.tick, e.data[1])).collect::<Vec<_>>();
+    assert_eq!(pedal, [(961, 127), (961, 0)]);
+    Ok(())
+}
+#[test]
+fn a_controller_goes_to_the_nearest_tick() -> Result<()> {
+    let more = [
+        event(1, 0xb0, &[1, 10]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+    ];
+    let doc = session(vec![track(&[], &more)])?;
+    // One frame into the copy.
+    let own = doc.copy_controllers(0, 49..249, Moves::All)?;
+    for (at, tick) in [(48_000, 960), (48_040, 961), (48_060, 961), (48_105, 962)] {
+        let mut next = doc.clone();
+        assert!(next.paste_controllers(0, at..at + 200, &own)?);
+        let events = &next.tracks[0].midi.as_ref().unwrap().events;
+        assert!(events.contains(&event(tick, 0xb0, &[1, 10])), "{at}");
+    }
+    Ok(())
+}
+#[test]
+fn a_pedal_from_a_later_tick_stays_behind_the_release() -> Result<()> {
+    let more = [
+        event(1, 0xb0, &[64, 0]),
+        event(2, 0xb0, &[64, 127]),
+        event(3, 0xb0, &[64, 0]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+    ];
+    // A note ends right behind the first pedal, and one like it at 961.
+    let mut keys = track(&[], &more);
+    let midi = keys.midi.as_mut().unwrap();
+    let mut events = midi.events.to_vec();
+    events.insert(1, event(1, 0x80, &[60, 7]));
+    events.insert(0, event(0, 0x90, &[60, 100]));
+    let end = events.len() - 1;
+    events.insert(end, event(961, 0x80, &[60, 7]));
+    events.insert(end, event(900, 0x90, &[60, 100]));
+    events.sort_by_key(|e| e.tick);
+    let last = events.iter().position(|e| e.meta == Some(0x2f)).unwrap();
+    let mut close = events.remove(last);
+    close.tick = 961;
+    events.push(close);
+    midi.events = events.into();
+    let mut doc = session(vec![keys])?;
+    let stop = |d: &Session| Score::compile(d).unwrap().notes[0][1].stop;
+    let before = stop(&doc);
+    let own = doc.copy_controllers(0, 0..200, Moves::All)?;
+    assert!(doc.paste_controllers(0, 48_040..48_240, &own)?);
+    assert_eq!(stop(&doc), before);
+    Ok(())
+}
+#[test]
+fn ticks_that_play_together_stay_apart() -> Result<()> {
+    // At 32,000 ticks a beat a frame at 48 kHz holds more than one of them.
+    let more = [
+        event(2, 0xb0, &[1, 5]),
+        event(3, 0xb0, &[64, 127]),
+        event(4, 0xb0, &[64, 0]),
+        event(5, 0xb0, &[64, 127]),
+        event(90_000, 0xb0, &[64, 0]),
+    ];
+    let mut keys = track(&[(0, 2, 60), (3, 40, 62)], &more);
+    keys.midi.as_mut().unwrap().ppq = 32_000;
+    let doc = session(vec![keys])?;
+    for range in [0..80_000, 1..70_000, 2..9, 3..4, 0..3] {
+        let mut next = doc.clone();
+        let own = next.copy_controllers(0, range.clone(), Moves::All)?;
+        next.paste_controllers(0, range.clone(), &own)?;
+        assert_eq!(next, doc, "{range:?}");
+    }
+    Ok(())
+}
+#[test]
+fn shifted_controllers_never_change_places() -> Result<()> {
+    // Sustain goes down and up in one frame at 0.6 frames a tick.
+    let tempo = mark(0, 0x51, &[0x06, 0x1a, 0x80]);
+    let more = [
+        tempo,
+        event(3, 0xb0, &[64, 127]),
+        event(4, 0xb0, &[64, 0]),
+        event(90_000, 0xb0, &[64, 0]),
+    ];
+    let mut keys = track(&[(10, 14, 60)], &more);
+    keys.midi.as_mut().unwrap().ppq = 32_000;
+    let mut doc = session(vec![keys])?;
+    let stop = |d: &Session| Score::compile(d).unwrap().notes[0][0].stop;
+    let before = stop(&doc);
+    let own = doc.copy_controllers(0, 1..3, Moves::All)?;
+    assert!(doc.paste_controllers(0, 12..14, &own)?);
+    assert_eq!(stop(&doc), before);
+
+    // Each controller has a number of its own to tell them by.
+    let mut tried = 0;
+    for seed in 0..3_000 {
+        let mut dice = Dice(seed);
+        let speed = |dice: &mut Dice| (100_000 + dice.roll(900_000) as u32).to_be_bytes();
+        let (slow, fast) = (speed(&mut dice), speed(&mut dice));
+        let mut more = vec![mark(0, 0x51, &slow[1..]), mark(400, 0x51, &fast[1..])];
+        let mut tick = 0;
+        for n in 0..12 {
+            tick += dice.roll(4);
+            more.push(event(tick, 0xb0, &[1, n]));
+        }
+        let mut both = vec![track(&[], &more), track(&[], &[])];
+        let ppq = [480, 9_600, 32_000][dice.roll(3) as usize];
+        for t in &mut both {
+            t.midi.as_mut().unwrap().ppq = ppq;
+        }
+        let mut doc = session(both)?;
+        let from = dice.roll(20);
+        let range = from..from + 1 + dice.roll(400);
+        let Ok(own) = doc.copy_controllers(0, range.clone(), Moves::All) else {
+            continue;
+        };
+        let at = dice.roll(3_000);
+        if doc
+            .paste_controllers(1, at..at + range.end - range.start, &own)
+            .is_err()
+        {
+            continue;
+        }
+        tried += 1;
+        let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+        let made = events.iter().filter(|e| e.status == 0xb0);
+        let made = made.map(|e| e.data[1]).collect::<Vec<_>>();
+        assert!(made.is_sorted(), "{seed}: {made:?}");
+    }
+    assert!(tried > 1_000, "{tried}");
+    Ok(())
+}
