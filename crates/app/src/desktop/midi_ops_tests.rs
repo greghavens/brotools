@@ -79,16 +79,32 @@ fn key(w: &mut Shown, key: Key, modifiers: Modifiers) {
     }
 }
 
-/// Go to the first field and write there.
-fn write(w: &mut Shown, text: &str) {
-    for _ in 0..20 {
+/// Go on to the next field, or the nth one.
+fn go(w: &mut Shown, n: usize) {
+    let mut found = 0;
+    for _ in 0..60 {
         key(w, Key::Tab, Modifiers::NONE);
-        w.frame(vec![egui::Event::Text(text.into())]);
-        if Typed::of(&w.ctx).editing.is_some() {
+        w.frame(vec![]);
+        let at = w.ctx.memory(|m| m.focused());
+        let field = at.and_then(|id| egui::text_edit::TextEditState::load(&w.ctx, id));
+        found += usize::from(field.is_some());
+        if found == n {
             return;
         }
     }
     panic!("no field to write in");
+}
+fn write(w: &mut Shown, n: usize, text: &str) {
+    go(w, n);
+    w.frame(vec![egui::Event::Text(text.into())]);
+}
+fn wrong(w: &Shown) -> bool {
+    Typed::of(&w.ctx).unreadable().is_some()
+}
+/// What is written in the field that has the focus is replaced.
+fn rewrite(w: &mut Shown, text: &str) {
+    key(w, Key::A, Modifiers::COMMAND);
+    w.frame(vec![egui::Event::Text(text.into())]);
 }
 
 #[test]
@@ -144,7 +160,7 @@ fn a_key_opens_it_and_enter_applies_and_closes() -> Result<()> {
     let ops = &w.studio.editing.midi_ops;
     assert!(ops.open && ops.page == Page::Duration);
     let was = w.studio.cursor;
-    write(&mut w, "1");
+    write(&mut w, 1, "1");
     key(&mut w, Key::Enter, Modifiers::NONE);
     assert!(!w.studio.editing.midi_ops.open, "{}", w.studio.status);
     assert_eq!(w.studio.history.done(), 1);
@@ -198,37 +214,83 @@ fn transpose_has_its_key_whatever_is_selected() -> Result<()> {
 }
 #[test]
 fn a_value_that_cannot_be_read_applies_nothing() -> Result<()> {
-    for (page, wrong) in [
-        (Page::Transpose, "H3"),
-        (Page::Duration, "1|x"),
-        (Page::Velocity, "loud"),
+    // On the page of velocities the curve is ninth and chance the last.
+    for (page, n, bad) in [
+        (Page::Transpose, 1, "H3"),
+        (Page::Duration, 1, "1|x"),
+        (Page::Velocity, 1, "loud"),
+        (Page::Velocity, 9, "bent"),
+        (Page::Velocity, 12, "some"),
     ] {
         let mut w = window()?;
         mark(&mut w, 0..48_000, (2, 2));
         let before = w.studio.doc.clone();
+        w.studio.editing.midi_ops.levels.set = 100;
         w.studio.open_midi_ops(Some(page));
         w.frame(vec![]);
-        write(&mut w, wrong);
-        assert!(!Typed::of(&w.ctx).readable());
+        write(&mut w, n, bad);
+        assert!(wrong(&w), "{bad}");
         // It stays there and says so, however often one tries.
         for _ in 0..2 {
             key(&mut w, Key::Enter, Modifiers::NONE);
             assert!(w.studio.status.contains("marked"), "{}", w.studio.status);
             assert!(w.studio.editing.midi_ops.open);
             assert_eq!(w.studio.doc, before);
-            let kept = Typed::of(&w.ctx).wrong.into_values();
-            assert_eq!(kept.collect::<Vec<_>>(), [(wrong.to_owned(), false)]);
             w.frame(vec![]);
+            assert!(wrong(&w) && w.ctx.wants_keyboard_input());
         }
-        for _ in 0..wrong.len() {
-            key(&mut w, Key::Backspace, Modifiers::NONE);
-        }
-        w.frame(vec![egui::Event::Text("1".into())]);
+        rewrite(&mut w, "1");
         key(&mut w, Key::Enter, Modifiers::NONE);
         assert!(!w.studio.editing.midi_ops.open, "{}", w.studio.status);
         assert_eq!(w.studio.history.done(), 1);
         assert_ne!(w.studio.doc, before);
+        // The old text is gone for good.
+        w.studio.open_midi_ops(None);
+        w.frame(vec![]);
+        go(&mut w, n);
+        assert!(!wrong(&w));
+        key(&mut w, Key::Enter, Modifiers::NONE);
+        assert!(!w.studio.editing.midi_ops.open, "{}", w.studio.status);
     }
+    Ok(())
+}
+#[test]
+fn a_marked_value_waits_on_its_page_and_gets_the_focus() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 0..48_000, (2, 2));
+    let before = w.studio.doc.clone();
+    w.studio.open_midi_ops(Some(Page::Duration));
+    w.frame(vec![]);
+    write(&mut w, 1, "1|x");
+    // The next field can be read, but the first one still cannot.
+    write(&mut w, 1, "1");
+    key(&mut w, Key::Enter, Modifiers::NONE);
+    w.frame(vec![]);
+    assert!(w.studio.editing.midi_ops.open && wrong(&w));
+    assert_eq!(
+        w.ctx.memory(|m| m.focused()),
+        Typed::of(&w.ctx).unreadable()
+    );
+    // Another page does not mind, and leaves it marked.
+    w.studio.open_midi_ops(Some(Page::Transpose));
+    w.frame(vec![]);
+    assert!(!wrong(&w));
+    write(&mut w, 1, "1");
+    key(&mut w, Key::Enter, Modifiers::NONE);
+    assert_eq!(w.studio.history.done(), 1, "{}", w.studio.status);
+    assert!(!w.studio.editing.midi_ops.open);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.doc, before);
+    w.studio.open_midi_ops(Some(Page::Duration));
+    w.frame(vec![]);
+    assert!(wrong(&w));
+    // Backspace goes to the text, not to the clips.
+    write(&mut w, 1, "2");
+    key(&mut w, Key::Enter, Modifiers::NONE);
+    w.frame(vec![]);
+    key(&mut w, Key::Backspace, Modifiers::NONE);
+    assert_eq!(w.studio.doc, before);
+    assert!(w.studio.editing.midi_ops.open);
     Ok(())
 }
 #[test]
