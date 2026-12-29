@@ -1035,6 +1035,10 @@ pub(super) fn save(
     let mut now = now.part_sides(&before.session);
     save::follow(&mut now, &before.session);
     settle_paths(&mut now, project);
+    // The document cannot take another depth. Its pans go by their positions.
+    let depth = now.pan_depth;
+    now.set_pan_depth(before.session.pan_depth);
+    now.pan_depth = depth;
     let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
@@ -1267,6 +1271,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     let mut session = Session {
         grouping: Default::default(),
         timecode: Default::default(),
+        pan_depth: Default::default(),
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,
