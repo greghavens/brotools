@@ -1,5 +1,6 @@
 //! The Session Setup window: how the session counts time and stores audio.
 use super::*;
+use brotools_engine::PanDepth;
 use brotools_engine::timecode::{Rate, Timecode};
 use edits::Command;
 use skin::*;
@@ -76,7 +77,6 @@ impl Studio {
             (60., 0., 87., 91., "Bit Depth:", Some("32 Bit Float".into())),
             (84., 0., 87., 91., "Clock Source:", None),
             (108., 0., 87., 91., "System Delay:", None),
-            (132., 0., 87., 91., "Pan Depth:", None),
             (
                 36.,
                 200.,
@@ -102,6 +102,19 @@ impl Studio {
         }
 
         let mut act = None;
+        name(ui, 132., 0., 87., true, "Pan Depth:");
+        let face = Key::new("Pan Depth", "Level of a sound that is panned to the center");
+        let show = |depth: PanDepth| format!("{:.1} dB", depth.decibels());
+        let press = window::plate(ui, at(132., 91., 17., 103.), face, &show(doc.pan_depth));
+        window::choices(&press, |ui| {
+            for depth in PanDepth::ALL {
+                let on = depth == doc.pan_depth;
+                if ui.selectable_label(on, show(depth)).clicked() {
+                    act = Some(Command::Depth(depth));
+                    ui.close();
+                }
+            }
+        });
         name(ui, 108., 415., 110., true, "Timecode Rate:");
         let face = Key::new("Timecode Rate", "Frames per second of the session");
         let word = format!("{} fps", code.rate.name());
@@ -284,6 +297,27 @@ mod tests {
         assert_eq!(code(&studio), "29.97 drop 00:00:00;00");
         studio.run(Action::Undo(false))?;
         assert_eq!(code(&studio), "30 00:00:00:00");
+        Ok(())
+    }
+    #[test]
+    fn the_pan_depth_changes_the_center_of_all_tracks() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        let pan = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: -3.,
+        };
+        studio.doc.as_mut().unwrap().tracks[0].pan = Some(pan);
+        let ctx = egui::Context::default();
+        click(&ctx, &mut studio, "-3.0 dB");
+        click(&ctx, &mut studio, "-6.0 dB");
+        let doc = studio.doc.as_ref().unwrap();
+        assert_eq!(doc.pan_depth, PanDepth::Mono);
+        assert_eq!(doc.tracks[0].pan.unwrap().center, -6.);
+        studio.run(Action::Undo(false))?;
+        let doc = studio.doc.as_ref().unwrap();
+        assert_eq!(doc.pan_depth, PanDepth::Power);
+        assert_eq!(doc.tracks[0].pan, Some(pan));
         Ok(())
     }
     #[test]
