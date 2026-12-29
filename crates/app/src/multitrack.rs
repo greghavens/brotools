@@ -365,10 +365,16 @@ fn write(
     let publish = |(n, (file, fault)): (usize, (File, Option<String>))| {
         let retained = file.temp.path().to_owned();
         if shared.cancelled.load(Acquire) || shared.unwanted(n) {
-            let gone = file.temp.close();
-            return gone
-                .map(|()| (retained.clone(), None))
-                .map_err(|e| format!("could not delete {}: {e}", retained.display()));
+            let gone = file.temp.close().err();
+            let gone = gone.map(|e| format!("could not delete {}: {e}", retained.display()));
+            // This ended the other recordings too.
+            let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+            let fault = fault.map(|e| format!("recording write failed for {name}: {e}"));
+            let told = [fault, gone].into_iter().flatten().collect::<Vec<_>>();
+            return match told.is_empty() {
+                true => Ok((retained, None)),
+                false => Err(told.join(". ")),
+            };
         }
         if let Some(e) = fault {
             let kept = retained.display();
