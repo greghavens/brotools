@@ -68,7 +68,13 @@ enum How {
 
 /// Reads a length as the counter writes it. Bars are counted from `from` on,
 /// or up to it when the length goes backwards.
-fn read_length(units: Units, text: &str, from: u64, later: bool, bars: &Bars) -> Option<u64> {
+pub(super) fn read_length(
+    units: Units,
+    text: &str,
+    from: u64,
+    later: bool,
+    bars: &Bars,
+) -> Option<u64> {
     let text = text.trim();
     let rate = u128::from(bars.rate());
     let parts = |s: &str| {

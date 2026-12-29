@@ -228,6 +228,23 @@ impl<'a> Bars<'a> {
         let (beats, ticks) = self.beats(self.meter(bar), left);
         format!("{}|{beats}|{ticks:03}", reached - first)
     }
+    /// The frame of a place, whatever its bar has room for.
+    pub fn at(&self, [bar, beat, tick]: [u64; 3]) -> u64 {
+        self.frame(self.onward(bar, 0, beat.saturating_sub(1), tick))
+    }
+    /// The frame this many bars, beats and ticks on, which `length` tells.
+    pub fn on(&self, from: u64, [bars, beats, ticks]: [u64; 3]) -> u64 {
+        let tick = self.tick(from);
+        let bar = self.bar(tick);
+        let into = fine(tick) - self.edge(bar);
+        self.frame(self.onward(bar.saturating_add(bars), into, beats, ticks))
+    }
+    fn onward(&self, bar: u64, into: u128, beats: u64, ticks: u64) -> u64 {
+        let start = (self.edge(bar) + into).min(self.edge(bar.saturating_add(1)));
+        let beat = u128::from(beats) * self.meter(bar).beat(self.ppq);
+        let rest = u128::from(ticks) * u128::from(self.ppq) * FINE / u128::from(TICKS);
+        narrow((start + beat + rest).div_ceil(FINE))
+    }
     /// Bars in view, thinned so their numbers never touch.
     pub fn lines(&self, view: std::ops::Range<u64>, most: usize) -> Vec<(u64, u64)> {
         let (first, last) = (self.place(view.start).0, self.place(view.end).0);
@@ -279,6 +296,14 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
             bars.code.rate.show(at(to) - at(from))
         }
         other => show(other, to - from, bars),
+    }
+}
+/// The frame of a place that is written like this. A length starts at zero.
+pub(super) fn read(units: Units, text: &str, bars: &Bars) -> Option<u64> {
+    match units {
+        Units::Bars => Some(bars.at(beats::parts(text, [1, 1, 0]).ok()?)),
+        Units::Timecode => bars.code.spot(bars.code.rate.read(text.trim())?, bars.rate),
+        _ => edit_dialogs::read_length(units, text, 0, true, bars),
     }
 }
 /// Round timecodes in view. Those that drop frame skips give way to the next.
