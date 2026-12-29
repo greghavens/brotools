@@ -3,8 +3,8 @@
 //!
 //! Tracks are in the same order in the list of tracks, which has them three
 //! times, in the list of all tracks, in the mixer, in each marker and in window
-//! layouts. Audio and MIDI tracks have lists of their own. Groups have the
-//! places of their tracks, and folders the identifiers. This is how five real
+//! layouts. Audio and MIDI tracks have lists of their own. Groups and strips have
+//! the places of their tracks, and folders the identifiers. This is how five real
 //! sessions are. Any other layout keeps its order, and the comparison after a
 //! save names it.
 //!
@@ -16,6 +16,7 @@ use super::{
     document::Document,
     index,
     mixer::{Id, Kind, Mixer, TAG},
+    numbers::{Numbers, Of},
     save::Homes,
 };
 use brotools_engine::{Result, Session};
@@ -332,22 +333,24 @@ pub(super) fn all_tracks<'a>(c: &'a Container, ids: &[Id]) -> Result<Option<List
     }
     Ok(Some((list, rows)))
 }
-/// The rows of tracks of one kind. Playlists without a track can follow them.
+/// The rows of tracks of one kind in their new order.
+fn own_rows(mixer: &Mixer, order: &[usize], kind: Kind) -> Vec<usize> {
+    let strips = &mixer.strips;
+    let old = (0..strips.len()).filter(|&n| strips[n].kind == kind);
+    let old = old.collect::<Vec<_>>();
+    let new = order.iter().filter_map(|n| old.iter().position(|o| o == n));
+    new.collect()
+}
+/// The rows of tracks of one kind. Their other playlists follow them, and stay.
 fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) -> Result<()> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
-    let strips = &mixer.ok_or_else(unknown)?.strips;
-    let of = |kind: Kind| {
-        let old = (0..strips.len()).filter(|&n| strips[n].kind == kind);
-        let old = old.collect::<Vec<_>>();
-        let new = order.iter().filter_map(|n| old.iter().position(|o| o == n));
-        new.collect::<Vec<_>>()
-    };
+    let mixer = mixer.ok_or_else(unknown)?;
     for (kind, table, row, list) in [
         (Kind::Audio, 0x1015, 0x1014, true),
         (Kind::Instrument, 0x1058, 0x1057, true),
         (Kind::Instrument, 0x2004, 0x2005, false),
     ] {
-        let order = of(kind);
+        let order = own_rows(mixer, order, kind);
         if order.is_sorted() {
             continue;
         }
@@ -519,15 +522,6 @@ fn put_folders(
     Ok(())
 }
 
-/// Strips of the mixer hold the rows of their tracks and playlists as numbers, and
-/// nothing writes those yet. So no row can move or go. Tests can lift this.
-pub(super) fn rows_stay() -> bool {
-    #[cfg(test)]
-    return super::tests::rows_stay();
-    #[cfg(not(test))]
-    true
-}
-
 /// The document with its tracks in this order. None if they are, and an error if
 /// they cannot be put there.
 pub(super) fn arrange(
@@ -551,9 +545,7 @@ pub(super) fn arrange(
     if order.is_sorted() {
         return Ok(None);
     }
-    if rows_stay() {
-        return Err(unknown());
-    }
+    let numbers = Numbers::read(&c, doc)?;
     let mut out = Moves {
         data: c.data().to_vec(),
         spans: BTreeMap::new(),
@@ -575,6 +567,21 @@ pub(super) fn arrange(
     }
     groups(&c, &order, &mut out)?;
     put_folders(&c, &ids, folders, &order, &mut out)?;
+    let tracks = places(&order);
+    let audio = places(&own_rows(mixer, &order, Kind::Audio));
+    let midi = places(&own_rows(mixer, &order, Kind::Instrument));
+    let new = |of, old: usize| {
+        let all = match of {
+            Of::Tracks => &tracks,
+            Of::Audio => &audio,
+            Of::Midi => &midi,
+        };
+        all.get(old).copied().unwrap_or(old)
+    };
+    for (at, bytes) in numbers.renewed(new)? {
+        let at = out.place(u32::try_from(at)?)? as usize;
+        out.data[at..at + 4].copy_from_slice(&bytes);
+    }
     let table = c.blocks.last().ok_or_else(unknown)?;
     let mut data = std::mem::take(&mut out.data);
     index::follow(&mut data, table, |old| out.place(old), &out.rows)?;
