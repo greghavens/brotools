@@ -1644,11 +1644,11 @@ fn parts_of_a_note_remember_all_but_its_length() {
     assert_eq!(restored(&mut rig), parts);
     // Joined again, the whole is as long as it is now.
     let mut rig = performed();
-    let mut put = |doc: &mut Session| {
-        *doc = split.clone().unwrap();
+    let put = |doc: &mut Session| {
+        *doc = split.unwrap();
         Ok(BTreeSet::new())
     };
-    rig.studio.edit_midi(&mut put).unwrap();
+    rig.studio.edit_midi(put).unwrap();
     rig.frame(vec![]);
     let doc = rig.studio.doc.clone().unwrap();
     rig.ed.hand.choose(&doc, every(&doc));
