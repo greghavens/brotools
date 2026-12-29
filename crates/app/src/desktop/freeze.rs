@@ -400,6 +400,8 @@ impl Studio {
             return Err("save the session first".into());
         }
         self.commit_pending_mix();
+        // It can be over before anyone looks.
+        self.rest_rides();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut doc = before.clone();
         let (path, mut pool) = (self.path.clone(), self.pool.clone());
