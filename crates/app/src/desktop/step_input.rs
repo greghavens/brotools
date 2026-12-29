@@ -42,8 +42,12 @@ struct Walk {
     cursor: u64,
     /// Beginnings of the notes that were entered and have been there since.
     own: BTreeSet<Begin>,
-    /// The least length of the session that rests gave it, and the one before.
-    least: Option<(u64, Option<u64>)>,
+    /// The tick it began at, and the frame, which can lie beside it.
+    from: (u64, u64),
+    /// The least length of the session without the rests of these steps, and
+    /// those that they gave it. The history can bring any of them back.
+    least: Option<u64>,
+    made: BTreeSet<u64>,
 }
 /// Tick, channel, key and velocity.
 type Begin = (u64, u8, u8, u8);
@@ -429,7 +433,9 @@ impl Studio {
                 at: at.unwrap_or_default(),
                 cursor: self.cursor,
                 own: BTreeSet::new(),
-                least: None,
+                from: (tick, self.cursor),
+                least: doc.minimum_frames,
+                made: BTreeSet::new(),
             });
         }
         Ok(())
@@ -447,14 +453,12 @@ impl Studio {
         let before = walk.steps.place()?;
         let change = go(&mut walk.steps, &step)?;
         let after = walk.steps.place()?;
+        let start = walk.from;
         let frame = match after == before {
             true => self.cursor,
+            false if after == start.0 => start.1,
             false => self.score.frame_at_tick(after)?,
         };
-        // A paused player would put the cursor back.
-        if after != before && self.playback.is_some() {
-            self.end_playback("Stopped");
-        }
         if (change.is_some() || after != before)
             && let Err(e) = self.step_write(change, frame)
         {
@@ -465,6 +469,12 @@ impl Studio {
             return Err(e);
         }
         if after != before {
+            // A paused player would put the cursor back.
+            if self.playback.is_some() {
+                self.end_playback("Stopped");
+            }
+            // Redo comes back here too.
+            self.cursor = frame.min(self.end);
             self.action(Action::Seek(frame));
             if let Some(walk) = &mut self.editing.steps.walk {
                 walk.cursor = self.cursor;
@@ -501,8 +511,8 @@ impl Studio {
         };
         let now = self.doc.as_ref().and_then(|d| d.minimum_frames);
         // What earlier steps added goes, unless this one needs it.
-        let own = walk.least.filter(|l| now == Some(l.0));
-        let before = own.map_or(now, |l| l.1);
+        let own = now.is_some_and(|n| walk.made.contains(&n));
+        let before = if own { walk.least } else { now };
         self.edit_midi(|doc| {
             let written = match edits.is_empty() {
                 true => BTreeSet::new(),
@@ -527,7 +537,8 @@ impl Studio {
         let now = doc.minimum_frames;
         if let Some(walk) = &mut self.editing.steps.walk {
             walk.own.extend(begun);
-            walk.least = now.filter(|_| now != before).map(|n| (n, before));
+            walk.least = before;
+            walk.made.extend(now.filter(|_| now != before));
         }
         Ok(())
     }
