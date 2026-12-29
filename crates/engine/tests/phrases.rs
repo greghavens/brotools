@@ -842,3 +842,51 @@ fn copies_beside_audio_keep_every_note_inside() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_copy_that_rounds_onto_its_end_moves_back() -> Result<()> {
+    // Ticks of 50.2 frames.
+    let tempo = mark(0, 0x51, &502_000u32.to_be_bytes()[1..]);
+    let mut doc = session(vec![track(&[(201, 10, 60)], &[tempo])])?;
+    let before = doc.clone();
+    let mut range = 0..10_091;
+    for _ in 0..2 {
+        range = doc.repeat_notes(&one(0), range, 1, false, true)?;
+        assert!(!doc.copy_notes(0, range.clone())?.is_empty());
+    }
+    assert_eq!(notes(&doc, 0).len(), 3);
+    let mut doc = before;
+    let new = doc.copy_notes(0, 0..10_091)?;
+    doc.paste_once(&[(0, &new)], 10_091..20_182, Paste::Replace)?;
+    assert!(!doc.copy_notes(0, 10_091..20_182)?.is_empty());
+    Ok(())
+}
+#[test]
+fn notes_played_together_stay_together_on_every_track() -> Result<()> {
+    let play = |more: &[(u64, u64, u8)]| {
+        let own = [(100, 10, 60), (200, 10, 62)];
+        session(vec![track(&own, &[]), track(more, &[])])
+    };
+    let both = BTreeSet::from([0, 1]);
+    let start = |doc: &Session, track| {
+        let all = notes(doc, track);
+        let new = all.iter().filter(|n| n.0 > 200 && n.2 == 60);
+        new.map(|n| n.0).collect::<Vec<_>>()
+    };
+    // With room ahead on both tracks, and without on the second one.
+    for (more, at) in [
+        (vec![(100, 10, 60)], 300),
+        (vec![(0, 10, 61), (100, 10, 60)], 301),
+    ] {
+        let mut doc = play(&more)?;
+        let copies = [doc.copy_notes(0, 0..10_020)?, doc.copy_notes(1, 0..10_020)?];
+        let mut pasted = doc.clone();
+        doc.repeat_notes(&both, 0..10_020, 1, false, true)?;
+        assert_eq!((start(&doc, 0), start(&doc, 1)), (vec![at], vec![at]));
+        // The last note is inside all the same.
+        assert!(notes(&doc, 0).contains(&(400, 10, 62)));
+        let rows = [(0, &copies[0]), (1, &copies[1])];
+        pasted.paste_once(&rows, 10_020..20_040, Paste::Replace)?;
+        assert_eq!(pasted, doc);
+    }
+    Ok(())
+}
