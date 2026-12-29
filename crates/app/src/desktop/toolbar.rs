@@ -453,7 +453,7 @@ impl Studio {
                                 pos, button: egui::PointerButton::Primary, pressed: true, ..
                             } if place.contains(*pos))
                         });
-                        let presses = match (held || clicked, i.pointer.any_released()) {
+                        let presses = match (held || clicked, i.pointer.primary_released()) {
                             (false, _) => 0,
                             // A key pressed the button.
                             (true, false) if !held => 1,
