@@ -223,7 +223,18 @@ impl Session {
             return Ok(());
         }
         let masters = masters.iter().map(|&m| &self.tracks[m]);
-        track.gain *= masters.clone().map(|m| m.level()).product::<f32>();
+        let level = masters.clone().map(|m| m.level()).product::<f32>();
+        if let Some(still) = &mut track.props.automation.still {
+            if let Some(master) = masters.clone().find(|m| m.is_ridden()) {
+                return Err(format!(
+                    "{} has its automation off and cannot take over the moves of {}. Set it to read first.",
+                    track.name, master.name
+                )
+                .into());
+            }
+            still.gain *= level;
+        }
+        track.gain *= level;
         let moving = masters.filter(|m| m.is_ridden()).map(|m| &m.gain_points);
         let lanes = std::iter::once(&track.gain_points).chain(moving);
         let lanes = lanes.filter(|l| !l.is_empty()).cloned().collect();
@@ -660,9 +671,6 @@ impl Session {
             if !what.groups {
                 if what.automation {
                     self.apply(&mut t, &self.masters(i), lanes)?;
-                    if let Some(still) = &mut t.props.automation.still {
-                        still.gain = self.fader(i).min(automation::MAX_GAIN);
-                    }
                 } else {
                     t.set_level(self.fader(i));
                 }
