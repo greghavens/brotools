@@ -1206,6 +1206,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     }
     let mut session = Session {
         grouping: Default::default(),
+        timecode: Default::default(),
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,
