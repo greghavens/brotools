@@ -427,21 +427,26 @@ impl Studio {
     pub(super) fn start(&mut self, player: Player) -> Result<Playback> {
         self.open_out(player.sample_rate())?.play(player, None)
     }
-    /// Records and plays from the next block on.
+    /// Records and plays from the next block on. The armed tracks are `heard`
+    /// from the first one, or once they are punched.
     pub(super) fn start_take(
         &mut self,
         armed: &[Armed],
         player: Player,
         start: u64,
         passes: Option<Passes>,
+        heard: bool,
     ) -> Result<(Multitrack, Playback)> {
         self.open_out(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));
         let mut on = self.arm.only().clone();
-        on.extend(armed.iter().map(|a| a.track));
+        let taken = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
+        if heard {
+            on.extend(&taken);
+        }
         let mut ready = list.iter().map(|l| l.track).collect::<BTreeSet<_>>();
-        ready.retain(|i| on.contains(i) || self.arm.has(*i));
+        ready.retain(|i| on.contains(i) || taken.contains(i) || self.arm.has(*i));
         if !self.hears_all(&want, &list) {
             self.open_ear(&want, &list)?;
         }
