@@ -1561,14 +1561,55 @@ fn an_undo_is_not_overtaken_by_the_first_block() -> Result<()> {
 }
 #[test]
 fn an_undo_with_nothing_to_undo_frees_the_faders() -> Result<()> {
-    let mut room = Room::new()?;
-    room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
-        points(&[(0, 0.2, false), (40_000, 0.2, false)]);
-    mode(&mut room, 0, TOUCH);
-    room.play()?;
-    nudge(&mut room, 0, 0.9);
-    room.studio.run(Action::Undo(true))?;
-    near(heard(&mut room, 0), 0.2);
+    // Before anything was played, and in the middle of a pass.
+    for (how, blocks) in [(TOUCH, 0), (LATCH, 8), (WRITE, 8)] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.2, false), (47_000, 0.2, false)]);
+        mode(&mut room, 0, how);
+        room.play()?;
+        nudge(&mut room, 0, 0.9);
+        room.step(blocks);
+        room.studio.run(Action::Undo(true))?;
+        // A written fader takes a quarter of a second to go back.
+        room.step(60);
+        near(heard(&mut room, 0), 0.2);
+    }
+    Ok(())
+}
+#[test]
+fn a_jump_before_the_first_block_writes_nothing_on_the_way() -> Result<()> {
+    for (how, blocks) in [(WRITE, 0), (WRITE, 4), (TOUCH, 0)] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.2, false), (47_000, 1., false)]);
+        mode(&mut room, 0, how);
+        let before = doc(&room).tracks[0].clone();
+        room.play()?;
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.step(blocks);
+        let left = ctrl.cursor();
+        room.studio.run(Action::Seek(24_000))?;
+        if how == TOUCH {
+            // While the jump is still on its way.
+            nudge(&mut room, 0, 0.5);
+        }
+        room.step(8);
+        assert_eq!(ctrl.cursor(), 24_000 + 8 * 256);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        // A pass that ends returns within a quarter of a second.
+        for at in [left + 12_100, 18_000, 23_900] {
+            near(track.level_at(at), before.level_at(at));
+        }
+        let there = match (how, blocks) {
+            (TOUCH, _) => 0.5,
+            (_, 0) => before.level_at(24_000),
+            // It has been written once, and goes on in touch mode.
+            _ => before.level_at(25_000),
+        };
+        near(track.level_at(25_000), there);
+    }
     Ok(())
 }
 #[test]
