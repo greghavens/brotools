@@ -812,6 +812,29 @@ impl Session {
             })
         })
     }
+    /// Clear these ticks on every MIDI track, and move what begins later so
+    /// that their end is at `to`. Cues and lyrics go along.
+    pub(super) fn slide_ticks(&mut self, ticks: Range<u64>, to: u64) -> Result<bool> {
+        let tracks = (0..self.tracks.len()).filter(|&i| self.tracks[i].midi.is_some());
+        self.sheets(&tracks.collect(), |_, sheet| {
+            sheet.clear(&ticks);
+            // A text at the very start is about the track.
+            let marks =
+                |e: &Event| matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0;
+            let events = &mut sheet.events;
+            events.retain(|(e, _)| !marks(e) || !ticks.contains(&e.tick));
+            let place = |t: u64| (t - ticks.end).checked_add(to).ok_or(FAR);
+            for (e, _) in events.iter_mut() {
+                if marks(e) && e.tick >= ticks.end {
+                    e.tick = place(e.tick)?;
+                }
+            }
+            sheet.shift(ticks.start, |t| match t < ticks.end {
+                true => Some(t.min(to)),
+                false => place(t).ok(),
+            })
+        })
+    }
     /// Put the notes of a range behind it, this often, in place of what starts
     /// there or, with `shuffle`, ahead of it. Along with audio every copy begins
     /// where that of the audio does. Returns the range of the copies.
