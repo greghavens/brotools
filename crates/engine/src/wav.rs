@@ -64,8 +64,8 @@ pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
 struct Chunks {
     pos: u64,
     end: u64,
-    /// Bytes in the file, whatever its header says.
-    held: u64,
+    /// Where the audio has to end at the latest.
+    most: u64,
     /// The audio was passed.
     heard: bool,
 }
@@ -82,18 +82,19 @@ impl Chunks {
         if end > held {
             return Err("truncated RIFF".into());
         }
+        // If a recorder fails amid the size of the file, that is too small for
+        // audio that is all there. Any other file has to keep to its size.
+        let most = if taken(file)? { held } else { end };
         Ok(Self {
             pos: 12,
             end,
-            held,
+            most,
             heard: false,
         })
     }
 
     fn next(&mut self, file: &mut (impl Read + Seek)) -> Result<Option<([u8; 4], u64)>> {
-        // If a recorder fails amid the size of the file, that is too small for
-        // audio that is all there. Only what follows the audio depends on it.
-        let end = if self.heard { self.end } else { self.held };
+        let end = if self.heard { self.end } else { self.most };
         if self.pos >= end {
             return Ok(None);
         }
@@ -111,6 +112,26 @@ impl Chunks {
         self.heard |= &chunk[..4] == b"data";
         Ok(Some((chunk[..4].try_into()?, len)))
     }
+}
+
+/// The file has the very header of a `WavTake`, and whole frames.
+fn taken(file: &mut (impl Read + Seek)) -> Result<bool> {
+    let mut head = vec![];
+    file.seek(SeekFrom::Start(0))?;
+    file.take(HEAD.into()).read_to_end(&mut head)?;
+    let Some((head, size)) = head.split_last_chunk::<4>() else {
+        return Ok(false);
+    };
+    if head.len() + 4 != HEAD as usize {
+        return Ok(false);
+    }
+    let two = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
+    let four = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let (channels, rate) = (two(FMT + 10), four(FMT + 12));
+    let format = format(channels, rate).ok();
+    let room = [&b"JUNK"[..], b"bext"].contains(&&head[12..16]) && four(16) == TIMED as u32;
+    let whole = u32::from_le_bytes(*size).checked_rem(u32::from(channels) * 4) == Some(0);
+    Ok(room && whole && format.is_some_and(|f| head[FMT..] == f))
 }
 
 /// EBU Tech 3285 bext TimeReference, as a source frame count since midnight.
@@ -138,6 +159,22 @@ const BUFFER: usize = 1 << 16;
 /// Bytes ahead of the audio in a file from `WavTake`.
 pub const HEAD: u32 = 12 + 8 + TIMED as u32 + 8 + 16 + 8;
 
+/// Where the format of a `WavTake` stands, after the room.
+const FMT: usize = 12 + 8 + TIMED;
+/// The header from there to the size of the audio.
+fn format(channels: u16, rate: u32) -> Result<Vec<u8>> {
+    let align = channels.checked_mul(4).filter(|a| *a > 0);
+    let align = align.ok_or("unsupported channel count")?;
+    let speed = rate.checked_mul(align.into()).ok_or("unsupported rate")?;
+    let mut bytes = b"fmt \x10\0\0\0\x03\0".to_vec();
+    bytes.extend(channels.to_le_bytes());
+    bytes.extend(rate.to_le_bytes());
+    bytes.extend(speed.to_le_bytes());
+    bytes.extend(align.to_le_bytes());
+    bytes.extend(b"\x20\0data");
+    Ok(bytes)
+}
+
 /// Writes a float WAV with room ahead of the audio for a time reference. That
 /// is usually known only afterwards, when no size should change any more.
 ///
@@ -152,23 +189,17 @@ pub struct WavTake<W: Write + Seek> {
 }
 impl<W: Write + Seek> WavTake<W> {
     pub fn new(mut out: W, channels: u16, rate: u32) -> Result<Self> {
-        let align = channels.checked_mul(4).filter(|a| *a > 0);
-        let align = align.ok_or("unsupported channel count")?;
-        let speed = rate.checked_mul(align.into()).ok_or("unsupported rate")?;
+        let format = format(channels, rate)?;
         let mut head = b"RIFF\0\0\0\0WAVEJUNK".to_vec();
         head[4..8].copy_from_slice(&(HEAD - 8).to_le_bytes());
         head.extend((TIMED as u32).to_le_bytes());
         head.extend([0; TIMED]);
-        head.extend(b"fmt \x10\0\0\0\x03\0");
-        head.extend(channels.to_le_bytes());
-        head.extend(rate.to_le_bytes());
-        head.extend(speed.to_le_bytes());
-        head.extend(align.to_le_bytes());
-        head.extend(b"\x20\0data\0\0\0\0");
+        head.extend(format);
+        head.extend([0; 4]);
         out.write_all(&head)?;
         Ok(Self {
             out,
-            align,
+            align: channels * 4,
             held: Vec::with_capacity(BUFFER),
             bytes: 0,
         })
