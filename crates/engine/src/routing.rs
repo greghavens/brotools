@@ -146,6 +146,8 @@ pub(super) struct Graph {
     pub processed: bool,
     /// Strips report their peaks to the mixer.
     pub metered: bool,
+    /// Bytes of all delay lines.
+    pub storage: f64,
     pub latency: usize,
     /// Frames each strip trails the timeline after its inserts.
     pub late: Vec<usize>,
@@ -504,7 +506,8 @@ impl Graph {
             }
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
-        plugins::check_storage(lines + frames * size_of::<Frame>() as f64)?;
+        let storage = lines + frames * size_of::<Frame>() as f64;
+        plugins::check_storage(storage)?;
         if let Some(end) = dry {
             if processed {
                 fits(end, latency, rate)?;
@@ -539,6 +542,7 @@ impl Graph {
                 direct_capture: capture && direct,
                 processed,
                 metered: false,
+                storage,
                 latency,
                 late,
                 nodes,
@@ -569,12 +573,18 @@ impl Graph {
         }
     }
     /// Any strip can get a curve while it plays.
-    pub fn expect_curves(&mut self) {
+    pub fn expect_curves(&mut self) -> Result<()> {
+        let bare = |n: &Node| n.level.is_empty();
+        let more = self.nodes.iter().zip(&self.late);
+        let more = more.filter(|(n, _)| bare(n)).map(|(_, &late)| late);
+        self.storage += (more.sum::<usize>() * size_of::<Frame>()) as f64;
+        plugins::check_storage(self.storage)?;
         for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
-            if node.level.is_empty() {
+            if bare(node) {
                 node.level = Pad::new(late);
             }
         }
+        Ok(())
     }
     /// This strip had no curve and gets one, so what is under way in its delay
     /// has to count as one that did nothing.
@@ -667,7 +677,7 @@ impl Graph {
         timeline: std::ops::Range<u64>,
         offset: usize,
         (mixer, monitor): (&Mixer, Option<&[Trims]>),
-        (curves, turn): Moving<'_>,
+        moving: Moving<'_>,
         mut link: Link<'_>,
     ) {
         let Self {
@@ -725,14 +735,18 @@ impl Graph {
                 keys::tap(to, &buffers[i], open, offset);
             }
             // Curves that others are taking the place of, with their faders.
-            let past = turn.and_then(|(t, from)| {
-                let was = (*t.was.get(i)?)?;
-                let entry = Entry {
-                    since: t.since + from as u64,
-                    length: t.length,
-                };
-                Some((&t.curves[i], was, entry))
-            });
+            let curves = moving.curves;
+            let fade = &moving.fades[i];
+            let past = fade
+                .was
+                .map(|was| {
+                    let entry = Entry {
+                        since: moving.now - fade.start,
+                        length: moving.length,
+                    };
+                    (&fade.curve, was, entry)
+                })
+                .filter(|p| p.2.at(0, late[i]) < 1.);
             let still = [post, open, left, right];
             let still = !still.iter().any(Trim::active) && past.is_none();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
