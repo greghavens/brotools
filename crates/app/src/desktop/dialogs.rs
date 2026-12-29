@@ -201,6 +201,7 @@ impl Studio {
         let (from, to) = one.filter(|&t| t <= last).map_or((0, last), |t| (t, t));
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
+        self.editors.edit.turn += 1;
         self.selection = None;
         self.editing.made = None;
         self.span = Some(span);
