@@ -1,7 +1,7 @@
 //! The Session Setup window: how the session counts time and stores audio.
 use super::*;
 use brotools_engine::timecode::{Rate, Timecode};
-use brotools_engine::{Depth, PanDepth};
+use brotools_engine::{Container, Depth, PanDepth};
 use edits::Command;
 use skin::*;
 
@@ -12,6 +12,13 @@ pub(super) fn bits(depth: Depth) -> &'static str {
         Depth::Int16 => "16 Bit",
         Depth::Int24 => "24 Bit",
         Depth::Float => "32 Bit Float",
+    }
+}
+
+pub(super) fn container(container: Container) -> &'static str {
+    match container {
+        Container::Wav => "BWF (.WAV)",
+        Container::Aiff => "AIFF",
     }
 }
 
@@ -84,14 +91,6 @@ impl Studio {
             (36., 0., 87., 91., "Sample Rate:", Some(format!("{hz} kHz"))),
             (84., 0., 87., 91., "Clock Source:", None),
             (108., 0., 87., 91., "System Delay:", None),
-            (
-                36.,
-                200.,
-                93.,
-                297.,
-                "Audio Format:",
-                Some("BWF (.WAV)".into()),
-            ),
             (84., 200., 93., 297., "Ch 1-2 Input:", None),
             (60., 415., 110., 529., "Session Length:", None),
             (84., 415., 110., 529., "Incoming Time:", None),
@@ -116,6 +115,18 @@ impl Studio {
                 let on = depth == doc.bit_depth;
                 if ui.selectable_label(on, bits(depth)).clicked() {
                     act = Some(Command::Bits(depth));
+                    ui.close();
+                }
+            }
+        });
+        name(ui, 36., 200., 93., true, "Audio Format:");
+        let face = Key::new("Audio Format", "What new recordings are written as");
+        let press = window::plate(ui, at(36., 297., 17., 103.), face, container(doc.container));
+        window::choices(&press, |ui| {
+            for to in Container::ALL {
+                let on = to == doc.container;
+                if ui.selectable_label(on, container(to)).clicked() {
+                    act = Some(Command::Container(to));
                     ui.close();
                 }
             }
@@ -360,6 +371,17 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn the_audio_format_is_a_choice_that_can_be_undone() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        let ctx = egui::Context::default();
+        click(&ctx, &mut studio, "BWF (.WAV)");
+        click(&ctx, &mut studio, "AIFF");
+        assert_eq!(studio.doc.as_ref().unwrap().container, Container::Aiff);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.doc.as_ref().unwrap().container, Container::Wav);
+        Ok(())
+    }
+    #[test]
     fn interleaving_can_be_turned_off_and_undone() -> Result<()> {
         let (mut studio, _dir) = studio()?;
         for on in [false, true] {
@@ -429,6 +451,26 @@ mod tests {
                 .contains("before the session starts at 01:00:00:00")
         );
         assert_eq!(studio.doc.unwrap().tracks.len(), doc.tracks.len());
+        Ok(())
+    }
+    #[test]
+    fn an_aiff_joins_the_open_session_as_it_is() -> Result<()> {
+        let (mut studio, dir) = studio()?;
+        // One channel at 48 kHz in 16 bits, and three frames.
+        let mut file = b"FORM\0\0\0\x34AIFFCOMM\0\0\0\x12\0\x01\0\0\0\x03\0\x10".to_vec();
+        file.extend(b"\x40\x0e\xbb\x80\0\0\0\0\0\0");
+        file.extend(b"SSND\0\0\0\x0e\0\0\0\0\0\0\0\0\x40\0\xc0\0\x20\0");
+        let path = dir.path().join("Horn.AIF");
+        std::fs::write(&path, &file)?;
+        let before = studio.doc.clone().unwrap().tracks.len();
+        // Neither asks to save first, nor opens a session of its own.
+        studio.run(Action::Open(path.clone()))?;
+        let doc = studio.doc.clone().unwrap();
+        assert_eq!(doc.tracks.len(), before + 1);
+        let track = doc.tracks.last().unwrap();
+        assert_eq!((track.name.as_str(), track.clips[0].frames), ("Horn", 3));
+        assert!(track.clips[0].media.ends_with("Horn.AIF"));
+        assert_eq!(std::fs::read(path)?, file);
         Ok(())
     }
     #[test]

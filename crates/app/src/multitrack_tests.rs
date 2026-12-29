@@ -24,7 +24,7 @@ fn arm(dir: &Path, inputs: &[Inputs]) -> Vec<Armed> {
     inputs.iter().enumerate().map(arm).collect()
 }
 fn samples(path: &Path) -> Vec<f32> {
-    let mut wav = hound::WavReader::open(path).unwrap();
+    let mut wav = brotools_engine::open_audio(path).unwrap();
     wav.samples().collect::<hound::Result<_>>().unwrap()
 }
 fn check(path: &Path, inputs: Inputs, frames: std::ops::Range<usize>) {
@@ -234,16 +234,26 @@ fn thirty_two_inputs_stay_aligned_at_every_rate() -> Result<()> {
 
 #[test]
 fn takes_play_back_at_each_bit_depth() -> Result<()> {
-    for depth in Depth::ALL {
+    let kinds = Depth::ALL.map(|depth| Container::ALL.map(|kind| (depth, kind)));
+    for (depth, kind) in kinds.into_iter().flatten() {
         let dir = tempfile::tempdir()?;
         let mut armed = arm(dir.path(), &[Inputs::Mono(3), Inputs::Stereo(1, 2)]);
-        armed.iter_mut().for_each(|a| a.depth = depth);
+        for one in &mut armed {
+            one.depth = depth;
+            one.path.set_extension(kind.ending());
+        }
         let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 7000, None, None)?;
         push(&mut capture, &block(4, 0..5001));
         for (take, sides) in takes(take.finish()).iter().zip([[3, 3], [1, 2]]) {
             assert!(!take.partial, "{}", take.notices);
-            assert_eq!(time(&take.path), Some(7000));
-            let bits = hound::WavReader::open(&take.path)?.spec().bits_per_sample;
+            assert_eq!(take.notices, "", "{depth:?} {kind:?}");
+            assert_eq!(time(&take.path), Some(7000), "{depth:?} {kind:?}");
+            assert_eq!(Container::of(&take.path), Some(kind));
+            let aiff = std::fs::read(&take.path)?.starts_with(b"FORM");
+            assert_eq!(aiff, kind == Container::Aiff);
+            let bits = brotools_engine::open_audio(&take.path)?
+                .spec()
+                .bits_per_sample;
             assert_eq!(u32::from(bits), 8 * depth.bytes());
             // The signal fits 24 bits exactly.
             let near = if depth == Depth::Int16 {

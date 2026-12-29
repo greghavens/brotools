@@ -930,6 +930,7 @@ mod tests {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            container: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

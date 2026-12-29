@@ -7,6 +7,7 @@ use super::{
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
     names,
+    order::{self, Order},
     recordings::{self, New, Shelf},
     tree::{Document, Node},
 };
@@ -237,16 +238,17 @@ impl Main {
 /// The session with these edits in it. Whatever has no record yet stays as it
 /// was, so compare the result with `unwritten`. Moves that were not written
 /// although they changed come back by name. They can be too small to notice in
-/// a comparison that allows for rounding.
+/// a comparison that allows for rounding. The last value says that the tracks
+/// could not get their order, and have the one of the original.
 pub(super) fn rewrite(
     raw: &[u8],
     doc: &document::Document,
     clock: &Clock,
     (homes, lanes): (&Homes, &[Placed]),
     before: &Session,
-    now: &Session,
+    (now, order): (&Session, &Order),
     shelf: &Shelf,
-) -> Result<(Vec<u8>, Vec<Lost>)> {
+) -> Result<(Vec<u8>, Vec<Lost>, bool)> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
     tree.most = shelf.most;
@@ -302,7 +304,11 @@ pub(super) fn rewrite(
             .map(|(media, what)| Lost::file(media, what)),
     );
     markers::write(&mut tree, clock, before, now);
-    Ok((tree.write()?, refused))
+    let bytes = tree.write()?;
+    // Tracks that cannot move stay, and the comparison afterwards says so.
+    let moved = order::arrange(&bytes, doc, homes, order);
+    let stuck = moved.is_err();
+    Ok((moved.ok().flatten().unwrap_or(bytes), refused, stuck))
 }
 /// The document after one attempt.
 struct Round {
@@ -575,7 +581,8 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session
     for old in &last.tracks {
         let Some(origin) = old.origin else { continue };
         if used.get(&origin) != Some(&1) {
-            // Removed, or copied so that none of them is the original.
+            // Removed, or copied so that none of them is the original. `Order`
+            // says where it goes.
             let copies = out.tracks.iter_mut().filter(|t| t.origin == Some(origin));
             copies.for_each(|t| t.origin = None);
             out.tracks.push(old.clone());
@@ -676,6 +683,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
     }
     if now.bit_depth != reopened.bit_depth {
         out.push("Bit depth of new recordings".into());
+    }
+    if now.container != reopened.container {
+        out.push("Audio format of new recordings".into());
     }
     if now.split_stereo != reopened.split_stereo {
         out.push("Interleaving of new recordings".into());

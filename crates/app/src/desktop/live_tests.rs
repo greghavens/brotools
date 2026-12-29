@@ -124,7 +124,7 @@ impl Desk {
         &self.studio.doc.as_ref().unwrap().tracks[track].clips
     }
     fn audio(&self, clip: &Clip) -> Vec<f32> {
-        let mut wav = hound::WavReader::open(self.dir.path().join(&clip.media)).unwrap();
+        let mut wav = brotools_engine::open_audio(&self.dir.path().join(&clip.media)).unwrap();
         let wide = u64::from(wav.spec().channels);
         let all = wav.samples::<f32>().map(|s| s.unwrap());
         all.skip((clip.offset * wide) as usize)
@@ -222,6 +222,29 @@ fn a_stereo_track_records_a_file_for_each_side_without_interleaving() -> Result<
     }
     desk.studio.run(Action::Undo(false))?;
     assert!(desk.clips(3).is_empty() && folder.join("Keys_ L_R_02.R.wav").exists());
+    Ok(())
+}
+#[test]
+fn a_session_set_to_aiff_records_in_aiff() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let to = brotools_engine::Container::Aiff;
+    desk.studio
+        .run(Action::Command(edits::Command::Container(to)))?;
+    desk.studio
+        .run(Action::Command(edits::Command::Interleaved(false)))?;
+    desk.arm(&[2, 3]);
+    desk.record()?;
+    desk.step(60);
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    let snare = desk.clips(2)[0].clone();
+    let keys = desk.clips(3)[0].clone();
+    assert!(snare.media.ends_with("Snare_01.aif"));
+    assert!(keys.media.ends_with("Keys_ L_R_01.L.aif"));
+    assert!(keys.right.unwrap().media.ends_with("Keys_ L_R_01.R.aif"));
+    let wanted = (0..snare.frames).map(|n| signal(3, (snare.offset + n) as usize));
+    assert!(desk.audio(&snare).into_iter().eq(wanted));
     Ok(())
 }
 #[test]

@@ -282,7 +282,7 @@ fn blocks_the_index_cannot_place_stop_the_save() {
 }
 
 /// The document with other entries in its index.
-fn relisted(raw: &[u8], change: impl FnOnce(&mut Vec<Vec<u8>>)) -> Vec<u8> {
+pub(super) fn relisted(raw: &[u8], change: impl FnOnce(&mut Vec<Vec<u8>>)) -> Vec<u8> {
     let mut plain = unmask(raw);
     let table = table(&plain);
     let word = |at: usize| u32::from_le_bytes(plain[at..at + 4].try_into().unwrap()) as usize;

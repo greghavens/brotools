@@ -14,6 +14,7 @@ mod edit_menus;
 mod edits;
 mod faces;
 mod floats;
+mod focus;
 mod follow;
 mod freeze;
 mod groups;
@@ -103,6 +104,8 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
     .map_err(|e| e.to_string().into())
 }
 
+/// Audio that a session can use as it is.
+const AUDIO: [&str; 5] = ["wav", "bwf", "aif", "aiff", "aifc"];
 fn openable() -> Vec<&'static str> {
     let mut all = vec![
         "brotools",
@@ -839,10 +842,11 @@ impl Studio {
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
-                if ["wav", "bwf"]
+                let wav = ["wav", "bwf"]
                     .iter()
-                    .any(|w| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(w)))
-                {
+                    .any(|w| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(w)));
+                // One opened by itself makes a session with its markers.
+                if wav || (self.doc.is_some() && brotools_session_import::is_aiff(&p)) {
                     return self.run(Action::Import(vec![p], false));
                 }
                 if self.dirty() {
@@ -933,6 +937,7 @@ impl Studio {
                     bit_depth: Depth::Int24,
                     song: None,
                     split_stereo: false,
+                    container: Default::default(),
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -1460,7 +1465,7 @@ impl Studio {
         self.show_copied(ctx);
         if !ctx.wants_keyboard_input() {
             if self.render_keys(ctx)
-                || self.group_keys(ctx)
+                || self.focus_keys(ctx)
                 || self.track_shortcuts(ctx)
                 || self.edit_shortcuts(ctx)
             {
@@ -1638,22 +1643,20 @@ impl Studio {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
+        let ending = self.doc.as_ref().map_or("wav", |d| d.container.ending());
         let Some(mut path) = FileDialog::new()
-            .set_title("Record from selected input to a new WAV file")
-            .add_filter("WAV", &["wav"])
-            .set_file_name("Take.wav")
+            .set_title("Record from selected input to a new file")
+            .add_filter("WAV or AIFF", &["wav", "aif", "aiff"])
+            .set_file_name(format!("Take.{ending}"))
             .save_file()
         else {
             return Ok(());
         };
         if path.extension().is_none() {
-            path.set_extension("wav");
+            path.set_extension(ending);
         }
-        if !path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        {
-            return Err("use a WAV filename".into());
+        if brotools_engine::Container::of(&path).is_none() {
+            return Err("use a WAV or AIFF filename".into());
         }
         if let Some(doc) = &self.doc {
             self.history.verify_take_path(&self.path, doc, &path)?;
@@ -1755,7 +1758,7 @@ impl Studio {
     }
     fn import(&mut self, spot: bool) {
         if let Some(files) = FileDialog::new()
-            .add_filter("WAV audio", &["wav", "bwf"])
+            .add_filter("Audio files", &AUDIO)
             .pick_files()
         {
             self.action(Action::Import(files, spot));
@@ -2049,7 +2052,8 @@ impl Studio {
             let row = lane(0);
             let (tip, back) = match side {
                 scrolling::Side::Before => (left + 2., left + 11.),
-                scrolling::Side::After => (r.right() - 2., r.right() - 11.),
+                // Beside the button of the Keyboard Focus.
+                scrolling::Side::After => (r.right() - 32., r.right() - 41.),
             };
             let corners = [
                 pos2(tip, row.center().y),
@@ -2064,6 +2068,13 @@ impl Studio {
             ));
             let mark = Rect::from_points(&corners).expand(3.);
             found = response.clicked() && pointer_at.is_some_and(|at| mark.contains(at));
+        }
+        let corner = lane(0);
+        let place = pos2(corner.right() - 15., corner.center().y);
+        let place = Rect::from_center_size(place, vec2(26., 12.));
+        let on = self.board.focus == focus::Focus::Commands;
+        if tracks::field(ui, place, "Commands Keyboard Focus", "a–z", on).clicked() {
+            self.board.press_focus(focus::Focus::Commands);
         }
         if found {
             action = None;
@@ -2743,6 +2754,7 @@ fn blank() -> Session {
         bit_depth: Default::default(),
         song: None,
         split_stereo: false,
+        container: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3268,6 +3280,7 @@ mod tests {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            container: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],

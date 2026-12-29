@@ -700,7 +700,7 @@ impl Studio {
                 let sound = match ask {
                     sounds::Ask::Clear => None,
                     sounds::Ask::Choose => {
-                        let dialog = FileDialog::new().add_filter("WAV audio", &["wav", "bwf"]);
+                        let dialog = FileDialog::new().add_filter("Audio files", &AUDIO);
                         let Some(file) = dialog.set_title("Sound File").pick_file() else {
                             return Ok(true);
                         };
@@ -1469,6 +1469,7 @@ mod tests {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            container: Default::default(),
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1526,6 +1527,7 @@ mod tests {
                 bit_depth: Default::default(),
                 song: None,
                 split_stereo: false,
+                container: Default::default(),
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;

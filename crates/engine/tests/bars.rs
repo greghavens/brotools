@@ -70,6 +70,7 @@ fn session(rate: u32) -> Session {
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        container: Default::default(),
         song: None,
         split_stereo: false,
     }
@@ -283,6 +284,29 @@ fn controllers_of_a_cut_beat_still_count() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_pedal_that_goes_up_in_a_cut_ends_its_notes() -> Result<()> {
+    let mut doc = session(48_000);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    // It goes up and down again in the beat that is cut.
+    for (tick, value) in [(970, 127), (1450, 0), (1500, 127), (2400, 0)] {
+        let pedal = Event {
+            tick,
+            status: 0xb0,
+            meta: None,
+            data: vec![64, value],
+        };
+        let at = events.partition_point(|x| x.tick <= tick);
+        events.insert(at, pedal);
+    }
+    doc.change_meter(1, THREE, Reach::Bars { old: 1, new: 1 }, ALL)?;
+    let score = Score::compile(&doc)?;
+    let stop = |key| score.notes[1].iter().find(|n| n.key == key).unwrap().stop;
+    // The third note ends at the cut. The fifth, now there, is held a beat.
+    assert_eq!((stop(38), stop(40)), (3 * 24_000, 4 * 24_000));
+    Ok(())
+}
+#[test]
 fn bars_that_no_tick_can_end_are_refused() -> Result<()> {
     let mut doc = session(48_000);
     doc.tracks[1].midi.as_mut().unwrap().ppq = 100;
@@ -311,12 +335,39 @@ fn the_meter_behind_comes_back_as_it_was() -> Result<()> {
         data: data.clone(),
     };
     Arc::make_mut(&mut midi.events).insert(0, first);
-    // Its bars have 60 ticks.
+    // Its bars have 60 ticks, so the second note moves by 1380.
+    let mut moved = doc.clone();
+    moved.change_meter(1, THREE, one, Realign::Bars { samples: false })?;
+    assert_eq!(notes(&moved)[1], (1, 480 + 1380));
     doc.change_meter(1, THREE, one, Realign::Meter)?;
     assert_eq!(meters(&doc), [(0, 3, 4), (1440, 4, 128)]);
     let events = &doc.song.as_ref().unwrap().events;
     let last = events.iter().rfind(|e| e.meta == Some(0x58)).unwrap();
     assert_eq!(last.data, data);
+    Ok(())
+}
+#[test]
+fn a_meter_with_bytes_of_its_own_ends_where_it_did() -> Result<()> {
+    let mut doc = session(48_000);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let data = [[4, 2, 12, 8], [3, 2, 24, 8], [4, 2, 24, 8]];
+    for (tick, data) in [0, 1920, 3360].into_iter().zip(data) {
+        let sign = Event {
+            tick,
+            status: 0xff,
+            meta: Some(0x58),
+            data: data.to_vec(),
+        };
+        let at = events.partition_point(|x| x.tick < tick);
+        events.insert(at, sign);
+    }
+    // Bars 2 and 3 get the meter of the first, which clicks otherwise.
+    doc.change_meter(2, FOUR, Reach::Bars { old: 2, new: 2 }, ALL)?;
+    let events = &doc.song.as_ref().unwrap().events;
+    let signs = events.iter().filter(|e| e.meta == Some(0x58));
+    let signs = signs.map(|e| (e.tick, &e.data[..])).collect::<Vec<_>>();
+    assert_eq!(signs, [(0, &data[0][..]), (5760, &data[2][..])]);
     Ok(())
 }
 #[test]

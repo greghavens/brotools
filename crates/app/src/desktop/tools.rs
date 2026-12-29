@@ -130,6 +130,29 @@ pub(super) fn zone(tool: Tool, clip: Option<Rect>, at: Pos2) -> Zone {
     }
 }
 
+/// A clip that fades from its start to this place, or from there to its end.
+/// A ramp left from before a split moves to the edge the clip has now.
+pub(super) fn fade_to(clip: &Clip, zone: Zone, to: u64) -> Result<Clip> {
+    let mut new = drag_edge(clip, zone, to, None)?;
+    let ahead = zone == Zone::FadeIn;
+    let length = new.fades.map_or(0, |f| match ahead {
+        true => f.fade_in,
+        false => f.fade_out,
+    });
+    let Some(fades) = new.fades.as_mut().filter(|_| length > 0) else {
+        return Err("the other fade takes up the whole clip".into());
+    };
+    match ahead {
+        true => fades.first = clip.offset,
+        false => fades.end = clip.offset + clip.frames,
+    }
+    let room = fades.end.checked_sub(fades.first);
+    if room.is_none_or(|r| r < fades.fade_in.max(fades.fade_out)) {
+        return Err("the other fade goes on past a cut. Remove it first.".into());
+    }
+    Ok(new)
+}
+
 /// A clip with one end or fade dragged to a new place.
 /// `media` is the length of its recording, as far as it is known.
 pub(super) fn drag_edge(clip: &Clip, zone: Zone, to: u64, media: Option<u64>) -> Result<Clip> {
