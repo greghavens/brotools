@@ -353,6 +353,15 @@ impl Clock {
     pub fn lead(&self) -> Option<i64> {
         self.view(|v| v.lead())
     }
+    /// The lead counts from the first captured frame. After a gap in between,
+    /// it only holds for what follows.
+    pub fn unbroken(&self) -> bool {
+        let first = |v: View| {
+            let input = v.runs().map(|(input, _)| input);
+            input.is_some_and(|run| v.input.first().is_some_and(|f| std::ptr::eq(f, run)))
+        };
+        self.view(first)
+    }
     /// How capture ran against playback, once both have run long enough.
     pub fn warp(&self) -> Option<Warp> {
         self.view(|v| v.warp())
