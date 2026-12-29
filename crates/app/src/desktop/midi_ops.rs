@@ -3,7 +3,10 @@
 use super::*;
 use brotools_engine::{Duration, Length, Level, Notes, Pitch, Ramp, Velocity};
 use edits::Command;
-use std::ops::RangeInclusive;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Page {
@@ -165,29 +168,119 @@ fn choice<T: PartialEq>(
     ui.end_row();
 }
 fn percent(ui: &mut egui::Ui, value: &mut u16) -> bool {
-    let field = egui::DragValue::new(value).range(1..=400).suffix("%");
-    ui.add(field).changed()
+    let read = |text: &str| whole(text.trim_end_matches('%'));
+    typed(ui, value, 1..=400, 1., |v| format!("{v}%"), read)
 }
 fn velocity(ui: &mut egui::Ui, value: &mut u8) -> bool {
-    ui.add(egui::DragValue::new(value).range(1..=127)).changed()
+    typed(ui, value, 1..=127, 1., |v| v.to_string(), whole)
 }
 /// Quarter notes and ticks.
 fn length(ui: &mut egui::Ui, value: &mut u64) -> bool {
-    let field = egui::DragValue::new(value).range(0..=999 * QUARTER + 959);
-    let field = field.speed(10.);
-    let field = field.custom_formatter(|v, _| quarters(v as u64));
-    let field = field.custom_parser(|text| Some(read_quarters(text)? as f64));
-    ui.add(field).changed()
+    let show = |v| quarters(v as u64);
+    let read = |text: &str| Some(read_quarters(text)? as f64);
+    typed(ui, value, 0..=999 * QUARTER + 959, 10., show, read)
 }
 fn pitch(ui: &mut egui::Ui, value: &mut u8) -> bool {
-    let field = egui::DragValue::new(value).range(0..=127).speed(0.2);
-    let field = field.custom_formatter(|v, _| key_name(v as u8));
-    let field = field.custom_parser(|text| read_key(text).map(f64::from));
-    ui.add(field).changed()
+    let read = |text: &str| read_key(text).map(f64::from);
+    typed(ui, value, 0..=127, 0.2, |v| key_name(v as u8), read)
 }
 fn number(ui: &mut egui::Ui, value: &mut i16, range: RangeInclusive<i16>, unit: &str) -> bool {
-    let field = egui::DragValue::new(value).range(range).speed(0.1);
-    ui.add(field.suffix(unit)).changed()
+    let read = |text: &str| whole(text.trim_end_matches(unit));
+    typed(ui, value, range, 0.1, |v| format!("{v}{unit}"), read)
+}
+fn whole(text: &str) -> Option<f64> {
+    Some(f64::from(text.trim().parse::<i32>().ok()?))
+}
+/// What is written in the fields of the window.
+#[derive(Clone, Default)]
+struct Typed {
+    /// The field being written in, its text and whether that can be read.
+    editing: Option<(egui::Id, String, bool)>,
+    /// Texts that could not be read when their field was left, until they are
+    /// put right.
+    wrong: HashMap<egui::Id, (String, bool)>,
+    shown: HashSet<egui::Id>,
+    entered: bool,
+}
+impl Typed {
+    fn id() -> egui::Id {
+        egui::Id::new("fields of the MIDI operations")
+    }
+    fn of(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(Self::id())).unwrap_or_default()
+    }
+    fn keep(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::id(), self));
+    }
+    fn readable(&self) -> bool {
+        let editing = self.editing.as_ref().is_none_or(|e| e.2);
+        editing && self.wrong.values().all(|w| w.1)
+    }
+}
+/// A field to drag or to write in. A text that cannot be read stays there.
+fn typed<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    range: RangeInclusive<T>,
+    speed: f64,
+    show: impl Fn(f64) -> String,
+    read: impl Fn(&str) -> Option<f64>,
+) -> bool {
+    let id = ui.next_auto_id().with("typed");
+    let mut all = Typed::of(ui.ctx());
+    all.shown.insert(id);
+    let mut changed = false;
+    let left = if let Some((text, fine)) = all.wrong.get_mut(&id) {
+        let edit = egui::TextEdit::singleline(text).id(id).desired_width(60.);
+        let edit = match fine {
+            true => edit,
+            false => edit.text_color(ui.visuals().error_fg_color),
+        };
+        let field = ui.add(edit);
+        if field.changed() {
+            let new = read(text);
+            *fine = new.is_some();
+            if let Some(new) = new {
+                let (low, high) = (range.start().to_f64(), range.end().to_f64());
+                *value = T::from_f64(new.clamp(low, high));
+                changed = true;
+            }
+        }
+        if field.lost_focus() && *fine {
+            all.wrong.remove(&id);
+        }
+        field.lost_focus()
+    } else {
+        let last = std::cell::RefCell::new(None);
+        let field = egui::DragValue::new(value).range(range).speed(speed);
+        let field = field.custom_formatter(|v, _| show(v));
+        let field = ui.add(field.custom_parser(|text| {
+            let new = read(text);
+            *last.borrow_mut() = Some((id, text.to_owned(), new.is_some()));
+            new
+        }));
+        if let Some(last) = last.into_inner() {
+            all.editing = Some(last);
+        }
+        if field.lost_focus()
+            && let Some((_, text, fine)) = all.editing.take_if(|e| e.0 == id)
+            && !fine
+            && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            all.wrong.insert(id, (text, false));
+        }
+        changed |= field.changed();
+        field.lost_focus()
+    };
+    if left && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        all.entered = true;
+        // Or the next keys would go to the timeline.
+        if all.wrong.get(&id).is_some_and(|w| !w.1) {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+    all.keep(ui.ctx());
+    changed
 }
 
 const QUARTER: u64 = 960;
@@ -433,23 +526,31 @@ impl Studio {
             return;
         }
         let window = &mut self.editing.midi_ops;
-        let held = ctx.memory(|m| m.focused());
-        let held = held
-            .and_then(|id| ctx.read_response(id))
-            .map(|r| r.layer_id);
+        let mut fields = Typed::of(ctx);
+        (fields.shown, fields.entered) = (HashSet::new(), false);
+        fields.keep(ctx);
         let (mut open, mut apply) = (true, false);
-        let shown = egui::Window::new("MIDI Operations")
+        egui::Window::new("MIDI Operations")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .default_pos(pos2(420., 260.))
             .show(ctx, |ui| apply = window.controls(ui));
+        let mut fields = Typed::of(ctx);
+        let shown = &fields.shown;
+        fields.wrong.retain(|id, _| shown.contains(id));
+        fields.editing.take_if(|e| !shown.contains(&e.0));
+        let (entered, readable) = (fields.entered, fields.readable());
+        fields.keep(ctx);
         // Enter in one of its fields applies and closes it.
-        let own = shown.is_some_and(|s| held == Some(s.response.layer_id));
-        let enter =
-            |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-        if own && ctx.input_mut(enter) {
-            (open, apply) = (false, true);
+        if entered {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            apply = true;
+            open &= !readable;
+        }
+        if apply && !readable {
+            self.status = "Error · correct the value that is marked first".into();
+            apply = false;
         }
         window.open = open;
         if apply {
