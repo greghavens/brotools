@@ -559,7 +559,8 @@ pub(super) fn send(
 ) -> Option<Ask> {
     let mut ask = None;
     let id = format!("Send {}", letter(n));
-    let now = track.routing.sends.get(n);
+    let now = track.routing.sends.get(n).map(groups::resting);
+    let now = now.as_ref();
     let name = now.map_or("", |s| s.bus.as_str());
     let press = field(ui, place, &id, name, now.is_some_and(|s| s.gain > 0.));
     if let Some(now) = now {
