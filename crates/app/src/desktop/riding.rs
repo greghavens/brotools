@@ -39,6 +39,9 @@ struct Hold {
     open: bool,
     /// It was made ready for a pass that has not begun. Nothing is written yet.
     fresh: bool,
+    /// Until then a fader without automation is moved in the session itself.
+    /// This is where it stood, unless that edit is done.
+    stood: Option<f32>,
     /// What the session had before the moves, and has with them.
     wrote: Option<(Volume, Volume)>,
 }
@@ -121,9 +124,13 @@ impl Riding {
     pub fn waits(&self) -> bool {
         self.holds.iter().any(|h| !h.fresh) || !self.punched.is_empty()
     }
-    /// A hand or a mode is waiting for something to be played.
+    /// Something was moved that is written if the stream begins with it.
     pub fn is_early(&self) -> bool {
-        self.holds.iter().any(|h| h.fresh)
+        self.holds.iter().any(|h| h.stood.is_some())
+    }
+    /// Those moves are part of an edit that is done.
+    pub fn settle(&mut self) {
+        self.holds.iter_mut().for_each(|h| h.stood = None);
     }
     fn mode(&self, doc: &Session, i: usize) -> AutomationMode {
         match self.punched.contains(&i) {
@@ -325,6 +332,10 @@ impl Studio {
             if let Some(hold) = open.find(|h| h.track == n) {
                 hold.level = level;
                 hold.note(at);
+                if hold.fresh && !doc.tracks[n].is_ridden() {
+                    hold.stood.get_or_insert(doc.tracks[n].level());
+                    doc.tracks[n].set_level(level);
+                }
             } else if doc.tracks[n].is_ridden() {
                 kept = kept.or((level != doc.tracks[n].level_at(at)).then_some(n));
                 continue;
@@ -380,32 +391,24 @@ impl Studio {
         self.riding.place = now.map(|m| (m.at, m.turns));
         self.riding.resumed = self.riding.place;
     }
-    /// The pass never began for these. A fader without automation stays where
-    /// it was put all the same, as part of the edit that moved its group.
+    /// The pass never began for these. What they moved is an edit already.
     fn drop_fresh(&mut self, which: impl Fn(&Hold) -> bool) {
+        self.riding.holds.retain(|h| !h.fresh || !which(h));
+    }
+    /// What was made ready begins. Faders without automation go back to where
+    /// they were before, as the moves are written now.
+    fn begin_holds(&mut self) {
         let Some(doc) = &mut self.doc else { return };
-        let holds = std::mem::take(&mut self.riding.holds);
-        let (gone, kept) = holds.into_iter().partition(|h| h.fresh && which(h));
-        self.riding.holds = kept;
-        let plain = |h: &Hold| {
-            let track = &doc.tracks[h.track];
-            !track.is_ridden() && track.level() != h.level
-        };
-        let gone = Vec::into_iter(gone).filter(plain).collect::<Vec<_>>();
-        if gone.is_empty() {
-            return;
+        for hold in self.riding.holds.iter_mut().filter(|h| h.fresh) {
+            hold.fresh = false;
+            let track = &mut doc.tracks[hold.track];
+            if let Some(level) = hold.stood.take()
+                && !track.is_ridden()
+                && track.level() == hold.level
+            {
+                track.set_level(level);
+            }
         }
-        let own = self.mix_before.is_none() && !self.history.is_open();
-        if own {
-            self.history.open(|| doc.clone());
-        }
-        for hold in gone {
-            doc.tracks[hold.track].set_level(hold.level);
-        }
-        if own {
-            self.history.close(doc);
-        }
-        self.recovery.changed();
     }
     /// Whether the next pass writes tracks by itself.
     pub(super) fn writes_next(&self) -> bool {
@@ -448,7 +451,7 @@ impl Studio {
         let turns = now.turns.saturating_sub(before);
         if turns > 0 || now.at != from {
             // What was made ready has begun.
-            self.riding.holds.iter_mut().for_each(|h| h.fresh = false);
+            self.begin_holds();
         }
         if turns > 0
             && let Some(range) = self.prepared.0.clone()
@@ -797,6 +800,7 @@ fn new(track: usize, level: f32, at: u64) -> Hold {
         hands: Hands::new(),
         open: true,
         fresh: false,
+        stood: None,
         wrote: None,
     };
     hold.note(at);
