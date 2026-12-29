@@ -1,0 +1,202 @@
+//! Cut, Copy, Paste and Clear Special: automation and controllers without the
+//! clips and notes they belong to.
+use super::*;
+use brotools_engine::{Automation, Kind, Moves, Paste, Phrase, Thin};
+use std::{collections::BTreeSet, ops::Range};
+
+/// What an edit of automation alone does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Special {
+    Clear(Moves),
+    /// Put in what was copied, once or as often as it fits.
+    Paste {
+        fill: bool,
+    },
+    Thin,
+}
+/// Automation and controllers of a stretch, by track.
+pub(super) struct Curves {
+    frames: u64,
+    rows: Vec<Row>,
+}
+struct Row {
+    /// Left or right side of a pair, or 0.
+    side: u8,
+    /// Whether the track plays notes, which go with controllers.
+    notes: bool,
+    automation: Automation,
+    controllers: Option<Phrase>,
+}
+fn side(doc: &Session, i: usize) -> u8 {
+    doc.tracks[i].take.map_or(0, |t| t.side)
+}
+/// All tracks that a selection on these reaches, of any kind: never a hidden
+/// one, and both sides of a pair or neither.
+pub(super) fn reach(doc: &Session, tracks: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+    let own = tracks.into_iter().filter(|&i| i < doc.tracks.len());
+    let own = own.filter(|&i| board::seen(doc, i)).collect();
+    let mut all = doc.edit_tracks(&own);
+    all.extend(doc.linked(all.iter().copied()));
+    all.retain(|&i| doc.is_shown(i) && doc.linked([i]).iter().all(|&n| doc.is_shown(n)));
+    all
+}
+
+impl Curves {
+    pub fn copy(
+        doc: &Session,
+        tracks: &BTreeSet<usize>,
+        range: &Range<u64>,
+        what: Moves,
+    ) -> Result<Self> {
+        let mut rows = Vec::new();
+        for &i in tracks {
+            // Folders hold nothing of their own.
+            if doc.tracks[i].kind() == Kind::Folder {
+                continue;
+            }
+            let notes = doc.tracks[i].midi.is_some();
+            let controllers = match notes {
+                true => Some(doc.copy_controllers(i, range.clone(), what)?),
+                false => None,
+            };
+            rows.push(Row {
+                side: side(doc, i),
+                notes,
+                automation: doc.copy_automation(i, range.clone(), what)?,
+                controllers: controllers.filter(|c| !c.is_empty()),
+            });
+        }
+        if rows
+            .iter()
+            .all(|r| r.automation.is_empty() && r.controllers.is_none())
+        {
+            return Err("no automation in the selection".into());
+        }
+        Ok(Self {
+            frames: range.end - range.start,
+            rows,
+        })
+    }
+    /// The row for each track: one after the other, or a lone strip for all.
+    fn fit(&self, doc: &Session, tracks: &BTreeSet<usize>) -> Result<Vec<(usize, &Row)>> {
+        let rows = tracks.iter().copied();
+        let rows = rows.filter(|&i| doc.tracks[i].kind() != Kind::Folder);
+        let rows = rows.collect::<Vec<_>>();
+        let fits =
+            |i: usize, r: &Row| r.side == side(doc, i) && r.notes == doc.tracks[i].midi.is_some();
+        if rows.len() == self.rows.len() {
+            let all = rows.iter().copied().zip(&self.rows).collect::<Vec<_>>();
+            if all.iter().all(|(i, r)| fits(*i, r)) {
+                return Ok(all);
+            }
+        }
+        let lone = self.rows.len() == 1 || self.rows.len() == 2 && self.rows[0].side != 0;
+        let all = rows.iter().map(|&i| {
+            let own = self.rows.iter().filter(|_| lone);
+            own.clone().find(|r| fits(i, r)).map(|r| (i, r))
+        });
+        let all = all.collect::<Option<Vec<_>>>().filter(|a| !a.is_empty());
+        all.ok_or_else(|| "the tracks here do not match the copied ones".into())
+    }
+    fn paste(
+        &self,
+        doc: &mut Session,
+        tracks: &BTreeSet<usize>,
+        range: Range<u64>,
+        fill: bool,
+    ) -> Result<()> {
+        let all = self.fit(doc, tracks)?;
+        let curves = all.iter().map(|(i, r)| (*i, &r.automation));
+        doc.paste_automation(&curves.collect::<Vec<_>>(), range.clone())?;
+        for (i, row) in all {
+            if let Some(new) = &row.controllers {
+                match fill {
+                    true => doc.paste_notes(i, range.clone(), new, Paste::Controllers)?,
+                    false => doc.paste_phrase(i, range.start, new, Paste::Controllers)?,
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Studio {
+    /// The tracks and the time that automation is edited in.
+    fn stretch(&self) -> Result<(BTreeSet<usize>, Range<u64>)> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let (tracks, range) = match self.span.as_ref().filter(|_| self.ranged()) {
+            Some(span) => (reach(doc, span.tracks()), span.range()),
+            None => {
+                let area = self.area()?;
+                (area.tracks, area.range)
+            }
+        };
+        match tracks.is_empty() {
+            true => Err("select a range on a track first".into()),
+            false => Ok((tracks, range)),
+        }
+    }
+    pub(super) fn copy_special(&mut self, what: Moves, cut: bool) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let (tracks, range) = self.stretch()?;
+        let made = Curves::copy(doc, &tracks, &range, what)?;
+        if cut {
+            self.command(edits::Command::Special(Special::Clear(what)))?;
+        }
+        self.clipboard = Some(clipboard::Audio::Curves(made));
+        let done = if cut { "Cut" } else { "Copied" };
+        self.status = format!("{done} automation");
+        Ok(())
+    }
+    pub(super) fn holds_curves(&self) -> bool {
+        matches!(self.clipboard, Some(clipboard::Audio::Curves(_)))
+    }
+    /// Edit the session as told, and say what was done.
+    pub(super) fn special(&self, doc: &mut Session, how: Special) -> Result<&'static str> {
+        Ok(match how {
+            Special::Clear(what) => {
+                let (tracks, range) = self.stretch()?;
+                doc.clear_automation(&tracks, range.clone(), what)?;
+                let mut notes = tracks;
+                notes.retain(|&i| doc.tracks[i].midi.is_some());
+                if !notes.is_empty() {
+                    doc.clear_controllers(&notes, range, what)?;
+                }
+                "Cleared automation"
+            }
+            Special::Thin => {
+                let (tracks, range) = self.stretch()?;
+                doc.thin_automation(&tracks, range, Moves::All, Thin::default())?;
+                "Thinned automation"
+            }
+            Special::Paste { fill } => {
+                let Some(clipboard::Audio::Curves(held)) = &self.clipboard else {
+                    return Err("copy automation first".into());
+                };
+                if fill {
+                    let (tracks, range) = self.stretch()?;
+                    held.paste(doc, &tracks, range, true)?;
+                } else {
+                    let (tracks, at) = match &self.span {
+                        Some(span) => (reach(doc, span.tracks()), span.range().start),
+                        None => {
+                            let own = self.selection.map(|s| s.0).or(self.paste_target);
+                            (reach(doc, own), self.cursor)
+                        }
+                    };
+                    if tracks.is_empty() {
+                        return Err("click the target track first".into());
+                    }
+                    let end = at.checked_add(held.frames);
+                    let end = end.ok_or("paste exceeds the timeline")?;
+                    held.paste(doc, &tracks, at..end, false)?;
+                }
+                "Pasted automation"
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "special_tests.rs"]
+mod tests;
