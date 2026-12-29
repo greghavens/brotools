@@ -24,11 +24,35 @@ pub struct Phrase {
 impl Phrase {
     /// Its controllers alone.
     fn steering(&self) -> Self {
-        let all = self.events.iter().zip(&self.behind);
-        let own = all.filter(|((e, n), _)| n.is_none() && Moves::All.steers(e));
-        let (events, behind) = own.map(|(x, n)| (x.clone(), *n)).unzip();
-        // Notes were beside them that stay behind now.
-        let around = Default::default();
+        let own = |(e, n): &Part| n.is_none() && Moves::All.steers(e);
+        let ticks = self.events.iter().filter(|x| own(x)).map(|x| x.0.tick);
+        let ticks = ticks.collect::<BTreeSet<_>>();
+        // What is left out was beside them, among what stayed before.
+        let (mut events, mut behind) = (Vec::new(), Vec::new());
+        let mut around = BTreeMap::<u64, Vec<Event>>::new();
+        let mut taken = BTreeMap::<u64, usize>::new();
+        for (x, count) in self.events.iter().zip(&self.behind) {
+            let tick = x.0.tick;
+            if !ticks.contains(&tick) {
+                continue;
+            }
+            let there = around.entry(tick).or_default();
+            let stayed = self.around.get(&tick).map_or(&[][..], |all| all);
+            let from = taken.entry(tick).or_default();
+            there.extend_from_slice(&stayed[*from..*count]);
+            *from = *count;
+            if own(x) {
+                behind.push(there.len());
+                events.push(x.clone());
+            } else {
+                there.push(x.0.clone());
+            }
+        }
+        for (tick, from) in taken {
+            let rest = self.around.get(&tick).map_or(&[][..], |all| &all[from..]);
+            around.entry(tick).or_default().extend_from_slice(rest);
+        }
+        around.retain(|_, all| !all.is_empty());
         Self {
             notes: vec![],
             events,
