@@ -381,6 +381,8 @@ impl Studio {
             self.editors.edit = hand;
             self.editors.away = false;
         }
+        // The keys of the Edit window work beside the mixer too.
+        self.note_choice();
         let mut n = 0;
         while n < self.editors.open.len() {
             let mut ed = self.editors.open.remove(n);
