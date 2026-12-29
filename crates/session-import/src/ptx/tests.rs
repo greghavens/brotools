@@ -401,6 +401,7 @@ fn listed_sessions_match_a_separate_reading() {
         remove::survives_saving(Path::new(song), Path::new(audio), &raw);
         automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
+        mixer::seconds::survive_saving(Path::new(song), Path::new(audio), &raw);
         original::survives_in_place(Path::new(song), Path::new(audio), &raw);
         recordings::survive_saving(Path::new(song), Path::new(audio), &raw);
     }
