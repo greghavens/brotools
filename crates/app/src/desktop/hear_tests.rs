@@ -48,7 +48,7 @@ impl Room {
         let hardware = Rc::<Hardware>::default();
         let (outs, ins) = (hardware.clone(), hardware.clone());
         let output = move |route: &Route| {
-            let (out, stage) = Out::prepare(format!("{:?}", route.device), 2, 0);
+            let (out, stage) = Out::prepare(format!("{:?}", route.device), 2, 0, RATE);
             outs.output.replace(Some(stage));
             let [n, other] = outs.opened.get();
             outs.opened.set([n + 1, other]);
@@ -468,5 +468,106 @@ fn an_input_is_heard_through_the_inserts_and_sends_of_its_track() -> Result<()> 
     assert!(!every(&room.step(1), [0.3, 0.4]));
     assert!(room.studio.ears.controls().is_some_and(|c| c[2].len() == 1));
     assert_eq!(room.opened(), [1; 2]);
+    Ok(())
+}
+#[test]
+fn strips_that_cannot_be_made_silence_only_what_changed() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Input);
+    assert!(every(&room.step(12), [0.1; 2]));
+    // A plug-in no version of the app has.
+    room.studio.doc.as_mut().unwrap().tracks[2].inserts = vec![Insert::new("gone")];
+    room.press(2, arm::Press::Input);
+    assert!(every(&room.step(12), [0.1; 2]));
+    let status = std::mem::take(&mut room.studio.status);
+    assert!(status.contains("not heard as they are mixed"), "{status}");
+    // Said once, and the one still heard can be turned off and followed.
+    room.step(3);
+    assert!(room.studio.status.is_empty());
+    let mut next = room.studio.doc.as_ref().unwrap().tracks[1].clone();
+    next.gain = 0.5;
+    room.studio.answer(1, tracks::Ask::Mix(Box::new(next)));
+    assert!(every(&room.step(12), [0.05; 2]));
+    room.press(1, arm::Press::Input);
+    assert!(every(&room.step(12), [0.; 2]));
+    // Mended, and heard after the next change.
+    room.studio.doc.as_mut().unwrap().tracks[2].inserts.clear();
+    room.studio.ears.stale();
+    assert!(every(&room.step(12), [0.3, 0.4]));
+    Ok(())
+}
+#[test]
+fn an_input_on_a_shared_bus_goes_on_through_play_and_stop() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for insert in [None, Some("signal")] {
+        let mut room = Room::new()?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        let mut bus = Track::auxiliary("Group".into());
+        bus.gain = 0.5;
+        doc.tracks.push(bus);
+        for track in &mut doc.tracks[..3] {
+            track.routing.output = Some("Group".into());
+        }
+        // The backing leads to the bus as well, but is silent.
+        for track in &mut doc.tracks[..2] {
+            track.gain = 0.;
+        }
+        room.press(2, arm::Press::Record);
+        room.press(2, arm::Press::Input);
+        assert!(every(&room.step(12), [0.15, 0.2]));
+        if let Some(insert) = insert {
+            let doc = room.studio.doc.as_mut().unwrap();
+            doc.tracks[3].inserts = vec![Insert::new(insert)];
+            room.studio.ears.stale();
+            room.step(12);
+        }
+        let loudest = |out: Vec<f32>| out.iter().fold(0f32, |a, x| a.max(x.abs()));
+        let alone = (0..40).map(|_| loudest(room.step(1))).fold(0., f32::max);
+        for take in [false, true, false] {
+            match take {
+                true => room.studio.record()?,
+                false => room.play()?,
+            }
+            let check = |out: Vec<f32>| match insert {
+                None => assert!(every(&out, [0.15, 0.2]), "{:?}", &out[..4]),
+                // The generator on the bus never sounds twice.
+                Some(_) => assert!(loudest(out) < alone * 1.05),
+            };
+            // To the end of the session and past it, for the take.
+            for _ in 0..if take { 220 } else { 30 } {
+                check(room.step(1));
+            }
+            room.studio.run(Action::Stop)?;
+            let since = Instant::now();
+            while room.studio.tape.live.is_some() {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                check(room.step(1));
+                thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..30 {
+                check(room.step(1));
+            }
+        }
+        assert_eq!(room.opened(), [1; 2]);
+    }
+    Ok(())
+}
+#[test]
+fn a_channel_never_asked_for_is_tried() -> Result<()> {
+    let mut room = Room::new()?;
+    let set = |room: &mut Room, first| {
+        room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {
+            first,
+            stereo: false,
+        });
+        room.step(5);
+        room.opened()[1]
+    };
+    room.press(1, arm::Press::Record);
+    assert_eq!(set(&mut room, 8), 1);
+    // The simulated input has four, so this one is new to it.
+    assert_eq!(set(&mut room, 5), 2);
+    assert_eq!([set(&mut room, 5), set(&mut room, 3)], [2, 2]);
     Ok(())
 }
