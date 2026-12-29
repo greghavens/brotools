@@ -124,6 +124,7 @@ fn notes(rows: &[(u64, u8, u64)]) -> MidiTrack {
         status: 255,
         meta: Some(0x51),
         data: vec![0x07, 0xa1, 0x20],
+        was: None,
     }];
     for &(tick, key, length) in rows {
         for (tick, status, velocity) in [(tick, 0x90, 100), (tick + length, 0x80, 0)] {
@@ -132,6 +133,7 @@ fn notes(rows: &[(u64, u8, u64)]) -> MidiTrack {
                 status,
                 meta: None,
                 data: vec![key, velocity],
+                was: None,
             });
         }
     }
@@ -141,6 +143,7 @@ fn notes(rows: &[(u64, u8, u64)]) -> MidiTrack {
         status: 255,
         meta: Some(47),
         data: vec![],
+        was: None,
     });
     MidiTrack {
         events: Arc::new(events),
@@ -1035,6 +1038,7 @@ fn frozen_notes_stay_and_long_gaps_still_play() -> Result<()> {
         status,
         meta,
         data: data.to_vec(),
+        was: None,
     };
     midi.ppq = 32_767;
     let events = Arc::make_mut(&mut midi.events);
@@ -1384,6 +1388,7 @@ fn a_repeated_meter_still_begins_a_bar_for_a_frozen_click() -> Result<()> {
         status: 0xff,
         meta: Some(meta),
         data: data.into(),
+        was: None,
     };
     let half = [7, 161, 32];
     let events = Arc::make_mut(&mut midi.events);
