@@ -244,6 +244,12 @@ impl Span {
         self.anchor.0.min(self.head.0)..=self.anchor.0.max(self.head.0)
     }
 }
+/// Whether the mouse holds something, or let go of it just now. Escape gives
+/// that up then, and leaves alone what is chosen. Some controls can be dragged
+/// with any button.
+pub(super) fn held(i: &egui::InputState) -> bool {
+    i.pointer.any_down() || i.pointer.any_released()
+}
 
 /// A drag in progress.
 #[derive(Clone, Debug)]
@@ -261,8 +267,8 @@ pub(super) enum Drag {
         zone: Zone,
     },
     Select,
-    /// The flag of the pre-roll or the post-roll.
-    Roll(usize),
+    /// The flag of the pre-roll or the post-roll, and both amounts before.
+    Roll(usize, [u64; 2]),
 }
 
 #[cfg(test)]
@@ -649,6 +655,38 @@ pub(super) mod tests {
         window.studio.run(Action::ClearRange)?;
         assert_eq!(window.studio.end, 40_000);
         assert_eq!(window.studio.loopable(), None);
+        Ok(())
+    }
+    #[test]
+    fn escape_gives_up_a_move_or_a_trim() -> Result<()> {
+        for (from, to) in [(0.3, 0.6), (0.998, 0.75), (0.002, 0.25)] {
+            let mut window = Window::new()?;
+            let before = window.clips(0);
+            let (from, to) = (window.at(from, 0, 0.7), window.at(to, 0, 0.7));
+            let button = |pressed| egui::Event::PointerButton {
+                pos: if pressed { from } else { to },
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.frame(vec![button(true)]);
+            window.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+            window.frame(vec![egui::Event::PointerMoved(to)]);
+            assert!(window.studio.drag.is_some());
+            window.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            assert!(window.studio.drag.is_none());
+            assert_eq!(window.clips(0), before);
+            window.frame(vec![button(false)]);
+            window.frame(vec![]);
+            assert_eq!(window.clips(0), before);
+        }
         Ok(())
     }
     #[test]

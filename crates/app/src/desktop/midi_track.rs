@@ -241,10 +241,12 @@ impl Studio {
         if hand.chosen.is_empty() && hand.span.is_none() {
             return false;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if !hand.cancel() {
-                hand.let_go();
+        if ctx.input(up) {
+            if ctx.input(tools::held) {
+                // Another drag is given up.
+                return false;
             }
+            hand.let_go();
             return true;
         }
         let act = ctx.input(|i| key_command(i, true));
