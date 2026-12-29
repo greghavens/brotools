@@ -61,6 +61,7 @@ fn session() -> Session {
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -160,7 +161,7 @@ fn repeats_copy_the_automation_and_shuffle_moves_the_rest() -> Result<()> {
     let was = session();
     for shuffle in [false, true] {
         let mut doc = was.clone();
-        doc.repeat_automation(&all(), 200..300, 300..500, shuffle, false)?;
+        doc.repeat_automation(&all(), 200..300, 300..500, shuffle, None)?;
         same(&was, &doc, 0..300, 0);
         same(&was, &doc, 300..400, -100);
         same(&was, &doc, 400..500, -200);
@@ -180,7 +181,7 @@ fn a_track_without_automation_gets_none() -> Result<()> {
     assert!(!doc.close_along(&all(), 100..200)?);
     assert!(!doc.open_along(&all(), 100, 50)?);
     assert!(!doc.carry_automation(&Moved::from([(0, vec![(0..100, 50)])]))?);
-    assert!(!doc.repeat_automation(&all(), 200..300, 300..500, true, false)?);
+    assert!(!doc.repeat_automation(&all(), 200..300, 300..500, true, None)?);
     assert!(doc.copy_automation(0, 0..100, Moves::All)?.is_empty());
     assert_eq!(doc, was);
     Ok(())
@@ -222,6 +223,9 @@ fn a_clip_over_a_locked_one_refuses_to_move_apart() -> Result<()> {
     let own = BTreeSet::from([2]);
     assert!(doc.close_along(&own, 0..100).is_err());
     assert_eq!(doc, was);
+    // One that begins in the cleared range leaves its end behind it.
+    doc.tracks[2].clips[1] = clip(50, 850);
+    assert!(doc.close_along(&own, 0..100).is_err());
     // Without automation there is nothing to tear apart.
     doc.tracks[2].gain_points = Default::default();
     doc.tracks[2].pan_points = Default::default();
@@ -285,7 +289,119 @@ fn a_frozen_track_keeps_its_automation_in_place() -> Result<()> {
 fn repeats_leave_the_other_side_of_a_pair_alone() -> Result<()> {
     let mut doc = session();
     doc.tracks[1].gain_points = Default::default();
-    doc.repeat_automation(&BTreeSet::from([0, 1]), 200..300, 300..500, false, false)?;
+    doc.repeat_automation(&BTreeSet::from([0, 1]), 200..300, 300..500, false, None)?;
     assert!(doc.tracks[1].gain_points.is_empty());
+    Ok(())
+}
+/// Notes on a track of their own, with a tempo for each of these ticks.
+fn notes(tempos: &[(u64, u32)]) -> Result<Session> {
+    use brotools_engine::midi::{Event, MidiTrack};
+    let mut doc = session();
+    let event = |tick, status, data: &[u8]| Event {
+        tick,
+        status,
+        meta: (status == 0xff).then_some(0x2f),
+        data: data.to_vec(),
+    };
+    let events = vec![
+        event(0, 0x90, &[60, 100]),
+        event(1, 0x80, &[60, 0]),
+        event(9_600, 0xff, &[]),
+    ];
+    doc.tracks[0].take = None;
+    doc.tracks[0].clips = vec![];
+    doc.tracks[0].midi = Some(MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: std::sync::Arc::new(events),
+    });
+    doc.tracks.truncate(1);
+    for &(tick, micros) in tempos {
+        doc.set_tempo(tick, Some(micros))?;
+    }
+    Ok(doc)
+}
+#[test]
+fn ramps_bend_where_the_tempo_changes() -> Result<()> {
+    // Two beats of a second, then a beat of a second and faster ones.
+    let mut doc = notes(&[(0, 1_000_000), (5 * 480, 500_000)])?;
+    doc.tracks[0].gain_points = gains(&[(0, 0.), (96_000, 1.)]);
+    let own = BTreeSet::from([0]);
+    let beats = doc.beats_of(&(0..96_000))?;
+    let held = doc.copy_automation(0, 0..96_000, Moves::All)?;
+    let to = 4 * 48_000..4 * 48_000 + 72_000;
+    let new = held.fitted(&doc, &beats, to.clone())?;
+    let mut pasted = doc.clone();
+    pasted.paste_automation(&[(0, &new)], to.clone())?;
+    assert!((at(&pasted, 0, to.start + 48_000) - 0.5).abs() < 1e-3);
+    assert!((at(&pasted, 0, to.start + 24_000) - 0.25).abs() < 1e-3);
+    assert!((at(&pasted, 0, to.start + 60_000) - 0.75).abs() < 1e-3);
+    // The second copy is the same place in the song.
+    let after = 96_000..4 * 48_000 + 72_000;
+    doc.repeat_automation(&own, 0..96_000, after, false, Some(2))?;
+    assert!((at(&doc, 0, to.start + 48_000) - 0.5).abs() < 1e-3);
+    assert!((at(&doc, 0, to.start + 60_000) - 0.75).abs() < 1e-3);
+    Ok(())
+}
+#[test]
+fn copies_of_notes_and_automation_begin_together() -> Result<()> {
+    // A tick lasts 100 frames.
+    let doc = notes(&[(0, 1_000_000)])?;
+    let own = BTreeSet::from([0]);
+    for (end, times) in [(150, 1), (150, 7), (100, 3), (250, 5), (199, 40)] {
+        let mut doc = doc.clone();
+        doc.tracks[0].gain_points = gains(&[(0, 0.), (end - 1, 1.)]);
+        let after = doc.repeat_notes(&own, 0..end, times, false, false)?;
+        doc.repeat_automation(&own, 0..end, after.clone(), false, Some(times))?;
+        let score = brotools_engine::midi::Score::compile(&doc)?;
+        let starts = score.notes[0].iter().map(|n| n.start).collect::<Vec<_>>();
+        assert_eq!(starts.len() as u32, times + 1);
+        for start in &starts[1..] {
+            // The ramp falls back to its start with each note.
+            assert!(at(&doc, 0, start + 1) < 0.1, "{end} {times} at {start}");
+        }
+        let points = &doc.tracks[0].gain_points;
+        let falls = points.windows(2).filter(|p| p[1].gain < p[0].gain - 0.2);
+        let inside = falls.filter(|p| p[1].frame < after.end).count();
+        assert_eq!(inside as u32, times, "{end} {times}");
+    }
+    Ok(())
+}
+#[test]
+fn too_many_copies_are_refused_as_a_whole() -> Result<()> {
+    let mut doc = notes(&[(0, 1_000_000)])?;
+    let many = (0..1_100).map(|n| (n * 40, (n % 5) as f32 / 5.));
+    doc.tracks[0].gain_points = gains(&many.collect::<Vec<_>>());
+    let was = doc.clone();
+    let own = BTreeSet::from([0]);
+    let all = 48_000..48_000 * 1_000;
+    assert!(
+        doc.repeat_automation(&own, 0..48_000, all, false, Some(999))
+            .is_err()
+    );
+    assert_eq!(doc, was);
+    assert!(doc.repeat_automation(&own, 0..48_000, 48_000..48_000 * 101, false, Some(100))?);
+    Ok(())
+}
+#[test]
+fn silence_ahead_of_a_group_does_not_change_who_is_on_top() -> Result<()> {
+    let mut doc = session();
+    doc.tracks = vec![doc.tracks.remove(2)];
+    doc.tracks[0].clips = vec![clip(180, 40)];
+    doc.group_clips(&BTreeSet::from([0]), 60..220, None)?;
+    doc.tracks[0].clips.push(clip(225, 115));
+    let was = doc.clone();
+    let clips = BTreeSet::from([(0, 0), (0, 1)]);
+    let grid = brotools_engine::midi::Grid::Samples(100);
+    let moved = doc.carried(&doc.grid_moves(&clips, grid)?);
+    doc.carry_automation(&moved)?;
+    doc.quantize_clips(&clips, grid)?;
+    let starts = doc.tracks[0].clips.iter().map(|c| c.start);
+    assert_eq!(starts.collect::<Vec<_>>(), [220, 200]);
+    assert_eq!(doc.top_clip(0, 240), Some(0));
+    for n in 1..39 {
+        assert!((at(&doc, 0, 220 + n) - at(&was, 0, 180 + n)).abs() < 1e-4);
+    }
     Ok(())
 }
