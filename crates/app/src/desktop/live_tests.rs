@@ -2686,3 +2686,156 @@ fn a_click_track_is_a_small_aux_input_that_undo_takes_back() -> Result<()> {
     assert_eq!(desk.studio.doc.as_ref().unwrap().tracks.len(), before);
     Ok(())
 }
+/// Puts these ahead of or behind the click.
+fn beside_click(desk: &mut Desk, ahead: &[Insert], behind: &[Insert]) -> Result<usize> {
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    let i = doc.tracks.len() - 1;
+    doc.tracks[i].inserts = [ahead, &[Insert::new("click")], behind].concat();
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    Ok(i)
+}
+#[test]
+fn a_click_goes_on_past_the_last_clip_of_a_take() -> Result<()> {
+    // From the start of a session as good as empty, up to the end of a range,
+    // and for punches.
+    for (range, quick) in [(None, false), (Some(0..60_000), false), (None, true)] {
+        let mut desk = clicked(50_000)?;
+        let studio = &mut desk.studio;
+        let mut doc = studio.doc.clone().unwrap();
+        doc.minimum_frames = None;
+        for track in &mut doc.tracks {
+            track.clips.clear();
+        }
+        studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        desk.arm(&[1]);
+        count(&mut desk);
+        if quick {
+            desk.studio.tape.mode = Mode::Quick;
+        }
+        if let Some(range) = &range {
+            desk.studio.span = Some(tools::Span::over(1..=1, range));
+        }
+        desk.record()?;
+        let heard = listened(&mut desk, 220);
+        // One beat lasts 2400 frames.
+        let bars = heard[..56_000].chunks(4800);
+        for (n, bar) in bars.enumerate() {
+            assert!(loud(bar), "{range:?} {quick}: {n}");
+        }
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn an_edit_in_the_count_off_loses_no_beat_on_its_way() -> Result<()> {
+    let mut dry = Insert::new("space");
+    dry.params.insert("mix".into(), 0.);
+    let play = |bars, edited: Option<usize>| -> Result<Vec<f32>> {
+        let mut desk = clicked(200_000)?;
+        beside_click(&mut desk, &[], &[dry.clone()])?;
+        if bars > 0 {
+            count(&mut desk);
+            desk.studio.count.bars = bars;
+            desk.studio.cursor = 38_400 * u64::from(bars);
+        }
+        desk.studio.run(Action::Play)?;
+        let first = edited.unwrap_or(0);
+        let mut heard = listened(&mut desk, first);
+        if edited.is_some() {
+            let studio = &mut desk.studio;
+            let mut doc = studio.doc.clone().unwrap();
+            doc.tracks[1].name = "Other".into();
+            studio.editing.carry = true;
+            studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        }
+        heard.extend(listened(&mut desk, 240 - first));
+        Ok(heard)
+    };
+    let plain = play(0, None)?;
+    // The third beat starts with block 75 and is held back for four. Others
+    // are taken over before it, and while it sounds.
+    for block in [70, 74, 75, 76, 77, 78, 79, 80, 90, 149] {
+        let heard = play(1, Some(block))?;
+        let off = plain
+            .iter()
+            .zip(&heard)
+            .position(|(a, b)| (a - b).abs() > 1e-3);
+        assert_eq!(off, None, "{block}");
+    }
+    Ok(())
+}
+#[test]
+fn nothing_but_a_click_sounds_in_a_count_off() -> Result<()> {
+    let tone = Insert::new("signal");
+    for on in [false, true] {
+        let mut desk = clicked(50_000)?;
+        beside_click(&mut desk, std::slice::from_ref(&tone), &[])?;
+        count(&mut desk);
+        desk.studio.count.bars = 3;
+        desk.studio.click.on = on;
+        desk.studio.run(Action::Play)?;
+        let mut heard = listened(&mut desk, 40);
+        // A control that moves leaves it at that.
+        desk.studio.update_inserts();
+        heard.extend(listened(&mut desk, 40));
+        assert_eq!(loud(&heard), on);
+        // The same without the tone.
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        desk.studio.count.bars = 3;
+        desk.studio.click.on = on;
+        desk.studio.run(Action::Play)?;
+        let alone = listened(&mut desk, 80);
+        assert!(heard.iter().zip(&alone).all(|(a, b)| (a - b).abs() < 1e-3));
+    }
+    Ok(())
+}
+#[test]
+fn a_bypassed_click_can_join_the_count_off() -> Result<()> {
+    let mut desk = clicked(50_000)?;
+    let i = desk.studio.doc.as_ref().unwrap().tracks.len() - 1;
+    desk.studio.doc.as_mut().unwrap().tracks[i].inserts[0].bypass = true;
+    count(&mut desk);
+    desk.studio.count.bars = 3;
+    desk.studio.run(Action::Play)?;
+    assert!(!loud(&listened(&mut desk, 20)));
+    desk.studio.doc.as_mut().unwrap().tracks[i].inserts[0].bypass = false;
+    desk.studio.update_inserts();
+    assert!(loud(&listened(&mut desk, 20)));
+    Ok(())
+}
+#[test]
+fn a_click_behind_a_frozen_insert_counts_off() -> Result<()> {
+    for inserts in [1, 2] {
+        let mut desk = clicked(50_000)?;
+        let i = beside_click(&mut desk, &[Insert::new("eq7")], &[])?;
+        let studio = &mut desk.studio;
+        let mut doc = studio.doc.clone().unwrap();
+        let click = doc.tracks[i].inserts.clone();
+        // On an audio track, as others have nothing to freeze.
+        doc.tracks[1].inserts = click;
+        doc.tracks[1].mute = false;
+        doc.tracks[1].frozen = Some(Box::new(brotools_engine::Frozen {
+            made: 1,
+            inserts,
+            clips: vec![],
+        }));
+        doc.tracks[i].inserts.clear();
+        studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        count(&mut desk);
+        desk.studio.count.bars = 3;
+        desk.studio.run(Action::Play)?;
+        assert_eq!(loud(&listened(&mut desk, 20)), inserts == 1);
+        if inserts == 1 {
+            // Its controls are found behind what is frozen.
+            desk.studio.turn_click();
+            listened(&mut desk, 10);
+            assert!(!loud(&listened(&mut desk, 20)));
+            desk.studio.turn_click();
+            assert!(loud(&listened(&mut desk, 20)));
+        }
+    }
+    Ok(())
+}
