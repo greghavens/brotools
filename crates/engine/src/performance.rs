@@ -76,6 +76,7 @@ pub enum Pitch {
 const CHORD: u64 = 32;
 const PEDAL: u8 = 64;
 const NONE: &str = "select notes first";
+const UNMATCHED: &str = "choose MIDI notes that begin and end";
 
 /// Ticks of the session for ticks of the counter.
 fn own(ticks: u64, ppq: u16) -> u64 {
@@ -108,7 +109,13 @@ impl<T: Copy + Into<f64>> Ramp<T> {
     }
 }
 fn bent(part: f64, curve: i8) -> f64 {
-    part.powf(4f64.powf(-f64::from(curve) / 99.))
+    part.powf(4f64.powf(-f64::from(curve.clamp(-99, 99)) / 99.))
+}
+fn percent(all: &[u16]) -> Result<()> {
+    match all.iter().all(|by| (1..=400).contains(by)) {
+        true => Ok(()),
+        false => Err("scale by 1 to 400 percent".into()),
+    }
 }
 impl Velocity {
     fn new(&self, old: u8, part: f64, dice: &mut Dice) -> u8 {
@@ -123,7 +130,7 @@ impl Velocity {
         };
         let new = dice.vary(new.clamp(1., 127.), self.random).round();
         let (low, high) = self.limit.unwrap_or((1, 127));
-        new.clamp(f64::from(low.max(1)), f64::from(high.min(127))) as u8
+        new.clamp(f64::from(low), f64::from(high)) as u8
     }
 }
 
@@ -143,8 +150,16 @@ impl Session {
         if !to.on && !to.off {
             return Err("choose note on or note off velocities".into());
         }
-        if to.limit.is_some_and(|(low, high)| low > high) {
-            return Err("the lowest velocity is above the highest".into());
+        if to
+            .limit
+            .is_some_and(|(low, high)| low < 1 || low > high || high > 127)
+        {
+            return Err("limit velocities to a range from 1 to 127".into());
+        }
+        match to.how {
+            Level::Scale(by) => percent(&[by])?,
+            Level::SmoothScale(ramp) => percent(&[ramp.from, ramp.to])?,
+            _ => {}
         }
         let mut dice = Dice(seed);
         let span = self.first_to_last(notes)?;
@@ -168,6 +183,11 @@ impl Session {
     pub fn change_duration(&mut self, notes: &Notes, to: Duration, seed: u64) -> Result<Notes> {
         if to.limit.is_some_and(|(low, high)| low > high) {
             return Err("the shortest duration is above the longest".into());
+        }
+        match to.how {
+            Length::Scale(by) => percent(&[by])?,
+            Length::SmoothScale(ramp) => percent(&[ramp.from, ramp.to])?,
+            _ => {}
         }
         let mut dice = Dice(seed);
         let span = self.first_to_last(notes)?;
@@ -256,21 +276,50 @@ impl Session {
         if notes.is_empty() {
             return Err(NONE.into());
         }
+        let midi = |track: usize| self.tracks.get(track).is_some_and(|t| t.midi.is_some());
+        if !notes.iter().all(|n| midi(n.0)) {
+            return Err(UNMATCHED.into());
+        }
         let names = self.tracks.iter().map(|t| t.name.clone());
         let names = names.collect::<Vec<_>>();
         let mut now = Notes::new();
+        // The events that begin and end each note.
+        let mut pairs = Vec::new();
         let tracks = notes.iter().map(|n| n.0).collect();
-        self.each_sheet(&tracks, |track, ppq, sheet| {
-            let mut all = BTreeSet::new();
-            for &(_, on) in notes.range((track, 0)..=(track, usize::MAX)) {
-                let note = sheet.events.get(on).filter(|(e, _)| e.on());
-                all.insert(note.and_then(|x| x.1).ok_or("choose matched MIDI notes")?);
+        self.staged(|doc| {
+            doc.each_sheet(&tracks, |track, ppq, sheet| {
+                let mut all = BTreeSet::new();
+                for &(_, on) in notes.range((track, 0)..=(track, usize::MAX)) {
+                    let note = sheet.events.get(on).filter(|(e, _)| e.on());
+                    all.insert(note.and_then(|x| x.1).ok_or(UNMATCHED)?);
+                }
+                change(&names[track], ppq, sheet, &all)?;
+                sheet.renew(&all);
+                let events = sheet.events.iter().enumerate();
+                let ons =
+                    events.filter(|(_, (e, n))| e.on() && n.is_some_and(|n| all.contains(&n)));
+                now.extend(ons.map(|(i, _)| (track, i)));
+                let mut own = BTreeMap::<usize, [usize; 2]>::new();
+                for (i, (e, n)) in sheet.events.iter().enumerate() {
+                    if let Some(n) = n {
+                        own.entry(*n).or_default()[usize::from(!e.on())] = i;
+                    }
+                }
+                pairs.push((track, own.into_values().collect::<BTreeSet<_>>()));
+                Ok(())
+            })?;
+            // Notes that never end can take the end of another.
+            let score = Score::compile(doc)?;
+            for (track, own) in &pairs {
+                let made = score.notes[*track].iter();
+                let made = made
+                    .filter_map(|n| Some([n.on, n.off?]))
+                    .collect::<BTreeSet<_>>();
+                if made != *own {
+                    let name = &names[*track];
+                    return Err(format!("a note on {name} would end another of its key").into());
+                }
             }
-            change(&names[track], ppq, sheet, &all)?;
-            sheet.renew(&all);
-            let events = sheet.events.iter().enumerate();
-            let ons = events.filter(|(_, (e, n))| e.on() && n.is_some_and(|n| all.contains(&n)));
-            now.extend(ons.map(|(i, _)| (track, i)));
             Ok(())
         })?;
         Ok(now)
@@ -295,12 +344,19 @@ fn stepped(key: i32, tonic: i32, steps: i32) -> i32 {
 }
 /// Where notes end that last until the next one, or chord, begins.
 fn legato(sheet: &Sheet, all: &BTreeSet<usize>, gap: i64, ppq: u16) -> BTreeMap<usize, u64> {
-    let starts = all.iter().map(|&n| sheet.notes[n].start);
-    let starts = starts.collect::<BTreeSet<_>>();
+    // The first note of a chord says what belongs to it.
+    let near = |a: u64, b: u64| u128::from(b - a) * 960 <= u128::from(CHORD) * u128::from(ppq);
+    let mut starts = BTreeSet::<u64>::new();
+    let every = all.iter().map(|&n| sheet.notes[n].start);
+    for start in every.collect::<BTreeSet<_>>() {
+        if starts.last().is_none_or(|first| !near(*first, start)) {
+            starts.insert(start);
+        }
+    }
     let far = own(gap.unsigned_abs(), ppq);
     let ends = all.iter().filter_map(|&n| {
         let start = sheet.notes[n].start;
-        let next = starts.range(start + own(CHORD, ppq) + 1..).next()?;
+        let next = starts.range(start + 1..).next()?;
         let end = match gap {
             0.. => next.saturating_sub(far),
             _ => next.saturating_add(far),
