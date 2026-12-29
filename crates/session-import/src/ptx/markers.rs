@@ -22,7 +22,7 @@ struct Row {
     name: usize,
     /// Both positions lie here, one after the other.
     at: usize,
-    musical: bool,
+    place: Position,
 }
 impl Row {
     /// None for locations without a position.
@@ -44,17 +44,25 @@ impl Row {
             number: u16::from_le_bytes([bytes[0], bytes[1]]).into(),
             name,
             at,
-            musical: matches!(position, Position::Ticks(_)),
+            place: position,
         }))
+    }
+    /// Whether opening made this marker of the row. Others can have its number.
+    fn shows(&self, node: &mut Node, marker: &Location, clock: &Clock) -> Result<bool> {
+        let name = &node.head(self.at)?[10..self.at];
+        let start = clock.frame(self.place);
+        Ok(name == marker.name.as_bytes() && start.is_ok_and(|s| s == marker.start))
     }
     fn write(&self, node: &mut Node, to: &Location, clock: &Clock, moved: bool) -> Result<()> {
         let bytes = node.head(self.at + 24)?;
         if moved {
-            let place = match self.musical {
-                true => clock.tick(to.start).map(Position::Ticks),
-                false => Some(Position::Samples(to.start)),
+            let place = match self.place {
+                Position::Ticks(_) => clock.tick(to.start).map(Position::Ticks),
+                Position::Samples(_) => Some(Position::Samples(to.start)),
             };
-            let place = place.and_then(Position::encode);
+            // Opening has to find it right there again.
+            let found = |p: &Position| clock.frame(*p).is_ok_and(|f| f == to.start);
+            let place = place.filter(found).and_then(Position::encode);
             let place = place.ok_or("no place for a marker")?.to_le_bytes();
             bytes[self.at..self.at + 8].copy_from_slice(&place);
             bytes[self.at + 8..self.at + 16].copy_from_slice(&place);
@@ -124,9 +132,12 @@ fn rebuild(list: &mut Node, clock: &Clock, before: &[Location], now: &[Location]
             continue;
         };
         model.get_or_insert_with(|| node.clone());
-        // Markers that did not open stay, and so does a second one with the
-        // same number.
-        let Some(was) = old.remove(&row.number) else {
+        // Markers that did not open stay.
+        let shown = match old.get(&row.number) {
+            Some(was) => row.shows(&mut node, was, clock)?,
+            None => false,
+        };
+        let Some(was) = shown.then(|| old.remove(&row.number)).flatten() else {
             rows.push((number, node));
             continue;
         };
@@ -136,6 +147,9 @@ fn rebuild(list: &mut Node, clock: &Clock, before: &[Location], now: &[Location]
             }
             rows.push((number, node));
         }
+    }
+    if !old.is_empty() {
+        return Err("a marker has no row".into());
     }
     for (number, to) in left {
         if rows.iter().any(|r| r.0 == number) {
