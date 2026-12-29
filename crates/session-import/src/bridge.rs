@@ -345,6 +345,7 @@ pub(super) fn import(
     };
     let mut doc = Session {
         grouping: Default::default(),
+        timecode: Default::default(),
         version: 1,
         sample_rate: rate,
         locations: vec![],
