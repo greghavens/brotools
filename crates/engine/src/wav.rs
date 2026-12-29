@@ -101,8 +101,8 @@ impl Chunks {
 
 /// What a broadcast WAV says about itself (EBU Tech 3285).
 pub struct Broadcast {
-    /// The program that made it. Empty if it is not plain text.
-    pub originator: String,
+    /// The program that made it. None if it is not plain text.
+    pub originator: Option<String>,
     /// Source frames since midnight.
     pub time_reference: u64,
     /// SMPTE 330M material number. All zero if there is none.
@@ -126,8 +126,8 @@ pub fn broadcast(path: &Path) -> Result<Option<Broadcast>> {
             let numbered = u16::from_le_bytes(raw[346..348].try_into()?) > 0;
             found = Some(Broadcast {
                 originator: match std::str::from_utf8(&name[..used]) {
-                    Ok(name) if name.is_ascii() => name.into(),
-                    _ => String::new(),
+                    Ok(name) if name.is_ascii() => Some(name.into()),
+                    _ => None,
                 },
                 time_reference: u64::from_le_bytes(raw[338..346].try_into()?),
                 umid: match numbered {
