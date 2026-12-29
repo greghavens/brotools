@@ -212,6 +212,10 @@ fn a_nudge_starts_from_where_the_cursor_is_now() -> Result<()> {
     assert_eq!(w.studio.cursor, 0);
     plus(&mut w, NONE);
     assert_eq!(w.studio.cursor, 1_000);
+    press(&mut w, Key::Home, None, NONE);
+    assert_eq!(w.studio.cursor, 0);
+    plus(&mut w, NONE);
+    assert_eq!(w.studio.cursor, 1_000);
     // Beyond the end it stops there, and the point with it.
     w.studio.nudge.set(Value::Samples(1_000_000));
     plus(&mut w, NONE);
@@ -231,6 +235,12 @@ fn a_longer_range_trims_no_other_clip() -> Result<()> {
         d.tracks[0].clips.push(other);
         Ok(())
     })?;
+    // As many steps as can be undone.
+    for i in 0..130 {
+        w.studio.selection = Some((1, 0));
+        w.studio
+            .nudge_selection(What::Clips, i % 2 == 0, Value::Samples(10));
+    }
     w.studio.selection = None;
     w.studio.span = Some(tools::Span::over(0..=0, &(10_000..20_000)));
     for _ in 0..3 {
@@ -287,5 +297,52 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     assert_eq!(quarter.from(84_000, true, &bars), Some(108_000));
     assert_eq!(quarter.from(20_000, false, &bars), None);
     assert_eq!(Value::Bars(1).from(96_000, false, &bars), Some(0));
+    // So does its meter, into the bars that have another one.
+    let mut own = song(96_000);
+    own.events = vec![
+        tempo(0, 500_000),
+        brotools_engine::midi::Event {
+            tick: 96,
+            status: 255,
+            meta: Some(0x58),
+            data: vec![3, 2, 24, 8],
+        },
+    ];
+    doc.song = Some(Box::new(own));
+    score = brotools_engine::midi::Score::compile(&doc)?;
+    bars = Bars::new(&doc, &score);
+    assert_eq!(Value::Bars(2).from(48_000, true, &bars), Some(240_000));
+    assert_eq!(Value::Bars(2).from(240_000, false, &bars), Some(48_000));
+    // A tempo that begins between two samples.
+    let mut own = song(0);
+    own.events = vec![tempo(0, 500_000), tempo(1, 2_000_000)];
+    doc.song = Some(Box::new(own));
+    doc.sample_rate = 44_100;
+    score = brotools_engine::midi::Score::compile(&doc)?;
+    bars = Bars::new(&doc, &score);
+    assert_eq!(quarter.from(0, true, &bars), Some(85_444));
+    Ok(())
+}
+/// The same range chosen again is a new selection.
+#[test]
+fn a_range_that_moved_away_and_back_trims_all_in_it() -> Result<()> {
+    let mut w = window()?;
+    w.studio.arrange("", |d| {
+        let mut other = d.tracks[0].clips[0].clone();
+        (other.start, other.offset, other.frames) = (9_500, 5_000, 1_200);
+        let own = &mut d.tracks[0].clips[0];
+        (own.start, own.offset, own.frames) = (11_000, 9_000, 8_000);
+        d.tracks[0].clips.push(other);
+        Ok(())
+    })?;
+    w.studio.selection = None;
+    w.studio.span = Some(tools::Span::over(0..=0, &(10_000..20_000)));
+    minus(&mut w, Modifiers::ALT);
+    minus(&mut w, Modifiers::ALT);
+    plus(&mut w, Modifiers::SHIFT);
+    minus(&mut w, Modifiers::SHIFT);
+    minus(&mut w, Modifiers::ALT);
+    let clips = w.clips(0);
+    assert!(clips.contains(&(8_500, 4_000, 2_200)), "{clips:?}");
     Ok(())
 }
