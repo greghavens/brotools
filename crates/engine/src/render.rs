@@ -647,25 +647,30 @@ pub(super) fn safe(name: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct NewFile {
     path: PathBuf,
-    id: Option<Id>,
+    id: Option<Arc<Id>>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Kept open, so that no other file can get the same identity.
+#[derive(Debug)]
 struct Id {
-    #[cfg(unix)]
-    place: (u64, u64),
+    handle: same_file::Handle,
     length: u64,
     changed: SystemTime,
 }
 impl Id {
-    fn of(m: &std::fs::Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            #[cfg(unix)]
-            place: (m.dev(), m.ino()),
-            length: m.len(),
-            changed: m.modified().ok()?,
+    fn of(file: File) -> Result<Self> {
+        let now = file.metadata()?;
+        Ok(Self {
+            handle: same_file::Handle::from_file(file)?,
+            length: now.len(),
+            changed: now.modified()?,
         })
+    }
+    /// The same file, and nobody has written to it.
+    fn is(&self, path: &Path) -> Result<bool> {
+        let now = path.symlink_metadata()?;
+        Ok(now.is_file()
+            && (now.len(), now.modified()?) == (self.length, self.changed)
+            && same_file::Handle::from_path(path)? == self.handle)
     }
 }
 impl std::ops::Deref for NewFile {
@@ -691,25 +696,66 @@ impl NewFile {
         path: PathBuf,
     ) -> std::result::Result<Self, tempfile::PersistError> {
         let file = file.persist_noclobber(&path)?;
-        let id = file.metadata().ok().and_then(|m| Id::of(&m));
+        let id = Id::of(file).ok().map(Arc::new);
         Ok(Self { path, id })
     }
     /// Why it is still there, if it is.
     fn remove(&self) -> Option<String> {
-        let shown = self.path.display();
-        let now = match self.path.symlink_metadata() {
-            Ok(now) => now,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(e) => return Some(format!("Could not remove {shown} ({e})")),
-        };
-        if self.id.is_none() || Id::of(&now) != self.id {
-            return Some(format!("{shown} was changed meanwhile and stays"));
+        let gone = self.path.symlink_metadata();
+        if gone.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return None;
         }
-        match std::fs::remove_file(&self.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Some(format!("Could not remove {shown} ({e})"))
-            }
-            _ => None,
+        let shown = self.path.display();
+        match self.ours(&self.path) {
+            true => self.take_away().err().map(|e| e.to_string()),
+            false => Some(format!("{shown} was changed meanwhile and stays")),
+        }
+    }
+    fn ours(&self, path: &Path) -> bool {
+        let id = self.id.as_ref();
+        id.is_some_and(|id| id.is(path).unwrap_or(false))
+    }
+    /// Another file can take the place at any moment, so this one is moved to
+    /// where nobody else looks before it is known to be the right one.
+    fn take_away(&self) -> Result<()> {
+        let shown = self.path.display();
+        let failed = |e: std::io::Error| format!("Could not remove {shown} ({e})");
+        let aside = tempfile::Builder::new()
+            .prefix(".brotools-")
+            .tempdir_in(parent(&self.path))
+            .map_err(failed)?;
+        // It may hold the only copy of a file, so it never cleans itself up.
+        let aside = aside.keep();
+        let name = self.path.file_name().unwrap_or_default();
+        let moved = aside.join(name);
+        let done = match std::fs::rename(&self.path, &moved) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(failed(e).into()),
+            Ok(()) if self.ours(&moved) => std::fs::remove_file(&moved).map_err(|e| {
+                let place = moved.display();
+                format!("Could not remove {place} ({e})").into()
+            }),
+            Ok(()) => Err(match put_back(&moved, &self.path) {
+                Ok(()) => format!("{shown} was changed meanwhile and stays").into(),
+                Err(e) => {
+                    let place = moved.display();
+                    format!("{shown} was changed meanwhile and is now {place} ({e})").into()
+                }
+            }),
+        };
+        // Only an empty one goes.
+        let _ = std::fs::remove_dir(&aside);
+        done
+    }
+}
+/// Move a file, unless there is another one by now.
+fn put_back(from: &Path, to: &Path) -> Result<()> {
+    let back = tempfile::TempPath::try_from_path(from)?;
+    match back.persist_noclobber(to) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            e.path.keep()?;
+            Err(e.error.into())
         }
     }
 }
@@ -747,6 +793,41 @@ pub fn discard(files: &[NewFile], error: Box<dyn std::error::Error>) -> Box<dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_comes_in_the_last_moment_is_put_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a.wav");
+        let make = || -> Result<NewFile> {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
+            file.write_all(b"ours")?;
+            Ok(NewFile::publish(file, path.clone())?)
+        };
+        let names = || {
+            let all = std::fs::read_dir(dir.path()).unwrap();
+            all.map(|f| f.unwrap().file_name()).collect::<Vec<_>>()
+        };
+        let made = make()?;
+        // As long and as old, but not the same.
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"them")?;
+        let changed = made.id.as_ref().unwrap().changed;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(changed)?;
+        assert!(made.remove().unwrap().ends_with("stays"));
+        // The same after the last look.
+        assert!(made.take_away().unwrap_err().to_string().ends_with("stays"));
+        assert_eq!(std::fs::read(&path)?, b"them");
+        assert_eq!(names(), ["a.wav"]);
+        std::fs::remove_file(&path)?;
+        let made = make()?;
+        assert!(made.remove().is_none() && names().is_empty());
+        assert!(made.remove().is_none() && made.take_away().is_ok());
+        assert!(names().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn inactive_tracks_stay_inactive_in_a_render() -> Result<()> {
