@@ -201,7 +201,16 @@ impl Studio {
     }
     fn revert(&mut self) -> Result<()> {
         self.commit_pending_mix();
-        let doc = Session::load(&self.path)?;
+        let mut doc = Session::load(&self.path)?;
+        // The file was written from these tracks, whatever they are called now.
+        if let Some(saved) = &self.saved {
+            let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+            if names(saved) == names(&doc) {
+                for (new, old) in doc.tracks.iter_mut().zip(&saved.tracks) {
+                    new.props.mark = old.props.mark;
+                }
+            }
+        }
         self.refresh(doc, self.path.clone(), MediaPool::default())?;
         self.saved = self.doc.clone();
         self.history = History::default();
