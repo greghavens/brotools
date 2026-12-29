@@ -118,7 +118,7 @@ fn percent(all: &[u16]) -> Result<()> {
     }
 }
 impl Velocity {
-    fn new(&self, old: u8, part: f64, dice: &mut Dice) -> u8 {
+    fn changed(&self, old: u8, part: f64, dice: &mut Dice) -> u8 {
         let was = f64::from(old);
         let new = match self.how {
             Level::Set(to) => f64::from(to),
@@ -168,11 +168,11 @@ impl Session {
                 let note = &mut sheet.notes[n];
                 let part = part_of(note.start, &span);
                 if to.on {
-                    note.velocity = to.new(note.velocity, part, &mut dice);
+                    note.velocity = to.changed(note.velocity, part, &mut dice);
                 }
                 if to.off {
                     // A note on without velocity ends notes too, but has none.
-                    note.off = (0x80, to.new(note.off.1, part, &mut dice));
+                    note.off = (0x80, to.changed(note.off.1, part, &mut dice));
                 }
             }
             Ok(())
