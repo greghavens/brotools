@@ -61,6 +61,7 @@ impl Take {
         TrackTake {
             track: 0,
             path: self.path.clone(),
+            right: None,
             warp: None,
             original: None,
             start: self.start,
@@ -111,6 +112,8 @@ impl Recording {
             track: 0,
             inputs: pick.into(),
             path: path.clone(),
+            // The name was chosen for one file.
+            right: None,
             depth,
         };
         let inner = Multitrack::on(&device, &[armed], rate, start, setup.block, passes)?;
