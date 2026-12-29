@@ -88,6 +88,10 @@ impl Scrolling {
         self.held = false;
         self.last = None;
     }
+    /// Stay where the user went, until the cursor is asked for.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
     /// Every frame, whichever window shows.
     pub fn watch(&mut self, playing: bool) {
         if playing != self.playing {
