@@ -232,7 +232,9 @@ pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
         let mut body = vec![];
         let mut last = 0;
         for e in events {
-            var(&mut body, (e.tick - last) as u32);
+            let delta = u32::try_from(e.tick - last).ok().filter(|d| *d < 1 << 28);
+            let delta = delta.ok_or("a gap between tempo changes is too long for a MIDI file")?;
+            var(&mut body, delta);
             last = e.tick;
             body.push(e.status);
             if let Some(meta) = e.meta {
