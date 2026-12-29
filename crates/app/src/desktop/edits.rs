@@ -855,7 +855,7 @@ impl Studio {
                 // Notes that were chosen themselves are meant alone. A clip that
                 // was chosen after them is, too.
                 let audio = how.audio && !(hand && how.notes());
-                let clip = audio && !hand && !self.ranged() && area.is_ok();
+                let clip = audio && !hand && !self.ranged() && self.selection.is_some();
                 let audio = audio.then_some(area).transpose();
                 // Either may be missing from a selection that has the other.
                 let notes = (how.notes() && !clip).then(|| self.picked_notes());
@@ -1636,6 +1636,8 @@ impl Studio {
     }
     /// Select a range, with the insertion point and the target at its start.
     pub(super) fn mark(&mut self, span: tools::Span) -> Result<()> {
+        // The same range again is a choice too.
+        self.editors.edit.turn += 1;
         self.selection = None;
         self.editing.trims = None;
         self.zooming.toggle.forget_span();
