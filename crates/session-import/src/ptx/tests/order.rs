@@ -377,7 +377,7 @@ fn instruments_have_lists_of_their_own() {
 fn over(song: &Song, raw: &[u8], first: &[&str], change: impl Fn(&mut Session)) -> Vec<String> {
     over_both(song, raw, first, |_| (), change)
 }
-fn over_both(
+pub(super) fn over_both(
     song: &Song,
     raw: &[u8],
     first: &[&str],
@@ -654,7 +654,7 @@ fn written(audio: &Path, raw: &[u8], bytes: &[u8]) {
 }
 /// The session with the last track first. `keep` leaves instruments, and the
 /// folders that have some, in their order behind all others.
-fn turned(song: &Path, audio: &Path, raw: &[u8], keep: bool) -> Session {
+pub(super) fn turned(song: &Path, audio: &Path, raw: &[u8], keep: bool) -> Session {
     let project = song.with_extension("brotools");
     let doc = Document::decode(raw).unwrap();
     let opened = super::super::assemble(&doc, audio, true, super::super::Place::Keep(&project));

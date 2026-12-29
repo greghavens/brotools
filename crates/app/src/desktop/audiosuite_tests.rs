@@ -237,12 +237,124 @@ fn cancelling_changes_nothing() {
     rig.studio.suites.open.push(own);
     rig.studio.suites.work.as_ref().unwrap().progress.cancel();
     rig.wait();
-    // The thread may have been faster, but never by half.
-    if rig.studio.history.done() == 0 {
+    assert_eq!(rig.studio.history.done(), 0);
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.files(), files);
+    assert!(rig.studio.status.contains("cancelled"));
+}
+#[test]
+fn a_cancel_that_comes_late_still_counts() {
+    let mut rig = Rig::new("trim");
+    let (before, files) = (rig.studio.doc.clone(), rig.files());
+    for preview in [false, true] {
+        rig.select(0..30_000);
+        rig.studio.action(Action::Stop);
+        let mut own = rig.studio.suites.open.remove(0);
+        if preview {
+            own.load("verb");
+            own.job.reverse = true;
+        }
+        rig.studio.begin_audiosuite(&own, preview).unwrap();
+        rig.studio.suites.open.push(own);
+        // All of it is done, and only then the button is pressed.
+        let since = Instant::now();
+        while !rig
+            .studio
+            .suites
+            .work
+            .as_ref()
+            .unwrap()
+            .thread
+            .is_finished()
+        {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(5));
+        }
+        rig.studio.suites.work.as_ref().unwrap().progress.cancel();
+        rig.wait();
+        assert_eq!(rig.studio.history.done(), 0);
         assert_eq!(rig.studio.doc, before);
         assert_eq!(rig.files(), files);
-        assert!(rig.studio.status.contains("cancelled"));
+        assert!(rig.studio.suites.preview.is_none());
     }
+}
+#[test]
+fn a_locked_clip_is_asked_about() {
+    let mut rig = Rig::new("trim");
+    let doc = rig.studio.doc.as_mut().unwrap();
+    doc.tracks[0].clips[0].props.lock.edit = true;
+    let (before, files) = (rig.studio.doc.clone(), rig.files());
+    rig.select(2_000..4_000);
+    rig.render();
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.files(), files);
+    let Some(edit_dialogs::Dialog::Locked(edit)) = rig.studio.editing.dialog.take() else {
+        panic!("{}", rig.studio.status);
+    };
+    rig.studio.allow(*edit);
+    rig.wait();
+    assert_eq!(rig.spans().len(), 4, "{}", rig.studio.status);
+    assert_eq!(rig.files().len(), files.len() + 1);
+    // What is left of it stays locked, and listening needs no leave.
+    let clips = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
+    assert!(clips[0].props.lock.edit && clips[1].props.lock.edit);
+    rig.foot(28.);
+    assert!(rig.studio.suites.preview.is_some(), "{}", rig.studio.status);
+}
+#[test]
+fn the_print_stays_selected_among_clips_of_one_start() {
+    let mut rig = Rig::new("trim");
+    let doc = rig.studio.doc.as_mut().unwrap();
+    let clips = &mut doc.tracks[0].clips;
+    clips.truncate(1);
+    let mut lower = clips[0].clone();
+    lower.offset = 20_000;
+    clips[0].props.layer = 1;
+    clips.push(lower);
+    rig.studio.selection = Some((0, 0));
+    for n in 1..=2 {
+        rig.render();
+        let (_, at) = rig.studio.selection.unwrap();
+        let clips = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
+        assert_eq!(clips[at].props.layer, 1, "render {n}");
+        assert!(clips[at].media.to_string_lossy().contains("BroTrim"));
+        assert_eq!(clips[1 - at].media.file_name().unwrap(), "Voice.wav");
+    }
+}
+#[test]
+fn the_print_stays_selected_among_clips_that_are_all_alike() {
+    let mut rig = Rig::new("trim");
+    let doc = rig.studio.doc.as_mut().unwrap();
+    let clips = &mut doc.tracks[0].clips;
+    clips.truncate(1);
+    clips.push(clips[0].clone());
+    rig.studio.selection = Some((0, 1));
+    for n in 1..=2 {
+        rig.render();
+        let (_, at) = rig.studio.selection.unwrap();
+        let clips = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        let media = clips[at].media.to_string_lossy();
+        assert!(media.contains("BroTrim"), "render {n}: {media}");
+        assert_eq!(clips[1 - at].media.file_name().unwrap(), "Voice.wav");
+    }
+}
+#[test]
+fn bypass_brings_back_the_sound_ahead_of_a_reversed_print() {
+    let mut rig = Rig::new("verb");
+    rig.studio.selection = Some((0, 0));
+    rig.own().job.reverse = true;
+    rig.foot(28.);
+    rig.wait();
+    let doc = rig.studio.suites.preview.as_ref().unwrap().doc.clone();
+    assert_eq!(doc.tracks.len(), 3);
+    let heard = |bypass| turned(&doc, true, bypass).into_iter().map(|t| t.1.gain);
+    assert_eq!(heard(false).collect::<Vec<_>>(), [1., 0.]);
+    assert_eq!(heard(true).collect::<Vec<_>>(), [0., 1.]);
+    let media = |n: usize| doc.tracks[n].clips[0].media.file_name().unwrap().to_owned();
+    assert_eq!(media(1), "Voice.wav");
+    assert_ne!(media(0), media(1));
+    assert!(turned(&doc, false, true).is_empty());
 }
 #[test]
 fn preview_starts_follows_and_stops() {
