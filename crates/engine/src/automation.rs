@@ -374,6 +374,14 @@ impl Lane {
     }
 }
 
+/// How a strip sounds right now. In this order: the fader pair with balance,
+/// the mute gate next to the plain fader, the places of the left and the right
+/// input, then what a held fader has in place of its automation, as a pair and
+/// next to whether it is held.
+pub(super) type Levels = [Frame; 6];
+/// The same on its way.
+pub(super) type Trims = [Trim; 6];
+
 /// Time is counted in rendered frames, independently of timeline seeks.
 #[derive(Clone, Copy)]
 pub(super) struct Trim {
