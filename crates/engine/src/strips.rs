@@ -121,6 +121,10 @@ impl Strips {
     pub fn controls(&self) -> plugins::Controls {
         self.player.controls()
     }
+    /// Keeps the faders, and which tracks are open, as they were last read.
+    pub fn hold(&mut self, on: bool) {
+        self.player.hold(on);
+    }
     /// Starts with these tracks open and the others closed.
     pub fn start(&mut self, open: impl Fn(usize) -> bool) {
         let mixer = &self.player.mixer;
@@ -150,7 +154,8 @@ impl Strips {
             return;
         };
         graph.aim();
-        for (i, trim) in trims.iter_mut().enumerate() {
+        let all = trims.iter_mut().enumerate();
+        for (i, trim) in all.filter(|_| !player.held) {
             // A strip that is not heard never has a level to lose.
             let shut = self.tracks.contains(&i) && !open(i);
             for (t, level) in trim.iter_mut().zip(levels(&player.mixer, i, shut)) {
