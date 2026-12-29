@@ -236,7 +236,7 @@ impl Studio {
         let known = saved.is_some();
         doc = saved.unwrap_or(doc);
         doc.mark_tracks();
-        self.refresh(doc, self.path.clone(), MediaPool::default())?;
+        self.take_up(doc, self.path.clone(), MediaPool::default())?;
         if !known {
             self.board.hidden = None;
         }
