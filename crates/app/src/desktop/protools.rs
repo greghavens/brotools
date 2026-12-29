@@ -75,14 +75,17 @@ fn keep_marks(read: &mut Session, known: &Session) {
         all.next().filter(|_| all.next().is_none())
     }
     /// Buses are named after the track they play into, and that name can go to
-    /// another track. None while nobody knows which track that is.
+    /// another track. None while nobody knows which track that is. What is left
+    /// of a name starts with a space, which no whole name does, so two buses of
+    /// one session never get the same role.
     fn role(doc: &Session, i: usize) -> Option<(&str, Option<u64>)> {
         let track = doc.tracks.get(i).filter(|t| t.origin.is_none())?;
         let output = track.routing.output.as_ref();
         let Some(to) = output.and_then(|o| doc.tracks.iter().find(|t| t.name == *o)) else {
             return Some((&track.name, None));
         };
-        let own = track.name.strip_prefix(&to.name).unwrap_or(&track.name);
+        let own = track.name.strip_prefix(&to.name);
+        let own = own.filter(|o| o.starts_with(' ')).unwrap_or(&track.name);
         Some((own, Some(to.props.mark.id()?)))
     }
     fn roles(doc: &Session) -> Vec<Option<(&str, Option<u64>)>> {
@@ -620,6 +623,23 @@ mod tests {
             keep_marks(&mut read, &known);
             assert_eq!(marks(&read), marks(&known), "{names:?}");
         }
+        // Key inputs all end in one silent bus, whatever they are called.
+        let mut keyed = opened(["A", "B"]);
+        for name in [
+            "No output",
+            "Kick key",
+            "No outputKick key",
+            "No output Kick key",
+        ] {
+            let mut bus = keyed.tracks[8].clone();
+            bus.name = name.into();
+            bus.routing.output = (name != "No output").then(|| "No output".into());
+            keyed.tracks.push(bus);
+        }
+        let mut read = keyed.clone();
+        keyed.mark_tracks();
+        keep_marks(&mut read, &keyed);
+        assert_eq!(marks(&read), marks(&keyed));
         // Whatever plays into another track is another bus.
         let mut read = opened(["A", "B"]);
         read.tracks[0].origin = Some(9);
