@@ -210,3 +210,172 @@ fn a_zoomed_view_still_gives_its_selection_back() -> Result<()> {
     assert_eq!(range(&w), Some(0..5_000));
     Ok(())
 }
+/// Two MIDI Editors on the notes.
+fn editors(w: &mut Window) {
+    for _ in 0..2 {
+        for ed in &mut w.studio.editors.open {
+            ed.target = false;
+        }
+        w.studio.open_midi_editor(2);
+    }
+    assert_eq!(w.studio.editors.open.len(), 2);
+}
+fn choose(w: &mut Window, editor: usize, on: usize) {
+    let doc = w.studio.doc.clone().unwrap();
+    let mut ed = w.studio.editors.open.remove(editor);
+    ed.hand.choose(&doc, BTreeSet::from([(2, on)]));
+    w.studio.note_turn(&mut ed);
+    w.studio.editors.open.insert(editor, ed);
+}
+/// Only what the program does with MIDI Editors, as while the mixer shows.
+fn mixing(w: &mut Window) {
+    let ctx = w.ctx.clone();
+    let _ = ctx.run(Default::default(), |ctx| {
+        w.studio.midi_editors(ctx, true);
+    });
+}
+/// Change the key of a note as a MIDI Editor does, without an action.
+fn retune(w: &mut Window, editor: usize, on: usize, key: u8) {
+    let doc = w.studio.doc.clone().unwrap();
+    let note = roll::read(&doc, &w.studio.score, (2, on)).unwrap();
+    let to = brotools_engine::midi::NoteEdit { key, ..note };
+    let mut ed = w.studio.editors.open.remove(editor);
+    w.studio.editors.away = true;
+    let edits = vec![(2, (Some(on), Some(to)))];
+    let did = vec![roll::Did::Edit(edits)];
+    w.studio.obey(&mut ed.hand, Some(ed.id), did);
+    w.studio.editors.away = false;
+    w.studio.note_turn(&mut ed);
+    w.studio.editors.open.insert(editor, ed);
+}
+
+#[test]
+fn a_note_never_becomes_another_one() -> Result<()> {
+    let mut w = window()?;
+    editors(&mut w);
+    choose(&mut w, 0, 0);
+    mixing(&mut w);
+    // The other window deletes that note, while the first has not looked yet.
+    let mut ed = w.studio.editors.open.remove(1);
+    w.studio.editors.away = true;
+    let edits = vec![(2, (Some(0), None))];
+    let did = vec![roll::Did::Edit(edits)];
+    w.studio.obey(&mut ed.hand, Some(ed.id), did);
+    w.studio.editors.away = false;
+    w.studio.editors.open.insert(1, ed);
+    w.studio.note_choice();
+    assert_eq!(keys(&w), [62, 64, 65]);
+    w.studio.action(Action::Undo(false));
+    let chosen = |w: &Window| w.studio.editors.open[0].hand.chosen.clone();
+    assert_eq!(chosen(&w), BTreeSet::from([(2, 0)]));
+    w.studio.action(Action::Undo(true));
+    assert_eq!(keys(&w), [62, 64, 65]);
+    assert_eq!(chosen(&w), BTreeSet::new());
+    Ok(())
+}
+#[test]
+fn edits_beside_the_mixer_keep_their_own_notes() -> Result<()> {
+    let mut w = window()?;
+    editors(&mut w);
+    w.studio.view = mix::View::Mix;
+    for (on, key) in [(0, 50), (2, 52)] {
+        choose(&mut w, 0, on);
+        mixing(&mut w);
+        retune(&mut w, 0, on, key);
+        mixing(&mut w);
+    }
+    assert_eq!(keys(&w), [50, 52, 64, 65]);
+    for on in [2, 0] {
+        w.studio.action(Action::Undo(false));
+        let hand = &w.studio.editors.open[0].hand;
+        assert_eq!(hand.chosen, BTreeSet::from([(2, on)]));
+    }
+    assert_eq!(keys(&w), [60, 62, 64, 65]);
+    Ok(())
+}
+#[test]
+fn the_window_that_commands_go_to_comes_back() -> Result<()> {
+    let mut w = window()?;
+    editors(&mut w);
+    choose(&mut w, 0, 0);
+    // A clip is the newer choice, so that window is only the next best.
+    w.studio.pick_clip(1, 0);
+    w.studio.picked();
+    w.frame(vec![]);
+    act(&mut w, Action::Delete);
+    choose(&mut w, 1, 4);
+    w.frame(vec![]);
+    let source = |w: &Window| w.studio.chosen_notes().map(|(_, notes)| notes);
+    assert_eq!(source(&w), Some(BTreeSet::from([(2, 4)])));
+    act(&mut w, Action::Undo(false));
+    assert_eq!(w.studio.selection, Some((1, 0)));
+    assert_eq!(source(&w), Some(BTreeSet::from([(2, 0)])));
+    // Before any notes were chosen, there was no such window.
+    let mut w = window()?;
+    editors(&mut w);
+    w.studio.pick_clip(1, 0);
+    w.studio.picked();
+    w.frame(vec![]);
+    act(&mut w, Action::Delete);
+    choose(&mut w, 1, 4);
+    act(&mut w, Action::Undo(false));
+    assert_eq!(w.studio.editors.open[1].hand.chosen, BTreeSet::new());
+    assert_eq!(w.studio.recent_window(), None);
+    Ok(())
+}
+#[test]
+fn hidden_tracks_get_no_selection_back() -> Result<()> {
+    let mut w = window()?;
+    let hide = |w: &mut Window, hidden| {
+        w.studio.arrange("Show", |d| {
+            d.tracks[2].props.hidden = hidden;
+            Ok(())
+        })
+    };
+    hide(&mut w, true)?;
+    w.frame(vec![]);
+    hide(&mut w, false)?;
+    w.frame(vec![]);
+    let doc = w.studio.doc.clone().unwrap();
+    let one = BTreeSet::from([(2, 0)]);
+    w.studio.editors.edit.choose(&doc, one);
+    w.frame(vec![]);
+    act(&mut w, Action::Undo(false));
+    assert!(!w.studio.doc.as_ref().unwrap().is_shown(2));
+    assert_eq!(w.studio.editors.edit.chosen, BTreeSet::new());
+    // A range over it and a track in view keeps the part in view.
+    for (tracks, left) in [((1, 2), Some(1..=1)), ((2, 2), None)] {
+        act(&mut w, Action::Undo(true));
+        mark(&mut w, tracks, 0..5_000);
+        w.studio.paste_target = Some(2);
+        w.frame(vec![]);
+        act(&mut w, Action::Undo(false));
+        let span = w.studio.span.as_ref().map(tools::Span::tracks);
+        assert_eq!(span, left);
+        assert_eq!(w.studio.paste_target, None);
+    }
+    Ok(())
+}
+#[test]
+fn the_same_notes_are_kept_once() -> Result<()> {
+    let mut w = window()?;
+    editors(&mut w);
+    choose(&mut w, 0, 0);
+    w.studio.note_choice();
+    let first = w.studio.choices.now.clone();
+    for cursor in 1..5 {
+        w.studio.cursor = cursor * 100;
+        w.studio.note_choice();
+    }
+    let now = &w.studio.choices.now;
+    assert_eq!(now.key.cursor, Some(400));
+    assert!(Arc::ptr_eq(&first.edit, &now.edit));
+    let pairs = first.windows.iter().zip(&now.windows);
+    assert!(pairs.clone().count() == 2 && pairs.clone().all(|(a, b)| Arc::ptr_eq(&a.1, &b.1)));
+    choose(&mut w, 0, 2);
+    w.studio.note_choice();
+    let now = &w.studio.choices.now;
+    assert!(!Arc::ptr_eq(&first.windows[0].1, &now.windows[0].1));
+    assert!(Arc::ptr_eq(&first.windows[1].1, &now.windows[1].1));
+    Ok(())
+}
