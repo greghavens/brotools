@@ -1,0 +1,410 @@
+//! Changes to many notes at once, through the public session API.
+use brotools_engine::{
+    Duration, Length, Level, Notes, Pitch, Ramp, Result, Session, Track, Velocity,
+    midi::{Event, MidiTrack, Score},
+};
+use std::{collections::BTreeSet, sync::Arc};
+
+const PPQ: u64 = 480;
+
+fn event(tick: u64, status: u8, data: &[u8]) -> Event {
+    Event {
+        tick,
+        status,
+        meta: None,
+        data: data.to_vec(),
+    }
+}
+/// A track with these notes, as start, stop, key and velocity, and events that
+/// come first at their tick.
+fn session(notes: &[(u64, u64, u8, u8)], more: &[Event]) -> Session {
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let mut midi = MidiTrack::empty(PPQ as u16, "Keys");
+    let events = Arc::make_mut(&mut midi.events);
+    let mut end = events.pop().unwrap();
+    let mut all = more.iter().cloned().map(|e| (1, e)).collect::<Vec<_>>();
+    for &(start, stop, key, velocity) in notes {
+        all.push((2, event(start, 0x90, &[key, velocity])));
+        all.push((0, event(stop, 0x80, &[key, 64])));
+    }
+    all.sort_by_key(|(rank, e)| (e.tick, *rank));
+    end.tick = all.last().map_or(0, |(_, e)| e.tick);
+    events.extend(all.into_iter().map(|(_, e)| e));
+    events.push(end);
+    keys.midi = Some(midi);
+    Session {
+        version: 1,
+        sample_rate: 48_000,
+        locations: vec![],
+        minimum_frames: None,
+        tracks: vec![keys],
+        grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
+        bit_depth: Default::default(),
+        container: Default::default(),
+        song: None,
+        split_stereo: false,
+        bar_offset: 0,
+    }
+}
+/// Start, stop, key and velocity of every note, in ticks.
+fn notes(doc: &Session) -> Vec<(u64, u64, u8, u8)> {
+    let score = Score::compile(doc).unwrap();
+    let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+    let tick = |i: usize| events[i].tick;
+    let all = score.notes[0].iter();
+    all.map(|n| (tick(n.on), tick(n.off.unwrap()), n.key, n.velocity))
+        .collect()
+}
+fn all(doc: &Session) -> Notes {
+    doc.notes_in(&BTreeSet::from([0]), 0..u64::MAX).unwrap()
+}
+fn velocities(doc: &Session) -> Vec<u8> {
+    notes(doc).iter().map(|n| n.3).collect()
+}
+fn lengths(doc: &Session) -> Vec<u64> {
+    notes(doc).iter().map(|n| n.1 - n.0).collect()
+}
+fn pitches(doc: &Session) -> Vec<u8> {
+    notes(doc).iter().map(|n| n.2).collect()
+}
+fn level(how: Level) -> Velocity {
+    Velocity {
+        on: true,
+        off: false,
+        how,
+        limit: None,
+        random: 0,
+    }
+}
+fn length(how: Length) -> Duration {
+    Duration {
+        how,
+        limit: None,
+        random: 0,
+    }
+}
+/// Four quarters of 60, 62, 64 and 65, half as long as they could be.
+fn four() -> Session {
+    let note = |i: u64, key, velocity| (i * 480, i * 480 + 240, key, velocity);
+    session(
+        &[
+            note(0, 60, 64),
+            note(1, 62, 100),
+            note(2, 64, 20),
+            note(3, 65, 127),
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn velocities_change_in_every_way() -> Result<()> {
+    let ramp = |from, to| Ramp { from, to, curve: 0 };
+    let part = |from, to| Ramp { from, to, curve: 0 };
+    for (how, wanted) in [
+        (Level::Set(80), [80; 4]),
+        (Level::Add(30), [94, 127, 50, 127]),
+        (Level::Subtract(30), [34, 70, 1, 97]),
+        (Level::Scale(200), [127, 127, 40, 127]),
+        (Level::Scale(50), [32, 50, 10, 64]),
+        (Level::Smooth(ramp(127, 0)), [127, 85, 42, 1]),
+        (Level::SmoothScale(part(100, 10)), [64, 70, 8, 13]),
+    ] {
+        let mut doc = four();
+        let was = doc.clone();
+        let now = doc.change_velocity(&all(&was), level(how), 1)?;
+        assert_eq!(velocities(&doc), wanted, "{how:?}");
+        assert_eq!(now, all(&doc));
+        assert_eq!(lengths(&doc), lengths(&was));
+    }
+    let mut doc = four();
+    let mut to = level(Level::Scale(100));
+    to.limit = Some((50, 100));
+    doc.change_velocity(&all(&doc), to, 1)?;
+    assert_eq!(velocities(&doc), [64, 100, 50, 100]);
+    to.limit = Some((100, 50));
+    assert!(doc.change_velocity(&all(&doc), to, 1).is_err());
+    assert!(
+        doc.change_velocity(&Notes::new(), level(Level::Set(1)), 1)
+            .is_err()
+    );
+    Ok(())
+}
+#[test]
+fn chance_stays_within_half_the_percentage_and_comes_back() -> Result<()> {
+    let mut found = BTreeSet::new();
+    for seed in 0..500 {
+        let mut doc = four();
+        let mut to = level(Level::Set(64));
+        to.random = 50;
+        doc.change_velocity(&all(&doc), to, seed)?;
+        let mut again = four();
+        again.change_velocity(&all(&again), to, seed)?;
+        assert_eq!(doc, again);
+        found.extend(velocities(&doc));
+        let mut to = length(Length::Set(960));
+        to.random = 50;
+        doc.change_duration(&all(&doc), to, seed)?;
+        assert!(lengths(&doc).iter().all(|l| (360..=600).contains(l)));
+    }
+    assert_eq!((found.first(), found.last()), (Some(&48), Some(&80)));
+    Ok(())
+}
+#[test]
+fn releases_have_a_velocity_of_their_own() -> Result<()> {
+    let mut doc = four();
+    // A note on without velocity ends the first note.
+    let events = Arc::make_mut(&mut doc.tracks[0].midi.as_mut().unwrap().events);
+    let end = events.iter_mut().find(|e| e.status == 0x80).unwrap();
+    *end = event(240, 0x90, &[60, 0]);
+    let was = doc.clone();
+    let mut to = level(Level::Set(90));
+    // Untouched, it stays as it is written.
+    doc.change_velocity(&all(&was), to, 1)?;
+    let events = |doc: &Session| doc.tracks[0].midi.as_ref().unwrap().events.clone();
+    assert!(events(&doc).contains(&event(240, 0x90, &[60, 0])));
+    let mut doc = was.clone();
+    (to.on, to.off) = (false, true);
+    doc.change_velocity(&all(&was), to, 1)?;
+    assert_eq!(notes(&doc), notes(&was));
+    let ends = events(&doc);
+    let ends = ends.iter().filter(|e| e.status == 0x80);
+    assert_eq!(ends.map(|e| e.data[1]).collect::<Vec<_>>(), [90; 4]);
+    to.off = false;
+    assert!(doc.change_velocity(&all(&was), to, 1).is_err());
+    Ok(())
+}
+#[test]
+fn durations_change_in_every_way() -> Result<()> {
+    // Counter ticks are twice as many as those of the session.
+    let ramp = Ramp {
+        from: 960,
+        to: 240,
+        curve: 0,
+    };
+    let part = Ramp {
+        from: 100,
+        to: 40,
+        curve: 0,
+    };
+    for (how, wanted) in [
+        (Length::Set(480), [240; 4]),
+        (Length::Set(0), [1; 4]),
+        (Length::Add(100), [290; 4]),
+        (Length::Subtract(100), [190; 4]),
+        (Length::Subtract(9999), [1; 4]),
+        (Length::Scale(50), [120; 4]),
+        (Length::Scale(200), [480; 4]),
+        (Length::Smooth(ramp), [480, 360, 240, 120]),
+        (Length::SmoothScale(part), [240, 192, 144, 96]),
+        (Length::Legato(0), [480, 480, 480, 240]),
+        (Length::Legato(20), [470, 470, 470, 240]),
+        (Length::Legato(-20), [490, 490, 490, 240]),
+        (Length::Part(0), [240; 4]),
+    ] {
+        let mut doc = four();
+        let was = doc.clone();
+        let now = doc.change_duration(&all(&was), length(how), 1)?;
+        assert_eq!(lengths(&doc), wanted, "{how:?}");
+        assert_eq!(now, all(&doc));
+        assert_eq!(
+            (pitches(&doc), velocities(&doc)),
+            (pitches(&was), velocities(&was))
+        );
+    }
+    let mut doc = four();
+    let mut to = length(Length::Scale(400));
+    to.limit = Some((100, 1000));
+    doc.change_duration(&all(&doc), to, 1)?;
+    assert_eq!(lengths(&doc), [500; 4]);
+    Ok(())
+}
+#[test]
+fn legato_lets_chords_ring_and_overlaps_end() -> Result<()> {
+    // Two notes that are played as one, and the next beat.
+    let chord = [(0, 100, 60, 90), (10, 100, 64, 90), (480, 500, 60, 90)];
+    let mut doc = session(&chord, &[]);
+    doc.change_duration(&all(&doc), length(Length::Legato(0)), 1)?;
+    assert_eq!(lengths(&doc), [480, 470, 20]);
+    // Only a note that lasts into the next one of its key gets shorter.
+    let over = [(0, 600, 60, 90), (0, 900, 64, 90), (480, 700, 60, 90)];
+    let mut doc = session(&over, &[]);
+    doc.change_duration(&all(&doc), length(Length::Part(40)), 1)?;
+    assert_eq!(lengths(&doc), [460, 900, 220]);
+    Ok(())
+}
+#[test]
+fn the_pedal_becomes_length() -> Result<()> {
+    let pedal = |tick, value| event(tick, 0xb0, &[64, value]);
+    let more = [
+        pedal(100, 127),
+        pedal(150, 90),
+        pedal(960, 0),
+        pedal(1200, 127),
+    ];
+    let played = [
+        (0, 240, 60, 90),
+        (480, 600, 62, 90),
+        (1000, 1100, 64, 90),
+        (1300, 1400, 65, 90),
+    ];
+    let was = session(&played, &more);
+    let heard = |doc: &Session| {
+        let score = Score::compile(doc).unwrap();
+        let all = score.notes[0].iter().map(|n| (n.start, n.stop));
+        all.collect::<Vec<_>>()
+    };
+    for delete in [false, true] {
+        let mut doc = was.clone();
+        doc.change_duration(&all(&was), length(Length::Pedal { delete }), 1)?;
+        assert_eq!(
+            lengths(&doc),
+            [960, 480, 100, 100],
+            "to the end of the track"
+        );
+        assert_eq!(heard(&doc), heard(&was));
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        let left = events.iter().filter(|e| e.status == 0xb0).count();
+        assert_eq!(left, if delete { 0 } else { 4 });
+    }
+    // The second note needs the pedal too.
+    let mut doc = was.clone();
+    let first = all(&was).into_iter().take(1).collect();
+    let error = doc.change_duration(&first, length(Length::Pedal { delete: true }), 1);
+    assert!(error.unwrap_err().to_string().contains("other notes"));
+    assert_eq!(doc, was);
+    doc.change_duration(&first, length(Length::Pedal { delete: false }), 1)?;
+    assert_eq!(lengths(&doc), [960, 120, 100, 100]);
+    Ok(())
+}
+#[test]
+fn notes_go_up_and_down_and_along_the_scale() -> Result<()> {
+    let to = |doc: &Session, pitch| -> Result<Vec<u8>> {
+        let mut doc = doc.clone();
+        let was = notes(&doc);
+        doc.transpose_notes(&all(&doc), pitch)?;
+        let same =
+            |(a, b): (&(u64, u64, u8, u8), &(u64, u64, u8, u8))| (a.0, a.1, a.3) == (b.0, b.1, b.3);
+        assert!(was.iter().zip(&notes(&doc)).all(same));
+        Ok(pitches(&doc))
+    };
+    let doc = four();
+    assert_eq!(to(&doc, Pitch::By(-12))?, [48, 50, 52, 53]);
+    assert_eq!(to(&doc, Pitch::To(42))?, [42; 4]);
+    assert_eq!(to(&doc, Pitch::InKey(-2))?, [57, 59, 60, 62]);
+    assert_eq!(to(&doc, Pitch::InKey(7))?, [72, 74, 76, 77]);
+    for by in [63, -61, 32_767, -32_768] {
+        assert!(to(&doc, Pitch::By(by)).is_err());
+    }
+    // From the third beat on in D, with a note between two steps.
+    let key = Event {
+        meta: Some(0x59),
+        ..event(960, 0xff, &[2, 0])
+    };
+    let played = [
+        (0, 100, 60, 90),
+        (960, 1000, 62, 90),
+        (1440, 1500, 65, 90),
+        (1920, 2000, 66, 90),
+    ];
+    let doc = session(&played, &[key]);
+    assert_eq!(to(&doc, Pitch::InKey(1))?, [62, 64, 67, 67]);
+    assert_eq!(to(&doc, Pitch::InKey(-1))?, [59, 61, 63, 64]);
+    Ok(())
+}
+#[test]
+fn what_no_file_can_tell_is_refused_whole() -> Result<()> {
+    // One key would have a note inside another.
+    let was = session(&[(0, 900, 60, 90), (100, 200, 64, 90)], &[]);
+    let mut doc = was.clone();
+    assert!(doc.transpose_notes(&all(&was), Pitch::To(60)).is_err());
+    assert_eq!(doc, was);
+    assert!(
+        doc.transpose_notes(&Notes::from([(0, 0)]), Pitch::By(1))
+            .is_err()
+    );
+    assert!(
+        doc.transpose_notes(&Notes::from([(5, 0)]), Pitch::By(1))
+            .is_err()
+    );
+    assert_eq!(doc, was);
+    Ok(())
+}
+#[test]
+fn everything_else_stays_as_it_was() -> Result<()> {
+    let mut seed = 7u64;
+    let mut roll = |n: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    let mut done = 0;
+    for _ in 0..2_000 {
+        let count = 1 + roll(12);
+        let mut played = Vec::new();
+        for _ in 0..count {
+            let start = roll(16) * 60;
+            played.push((
+                start,
+                start + 1 + roll(300),
+                60 + roll(5) as u8,
+                1 + roll(127) as u8,
+            ));
+        }
+        let more = (0..roll(5)).map(|_| {
+            event(
+                roll(1200),
+                0xb0,
+                &[[1, 64][roll(2) as usize], roll(128) as u8],
+            )
+        });
+        let more = more.collect::<Vec<_>>();
+        let was = session(&played, &more);
+        let picked = all(&was)
+            .into_iter()
+            .filter(|_| roll(2) == 0)
+            .collect::<Notes>();
+        let mut doc = was.clone();
+        let result = match roll(6) {
+            0 => doc.change_velocity(&picked, level(Level::Add(roll(127) as u8)), 1),
+            1 => doc.change_duration(&picked, length(Length::Scale(1 + roll(400) as u16)), 1),
+            2 => doc.change_duration(&picked, length(Length::Legato(roll(100) as i64 - 50)), 1),
+            3 => doc.change_duration(&picked, length(Length::Part(roll(50))), 1),
+            4 => doc.change_duration(&picked, length(Length::Pedal { delete: false }), 1),
+            _ => doc.transpose_notes(&picked, Pitch::InKey(roll(9) as i8 - 4)),
+        };
+        let Ok(now) = result else {
+            assert_eq!(doc, was);
+            continue;
+        };
+        done += 1;
+        assert_eq!(now.len(), picked.len());
+        // The rest, events and notes, is what and where it was.
+        let rest = |doc: &Session, picked: &Notes| {
+            let score = Score::compile(doc).unwrap();
+            let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+            let own = score.notes[0]
+                .iter()
+                .filter(|n| picked.contains(&(0, n.on)));
+            let own = own
+                .flat_map(|n| [n.on, n.off.unwrap()])
+                .collect::<BTreeSet<_>>();
+            let rest = events.iter().enumerate().filter(|(i, _)| !own.contains(i));
+            let rest = rest.filter(|(_, e)| e.meta != Some(0x2f));
+            let mut rest = rest
+                .map(|(_, e)| (e.tick, e.status, e.data.clone()))
+                .collect::<Vec<_>>();
+            rest.sort();
+            rest
+        };
+        assert_eq!(rest(&doc, &now), rest(&was, &picked));
+        let text = serde_json::to_string(&doc)?;
+        assert_eq!(serde_json::from_str::<Session>(&text)?, doc);
+    }
+    assert!(done > 1_000, "{done}");
+    Ok(())
+}
