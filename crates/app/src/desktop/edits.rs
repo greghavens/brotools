@@ -1,6 +1,7 @@
 //! The commands of the Edit and Clip menus. Each one is a single undo step,
 //! and asks before it changes a clip that is edit locked.
 use super::*;
+use brotools_engine::PanDepth;
 use brotools_engine::timecode::Timecode;
 use brotools_engine::{
     Clip, Clips, FadeShape, Locked, LoopTo, Naming, Silence, Snap, Strip, Trim, Unloop,
@@ -18,6 +19,7 @@ pub(super) enum Command {
     Color(Paint, Option<[u8; 3]>),
     /// How the session counts frames, and whether clips keep their timecode.
     Clock(Timecode, bool),
+    Depth(PanDepth),
     Delete,
     Split,
     /// Move the clip at this place of a track to a new start.
@@ -74,7 +76,7 @@ impl Command {
     fn steady(&self, old: &Session, new: &Session) -> bool {
         match self {
             Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
-            Self::Color(..) | Self::Clock(..) | Self::Special(_) => true,
+            Self::Color(..) | Self::Clock(..) | Self::Depth(_) | Self::Special(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
@@ -643,7 +645,7 @@ impl Studio {
             self.status = match command {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
-                Command::Clock(..) => "Nothing to change",
+                Command::Clock(..) | Command::Depth(_) => "Nothing to change",
                 Command::Special(special::Special::Merge) => "Nothing to merge here",
                 Command::Special(_) => "No automation to change in the selection",
                 _ => "Nothing to change in the selection",
@@ -733,6 +735,15 @@ impl Studio {
                 let (start, rate) = (to.rate.show(to.start), to.rate.name());
                 Done {
                     status: format!("Session starts at {start} at {rate} fps"),
+                    range: None,
+                    clip: None,
+                    files: vec![],
+                }
+            }
+            &Command::Depth(to) => {
+                doc.set_pan_depth(to);
+                Done {
+                    status: format!("Pan depth {:.1} dB", to.decibels()),
                     range: None,
                     clip: None,
                     files: vec![],
