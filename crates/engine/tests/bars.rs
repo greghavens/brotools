@@ -311,7 +311,10 @@ fn the_meter_behind_comes_back_as_it_was() -> Result<()> {
         data: data.clone(),
     };
     Arc::make_mut(&mut midi.events).insert(0, first);
-    // Its bars have 60 ticks.
+    // Its bars have 60 ticks, so the second note moves by 1380.
+    let mut moved = doc.clone();
+    moved.change_meter(1, THREE, one, Realign::Bars { samples: false })?;
+    assert_eq!(notes(&moved)[1], (1, 480 + 1380));
     doc.change_meter(1, THREE, one, Realign::Meter)?;
     assert_eq!(meters(&doc), [(0, 3, 4), (1440, 4, 128)]);
     let events = &doc.song.as_ref().unwrap().events;
