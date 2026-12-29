@@ -1,7 +1,7 @@
 //! Choosing tracks, and the commands of the Track menu and of the menu behind
 //! a track's name. Each one is a single undo step.
 use super::*;
-use brotools_engine::{BatchRename, Duplicate, Kind, SortBy, Track};
+use brotools_engine::{BatchRename, Clips, Duplicate, Kind, SortBy, Track};
 use egui::{Key, Modifiers};
 use skin::*;
 use std::collections::BTreeSet;
@@ -12,7 +12,9 @@ pub(super) struct Board {
     pub chosen: BTreeSet<usize>,
     pub dialog: Option<Dialog>,
     /// The tracks that were hidden before the last change to that.
-    pub hidden: Option<BTreeSet<usize>>,
+    pub hidden: Option<BTreeSet<Option<u64>>>,
+    /// The selection from before a dialog, for when nothing comes of it.
+    pub before: Option<Choice>,
     pub kept: groups::Kept,
     /// Letters switch groups.
     pub keys: bool,
@@ -25,16 +27,16 @@ impl Board {
         self.chosen.clear();
         self.drag = None;
     }
-    /// Tracks went to new places.
-    pub fn follow(&mut self, places: &[Option<usize>]) {
-        if let Some(hidden) = &mut self.hidden {
-            let was = std::mem::take(hidden).into_iter();
-            hidden.extend(was.filter_map(|i| places.get(i).copied().flatten()));
-        }
-    }
     pub fn pick(&mut self, track: usize) {
         self.chosen = BTreeSet::from([track]);
     }
+}
+/// Everything that says what is selected.
+pub(super) struct Choice {
+    span: Option<tools::Span>,
+    clip: Option<(usize, usize)>,
+    target: Option<usize>,
+    chosen: BTreeSet<usize>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Do {
@@ -275,6 +277,13 @@ impl Studio {
             one => one.into_iter().collect(),
         }
     }
+    /// Select clips that an edit made, unless that would take in others.
+    pub(super) fn pick_made(&mut self, clips: &Clips) {
+        self.selection = clips.first().copied();
+        if !self.area().is_ok_and(|a| a.clips == *clips) {
+            self.selection = None;
+        }
+    }
     pub(super) fn choose(&mut self, tracks: BTreeSet<usize>) {
         self.span = None;
         self.selection = None;
@@ -325,15 +334,29 @@ impl Studio {
     }
     /// The same on a track that may not be among the chosen ones.
     pub(super) fn track_do_on(&mut self, i: usize, what: Do) {
-        let (span, clip, target) = (self.span.clone(), self.selection, self.paste_target);
-        let chosen = self.board.chosen.clone();
+        let before = Choice {
+            span: self.span.clone(),
+            clip: self.selection,
+            target: self.paste_target,
+            chosen: self.board.chosen.clone(),
+        };
         if !self.chosen().contains(&i) {
             self.pick(i);
         }
-        if let Err(e) = self.track_command(what) {
-            (self.span, self.selection, self.paste_target) = (span, clip, target);
-            self.board.chosen = chosen;
+        let done = self.track_command(what);
+        if done.is_err() || self.board.dialog.is_some() || self.dialog.is_some() {
+            self.board.before = Some(before);
+        }
+        if let Err(e) = done {
+            self.choose_again();
             self.status = format!("Error · {e}");
+        }
+    }
+    /// Nothing came of a command that chose its track first.
+    pub(super) fn choose_again(&mut self) {
+        if let Some(old) = self.board.before.take() {
+            (self.span, self.selection) = (old.span, old.clip);
+            (self.paste_target, self.board.chosen) = (old.target, old.chosen);
         }
     }
     fn track_command(&mut self, what: Do) -> Result<()> {
@@ -415,8 +438,8 @@ impl Studio {
                 let hidden = self.board.hidden.clone();
                 let hidden = hidden.ok_or("no tracks were shown or hidden yet")?;
                 self.hide(|d| {
-                    for (i, t) in d.tracks.iter_mut().enumerate() {
-                        t.props.hidden = hidden.contains(&i);
+                    for t in &mut d.tracks {
+                        t.props.hidden = hidden.contains(&t.props.mark.id());
                     }
                     Ok(())
                 })?;
@@ -558,9 +581,9 @@ impl Studio {
     }
     pub(super) fn hide(&mut self, edit: impl FnOnce(&mut Session) -> Result<()>) -> Result<()> {
         let hidden = |s: &Self| {
-            let tracks = s.doc.iter().flat_map(|d| &d.tracks).enumerate();
-            let hidden = tracks.filter(|(_, t)| t.props.hidden);
-            hidden.map(|(i, _)| i).collect::<BTreeSet<_>>()
+            let tracks = s.doc.iter().flat_map(|d| &d.tracks);
+            let hidden = tracks.filter(|t| t.props.hidden);
+            hidden.map(|t| t.props.mark.id()).collect::<BTreeSet<_>>()
         };
         let before = hidden(self);
         self.arrange("Changed which tracks show", edit)?;
@@ -715,6 +738,7 @@ impl Studio {
             }
         });
         if done {
+            self.choose_again();
             return;
         }
         if !ok && !other {
@@ -763,7 +787,12 @@ impl Studio {
                     naming.again();
                 }
                 self.board.dialog = Some(dialog);
+            } else {
+                self.choose_again();
             }
+        }
+        if self.board.dialog.is_none() {
+            self.board.before = None;
         }
     }
 
