@@ -172,7 +172,12 @@ fn clips_the_format_cannot_express_leave_their_track_alone() {
         desk.track("Wide · L").clips[0].start += 10;
         desk.track("Wide · R").clips[0].start += 10;
         let (saved, lost) = desk.save();
-        assert_eq!(lost, ["Mono: clips"]);
+        assert_eq!(lost[0], "Mono: clips");
+        assert!(
+            lost[1..]
+                .iter()
+                .all(|l| l.starts_with("Elsewhere.wav: new recording, not in"))
+        );
         let (a, b) = (Document::decode(&desk.raw), Document::decode(&saved));
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_eq!(
@@ -224,7 +229,8 @@ fn a_stereo_edit_is_saved_on_both_sides_or_neither() {
     });
     let (saved, lost) = desk.save();
     assert_eq!(saved, desk.raw);
-    assert_eq!(lost.len(), 2, "{lost:?}");
+    assert_eq!(lost[..2], ["Wide · L: clips", "Wide · R: clips"]);
+    assert!(lost[2].starts_with("Elsewhere.wav: new recording, not in"));
 }
 
 #[test]
