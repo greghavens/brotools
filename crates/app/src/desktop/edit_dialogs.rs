@@ -73,6 +73,10 @@ fn read_length(units: Units, text: &str, from: u64, later: bool, bars: &Bars) ->
     };
     match units {
         Units::Samples => text.parse().ok(),
+        Units::Timecode => {
+            let rate = bars.code.rate;
+            Some(rate.sample_of(rate.read(text)?, bars.rate()))
+        }
         Units::Minutes => {
             let (minutes, seconds) = text.rsplit_once(':').unwrap_or(("0", text));
             let (seconds, rest) = seconds.split_once('.').unwrap_or((seconds, ""));
@@ -506,7 +510,7 @@ fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
     for (top, units, name) in [
         (68., Some(Units::Bars), "Bars|Beats"),
         (92., Some(Units::Minutes), "Min:Secs"),
-        (116., None, "Timecode"),
+        (116., Some(Units::Timecode), "Timecode"),
         (140., None, "Feet+Frames"),
         (164., Some(Units::Samples), "Samples"),
     ] {
@@ -564,8 +568,9 @@ mod tests {
                     };
                     let text = rulers::show_length(units, a, b, &bars);
                     let read = read_length(units, &text, from, later, &bars).unwrap();
-                    // A tick is 25 frames, and a millisecond 48.
-                    assert!(read.abs_diff(frames) < 50, "{text}: {read} for {frames}");
+                    // A tick is 25 samples, a millisecond 48 and a frame 1600.
+                    let most = if units == Units::Timecode { 1_600 } else { 50 };
+                    assert!(read.abs_diff(frames) < most, "{text}: {read} for {frames}");
                 }
             }
         }
