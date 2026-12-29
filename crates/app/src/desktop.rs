@@ -926,6 +926,7 @@ impl Studio {
                 let mut next = self.doc.clone().unwrap_or_else(|| Session {
                     grouping: Default::default(),
                     timecode: Default::default(),
+                    pan_depth: Default::default(),
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -2696,6 +2697,7 @@ fn blank() -> Session {
     Session {
         grouping: Default::default(),
         timecode: Default::default(),
+        pan_depth: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3216,6 +3218,7 @@ mod tests {
         Session {
             grouping: Default::default(),
             timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],
