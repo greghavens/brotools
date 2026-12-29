@@ -2025,12 +2025,15 @@ impl Studio {
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
         // The toolkit ends a drag on Escape as if the button had been let go.
-        let held = matches!(
-            self.drag,
-            Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. })
-        );
-        if held && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.drag = None;
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            match self.drag {
+                Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
+                Some(tools::Drag::Roll(_, was)) => {
+                    self.rolls.amounts = was;
+                    self.drag = None;
+                }
+                _ => {}
+            }
         }
         let mut open_tempo = false;
         let p = ui.painter();
@@ -2310,7 +2313,7 @@ impl Studio {
                     flags.iter().rposition(hit).filter(|_| still)
                 })
             {
-                self.drag = Some(tools::Drag::Roll(n));
+                self.drag = Some(tools::Drag::Roll(n, self.rolls.amounts));
             } else if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
@@ -2793,7 +2796,7 @@ impl Studio {
         self.zooming.deep = pane.inner_rect.height();
         self.universe
             .seen(pane.state.offset.y, pane.inner_rect.height(), part);
-        if let Some(tools::Drag::Roll(n)) = self.drag {
+        if let Some(tools::Drag::Roll(n, _)) = self.drag {
             if let Some(at) = pointer {
                 let to = pointer_frame(at.x.clamp(left, r.right()));
                 let both = ui.input(|i| i.modifiers.alt);
