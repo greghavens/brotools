@@ -8,6 +8,7 @@ use listen::Ear;
 use overdub::Clock;
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
+use stage::Line;
 use std::{
     io::{BufWriter, Seek, Write},
     sync::{
@@ -84,8 +85,8 @@ pub struct Shared {
     stalled: AtomicBool,
     /// The writer deletes its files, however late it gets to it.
     cancelled: AtomicBool,
-    /// A callback has taken it on.
-    begun: AtomicBool,
+    /// The output that the session plays on.
+    output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
     reserved: OnceLock<Reserved>,
 }
@@ -111,7 +112,7 @@ impl Shared {
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            begun: AtomicBool::new(false),
+            output: OnceLock::new(),
             reserved: OnceLock::new(),
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
@@ -125,12 +126,6 @@ impl Shared {
     }
     fn lead(&self) -> i64 {
         self.clock.as_ref().and_then(|c| c.lead()).unwrap_or(0)
-    }
-    pub fn begin(&self) {
-        self.begun.store(true, Release);
-    }
-    pub fn begun(&self) -> bool {
-        self.begun.load(Acquire)
     }
     /// The device reported trouble, which no longer matters after the end.
     pub fn fault(&self, kind: cpal::ErrorKind) {
@@ -151,6 +146,9 @@ impl Shared {
     /// Follow the clock from the writer thread.
     fn bound(&self) {
         let Some(clock) = &self.clock else { return };
+        if let Some(at) = self.output.get().and_then(|line| line.lost()) {
+            clock.lose(at);
+        }
         clock.follow();
         if clock.cut(self.passes.map_or(u64::MAX, Passes::total)) {
             self.failed.store(true, Release);
@@ -642,7 +640,7 @@ pub struct Multitrack {
     spools: Vec<PathBuf>,
     playback: Option<Arc<Control>>,
     /// Set once the shared input that this take is recorded from has failed.
-    source: Option<Arc<AtomicBool>>,
+    source: Option<Arc<Line>>,
     capacity: usize,
 }
 impl Multitrack {
@@ -704,6 +702,7 @@ impl Multitrack {
         }
         match out.play(player, tied) {
             Ok(playback) => {
+                let _ = take.shared.output.set(playback.line());
                 take.playback = Some(playback.ctrl.clone());
                 Ok((take, playback))
             }
@@ -863,8 +862,7 @@ impl Multitrack {
     }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
-        // The device can fail just before it is told whom to tell.
-        let gone = self.source.as_ref().is_some_and(|s| s.load(Relaxed));
+        let gone = self.source.as_ref().is_some_and(|s| s.lost().is_some());
         if gone && !self.shared.failed.load(Acquire) {
             self.shared.fault(cpal::ErrorKind::DeviceNotAvailable);
         }
