@@ -231,7 +231,8 @@ impl Feed {
             over: false,
         }
     }
-    /// Find what sounds at this frame. Returns whether there can be anything.
+    /// Find what sounds just before this frame. Returns whether there can be
+    /// anything.
     fn find(&mut self, time: u64) -> bool {
         let line = &self.cues;
         self.next = line.cues.partition_point(|c| c.frame < time);
@@ -244,20 +245,20 @@ impl Feed {
         for cue in &line.cues[self.next / line.stride * line.stride..self.next] {
             self.held.take(cue.act);
         }
-        // Notes that end right here do not start again.
-        while let Some(cue) = line.cues.get(self.next)
-            && cue.frame == time
-            && matches!(cue.act, Act::Off { .. })
-        {
-            self.held.take(cue.act);
-            self.next += 1;
-        }
         true
     }
     /// Take up what sounds at this frame.
     fn chase(&mut self, time: u64, to: &mut dyn Process) {
         if !self.find(time) {
             return;
+        }
+        // Notes that end right here do not start again.
+        while let Some(cue) = self.cues.cues.get(self.next)
+            && cue.frame == time
+            && matches!(cue.act, Act::Off { .. })
+        {
+            self.held.take(cue.act);
+            self.next += 1;
         }
         for channel in 0..16u8 {
             let i = usize::from(channel);
