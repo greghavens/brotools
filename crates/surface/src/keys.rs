@@ -522,6 +522,15 @@ impl Keyboards {
     /// The keyboards to play from now on. Those already open stay open. If it
     /// fails, nothing changes. New names mean the ports they were `seen` with.
     pub fn choose(&mut self, names: &[String], seen: &[Found]) -> Result<(), String> {
+        self.choose_when(names, seen, || Ok(()))
+    }
+    /// The same, if `ready` works. It is asked last, when nothing else can fail.
+    pub fn choose_when(
+        &mut self,
+        names: &[String],
+        seen: &[Found],
+        ready: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if names.len() > MOST {
             return Err(format!("At most {MOST} MIDI inputs can be used at once"));
         }
@@ -556,6 +565,10 @@ impl Keyboards {
             }
             let name = name.clone();
             new.push(Keyboard { name, shared });
+        }
+        if let Err(e) = ready() {
+            self.retire(new);
+            return Err(e);
         }
         self.source.expect(names, seen);
         let on = std::mem::take(&mut self.on).into_iter();
@@ -613,9 +626,18 @@ mod tests {
             _ => spawn(work),
         };
         keys.choose(&["A".into()], &[]).unwrap();
+        let mut b = |saved: Result<(), String>| {
+            let chosen = keys.choose_when(&["B".into()], &[], || saved);
+            (
+                chosen,
+                keys.status("A").is_some(),
+                keys.status("B").is_some(),
+            )
+        };
+        assert_eq!(b(Err("full".into())), (Err("full".into()), true, false));
         let all = ["B".to_owned(), "C".to_owned()];
         assert!(
-            keys.choose(&all, &[])
+            keys.choose_when(&all, &[], || panic!("asked too early"))
                 .unwrap_err()
                 .contains("no more threads")
         );

@@ -101,11 +101,6 @@ impl Inputs {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
-    fn choose(&mut self, ctx: &egui::Context, on: Vec<String>, seen: &[Found]) -> Result<()> {
-        self.keys(ctx).choose(&on, seen)?;
-        self.on = on;
-        Ok(())
-    }
     /// Saves a choice and then uses it, or does neither. `anyway` uses it even
     /// if it cannot be saved.
     fn settle(
@@ -116,23 +111,29 @@ impl Inputs {
         anyway: bool,
     ) -> Result<()> {
         let file = self.file.clone();
-        let before = file.as_ref().and_then(|f| std::fs::read(f).ok());
-        let saved = file.ok_or("no settings folder".into());
-        let saved = saved.and_then(|f| surfaces::keep(&f, &json!(on)).map(|()| f));
-        let file = match saved {
-            Ok(file) => Some(file),
-            Err(_) if anyway => None,
-            Err(e) => return Err(Unsaved(e.to_string()).into()),
-        };
-        self.choose(ctx, on, seen).inspect_err(|_| {
-            // The file goes on saying what is on. It can name more than that.
-            if let Some(file) = file {
-                let _ = match before {
-                    Some(bytes) => std::fs::write(file, bytes),
-                    None => std::fs::remove_file(file),
-                };
+        let mut unsaved = None;
+        let save = || match save(file.as_deref(), &on) {
+            Err(e) if !anyway => {
+                let why = unsaved.insert(e.to_string());
+                Err(why.clone())
             }
-        })
+            _ => Ok(()),
+        };
+        let chosen = self.keys(ctx).choose_when(&on, seen, save);
+        if let Some(why) = unsaved {
+            return Err(Unsaved(why).into());
+        }
+        chosen?;
+        self.on = on;
+        Ok(())
+    }
+}
+/// Leaves a file alone that is there and cannot be read.
+fn save(file: Option<&Path>, on: &[String]) -> Result<()> {
+    let file = file.ok_or("no settings folder")?;
+    match std::fs::read(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => surfaces::keep(file, &json!(on)),
     }
 }
 #[derive(Debug)]
@@ -450,6 +451,28 @@ mod tests {
         assert!(rig.studio.inputs.settle(&ctx, many, &[], false).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"[\"Away\", \"Upper\"]");
         assert!(rig.studio.inputs.on().is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut rig = Rig::new();
+        let file = rig.studio.inputs.file.clone().unwrap();
+        std::fs::write(&file, "[\"Away\"]").unwrap();
+        let mode = |m| std::fs::set_permissions(&file, PermissionsExt::from_mode(m)).unwrap();
+        mode(0);
+        // The administrator can read everything.
+        if std::fs::read(&file).is_ok() {
+            return;
+        }
+        let ctx = rig.ctx.clone();
+        let on = vec!["Upper".to_owned()];
+        let mut settle = |anyway| rig.studio.inputs.settle(&ctx, on.clone(), &[], anyway);
+        assert!(settle(false).unwrap_err().is::<Unsaved>());
+        settle(true).unwrap();
+        assert_eq!(rig.studio.inputs.on(), ["Upper"]);
+        mode(0o600);
+        assert_eq!(std::fs::read(&file).unwrap(), b"[\"Away\"]");
     }
     #[test]
     fn a_list_that_hangs_is_asked_for_once() {
