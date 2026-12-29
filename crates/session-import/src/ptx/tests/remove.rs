@@ -1,5 +1,5 @@
 //! Tracks taken out of a session.
-use super::super::mixer::Kind;
+use super::super::{Before, mixer::Kind};
 use super::index::{Song, tables_with};
 use super::order::{
     INPUTS, MASTER, bused, folder, group, group_of, has_master, held, indexed, instruments,
@@ -792,4 +792,147 @@ fn a_name_is_no_reason() {
         "My removed track: new track",
     ];
     assert_eq!(out.missing, lines);
+}
+
+const STAY: &str = "Tracks cannot be moved or removed yet in a Pro Tools file";
+/// A build neither moves nor deletes tracks of a file, and says so.
+#[test]
+fn no_track_moves_or_goes_in_a_build() {
+    let folders = [folder(1, &[2]), folder(4, &[5])];
+    for (what, blocks) in [
+        ("plain", tables(&[])),
+        ("folders", tables(&folders)),
+        ("instruments", instruments(3)),
+        ("playlists", several(&[])),
+    ] {
+        let raw = document(&blocks, 0xc5);
+        let song = Song::new(&raw);
+        let (first, mut original) = song.open();
+        let all = names(&first).into_iter().map(String::from);
+        let all = all.collect::<Vec<_>>();
+        let mut other = first.clone();
+        other.tracks[0].gain = 0.5;
+        let faded = as_built(|| original.rewrite(&other).unwrap());
+        assert_eq!(faded.missing, Vec::<String>::new(), "{what}");
+        assert!(faded.bytes != raw);
+        for base in [&first, &other] {
+            let bytes = as_built(|| original.rewrite(base).unwrap()).bytes;
+            let mut turned = base.clone();
+            turned.tracks.reverse();
+            let out = as_built(|| original.rewrite(&turned).unwrap());
+            assert_eq!(out.missing, ["Track order", STAY], "{what}");
+            assert!(out.bytes == bytes, "{what}");
+            for gone in &all[1..] {
+                let mut now = base.clone();
+                now.tracks.retain(|t| t.name != *gone);
+                let named = format!("{gone}: removed track");
+                let out = as_built(|| original.rewrite(&now).unwrap());
+                assert!(out.missing.contains(&named), "{what}: {:?}", out.missing);
+                assert_eq!(out.missing.last().unwrap(), STAY);
+                assert!(out.bytes == bytes, "{what} without {gone}");
+                now.tracks.reverse();
+                let out = as_built(|| original.rewrite(&now).unwrap());
+                assert!(out.missing.contains(&named));
+                assert_eq!(out.missing.iter().filter(|l| *l == STAY).count(), 1);
+                assert!(out.bytes == bytes, "{what} turned without {gone}");
+            }
+        }
+        // Nor over a save, and nothing is said once they are back.
+        original.replace(faded).unwrap();
+        let mut now = other.clone();
+        now.tracks.reverse();
+        now.tracks.pop();
+        let out = as_built(|| original.rewrite(&now).unwrap());
+        assert_eq!(out.missing.last().unwrap(), STAY);
+        original.replace(out).unwrap();
+        let out = as_built(|| original.rewrite(&other).unwrap());
+        assert_eq!(out.missing, Vec::<String>::new());
+    }
+}
+/// The same with the tracks of a real session, with and without another edit.
+pub(super) fn rows_stay(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let save = |now: &Session| as_built(|| saved(raw, audio, &project, now));
+    let turned = super::order::turned(song, audio, raw, false);
+    let kinds = [
+        [Kind::Audio, Kind::Instrument],
+        [Kind::Auxiliary, Kind::Master],
+    ];
+    let thin = kinds.map(|kinds| thinned(audio, raw, &project, &kinds));
+    let mut edited = super::super::open(raw, audio, true, &project).unwrap().0;
+    edited.locations.clear();
+    let (cleared, lost) = save(&edited);
+    assert_eq!(lost, Vec::<String>::new());
+    // Without markers their entries for each track are gone as well.
+    let order = |raw: &[u8]| check::order::tracks(raw).order;
+    assert!(order(&cleared) == order(raw));
+    let mut tried = 0;
+    for clear in [false, true] {
+        let bytes = if clear { &cleared[..] } else { raw };
+        let ready = |now: &Session| {
+            let mut now = now.clone();
+            if clear {
+                now.locations.clear();
+            }
+            now
+        };
+        let (out, lost) = save(&ready(&turned));
+        assert_eq!(lost, ["Track order", STAY]);
+        assert!(out == bytes);
+        for (now, names) in &thin {
+            let (out, lost) = save(&ready(now));
+            let mut named = lost.clone();
+            named.retain(|l| l.ends_with(": removed track"));
+            named.sort();
+            let gone = names.iter().flat_map(|n| &n.1);
+            let gone = gone.map(|t| format!("{t}: removed track"));
+            let mut gone = gone.collect::<Vec<_>>();
+            gone.sort();
+            assert_eq!(named, gone);
+            assert_eq!(lost.iter().any(|l| l == STAY), !gone.is_empty());
+            assert!(out == bytes);
+            tried += gone.len();
+        }
+    }
+    assert!(tried > 0);
+    let edited = cleared != raw;
+    println!(
+        "as built: no track moved, none of {} deleted, other edit: {edited}",
+        tried / 2
+    );
+}
+/// A recovered session can belong to a file that an earlier build saved with moved
+/// and deleted tracks. The rows go back to those of the opened file, where all that
+/// names them is right, and this is said. Other edits are kept.
+#[test]
+fn rows_that_an_earlier_build_changed_go_back() {
+    let raw = document(&tables(&[]), 0xc5);
+    let song = Song::new(&raw);
+    let (first, original) = song.open();
+    let mut other = first.clone();
+    other.tracks[0].gain = 0.5;
+    let right = as_built(|| original.rewrite(&other).unwrap()).bytes;
+    let mut turned = other.clone();
+    put(&mut turned, &["Master Fader", "Wide", "Mono"]);
+    let mut shorter = other.clone();
+    delete(&mut shorter, &["Room"]);
+    let project = song.path.with_extension("brotools");
+    let back = "and what was saved of it before goes back to how it was opened";
+    for (now, what) in [(turned, "Track order"), (shorter, "Room: removed track")] {
+        let disk = original.rewrite(&now).unwrap();
+        assert!(disk.missing.is_empty() && disk.bytes != right);
+        let save = |now: &Session| {
+            let last = Before::File(&disk.bytes).into();
+            let dir = song.dir.path();
+            as_built(|| super::super::save(&raw, dir, false, &project, now, last).unwrap())
+        };
+        let out = save(&now);
+        assert_eq!(out.missing, [format!("{what}, {back}"), STAY.into()]);
+        assert_eq!(out.edits, 1);
+        assert!(out.bytes == right);
+        // With the tracks as they were opened, that is what the user sees.
+        let out = save(&other);
+        assert_eq!((out.missing.len(), out.edits), (0, 0));
+        assert!(out.bytes == right);
+    }
 }
