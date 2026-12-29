@@ -702,6 +702,16 @@ fn nudge(room: &mut Room, by: u32, later: bool) {
     let by = nudge::Value::Samples(by);
     room.studio.nudge_selection(nudge::What::Clips, later, by);
 }
+/// Moves the clip, which another player has to take over for.
+fn nudge_clip(room: &mut Room) {
+    let old = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let from = starts(room);
+    room.studio.pick_clip(0, 0);
+    nudge(room, 100, true);
+    assert_eq!(starts(room), from + 100);
+    let new = &room.studio.playback.as_ref().unwrap().ctrl;
+    assert!(!Arc::ptr_eq(&old, new));
+}
 fn starts(room: &Room) -> u64 {
     room.studio.doc.as_ref().unwrap().tracks[0].clips[0].start
 }
@@ -1090,8 +1100,7 @@ fn a_nudge_leaves_a_selection_its_end_and_its_start() -> Result<()> {
     assert_eq!(part, Some(10_000..17_000));
     // On the way there, and past its own end.
     for blocks in [20, 1] {
-        nudge(&mut room, 100, true);
-        assert!(room.studio.playback.is_some());
+        nudge_clip(&mut room);
         assert_eq!(room.studio.part, part);
         room.step(blocks);
     }
@@ -1115,7 +1124,7 @@ fn a_nudge_ahead_of_a_loop_does_not_jump_into_it() -> Result<()> {
     rolled(&mut room, 20_000..30_000, [10_000, 0]);
     room.play()?;
     room.step(8);
-    nudge(&mut room, 100, true);
+    nudge_clip(&mut room);
     room.step(4);
     assert!(
         (12_000..14_000).contains(&room.studio.cursor),
