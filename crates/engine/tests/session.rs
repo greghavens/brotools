@@ -2352,3 +2352,111 @@ fn a_stamped_recording_keeps_its_audio_and_tells_its_time() -> Result<()> {
     }
     Ok(())
 }
+
+/// A disk on which one access fails, or that and all later ones.
+struct Faulty {
+    disk: std::rc::Rc<std::cell::RefCell<std::io::Cursor<Vec<u8>>>>,
+    left: usize,
+    lasting: bool,
+}
+impl Faulty {
+    fn fails(&mut self) -> bool {
+        let now = self.left == 0;
+        self.left = match self.left {
+            0 if self.lasting => 0,
+            n => n.wrapping_sub(1),
+        };
+        now
+    }
+}
+impl std::io::Write for Faulty {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.fails() {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        // Audio goes in uneven parts.
+        let part = if data.len() > 1000 {
+            data.len().min(30_001)
+        } else {
+            data.len()
+        };
+        self.disk.borrow_mut().write(&data[..part])
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl std::io::Seek for Faulty {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        if self.fails() {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        self.disk.borrow_mut().seek(to)
+    }
+}
+#[test]
+fn a_failed_writer_leaves_every_frame_it_wrote() -> Result<()> {
+    use brotools_engine::{HEAD, WavTake};
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("take.wav");
+    let audio = (0..60_000).map(|n| n as f32).collect::<Vec<_>>();
+    let mut failures = 0;
+    for (lasting, fail) in [false, true]
+        .into_iter()
+        .flat_map(|l| (1..60).map(move |n| (l, n)))
+    {
+        let disk = std::rc::Rc::<std::cell::RefCell<std::io::Cursor<Vec<u8>>>>::default();
+        let out = Faulty {
+            disk: disk.clone(),
+            left: fail,
+            lasting,
+        };
+        let mut take = WavTake::new(out, 2, 48000)?;
+        let mut safe = 0;
+        let mut run = || -> Result<()> {
+            for (n, x) in audio.iter().enumerate() {
+                take.write_sample(*x)?;
+                if (n + 1) % 14_000 == 0 {
+                    take.flush()?;
+                    safe = n + 1;
+                }
+            }
+            take.finalize()?;
+            safe = audio.len();
+            Ok(())
+        };
+        let failed = run().is_err();
+        failures += usize::from(failed);
+        let mended = failed && take.mend().is_ok();
+        assert_eq!(mended, failed && !lasting, "access {fail}");
+        let bytes = disk.borrow().get_ref().clone();
+        let whole = (bytes.len() - HEAD as usize) / 8 * 2;
+        fs::write(&wav, &bytes)?;
+        let read = hound::WavReader::open(&wav)?.into_samples::<f32>();
+        let read = read.map(|x| x.unwrap()).take(whole).collect::<Vec<_>>();
+        assert!(
+            read.len() >= safe && read == audio[..read.len()],
+            "access {fail}"
+        );
+        if mended {
+            assert_eq!(read.len(), whole);
+        }
+        assert!(Session::stems(&dir.path().join("mix.json"), std::slice::from_ref(&wav)).is_ok());
+    }
+    assert!(failures > 40);
+    Ok(())
+}
+#[test]
+fn a_header_counts_whole_frames_only() -> Result<()> {
+    let mut disk = std::io::Cursor::new(vec![]);
+    let mut take = brotools_engine::WavTake::new(&mut disk, 2, 48000)?;
+    take.write_sample(0.5)?;
+    assert!(take.flush().is_err());
+    take.write_sample(0.25)?;
+    take.finalize()?;
+    drop(take);
+    let bytes = disk.into_inner();
+    let head = brotools_engine::HEAD as usize;
+    assert_eq!((bytes.len(), bytes[head - 4]), (head + 8, 8));
+    Ok(())
+}
