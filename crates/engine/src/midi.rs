@@ -235,26 +235,15 @@ impl Score {
         if rate == 0 {
             return frame;
         }
-        if let Some(clock) = self.clock.as_ref().filter(|c| c.start > 0) {
+        let start = self.start();
+        let Some(frame) = frame.checked_sub(start) else {
             // Ahead of the first bar the grid goes on at its tempo.
-            let mut own = clock.clone();
-            own.start = 0;
-            let bare = Self {
-                clock: Some(own),
-                ..Self::default()
-            };
-            return match frame.checked_sub(clock.start) {
-                Some(past) => clock.start.saturating_add(bare.snap(past, rate, grid)),
-                None => {
-                    let (ahead, tempo) = (u128::from(clock.start - frame), clock.segments[0].2);
-                    let step = u128::from(tempo) * u128::from(rate);
-                    let whole = 1_000_000 * parts;
-                    let n = (ahead * whole * 2 + step - 1) / (step * 2);
-                    let back = (n * step + whole / 2) / whole;
-                    u64::try_from(back).map_or(0, |b| clock.start.saturating_sub(b))
-                }
-            };
-        }
+            let step = u128::from(self.tempo_at_tick(0)) * u128::from(rate);
+            let whole = 1_000_000 * parts;
+            let n = (u128::from(start - frame) * whole * 2 + step - 1) / (step * 2);
+            let back = u64::try_from((n * step + whole / 2) / whole);
+            return back.map_or(0, |b| start.saturating_sub(b));
+        };
         let rate = u128::from(rate);
         let mut tempo = 500000u128;
         let mut ppq = 1u128;
@@ -294,7 +283,8 @@ impl Score {
             let numerator = (origin * parts + (t - at * parts) * speed) * rate;
             u64::try_from((numerator + denominator / 2) / denominator).ok()
         };
-        nearest(frame, boundary(prior).unwrap_or(frame), boundary(prior + 1))
+        let near = nearest(frame, boundary(prior).unwrap_or(frame), boundary(prior + 1));
+        start.saturating_add(near)
     }
 }
 
@@ -421,12 +411,22 @@ impl Score {
             .collect()
     }
 
-    /// The same by tick.
-    pub(super) fn tempo_events(&self) -> Vec<(u64, u32)> {
-        let Some(clock) = &self.clock else {
-            return vec![(0, 500_000)];
-        };
-        clock.segments.iter().map(|s| (s.0, s.2)).collect()
+    /// The same by tick, with the microseconds up to there times the ticks in
+    /// a quarter note.
+    pub(super) fn tempo_events(&self) -> Vec<(u64, u128, u32)> {
+        let all = self.clock.as_ref().map(|c| c.segments.clone());
+        all.unwrap_or_else(|| vec![(0, 0, 500_000)])
+    }
+    /// Ticks in a frame at the first tempo.
+    pub(super) fn first_pace(&self) -> f64 {
+        self.clock.as_ref().map_or(0., |c| {
+            let quarter = f64::from(c.segments[0].2) * f64::from(c.rate) / 1e6;
+            f64::from(c.ppq) / quarter
+        })
+    }
+    /// The frame that the first bar begins at.
+    pub fn start(&self) -> u64 {
+        self.clock.as_ref().map_or(0, |c| c.start)
     }
 
     pub fn tempo_at_tick(&self, tick: u64) -> u32 {
@@ -529,6 +529,7 @@ impl Session {
         }
         let mut next = self.clone();
         if let Some(song) = &mut next.song {
+            song.spread.retain(|t| *t != tick);
             let events = &mut song.events;
             events.retain(|e| !(e.tick == tick && e.meta == Some(0x51)));
             if let Some(value) = micros {
