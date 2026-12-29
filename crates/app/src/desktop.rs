@@ -24,6 +24,7 @@ mod presets;
 mod recovery;
 mod routes;
 mod rulers;
+mod scrolling;
 mod skin;
 mod solo;
 mod sounds;
@@ -213,6 +214,7 @@ struct Studio {
     solo: solo::Solo,
     floats: floats::Floats,
     palette: palette::Palette,
+    scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
@@ -1519,7 +1521,18 @@ impl Studio {
             let sideways = ui.input(|i| i.smooth_scroll_delta.x);
             self.scroll -= (f64::from(sideways) / scale / hidden) as f32;
         }
-        self.scroll = self.scroll.clamp(0., 1.);
+        let mut sight = scrolling::View {
+            zoom: self.zoom,
+            scroll: self.scroll.clamp(0., 1.),
+            visible,
+            hidden,
+            cursor: self.cursor,
+            playing: self.playback.is_some() && !self.paused,
+            chosen: self.span.as_ref().map(tools::Span::range),
+        };
+        sight.chosen = sight.chosen.filter(|c| !c.is_empty());
+        sight.scroll = self.scrolling.follow(&sight);
+        self.scroll = sight.scroll;
         let start = hidden * self.scroll as f64;
         let (r, response) = ui.allocate_exact_size(
             vec2(width + head, self.show.rulers()),
@@ -1736,7 +1749,31 @@ impl Studio {
             r.y_range(),
             Stroke::new(1_f32, C::from_rgb(254, 60, 60)),
         );
-        if action.is_none()
+        // Out of sight, the cursor has a marker at the edge of the main ruler.
+        let mut found = false;
+        if let Some(side) = sight.away() {
+            let row = lane(0);
+            let (tip, back) = match side {
+                scrolling::Side::Before => (left + 2., left + 11.),
+                scrolling::Side::After => (r.right() - 2., r.right() - 11.),
+            };
+            let corners = [
+                pos2(tip, row.center().y),
+                pos2(back, row.top() + 3.),
+                pos2(back, row.bottom() - 3.),
+            ];
+            let blue = C::from_rgb(82, 150, 255);
+            p.add(egui::Shape::convex_polygon(
+                corners.to_vec(),
+                blue,
+                Stroke::NONE,
+            ));
+            let mark = Rect::from_points(&corners).expand(3.);
+            found = response.clicked() && pointer_at.is_some_and(|at| mark.contains(at));
+        }
+        if found {
+            action = None;
+        } else if action.is_none()
             && response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
             && pos.x >= left
@@ -2204,6 +2241,10 @@ impl Studio {
             }
         }
         self.scrollbar(ui, left, width, visible);
+        if found {
+            self.magnify(self.cursor, 1.);
+            self.scrolling.resume();
+        }
         if open_tempo {
             self.open_tempo();
         }
