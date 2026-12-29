@@ -73,6 +73,8 @@ pub(super) struct Riding {
     holds: Vec<Hold>,
     /// How far the pass has been followed, and the turns of the loop by then.
     place: Option<(u64, u64)>,
+    /// Where a pause ended, and the turns by then.
+    resumed: Option<(u64, u64)>,
     /// Tracks in write mode that a pass has written. Another one would erase
     /// it, so they go on in touch mode.
     punched: BTreeSet<usize>,
@@ -97,7 +99,7 @@ impl Riding {
     pub fn begin(&mut self, ctrl: &Arc<Control>, goes_on: bool) {
         self.of = Some(ctrl.clone());
         if !goes_on {
-            (self.place, self.spent) = (None, false);
+            (self.place, self.resumed, self.spent) = (None, None, false);
         }
     }
     /// The session has other tracks. `places` has the new place of each.
@@ -270,26 +272,27 @@ impl Studio {
     }
     /// Whoever this is true for has let go of all faders.
     pub(super) fn let_go(&mut self, who: impl Fn(Hand, Option<Instant>) -> bool) {
-        let at = self.cursor;
+        // The stream may be further than the window has seen. It was held for
+        // all of that.
+        self.advance();
         let mut over = false;
-        let begun = self.begun();
         let Some(doc) = &self.doc else { return };
         let punched = self.riding.punched.clone();
         for hold in self.riding.holds.iter_mut().filter(|h| h.open) {
             hold.hands.retain(|&hand, &mut until| !who(hand, until));
-            hold.fresh &= !begun;
             let mode = match punched.contains(&hold.track) {
                 true => AutomationMode::Touch,
                 false => doc.tracks[hold.track].props.automation.mode,
             };
-            if hold.hands.is_empty() && brief(mode) {
-                hold.note(at);
+            // Before anything was played, no mode has latched.
+            let early = hold.fresh && mode != AutomationMode::Write;
+            if hold.hands.is_empty() && (brief(mode) || early) {
                 hold.open = false;
                 over = true;
             }
         }
         if over {
-            self.riding.holds.retain(|h| h.open || !h.fresh);
+            self.drop_fresh(|h| !h.open);
             self.write_rides();
             self.mix();
         }
@@ -317,10 +320,6 @@ impl Studio {
             if let Some(hold) = open.find(|h| h.track == n) {
                 hold.level = level;
                 hold.note(self.cursor);
-                if hold.fresh && !doc.tracks[n].is_ridden() {
-                    // It stays there even if the pass never begins.
-                    doc.tracks[n].set_level(level);
-                }
             } else if doc.tracks[n].is_ridden() {
                 kept = kept.or((level != doc.tracks[n].level_at(self.cursor)).then_some(n));
                 continue;
@@ -359,12 +358,41 @@ impl Studio {
     /// Whether anything was played since the transport last began.
     fn begun(&self) -> bool {
         let now = self.ridden().and_then(|p| p.ctrl.moment());
-        now.is_some_and(|m| m.turns > 0 || m.at != m.began)
+        now.is_some_and(|m| {
+            let (at, turns) = self.riding.resumed.unwrap_or((m.began, 0));
+            m.turns > turns || m.at != at
+        })
     }
     /// The stream goes on after a pause, which it may not even have noticed.
     pub(super) fn resume_rides(&mut self) {
         let now = self.ridden().and_then(|p| p.ctrl.moment());
         self.riding.place = now.map(|m| (m.at, m.turns));
+        self.riding.resumed = self.riding.place;
+    }
+    /// The pass never began for these. A fader without automation stays where
+    /// it was put all the same.
+    fn drop_fresh(&mut self, which: impl Fn(&Hold) -> bool) {
+        let Some(doc) = &mut self.doc else { return };
+        let holds = std::mem::take(&mut self.riding.holds);
+        let (gone, kept) = holds.into_iter().partition(|h| h.fresh && which(h));
+        self.riding.holds = kept;
+        let plain = |h: &Hold| {
+            let track = &doc.tracks[h.track];
+            !track.is_ridden() && track.level() != h.level
+        };
+        let gone = Vec::into_iter(gone).filter(plain).collect::<Vec<_>>();
+        if gone.is_empty() {
+            return;
+        }
+        let own = !self.history.is_open();
+        self.history.open(|| doc.clone());
+        for hold in gone {
+            doc.tracks[hold.track].set_level(hold.level);
+        }
+        if own {
+            self.history.close(doc);
+        }
+        self.recovery.changed();
     }
     /// Whether the next pass writes tracks by itself.
     pub(super) fn writes_next(&self) -> bool {
@@ -458,9 +486,8 @@ impl Studio {
     /// on, with their levels.
     fn close_all(&mut self, at: u64) -> Vec<(usize, f32, Hands)> {
         let mut held = Vec::new();
+        self.drop_fresh(|_| true);
         let Some(doc) = &self.doc else { return held };
-        // These have not begun.
-        self.riding.holds.retain(|h| !h.fresh);
         for hold in self.riding.holds.iter_mut().filter(|h| h.open) {
             hold.note(at);
             hold.open = false;
@@ -483,7 +510,7 @@ impl Studio {
     /// Returns whether anything was held.
     pub(super) fn finish_pass(&mut self) -> bool {
         self.advance();
-        self.riding.place = None;
+        (self.riding.place, self.riding.resumed) = (None, None);
         let held = !self.riding.holds.is_empty();
         if held {
             let at = self.ridden().and_then(|p| p.ctrl.moment());
