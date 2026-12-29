@@ -272,6 +272,9 @@ const BYTES: u64 = 1 << 26;
 /// Notes of one track that an edit may let sound at once.
 const CHORD: usize = 1_000;
 
+/// Ticks from one event of a file to the next.
+const STEP: u64 = 0x0fff_ffff;
+
 /// Where a new event goes among those that a track has at the same tick.
 #[derive(Clone, Copy)]
 enum Among {
@@ -583,22 +586,28 @@ impl Sheet {
         self.merge(new);
         self.notes.extend(notes);
     }
-    /// Give a note without an end one, which `pair` puts in order.
-    pub fn finish(&mut self, on: &Event, stop: u64) -> Option<usize> {
-        let id = self.notes.len();
-        let open = |(e, n): &&mut Part| n.is_none() && e == on;
-        self.events.iter_mut().find(open)?.1 = Some(id);
-        let note = Held {
-            start: on.tick,
-            stop,
-            key: (on.status & 15, on.data[0]),
-            velocity: on.data[1],
-            off: (0x80, 64),
-            was: on.was.clone(),
-        };
-        self.merge(vec![(Among::Before, (note.end(), Some(id)))]);
-        self.notes.push(note);
-        Some(id)
+    /// Give notes without an end one each, which `pair` puts in order: the
+    /// events that begin them, and where they stop.
+    pub fn finish(&mut self, open: Vec<(usize, u64)>) -> BTreeSet<usize> {
+        let first = self.notes.len();
+        let mut ends = Vec::with_capacity(open.len());
+        for (i, stop) in open {
+            let id = self.notes.len();
+            let (on, n) = &mut self.events[i];
+            *n = Some(id);
+            let note = Held {
+                start: on.tick,
+                stop,
+                key: (on.status & 15, on.data[0]),
+                velocity: on.data[1],
+                off: (0x80, 64),
+                was: on.was.clone(),
+            };
+            ends.push((Among::Before, (note.end(), Some(id))));
+            self.notes.push(note);
+        }
+        self.merge(ends);
+        (first..self.notes.len()).collect()
     }
     /// Cut the notes that sound across any of these ticks.
     fn cut(&mut self, at: &BTreeSet<u64>) -> Result<()> {
@@ -654,11 +663,23 @@ impl Sheet {
         self.end.tick = self.end.tick.max(last);
         let mut left = BTreeSet::new();
         let mut events = Vec::with_capacity(self.events.len() + 1);
-        for (event, note) in self.events {
+        let mut previous = 0;
+        for (event, note) in self.events.into_iter().chain([(self.end, None)]) {
             left.extend(note);
+            // A file can only count so far from one event to the next. Empty
+            // text bridges what was taken out.
+            let steps = (event.tick - previous).saturating_sub(1) / STEP;
+            let steps = 1..=if steps < 1_000 { steps } else { 0 };
+            events.extend(steps.map(|i| Event {
+                tick: previous + i * STEP,
+                status: 0xff,
+                meta: Some(1),
+                data: vec![],
+                was: None,
+            }));
+            previous = event.tick;
             events.push(event);
         }
-        events.push(self.end);
         let midi = doc.tracks[track].midi.as_mut().ok_or("not a MIDI track")?;
         if *midi.events != events {
             midi.events = Arc::new(events);
