@@ -59,10 +59,13 @@ fn refused(raw: &[u8]) -> String {
 
 /// The generated session with everything that saves can change.
 fn session() -> Vec<u8> {
+    session_with(mixer::names::four())
+}
+fn session_with(mixer: Vec<Vec<u8>>) -> Vec<u8> {
     let mut blocks = recordings::blocks(0);
     blocks.pop();
     blocks.push(list(0x2030, &save::some_markers()));
-    blocks.extend(mixer::names::four());
+    blocks.extend(mixer);
     document(&blocks, 0xc5)
 }
 fn mono(session: &mut Session) -> &mut brotools_engine::Track {
@@ -447,6 +450,18 @@ fn a_list_with_another_number_of_rows_stops_the_save() {
     let at = c.top(0x1054).unwrap().unwrap().body.start;
     plain[at] += 1;
     wrong(&unmask(&plain));
+}
+
+#[test]
+fn both_sets_of_tracks_have_the_same_size() {
+    let mut mixer = mixer::names::four();
+    let tracks = mixer.iter_mut().find(|b| b[7..9] == [0x19, 0x25]).unwrap();
+    let (_, first) = check::blocks(tracks, (9, tracks.len()))[0];
+    tracks.drain(first.0 - 9..first.1);
+    let size = tracks.len() as u32 - 7;
+    tracks[3..7].copy_from_slice(&size.to_le_bytes());
+    // Its index leads to all of its blocks.
+    wrong(&session_with(mixer));
 }
 
 #[test]
