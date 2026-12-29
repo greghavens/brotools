@@ -32,20 +32,43 @@ fn leads(d: &[u8], kinds: &[u16], start: usize) -> bool {
         })
     }) && inside.0 - 9 == start
 }
-/// Which row of a list starts here, from 1, and how many there are.
-fn row(d: &[u8], kind: usize, own: Span, start: usize) -> Result<(Option<usize>, usize), String> {
-    let mut inside = blocks(d, own);
-    let count = if kind == 0x2519 {
-        // All tracks are in there twice. The second time counts.
-        inside.retain(|b| b.0 == 0x251a);
-        let half = inside.len() / 2;
-        inside.drain(..half);
-        half
-    } else {
-        Reader(d, own.0).next(4)?
+/// Where a list has its rows, and where the blocks of their kind ahead of them
+/// are. Only the document says so, never the index.
+fn rows(d: &[u8], kind: usize, own: Span) -> Result<(Vec<usize>, Vec<usize>), String> {
+    let inside = blocks(d, own);
+    let wanted = match kind {
+        0x1015 => Some(0x1014),
+        0x1054 => Some(0x1052),
+        0x2519 => Some(0x251a),
+        _ => None,
     };
-    let place = inside.iter().take(count).position(|b| b.1.0 - 9 == start);
-    Ok((place.map(|p| p + 1), count))
+    let of = |b: &&(u16, Span)| wanted.is_none_or(|w| b.0 == w);
+    let found = inside.iter().filter(of).count();
+    // All tracks are in there twice. The second time counts.
+    let ahead = if kind == 0x2519 { found / 2 } else { 0 };
+    let odd = Err(format!(
+        "the rows of {kind:04x} are not where they should be"
+    ));
+    if inside[..found].iter().any(|b| !of(&b)) {
+        return odd;
+    }
+    let starts = |b: &[(u16, Span)]| b.iter().map(|b| b.1.0 - 9).collect::<Vec<_>>();
+    let sets = (starts(&inside[..ahead]), starts(&inside[ahead..found]));
+    if kind == 0x2519 && found == 0 {
+        return Ok(sets);
+    }
+    let said = ahead.checked_sub(1).map_or(own.0, |n| inside[n].1.1);
+    let mut next = said + 4;
+    for row in &inside[ahead..found] {
+        if row.1.0 - 9 != next {
+            return odd;
+        }
+        next = row.1.1;
+    }
+    match Reader(d, said).next(4)? == found - ahead {
+        true => Ok(sets),
+        false => odd,
+    }
 }
 /// Follows the pointer, and every number in the table to a block of the right
 /// kind inside the right one. All tables have to be listed, and all rows of a
@@ -88,12 +111,17 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
             }
             kind = inner;
             kinds.push(inner as u16);
-            let (flag, number) = (r.next(1)? == 1, r.next(4)?);
+            let (flag, number) = (r.next(1)?, r.next(4)?);
+            // The last level is about no other block.
+            if flag > 1 || number > 0 && (flag == 0 || level + 1 == levels) {
+                return Err(format!("{kind:04x} has a wrong row {number}"));
+            }
+            let flag = flag == 1;
             picks.push((inner, flag, number));
-            list = flag && number == 0;
+            list = flag;
         }
         let items = r.next(4)?;
-        let mut rows = Vec::new();
+        let mut in_list = Vec::new();
         for item in 0..items {
             r.next(3)?;
             let several = r.next(2)?;
@@ -102,7 +130,7 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
                 count += 1;
                 if list && item > 0 {
                     // Rows follow each other in the list, whatever they are.
-                    if rows.get(item - 1) != Some(&start) {
+                    if in_list.get(item - 1) != Some(&start) {
                         return Err(format!("row {item} of {kind:04x} is not at {start}"));
                     }
                     continue;
@@ -121,23 +149,14 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
                     let place = left.iter().position(|l| *l == start);
                     left.remove(place.ok_or(format!("{kind:04x} is no table"))?);
                 }
-                rows = Vec::new();
                 if !list {
                     continue;
                 }
                 lists.push(start);
-                // The rows and how many there are, as the list says itself.
-                let mut inside = blocks(d, own);
-                if kind == 0x2519 {
-                    // All tracks are in there twice. The second time counts.
-                    inside.retain(|b| b.0 == 0x251a);
-                    inside.drain(..inside.len().saturating_sub(items - 1));
-                }
-                let said = inside.first().map_or(own.0, |b| b.1.0 - 13);
-                if Reader(d, said).next(4)? != items - 1 {
+                in_list = rows(d, kind, own)?.1;
+                if in_list.len() != items - 1 {
                     return Err(format!("the index lacks rows of {kind:04x}"));
                 }
-                rows = inside.iter().map(|b| b.1.0 - 9).collect();
             }
             r.next(6)?;
         }
@@ -147,14 +166,15 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
     }
     for ((kind, flag, number), (own, inner)) in picked {
         let listed = lists.contains(&own);
-        let right = match flag {
-            false if !listed => number == 0,
-            false => number == 0 && row(d, kind, at(d, own, kind)?, inner)?.0.is_none(),
-            true if !listed => false,
-            true => match row(d, kind, at(d, own, kind)?, inner)? {
-                (Some(row), _) => number == row,
-                (None, rows) => number == 0 || number == rows,
-            },
+        let right = if listed {
+            let (ahead, rows) = rows(d, kind, at(d, own, kind)?)?;
+            match rows.iter().position(|row| *row == inner) {
+                Some(row) => flag && number == row + 1,
+                None if ahead.contains(&inner) => !flag,
+                None => flag && (number == 0 || number == rows.len()),
+            }
+        } else {
+            !flag
         };
         if !right {
             return Err(format!("{inner} is not in row {number} of {kind:04x}"));
