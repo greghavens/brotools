@@ -35,7 +35,7 @@ impl Desk {
     }
     fn cut(&mut self, from: &Listen, all: &[Pass]) -> Vec<Round> {
         let take = self.ears.finish().unwrap();
-        passes(&take, from, all, |at| Some(frame(self.zero, at))).unwrap()
+        passes(&take, from, all, 0, |at| Some(frame(self.zero, at))).unwrap()
     }
 }
 fn frame(zero: Instant, at: Instant) -> i64 {
@@ -134,7 +134,7 @@ fn keyboards_come_in_the_order_they_were_played() {
     assert_eq!(keys, [60, 62, 60]);
     // Also where all of it falls into one frame.
     let all = [pass(0, 0, 100)];
-    let rounds = passes(&take, &Listen::default(), &all, |_| Some(5)).unwrap();
+    let rounds = passes(&take, &Listen::default(), &all, 0, |_| Some(5)).unwrap();
     let keys = rounds[0].played.iter().map(|s| s.bytes[1]);
     assert_eq!(keys.collect::<Vec<_>>(), [60, 62, 60]);
 }
@@ -145,7 +145,7 @@ fn a_clock_that_cannot_tell_gives_nothing() {
     desk.play("A", &[(10, [0x90, 60, 1])]);
     let take = desk.ears.finish().unwrap();
     let all = [pass(0, 0, 100)];
-    assert!(passes(&take, &Listen::default(), &all, |_| None).is_err());
+    assert!(passes(&take, &Listen::default(), &all, 0, |_| None).is_err());
 }
 
 #[test]
@@ -363,6 +363,33 @@ fn all_sound_off_stops_notes_that_the_pedal_holds() {
         desk.play("B", &[(700, up)]);
     });
     near(all, &[(60, 300), (60, 900)]);
+    // C ends the note that B struck and A holds.
+    let all = stops(&|desk| {
+        desk.play("A", &[(10, key)]);
+        desk.play("B", &[(20, [0x90, 60, 2]), (30, up)]);
+        desk.play("A", &[(40, pedal)]);
+        desk.play("C", &[(100, [0x90, 60, 3])]);
+        desk.play("B", &[(300, stop)]);
+        desk.play("C", &[(500, up)]);
+        desk.play("A", &[(600, up), (900, [0xb0, 64, 0])]);
+    });
+    near(all, &[(60, 20), (60, 300), (60, 900)]);
+    // What B struck is the note of A, who still holds it.
+    let all = stops(&|desk| {
+        desk.play("A", &[(10, key)]);
+        desk.play("B", &[(20, [0x90, 60, 2]), (30, up)]);
+        desk.play("A", &[(40, pedal), (300, stop), (900, [0xb0, 64, 0])]);
+    });
+    near(all, &[(60, 20), (60, 300)]);
+    // Another key that is let go right behind it rings on.
+    let all = stops(&|desk| {
+        desk.play("A", &[(10, pedal)]);
+        desk.play("B", &[(50, [0x90, 62, 1])]);
+        desk.play("A", &[(100, key), (100, stop)]);
+        desk.play("B", &[(100, [0x80, 62, 0])]);
+        desk.play("A", &[(800, [0xb0, 64, 0])]);
+    });
+    near(all, &[(62, 800), (60, 100)]);
     // Struck and stopped at once, it is only as long as it has to be.
     let all = stops(&|desk| {
         desk.play("A", &[(10, pedal), (100, key), (100, stop)]);
@@ -385,6 +412,19 @@ fn all_sound_off_stops_notes_that_the_pedal_holds() {
         desk.play("A", &[(300, stop)]);
         let rounds = desk.cut(&Listen::default(), &[pass(0, 0, 1000)]);
         assert!(rounds[0].played.iter().all(|s| s.frame < 300 * 48));
+    }
+    // Nor is what is played ahead of bar 1.
+    let mut desk = Desk::new();
+    desk.ears.begin();
+    desk.play("A", &[(100, pedal), (200, key), (300, up)]);
+    desk.play("B", &[(1100, [0x90, 62, 1]), (1200, [0x80, 62, 0])]);
+    desk.play("A", &[(1300, stop)]);
+    let take = desk.ears.finish().unwrap();
+    for (bar, want) in [(1000, 5), (250, 7), (0, 7)] {
+        let clock = |at| Some(frame(desk.zero, at));
+        let all = [pass(0, 0, 2000)];
+        let rounds = passes(&take, &Listen::default(), &all, bar * 48, clock).unwrap();
+        assert_eq!(rounds[0].played.len(), want, "{bar}");
     }
     // Nor is one that was held round a loop.
     let mut desk = Desk::new();
@@ -643,7 +683,7 @@ fn a_pass_begins_as_one_that_ran_up_to_there() {
         let take = desk.ears.finish().unwrap();
         let cut = |pass| {
             let clock = |t| Some(frame(desk.zero, t));
-            passes(&take, &Listen::default(), &[pass], clock)
+            passes(&take, &Listen::default(), &[pass], 0, clock)
                 .unwrap()
                 .remove(0)
         };
@@ -655,6 +695,61 @@ fn a_pass_begins_as_one_that_ran_up_to_there() {
             // Volumes sent ahead are left out on purpose.
             let ran = ran.filter(|s| s.bytes[..2] != [0xb0, 7]);
             assert_eq!(state(begins), state(ran), "seed {seed} at {ms}");
+        }
+    }
+}
+#[test]
+fn sound_off_stops_all_of_one_keyboard_and_no_key_of_another() {
+    let most = std::env::var("SEEDS").map_or(2_000, |n| n.parse().unwrap());
+    for seed in 1..=most {
+        let mut dice = Dice(u64::wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15));
+        let mut desk = Desk::new();
+        desk.ears.begin();
+        let mut held = [[false; 2]; 3];
+        // When, by whom, and what is held then.
+        let mut offs = vec![];
+        let mut at = 10;
+        for _ in 0..5 + dice.below(50) {
+            // Far enough apart for a tick of their own.
+            at += 5 + dice.below(5) as i64;
+            let (port, key) = (dice.below(3) as usize, dice.below(2) as usize);
+            let number = 60 + key as u8;
+            let bytes = match dice.below(10) {
+                0..=3 => {
+                    held[port][key] = true;
+                    [0x90, number, 1 + port as u8]
+                }
+                4..=6 => {
+                    held[port][key] = false;
+                    [0x80, number, 0]
+                }
+                7..=8 => [0xb0, 64, [0, 127][dice.below(2) as usize]],
+                _ => {
+                    held[port] = [false; 2];
+                    offs.push((at, port, held));
+                    [0xb0, 120, 0]
+                }
+            };
+            desk.play(["A", "B", "C"][port], &[(at, bytes)]);
+        }
+        let rounds = desk.cut(&Listen::default(), &[pass(0, 0, 2000)]);
+        let mut doc = session();
+        doc.record_midi(0, &rounds, Overdub::Replace).unwrap();
+        let score = Score::compile(&doc).unwrap();
+        for (at, port, held) in offs {
+            let behind = (at as u64 + 2) * 48;
+            let all = score.notes[0].iter();
+            let sound = all.filter(|n| n.start < behind && n.stop > behind);
+            let sound = sound.map(|n| (usize::from(n.key) - 60, usize::from(n.velocity) - 1));
+            let sound = sound.collect::<Vec<_>>();
+            let on = |key: usize| held.iter().any(|p| p[key]);
+            for &(key, by) in &sound {
+                assert!(by != port || on(key), "seed {seed} at {at}: {sound:?}");
+            }
+            for key in (0..2).filter(|&key| on(key)) {
+                let on = sound.iter().any(|x| x.0 == key);
+                assert!(on, "seed {seed} at {at}: {key} {sound:?}");
+            }
         }
     }
 }
