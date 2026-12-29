@@ -78,23 +78,33 @@ pub(super) fn rename(
     if wanted.is_empty() {
         return Ok(());
     }
-    let mut uses = BTreeMap::<&str, usize>::new();
-    for (n, strip) in mixer.strips.iter().enumerate() {
-        let name = wanted.get(&n).copied().unwrap_or(&strip.name);
-        *uses.entry(name).or_default() += 1;
-    }
-    // Two tracks cannot share a name. Neither gets it then.
-    wanted.retain(|_, to| {
-        let fits = !to.is_empty() && to.len() <= LONGEST && !to.contains(char::is_control);
-        fits && uses[to] == 1
-    });
-    for (&strip, &to) in &wanted {
-        let from = mixer.strips[strip].name.as_str();
-        let change = Change { strip, from, to };
-        let mut copy = Tables::take(tree)?;
-        // All tables take the name, or none of them.
-        if write(&mut copy, doc, &change).is_ok() {
-            copy.put(tree)?;
+    // A track that cannot give up its name keeps it from the one that wanted it,
+    // so this goes on until all that are left can be written.
+    while !wanted.is_empty() {
+        let all = wanted.len();
+        let mut uses = BTreeMap::<&str, usize>::new();
+        for (n, strip) in mixer.strips.iter().enumerate() {
+            let name = wanted.get(&n).copied().unwrap_or(&strip.name);
+            *uses.entry(name).or_default() += 1;
+        }
+        // Two tracks cannot share a name. Neither gets it then.
+        wanted.retain(|_, to| {
+            let fits = !to.is_empty() && to.len() <= LONGEST && !to.contains(char::is_control);
+            fits && uses[to] == 1
+        });
+        if wanted.len() < all {
+            continue;
+        }
+        let Some(mut copy) = Tables::take(tree) else {
+            return Ok(());
+        };
+        // All tables take a name, or none of them.
+        wanted.retain(|&strip, to| {
+            let from = mixer.strips[strip].name.as_str();
+            write(&mut copy, doc, &Change { strip, from, to }).is_ok()
+        });
+        if wanted.len() == all {
+            return copy.put(tree);
         }
     }
     Ok(())
@@ -104,9 +114,15 @@ pub(super) fn rename(
 struct Tables(BTreeMap<u16, Node>);
 const LISTS: [u16; 6] = [0x2519, 0x2107, 0x2624, 0x1015, 0x1054, 0x1058];
 impl Tables {
-    fn take(tree: &mut tree::Document) -> Result<Self> {
-        let tables = tree.tables.iter().filter(|t| LISTS.contains(&t.kind));
-        Ok(Self(tables.map(|t| (t.kind, t.clone())).collect()))
+    /// None if one of them is there twice, as only one could be written.
+    fn take(tree: &tree::Document) -> Option<Self> {
+        let mut out = BTreeMap::new();
+        for table in tree.tables.iter().filter(|t| LISTS.contains(&t.kind)) {
+            if out.insert(table.kind, table.clone()).is_some() {
+                return None;
+            }
+        }
+        Some(Self(out))
     }
     fn get(&mut self, kind: u16) -> Result<&mut Node> {
         let table = self.0.get_mut(&kind);
