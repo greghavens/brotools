@@ -111,7 +111,11 @@ impl Session {
         if meter != before || range.start == 0 || !falls {
             song.events.push(meter.sign(range.start));
         }
-        let after = after.filter(|a| *a != meter.data() && !all.contains_key(&range.end));
+        // The earlier sign may count in the range, with bytes of its own.
+        let signs = song.events.iter().filter(|e| e.meta == Some(METER));
+        let own = signs.filter(|e| e.tick < range.end).max_by_key(|e| e.tick);
+        let own = own.map_or_else(|| Meter::default().data(), |e| e.data.clone());
+        let after = after.filter(|a| *a != own && !all.contains_key(&range.end));
         if let Some(after) = after {
             song.events.push(song::sign(range.end, METER, after));
         }
