@@ -260,6 +260,7 @@ impl Studio {
         }
         if let Some((_, (t, c))) = found {
             let start = doc.tracks[t].clips[c].start;
+            self.picked();
             self.pick_clip(t, c);
             self.reveal = Some(t);
             self.action(Action::Seek(start));
@@ -291,7 +292,9 @@ impl Studio {
             true => marks.filter(|&m| m < from).max().unwrap_or(0),
             false => marks.filter(|&m| m > from).min().unwrap_or(from),
         };
-        self.mark(tools::Span::over(own, &(to..to)))
+        self.mark(tools::Span::over(own, &(to..to)))?;
+        self.picked();
+        Ok(())
     }
 }
 

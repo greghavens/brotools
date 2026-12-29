@@ -493,14 +493,11 @@ impl Studio {
         if !new.is_empty() {
             return self.adopt(before, next, pool, new, "Committed");
         }
-        // Nothing else is selected by that.
-        self.aside(|s| {
-            let (span, chosen) = (s.span.clone(), s.chosen());
-            s.adopt(before, next, pool, chosen, "Frozen")?;
-            s.span = span;
-            s.reveal = None;
-            Ok(())
-        })
+        let (span, chosen) = (self.span.clone(), self.chosen());
+        self.adopt(before, next, pool, chosen, "Frozen")?;
+        self.span = span;
+        self.reveal = None;
+        Ok(())
     }
 
     fn ask_commit(&mut self, tracks: BTreeSet<usize>, up_to: Option<usize>) {

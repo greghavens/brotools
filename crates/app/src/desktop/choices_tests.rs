@@ -39,6 +39,7 @@ fn window() -> Result<Window> {
 fn mark(w: &mut Window, tracks: (usize, usize), range: std::ops::Range<u64>) {
     let span = tools::Span::over(tracks.0..=tracks.1, &range);
     w.studio.mark(span).unwrap();
+    w.studio.picked();
     w.frame(vec![]);
 }
 fn act(w: &mut Window, action: Action) {

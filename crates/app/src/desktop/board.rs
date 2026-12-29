@@ -308,7 +308,6 @@ impl Studio {
         }
     }
     pub(super) fn choose(&mut self, tracks: BTreeSet<usize>) {
-        self.editors.edit.turn += 1;
         self.span = None;
         self.selection = None;
         self.paste_target = tracks.first().copied();
@@ -316,6 +315,7 @@ impl Studio {
     }
     /// A click on a track's name.
     pub(super) fn click_name(&mut self, i: usize, held: Modifiers) {
+        self.picked();
         let Some(doc) = &self.doc else { return };
         let mut chosen = self.chosen();
         if held.alt {
