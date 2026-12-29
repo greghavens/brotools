@@ -15,6 +15,7 @@ mod dialogs;
 mod edit_dialogs;
 mod edit_menus;
 mod edits;
+mod entry;
 mod faces;
 mod floats;
 mod focus;
@@ -2503,6 +2504,7 @@ impl Studio {
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
                         shape: self.editors.shape,
+                        entry: self.editors.entry,
                         mode: self.mode,
                         grid: chosen,
                         x: &x,
