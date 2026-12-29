@@ -221,9 +221,6 @@ impl Studio {
         {
             self.universe.tall = (at.y - area.top()).clamp(LEAST, MOST.min(room.max(LEAST)));
         }
-        if grip.double_clicked() {
-            self.universe.open = false;
-        }
         self.universe.mark = Some(Mark {
             p,
             slot,
