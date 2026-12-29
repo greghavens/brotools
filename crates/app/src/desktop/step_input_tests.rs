@@ -224,6 +224,13 @@ fn a_step_that_cannot_be_written_is_not_taken() -> Result<()> {
     assert_eq!(notes(&w, 2)[1], (240, 61, 100, 240));
     Ok(())
 }
+/// Plays to nowhere. No device is opened.
+fn silent(w: &mut Shown) {
+    w.studio.ears.ports = Some(hear::Ports {
+        output: Box::new(|_| Ok(Out::prepare("one".into(), 2, 0).0)),
+        input: Box::new(|_, _, _| Err("no input".into())),
+    });
+}
 fn draw(w: &mut Shown, track: usize, tick: u64, key: u8) {
     let new = NoteEdit {
         channel: 0,
@@ -263,10 +270,7 @@ fn undo_step_leaves_notes_of_others_alone() -> Result<()> {
 #[test]
 fn nothing_is_entered_during_playback() -> Result<()> {
     let mut w = window()?;
-    w.studio.ears.ports = Some(hear::Ports {
-        output: Box::new(|_| Ok(Out::prepare("one".into(), 2, 0).0)),
-        input: Box::new(|_, _, _| Err("no input".into())),
-    });
+    silent(&mut w);
     strike(&mut w, 60);
     w.studio.action(Action::Seek(0));
     play(&mut w, &[&[0x90, 64, 100]]);
@@ -370,5 +374,97 @@ fn closing_the_window_enters_nothing() -> Result<()> {
     w.frame(vec![button(true), button(false)]);
     assert!(!w.studio.editing.midi_ops.open, "missed the button");
     assert!(notes(&w, 2).is_empty() && w.studio.cursor == 0);
+    Ok(())
+}
+#[test]
+fn a_jump_through_the_history_ends_what_is_ours() -> Result<()> {
+    let mut w = window()?;
+    draw(&mut w, 2, 0, 60);
+    let on = w.studio.score.notes[2][0].on;
+    let gone = vec![(2, (Some(on), None))];
+    w.studio.edit_midi(|doc| midi_edit::write(doc, gone))?;
+    strike(&mut w, 60);
+    // Back to the one that was drawn, over a time without any.
+    w.studio.travel(1)?;
+    w.studio.action(Action::Seek(12_000));
+    w.frame(vec![]);
+    assert_eq!(notes(&w, 2).len(), 1);
+    undo_step(&mut w);
+    assert_eq!(notes(&w, 2).len(), 1);
+    Ok(())
+}
+#[test]
+fn notes_that_begin_alike_are_nobodys() -> Result<()> {
+    let mut w = window()?;
+    draw(&mut w, 2, 0, 60);
+    w.studio.editing.steps.note = 2;
+    strike(&mut w, 60);
+    assert_eq!(notes(&w, 2).len(), 2, "{}", w.studio.status);
+    assert!(w.studio.editing.steps.walk.as_ref().unwrap().own.is_empty());
+    // The same if the other one comes later.
+    let mut w = window()?;
+    w.studio.editing.steps.note = 16;
+    strike(&mut w, 60);
+    let own = |w: &Shown| w.studio.editing.steps.walk.as_ref().unwrap().own.len();
+    assert_eq!(own(&w), 1);
+    draw(&mut w, 2, 0, 60);
+    assert_eq!((notes(&w, 2).len(), own(&w)), (2, 0));
+    Ok(())
+}
+#[test]
+fn a_rest_past_the_end_ends_a_pause_and_is_not_played() -> Result<()> {
+    let mut w = window()?;
+    silent(&mut w);
+    let music = w.studio.end;
+    w.studio.run(Action::Play)?;
+    w.studio.run(Action::Play)?;
+    assert!(w.studio.paused && w.studio.playback.is_some());
+    w.studio.action(Action::Seek(music - 100));
+    let ctx = w.ctx.clone();
+    w.studio.poll_playback(&ctx);
+    w.studio.cursor = music - 100;
+    for _ in 0..2 {
+        w.studio.step_press(Press::Next)?;
+        w.studio.poll_playback(&ctx);
+        w.frame(vec![]);
+    }
+    assert!(w.studio.playback.is_none());
+    let at = w.studio.cursor;
+    assert!(at > music + 20_000, "{at}");
+    assert_eq!((w.studio.end, w.studio.music_end()), (at, music));
+    // Nothing is there to play, so it begins again, and a loop fits.
+    w.studio.cycle = Default::default();
+    w.studio.cycle.resize(w.studio.music_end());
+    w.studio.cycle.enabled = true;
+    w.studio.run(Action::Play)?;
+    assert!(w.studio.playback.is_some());
+    w.studio.end_playback("Stopped");
+    // An edit measures the session anew.
+    draw(&mut w, 2, 0, 60);
+    assert_eq!((w.studio.end, w.studio.music_end()), (music, music));
+    Ok(())
+}
+#[test]
+fn a_new_destination_counts_at_once() -> Result<()> {
+    for held in [false, true] {
+        let mut w = window()?;
+        strike(&mut w, 60);
+        if held {
+            play(&mut w, &[&[0x90, 64, 100]]);
+        }
+        w.studio.editing.steps.triggers[0] = Some(vec![0xb0, 20, 127]);
+        let bytes = [[0xb0, 20, 127], [0x80, 64, 0]];
+        let new = bytes.map(|b| Message::new("Keys", Instant::now(), &b).unwrap());
+        w.studio
+            .editing
+            .steps
+            .hear(new[usize::from(held)..][..1].to_vec());
+        // As the list does while the page is drawn.
+        w.studio.editing.steps.to = Some(w.studio.surfaces.ids[3]);
+        let ctx = w.ctx.clone();
+        w.studio.step_input(&ctx, None, false);
+        assert_eq!((notes(&w, 2).len(), notes(&w, 3).len()), (1, 0));
+        assert!(!w.studio.editing.steps.holds());
+    }
     Ok(())
 }
