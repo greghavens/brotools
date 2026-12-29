@@ -77,61 +77,67 @@ impl<'a> Bars<'a> {
     pub fn rate(&self) -> u32 {
         self.rate
     }
-    /// Where a place goes that moves by this many quarter notes, or nothing
-    /// ahead of the session. The first tempo also holds before the first bar.
-    pub fn along(&self, at: u64, quarters: f64, later: bool) -> Option<u64> {
-        let tempos = self.score.tempo_places();
-        let start = |i: usize| tempos.get(i).map(|t| t.0);
-        let long = |i: usize| f64::from(tempos[i].1) * f64::from(self.rate) / 1e6;
-        let (mut place, mut rest) = (at as f64, quarters);
-        loop {
-            let own = tempos.partition_point(|t| match later {
-                true => t.0 <= place,
-                false => t.0 < place,
-            });
-            let own = own.max(1) - 1;
-            // Where that tempo ends on the way.
-            let edge = match later {
-                true => start(own + 1),
-                false => start(own).filter(|_| own > 0),
-            };
-            let need = rest * long(own);
-            match edge.filter(|e| (e - place).abs() < need) {
-                Some(edge) => {
-                    rest -= (edge - place).abs() / long(own);
-                    place = edge;
-                }
-                None => {
-                    let to = if later { place + need } else { place - need }.round();
-                    return (0. ..9e15).contains(&to).then_some(to as u64);
-                }
-            }
-        }
+    pub fn ppq(&self) -> u64 {
+        self.ppq
     }
-    /// Quarter notes from here to the same place this many bars on or back,
+    /// Where a place goes that moves by this many ticks, given as a fraction,
+    /// or nothing ahead of the session. The first tempo also holds before the
+    /// first bar. All of it is exact until the last rounding.
+    pub fn along(&self, at: u64, (many, parts): (u64, u32), later: bool) -> Option<u64> {
+        let tempos = self.score.tempo_events();
+        let own =
+            |to: &dyn Fn(&(u64, u128, u32)) -> bool| tempos[tempos.partition_point(to).max(1) - 1];
+        let (rate, parts) = (i128::from(self.rate), i128::from(parts));
+        // A frame in the units of the clock, and the place since the first tick.
+        let frame = i128::from(self.ppq) * 1_000_000;
+        let first = i128::from(self.score.start()) * frame;
+        let now = i128::from(at) * frame - first;
+        let past = |base: u128| Some(i128::try_from(base).ok()? * rate);
+        let (tick, base, tempo) = own(&|t| past(t.1).is_some_and(|p| p <= now));
+        // In these parts of a tick the place and the distance are whole.
+        let pace = i128::from(tempo) * rate;
+        let whole = parts * pace;
+        let by = i128::from(many).checked_mul(pace)?;
+        let since = (now - past(base)?).checked_mul(parts)?;
+        let place = i128::from(tick).checked_mul(whole)?.checked_add(since)?;
+        let to = if later {
+            place.checked_add(by)?
+        } else {
+            place - by
+        };
+        let (tick, base, tempo) = own(&|t| i128::from(t.0) * whole <= to);
+        let since = (to - i128::from(tick) * whole).checked_mul(i128::from(tempo) * rate)?;
+        let to = (first + past(base)?)
+            .checked_mul(whole)?
+            .checked_add(since)?;
+        let unit = whole * frame;
+        let to = to.checked_mul(2)?.checked_add(unit)?.div_euclid(2 * unit);
+        u64::try_from(to).ok()
+    }
+    /// Parts of a tick from here to the same place this many bars on or back,
     /// or to the end of a shorter bar. Before the first there are more like it,
     /// numbered down from zero.
-    pub fn bars_away(&self, at: u64, by: u32, later: bool) -> f64 {
-        let part = FINE as f64 * self.ppq as f64;
-        let first = self.meters[0].length(self.ppq) as f64 / part;
+    pub fn bars_away(&self, at: u64, by: u32, later: bool) -> (u64, u32) {
+        let first = self.meters[0].length(self.ppq) as i128;
         let edge = |bar: i64| match u64::try_from(bar) {
-            Ok(bar @ 1..) => self.edge(bar) as f64 / part,
-            _ => (bar - 1) as f64 * first,
+            Ok(bar @ 1..) => self.edge(bar) as i128,
+            _ => i128::from(bar - 1) * first,
         };
         let ahead = self.score.start().saturating_sub(at);
         let (bar, place) = if ahead > 0 {
-            let quarter = f64::from(self.score.tempo_places()[0].1) * f64::from(self.rate) / 1e6;
-            let place = -(ahead as f64) / quarter;
-            ((place / first).floor() as i64 + 1, place)
+            // To the nearest tick, as behind the first bar.
+            let tick = u128::from(self.score.tempo_events()[0].2) * u128::from(self.rate);
+            let past = u128::from(ahead) * u128::from(self.ppq) * 1_000_000;
+            let place = -(fine(narrow((past + tick / 2) / tick)) as i128);
+            (place.div_euclid(first) as i64 + 1, place)
         } else {
             let tick = self.tick(at);
-            let bar = i64::try_from(self.bar(tick)).unwrap_or(i64::MAX / 2);
-            (bar, fine(tick) as f64 / part)
+            (self.bar(tick) as i64, fine(tick) as i128)
         };
         let by = i64::from(by);
         let to = if later { bar + by } else { bar - by };
         let there = (edge(to) + place - edge(bar)).min(edge(to + 1));
-        (there - place).abs()
+        (narrow((there - place).unsigned_abs()), FINE as u32)
     }
     pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
