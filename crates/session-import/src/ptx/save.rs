@@ -113,10 +113,11 @@ fn rest(lane: &mut Node, value: i32) -> Result<()> {
     }
     Ok(())
 }
-/// Every control has its value twice, this far apart. The second volume leaves out
-/// the offset of VCA masters, and so does a lane at rest. All 145 main outputs and
-/// 157 sends of five real sessions are like this. That the difference comes from
-/// VCA masters is inferred.
+/// Every control has its value twice, this far apart. In 145 main outputs and 157 sends
+/// of five real sessions only volumes differ, on 31 outputs of one session. On 30 of
+/// them the first is lower by just what the one VCA master is set to, and they are the
+/// members of its group. The last one is lower by 3 dB, and why is unknown. A lane at
+/// rest has the second value.
 const AGAIN: usize = 86;
 fn set(values: &mut Node, at: usize, [first, own]: [i32; 2]) -> Result<()> {
     let head = values.head(2 * AGAIN)?;
@@ -125,22 +126,30 @@ fn set(values: &mut Node, at: usize, [first, own]: [i32; 2]) -> Result<()> {
     }
     Ok(())
 }
-/// What VCA masters add to the volume of a strip. None if its values do not fit
-/// together. An earlier version left the second one as it was, and then the first
-/// one is that of the lane.
-fn offset(feed: &Feed) -> Option<i32> {
+/// What the first volume of a strip has on top of the second one, like the share of a
+/// VCA master. None if its values do not tell. An earlier version left the second one
+/// as it was, and then the first one is that of the lane. Silence hides what is on
+/// top of it, which matters below a master.
+fn offset(feed: &Feed, master: bool) -> Option<i32> {
     let own = feed.own?;
+    if master && [own, feed.volume] == [SILENT; 2] {
+        return None;
+    }
     match feed.volumes.points.first().map(|p| p.1) {
+        None => (own == feed.volume).then_some(0),
         Some(at) if at == feed.volume => Some(0),
         Some(at) if at != own && !feed.volumes.moves() => None,
-        _ => Some(feed.volume - own),
+        _ => feed.volume.checked_sub(own),
     }
 }
-/// A level with this much on top. None beyond the range of the faders.
-fn raised(level: i32, by: i32) -> Option<i32> {
+/// A level with this much on top. None beyond the range of the faders, and for silence,
+/// which would lose what is on top.
+fn raised(level: i32, by: i64) -> Option<i32> {
     match level {
-        SILENT => Some(SILENT),
-        _ => Some(level + by).filter(|l| (SILENT + 1..=LOUDEST).contains(l)),
+        SILENT => (by == 0).then_some(SILENT),
+        _ => i32::try_from(i64::from(level) + by)
+            .ok()
+            .filter(|l| (SILENT + 1..=LOUDEST).contains(l)),
     }
 }
 
@@ -149,7 +158,7 @@ fn raised(level: i32, by: i32) -> Option<i32> {
 /// A strip that rested was shown with it, so new moves have no place there.
 type Shared = (Vec<(Position, i32)>, [i32; 2]);
 fn shared(mut points: Vec<(Position, i32)>, more: Option<i32>, moved: bool) -> Option<Shared> {
-    let (more, first) = (more?, points.first()?.1);
+    let (more, first) = (i64::from(more?), points.first()?.1);
     if points.iter().all(|p| p.1 == first) {
         let own = raised(first, -more)?;
         points.iter_mut().for_each(|p| p.1 = own);
@@ -180,7 +189,7 @@ impl Main {
         now: &Track,
         strip: &Strip,
         feed: &Feed,
-        pans: bool,
+        (pans, master): (bool, bool),
         clock: &Clock,
     ) -> (Self, Vec<&'static str>) {
         let mut refused = Vec::new();
@@ -196,7 +205,7 @@ impl Main {
             |right| side(now.pan, right).filter(|p| resting && Some(*p) != side(before.pan, right));
         let mut drawn = [None, None, None];
         let mut start = [0; 2];
-        let more = offset(feed);
+        let more = offset(feed, master);
         // Our curve holds volume and mutes together. While the mutes move, the
         // level behind them is not known.
         let still = !feed.mutes.moves();
@@ -212,8 +221,14 @@ impl Main {
                 _ => refused.push("volume automation"),
             }
         }
+        let volume = tenths(now.gain)
+            .filter(|_| still && !line && before.gain != now.gain)
+            .and_then(|v| Some([v, raised(v, -i64::from(more?))?]));
+        if moved_volume && !line && still && volume.is_none() {
+            refused.push("fader");
+        }
         let changed = (before.pan, &before.pan_points) != (now.pan, &now.pan_points);
-        if changed && !resting && (pans || !now.pan_points.is_empty()) {
+        if changed && !resting {
             let left = lanes::pan(&feed.lefts, clock, before, now, false);
             let right = match feed.right {
                 Some(_) => lanes::pan(&feed.rights, clock, before, now, true),
@@ -222,13 +237,12 @@ impl Main {
             // Both sides are written, or neither.
             match (left, right) {
                 (Ok(left), Ok(right)) if pans && twice => (drawn[1], drawn[2]) = (left, right),
-                _ => refused.push("pan automation"),
+                _ if moves || !now.pan_points.is_empty() => refused.push("pan automation"),
+                _ => refused.push("pan"),
             }
         }
         let main = Self {
-            volume: tenths(now.gain)
-                .filter(|_| still && !line && before.gain != now.gain)
-                .and_then(|v| Some([v, raised(v, -more?)?])),
+            volume,
             // An inactive strip is silent whatever its mute says.
             mute: (twice && strip.active && !feed.mutes.moves() && before.mute != now.mute)
                 .then_some(now.mute),
@@ -316,7 +330,10 @@ pub(super) fn rewrite(
     let tracks = Tracks::of(now);
     let mut reached = BTreeSet::new();
     if let Ok(Some(mixer)) = &doc.mixer {
-        (refused, reached) = faders(&mut tree, mixer, homes, clock, before, &tracks)?;
+        (refused, reached) = {
+            let below = order::below_master(raw, doc);
+            faders(&mut tree, mixer, below, homes, clock, before, &tracks)
+        }?;
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
@@ -413,6 +430,7 @@ fn fit(units: Vec<Unit>, attempt: impl Fn(&[Unit]) -> Result<Round>) -> Result<R
 fn faders(
     tree: &mut Document,
     mixer: &Mixer,
+    below: impl Fn(usize) -> bool,
     homes: &Homes,
     clock: &Clock,
     before: &Session,
@@ -429,7 +447,8 @@ fn faders(
         let strip = mixer.strips.get(home.strip).ok_or("unknown strip")?;
         if let Some(feed) = strip.main.as_ref().filter(|_| a != b) {
             reached.insert(home.origin);
-            let (edit, not) = Main::between(a, b, strip, feed, home.pans, clock);
+            let (edit, not) =
+                Main::between(a, b, strip, feed, (home.pans, below(home.strip)), clock);
             refused.extend(not.into_iter().map(|what| Lost::of(b, what)));
             edits.insert(home.strip, (edit, &strip.name));
         }
