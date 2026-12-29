@@ -40,13 +40,17 @@ impl Called {
         (names.collect(), true)
     }
     /// The name under which a port was opened. Who had it takes the other.
+    /// Does nothing for a port that has gone, whose name can be in use.
     pub fn rename(&mut self, port: &Port, name: &str) {
-        let before = self.names.insert(port.clone(), name.into());
+        let Some(before) = self.names.get_mut(port) else {
+            return;
+        };
+        let before = std::mem::replace(before, name.into());
         let other = self
             .names
             .iter_mut()
             .find(|(p, n)| *p != port && *n == name);
-        if let (Some((_, other)), Some(before)) = (other, before) {
+        if let Some((_, other)) = other {
             *other = before;
         }
     }
@@ -59,12 +63,15 @@ impl Called {
 pub(crate) struct Inputs {
     pub called: Called,
     played: Identity,
+    /// The newest list.
+    latest: Vec<Port>,
 }
 impl Inputs {
     pub fn look(&mut self, asked: u64, listed: &Listed) -> (Vec<String>, bool) {
         let (names, fresh) = self.called.names(asked, listed);
         if fresh {
             self.played.observe(listed);
+            self.latest = listed.to_vec();
         }
         (names, fresh)
     }
@@ -79,12 +86,24 @@ impl Inputs {
         if !fresh {
             return Ok(None);
         }
+        // It can have been switched off since the list was asked for.
+        if !self.played.expected.iter().any(|n| n == name) {
+            return Err(format!("{name} is switched off"));
+        }
         let at = self.played.locate(name, listed, &names)?;
         self.called.rename(&listed[at], name);
         Ok(Some(at))
     }
     pub fn play(&mut self, names: &[String], seen: &[Found], reused: bool) {
-        self.played.expect(names, seen, reused);
+        let new = self.played.expect(names, seen, reused);
+        // What came since the choice was shown was not chosen either. It is a
+        // twin even if the chosen one has gone meanwhile.
+        let mut all: Vec<Port> = seen.iter().map(|s| s.port.clone()).collect();
+        let more = self.latest.iter().filter(|p| !all.contains(p));
+        let more: Vec<_> = more.cloned().collect();
+        all.extend(more);
+        self.played.mark(&all, |base| new.iter().any(|n| n == base));
+        self.played.observe(&self.latest);
     }
 }
 
@@ -125,8 +144,9 @@ impl Identity {
         }
     }
     /// Other names from now on. Those that stay keep their ports, and new ones
-    /// mean the ports they were `seen` with.
-    pub fn expect(&mut self, names: &[String], seen: &[Found], reused: bool) {
+    /// mean the ports they were `seen` with. Gives the models of the new ones.
+    pub fn expect(&mut self, names: &[String], seen: &[Found], reused: bool) -> Vec<String> {
+        let mut new = vec![];
         self.reused = reused;
         self.bound.retain(|name, _| names.contains(name));
         for name in names.iter().filter(|n| !self.expected.contains(n)) {
@@ -142,11 +162,14 @@ impl Identity {
                 }
                 self.spare.retain(|s| s != port);
                 self.bound.insert(name.clone(), port.clone());
+                new.push(port.0.clone());
             }
         }
         self.expected = names.to_vec();
         // The others beside them were not chosen.
-        self.mark(&seen.iter().map(|s| s.port.clone()).collect::<Vec<_>>());
+        let seen: Vec<_> = seen.iter().map(|s| s.port.clone()).collect();
+        self.mark(&seen, |_| true);
+        new
     }
     fn owner(&self, id: &str) -> Option<&str> {
         let owner = self.bound.iter().find(|(_, bound)| bound.1 == id);
@@ -164,10 +187,11 @@ impl Identity {
     /// its port, the others of that name are spare.
     pub fn observe(&mut self, listed: &Listed) {
         self.forget(listed);
-        self.mark(listed);
+        self.mark(listed, |_| true);
     }
-    fn mark(&mut self, listed: &Listed) {
-        for (base, id) in listed {
+    /// Notes the spare units among those whose model is `of` interest.
+    fn mark(&mut self, listed: &Listed, of: impl Fn(&str) -> bool) {
+        for (base, id) in listed.iter().filter(|(base, _)| of(base)) {
             let here = |port: &Port| listed.iter().any(|(_, l)| *l == port.1);
             let twin = |n: &&String| split(n, listed).0 == base;
             let mut twins = self.expected.iter().filter(twin).peekable();
@@ -444,6 +468,50 @@ mod tests {
         // Listed by a window between two checks of the keyboard.
         i.look(3, &listed(&[("Desk", "1"), ("Desk", "2")]));
         assert!(i.open("Desk", 4, &listed(&[("Desk", "2")])).is_err());
+    }
+    #[test]
+    fn a_twin_that_came_before_ok_is_a_spare() {
+        let shown = seen(&[("Desk", "Desk", "1")]);
+        let both = listed(&[("Desk", "1"), ("Desk", "2")]);
+        let twin = listed(&[("Desk", "2")]);
+        // Also if the chosen one has gone before OK.
+        for gone in [false, true] {
+            let mut i = Inputs::default();
+            i.look(1, &listed(&[("Desk", "1")]));
+            i.look(2, &both);
+            if gone {
+                i.look(3, &twin);
+            }
+            i.play(&["Desk".into()], &shown, true);
+            assert!(i.open("Desk", 4, &twin).is_err());
+            // Beside its twin it is known again.
+            assert_eq!(i.open("Desk", 5, &both), Ok(Some(0)));
+        }
+    }
+    #[test]
+    fn an_open_that_ends_after_switching_off_leaves_nothing() {
+        let mut i = Inputs::default();
+        let both = seen(&[("Desk", "Desk", "1"), ("Desk #2", "Desk", "2")]);
+        i.look(1, &listed(&[("Desk", "1"), ("Desk", "2")]));
+        i.play(&["Desk".into()], &both, true);
+        let alone = listed(&[("Desk", "1")]);
+        i.look(2, &alone);
+        i.play(&[], &[], true);
+        let said = i.open("Desk", 3, &alone).unwrap_err();
+        assert_eq!(said, "Desk is switched off");
+        i.play(&["Desk".into()], &both[..1], true);
+        assert_eq!(i.open("Desk", 4, &alone), Ok(Some(0)));
+        i.look(5, &[]);
+        assert_eq!(i.open("Desk", 6, &listed(&[("Desk", "9")])), Ok(Some(0)));
+    }
+    #[test]
+    fn a_port_that_has_gone_takes_no_name() {
+        let mut c = Called::default();
+        let both = listed(&[("Desk", "1"), ("Desk", "2")]);
+        c.names(1, &both[..1]);
+        assert_eq!(c.names(2, &both[1..]).0, ["Desk"]);
+        c.rename(&both[0], "Desk");
+        assert_eq!(c.names(3, &both).0, ["Desk #2", "Desk"]);
     }
     #[test]
     fn a_choice_of_one_alone_forgets_its_former_twin() {
