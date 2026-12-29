@@ -13,6 +13,8 @@ struct Desk {
     ear: Ear,
     stage: Stage,
     intake: Intake,
+    /// All inputs hold this in place of the signal.
+    constant: Option<f32>,
     /// Of the tracks that hear the inputs.
     mixer: Mixer,
     tracks: Vec<Track>,
@@ -27,7 +29,7 @@ impl Desk {
     fn new(channels: usize, first: usize, block: usize, list: &[(Inputs, Track)]) -> Result<Self> {
         let mut rig = Rig::new(channels, 48000, block);
         rig.first = first;
-        let (mut out, stage) = Out::prepare("one".into(), channels, first, 48000);
+        let (mut out, stage) = Out::prepare("one".into(), channels, first);
         let inputs = list.iter().map(|l| l.0).collect::<Vec<_>>();
         let (ear, intake) = Ear::prepare("one".into(), &inputs, channels, 48000, &mut out)?;
         let dir = tempfile::tempdir()?;
@@ -56,6 +58,7 @@ impl Desk {
             ear,
             stage,
             intake,
+            constant: None,
             mixer,
             tracks,
             dir,
@@ -65,11 +68,24 @@ impl Desk {
         change(&mut self.tracks[i]);
         assert!(self.mixer.set(i, &self.tracks[i]));
     }
+    /// Hears input 1 through track 0 of this.
+    fn tune(&mut self, doc: &Session) -> Result<()> {
+        let heard = [0].into_iter().collect();
+        let bare = doc.stripped(&heard).0;
+        let strips = bare.strips(self.dir.path(), &mut MediaPool::default(), &heard, CHUNK)?;
+        let gates = [AtomicBool::new(true)].into_iter().collect();
+        let routes = vec![(0, [1; 2])];
+        self.out.tune(strips, routes, gates, self.ear.way)
+    }
     fn step(&mut self) -> Vec<f32> {
+        let constant = self.constant;
         let (stage, intake) = (&mut self.stage, &mut self.intake);
         self.rig.turn(
             |out, time, now| stage.render(out, time, now),
-            |data, now, late| intake.push(data, now, late),
+            |data, now, late| match constant {
+                Some(x) => intake.push(&vec![x; data.len()], now, late),
+                None => intake.push(data, now, late),
+            },
         )
     }
     fn steps(&mut self, blocks: usize) -> Vec<f32> {
@@ -406,5 +422,88 @@ fn nothing_plays_for_a_take_that_hears_nothing() -> Result<()> {
         desk.steps(3);
         assert!(desk.stage.now.is_none());
     }
+    Ok(())
+}
+/// An input on a bus with one insert-free fader, heard on blocks of 64.
+fn bused() -> Result<(Desk, Session)> {
+    let (inputs, mut track) = listen(Inputs::Mono(1), 1.);
+    let mut desk = Desk::new(2, 0, 64, &[(inputs, track.clone())])?;
+    track.routing.output = Some("Group".into());
+    let bus = Track::auxiliary("Group".into());
+    let doc = Session {
+        sample_rate: 48000,
+        version: 1,
+        tracks: vec![track, bus],
+        locations: vec![],
+        minimum_frames: Some(4800),
+    };
+    desk.tune(&doc)?;
+    Ok((desk, doc))
+}
+#[test]
+fn a_live_bus_keeps_its_level_through_any_change_of_players() -> Result<()> {
+    let (mut desk, mut doc) = bused()?;
+    let project = desk.dir.path().join("Bused.brotools");
+    doc.tracks[0].mute = true;
+    // What is written is heard at once, so nothing is left to drain.
+    desk.rig.late[1] = 0;
+    let mut pool = MediaPool::default();
+    let mut player = || doc.metered(&project, &mut pool);
+    desk.constant = Some(0.5);
+    desk.steps(20);
+    let level = |desk: &mut Desk, blocks: usize, what: &str| {
+        for x in desk.steps(blocks) {
+            assert!((x - 0.5).abs() < 1e-4, "{what}: {x}");
+        }
+    };
+    level(&mut desk, 4, "alone");
+    // One after another, each before the last one has settled.
+    let mut all = Vec::new();
+    for blocks in [1, 1, 2, 3, 20] {
+        all.push(desk.out.play(player()?, None)?);
+        level(&mut desk, blocks, "replaced");
+    }
+    level(&mut desk, 10, "replaced");
+    let last = all.pop().unwrap();
+    for (command, blocks) in [
+        (PAUSE, 1),
+        (PLAY, 1),
+        (PAUSE, 2),
+        (PLAY, 20),
+        (100, 2),
+        (900, 20),
+    ] {
+        last.ctrl.command.store(command, SeqCst);
+        level(&mut desk, blocks, "moved");
+    }
+    // To its end, which comes in the middle of a block, and gone after it.
+    while !last.ctrl.done.load(Relaxed) {
+        assert!(desk.rig.now < 1_000_000);
+        level(&mut desk, 1, "ended");
+    }
+    // It gave the input back before it let go.
+    assert_eq!(desk.stage.now.as_ref().map(|p| p.share[0]), Some(0.));
+    drop(last);
+    level(&mut desk, 20, "alone again");
+    Ok(())
+}
+#[test]
+fn new_strips_wait_for_the_first_ones_to_come_in() -> Result<()> {
+    let (mut desk, doc) = bused()?;
+    desk.constant = Some(0.5);
+    // The input flows before anything hears it.
+    while desk.stage.voices.next().is_some() {}
+    assert!(desk.steps(20).iter().all(|x| *x == 0.));
+    // The first ones come in with the next ones already waiting.
+    desk.tune(&doc)?;
+    desk.tune(&doc)?;
+    let mut out = Vec::new();
+    out.extend(desk.steps(20));
+    // No step from one frame to the next beyond that of the fade itself.
+    let start = out.iter().position(|x| *x != 0.).unwrap();
+    let frames = out[start..].as_chunks::<2>().0;
+    let steps = frames.windows(2).map(|w| (w[1][0] - w[0][0]).abs());
+    assert!(steps.fold(0., f32::max) < 0.5 / 200.);
+    assert!((frames.last().unwrap()[0] - 0.5).abs() < 1e-4);
     Ok(())
 }
