@@ -1486,3 +1486,62 @@ fn many_punches_draw_only_their_own_columns() -> Result<()> {
     desk.land();
     Ok(())
 }
+#[test]
+fn inputs_heard_before_a_pass_fall_silent_with_its_start() -> Result<()> {
+    for more in [&[3][..], &[1, 3], &[1, 3, 1]] {
+        let mut desk = Desk::new()?;
+        let doc = desk.studio.doc.as_mut().unwrap();
+        doc.tracks[2].mute = false;
+        doc.tracks[0].clips.clear();
+        desk.arm(&[2]);
+        desk.poll();
+        desk.step(40);
+        // The strips for another track may still wait for their turn.
+        for &track in more {
+            desk.poll();
+            desk.arm(&[track]);
+        }
+        desk.studio.tape.mode = Mode::Quick;
+        desk.studio.run(Action::Play)?;
+        let ends = desk.ends.clone();
+        let mut ends = ends.borrow_mut();
+        let (Some(stage), Some(intake)) = &mut *ends else {
+            panic!()
+        };
+        let mut heard = vec![];
+        for _ in 0..10 {
+            let out = desk.rig.turn(
+                |out, time, now| stage.render(out, time, now),
+                |data, now, late| intake.push(data, now, late),
+            );
+            heard.extend(out.as_chunks::<4>().0.iter().map(|f| f[0]));
+        }
+        // The fade takes 5 ms.
+        let last = heard.iter().rposition(|x| *x != 0.);
+        assert!(last.is_none_or(|n| n <= 240), "{more:?} {last:?}");
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_from_a_surface_comes_before_a_later_record() -> Result<()> {
+    use brotools_surface::{Button, Event};
+    let press = |button| (0, Event::Button { button, down: true });
+    for end in [Button::Stop, Button::Play] {
+        for first in [false, true] {
+            let mut desk = Desk::new()?;
+            desk.arm(&[1]);
+            quick(&mut desk)?;
+            desk.step(20);
+            let mut batch = vec![press(end), press(Button::Record)];
+            if first {
+                batch.reverse();
+            }
+            assert!(desk.studio.heed_all(batch, true));
+            let live = desk.studio.tape.live.as_ref().unwrap();
+            assert!(live.stopping.is_some());
+            assert_eq!(live.unused(), !first);
+            desk.land();
+        }
+    }
+    Ok(())
+}
