@@ -134,6 +134,22 @@ impl Rate {
         Some(whole - skipped * (minutes - minutes / 10))
     }
 
+    /// The second that a frame is numbered in, counted from the first midnight.
+    pub fn second(self, frame: u64) -> u64 {
+        let [h, m, s, _] = self.label(frame).map(u64::from);
+        frame / self.day() * 86_400 + h * 3600 + m * 60 + s
+    }
+
+    /// The first frame that is numbered in a second.
+    pub fn second_starts(self, second: u64) -> Option<u64> {
+        let label = |f| [second / 3600 % 24, second / 60 % 60, second % 60, f].map(|v| v as u32);
+        let count = u64::from(self.count);
+        let frame = (0..count).find_map(|f| self.frame(label(f)))?;
+        (second / 86_400)
+            .checked_mul(self.day())?
+            .checked_add(frame)
+    }
+
     /// Drop frame rates are written with a semicolon ahead of the frames.
     pub fn show(self, frame: u64) -> String {
         let [h, m, s, f] = self.label(frame);
@@ -196,18 +212,72 @@ impl Timecode {
         Ok(())
     }
 
+    /// Where the timeline starts, in samples from midnight. Everything counts
+    /// from midnight, so that rounding never depends on the start.
+    pub fn origin(&self, hz: u32) -> u64 {
+        self.rate.sample_of(self.start, hz)
+    }
+
+    /// The frame at a place of the timeline, counted from midnight.
+    pub fn at(&self, sample: u64, hz: u32) -> u64 {
+        self.rate
+            .frame_at(self.origin(hz).saturating_add(sample), hz)
+    }
+
+    /// Where such a frame begins, unless that is ahead of the timeline.
+    pub fn spot(&self, frame: u64, hz: u32) -> Option<u64> {
+        self.rate.sample_of(frame, hz).checked_sub(self.origin(hz))
+    }
+
+    /// This many frames on or back, at the same place inside the frame.
+    pub fn step(&self, sample: u64, by: i64, hz: u32) -> Option<u64> {
+        let from = self.at(sample, hz);
+        let to = from.checked_add_signed(by)?;
+        let place = self.origin(hz).checked_add(sample)?;
+        let inside = place - self.rate.sample_of(from, hz);
+        // Frames can differ by a sample.
+        let last = self.rate.sample_of(to.checked_add(1)?, hz) - 1;
+        let place = self.rate.sample_of(to, hz).checked_add(inside)?.min(last);
+        place.checked_sub(self.origin(hz))
+    }
+
+    /// The time of day at a place of the timeline, as recordings keep it.
+    /// Beyond the first day it would point to an earlier place, so there is none.
+    pub fn stamp(&self, sample: u64, hz: u32) -> Option<u64> {
+        let day = crate::day(hz);
+        let sample = Some(sample).filter(|s| *s < day)?;
+        Some((self.origin(hz) + sample) % day)
+    }
+
+    /// Where a time of day falls on the timeline.
+    pub fn place(&self, stamp: u64, hz: u32) -> Result<u64> {
+        let origin = self.origin(hz);
+        let day = crate::day(hz);
+        let after = stamp.checked_sub(origin).or_else(|| {
+            // Past midnight, unless it is nearer to the time before the start.
+            let next = (stamp + day).checked_sub(origin)?;
+            (next < day / 2).then_some(next)
+        });
+        after.ok_or_else(|| {
+            let start = self.rate.show(self.start);
+            format!("recorded before the session starts at {start}").into()
+        })
+    }
+
     pub fn show(&self, sample: u64, hz: u32) -> String {
-        let at = self.rate.frame_at(sample, hz);
-        self.rate.show(self.start.saturating_add(at))
+        self.rate.show(self.at(sample, hz))
     }
 
     /// Where a timecode falls on the timeline. One ahead of the start is
     /// after midnight, if the session starts late in the day.
     pub fn sample(&self, text: &str, hz: u32) -> Option<u64> {
-        let day = self.rate.day();
         let frame = self.rate.read(text)?;
-        let from = (frame + day).checked_sub(self.start)? % day;
-        Some(self.rate.sample_of(from, hz))
+        let next = if frame < self.start {
+            self.rate.day()
+        } else {
+            0
+        };
+        self.spot(frame + next, hz)
     }
 
     /// The same start time at another rate, as near as its numbers allow.
@@ -233,9 +303,9 @@ impl Session {
             if to.rate != self.timecode.rate {
                 return Err("change the rate and the start one after the other".into());
             }
-            let added = self.timecode.start.checked_sub(to.start);
-            let added = added.ok_or("a later start leaves no room for the clips")?;
-            by = to.rate.sample_of(added, self.sample_rate);
+            let hz = self.sample_rate;
+            let added = self.timecode.origin(hz).checked_sub(to.origin(hz));
+            by = added.ok_or("a later start leaves no room for the clips")?;
             self.delay_all(by)?;
         }
         self.timecode = to;
@@ -439,21 +509,125 @@ mod tests {
     }
 
     #[test]
+    fn everything_keeps_its_timecode_however_often_the_start_moves() {
+        let hz = 48_000;
+        for (rate, name) in Rate::ALL {
+            let mut old =
+                serde_json::from_str::<Session>(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#)
+                    .unwrap();
+            let start = rate.day() / 2 + 1;
+            old.timecode = Timecode { rate, start };
+            // On, just ahead of and just behind the edge of a frame.
+            let edge = old.timecode.spot(start + 1, hz).unwrap();
+            let spots = [edge - 1, edge, edge + 1];
+            for spot in spots {
+                let mut doc = old.clone();
+                doc.minimum_frames = Some(spot);
+                let shown = doc.timecode.show(spot, hz);
+                for n in [1, 2, 5, 1000, start - 9, start] {
+                    let start = start - n;
+                    doc.set_timecode(Timecode { rate, start }, true).unwrap();
+                    let now = doc.minimum_frames.unwrap();
+                    assert_eq!(doc.timecode.show(now, hz), shown, "{name} {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn steps_go_from_frame_to_frame() {
+        for (rate, name) in Rate::ALL {
+            for start in [0, 7] {
+                let code = Timecode { rate, start };
+                for from in [0, 3204, 4805, 4806, 100_001] {
+                    for by in [1, 2, 30, 1801] {
+                        let to = code.step(from, by, 48_000).unwrap();
+                        let (a, b) = (code.at(from, 48_000), code.at(to, 48_000));
+                        assert_eq!(b - a, by as u64, "{name} {from} {by}");
+                        let back = code.step(to, -by, 48_000).unwrap();
+                        assert!(back.abs_diff(from) <= 1, "{name} {from} {back}");
+                    }
+                    assert_eq!(code.step(from, -9_999_999, 48_000), None);
+                }
+            }
+        }
+        let code = Timecode {
+            rate: named("29.97"),
+            start: 0,
+        };
+        assert_eq!(code.step(3204, 1, 48_000), Some(4805));
+    }
+
+    #[test]
+    fn recordings_keep_the_time_of_day() {
+        let rate = named("30");
+        let hour = |h: u64| Timecode {
+            rate,
+            start: h * 108_000,
+        };
+        assert_eq!(hour(1).place(172_800_000, 48_000).unwrap(), 0);
+        assert!(hour(1).place(172_799_999, 48_000).is_err());
+        for (code, at) in [(hour(0), 5), (hour(1), 5), (hour(23), 2 * 172_800_000)] {
+            let stamp = code.stamp(at, 48_000).unwrap();
+            assert!(stamp < crate::day(48_000));
+            assert_eq!(code.place(stamp, 48_000).unwrap(), at);
+        }
+        assert_eq!(hour(23).stamp(172_800_000, 48_000), Some(0));
+        // A day of these frames is longer than a day of the clock.
+        let rate = named("29.97");
+        let late = Timecode {
+            rate,
+            start: rate.day() - 1,
+        };
+        assert!(late.origin(48_000) > crate::day(48_000));
+        for at in [0, 5, crate::day(48_000) - 1] {
+            assert!(late.stamp(at, 48_000).unwrap() < crate::day(48_000));
+        }
+        assert_eq!(
+            late.place(late.stamp(5, 48_000).unwrap(), 48_000).unwrap(),
+            5
+        );
+        for at in [crate::day(48_000), u64::MAX] {
+            assert_eq!(hour(0).stamp(at, 48_000), None);
+            assert_eq!(hour(23).stamp(at, 48_000), None);
+        }
+    }
+
+    #[test]
     fn the_grid_holds_whole_frames() {
         use crate::midi::{Grid, Score};
         let score = Score::default();
         for (rate, name) in Rate::ALL {
-            for step in [1, rate.count()] {
-                for at in [0, 1, 801, 48_000, 7_654_321] {
-                    let to = score.snap(at, 48_000, Grid::Frames(rate, step));
-                    let n = rate.frame_at(to, 48_000);
-                    assert_eq!(rate.sample_of(n, 48_000), to, "{name}");
-                    assert_eq!(n % u64::from(step), 0, "{name}");
-                    let near = rate.sample_of(u64::from(step), 48_000) / 2 + 2;
-                    assert!(to.abs_diff(at) <= near, "{name} {at} {to}");
+            for start in [0, 15, rate.day() - 40] {
+                let code = Timecode { rate, start };
+                for at in [48_000, 48_801, 60 * 48_000, 7_654_321] {
+                    let to = score.snap(at, 48_000, Grid::Frame(code));
+                    assert_eq!(code.spot(code.at(to, 48_000), 48_000), Some(to), "{name}");
+                    assert!(to.abs_diff(at) <= 1002, "{name} {at} {to}");
+
+                    let to = score.snap(at, 48_000, Grid::Second(code));
+                    let [_, m, s, f] = rate.label(code.at(to, 48_000));
+                    let skips = rate.drops() && s == 0 && m % 10 != 0;
+                    let first = if skips { rate.count() / 15 } else { 0 };
+                    assert_eq!(f, first, "{name} {at}");
+                    assert_eq!(code.spot(code.at(to, 48_000), 48_000), Some(to), "{name}");
+                    assert!(to.abs_diff(at) <= 24_050, "{name} {at} {to}");
                 }
             }
         }
+        let start = 15;
+        let code = Timecode {
+            rate: named("30"),
+            start,
+        };
+        // The first whole second is half a second in, and none is before it.
+        assert_eq!(score.snap(0, 48_000, Grid::Second(code)), 24_000);
+        let code = Timecode {
+            rate: named("29.97 drop"),
+            start: 0,
+        };
+        let to = score.snap(61 * 48_048, 48_000, Grid::Second(code));
+        assert_eq!(code.show(to, 48_000), "00:01:01;00");
     }
 
     #[test]
