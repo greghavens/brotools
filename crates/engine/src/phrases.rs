@@ -213,6 +213,15 @@ fn kind(e: &Event) -> (u8, Option<u8>) {
     let numbered = matches!(e.status >> 4, 0xa | 0xb);
     (e.status, e.data.first().copied().filter(|_| numbered))
 }
+/// Whether an event means something only along with others of another kind:
+/// banks and programs, numbered parameters, modes of a channel and system data.
+fn chained(e: &Event) -> bool {
+    let number = e.data.first().copied().unwrap_or(0);
+    match e.status >> 4 {
+        0xb => matches!(number, 0 | 6 | 32 | 38 | 96..=101 | 120..),
+        high => matches!(high, 0xc | 0xf),
+    }
+}
 impl Moves {
     /// Whether this event is a controller that is meant.
     fn steers(self, e: &Event) -> bool {
@@ -349,6 +358,20 @@ impl Sheet {
     fn clear(&mut self, range: &Range<u64>) {
         let mut events = std::mem::take(&mut self.events);
         events.retain(|x| !self.within(x, range));
+        self.events = events;
+    }
+    /// Clear this range, but leave what the sound of later notes depends on.
+    fn clear_sounds(&mut self, range: &Range<u64>) {
+        let mut later = BTreeSet::new();
+        let mut events = std::mem::take(&mut self.events);
+        events.reverse();
+        events.retain(|x| {
+            let (e, n) = x;
+            // The last of a kind counts. Some count for those behind them.
+            let sets = n.is_none() && !matches!(e.status >> 4, 8 | 9);
+            !self.within(x, range) || sets && (chained(e) || later.insert(kind(e)))
+        });
+        events.reverse();
         self.events = events;
     }
     /// Remove the events in this range that belong to no note and are meant.
@@ -854,11 +877,11 @@ impl Session {
     }
     /// Clear these ticks on every MIDI track, and move what begins later so
     /// that their end is at `to`. Cues, lyrics and keys go along, and the key
-    /// that counts behind these ticks still does.
+    /// that counts behind these ticks still does, as do the controllers.
     pub(super) fn slide_ticks(&mut self, ticks: Range<u64>, to: u64) -> Result<bool> {
         let tracks = (0..self.tracks.len()).filter(|&i| self.tracks[i].midi.is_some());
         self.sheets(&tracks.collect(), |_, sheet| {
-            sheet.clear(&ticks);
+            sheet.clear_sounds(&ticks);
             // A text at the very start is about the track.
             let marks =
                 |e: &Event| matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0;
