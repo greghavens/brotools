@@ -689,7 +689,7 @@ impl Studio {
             self.board.focus == focus::Focus::Groups,
         );
         if focus.clicked() {
-            self.board.focus.press(focus::Focus::Groups);
+            self.board.press_focus(focus::Focus::Groups);
         }
         egui::Popup::menu(&press).show(|ui| {
             if ui.button("New Group…").clicked() {
