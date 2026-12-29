@@ -159,14 +159,14 @@ impl Phrase {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Held {
-    start: u64,
-    stop: u64,
+pub(super) struct Held {
+    pub start: u64,
+    pub stop: u64,
     /// Channel and key.
-    key: (u8, u8),
-    velocity: u8,
+    pub key: (u8, u8),
+    pub velocity: u8,
     /// Status and velocity of its end.
-    off: (u8, u8),
+    pub off: (u8, u8),
 }
 impl Held {
     fn on(&self) -> Event {
@@ -255,14 +255,14 @@ enum Among {
     After,
 }
 /// An event with the number of the note it begins or ends.
-type Part = (Event, Option<usize>);
+pub(super) type Part = (Event, Option<usize>);
 /// The events of one track, taken apart.
-struct Sheet {
-    notes: Vec<Held>,
+pub(super) struct Sheet {
+    pub notes: Vec<Held>,
     /// Each event with its number, and the note it begins or ends.
-    events: Vec<Part>,
+    pub events: Vec<Part>,
     /// The end of the track.
-    end: Event,
+    pub end: Event,
 }
 impl Sheet {
     fn new(doc: &Session, score: &Score, track: usize) -> Result<Self> {
@@ -430,6 +430,27 @@ impl Sheet {
         all.extend(old.into_iter().enumerate().map(|(i, x)| ((i, 1), x)));
         all.sort_by_key(|(at, (e, _))| (e.tick, *at));
         self.events = all.into_iter().map(|x| x.1).collect();
+    }
+    /// Bring the events of these notes up to date. Those that keep their tick
+    /// keep their place too. Others end notes ahead of what is at the new tick,
+    /// and begin them behind it.
+    pub fn renew(&mut self, notes: &BTreeSet<usize>) {
+        let mut moved = Vec::new();
+        self.events.retain_mut(|(e, n)| {
+            let Some(n) = n.filter(|n| notes.contains(n)) else {
+                return true;
+            };
+            let on = e.on();
+            let note = &self.notes[n];
+            let old = e.tick;
+            *e = if on { note.on() } else { note.end() };
+            if e.tick != old {
+                let among = if on { Among::After } else { Among::Before };
+                moved.push((among, (e.clone(), Some(n))));
+            }
+            e.tick == old
+        });
+        self.merge(moved);
     }
     /// Add events that keep their own order too. At one tick, those up to the
     /// last end of a note go ahead of what was there and the rest behind it.
@@ -1069,6 +1090,14 @@ impl Session {
         tracks: &BTreeSet<usize>,
         edit: impl Fn(u16, &mut Sheet) -> Result<()>,
     ) -> Result<bool> {
+        self.each_sheet(tracks, |_, ppq, sheet| edit(ppq, sheet))
+    }
+    /// The same, told which track it is.
+    pub(super) fn each_sheet(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        mut edit: impl FnMut(usize, u16, &mut Sheet) -> Result<()>,
+    ) -> Result<bool> {
         let score = Score::compile(self)?;
         let before = self.clone();
         self.staged(|doc| {
@@ -1079,7 +1108,7 @@ impl Session {
                 track.thawed()?;
                 let ppq = midi.ppq;
                 let mut sheet = Sheet::new(doc, &score, i)?;
-                edit(ppq, &mut sheet)?;
+                edit(i, ppq, &mut sheet)?;
                 wanted.push((i, sheet.write(doc, i)?));
             }
             let after = Score::compile(doc)?;
@@ -1183,6 +1212,6 @@ pub(super) fn is_mark(e: &Event) -> bool {
     matches!(e.meta, Some(5..=7)) || e.meta == Some(1) && e.tick > 0
 }
 /// A key that can be read. Others are kept as they are.
-fn is_key(e: &Event) -> bool {
+pub(super) fn is_key(e: &Event) -> bool {
     e.meta == Some(0x59) && e.data.len() == 2
 }
