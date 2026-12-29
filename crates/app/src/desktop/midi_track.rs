@@ -126,7 +126,9 @@ fn value(grid: Grid) -> Value {
             ..Value::new(8)
         },
         Grid::ThirtySecond => Value::new(32),
-        Grid::Slip | Grid::Samples(_) | Grid::Sixteenth => Value::new(16),
+        Grid::Slip | Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) | Grid::Sixteenth => {
+            Value::new(16)
+        }
     }
 }
 
