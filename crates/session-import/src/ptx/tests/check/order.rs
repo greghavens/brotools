@@ -25,13 +25,13 @@ fn first_id(d: &[u8], (a, z): Span) -> (Id, usize) {
     let at = (a..z - 11).find(|&n| d[n..n + 4] == MARK).unwrap() + 4;
     (d[at..at + 8].try_into().unwrap(), at + 8)
 }
-/// Every block of this kind, however deep.
-fn all(d: &[u8], inside: Span, kind: u16, out: &mut Vec<Span>) {
-    for (own, span) in blocks(d, inside) {
-        if own == kind {
-            out.push(span);
-        }
-        all(d, span, kind, out);
+/// Every block that lies in blocks of these kinds.
+fn along(d: &[u8], inside: Span, path: &[u16]) -> Vec<Span> {
+    let own = blocks(d, inside).into_iter();
+    let own = own.filter(|b| b.0 == path[0]).map(|b| b.1);
+    match &path[1..] {
+        [] => own.collect(),
+        rest => own.flat_map(|span| along(d, span, rest)).collect(),
     }
 }
 
@@ -99,17 +99,19 @@ pub fn tracks(raw: &[u8]) -> Tracks {
             add(what, *id, row);
         }
     }
-    for (what, list, row) in [("marker", 0x2077, 0x2506), ("layout", 0x258a, 0x2589)] {
-        let mut lists = Vec::new();
-        all(d, (20, d.len()), list, &mut lists);
-        for list in lists {
+    let lists: [(_, &[u16], _); 3] = [
+        ("marker", &[0x2030, 0x2077], 0x2506),
+        ("other marker", &[0x271a, 0x2030, 0x2077], 0x2506),
+        ("layout", &[0x2587, 0x2551, 0x258b, 0x258a], 0x2589),
+    ];
+    for (what, path, row) in lists {
+        for list in along(d, (20, d.len()), path) {
             let rows = s.kids(list, row);
             assert!(rows.is_empty() || rows.len() == count);
             order.iter().zip(rows).for_each(|(id, r)| add(what, *id, r));
         }
     }
-    let mut groups = Vec::new();
-    all(d, (20, d.len()), 0x202a, &mut groups);
+    let groups = along(d, (20, d.len()), &[0x202b, 0x202a]);
     for (n, (a, _)) in groups.into_iter().enumerate() {
         let name = number(d, a, 4);
         let at = a + 4 + name + 7;
