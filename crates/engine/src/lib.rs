@@ -451,7 +451,7 @@ impl Session {
             rate: self.sample_rate,
             fed: false,
             drained: 0,
-            live: automation::Trim::fixed([1.; 2]),
+            since: u64::MAX / 2,
         })
     }
 }
@@ -553,8 +553,8 @@ pub struct Player {
     fed: bool,
     /// Frames rendered past the end to let plug-ins finish.
     drained: u64,
-    /// Level of what live inputs send to the buses.
-    live: automation::Trim,
+    /// Frames rendered since all plug-ins and delays were silent.
+    since: u64,
 }
 impl Player {
     pub fn into_score(self) -> midi::Score {
@@ -587,6 +587,9 @@ impl Player {
     fn silence(&mut self) {
         self.fed = false;
         self.drained = 0;
+        if self.monitor.is_some() {
+            self.since = 0;
+        }
         if let Some(graph) = &mut self.graph {
             graph.reset();
         }
@@ -614,8 +617,7 @@ impl Player {
     /// Call on the control thread before handing the player to the device.
     pub fn enable_monitoring(&mut self) {
         // The inputs come over from their own buses while the player starts.
-        self.live = automation::Trim::fixed([0.; 2]);
-        self.live.retarget([1.; 2], (self.rate / 200).max(1));
+        self.since = 0;
         self.monitor = Some(
             (0..self.curves.len())
                 .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
@@ -663,13 +665,28 @@ impl Player {
     }
     /// The same with live inputs on its buses. Those go on after the end.
     pub fn render_with(&mut self, out: &mut [Frame], live: &[&Feed]) {
-        self.mix(out, live);
-        self.live.advance(out.len());
+        // Delays stand still while it is paused.
+        if self.mix(out, live) {
+            self.since = self.since.saturating_add(out.len() as u64);
+        }
     }
-    fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) {
+    fn entry(&self) -> routing::Entry {
+        routing::Entry {
+            since: self.since,
+            length: (self.rate / 200).max(1) as usize,
+        }
+    }
+    /// How much of the live inputs its output holds in each frame of the next
+    /// block, counted from 0. They take as long as plug-ins delay all else.
+    pub fn live_level(&self) -> impl Fn(usize) -> f32 + use<> {
+        let (entry, late) = (self.entry(), self.latency());
+        move |n| entry.at(n + 1, late)
+    }
+    /// Returns whether anything was rendered.
+    fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) -> bool {
         out.fill([0.; 2]);
         if !self.playing && (live.is_empty() || !self.finished()) {
-            return;
+            return false;
         }
         if let Some(trims) = &mut self.monitor {
             for (i, trim) in trims.iter_mut().enumerate() {
@@ -761,6 +778,7 @@ impl Player {
         if self.pos == self.end && self.repeat.is_none() {
             self.drain(out, offset, live);
         }
+        true
     }
     /// Let latency and tails sound after the last source, then stop.
     fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
@@ -865,6 +883,7 @@ impl Player {
                 o[1] += right[1] * (r.gain * gains[1]) * level;
             }
         }
+        let entry = self.entry();
         if let Some(graph) = &mut self.graph
             && !graph.direct_capture
         {
@@ -877,9 +896,8 @@ impl Player {
                 match live.is_empty() {
                     true => routing::Link::None,
                     false => {
-                        let mut gain = self.live;
-                        gain.advance(from);
-                        routing::Link::Take(live, from, gain)
+                        let since = entry.since + from as u64;
+                        routing::Link::Take(live, from, routing::Entry { since, ..entry })
                     }
                 },
             );
