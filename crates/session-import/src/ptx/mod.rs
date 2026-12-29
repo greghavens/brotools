@@ -428,17 +428,36 @@ impl Sources<'_> {
                 target
             }
             Place::Keep(project) => {
-                let file = from
-                    .canonicalize()
-                    .map_err(|e| super::source_error(&from, e))?;
-                let home = project.parent().unwrap_or(Path::new("")).canonicalize();
-                home.ok()
-                    .and_then(|home| file.strip_prefix(home).ok().map(Path::to_owned))
-                    .unwrap_or(file)
+                kept(project, &from).map_err(|e| super::source_error(&from, e))?
             }
         };
         self.mapped.insert(index, target.clone());
         Ok(target)
+    }
+}
+
+/// How a session names a recording that stays where it is.
+fn kept(project: &Path, file: &Path) -> std::io::Result<PathBuf> {
+    let file = file.canonicalize()?;
+    let home = project.parent().unwrap_or(Path::new("")).canonicalize();
+    let inside = home.ok().and_then(|home| {
+        let inside = file.strip_prefix(home).ok()?;
+        Some(inside.to_owned())
+    });
+    Ok(inside.unwrap_or(file))
+}
+/// Gives recordings the paths that opening the session again will. Those that
+/// are not there keep theirs.
+fn settle_paths(session: &mut Session, project: &Path) {
+    let home = project.parent().unwrap_or(Path::new(""));
+    let mut known = HashMap::new();
+    let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    for (media, _) in clips.flat_map(|c| c.files_mut()) {
+        let path = known.entry(media.clone()).or_insert_with(|| {
+            let found = kept(project, &home.join(&*media));
+            found.unwrap_or_else(|_| media.clone())
+        });
+        media.clone_from(path);
     }
 }
 
@@ -1015,6 +1034,7 @@ pub(super) fn save(
     let whole = now.whole_tracks(&before.session);
     let mut now = now.part_sides(&before.session);
     save::follow(&mut now, &before.session);
+    settle_paths(&mut now, project);
     let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
