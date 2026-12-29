@@ -38,6 +38,8 @@ pub(super) struct Bars<'a> {
     rate: u32,
     ppq: u64,
     pub code: Timecode,
+    /// The number that the first bar has. Everything else counts from 1.
+    first: i64,
     pub meters: Vec<Meter>,
 }
 impl<'a> Bars<'a> {
@@ -71,11 +73,21 @@ impl<'a> Bars<'a> {
             rate: doc.sample_rate,
             ppq,
             code: doc.timecode,
+            first: doc.first_bar(),
             meters,
         }
     }
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+    /// The number that a bar goes by.
+    pub fn number(&self, bar: u64) -> i64 {
+        numbered(self.first, bar)
+    }
+    /// The bar with a number.
+    pub fn numbered(&self, number: i64) -> Option<u64> {
+        let bar = number.checked_sub(self.first)?.checked_add(1)?;
+        u64::try_from(bar).ok().filter(|b| *b > 0)
     }
     pub fn ppq(&self) -> u64 {
         self.ppq
@@ -208,6 +220,7 @@ impl<'a> Bars<'a> {
     }
     pub fn written(&self, frame: u64) -> String {
         let (bar, beat, tick) = self.place(frame);
+        let bar = self.number(bar);
         format!("{bar}|{beat}|{tick:03}")
     }
     /// Bars that fit into a length, then what is left. It has no first bar.
@@ -230,16 +243,16 @@ impl<'a> Bars<'a> {
     }
     /// The frame of a place, whatever its bar has room for.
     pub fn at(&self, [bar, beat, tick]: [u64; 3]) -> u64 {
-        self.frame(self.along(bar, 0, beat.saturating_sub(1), tick))
+        self.frame(self.onward(bar, 0, beat.saturating_sub(1), tick))
     }
     /// The frame this many bars, beats and ticks on, which `length` tells.
     pub fn on(&self, from: u64, [bars, beats, ticks]: [u64; 3]) -> u64 {
         let tick = self.tick(from);
         let bar = self.bar(tick);
         let into = fine(tick) - self.edge(bar);
-        self.frame(self.along(bar.saturating_add(bars), into, beats, ticks))
+        self.frame(self.onward(bar.saturating_add(bars), into, beats, ticks))
     }
-    fn along(&self, bar: u64, into: u128, beats: u64, ticks: u64) -> u64 {
+    fn onward(&self, bar: u64, into: u128, beats: u64, ticks: u64) -> u64 {
         let start = (self.edge(bar) + into).min(self.edge(bar.saturating_add(1)));
         let beat = u128::from(beats) * self.meter(bar).beat(self.ppq);
         let rest = u128::from(ticks) * u128::from(self.ppq) * FINE / u128::from(TICKS);
@@ -267,6 +280,10 @@ impl Meter {
     fn length(&self, ppq: u64) -> u128 {
         self.beat(ppq) * u128::from(self.beats.max(1))
     }
+}
+/// The number of a bar when the first one has this number.
+pub(super) fn numbered(first: i64, bar: u64) -> i64 {
+    first.saturating_add_unsigned(bar.saturating_sub(1))
 }
 fn fine(tick: u64) -> u128 {
     u128::from(tick) * FINE
@@ -301,7 +318,7 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
 /// The frame of a place that is written like this. A length starts at zero.
 pub(super) fn read(units: Units, text: &str, bars: &Bars) -> Option<u64> {
     match units {
-        Units::Bars => Some(bars.at(beats::parts(text, [1, 1, 0]).ok()?)),
+        Units::Bars => Some(bars.at(beats::spot(text, bars).ok()?)),
         Units::Timecode => bars.code.spot(bars.code.rate.read(text.trim())?, bars.rate),
         _ => edit_dialogs::read_length(units, text, 0, true, bars),
     }
