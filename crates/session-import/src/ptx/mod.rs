@@ -1050,9 +1050,11 @@ pub(super) fn save(
     let (base, strips) = match &state {
         numbers::State::Fine => (raw, Strips::Fine),
         numbers::State::Wrong => (raw, Strips::Wrong),
-        numbers::State::Mended(new) if disk.map_or(Ok(false), right)? => (&new[..], Strips::Fine),
-        numbers::State::Mended(new) if repair => (&new[..], Strips::Repaired),
-        numbers::State::Mended(_) => (raw, Strips::Repairable),
+        numbers::State::Mended(new, _) if disk.map_or(Ok(false), right)? => {
+            (&new[..], Strips::Fine)
+        }
+        numbers::State::Mended(new, _) if repair => (&new[..], Strips::Repaired),
+        numbers::State::Mended(_, tracks) => (raw, Strips::Repairable { tracks: *tracks }),
     };
     // A file made from this one, with every track known for what it was here.
     let again = |bytes: &[u8]| -> Result<Session> {
