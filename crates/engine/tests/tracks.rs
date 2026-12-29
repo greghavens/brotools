@@ -1666,6 +1666,12 @@ fn the_sides_of_a_pair_are_renamed_together() -> Result<()> {
     assert_eq!(names(&b.doc)[..2], ["Hall · L", "Hall · R"]);
     b.doc.rename_tracks(&typed([(0, "Äther · L")]))?;
     assert_eq!(names(&b.doc)[..2], ["Äther · L", "Äther · R"]);
+    // Typed for both sides, it has to be the same name.
+    b.doc.rename_tracks(&typed([(0, "Den"), (1, "Den · R")]))?;
+    assert_eq!(names(&b.doc)[..2], ["Den · L", "Den · R"]);
+    let two = typed([(0, "Den"), (1, "Attic")]);
+    assert!(b.doc.rename_tracks(&two).is_err());
+    b.doc.rename_tracks(&typed([(0, "Äther")]))?;
     // In a batch they take one number.
     let mut how = brotools_engine::BatchRename::default();
     how.numbers.on = true;
