@@ -47,7 +47,7 @@ pub(super) fn show(
                 Some(Action::Record)
             } else if typing {
                 None
-            } else if i.key_pressed(egui::Key::Space) {
+            } else if live::play_key(i) {
                 Some(Action::Play)
             } else {
                 let undo = struck(i, egui::Key::Z).filter(|m| m.command);
