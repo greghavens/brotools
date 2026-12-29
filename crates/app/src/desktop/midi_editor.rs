@@ -479,14 +479,6 @@ impl Studio {
                     }
                 }
             }
-            if !i.modifiers.is_none() {
-                return;
-            }
-            for (mode, .., key) in Mode::ALL {
-                if i.key_pressed(key) {
-                    ed.mode = mode;
-                }
-            }
             for (kit, key) in [
                 (Kit::Zoom, Key::F5),
                 (Kit::Trim, Key::F6),
@@ -495,15 +487,20 @@ impl Studio {
                 (Kit::Smart, Key::F9),
                 (Kit::Pencil, Key::F10),
             ] {
-                if i.key_pressed(key) {
-                    // The same key goes through the shapes.
-                    for _ in 0..window::presses(i, key) {
-                        if kit == Kit::Pencil && ed.kit == kit {
-                            ed.shape = ed.shape.next();
-                        }
-                        ed.kit = kit;
+                // The same key goes through the shapes.
+                for _ in 0..window::presses(i, key) {
+                    if kit == Kit::Pencil && ed.kit == kit {
+                        ed.shape = ed.shape.next();
                     }
                     ed.kit = kit;
+                }
+            }
+            if !i.modifiers.is_none() {
+                return;
+            }
+            for (mode, .., key) in Mode::ALL {
+                if i.key_pressed(key) {
+                    ed.mode = mode;
                 }
             }
         });
