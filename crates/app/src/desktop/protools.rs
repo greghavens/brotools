@@ -151,8 +151,9 @@ fn numbers_text(file: &str, tracks: bool) -> [String; 2] {
     };
     let why = "An earlier version of Bro Tools left them like this when tracks were moved or \
         deleted, but another program can have meant them.";
-    let without = "Without it all numbers stay as they are, and moved or deleted tracks cannot be \
-        saved. Nothing is saved yet.";
+    let without = "Other places in the file that name tracks by number are not checked. Without \
+        it all numbers stay as they are. Moved or deleted tracks cannot be saved in either case. \
+        Nothing is saved yet.";
     [
         format!("{} {why}", what.replace("{file}", file)),
         format!("{repair} {without}"),
@@ -746,7 +747,7 @@ mod tests {
         })?;
         studio.run(Action::Save(false))?;
         let asked = studio.unwritten.as_ref().unwrap();
-        assert_eq!(asked.out.missing, ["Tone: removed track"]);
+        assert_eq!(asked.out.missing, ["Tone: removed track", STAY[1]]);
         studio.save_without()?;
         studio.run(Action::Undo(false))?;
         assert_eq!(marks(&studio), first);
@@ -947,6 +948,11 @@ mod tests {
         run().shapes.iter().for_each(|s| texts(&s.shape, &mut out));
         out
     }
+    /// What a save says that cannot move tracks.
+    const STAY: [&str; 2] = [
+        "Track order",
+        "Tracks cannot be moved or removed yet in a Pro Tools file",
+    ];
     fn asked(studio: &Studio) -> bool {
         let asked = studio.unwritten.as_ref();
         asked.is_some_and(|asked| studio.asks_numbers(asked))
@@ -979,12 +985,30 @@ mod tests {
         assert!(studio.unwritten.is_none() && !studio.dirty());
         assert!(studio.status.contains("strips were repaired"));
         assert_eq!(found(&song.path)?.1, Strips::Fine);
-        // Tracks can move now, and nothing is asked or told again.
-        studio.doc.as_mut().unwrap().tracks.rotate_left(1);
+        // Nothing is asked or told again.
         rename(studio, "New");
         studio.run(Action::Save(false))?;
         assert!(studio.unwritten.is_none() && !studio.status.contains("numbers"));
         assert_eq!(found(&song.path)?, ("New".into(), Strips::Fine));
+        // Tracks can still not move or go, and only that is not saved.
+        let saved = std::fs::read(&song.path)?;
+        studio.doc.as_mut().unwrap().tracks.rotate_left(1);
+        studio.run(Action::Save(false))?;
+        assert!(!asked(studio));
+        assert_eq!(studio.unwritten.as_ref().unwrap().lines, STAY);
+        studio.save_without()?;
+        assert!(std::fs::read(&song.path)? == saved);
+        studio.revert()?;
+        let last = studio.doc.as_mut().unwrap().tracks.pop().unwrap().name;
+        studio.run(Action::Save(false))?;
+        let lines = &studio.unwritten.as_ref().unwrap().lines;
+        assert!(
+            lines.contains(&format!("{last}: removed track")),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap(), STAY[1]);
+        studio.save_without()?;
+        assert!(std::fs::read(&song.path)? == saved);
         Ok(())
     }
 
@@ -1011,7 +1035,7 @@ mod tests {
         studio.run(Action::Save(false))?;
         assert!(!asked(studio));
         let lines = &studio.unwritten.as_ref().unwrap().lines;
-        assert_eq!(*lines, ["Track order"]);
+        assert_eq!(*lines, STAY);
         studio.unwritten = None;
         // Opened again, it is asked again.
         studio.revert()?;
@@ -1061,7 +1085,12 @@ mod tests {
         studio.save_without()?;
         assert!(!asked(studio) && studio.unwritten.is_some());
         studio.save_without()?;
-        assert_eq!(found(&song.path)?, ("New".into(), Strips::Fine));
+        assert_eq!(found(&song.path)?.1, Strips::Fine);
+        // The file keeps the order of its tracks.
+        let mut other = Studio::default();
+        other.run(Action::Open(song.path.clone()))?;
+        let tracks = &other.doc.as_ref().unwrap().tracks;
+        assert!(tracks[0].name != "New" && tracks.iter().any(|t| t.name == "New"));
         Ok(())
     }
 
@@ -1101,13 +1130,15 @@ mod tests {
             studio.write_pro_tools(to)?;
             studio.answer_numbers(Some(false))?;
             assert!(!asked(studio));
-            assert_eq!(studio.unwritten.take().unwrap().lines, ["Track order"]);
+            assert_eq!(studio.unwritten.take().unwrap().lines, STAY);
         }
         studio.run(Action::Save(false))?;
         assert!(asked(studio) && !copy.exists());
-        // With the repair, the move can be saved.
+        // The move cannot be saved with the repair either.
         studio.answer_numbers(Some(true))?;
-        assert!(studio.unwritten.is_none() && !studio.dirty());
+        assert_eq!(studio.unwritten.as_ref().unwrap().lines, STAY);
+        studio.save_without()?;
+        assert_eq!(found(&song.path)?.1, Strips::Fine);
         Ok(())
     }
 
