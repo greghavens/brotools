@@ -170,39 +170,37 @@ impl<'a> Map<'a> {
 }
 
 /// Which children of a list are its rows. The list starts with their number, and
-/// they lie right behind it. It comes from the document, not from the index, so a
-/// row without an entry shows.
+/// they lie right behind it. Some lists can have other blocks behind the rows. It
+/// all comes from the document, not from the index, so a row without an entry shows.
 fn rows(data: &[u8], list: &Block, count: usize) -> Result<Range<usize>> {
     let kids = &list.children;
-    let first = match list.kind {
-        TRACKS => {
-            let half = kids.iter().take(count).filter(|k| k.kind == TRACK);
-            half.count()
-        }
-        _ => 0,
+    let first = if list.kind == TRACKS { count } else { 0 };
+    let rows = first..first + count;
+    let kind = match list.kind {
+        TRACKS => Some(TRACK),
+        0x1015 => Some(0x1014),
+        0x1054 => Some(0x1052),
+        _ => None,
     };
+    let is = |k: &&Block| kind.is_none_or(|kind| k.kind == kind);
+    let all = kids.iter().filter(is).count();
+    if all != rows.end || !kids.iter().take(all).all(|k| is(&k)) {
+        return Err(incomplete());
+    }
     let number = match first {
+        // Without tracks their list has no known place for the number.
+        0 if list.kind == TRACKS => return Ok(rows),
         0 => list.body.start,
         n => kids[n - 1].body.end,
     };
-    let rows = first..first + count;
-    let found = kids.get(rows.clone()).ok_or_else(incomplete)?;
-    // Without tracks their list has no known place for the number.
-    if list.kind == TRACKS && count == 0 {
-        return match kids.iter().any(|k| k.kind == TRACK) {
-            true => Err(incomplete()),
-            false => Ok(rows),
-        };
-    }
     let said = data[number..list.body.end].first_chunk::<4>();
     let mut at = number + 4;
-    let adjoin = found.iter().all(|row| {
+    let adjoin = kids[rows.clone()].iter().all(|row| {
         let is = start(row) == at;
         at = row.body.end;
         is
     });
-    let said = said.is_some_and(|n| u32::from_le_bytes(*n) as usize == count);
-    if !said || !adjoin || list.kind == TRACKS && first != count {
+    if !adjoin || said.is_none_or(|n| u32::from_le_bytes(*n) as usize != count) {
         return Err(incomplete());
     }
     Ok(rows)
