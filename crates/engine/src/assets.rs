@@ -5,12 +5,17 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
-pub(super) fn transfer(path: &Path, mut to: impl Write) -> Result<String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+pub(super) fn transfer(path: &Path, to: impl Write) -> Result<String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    drain(&file, path, to)
+}
+/// All of an open file from its beginning. The path is only told.
+pub(super) fn drain(mut file: &File, path: &Path, mut to: impl Write) -> Result<String> {
+    file.seek(io::SeekFrom::Start(0))?;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(format!("expected regular media: {}", path.display()).into());
