@@ -8,6 +8,9 @@ use std::{
     ops::Range,
 };
 
+/// Those that hold notes: sustain, the middle one and hold 2.
+const PEDALS: [u8; 3] = [64, 66, 69];
+
 /// A message of one channel at a frame of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Struck {
@@ -228,13 +231,12 @@ impl Writer<'_> {
                 new.push((event(ticks.start, bytes), None));
             }
         }
-        // Where the last note of a channel ends that had to be made longer, and
-        // the earliest place for its pedal.
-        let (mut ends, mut pedal) = ([0; 16], [0; 16]);
-        // What it plays behind another pedal that had to wait does so too.
-        let mut hold = [0; 16];
-        // Where the pedal is in `new`, and what is taken out there again.
-        let mut late: [Vec<usize>; 16] = Default::default();
+        // Where the last note of a channel ends that had to be made longer.
+        let mut ends = [0; 16];
+        // The earliest place for what comes behind each pedal that is pressed,
+        // where that is in `new`, and what is taken out there again.
+        let mut pedal = [[0; PEDALS.len()]; 16];
+        let mut late: [[Vec<usize>; PEDALS.len()]; 16] = Default::default();
         let mut undone = BTreeSet::new();
         // The last note of each key that was let go, and its end in `new`.
         let mut gone = BTreeMap::new();
@@ -242,44 +244,39 @@ impl Writer<'_> {
             let key = (bytes[0] & 15, bytes[1]);
             let channel = usize::from(key.0);
             let near = self.score.tick_at_frame(u64::try_from(at)?)?;
-            let near = near.max(hold[channel]);
             let tick = near.clamp(ticks.start, ticks.end - 1);
-            // Ends wait with the pedal. Strikes do not, or many short notes
-            // would drive the channel further and further back.
-            let wait = Some(pedal[channel]).filter(|&p| p < ticks.end);
-            let wait = wait.unwrap_or(0);
             if !is_note(bytes[0]) {
                 let mut tick = tick;
-                match (bytes[0] >> 4, bytes[1]) {
-                    (0xb, 64) if bytes[2] >= 64 => {
-                        let was = self.set.get(&(bytes[0], Some(64)));
+                let foot = PEDALS.iter().position(|p| *p == bytes[1]);
+                let foot = foot.filter(|_| bytes[0] >> 4 == 0xb);
+                if let Some(foot) = foot {
+                    let (wait, all) = (&mut pedal[channel][foot], &mut late[channel][foot]);
+                    if bytes[2] >= 64 {
+                        let was = self.set.get(&(bytes[0], Some(bytes[1])));
                         if was.is_none_or(|data| data[1] < 64) {
                             // Or it would hold notes that were let go before.
-                            pedal[channel] = pedal[channel].max(ends[channel]);
+                            *wait = ends[channel];
                         }
-                        tick = tick.max(pedal[channel]);
-                    }
-                    (0xb, 64) => {
+                        tick = tick.max(*wait);
+                    } else {
                         // It goes up before it could go down.
-                        let all = late[channel].drain(..);
-                        undone.extend(all.filter(|&i| new[i].0.tick > tick));
+                        *wait = 0;
+                        undone.extend(all.drain(..).filter(|&i| new[i].0.tick > tick));
                     }
-                    // They hold keys that are down, too.
-                    (0xb, 66 | 69) if wait > tick => {
-                        tick = wait;
-                        hold[channel] = wait;
+                    if tick < ticks.end {
+                        all.push(new.len());
                     }
-                    _ => {}
                 }
                 self.turn(bytes);
                 if tick < ticks.end {
-                    if bytes[0] >> 4 == 0xb && bytes[1] == 64 {
-                        late[channel].push(new.len());
-                    }
                     new.push((event(tick, bytes), None));
                 }
                 continue;
             }
+            // Ends wait with the pedals. Strikes do not, or many short notes
+            // would drive the channel further and further back.
+            let wait = pedal[channel].into_iter().filter(|&p| p < ticks.end);
+            let wait = wait.max().unwrap_or(0);
             let strikes = bytes[0] >> 4 == 9 && bytes[2] > 0;
             if let Some(n) = on.remove(&key) {
                 let off = match strikes {
