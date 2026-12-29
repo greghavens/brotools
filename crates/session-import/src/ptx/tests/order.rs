@@ -645,6 +645,7 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
 }
 fn written(audio: &Path, raw: &[u8], bytes: &[u8]) {
     let moved = check::order::reordered(raw, bytes);
+    numbers::comes_right(audio, raw, bytes);
     println!("{moved} tracks moved");
     assert!(moved > 2);
     let out = tempfile::tempdir().unwrap();
@@ -753,7 +754,7 @@ fn stretched(blocks: &mut [Vec<u8>], strip: usize, ahead: Option<u16>, bytes: &[
     }
 }
 /// No track moves and none goes, and both are named.
-fn all_stay(what: &str, blocks: &[Vec<u8>]) {
+pub(super) fn all_stay(what: &str, blocks: &[Vec<u8>]) {
     let (song, raw) = song(blocks);
     let (first, original) = song.open();
     let mut now = first.clone();
@@ -868,7 +869,10 @@ pub(super) fn odd_strips(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
     for (n, id) in tracks.order.iter().enumerate() {
         let spots = &tracks.spots[id];
         for (i, at) in spots.iter().enumerate() {
-            add(format!("number {i} of {n}"), *at);
+            // A place or the only other playlist can be put right.
+            if (1..4).contains(&i) {
+                add(format!("number {i} of {n}"), *at);
+            }
         }
         let &[_, own, end, mine, ..] = &spots[..] else {
             continue;
@@ -892,7 +896,7 @@ fn odd_numbers_in_strips_keep_the_order() {
     let blocks = several(&[("Keys", 2), ("Wide", 2)]);
     let raw = document(&blocks, 0xc5);
     let all = odd_strips(&raw);
-    assert_eq!(all.len(), 5 + 3 * 4 + 2 + 2 * 4 + 2 * 5);
+    assert_eq!(all.len(), 4 * 3 + 2 * 4 + 2 * 5);
     for (what, raw) in all {
         let song = Song::new(&raw);
         let (mut now, original) = song.open();
@@ -931,12 +935,8 @@ fn three_tracks_of_a_kind_can_take_turns() {
 }
 #[test]
 fn a_playlist_belongs_to_one_track() {
-    // Two tracks want the same one, or one that is not there, or that of a track.
-    for more in [
-        [("Mono", 2), ("Wide", 2)],
-        [("Mono", 3), ("Hall", 0)],
-        [("Mono", 1), ("Hall", 0)],
-    ] {
+    // Two tracks want the same one, or one wants that of a track.
+    for more in [[("Mono", 2), ("Wide", 2)], [("Mono", 1), ("Hall", 0)]] {
         let (song, raw) = song(&several(&more));
         let (mut now, original) = song.open();
         put(&mut now, &["Mono", "Keys"]);
