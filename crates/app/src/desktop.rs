@@ -1328,7 +1328,8 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
-        let player = doc.metered(&self.path, &mut self.pool)?;
+        let mut player = doc.metered(&self.path, &mut self.pool)?;
+        self.add_keys(doc, &mut player);
         self.meters.clear();
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {
