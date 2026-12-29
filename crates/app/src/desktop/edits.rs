@@ -843,7 +843,8 @@ impl Studio {
                 let status = format!("Bar {from} is now bar {to}");
                 status.as_str().into()
             }
-            Command::Notes(midi_ops::Change::Quantize(how)) => {
+            Command::Notes(change) if change.both().is_some() => {
+                let (own, sound, what) = change.both().ok_or("choose what to change")?;
                 // The selection that comes out keeps to the clips of this one,
                 // whether they are meant or not.
                 let area = self.work();
@@ -851,16 +852,16 @@ impl Studio {
                     .as_ref()
                     .ok()
                     .map(|a| (a.tracks.clone(), a.clips.clone()));
-                let audio = how.audio.then_some(area).transpose();
+                let audio = sound.then_some(area).transpose();
                 // Either may be missing from a selection that has the other.
-                let notes = how.notes().then(|| self.picked_notes()).transpose();
+                let notes = own.then(|| self.picked_notes()).transpose();
                 let (notes, audio) = match (notes, audio) {
                     (Err(e), Ok(None)) | (Ok(None), Err(e)) => return Err(e),
                     (notes, audio) => (notes.ok().flatten(), audio.ok().flatten()),
                 };
                 let audio = audio.filter(|a| notes.is_none() || !a.clips.is_empty());
                 if notes.is_none() && audio.is_none() {
-                    return Err("select notes or audio clips to quantize".into());
+                    return Err("select notes or audio clips first".into());
                 }
                 let count = |n: usize, what| match n {
                     1 => format!("1 {what}"),
@@ -871,23 +872,23 @@ impl Studio {
                 if let Some(audio) = &audio {
                     let clips = audio.whole()?;
                     if follow {
-                        let moves = doc.quantize_moves(clips, &how.to, how.seed)?;
+                        let moves = change.moves(doc, clips)?;
                         let moved = doc.carried(&moves);
                         doc.carry_automation(&moved)?;
                     }
-                    doc.quantize_audio(clips, &how.to, how.seed)?;
+                    change.apply_audio(doc, clips)?;
                     said.push(count(clips.len(), "clip"));
                     if notes.is_none() && self.ranged() {
                         range = Some(doc.clip_range(clips)?);
                     }
                 }
                 if let Some(notes) = &notes {
-                    let now = doc.quantize_notes(notes, &how.to, how.seed)?;
+                    let now = change.apply(doc, notes)?;
                     said.push(count(now.len(), "note"));
                     let beside = beside.as_ref().map(|(tracks, clips)| (tracks, clips));
                     range = Some(self.around(doc, &now, beside)?);
                 }
-                let mut done = Done::from(format!("Quantized {}", said.join(" and ")).as_str());
+                let mut done = Done::from(format!("{what} {}", said.join(" and ")).as_str());
                 done.range = range;
                 done
             }
@@ -897,7 +898,7 @@ impl Studio {
                     midi_ops::Change::Velocity(..) => "Velocity",
                     midi_ops::Change::Duration(..) => "Duration",
                     midi_ops::Change::Transpose(_) => "Pitch",
-                    midi_ops::Change::Quantize(_) => "Timing",
+                    _ => "Timing",
                 };
                 let plural = if notes.len() == 1 { "" } else { "s" };
                 let status = format!("{what} of {} note{plural} changed", notes.len());
