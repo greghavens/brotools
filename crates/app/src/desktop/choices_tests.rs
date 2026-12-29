@@ -555,3 +555,47 @@ fn a_stroke_that_is_given_up_leaves_the_selection_alone() -> Result<()> {
     assert_eq!(state(&w), before);
     Ok(())
 }
+#[test]
+fn a_refused_stroke_beside_a_held_fader_leaves_the_selection_alone() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, (0, 1), 9_000..20_000);
+    w.studio.paste_target = Some(1);
+    w.frame(vec![]);
+    let state = |w: &Window| {
+        let s = &w.studio;
+        (s.span.clone(), s.paste_target, s.editors.edit.turn)
+    };
+    let (before, steps) = (state(&w), w.studio.history.done());
+    // A fader that is still held becomes a step of its own with the next edit.
+    let hold = |w: &mut Window, gain| {
+        w.studio.mix_before = w.studio.doc.clone();
+        w.studio.doc.as_mut().unwrap().tracks[0].gain = gain;
+    };
+    let note = |key| brotools_engine::midi::NoteEdit {
+        channel: 0,
+        key,
+        velocity: 80,
+        tick: 200,
+        length: 300,
+    };
+    let stroke = |key| vec![roll::Did::Draw(vec![(2, (None, Some(note(key))))])];
+    hold(&mut w, 0.5);
+    // It would lie around the note of this pitch that is there.
+    w.studio.track_notes_did(stroke(62));
+    assert!(w.studio.status.contains("overlap"), "{}", w.studio.status);
+    assert_eq!(w.studio.history.done(), steps + 1);
+    assert_eq!(state(&w), before);
+    // One that is written chooses its notes, and Undo gives the range back.
+    w.frame(vec![]);
+    hold(&mut w, 0.6);
+    w.studio.track_notes_did(stroke(70));
+    assert_eq!(w.studio.history.done(), steps + 3);
+    assert_eq!((&w.studio.span, w.studio.paste_target), (&None, Some(2)));
+    w.frame(vec![]);
+    act(&mut w, Action::Undo(false));
+    assert_eq!(
+        (w.studio.span.clone(), w.studio.paste_target),
+        (before.0, before.1)
+    );
+    Ok(())
+}
