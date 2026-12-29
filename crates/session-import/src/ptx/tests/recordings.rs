@@ -1119,6 +1119,51 @@ fn a_track_that_cannot_be_written_costs_the_others_nothing() {
 }
 
 #[test]
+fn a_track_with_two_takes_does_not_push_out_another() {
+    let mono = padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, 8_000);
+    let wide = padded(2, [2, 16], 48_000, "Another", 1, 0, 8_000);
+    let mut song = Song::new(&listing([mono, wide]));
+    for name in ["A.wav", "BB.wav"] {
+        take(&song.file(name), MONO, 48_000, 2_000);
+    }
+    take(&song.file("Z.wav"), WIDE, 48_000, 2_000);
+    for n in 0..100 {
+        let cut = clip("BB.wav", 900_000 + n * 3_000, n, 1_000 + n);
+        song.track("Mono").clips.push(cut);
+    }
+    song.track("Mono")
+        .clips
+        .push(clip("A.wav", 2_000_000, 0, 2_000));
+    song.track("Wide")
+        .clips
+        .push(clip("Z.wav", 900_000, 0, 2_000));
+    let folder = song.file("");
+    let project = song.original.project();
+    let mut last = 0;
+    for more in (0..100_000).step_by(691) {
+        let earlier = Earlier {
+            most: song.raw.len() + more,
+            ..Before::Nothing.into()
+        };
+        let out = super::super::save(&song.raw, &folder, false, project, &song.now, earlier);
+        let out = out.unwrap();
+        let there = listed(&out.bytes)[2..].to_vec();
+        // Whole tracks only, and never fewer of them with more room.
+        let tracks = match &there.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] => 0,
+            ["Z.wav"] | ["A.wav", "BB.wav"] => 1,
+            ["A.wav", "BB.wav", "Z.wav"] => 2,
+            other => panic!("{more}: {other:?}"),
+        };
+        assert!(tracks >= last, "{more}: {there:?}");
+        // What is not there is named.
+        assert_eq!(out.missing.is_empty(), tracks == 2, "{more}");
+        last = tracks;
+    }
+    assert_eq!(last, 2);
+}
+
+#[test]
 fn a_date_that_changes_during_a_save_elsewhere_stops_it() {
     let mut song = Song::new(&blocks(0));
     take(&song.file("Vox.wav"), MONO, 48_000, 900);
