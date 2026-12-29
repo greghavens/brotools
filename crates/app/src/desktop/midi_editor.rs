@@ -497,8 +497,11 @@ impl Studio {
             ] {
                 if i.key_pressed(key) {
                     // The same key goes through the shapes.
-                    if kit == Kit::Pencil && ed.kit == kit && !window::repeats(i) {
-                        ed.shape = ed.shape.next();
+                    for _ in 0..window::presses(i, key) {
+                        if kit == Kit::Pencil && ed.kit == kit {
+                            ed.shape = ed.shape.next();
+                        }
+                        ed.kit = kit;
                     }
                     ed.kit = kit;
                 }
@@ -966,7 +969,7 @@ impl Studio {
             kit: ed.kit,
             shape: ed.shape,
             snap: gridded.then_some(&nearest),
-            grid,
+            line: &|t| grid.edges(&(t..=t), &bars).get(1).map_or(u64::MAX, |l| *l),
             length: ed.length,
             velocity: ed.velocity,
         };
