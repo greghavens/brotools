@@ -70,8 +70,8 @@ use std::{
     sync::Arc,
 };
 pub use wav::{
-    Broadcast, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, inspect as inspect_wav,
-    stamp,
+    Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day,
+    inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -101,6 +101,9 @@ pub struct Session {
     /// New stereo recordings get a mono file for each side.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_stereo: bool,
+    /// What new recordings are written as.
+    #[serde(default, skip_serializing_if = "Container::is_plain")]
+    pub container: Container,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -303,6 +306,7 @@ impl Session {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             split_stereo: false,
+            container: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
