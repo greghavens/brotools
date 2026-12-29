@@ -13,6 +13,7 @@ mod edit_menus;
 mod edits;
 mod faces;
 mod floats;
+mod follow;
 mod freeze;
 mod groups;
 mod hear;
@@ -1127,8 +1128,9 @@ impl Studio {
                 let mut next = before.clone();
                 let clear = matches!(a, Action::ClearRange);
                 let close = self.mode == tools::Mode::Shuffle;
+                let follow = !self.editing.apart;
                 let changed = edits::permit(self.allowed(), &mut next, |doc| match clear {
-                    true => clipboard::clear(doc, &span, close),
+                    true => clipboard::clear(doc, &span, close, follow),
                     false => clipboard::separate(doc, &span),
                 })?;
                 if !changed {
@@ -1147,7 +1149,7 @@ impl Studio {
                 let doc = self.doc.as_ref().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
                 let range = span.range();
-                let audio = clipboard::Audio::range(doc, &span)?;
+                let audio = clipboard::Audio::range(doc, &span, !self.editing.apart)?;
                 let upper = Some(audio.upper(doc, &span));
                 if cut {
                     self.run(Action::ClearRange)?;
@@ -1169,10 +1171,10 @@ impl Studio {
                 let at = area.range.start;
                 let (audio, i) = if grouped {
                     let first = *area.tracks.first().ok_or("choose a clip")?;
-                    let audio = clipboard::Audio::members(doc, &area)?;
+                    let audio = clipboard::Audio::members(doc, &area, !self.editing.apart)?;
                     (audio, first)
                 } else {
-                    (clipboard::Audio::copy(doc, i, j)?, i)
+                    (clipboard::Audio::copy(doc, i, j, !self.editing.apart)?, i)
                 };
                 if cut {
                     self.run(Action::Delete)?;
@@ -1216,11 +1218,12 @@ impl Studio {
                     }
                 };
                 let shuffle = self.mode == tools::Mode::Shuffle;
+                let follow = !self.editing.apart;
                 if let Some(audio) = held.filter(|a| a.is_range()) {
                     let (track, old) = goal.ok_or("click the target lane first")?;
                     let at = old.start;
                     let pasted = edits::permit(self.allowed(), &mut next, |doc| {
-                        audio.replace(doc, track, old, shuffle)
+                        audio.replace(doc, track, old, shuffle, follow)
                     })?;
                     if next != before {
                         self.refresh(next, self.path.clone(), self.pool.clone())?;
@@ -1242,13 +1245,13 @@ impl Studio {
                     // Not on a hidden track.
                     self.area()?;
                     let (i, j) = self.selection.ok_or("select a clip to duplicate")?;
-                    let audio = clipboard::Audio::copy(&before, i, j)?;
+                    let audio = clipboard::Audio::copy(&before, i, j, follow)?;
                     let source = &before.tracks[i].clips[j];
                     let at = source
                         .start
                         .checked_add(source.frames)
                         .ok_or("timeline overflow")?;
-                    audio.paste(&mut next, i, at..at, false)?
+                    audio.paste(&mut next, i, at..at, false, follow)?
                 } else {
                     let (i, old) = goal.ok_or("click the target lane first")?;
                     if !before.is_shown(i) {
@@ -1256,7 +1259,7 @@ impl Studio {
                     }
                     let held = held.ok_or("copy an audio clip first")?;
                     edits::permit(self.allowed(), &mut next, |doc| {
-                        held.paste(doc, i, old, shuffle)
+                        held.paste(doc, i, old, shuffle, follow)
                     })?
                 };
                 let clip = &next.tracks[chosen.0].clips[chosen.1];
