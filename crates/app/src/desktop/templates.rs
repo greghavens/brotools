@@ -73,24 +73,14 @@ fn emptied(doc: &Session) -> Session {
 }
 /// Copy a session and all it needs into a new folder, as a template.
 fn save(doc: &Session, from: &Path, to: &Path, pool: Option<&MediaPool>) -> Result<PathBuf> {
-    let name = to.file_name().ok_or("type a name for the template")?;
-    let made = doc.collect_with_pool(from, to, None, pool)?;
-    let mut file = name.to_os_string();
-    file.push(".");
-    file.push(SUFFIX);
-    let file = to.join(file);
-    std::fs::rename(made, &file)?;
-    Ok(file)
+    let name = to.file_name().and_then(|n| n.to_str());
+    let name = name.ok_or("type a name for the template")?;
+    doc.collect_as(from, to, &format!("{name}.{SUFFIX}"), None, pool)
 }
 /// Begin a session from a template, in a folder that does not exist yet.
 pub(super) fn begin(template: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
-    let doc = Session::load(template)?;
-    let made = doc.collect_media(template, folder, None)?;
-    let path = folder.join(format!("{name}.brotools"));
-    if made != path {
-        std::fs::rename(made, &path)?;
-    }
-    Ok(path)
+    let name = format!("{name}.brotools");
+    Session::load(template)?.collect_as(template, folder, &name, None, None)
 }
 
 /// What the Save Session Template dialog holds.
@@ -158,8 +148,9 @@ impl Saving {
             ui.colored_label(C::LIGHT_RED, &self.error);
         }
     }
-    /// The folder to write, below the settings folder.
-    fn place(&self, root: &Path) -> Result<PathBuf> {
+    /// The folder to write, below the settings folder, and whether its category
+    /// is new.
+    fn place(&self, root: &Path) -> Result<(PathBuf, bool)> {
         if root.as_os_str().is_empty() {
             return Err("there is no settings folder".into());
         }
@@ -169,8 +160,9 @@ impl Saving {
         if to.try_exists()? {
             return Err("a template with this name exists, choose another name".into());
         }
+        let fresh = !folder.try_exists()?;
         std::fs::create_dir_all(&folder)?;
-        Ok(to)
+        Ok((to, fresh))
     }
 }
 
@@ -206,17 +198,27 @@ impl Studio {
             true => doc.clone(),
             false => emptied(doc),
         };
-        let to = if saving.install {
+        let (to, fresh) = if saving.install {
             saving.place(self.rack.shelf.root())?
         } else {
             let dialog = FileDialog::new().set_title("Save As Template");
             let Some(to) = dialog.set_file_name(saving.name.trim()).save_file() else {
                 return Ok(false);
             };
-            to
+            (to, false)
         };
         let (from, pool) = (self.path.clone(), self.pool.clone());
-        let job = move || save(&doc, &from, &to, Some(&pool)).map_err(|e| e.to_string());
+        let job = move || {
+            let made = save(&doc, &from, &to, Some(&pool));
+            if made.is_err()
+                && fresh
+                && let Some(category) = to.parent()
+            {
+                // Goes only while nothing is in it.
+                let _ = std::fs::remove_dir(category);
+            }
+            made.map_err(|e| e.to_string())
+        };
         let worker = thread::Builder::new().name("template".into());
         self.collection = Some(worker.spawn(job)?);
         self.status = "Saving the template".into();
@@ -298,6 +300,14 @@ mod tests {
         assert!(studio.write_template(&saving("a/b", true)).is_err());
         let usual = home(&dir.path().join("Plug-In Settings"));
         assert_eq!(usual, dir.path().join(FOLDER));
+        // The folder of this name would fit, its file does not.
+        let long = Saving {
+            fresh: Some("Drums".into()),
+            ..saving(&"x".repeat(250), true)
+        };
+        assert!(studio.write_template(&long)?);
+        assert!(finish(&mut studio).is_err());
+        assert_eq!(shelf(&root).keys().collect::<Vec<_>>(), [FIRST]);
         // The open session is still the one it was.
         assert_eq!((&studio.path, studio.dirty()), (&path, false));
 
@@ -310,6 +320,9 @@ mod tests {
             let path = begin(template, &dir.path().join(name), "Friday")?;
             assert_eq!(path, dir.path().join(name).join("Friday.brotools"));
             assert!(begin(template, &dir.path().join(name), "Friday").is_err());
+            let long = "x".repeat(250);
+            assert!(begin(template, &dir.path().join(&long), &long).is_err());
+            assert!(!dir.path().join(&long).exists());
             studio.run(Action::Open(path.clone()))?;
             assert_eq!(std::fs::read(template)?, before);
             sessions.push(Session::load(&path)?);
