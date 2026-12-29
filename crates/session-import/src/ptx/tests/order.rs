@@ -71,7 +71,7 @@ fn held(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     blocks
 }
 /// Gives the tracks these numbers in all three lists.
-fn numbered(blocks: &mut [Vec<u8>], numbers: [u8; 6]) {
+pub(super) fn numbered(blocks: &mut [Vec<u8>], numbers: [u8; 6]) {
     let list = blocks.iter_mut().find(|b| b[7..9] == [0x19, 0x25]).unwrap();
     for (n, number) in (1..).zip(numbers) {
         for at in 0..list.len() - 8 {
@@ -201,10 +201,10 @@ fn fewer_in_a_marker(b: &mut Vec<u8>) {
     let row = [&row[..keep], &each(0x2506, 3, 1)].concat();
     *b = super::list(0x2030, &[block(0x2077, 14, &row)]);
 }
-#[test]
-fn an_unknown_layout_keeps_its_order() {
-    type Edit = (&'static str, u16, fn(&mut Vec<u8>));
-    let cases: [Edit; 11] = [
+/// Something the lists of tracks never had, and the table that has it.
+type Edit = (&'static str, u16, fn(&mut Vec<u8>));
+pub(super) fn odd_layouts() -> [Edit; 11] {
+    [
         ("number of a track", 0x2519, |b| *b.last_mut().unwrap() = 1),
         ("list of all tracks", 0x2107, |b| {
             *b = block(0x2107, 1, &[0; 12]);
@@ -239,8 +239,11 @@ fn an_unknown_layout_keeps_its_order() {
         ("bytes behind the folders", 0x210c, |b| {
             *b = block(0x210c, 1, &[0; 5]);
         }),
-    ];
-    for (what, kind, edit) in cases {
+    ]
+}
+#[test]
+fn an_unknown_layout_keeps_its_order() {
+    for (what, kind, edit) in odd_layouts() {
         let mut blocks = tables(&[]);
         let own = kind.to_le_bytes();
         edit(blocks.iter_mut().find(|b| b[7..9] == own).unwrap());
