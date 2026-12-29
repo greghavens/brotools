@@ -288,6 +288,7 @@ impl Studio {
                             ui.disable();
                         }
                         let shown = RATES.iter().find(|r| r.0 == fresh.rate).map_or("", |r| r.1);
+                        let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
                         egui::ComboBox::from_id_salt("rate")
                             .selected_text(shown)
                             .show_ui(ui, |ui| {
