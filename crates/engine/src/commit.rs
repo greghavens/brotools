@@ -99,8 +99,16 @@ impl Session {
         project: &Path,
         pool: &mut MediaPool,
         options: &Commit,
+        reserved: &Reserved,
         watch: &Watch,
     ) -> Result<Committed> {
+        // Both sides of a linked pair are one track.
+        let mut options = options.clone();
+        for i in options.tracks.clone() {
+            self.source(i)?;
+            options.tracks.extend(self.sides(i));
+        }
+        let options = &options;
         let range = self.audible(options.range.as_ref())?;
         let mut jobs = Vec::new();
         for &i in &options.tracks {
@@ -120,19 +128,16 @@ impl Session {
         let silent = vec![vec![]; jobs.len()];
         self.placed(options, &jobs, silent, last)?;
         let root = parent(project).canonicalize()?;
-        let mut files = Vec::new();
-        let made = self
-            .render(project, pool, &jobs, &root, "cm", watch, &mut files)
-            .and_then(|clips| self.placed(options, &jobs, clips, last));
-        match made {
+        let made = self.render(project, pool, &jobs, &root, "cm", (reserved, watch))?;
+        match self.placed(options, &jobs, made.clips, last) {
             Ok((doc, tracks)) => {
                 *self = doc;
-                Ok(Committed { tracks, files })
+                Ok(Committed {
+                    tracks,
+                    files: made.files,
+                })
             }
-            Err(e) => {
-                render::discard(&files);
-                Err(e)
-            }
+            Err(e) => Err(render::discard(&made.files, e)),
         }
     }
     /// The part of a selection that lies inside the session.
@@ -171,7 +176,7 @@ impl Session {
             if !options.groups {
                 if !options.volume {
                     self.apply(&mut new, &self.masters(i), &mut lanes)?;
-                    new.mute |= self.vcas(i).any(|v| self.is_muted(v));
+                    new.mute |= self.is_led_mute(i);
                 }
                 new.props.groups.clear();
             }
@@ -224,6 +229,7 @@ impl Session {
         project: &Path,
         pool: &mut MediaPool,
         options: &Bounce,
+        reserved: &Reserved,
         watch: &Watch,
     ) -> Result<Vec<PathBuf>> {
         let base = options.name.trim();
@@ -244,6 +250,14 @@ impl Session {
             if let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
                 return Err(format!("{} already exists", path.display()).into());
             }
+            let home = options.folder.canonicalize();
+            let whole = |p: &&PathBuf| match (&home, p.file_name()) {
+                (Ok(home), Some(name)) => reserved.contains(&home.join(name)),
+                _ => reserved.contains(p),
+            };
+            if let Some(path) = paths.iter().find(whole) {
+                return Err(format!("{} is still needed by this session", path.display()).into());
+            }
             let job = Job {
                 volume: options.volume,
                 masters: true,
@@ -258,44 +272,42 @@ impl Session {
         if jobs.is_empty() {
             return Err("select a track first".into());
         }
-        let mut files = Vec::new();
-        let done = std::fs::create_dir_all(&options.folder)
-            .map_err(Into::into)
-            .and_then(|()| {
-                let count = jobs.len() as f32;
-                for (n, (job, paths)) in jobs.iter().enumerate() {
-                    let progress = |share: f32| watch.reach((n as f32 + share) / count);
-                    let made = self.print_track(project, pool, job, &options.folder, progress)?;
-                    let Some(piece) = made.into_iter().next() else {
-                        let name = &self.tracks[job.track].name;
-                        return Err(format!("there is no audio on {name}").into());
-                    };
-                    let [whole, left, right] = paths;
-                    let both = [(Mode::Left, left), (Mode::Right, right)];
-                    let wide = piece.wide || job.pan;
-                    let wanted = match options.format {
-                        _ if !wide => vec![(Mode::Left, whole)],
-                        Format::Interleaved => vec![(Mode::Stereo, whole)],
-                        Format::Mono => vec![(Mode::Sum, whole)],
-                        Format::MultipleMono => both.to_vec(),
-                    };
-                    for (mode, path) in wanted {
-                        let file =
-                            piece.copy(&options.folder, self.sample_rate, mode, options.depth)?;
-                        file.as_file().sync_all()?;
-                        file.persist_noclobber(path)
-                            .map_err(|e| format!("{}: {}", path.display(), e.error))?;
-                        files.push(path.clone());
-                    }
-                }
-                watch.reach(1.)
-            });
-        match done {
-            Ok(()) => Ok(files),
-            Err(e) => {
-                render::discard(&files);
-                Err(e)
+        std::fs::create_dir_all(&options.folder)?;
+        // Nothing shows in the folder before all of it is there.
+        let mut ready = Vec::new();
+        let count = jobs.len() as f32;
+        for (n, (job, paths)) in jobs.iter().enumerate() {
+            let progress = |share: f32| watch.reach((n as f32 + share) / count);
+            let made = self.print_track(project, pool, job, &options.folder, progress)?;
+            let Some(piece) = made.into_iter().next() else {
+                let name = &self.tracks[job.track].name;
+                return Err(format!("there is no audio on {name}").into());
+            };
+            let [whole, left, right] = paths;
+            let both = [(Mode::Left, left), (Mode::Right, right)];
+            let wide = piece.wide || job.pan;
+            let wanted = match options.format {
+                _ if !wide => vec![(Mode::Left, whole)],
+                Format::Interleaved => vec![(Mode::Stereo, whole)],
+                Format::Mono => vec![(Mode::Sum, whole)],
+                Format::MultipleMono => both.to_vec(),
+            };
+            for (mode, path) in wanted {
+                let (rate, depth) = (self.sample_rate, options.depth);
+                let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
+                file.as_file().sync_all()?;
+                ready.push((file, path));
             }
         }
+        watch.reach(1.)?;
+        let mut files = Vec::new();
+        for (file, path) in ready {
+            if let Err(e) = file.persist_noclobber(path) {
+                let e = format!("{}: {}", path.display(), e.error);
+                return Err(render::discard(&files, e.into()));
+            }
+            files.push(path.clone());
+        }
+        Ok(files)
     }
 }
