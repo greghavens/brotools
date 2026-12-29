@@ -32,7 +32,7 @@ impl Session {
                 let Some(was) = note.was.as_deref().cloned() else {
                     continue;
                 };
-                let long = note.stop - note.start;
+                let (long, began) = (note.stop - note.start, note.start);
                 if what.timing {
                     let start = note.start.checked_add_signed(was.start.unwrap_or(0));
                     note.start = start.ok_or_else(|| {
@@ -41,10 +41,11 @@ impl Session {
                 }
                 note.stop = match what.duration {
                     true => note.start.checked_add(was.length.unwrap_or(long)),
-                    // One without a length was never heard.
-                    false if long == 0 && note.stop != note.start => note.start.checked_add(1),
-                    false if long > 0 && note.stop <= note.start => {
-                        let text = "ends ahead of where it was played. Restore the duration too";
+                    // One without a length was never heard, and stays so.
+                    false
+                        if note.start != began && (long == 0 || note.stop <= note.start) =>
+                    {
+                        let text = "has no end behind the place it was played at. Restore the duration too";
                         return Err(format!("a note on {name} {text}").into());
                     }
                     false => Some(note.stop),
