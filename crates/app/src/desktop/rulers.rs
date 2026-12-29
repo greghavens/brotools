@@ -236,6 +236,14 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
         other => show(other, to - from, bars),
     }
 }
+/// The frame of a place that is written like this. A length starts at zero.
+pub(super) fn read(units: Units, text: &str, bars: &Bars) -> Option<u64> {
+    match units {
+        Units::Bars => Some(bars.at(beats::parts(text, [1, 1, 0]).ok()?)),
+        Units::Timecode => bars.code.spot(bars.code.rate.read(text.trim())?, bars.rate),
+        _ => edit_dialogs::read_length(units, text, 0, true, bars),
+    }
+}
 /// Round timecodes in view. Those that drop frame skips give way to the next.
 pub(super) fn timecodes(
     view: std::ops::Range<u64>,
