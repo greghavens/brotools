@@ -1744,6 +1744,23 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn windows_still_follow_after_the_undo_of_a_color() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let app = &mut desk.studio;
+        let color = edits::Command::Color(edits::Paint::Tracks, Some([1, 2, 3]));
+        app.pick(0);
+        app.run(Action::Command(color))?;
+        app.run(Action::Undo(false))?;
+        assert!(app.rack.plan.is_none());
+        let mut next = app.doc.clone().unwrap();
+        let first = brotools_engine::Track::auxiliary("First".into());
+        next.tracks.insert(0, first);
+        let (path, pool) = (app.path.clone(), app.pool.clone());
+        app.refresh(next, path, pool)?;
+        assert_eq!(app.rack.open[0].track, 1);
+        Ok(())
+    }
+    #[test]
     fn windows_and_settings_follow_their_inserts() -> Result<()> {
         let mut desk = Desk::new(&["comp", "comp"])?;
         let ratio = |r: f32| Params::from([("ratio".into(), r)]);

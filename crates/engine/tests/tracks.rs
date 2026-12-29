@@ -965,18 +965,16 @@ fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
     assert!(b.doc.turn(vca, Control::Left, 0.5, false).is_err());
     b.render()?;
 
-    for i in 0..2 {
-        b.doc.tracks[i]
-            .inserts
-            .push(brotools_engine::plugins::Insert {
-                plugin: "strip".into(),
-                bypass: false,
-                params: Default::default(),
-                key: None,
-                compatibility: None,
-                original_state: None,
-                impulse: None,
-            });
+    for track in &mut b.doc.tracks[..2] {
+        track.inserts.push(brotools_engine::plugins::Insert {
+            plugin: "strip".into(),
+            bypass: false,
+            params: Default::default(),
+            key: None,
+            compatibility: None,
+            original_state: None,
+            impulse: None,
+        });
     }
     b.doc.set_param(0, 0, "trim", 6.)?;
     assert_eq!(b.doc.tracks[1].inserts[0].params["trim"], 6.);

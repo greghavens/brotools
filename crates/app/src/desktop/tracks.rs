@@ -860,7 +860,7 @@ impl Studio {
                     let on = self.selection == Some((i, j));
                     let (r, press) = row(ui, n, on);
                     let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
-                    icons::mark(ui, icon, "track-audio", color(doc, i));
+                    icons::mark(ui, icon, "track-audio", clip_color(doc, i, j));
                     let place = Rect::from_min_max(r.min + vec2(20., 0.), r.max);
                     fitted(ui, place, 11., C::WHITE, name);
                     press.widget_info(|| {
@@ -937,6 +937,12 @@ pub(super) fn row(ui: &mut egui::Ui, n: impl std::hash::Hash, on: bool) -> (Rect
     }
     (r, press)
 }
+/// A clip's own colour, or that of its track.
+pub(super) fn clip_color(doc: &Session, i: usize, j: usize) -> C {
+    let clip = doc.tracks.get(i).and_then(|t| t.clips.get(j));
+    let own = clip.and_then(|c| c.props.color);
+    own.map_or_else(|| color(doc, i), palette::paint)
+}
 /// Colours by kind of track, a little apart from their neighbours.
 pub(super) fn color(doc: &Session, i: usize) -> C {
     const AUDIO: [C; 4] = [
@@ -945,8 +951,8 @@ pub(super) fn color(doc: &Session, i: usize) -> C {
         C::from_rgb(112, 124, 200),
         C::from_rgb(92, 168, 138),
     ];
-    if let Some([r, g, b]) = doc.tracks.get(i).and_then(|t| t.props.color) {
-        return C::from_rgb(r, g, b);
+    if let Some(chosen) = doc.tracks.get(i).and_then(|t| t.props.color) {
+        return palette::paint(chosen);
     }
     match doc.tracks.get(i).map(art) {
         Some("track-aux") => C::from_rgb(110, 160, 84),

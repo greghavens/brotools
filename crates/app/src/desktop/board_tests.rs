@@ -1142,3 +1142,43 @@ fn a_dragged_clip_stands_for_its_own_group() -> Result<()> {
     assert_eq!(edits::picked(doc(&w), (1, 0))?, [(1, 0)].into());
     Ok(())
 }
+#[test]
+fn a_color_goes_to_the_chosen_tracks_that_show() -> Result<()> {
+    let mut w = outer()?;
+    let red = Some([200, 0, 0]);
+    let paint = |w: &mut Window, color| {
+        let color = edits::Command::Color(edits::Paint::Tracks, color);
+        w.studio.run(Action::Command(color))
+    };
+    let colors = |w: &Window| {
+        let all = doc(w).tracks.iter().map(|t| t.props.color.is_some());
+        all.collect::<Vec<_>>()
+    };
+    w.studio.choose(set([0, 2]));
+    paint(&mut w, red)?;
+    assert_eq!(colors(&w), [true, false, true]);
+    undo(&mut w);
+    act(&mut w, Do::Eye(1));
+    span(&mut w, [0, 2], 1_000..2_000);
+    paint(&mut w, red)?;
+    assert_eq!(colors(&w), [true, false, true]);
+    Ok(())
+}
+#[test]
+fn tracks_that_differ_only_in_color_are_told_apart() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| {
+        d.tracks[1] = d.tracks[0].clone();
+        d.tracks[1].props.color = Some([200, 0, 0]);
+        d.tracks[1].props.mark = Default::default();
+        d.mark_tracks();
+        Ok(())
+    })?;
+    w.studio.answer(1, tracks::Ask::Solo(solo::Press::Toggle));
+    w.studio
+        .rework("", |d, _, _| d.move_tracks(&set([1]), 0, None))?;
+    assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
+    undo(&mut w);
+    assert!(w.studio.solo.has(1) && !w.studio.solo.has(0));
+    Ok(())
+}

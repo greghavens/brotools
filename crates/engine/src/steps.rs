@@ -42,7 +42,7 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         kinds.push(clips(&changed));
     }
     type Differs = fn(&Track, &Track) -> bool;
-    let fields: [(&str, Differs); 13] = [
+    let fields: [(&str, Differs); 14] = [
         ("Rename Track", |a, b| a.name != b.name),
         ("Volume", |a, b| a.gain != b.gain),
         ("Pan", |a, b| a.balance != b.balance || a.pan != b.pan),
@@ -58,6 +58,7 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         ("Show or Hide Tracks", |a, b| {
             a.props.hidden != b.props.hidden
         }),
+        ("Track Color", |a, b| a.props.color != b.props.color),
         ("Folders", |a, b| {
             (a.props.folder, a.props.within) != (b.props.folder, b.props.within)
         }),
@@ -140,7 +141,10 @@ fn clip(a: &Clip, b: &Clip) -> &'static str {
         fades: b.fades,
         ..a.clone()
     };
+    let mut colored = a.clone();
+    colored.props.color = b.props.color;
     for (made, name) in [
+        (colored, "Clip Color"),
         (moved, "Move Clips"),
         (muted, "Mute Clips"),
         (louder, "Clip Gain"),

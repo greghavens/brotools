@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 pub(super) enum Dialog {
     Session(Fresh),
+    Template(templates::Saving),
     Revert,
     Tracks(Vec<Row>),
     Scroll { typed: String, at: usize },
@@ -16,6 +17,10 @@ pub(super) struct Fresh {
     name: String,
     folder: PathBuf,
     rate: u32,
+    /// The template to begin from, while that option is on.
+    from: Option<PathBuf>,
+    group: String,
+    shelf: templates::Shelf,
     error: String,
 }
 const RATES: [(u32, &str); 6] = [
@@ -129,6 +134,7 @@ impl Studio {
     pub(super) fn new_session(&mut self) {
         let folder = std::env::home_dir().unwrap_or_default();
         let documents = folder.join("Documents");
+        let shelf = templates::shelf(self.rack.shelf.root());
         self.dialog = Some(Dialog::Session(Fresh {
             name: "Untitled".into(),
             folder: if documents.is_dir() {
@@ -137,8 +143,28 @@ impl Studio {
                 folder
             },
             rate: 48_000,
+            from: None,
+            group: shelf.keys().next().cloned().unwrap_or_default(),
+            shelf,
             error: String::new(),
         }));
+    }
+    /// Opening a template begins a session from it.
+    pub(super) fn new_from(&mut self, template: PathBuf) {
+        self.new_session();
+        if let Some(Dialog::Session(fresh)) = &mut self.dialog {
+            let of = |(_, at): &(String, PathBuf)| *at == template;
+            let known = fresh.shelf.iter().find(|(_, all)| all.iter().any(of));
+            if let Some(group) = known.map(|(group, _)| group.clone()) {
+                fresh.group = group;
+            } else {
+                let name = template.file_stem().unwrap_or_default();
+                let one = (name.to_string_lossy().into_owned(), template.clone());
+                fresh.group = "Opened".into();
+                fresh.shelf.entry("Opened".into()).or_default().push(one);
+            }
+            fresh.from = Some(template);
+        }
     }
     pub(super) fn new_tracks(&mut self) {
         if self.doc.is_some() {
@@ -175,14 +201,16 @@ impl Studio {
         if self.dirty() {
             return Err("save changes to the open session first".into());
         }
-        let name = fresh.name.trim();
-        let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
-        if name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains(odd) {
-            return Err("this name cannot be used for a file".into());
-        }
+        let name = templates::file_name(&fresh.name)?;
         let folder = fresh.folder.join(name);
         if recovery::is_snapshot(&folder.join(format!("{name}.brotools"))) {
             return Err("names that end like this are kept for autosaves".into());
+        }
+        if let Some(template) = &fresh.from {
+            let path = templates::begin(template, &folder, name)?;
+            self.run(Action::Open(path))?;
+            self.status = format!("Created {}", folder.display());
+            return Ok(());
         }
         std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let path = folder.join(format!("{name}.brotools"));
@@ -296,7 +324,12 @@ impl Studio {
                         });
                         ui.end_row();
                         ui.label("Sample Rate:");
+                        // A template has a rate of its own.
+                        if fresh.from.is_some() {
+                            ui.disable();
+                        }
                         let shown = RATES.iter().find(|r| r.0 == fresh.rate).map_or("", |r| r.1);
+                        let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
                         egui::ComboBox::from_id_salt("rate")
                             .selected_text(shown)
                             .show_ui(ui, |ui| {
@@ -306,10 +339,15 @@ impl Studio {
                             });
                         ui.end_row();
                     });
+                template_list(ui, fresh);
                 if !fresh.error.is_empty() {
                     ui.colored_label(C::LIGHT_RED, &fresh.error);
                 }
                 buttons(ui, "Create", &mut ok, &mut done);
+            }
+            Dialog::Template(saving) => {
+                saving.show(ui);
+                buttons(ui, "OK", &mut ok, &mut done);
             }
             Dialog::Revert => {
                 ui.heading("Revert to Saved");
@@ -373,6 +411,17 @@ impl Studio {
                 }
                 Ok(())
             }
+            Dialog::Template(saving) => {
+                match self.write_template(saving) {
+                    Ok(true) => {}
+                    Ok(false) => self.dialog = Some(dialog),
+                    Err(e) => {
+                        saving.error = e.to_string();
+                        self.dialog = Some(dialog);
+                    }
+                }
+                Ok(())
+            }
             Dialog::Revert => self.revert(),
             Dialog::Tracks(rows) => self.add_tracks(rows),
             Dialog::Scroll { typed, at } => {
@@ -392,6 +441,52 @@ impl Studio {
             self.board.before = None;
         }
     }
+}
+/// Choose a template by its category.
+fn template_list(ui: &mut egui::Ui, fresh: &mut Fresh) {
+    let any = fresh.shelf.values().any(|all| !all.is_empty());
+    let mut on = fresh.from.is_some();
+    let first = |fresh: &Fresh| Some(fresh.shelf.get(&fresh.group)?.first()?.1.clone());
+    let check = egui::Checkbox::new(&mut on, "Create From Template");
+    let check = ui.add_enabled(any, check);
+    if check
+        .on_disabled_hover_text("File > Save As Template makes one")
+        .changed()
+    {
+        // Begin with a category that has something in it.
+        if first(fresh).is_none()
+            && let Some((group, _)) = fresh.shelf.iter().find(|(_, all)| !all.is_empty())
+        {
+            fresh.group = group.clone();
+        }
+        fresh.from = first(fresh).filter(|_| on);
+    }
+    if !on {
+        return;
+    }
+    let before = fresh.group.clone();
+    egui::ComboBox::from_label("Template Group")
+        .selected_text(&fresh.group)
+        .show_ui(ui, |ui| {
+            for (name, all) in &fresh.shelf {
+                let row = egui::Button::selectable(*name == fresh.group, name);
+                if ui.add_enabled(!all.is_empty(), row).clicked() {
+                    fresh.group = name.clone();
+                }
+            }
+        });
+    if fresh.group != before {
+        fresh.from = first(fresh);
+    }
+    let list = egui::ScrollArea::vertical().max_height(150.);
+    list.auto_shrink([false, true]).show(ui, |ui| {
+        for (name, at) in fresh.shelf.get(&fresh.group).into_iter().flatten() {
+            let on = fresh.from.as_ref() == Some(at);
+            if ui.selectable_label(on, name).clicked() {
+                fresh.from = Some(at.clone());
+            }
+        }
+    });
 }
 /// Tracks whose names begin with what was typed, in either case.
 fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
@@ -482,6 +577,9 @@ mod tests {
             name: name.into(),
             folder: dir.path().into(),
             rate: 96_000,
+            from: None,
+            group: String::new(),
+            shelf: Default::default(),
             error: String::new(),
         }
     }

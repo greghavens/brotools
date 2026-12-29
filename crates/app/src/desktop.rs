@@ -20,6 +20,7 @@ mod menus;
 mod mix;
 mod names;
 mod notes;
+mod palette;
 mod plugins;
 mod preflight;
 mod presets;
@@ -31,6 +32,7 @@ mod solo;
 mod sounds;
 mod strip;
 mod surfaces;
+mod templates;
 mod tempo;
 mod toolbar;
 mod tools;
@@ -88,7 +90,15 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
 }
 
 fn openable() -> Vec<&'static str> {
-    let mut all = vec!["brotools", "json", "mid", "midi", "wav", "bwf"];
+    let mut all = vec![
+        "brotools",
+        templates::SUFFIX,
+        "json",
+        "mid",
+        "midi",
+        "wav",
+        "bwf",
+    ];
     all.extend(brotools_session_import::FOREIGN);
     all
 }
@@ -204,6 +214,7 @@ struct Studio {
     selection: Option<(usize, usize)>,
     solo: solo::Solo,
     floats: floats::Floats,
+    palette: palette::Palette,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
     zoom: f32,
@@ -581,6 +592,22 @@ impl Studio {
     fn refresh(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         let steady = std::mem::take(&mut self.editing.steady);
         self.commit_pending_mix();
+        // Two tracks that differ only in color can have changed places.
+        let still = |old: &Session| {
+            let places = doc.places_since(old).into_iter().flatten().enumerate();
+            old.recolored(&doc)
+                && places.filter(|(i, p)| *p == Some(*i)).count() == doc.tracks.len()
+        };
+        if self.path == path && self.doc.as_ref().is_some_and(still) {
+            // Nothing that is playing or selected has changed.
+            // Going through several steps can still have moved the windows.
+            if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
+                self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
+            }
+            self.doc = Some(doc);
+            self.recovery.changed();
+            return Ok(());
+        }
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
@@ -702,6 +729,10 @@ impl Studio {
                 }
                 if self.dirty() {
                     return Err("save changes before opening another project".into());
+                }
+                if templates::is_template(&p) {
+                    self.new_from(p);
+                    return Ok(());
                 }
                 let snapshot = recovery::is_snapshot(&p);
                 let foreign = brotools_session_import::is_foreign(&p);
@@ -2008,10 +2039,12 @@ impl Studio {
                     {
                         let hit = find(from);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
-                        self.paste_target = Some(i);
-                        self.board.pick(i);
-                        self.selection = hit.map(|h| (i, h.0));
-                        self.span = None;
+                        if zone != tools::Zone::Zoom {
+                            self.paste_target = Some(i);
+                            self.board.pick(i);
+                            self.selection = hit.map(|h| (i, h.0));
+                            self.span = None;
+                        }
                         self.drag = match (zone, hit) {
                             (tools::Zone::Zoom, _) => None,
                             (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
@@ -2036,12 +2069,13 @@ impl Studio {
                     {
                         let hit = find(at);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
-                        self.paste_target = Some(i);
-                        self.board.pick(i);
-                        self.span = None;
                         if zone == tools::Zone::Zoom {
+                            // Looking closer selects nothing.
                             zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
                         } else {
+                            self.paste_target = Some(i);
+                            self.board.pick(i);
+                            self.span = None;
                             self.selection = hit.map(|h| (i, h.0));
                             action = Some(Action::Seek(pointer_frame(at.x)));
                             if self.mode == tools::Mode::Spot && zone == tools::Zone::Grab {
@@ -2057,6 +2091,7 @@ impl Studio {
                     }
                     for &j in &order {
                         let clip = &track.clips[j];
+                        let color = tracks::clip_color(doc, i, j);
                         let selected = chosen_clips.contains(&(i, j));
                         let whole = place(clip);
                         let (x1, x2) = (whole.left(), whole.right());
