@@ -121,23 +121,37 @@ impl<'a> Fit<'a> {
         fit.bends.dedup_by_key(|b| b.0);
         Ok(fit)
     }
+    /// Where a frame goes, counted from the start there and ahead of it too.
+    fn spot(&self, frame: u64) -> Result<i128> {
+        let tick = self.origin as f64 + self.beats.tick(frame);
+        Ok(match tick < 0. {
+            true => -1,
+            false => i128::from(frame_of(self.score, tick)?) - i128::from(self.to.start),
+        })
+    }
     fn place(&self, frame: u64) -> Result<u64> {
-        let new = frame_of(self.score, self.origin as f64 + self.beats.tick(frame))?;
         let last = self.to.end - self.to.start - 1;
-        Ok(new.saturating_sub(self.to.start).min(last))
+        Ok(self.spot(frame)?.clamp(0, last.into()) as u64)
     }
     fn points<P: Point>(&self, points: &[P]) -> Result<Vec<P>> {
         let (Some(first), Some(end)) = (points.first(), points.last()) else {
             return Ok(vec![]);
         };
-        let mut all = Vec::with_capacity(points.len() + self.bends.len());
-        for p in points {
+        let mut all = Vec::with_capacity(points.len() + self.bends.len() + 1);
+        // What comes ahead of the start there is only heard as the value at it.
+        let ahead = tick_of(self.score, self.to.start)? - self.origin as f64;
+        let ahead = self.beats.frame(ahead);
+        if ahead > first.frame() {
+            all.extend(value(points, ahead).map(|p| (ahead, 0, p)));
+        }
+        for p in points.iter().filter(|p| p.frame() >= ahead) {
             all.push((p.frame(), self.place(p.frame())?, *p));
         }
         // A straight line bends where the tempo changes.
         for &(from, to) in &self.bends {
             let new = value(points, from).filter(|p| !p.step());
-            if let Some(new) = new.filter(|_| first.frame() < from && from < end.frame()) {
+            if let Some(new) = new.filter(|_| first.frame().max(ahead) < from && from < end.frame())
+            {
                 all.push((from, to, new));
             }
         }
@@ -166,10 +180,12 @@ impl<'a> Fit<'a> {
     fn apply(&self, old: &Automation) -> Result<Automation> {
         let frames = self.to.end - self.to.start;
         let near = |a: u64, b: u64| a.abs_diff(b) <= 1;
-        let last = old.frames.saturating_sub(1);
+        let ends =
+            |at: u64| Ok::<_, Box<dyn std::error::Error>>(self.spot(at)?.abs_diff(at.into()) <= 1);
         // Places are rounded to frames before and after.
         if old.frames == frames
-            && near(self.place(last)?, last)
+            && ends(0)?
+            && ends(frames)?
             && self.bends.iter().all(|b| near(b.0, b.1))
         {
             return Ok(old.clone());
@@ -241,7 +257,7 @@ pub(super) fn repeated(
     let score = Score::compile(doc)?;
     let sizes = parts.iter().map(|p| p.1.size()).sum::<u64>();
     if sizes.saturating_mul(times.into()) > MOST {
-        return Err("the range holds too many copies".into());
+        return Err(FULL.into());
     }
     let first = phrases::first_tick(&score, range.end)?;
     let place = |n: u64| {
@@ -261,6 +277,8 @@ pub(super) fn repeated(
             (*i, new)
         })
         .collect::<Vec<_>>();
+    // Tempo changes add points.
+    let mut left = MOST;
     let mut at = after.start;
     for n in 0..u64::from(times) {
         let end = match n + 1 == u64::from(times) {
@@ -270,7 +288,9 @@ pub(super) fn repeated(
         if at < end {
             let fit = Fit::new(&score, &beats, place(n)?, at..end)?;
             for ((_, all), (_, old)) in out.iter_mut().zip(parts) {
-                all.append(&fit.apply(old)?);
+                let new = fit.apply(old)?;
+                left = left.checked_sub(new.size()).ok_or(FULL)?;
+                all.append(&new);
             }
             at = end;
         }
@@ -366,20 +386,24 @@ fn value<P: Point>(points: &[P], frame: u64) -> Option<P> {
 }
 /// Remove those of the points made at these frames that change nothing.
 fn tidy<P: Point>(points: &mut Vec<P>, made: &[u64]) {
-    for frame in made {
-        let Ok(n) = points.binary_search_by_key(frame, |p| p.frame()) else {
-            continue;
-        };
-        let spot = points[n].spot();
-        let same = |p: Option<&P>| p.is_none_or(|p| p.spot() == spot);
-        let before = n.checked_sub(1).and_then(|n| points.get(n));
-        let after = points.get(n + 1);
-        let held = before.is_some_and(|p| p.step()) && points[n].step();
-        let alone = before.is_none() && after.is_none();
-        if !alone && same(before) && (same(after) || held) {
-            points.remove(n);
+    let mut made = made.to_vec();
+    made.sort_unstable();
+    let mut made = made.into_iter().peekable();
+    let mut out = Vec::<P>::with_capacity(points.len());
+    for (n, p) in points.iter().enumerate() {
+        while made.next_if(|&f| f < p.frame()).is_some() {}
+        if made.peek() == Some(&p.frame()) {
+            let same = |o: Option<&P>| o.is_none_or(|o| o.spot() == p.spot());
+            let (before, after) = (out.last(), points.get(n + 1));
+            let held = before.is_some_and(|b| b.step()) && p.step();
+            let alone = before.is_none() && after.is_none();
+            if !alone && same(before) && (same(after) || held) {
+                continue;
+            }
         }
+        out.push(*p);
     }
+    *points = out;
 }
 fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     let mut out = Vec::new();
@@ -396,31 +420,46 @@ fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     }
     out
 }
-/// Put these points in place of what is in the range. `rest` is the value of a
-/// lane without points.
-fn splice<P: Point>(points: &[P], range: &Range<u64>, new: &[P], rest: P) -> Vec<P> {
+/// Put these points in place of what is in each of the ranges, which come one
+/// after the other. `rest` is the value of a lane without points.
+fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Vec<P> {
     let own = [rest.with(0, rest.spot(), false)];
     let points = if points.is_empty() { &own } else { points };
-    let mut out = Vec::<P>::with_capacity(points.len() + new.len() + 3);
-    out.extend(points.iter().filter(|p| p.frame() < range.start));
+    let many = pieces.iter().map(|p| p.1.len() + 3).sum::<usize>();
+    let mut out = Vec::<P>::with_capacity(points.len() + many);
     let mut made = Vec::new();
-    if let Some(edge) = range.start.checked_sub(1) {
-        made.push(edge);
-        if out.last().is_none_or(|p| p.frame() < edge) {
-            out.extend(value(points, edge));
+    // Where the old points show again, and how many are left behind by then.
+    let (mut at, mut past) = (0, 0);
+    for (n, (range, new)) in pieces.iter().enumerate() {
+        if at < range.start {
+            if n > 0 {
+                out.extend(value(points, at));
+                made.push(at);
+            }
+            let next = points.partition_point(|p| p.frame() < range.start);
+            out.extend(points.get(past..next).unwrap_or_default());
+            let edge = range.start - 1;
+            made.push(edge);
+            if out.last().is_none_or(|p| p.frame() < edge) {
+                out.extend(value(points, edge));
+            }
         }
+        let last = range.end - 1;
+        let own = |p: &P| p.with(range.start + p.frame(), p.spot(), p.step());
+        out.extend(new.iter().map(own));
+        if out.last().is_some_and(|p| p.frame() < last) {
+            let end = value(new, last - range.start);
+            out.extend(end.as_ref().map(own));
+            made.push(last);
+        }
+        at = range.end;
+        past = points.partition_point(|p| p.frame() <= at);
     }
-    let last = range.end - 1;
-    let own = |p: &P| p.with(range.start + p.frame(), p.spot(), p.step());
-    out.extend(new.iter().map(own));
-    if out.last().is_some_and(|p| p.frame() < last) {
-        let end = value(new, last - range.start);
-        out.extend(end.as_ref().map(own));
-        made.push(last);
+    if !pieces.is_empty() {
+        out.extend(value(points, at));
+        made.push(at);
     }
-    out.extend(value(points, range.end));
-    made.push(range.end);
-    out.extend(points.iter().filter(|p| p.frame() > range.end));
+    out.extend(&points[past..]);
     // Only points that were not there before may go.
     made.retain(|f| points.binary_search_by_key(f, |p| p.frame()).is_err());
     tidy(&mut out, &made);
@@ -494,7 +533,7 @@ fn carried<P: Point>(points: &[P], all: &[(Range<u64>, i64)]) -> Result<Vec<P>> 
     for (range, by) in all() {
         let to = |at: u64| at.checked_add_signed(*by).ok_or("move leaves the session");
         let to = to(range.start)?..to(range.end)?;
-        out = splice(&out, &to, &part(points, range), points[0]);
+        out = woven(&out, &[(to, part(points, range))], points[0]);
     }
     Ok(out)
 }
@@ -640,34 +679,48 @@ impl Session {
         rows: &[(usize, &Automation)],
         range: Range<u64>,
     ) -> Result<bool> {
-        if range.is_empty() || rows.iter().any(|(_, new)| new.frames == 0) {
-            return Err("select a range first".into());
-        }
-        let mut own = rows.iter().copied().collect::<BTreeMap<_, _>>();
-        for &(i, new) in rows {
-            for side in self.sides(i) {
-                own.entry(side).or_insert(new);
+        let rows = rows.iter().map(|&(i, new)| (i, range.clone(), new));
+        self.paste_pieces(&rows.collect::<Vec<_>>())
+    }
+    /// The same with a range for each piece. Those of a track may not overlap.
+    pub fn paste_pieces(&mut self, rows: &[(usize, Range<u64>, &Automation)]) -> Result<bool> {
+        let mut own = BTreeMap::<_, Vec<(Range<u64>, &Automation)>>::new();
+        for (i, range, new) in rows {
+            if range.is_empty() || new.frames == 0 {
+                return Err("select a range first".into());
             }
+            own.entry(*i).or_default().push((range.clone(), *new));
         }
         let mut count = 0u64;
-        for new in own.values() {
-            let times = (range.end - range.start).div_ceil(new.frames);
-            let all = times.checked_mul(new.size());
-            count = count.saturating_add(all.unwrap_or(u64::MAX));
+        for (i, all) in own.clone() {
+            for side in self.sides(i) {
+                own.entry(side).or_insert_with(|| all.clone());
+            }
+        }
+        for all in own.values_mut() {
+            all.sort_by_key(|p| p.0.start);
+            if all.windows(2).any(|p| p[1].0.start < p[0].0.end) {
+                return Err("the pieces of automation overlap".into());
+            }
+            for (range, new) in all {
+                let times = (range.end - range.start).div_ceil(new.frames);
+                let all = times.checked_mul(new.size());
+                count = count.saturating_add(all.unwrap_or(u64::MAX));
+            }
         }
         if count > MOST {
-            return Err("the range holds too many copies".into());
+            return Err(FULL.into());
         }
-        let tracks = rows.iter().map(|r| r.0).collect();
+        let tracks = own.keys().copied().collect();
         self.moved(&tracks, |i, t| {
-            let new = own[&i];
+            let all = &own[&i];
             let odd = |pan: Option<Pan>, points: &[PanPoint]| {
                 let side = pan.map(|p| p.right.is_some());
                 !points.is_empty() && side != points.first().map(|p| p.right.is_some())
             };
             let name = &t.name;
             let refused = || format!("the pan automation does not fit {name}");
-            if odd(t.pan, &new.pan) {
+            if all.iter().any(|(_, new)| odd(t.pan, &new.pan)) {
                 return Err(refused().into());
             }
             let unity = GainPoint {
@@ -675,25 +728,33 @@ impl Session {
                 gain: 1.,
                 step: false,
             };
-            if !new.volume.is_empty() {
-                t.gain_points = fill(&t.gain_points, &range, &new.volume, new.frames, unity);
+            fill(&mut t.gain_points, all, |new| &new.volume, unity);
+            if let Some(pan) = t.pan {
+                fill(&mut t.pan_points, all, |new| &new.pan, still(pan));
             }
-            if let Some(pan) = t.pan.filter(|_| !new.pan.is_empty()) {
-                t.pan_points = fill(&t.pan_points, &range, &new.pan, new.frames, still(pan));
-            }
-            for (bus, nth, gains, pans) in &new.sends {
-                let mut there = t.routing.sends.iter_mut().filter(|s| s.bus == *bus);
-                let Some(send) = there.nth(*nth) else {
-                    continue;
+            let mut nth = BTreeMap::new();
+            for send in t.routing.sends.iter_mut() {
+                let count = nth.entry(send.bus.clone()).or_insert(0);
+                let key = (send.bus.as_str(), *count);
+                *count += 1;
+                let lane = |new: &'_ Automation| {
+                    let mut lanes = new.sends.iter();
+                    lanes.position(|s| (s.0.as_str(), s.1) == key)
                 };
-                if odd(send.pan, pans) {
+                let gains = |new: &'_ Automation| lane(new).map(|n| new.sends[n].2.clone());
+                let pans = |new: &'_ Automation| lane(new).map(|n| new.sends[n].3.clone());
+                let pans = |new: &'_ Automation| pans(new).unwrap_or_default();
+                if all.iter().any(|(_, new)| odd(send.pan, &pans(new))) {
                     return Err(refused().into());
                 }
-                if !gains.is_empty() {
-                    send.gain_points = fill(&send.gain_points, &range, gains, new.frames, unity);
-                }
-                if let Some(pan) = send.pan.filter(|_| !pans.is_empty()) {
-                    send.pan_points = fill(&send.pan_points, &range, pans, new.frames, still(pan));
+                fill(
+                    &mut send.gain_points,
+                    all,
+                    |new| gains(new).unwrap_or_default(),
+                    unity,
+                );
+                if let Some(pan) = send.pan {
+                    fill(&mut send.pan_points, all, pans, still(pan));
                 }
             }
             Ok(())
@@ -809,6 +870,7 @@ impl Session {
 }
 /// Points one paste may make on all tracks and sends.
 const MOST: u64 = 1_000_000;
+const FULL: &str = "the range holds too many copies";
 fn still(pan: Pan) -> PanPoint {
     PanPoint {
         frame: 0,
@@ -817,9 +879,27 @@ fn still(pan: Pan) -> PanPoint {
         step: false,
     }
 }
+/// Put a lane of each piece in its range, as often as it takes to fill it.
+fn fill<'a, P: Point + 'a, L: AsRef<[P]>>(
+    points: &mut Arc<[P]>,
+    pieces: &[(Range<u64>, &'a Automation)],
+    lane: impl Fn(&'a Automation) -> L,
+    rest: P,
+) {
+    let mut all = Vec::new();
+    for (range, new) in pieces {
+        let lane = lane(new);
+        if !lane.as_ref().is_empty() {
+            let new = tiles(lane.as_ref(), new.frames, range.end - range.start);
+            all.push((range.clone(), new));
+        }
+    }
+    if !all.is_empty() {
+        *points = woven(points, &all, rest).into();
+    }
+}
 /// Copies one after the other, the last one cut to fit.
-fn fill<P: Point>(points: &[P], range: &Range<u64>, new: &[P], frames: u64, rest: P) -> Arc<[P]> {
-    let length = range.end - range.start;
+fn tiles<P: Point>(new: &[P], frames: u64, length: u64) -> Vec<P> {
     let mut all = Vec::new();
     let mut at = 0;
     while at < length {
@@ -838,7 +918,7 @@ fn fill<P: Point>(points: &[P], range: &Range<u64>, new: &[P], frames: u64, rest
         );
         at += count;
     }
-    splice(points, range, &all, rest).into()
+    all
 }
 
 #[cfg(test)]
@@ -925,7 +1005,11 @@ mod tests {
             let size = 1 + dice.roll(12);
             let new = part(&other, &(0..size));
             let rest = line(&[(0, 1., false)])[0];
-            let full = fill(&old, &range, &new, size, rest);
+            let full = woven(
+                &old,
+                &[(range.clone(), tiles(&new, size, range.end - range.start))],
+                rest,
+            );
             assert!(sound(&full));
             for frame in 0..END + 5 {
                 let want = match range.contains(&frame) {
