@@ -87,8 +87,9 @@ impl Default for Line {
         }
     }
 }
-/// While this lives, blocks keep to the faders and gates they had before. What
-/// is set meanwhile reaches playback and inputs with one block. Make them
+/// While this lives, blocks keep to the faders and gates they had before, and
+/// playback stays where it is. What is set meanwhile reaches playback and
+/// inputs with one block, and so do commands and seeks. Make them
 /// on the control thread. One within another belongs to that.
 pub struct Change(Arc<Line>);
 impl Change {
@@ -109,13 +110,18 @@ impl Drop for Change {
     }
 }
 impl Line {
-    /// The callback's end, which never waits. Returns whether no change ran
-    /// into what `read` did, so that all of it belongs together.
-    fn whole(&self, read: impl FnOnce()) -> bool {
+    /// The callback's end, which never waits. If no change ran into what `read`
+    /// did, all of it belongs together. Returns what `settled` goes by.
+    fn whole(&self, read: impl FnOnce()) -> Option<u64> {
         let before = self.changes.load(Acquire);
         read();
+        (before.is_multiple_of(2) && self.settled(before)).then_some(before)
+    }
+    /// Whether no change has begun since then, as far as anything that was read
+    /// up to now can tell.
+    fn settled(&self, then: u64) -> bool {
         fence(Acquire);
-        before.is_multiple_of(2) && self.changes.load(Relaxed) == before
+        self.changes.load(Relaxed) == then
     }
     /// When the device failed, if it has.
     pub fn lost(&self) -> Option<Instant> {
@@ -335,6 +341,9 @@ pub struct Stage {
     /// Runs in the middle of the next look.
     #[cfg(test)]
     meddle: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs right after that look.
+    #[cfg(test)]
+    after: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Stage {
     /// Between two blocks. What is new is taken in, but does not start yet.
@@ -383,8 +392,8 @@ impl Stage {
     }
     /// Reads all faders and gates for the block. If a change runs into that,
     /// the block keeps those of the last one, for playback and inputs alike, and
-    /// nothing new starts.
-    fn look(&mut self) {
+    /// nothing new starts. Returns what `Line::settled` goes by.
+    fn look(&mut self) -> Option<u64> {
         let mut players = [&mut self.now, &mut self.leaving, &mut self.coming];
         let mut voices = [&mut self.voice, &mut self.before, &mut self.fresh];
         let whole = self.line.whole(|| {
@@ -411,7 +420,7 @@ impl Stage {
             let turning = self.turning.as_ref();
             turning.is_some_and(|t| Arc::ptr_eq(&t.0, &p.ctrl))
         };
-        if whole {
+        if whole.is_some() {
             let owner = players.iter_mut().filter_map(|p| p.as_mut()).find(owns);
             let mut done = false;
             if let (Some(p), Some((_, curves))) = (owner, &mut self.turning) {
@@ -433,6 +442,7 @@ impl Stage {
             }
             self.start();
         }
+        whole
     }
     pub fn render<T: SizedSample + FromSample<f32>>(
         &mut self,
@@ -453,10 +463,15 @@ impl Stage {
         {
             self.inputs.give_back(old);
         }
-        self.look();
+        let seen = self.look();
+        #[cfg(test)]
+        if let Some(meddle) = self.after.take() {
+            meddle();
+        }
         let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
-            p.begin(count, time, now);
+            let line = &self.line;
+            p.begin_if(count, time, now, || seen.is_some_and(|s| line.settled(s)));
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
@@ -597,6 +612,8 @@ impl Out {
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
             #[cfg(test)]
             meddle: None,
+            #[cfg(test)]
+            after: None,
         };
         let out = Self {
             _stream: None,
