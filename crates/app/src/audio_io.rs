@@ -380,18 +380,18 @@ pub fn choose_reach(
     })
 }
 /// Puts a stereo mix onto the picked channels and silences all others.
-/// Returns the loudest sample.
+/// Returns the loudest sample of each side.
 pub fn place<T: SizedSample + FromSample<f32>>(
     out: &mut [T],
     channels: usize,
     first: usize,
     mix: &[[f32; 2]],
-) -> f32 {
-    let mut peak = 0f32;
+) -> [f32; 2] {
+    let mut peak = [0f32; 2];
     out.fill(T::EQUILIBRIUM);
     let clean = |x: f32| if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
     for (frame, pair) in out.chunks_exact_mut(channels).zip(mix) {
-        peak = peak.max(pair[0].abs()).max(pair[1].abs());
+        peak = [0, 1].map(|side| peak[side].max(pair[side].abs()));
         if let [only] = frame {
             *only = T::from_sample(clean((pair[0] + pair[1]) / 2.));
             continue;
@@ -503,7 +503,7 @@ mod tests {
     fn a_mix_lands_on_its_pair_and_nowhere_else() {
         let mix = [[0.5, -0.25], [f32::NAN, 2.]];
         let mut out = [9f32; 8];
-        assert_eq!(place(&mut out, 4, 2, &mix), 2.);
+        assert_eq!(place(&mut out, 4, 2, &mix), [0.5, 2.]);
         assert_eq!(out, [0., 0., 0.5, -0.25, 0., 0., 0., 1.]);
         let mut out = [1u16; 4];
         place(&mut out, 2, 0, &[[0.; 2]; 2]);

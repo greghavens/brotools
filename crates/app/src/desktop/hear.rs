@@ -208,8 +208,8 @@ impl Ears {
             }
         }
     }
-    /// Loudest sample since the last call, if an output is open.
-    pub fn peak(&self) -> Option<f32> {
+    /// Loudest sample of each side since the last call, if an output is open.
+    pub fn peak(&self) -> Option<[f32; 2]> {
         self.out.as_ref().map(|o| o.1.take_peak())
     }
     /// How much of its time the open output takes, in thousandths.

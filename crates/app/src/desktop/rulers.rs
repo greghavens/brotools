@@ -116,6 +116,22 @@ impl<'a> Bars<'a> {
         let (beat, rest) = self.beats(self.meter(bar), fine(tick) - self.edge(bar));
         (bar, beat + 1, rest)
     }
+    /// The same place one bar on or back, or the end of a shorter bar.
+    pub fn turned(&self, frame: u64, forward: bool) -> u64 {
+        let tick = self.tick(frame);
+        let bar = self.bar(tick);
+        if !forward && bar <= 1 {
+            return 0;
+        }
+        let to = if forward { bar + 1 } else { bar - 1 };
+        let place = self.edge(to) + (fine(tick) - self.edge(bar));
+        self.frame(narrow(place.min(self.edge(to + 1)).div_ceil(FINE)))
+    }
+    /// The signature in force at a frame.
+    pub fn signature(&self, frame: u64) -> (u8, u32) {
+        let m = self.meter(self.bar(self.tick(frame)));
+        (m.beats, m.unit)
+    }
     pub fn written(&self, frame: u64) -> String {
         let (bar, beat, tick) = self.place(frame);
         format!("{bar}|{beat}|{tick:03}")
@@ -249,6 +265,22 @@ mod tests {
             );
         }
         doc
+    }
+    #[test]
+    fn turning_a_bar_keeps_the_place_in_it() {
+        // One bar of 4/4, then 3/4. Ticks are 480 to the beat at 120.
+        let doc = session(&[(0, 4, 2), (1920, 3, 2)]);
+        let score = Score::default();
+        let bars = Bars::new(&doc, &score);
+        let at = |tick| bars.frame(tick);
+        assert_eq!(bars.signature(at(1919)), (4, 4));
+        assert_eq!(bars.signature(at(1920)), (3, 4));
+        assert_eq!(bars.turned(at(480), true), at(1920 + 480));
+        assert_eq!(bars.turned(at(1920 + 480), false), at(480));
+        // The fourth beat has no counterpart in three.
+        assert_eq!(bars.turned(at(1440 + 240), true), at(1920 + 1440));
+        assert_eq!(bars.turned(at(480), false), 0);
+        assert_eq!(bars.turned(0, false), 0);
     }
     #[test]
     fn counts_from_bar_one_at_a_hundred_and_twenty() {
