@@ -5,6 +5,7 @@ mod desk;
 mod document;
 mod index;
 mod lanes;
+mod links;
 mod markers;
 mod mixer;
 mod names;
@@ -1052,7 +1053,9 @@ pub(super) fn save(
     let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
         let (bytes, mut refused) =
             save::rewrite(raw, &doc, &clock, from, &before.session, now, &shelf)?;
-        let mut reopened = read(&bytes)?.1.session;
+        let (written, reopened) = read(&bytes)?;
+        let mut reopened = reopened.session;
+        links::Links::between(&written, &doc).carry(&mut reopened);
         recognize(&mut reopened, &before.session, project)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
@@ -1067,7 +1070,9 @@ pub(super) fn save(
         Before::Nothing => None,
         Before::Known(last) => Some(last),
         Before::File(bytes) => {
-            let mut last = read(bytes)?.1.session;
+            let (written, last) = read(bytes)?;
+            let mut last = last.session;
+            links::Links::between(&written, &doc).carry(&mut last);
             recognize(&mut last, &before.session, project)?;
             held = last;
             Some(&held)
