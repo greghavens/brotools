@@ -601,8 +601,10 @@ impl Studio {
         Ok(())
     }
     /// The recordings of the punched tracks fall silent as their inputs open,
-    /// or come back as those close, without waiting for the next frame.
+    /// or come back as those close, with the same block and without waiting for
+    /// the next frame.
     fn trade(&mut self) {
+        let _together = self.ears.change();
         self.mix();
         self.open_inputs();
     }
