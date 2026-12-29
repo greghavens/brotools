@@ -93,6 +93,12 @@ impl Share<'_> {
     }
 }
 
+/// Whether a plug-in turns audio into audio by itself. Others need the notes
+/// or beats of the session, or a sound file.
+pub fn suits(spec: &Spec) -> bool {
+    spec.role == plugins::Role::Audio && !spec.impulse
+}
+
 /// Effects that ring on, which Pro Tools can also print backwards.
 pub fn rings(spec: &Spec) -> bool {
     matches!(spec.family, "reverb" | "delay")
@@ -165,6 +171,9 @@ impl AudioSuite {
     }
     fn check(&self, rate: u32) -> Result<&'static Spec> {
         let spec = plugins::spec(&self.insert.plugin).ok_or("choose a plug-in")?;
+        if !suits(spec) {
+            return Err(format!("{} does not work in AudioSuite", spec.name).into());
+        }
         let mut lone = self.insert.clone();
         lone.bypass = false;
         Plan::new(&[lone], "AudioSuite", rate, &mut 0)?;
@@ -380,7 +389,7 @@ impl<'a> Work<'a> {
         if rings(spec) {
             let mut lone = job.insert.clone();
             lone.bypass = false;
-            let (rack, _) = Rack::build(&[lone], doc.sample_rate, &mut 0);
+            let (rack, _) = Rack::build(&[lone], doc.sample_rate, &mut 0, 0);
             ring = (rack.tail() * f64::from(doc.sample_rate)).ceil() as u64;
         }
         Ok(Self {
@@ -887,7 +896,7 @@ impl<'a> Work<'a> {
         insert.bypass = false;
         let rate = self.doc.sample_rate;
         let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
-        let (mut rack, _) = Rack::build(&[insert], rate, &mut 0);
+        let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
         rack.reset();
         let mut tile = [[0.; 2]; TILE];
         let mut keys = [[[0.; 2]; TILE]];
@@ -902,7 +911,7 @@ impl<'a> Work<'a> {
                 tile[n] = audio.get(at + n).copied().unwrap_or_default();
                 keys[0][n] = key.and_then(|k| k.get(at + n)).copied().unwrap_or_default();
             }
-            rack.run(&mut tile[..count], &keys);
+            rack.run(&mut tile[..count], &keys, &[], at as u64);
             // The output trails what was read, so nothing is overwritten early.
             for (n, x) in tile[..count].iter().enumerate() {
                 if let Some(to) = (at + n).checked_sub(late) {
