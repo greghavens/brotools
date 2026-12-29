@@ -176,7 +176,7 @@ impl Document {
         }
         #[cfg(test)]
         let old = out.clone();
-        super::index::refresh(&mut out, self.pointer)?;
+        let out = super::index::refresh(out, self.pointer)?;
         #[cfg(test)]
         super::tests::check::written(old, &out, self.pointer);
         // The mask undoes itself. The first page has none, so the header stays.
