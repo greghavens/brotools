@@ -389,34 +389,45 @@ fn an_edit_during_a_pass_is_a_step_of_its_own() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_dialog_with_an_older_session_loses_no_ride() -> Result<()> {
-    let mut room = Room::new()?;
-    mode(&mut room, 0, LATCH);
-    room.play()?;
-    room.step(4);
-    pull(&mut room, 0, 0.5);
-    release(&mut room);
-    room.step(2);
-    room.studio.open_routes();
-    let draft = doc(&room).clone();
-    room.step(20);
-    // Even its end waits, and the fader shows it all the same.
-    let to = room.studio.cursor;
-    room.studio.end_playback("Stopped");
-    room.step(2);
-    assert_eq!(doc(&room), &draft);
-    room.studio.cursor = to - 512;
-    near(shown(&room, 0), 0.5);
-    change(&mut room, |doc| {
-        *doc = draft;
-        doc.tracks[1].routing.output = None;
-        doc.tracks[1].name = "Snare".into();
-    })?;
-    room.studio.routes = None;
-    room.step(1);
-    near(doc(&room).tracks[0].level_at(to - 512), 0.5);
-    assert_eq!(doc(&room).tracks[1].name, "Snare");
-    assert!(!room.studio.riding.waits() && !room.studio.history.is_open());
+fn a_dialog_ends_the_ride_and_finds_all_of_it() -> Result<()> {
+    for writes in [false, true] {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, if writes { WRITE } else { LATCH });
+        let steps = room.studio.history.done();
+        room.play()?;
+        room.step(4);
+        pull(&mut room, 0, 0.5);
+        release(&mut room);
+        room.step(10);
+        room.studio.open_routes();
+        let draft = doc(&room).clone();
+        let to = room.studio.cursor;
+        room.step(20);
+        // Nothing is written behind it, and the window can stay open too.
+        assert_eq!(doc(&room), &draft);
+        assert!(room.studio.riding.holds.is_empty());
+        near(draft.tracks[0].level_at(to - 300), 0.5);
+        room.studio.confirm_close = true;
+        room.step(1);
+        room.studio.confirm_close = false;
+        assert_eq!(doc(&room), &draft);
+        // Playback goes on through all of that, and ends behind it too.
+        room.studio.run(Action::Play)?;
+        assert_eq!(doc(&room), &draft);
+        change(&mut room, |doc| {
+            *doc = draft.clone();
+            doc.tracks[1].name = "Snare".into();
+        })?;
+        room.studio.routes = None;
+        room.step(2);
+        let now = doc(&room);
+        assert_eq!(now.tracks[0].gain_points, draft.tracks[0].gain_points);
+        assert_eq!(now.tracks[1].name, "Snare");
+        let after = if writes { TOUCH } else { LATCH };
+        assert_eq!(now.tracks[0].props.automation.mode, after);
+        assert!(!room.studio.riding.waits() && !room.studio.history.is_open());
+        assert!(room.studio.history.done() > steps);
+    }
     Ok(())
 }
 #[test]
@@ -742,5 +753,253 @@ fn only_what_changed_in_a_send_is_set() -> Result<()> {
     let send = &set.tracks[0].routing.sends[0];
     assert_eq!((send.gain, send.still.unwrap().gain), (1., 0.25));
     assert!(send.pre_fader);
+    Ok(())
+}
+#[test]
+fn a_take_writes_nothing_even_as_it_ends() -> Result<()> {
+    for cancel in [false, true] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.2, false), (40_000, 1., false)]);
+        // A playback before it is not to be mixed up with it.
+        room.play()?;
+        room.step(4);
+        room.studio.run(Action::Stop)?;
+        room.step(4);
+        mode(&mut room, 0, WRITE);
+        let before = doc(&room).tracks[0].clone();
+        let clips = doc(&room).tracks[2].clips.len();
+        room.press(2, arm::Press::Record);
+        room.studio.record()?;
+        room.step(40);
+        assert!(room.studio.tape.live.is_some());
+        assert!(room.studio.playback.is_some() && room.studio.ridden().is_none());
+        let stop = if cancel { Action::Cancel } else { Action::Stop };
+        room.studio.run(stop)?;
+        for _ in 0..2_000 {
+            room.step(1);
+            if room.studio.tape.live.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(room.studio.tape.live.is_none());
+        room.step(2);
+        let now = &doc(&room).tracks[0];
+        assert_eq!(now.gain_points, before.gain_points);
+        assert_eq!(now.props.automation.mode, WRITE);
+        assert_eq!(
+            doc(&room).tracks[2].clips.len(),
+            clips + usize::from(!cancel)
+        );
+    }
+    Ok(())
+}
+#[test]
+fn another_session_is_not_written_by_the_last_one() -> Result<()> {
+    let mut room = Room::new()?;
+    let mut other = doc(&room).clone();
+    other.tracks[0].gain_points = points(&[(0, 0.2, false), (40_000, 1., false)]);
+    other.tracks[0].props.automation.mode = WRITE;
+    let path = room.studio.path.with_file_name("Other.brotools");
+    other.save_new(&path)?;
+    let other = Session::load(&path)?;
+    room.play()?;
+    room.step(20);
+    room.stall(4);
+    room.studio.run(Action::Open(path))?;
+    room.step(4);
+    assert_eq!(
+        doc(&room).tracks[0].gain_points,
+        other.tracks[0].gain_points
+    );
+    assert_eq!(doc(&room).tracks[0].props.automation.mode, WRITE);
+    assert!(!room.studio.dirty());
+    Ok(())
+}
+#[test]
+fn undoing_an_edit_leaves_all_of_the_ride_before_it() -> Result<()> {
+    // Playback stops for one of the edits, and goes on through the other.
+    for rolls in [false, true] {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, LATCH);
+        let steps = room.studio.history.done();
+        room.play()?;
+        room.step(4);
+        pull(&mut room, 0, 0.5);
+        release(&mut room);
+        room.step(4);
+        // The window has not seen the end of it yet.
+        room.stall(12);
+        let to = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        let before = doc(&room).clone();
+        room.studio.editing.carry = rolls;
+        change(&mut room, |doc| doc.tracks[1].clips[0].start += 100)?;
+        room.studio.history.record(before);
+        assert_eq!(room.studio.history.done(), steps + 2);
+        near(doc(&room).tracks[0].level_at(to - 256), 0.5);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&room).tracks[1].clips[0].start, 0);
+        near(doc(&room).tracks[0].level_at(to - 256), 0.5);
+        room.studio.run(Action::Undo(false))?;
+        if !rolls {
+            assert!(doc(&room).tracks[0].gain_points.is_empty());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_save_in_the_middle_makes_no_step() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    let steps = room.studio.history.done();
+    room.play()?;
+    for gain in [0.5, 0.25] {
+        room.step(4);
+        pull(&mut room, 0, gain);
+        room.step(4);
+        release(&mut room);
+        room.studio.run(Action::Save(false))?;
+        assert!(Session::load(&room.studio.path)?.tracks[0].is_ridden());
+    }
+    room.studio.run(Action::Play)?;
+    assert!(room.studio.paused);
+    assert_eq!(room.studio.history.done(), steps + 1);
+    room.studio.run(Action::Undo(false))?;
+    assert!(doc(&room).tracks[0].gain_points.is_empty());
+    Ok(())
+}
+#[test]
+fn a_refused_mode_leaves_the_ride_alone() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, LATCH);
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    room.step(4);
+    // Its recording is gone, so the session cannot be prepared again.
+    let doc_ = room.studio.doc.as_mut().unwrap();
+    doc_.tracks[1].gain_points = points(&[(0, 0.5, false)]);
+    let path = room.studio.path.clone();
+    room.studio.path = path.with_file_name("none").join("Room.brotools");
+    assert!(room.studio.set_automation(0, AutomationMode::Off).is_err());
+    room.studio.path = path;
+    room.step(8);
+    near(heard(&mut room, 0), 0.5);
+    near(shown(&room, 0), 0.5);
+    assert_eq!(doc(&room).tracks[0].props.automation.mode, LATCH);
+    Ok(())
+}
+#[test]
+fn an_edit_hides_no_turn_of_a_loop() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, WRITE);
+    let range = 8_000..12_000;
+    room.studio.cycle.recall(Some(range.clone()));
+    room.studio.cursor = range.start;
+    room.play()?;
+    room.step(4);
+    // The edit takes a whole turn to prepare, and the old stream plays on.
+    let mut next = doc(&room).clone();
+    next.tracks[1].clips[0].start += 100;
+    let seen = room.studio.riding.place;
+    let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
+    room.studio.editing.carry = true;
+    room.studio.refresh(next, path, pool)?;
+    let old = &room.studio.retiring.as_ref().unwrap().0.ctrl;
+    let now = room.studio.playback.as_ref().unwrap().ctrl.moment();
+    // It has not taken over yet, so this is still that of the old one.
+    assert_eq!(now, old.moment());
+    assert!(seen.is_some());
+    room.stall(1);
+    let now = room
+        .studio
+        .playback
+        .as_ref()
+        .unwrap()
+        .ctrl
+        .moment()
+        .unwrap();
+    assert_eq!((now.began, now.turns), (range.start, 0));
+    room.stall(17);
+    // Another edit right after the turn.
+    room.studio.editing.carry = true;
+    let mut next = doc(&room).clone();
+    next.tracks[1].clips[0].start += 100;
+    let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
+    room.studio.refresh(next, path, pool)?;
+    room.stall(1);
+    let now = room
+        .studio
+        .playback
+        .as_ref()
+        .unwrap()
+        .ctrl
+        .moment()
+        .unwrap();
+    assert_eq!((now.began, now.turns), (range.start, 1));
+    room.step(1);
+    assert_eq!(doc(&room).tracks[0].props.automation.mode, TOUCH);
+    Ok(())
+}
+#[test]
+fn a_write_pass_sounds_as_it_is_written_from_the_first_frame() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[1].mute = true;
+    let ramp = points(&[(0, 0., false), (48_000, 1., false)]);
+    room.studio.doc.as_mut().unwrap().tracks[0].gain_points = ramp;
+    let play = |room: &mut Room| -> Result<Vec<f32>> {
+        room.studio.cursor = 24_000;
+        room.play()?;
+        // The window looks away all the time.
+        Ok((0..20).flat_map(|_| room.stall(1)).collect())
+    };
+    mode(&mut room, 0, WRITE);
+    let first = play(&mut room)?;
+    room.studio.run(Action::Stop)?;
+    // What was playing fades out first.
+    room.stall(4);
+    assert!(!doc(&room).tracks[0].gain_points.is_empty());
+    let again = play(&mut room)?;
+    assert!(first.iter().any(|x| x.abs() > 0.01));
+    for (n, (a, b)) in first.iter().zip(&again).enumerate() {
+        assert!((a - b).abs() < 1e-4, "{n}: {a} {b}");
+    }
+    Ok(())
+}
+#[test]
+fn a_pass_that_never_begins_writes_nothing() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, WRITE);
+    let before = doc(&room).clone();
+    room.play()?;
+    assert!(!room.studio.riding.holds.is_empty() && !room.studio.riding.waits());
+    room.studio.run(Action::Stop)?;
+    room.step(1);
+    assert_eq!(doc(&room), &before);
+    Ok(())
+}
+#[test]
+fn a_turn_behind_a_dialog_ends_no_later_ride() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, LATCH);
+    let range = 8_000..40_000;
+    room.studio.cycle.recall(Some(range.clone()));
+    room.studio.cursor = range.start;
+    room.play()?;
+    room.step(4);
+    room.studio.open_routes();
+    // Once round, and a little further.
+    room.step(130);
+    room.studio.routes = None;
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    room.step(4);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    let first = track.gain_points.iter().find(|p| p.gain == 0.5).unwrap();
+    assert!((range.start..12_000).contains(&first.frame));
+    near(track.level_at(range.end - 1), 1.);
     Ok(())
 }
