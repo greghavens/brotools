@@ -979,3 +979,50 @@ fn a_cue_hears_the_inputs_in_the_count_off() {
     assert!((0..700).all(|n| late.level(n) == 1.));
     assert!((0..4000).all(|n| late.level(n + 700) == plain.level(n)));
 }
+/// Input 1 through a compressor that hears the backing, which nobody else does.
+#[test]
+fn a_count_off_leaves_keys_and_live_buses_in_step() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    let heard = |wait: u64| -> Result<Vec<f32>> {
+        let (mut desk, mut doc) = bused()?;
+        desk.constant = Some(0.5);
+        backing(desk.dir.path(), 48000, 40_000)?;
+        let path = desk.dir.path().join("Backing.brotools");
+        let wav = desk.dir.path().join("Backing.wav");
+        let mut key = Session::stems(&path, &[wav])?.tracks.remove(0);
+        key.name = "Key".into();
+        key.routing.output = Some("Nowhere".into());
+        let mut nowhere = Track::auxiliary("Nowhere".into());
+        nowhere.mute = true;
+        doc.tracks.extend([key, nowhere]);
+        let mut comp = Insert::new("comp");
+        comp.params = [("threshold", -30.), ("ratio", 10.)]
+            .map(|(n, x)| (n.to_owned(), x))
+            .into();
+        comp.key = Some("Key".into());
+        doc.tracks[0].inserts = vec![comp];
+        // The strips it came with are taken up first.
+        desk.steps(8);
+        desk.tune(&doc)?;
+        desk.steps(60);
+        let mut pool = MediaPool::default();
+        let mut played = doc.clone();
+        played.tracks[0].mute = true;
+        let mut player = played.metered(&path, &mut pool)?;
+        let sources = doc.key_sources(&[0].into_iter().collect());
+        assert_eq!(sources.len(), 1);
+        played.add_keys(&mut player, &path, &mut pool, &sources, CHUNK)?;
+        let playing = desk.out.play_cued(player, None, None, wait)?;
+        let quiet = desk.steps(wait as usize / 64);
+        // Uncompressed, as nothing is played yet.
+        assert!(quiet.iter().all(|x| (x - 0.5).abs() < 1e-4));
+        let out = desk.steps(60);
+        drop(playing);
+        Ok(out)
+    };
+    let (plain, late) = (heard(0)?, heard(64 * 41)?);
+    assert!(plain.iter().any(|x| *x < 0.4), "the key does nothing");
+    let off = plain.iter().zip(&late).map(|(a, b)| (a - b).abs());
+    assert!(off.fold(0., f32::max) < 1e-4);
+    Ok(())
+}
