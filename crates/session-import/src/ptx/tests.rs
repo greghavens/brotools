@@ -489,7 +489,7 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
 }
 /// The document with these edits, and those it could not take.
 fn saved(raw: &[u8], audio: &Path, project: &Path, now: &Session) -> (Vec<u8>, Vec<String>) {
-    let out = super::save(raw, audio, true, project, now, super::Before::Nothing).unwrap();
+    let out = super::save(raw, audio, true, project, now, super::Before::Nothing, None).unwrap();
     (out.bytes, out.missing)
 }
 fn rewritten(raw: &[u8]) -> Vec<u8> {
