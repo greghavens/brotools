@@ -95,8 +95,23 @@ struct Book<'a> {
     fades: Vec<Node>,
     fade_rows: usize,
     clip_rows: Vec<Node>,
+    /// Bytes that can still be added.
+    room: usize,
 }
+/// The numbers, identities and frames of a new row take less than this.
+const FIELDS: usize = 256;
 impl Book<'_> {
+    /// Makes sure there is room for a row before it is made.
+    fn reserve(&mut self, size: usize) -> Option<()> {
+        self.room = self.room.checked_sub(size.checked_add(FIELDS)?)?;
+        Some(())
+    }
+    fn record(&self, n: usize) -> &Node {
+        match n.checked_sub(self.clip_rows.len()) {
+            None => &self.clip_rows[n],
+            Some(n) => &self.clips[n],
+        }
+    }
     /// A record for this part of a recording, based on the clip it was cut from.
     fn clip(&mut self, base: usize, offset: u64, frames: u64) -> Option<usize> {
         let (media, channel, ..) = *self.spans.get(base)?;
@@ -108,11 +123,8 @@ impl Book<'_> {
             return Some(known);
         }
         let name = self.name(base)?;
-        let old = match base.checked_sub(self.clip_rows.len()) {
-            None => &self.clip_rows[base],
-            Some(n) => &self.clips[n],
-        };
-        let row = cut(old, &name, offset, frames, None)?;
+        self.reserve(self.record(base).size() + name.len())?;
+        let row = cut(self.record(base), &name, offset, frames, None)?;
         self.names.insert(name);
         self.clips.push(row);
         self.known.insert(wanted, self.spans.len());
@@ -136,7 +148,8 @@ impl Book<'_> {
         }
     }
     /// Forgets the records added after these counts.
-    fn rewind(&mut self, (clips, fades): (usize, usize)) {
+    fn rewind(&mut self, (clips, fades, room): (usize, usize, usize)) {
+        self.room = room;
         self.clips.truncate(clips);
         self.fades.truncate(fades);
         let end = self.clip_rows.len() + clips;
@@ -670,6 +683,7 @@ pub(super) fn relay(
         first.entry((c.media, c.channel)).or_insert(n);
     }
     let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
+    let room = tree.room().unwrap_or(0);
     let mut book = Book {
         doc,
         clips: vec![],
@@ -685,6 +699,7 @@ pub(super) fn relay(
         fades: vec![],
         fade_rows,
         clip_rows,
+        room,
     };
     let ticks = |list: usize| {
         let events = &doc.playlists[list].events;
@@ -692,7 +707,7 @@ pub(super) fn relay(
     };
     let usual = (0..doc.playlists.len()).find_map(ticks).unwrap_or(false);
     for unit in changed.into_values() {
-        let mark = (book.clips.len(), book.fades.len());
+        let mark = (book.clips.len(), book.fades.len(), book.room);
         let mut write = |lane: &Lane| -> Option<Vec<Node>> {
             let events = lane.events(&mut book, &media)?;
             // Sessions without any fades may lack the list for them.
@@ -709,7 +724,9 @@ pub(super) fn relay(
             };
             let make = |e: &Event| match e.row {
                 Row::Kept(n) => old.get(n).map(|&n| n.clone()),
-                Row::Fade(n) => row(None, n, place(e.at)?, [1, 1, 1]),
+                Row::Fade(n) => book
+                    .reserve(0)
+                    .and_then(|()| row(None, n, place(e.at)?, [1, 1, 1])),
                 Row::Clip(n, look, muted) => {
                     let look = look.and_then(|l| Some((l, *old.get(l)?)));
                     let before = |l: usize| doc.playlists[lane.placed.list].events[l].index;
@@ -718,6 +735,7 @@ pub(super) fn relay(
                     if look.is_some_and(|(l, r)| before(l) != n && marked(r)) {
                         return None;
                     }
+                    book.reserve(look.map_or(0, |l| l.1.size()))?;
                     let flags = [0, u8::from(!muted), 1];
                     row(look.map(|l| l.1), n, place(e.at)?, flags)
                 }
