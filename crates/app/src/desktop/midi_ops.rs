@@ -1,10 +1,13 @@
 //! The MIDI Operations window. It stays open and works on the notes that are
 //! selected when Apply is pressed.
 use super::*;
-use brotools_engine::midi::Grid;
-use brotools_engine::{Duration, Length, Level, Lines, Notes, Pitch, Ramp, Shape, Velocity};
+use brotools_engine::midi::{Grid, Score};
+use brotools_engine::{Clips, Duration, Length, Level, Lines, Notes, Pitch, Ramp, Shape, Velocity};
 use edits::Command;
-use std::{collections::HashMap, ops::RangeInclusive};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::{Range, RangeInclusive},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Page {
@@ -699,14 +702,50 @@ impl Studio {
             Err(e) => self.status = format!("Error · {e}"),
         }
     }
-    /// The notes that an operation changes.
-    pub(super) fn picked_notes(&self) -> Result<Notes> {
+    fn note_area(&self) -> Result<(BTreeSet<usize>, Range<u64>)> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let span = self.span.as_ref().filter(|s| !s.range().is_empty());
         let span = span.ok_or("select notes on a MIDI track first")?;
         let mut tracks = special::reach(doc, span.tracks());
         tracks.retain(|&i| doc.tracks[i].midi.is_some());
-        let notes = doc.notes_in(&tracks, span.range())?;
+        Ok((tracks, span.range()))
+    }
+    /// A range that selects moved notes, and clips with them, but nothing else.
+    /// The old one if it does, or an empty one if none can.
+    pub(super) fn around(
+        &self,
+        doc: &Session,
+        notes: &Notes,
+        audio: Option<(&BTreeSet<usize>, &Clips)>,
+    ) -> Result<Range<u64>> {
+        let (tracks, old) = self.note_area()?;
+        let score = Score::compile(doc)?;
+        let starts = notes.iter().filter_map(|&(track, on)| {
+            let mut all = score.notes.get(track)?.iter();
+            all.find(|n| n.on == on).map(|n| n.start)
+        });
+        let (mut from, mut to) = (u64::MAX, 0);
+        for at in starts {
+            (from, to) = (from.min(at), to.max(at + 1));
+        }
+        if let Some((_, clips)) = audio {
+            let own = doc.clip_range(clips)?;
+            (from, to) = (from.min(own.start), to.max(own.end));
+        }
+        let both = old.start.min(from)..old.end.max(to);
+        for range in [old, both, from..to] {
+            let clips = audio.is_none_or(|(on, clips)| doc.clips_in(on, &range) == *clips);
+            if clips && doc.notes_in(&tracks, range.clone())? == *notes {
+                return Ok(range);
+            }
+        }
+        Ok(from..from)
+    }
+    /// The notes that an operation changes.
+    pub(super) fn picked_notes(&self) -> Result<Notes> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let (tracks, range) = self.note_area()?;
+        let notes = doc.notes_in(&tracks, range)?;
         match notes.is_empty() {
             true => Err("no MIDI notes begin in the selection".into()),
             false => Ok(notes),

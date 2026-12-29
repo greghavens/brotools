@@ -443,3 +443,41 @@ fn quantize_takes_clips_and_notes_together() -> Result<()> {
     assert_eq!((start(&w), times(&w)[1]), (24_000, (240, 360)));
     Ok(())
 }
+#[test]
+fn the_selection_goes_along_with_quantized_notes_and_clips() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let clip = &mut doc.tracks[0].clips[0];
+    (clip.start, clip.offset, clip.frames) = (20_000, 0, 2_000);
+    // The second note begins where the clip does.
+    let midi = doc.tracks[2].midi.as_mut().unwrap();
+    let events = std::sync::Arc::make_mut(&mut midi.events);
+    (events[2].tick, events[3].tick) = (400, 470);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)?;
+    mark(&mut w, 19_000..23_000, (0, 2));
+    w.studio.editing.midi_ops.settings.note = Some((4, Shape::Straight));
+    // At quarters another note begins with it, so nothing stays selected.
+    w.studio.editing.midi_ops.settings.audio = true;
+    let picked = w.studio.picked_notes()?;
+    assert_eq!(picked.len(), 1);
+    press(&mut w, Page::Quantize, |_| ());
+    assert_eq!(w.studio.status, "Quantized 1 clip and 1 note");
+    assert!(w.studio.span.as_ref().is_none_or(|s| s.range().is_empty()));
+    w.studio.action(Action::Undo(false));
+    // At sixteenths they have a place of their own.
+    mark(&mut w, 19_000..23_000, (0, 2));
+    press(&mut w, Page::Quantize, |o| {
+        o.settings.note = Some((16, Shape::Straight));
+    });
+    let start = w.studio.doc.as_ref().unwrap().tracks[0].clips[0].start;
+    assert_eq!(start, 18_000, "{}", w.studio.status);
+    let range = w.studio.span.as_ref().unwrap().range();
+    assert!(range.start <= 18_000 && range.end >= 20_000, "{range:?}");
+    assert_eq!(w.studio.picked_notes()?.len(), 1);
+    // A range that still holds the same is left alone.
+    mark(&mut w, 0..48_000, (2, 2));
+    press(&mut w, Page::Quantize, |o| o.settings.audio = false);
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..48_000);
+    Ok(())
+}

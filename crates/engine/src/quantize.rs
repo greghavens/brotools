@@ -98,25 +98,30 @@ impl Ruler {
             offset: i128::from(lines.offset) * ppq * 64 * parts * 300,
         }
     }
-    /// The bar around a place, which a new meter can cut short.
+    /// The bar around a place, which a new meter can cut short. Ahead of the
+    /// first bar there are more like it.
     fn bar(&self, place: i128) -> (i128, i128) {
-        let tick = u64::try_from(place / self.tick).unwrap_or(0);
+        let tick = u64::try_from(place.div_euclid(self.tick)).unwrap_or(0);
         let own = self.meters.range(..=tick).next_back();
         let (at, meter) = own.map_or((0, Meter::default()), |(t, m)| (*t, *m));
         let at = i128::from(at) * self.tick;
         let long = i128::from(meter.bar(self.ppq)) * self.fine;
-        let start = at + (place - at).max(0) / long * long;
-        let next = self.meters.range(tick + 1..).next();
-        let next = next.map_or(i128::MAX, |(t, _)| i128::from(*t) * self.tick);
+        let start = at + (place - at).div_euclid(long) * long;
+        let next = match place < 0 {
+            true => Some(0),
+            false => self.meters.range(tick + 1..).next().map(|m| *m.0),
+        };
+        let next = next.map_or(i128::MAX, |t| i128::from(t) * self.tick);
         (start, next.min(start + long))
     }
     fn line(&self, bar: i128, n: i128) -> i128 {
         bar + n * self.step + n % 2 * self.swing + self.offset
     }
-    /// The nearest line to a tick, a later one if two are as near.
-    fn near(&self, tick: u64) -> Option<i128> {
-        let place = i128::from(tick) * self.tick;
-        let (start, end) = self.bar((place - self.offset).max(0));
+    /// The nearest line to a place, a later one if two are as near. None is
+    /// ahead of `first`.
+    fn near(&self, place: i128, first: i128) -> Option<i128> {
+        let at = place - self.offset;
+        let (start, end) = self.bar(at);
         // Swing brings a line as far as the next one.
         let around = |(start, end): (i128, i128), at: i128| {
             let last = (end - start + self.step - 1) / self.step - 1;
@@ -124,27 +129,38 @@ impl Ruler {
             let all = (n - 2).max(0)..=(n + 2).min(last);
             all.map(move |n| self.line(start, n))
         };
-        let at = place - self.offset;
         let mut all = around((start, end), at).collect::<Vec<_>>();
-        all.extend(around(self.bar(end), end));
+        // Of a bar behind, the first line that is late enough.
+        let mut ahead = end;
+        loop {
+            let bar = self.bar(ahead);
+            all.extend(around(bar, ahead));
+            if ahead + self.offset >= first {
+                break;
+            }
+            ahead = bar.1;
+        }
         // Swung lines can pass the end of their bar, and short bars behind it.
         let mut back = start;
-        while back > 0 && back + self.swing > at - (end - start).max(self.step) {
+        while back + self.swing > at - (end - start).max(self.step) {
             let bar = self.bar(back - 1);
             all.extend(around(bar, back - 1));
             back = bar.0;
         }
-        let all = all.into_iter().filter(|line| *line >= 0);
+        let all = all.into_iter().filter(|line| *line >= first);
         all.min_by_key(|line| ((line - place).abs(), -line))
     }
-    /// The line that a tick goes to, if it is meant to move.
-    fn aim(&self, tick: u64, to: &Quantize) -> Option<u64> {
-        let line = self.near(tick)?;
-        let far = (line - i128::from(tick) * self.tick).abs() * 200;
+    /// The line that something goes to, if it is meant to move.
+    fn aim(&self, place: i128, first: i128, to: &Quantize) -> Option<i128> {
+        let line = self.near(place, first)?;
+        let far = (line - place).abs() * 200;
         let within = |percent: u8| far <= self.step * i128::from(percent);
-        if to.include.is_some_and(|p| !within(p)) || to.exclude.is_some_and(within) {
-            return None;
-        }
+        let out = to.include.is_some_and(|p| !within(p)) || to.exclude.is_some_and(within);
+        (!out).then_some(line)
+    }
+    /// The same from tick to tick.
+    fn aim_tick(&self, tick: u64, to: &Quantize) -> Option<u64> {
+        let line = self.aim(i128::from(tick) * self.tick, 0, to)?;
         // Places between ticks are read from the next one on, as bars are.
         u64::try_from((line + self.tick - 1) / self.tick).ok()
     }
@@ -152,14 +168,11 @@ impl Ruler {
     fn ticks(&self) -> u64 {
         u64::try_from((self.step / self.tick).max(1)).unwrap_or(u64::MAX)
     }
-    /// How far chance moves something, in ticks.
-    fn chance(&self, to: &Quantize, dice: &mut Dice) -> i64 {
+    /// How far chance moves something.
+    fn chance(&self, to: &Quantize, dice: &mut Dice) -> i128 {
         match to.random {
             0 => 0,
-            random => {
-                let step = self.step as f64 / self.tick as f64;
-                (dice.roll() * step * f64::from(random) / 200.).round() as i64
-            }
+            random => (dice.roll() * self.step as f64 * f64::from(random) / 200.) as i128,
         }
     }
 }
@@ -184,38 +197,34 @@ impl Session {
         let mut dice = Dice(seed);
         self.perform_on(notes, |_, _, sheet, all| {
             let mut moved = |tick: u64| {
-                let line = ruler.aim(tick, to)?;
-                let by = ruler.chance(to, &mut dice);
-                Some(toward(tick, line, to.strength).saturating_add_signed(by))
+                let line = ruler.aim_tick(tick, to)?;
+                let by = ruler.chance(to, &mut dice) as f64 / ruler.tick as f64;
+                Some(toward(tick, line, to.strength).saturating_add_signed(by.round() as i64))
             };
             for &n in all {
                 let note = &mut sheet.notes[n];
                 let long = note.stop - note.start;
                 let start = to.starts.then(|| moved(note.start)).flatten();
                 let stop = to.ends.then(|| moved(note.stop)).flatten();
-                (note.start, note.stop) = match (to.starts, to.ends) {
-                    (true, false) if to.keep => {
-                        let start = start.unwrap_or(note.start);
-                        (start, start.saturating_add(long))
+                let far = "a note would go past the end of time";
+                (note.start, note.stop) = match (start, stop) {
+                    (Some(start), None) if to.keep && !to.ends => {
+                        (start, start.checked_add(long).ok_or(far)?)
                     }
-                    (false, true) if to.keep => {
-                        let stop = stop.unwrap_or(note.stop).max(long);
+                    (None, Some(stop)) if to.keep && !to.starts => {
+                        let stop = stop.max(long);
                         (stop - long, stop)
                     }
-                    _ => (start.unwrap_or(note.start), stop.unwrap_or(note.stop)),
+                    // Both ends on one line would leave nothing to hear.
+                    (Some(start), Some(stop)) if stop <= start => {
+                        (start, start.checked_add(ruler.ticks()).ok_or(far)?)
+                    }
+                    (Some(start), Some(stop)) => (start, stop),
+                    // An end that is not meant to move does not make way.
+                    (Some(start), None) if start < note.stop => (start, note.stop),
+                    (None, Some(stop)) if stop > note.start => (note.start, stop),
+                    _ => (note.start, note.stop),
                 };
-                // Both ends on one line would leave nothing to hear.
-                if note.stop <= note.start {
-                    let least = if to.starts && to.ends {
-                        ruler.ticks()
-                    } else {
-                        1
-                    };
-                    note.stop = match to.starts {
-                        true => note.start.saturating_add(least),
-                        false => note.start + 1,
-                    };
-                }
             }
             // The first end of a key is that of its first note, so none can
             // outlast the next one.
@@ -235,22 +244,21 @@ impl Session {
         })
     }
     /// How far each clip goes to the lines of a grid, by its sync point if it
-    /// has one. Clips ahead of the first bar stay.
+    /// has one.
     pub fn quantize_moves(&self, clips: &Clips, to: &Quantize, seed: u64) -> Result<ClipMoves> {
         to.check()?;
         let ruler = Ruler::new(self, &to.lines);
         let mut dice = Dice(seed);
-        let score = Score::compile(self)?;
+        let clock = Score::compile(self)?.timing(self.sample_rate);
+        let parts = ruler.tick.unsigned_abs();
+        let first = clock.place(0, parts)?;
         self.moves_to(clips, |at| {
-            if at < score.start() {
-                return Ok(at);
-            }
-            let Some(line) = ruler.aim(score.tick_at_frame(at)?, to) else {
+            let Some(line) = ruler.aim(clock.place(at, parts)?, first, to) else {
                 return Ok(at);
             };
-            let frame = score.frame_at_tick(line)?;
+            let frame = clock.frame_at(line, parts)?.unwrap_or(0);
             let by = ruler.chance(to, &mut dice);
-            let beside = score.frame_at_tick(line.saturating_add_signed(by))?;
+            let beside = clock.frame_at(line + by, parts)?.unwrap_or(0);
             let new = i128::from(toward(at, frame, to.strength));
             let new = new + i128::from(beside) - i128::from(frame);
             Ok(u64::try_from(new.max(0))?)
@@ -322,7 +330,7 @@ mod tests {
     }
     #[test]
     fn lines_have_the_sizes_of_their_notes() {
-        let to = |tick, lines: Lines| ruler(&[], 960, &lines).aim(tick, &plain(lines));
+        let to = |tick, lines: Lines| ruler(&[], 960, &lines).aim_tick(tick, &plain(lines));
         let of = |kind, note| Lines {
             kind,
             ..lines(note)
@@ -357,12 +365,12 @@ mod tests {
         let ruler = ruler(&[], 960, &quarter);
         let mut to = plain(quarter);
         to.include = Some(50);
-        assert_eq!(ruler.aim(240, &to), Some(0));
-        assert_eq!(ruler.aim(241, &to), None);
+        assert_eq!(ruler.aim_tick(240, &to), Some(0));
+        assert_eq!(ruler.aim_tick(241, &to), None);
         to = plain(quarter);
         to.exclude = Some(25);
-        assert_eq!(ruler.aim(120, &to), None);
-        assert_eq!(ruler.aim(121, &to), Some(0));
+        assert_eq!(ruler.aim_tick(120, &to), None);
+        assert_eq!(ruler.aim_tick(121, &to), Some(0));
         assert_eq!(toward(121, 0, 50), 60);
         assert_eq!(toward(900, 960, 75), 945);
     }
@@ -382,20 +390,24 @@ mod tests {
             };
             let ruler = ruler(&bars, 960, &own);
             let mut all = Vec::new();
-            let mut start = 0;
+            let mut start = -20_000 * ruler.tick;
+            start = ruler.bar(start).0;
             while start < 40_000 * ruler.tick {
                 let end = ruler.bar(start).1;
                 let count = (end - start + ruler.step - 1) / ruler.step;
                 all.extend((0..count).map(|n| ruler.line(start, n)));
                 start = end;
             }
-            all.retain(|line| *line >= 0);
-            for _ in 0..10 {
-                let tick = roll(20_000);
-                let place = i128::from(tick) * ruler.tick;
-                let near = all.iter().map(|line| (line - place).abs()).min();
-                let found = ruler.near(tick).map(|line| (line - place).abs());
-                assert_eq!(found, near, "{tick} {own:?}");
+            for first in [0, -3_333 * ruler.tick] {
+                all.retain(|line| *line >= first || first == 0);
+                for _ in 0..5 {
+                    let tick = roll(20_000);
+                    let place = first + i128::from(tick) * ruler.tick + 12_345;
+                    let own_lines = all.iter().filter(|line| **line >= first);
+                    let near = own_lines.map(|line| (line - place).abs()).min();
+                    let found = ruler.near(place, first).map(|line| (line - place).abs());
+                    assert_eq!(found, near, "{tick} {own:?}");
+                }
             }
         }
     }
