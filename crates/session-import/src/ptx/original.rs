@@ -246,6 +246,10 @@ impl Original {
     pub fn replaceable(&self) -> bool {
         self.disk.is_some()
     }
+    /// Whether both know the file with the same contents.
+    pub fn same_version(&self, other: &Self) -> bool {
+        self.disk.is_some() && self.disk == other.disk
+    }
     fn recordings(&self) -> &Path {
         self.audio.as_deref().unwrap_or(folder(&self.path))
     }
