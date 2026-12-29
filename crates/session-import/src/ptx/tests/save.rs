@@ -1,6 +1,6 @@
 //! Edits that go back into the session they were made in.
 use super::super::{
-    clips::{Heard, IDENTITY, random},
+    clips::Heard,
     tree::{Node, Part},
 };
 use super::*;
@@ -353,10 +353,13 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     );
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     assert_eq!(lost, beyond);
-    let had = identities(raw);
-    let has = identities(&bytes);
+    let [had, had_second] = identities(raw);
+    let [has, second] = identities(&bytes);
     assert!(has.starts_with(&had) && has.len() >= had.len() + cut - 2 * lost.len());
-    assert_eq!(has.iter().collect::<BTreeSet<_>>().len(), has.len());
+    // Only the newest format has the second one, and there every clip does.
+    if had_second.len() == had.len() {
+        assert!(second.starts_with(&had_second) && second.len() == has.len());
+    }
     let out = tempfile::tempdir().unwrap();
     let again = out.path().join("Again.ptx");
     fs::write(&again, &bytes).unwrap();
@@ -364,22 +367,38 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     convert(&again, audio, &folder).unwrap();
     check::matches(&bytes, &folder, audio);
 }
-/// The identities of all clips, each marked as random and followed by a zero.
-fn identities(raw: &[u8]) -> Vec<Vec<u8>> {
+/// The identities behind all clips, each marked as random and followed by a
+/// zero, and those that end the clips themselves. None is there twice. The
+/// places are written down apart from the code that writes them.
+fn identities(raw: &[u8]) -> [Vec<Vec<u8>>; 2] {
+    let marked = |id: &[u8]| id[6] & 0xf0 == 0x40 && id[8] & 0xc0 == 0x80;
+    let mut out = [vec![], vec![]];
     let mut tree = super::super::tree::Document::read(raw).unwrap();
-    let all = tree.table(0x262a).unwrap().nodes().map(|row| {
+    for row in tree.table(0x262a).unwrap().nodes() {
         let place = row.parts.iter().position(|p| p.is(0x2628)).unwrap();
-        let Part::Bytes(tail) = &row.parts[place + 1] else {
+        let (Part::Node(core), Part::Bytes(tail)) = (&row.parts[place], &row.parts[place + 1])
+        else {
             panic!("a clip without an end");
         };
-        let id = &tail[IDENTITY..IDENTITY + 17];
         assert!(
-            random(id.first_chunk().unwrap()) && id[16] == 0,
-            "{id:02x?}"
+            marked(&tail[23..39]) && tail[39] == 0,
+            "{:02x?}",
+            &tail[23..40]
         );
-        id[..16].to_vec()
-    });
-    all.collect()
+        out[0].push(tail[23..39].to_vec());
+        if let Some(Part::Bytes(end)) = core.parts.last()
+            && let Some(id) = end.last_chunk::<16>().filter(|id| marked(*id))
+        {
+            out[1].push(id.to_vec());
+        }
+    }
+    let all = out[0].iter().collect::<BTreeSet<_>>();
+    assert_eq!(all.len(), out[0].len());
+    if out[1].len() == out[0].len() {
+        let all = out[1].iter().collect::<BTreeSet<_>>();
+        assert_eq!(all.len(), out[1].len());
+    }
+    out
 }
 
 #[test]
@@ -693,30 +712,91 @@ fn small_moves_on_a_generated_track_are_not_taken_for_saved() {
     assert!(kept.gain == 1. && kept.gain_points.is_empty());
 }
 
-#[test]
-fn a_cut_clip_gets_an_identity_in_the_right_place() {
+/// The generated session with a change to the core and the end of every clip.
+fn with_clips(edit: impl Fn(u8, &mut Vec<u8>, &mut Vec<u8>)) -> Desk {
     let mut desk = Desk::new(&sample());
-    let mut part = desk.track("Mono").clips[2].clone();
-    part.start += 200_000;
-    part.frames -= 7;
-    desk.track("Mono").clips.push(part);
+    let mut tree = super::super::tree::Document::read(&desk.raw).unwrap();
+    for (n, row) in (0..).zip(tree.table(0x262a).unwrap().nodes()) {
+        let [Part::Node(core), Part::Bytes(tail)] = &mut *row.parts else {
+            panic!("a clip with an unknown layout");
+        };
+        edit(n, core.head(0).unwrap(), tail);
+    }
+    desk.raw = tree.write().unwrap();
+    desk
+}
+/// The core and the end of every clip.
+fn clip_bytes(raw: &[u8]) -> Vec<[Vec<u8>; 2]> {
+    let mut tree = super::super::tree::Document::read(raw).unwrap();
+    let rows = tree.table(0x262a).unwrap().nodes().map(|row| {
+        let core = row.child(0x2628).unwrap().head(0).unwrap().clone();
+        let Some(Part::Bytes(tail)) = row.parts.last() else {
+            panic!("a clip without an end");
+        };
+        [core, tail.clone()]
+    });
+    rows.collect()
+}
+
+#[test]
+fn cut_clips_get_identities_of_their_own() {
+    // Both places as real sessions have them, written down apart from the code.
+    let id = |n: u8, m: u8| [n, m, 3, 4, 5, 6, 0x47, 8, 0x89, 10, 11, 12, 13, 14, 15, 16];
+    let mut desk = with_clips(|n, core, tail| {
+        core.extend([0xff, 0xff, 0xff, 0xff, 0, 0]);
+        core.extend(id(n, 1));
+        tail[23..39].copy_from_slice(&id(n, 2));
+    });
+    let old = clip_bytes(&desk.raw);
+    for (by, less) in [(200_000, 7), (400_000, 9)] {
+        let mut part = desk.track("Mono").clips[2].clone();
+        part.start += by;
+        part.frames -= less;
+        desk.track("Mono").clips.push(part);
+    }
     let saved = desk.kept();
-    let tail = |raw: &[u8]| {
-        let mut tree = super::super::tree::Document::read(raw).unwrap();
-        let row = tree.table(0x262a).unwrap().nodes().last().unwrap().clone();
-        match row.parts.last() {
-            Some(Part::Bytes(b)) => b.clone(),
-            _ => panic!("a clip without an end"),
+    let new = clip_bytes(&saved);
+    assert!(new.len() == old.len() + 2 && new[..old.len()] == old);
+    let mut seen = BTreeSet::new();
+    for [core, tail] in &new {
+        for id in [&core[core.len() - 16..], &tail[23..39]] {
+            assert!(id[6] & 0xf0 == 0x40 && id[8] & 0xc0 == 0x80, "{id:02x?}");
+            assert!(seen.insert(id.to_vec()));
         }
-    };
-    let (old, new) = (tail(&desk.raw), tail(&saved));
-    assert!(clips(&saved) == clips(&desk.raw) + 1 && new.len() == old.len());
-    assert!(random(new[IDENTITY..].first_chunk().unwrap()));
-    // The generated clips have zeros all around it.
-    assert!(
-        new[8..IDENTITY]
-            .iter()
-            .chain(&new[IDENTITY + 16..])
-            .all(|b| *b == 0)
+        // Nothing around them moves.
+        assert_eq!(
+            core[core.len() - 22..core.len() - 16],
+            [0xff, 0xff, 0xff, 0xff, 0, 0]
+        );
+        assert!(tail[8..23].iter().chain(&tail[39..]).all(|b| *b == 0));
+    }
+    // The same edits give the same file.
+    assert!(desk.save().0 == saved);
+}
+
+#[test]
+fn numbers_of_a_cut_clip_are_not_taken_for_an_identity() {
+    let time = 0x0100_4080u64;
+    let mut desk = with_clips(|_, core, _| {
+        let widths = core.len() - 21;
+        assert_eq!(core[widths..widths + 5], [0, 0x80, 0x80, 0, 0]);
+        core[widths + 3] = 0x44;
+        // So that a cut at 0x4000 was recorded right at that time.
+        let first = u64::from_le_bytes(core[widths + 5..widths + 13].try_into().unwrap());
+        let recorded = (time - 0x4000 + first) as u32;
+        core.extend([recorded.to_le_bytes(); 2].concat());
+    });
+    let mut part = desk.track("Mono").clips[2].clone();
+    (part.start, part.offset, part.frames) = (400_000, 0x4000, 0x8040);
+    desk.track("Mono").clips.push(part);
+    let new = clip_bytes(&desk.kept());
+    let core = &new.last().unwrap()[0];
+    let end = &core[core.len() - 16..];
+    // The end does look like one.
+    assert!(end[6] & 0xf0 == 0x40 && end[8] & 0xc0 == 0x80, "{end:02x?}");
+    let time = (time as u32).to_le_bytes();
+    assert_eq!(
+        end[4..],
+        [&[0, 0x40, 0x40, 0x80], &time[..], &time].concat()
     );
 }
