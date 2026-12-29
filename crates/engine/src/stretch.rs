@@ -250,6 +250,21 @@ fn opened<P: Point>(points: &[P], at: u64, frames: u64) -> Result<Vec<P>> {
     tidy(&mut out, &made);
     Ok(out)
 }
+/// Move stretches, each by its own distance. All are taken from where they were,
+/// cleared there, and then put in place of what is where they go.
+fn carried<P: Point>(points: &[P], all: &[(Range<u64>, i64)]) -> Result<Vec<P>> {
+    let mut out = points.to_vec();
+    let all = || all.iter().filter(|m| m.1 != 0 && !m.0.is_empty());
+    for (range, _) in all() {
+        out = cleared(&out, range);
+    }
+    for (range, by) in all() {
+        let to = |at: u64| at.checked_add_signed(*by).ok_or("move leaves the session");
+        let to = to(range.start)?..to(range.end)?;
+        out = splice(&out, &to, &part(points, range), points[0]);
+    }
+    Ok(out)
+}
 /// Drop points that lie almost on the line between those that stay.
 fn thinned<P: Point>(points: &[P], range: &Range<u64>, share: f64) -> Vec<P> {
     let mut out = Vec::<P>::with_capacity(points.len());
@@ -476,6 +491,18 @@ impl Session {
             t.thawed()?;
             t.lanes(Moves::All, &mut |p| opened(p, at, frames), &mut |p| {
                 opened(p, at, frames)
+            })
+        })
+    }
+    /// Move the automation of these stretches of tracks. Each side of a pair is
+    /// named on its own.
+    pub fn carry_automation(&mut self, moved: &Moved) -> Result<bool> {
+        self.moved(&moved.keys().copied().collect(), |i, t| {
+            let Some(all) = moved.get(&i) else {
+                return Ok(());
+            };
+            t.lanes(Moves::All, &mut |p| carried(p, all), &mut |p| {
+                carried(p, all)
             })
         })
     }
