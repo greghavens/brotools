@@ -562,10 +562,14 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
 }
 
 impl Studio {
-    /// What was set in the mixer is one edit, and so is what was written.
+    /// What was set in the mixer is one edit, and so is what was written so
+    /// far. The writing goes on.
     fn commit_pending_mix(&mut self) {
-        self.land_rides();
+        self.write_rides(true);
         self.settle_mix();
+        if let Some(doc) = &self.doc {
+            self.history.close(doc);
+        }
     }
     fn settle_mix(&mut self) {
         if let Some(before) = self.mix_before.take()
@@ -585,7 +589,7 @@ impl Studio {
         })
     }
     fn dirty(&self) -> bool {
-        self.doc != self.saved
+        self.doc != self.saved || self.riding.waits()
     }
     /// Choose the track that commands and pasted audio go to.
     fn pick(&mut self, track: usize) {
@@ -611,23 +615,13 @@ impl Studio {
         self.note_choice();
     }
     fn mix(&mut self) {
+        let _together = self.ears.change();
         self.hold_strips();
         self.ears.retry();
         if let Some(doc) = &self.doc {
-            self.ears.level(doc, &self.solo);
+            self.ears.level(&self.riding.staged(doc), &self.solo);
         }
-        let mut current = true;
-        if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
-            match groups::levels(doc, &self.solo) {
-                Ok(levels) => {
-                    for (i, mut level) in levels.into_iter().enumerate() {
-                        level.mute |= self.silent(i, &doc.tracks[i]);
-                        current &= play.mixer.set(i, &level);
-                    }
-                }
-                Err(_) => current = false,
-            }
-        }
+        let current = self.set_strips();
         if !current && self.tape.live.is_none() {
             // The strip was built for another kind of pan, or as a silent take.
             // Prepare again on the next play.
@@ -750,7 +744,6 @@ impl Studio {
             self.editing.trims = None;
         }
         self.settle_mix();
-        self.carry_rides(&mut doc, self.path == path);
         // Two tracks that differ only in color can have changed places.
         let still = |old: &Session| {
             let places = doc.places_since(old).into_iter().flatten().enumerate();
@@ -760,6 +753,9 @@ impl Studio {
         if self.path == path && self.doc.as_ref().is_some_and(still) {
             // Nothing that is playing or selected has changed.
             // Going through several steps can still have moved the windows.
+            if let Some(old) = &self.doc {
+                self.riding.follow(&solo::Solo::places(old, &doc));
+            }
             if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
             }
@@ -815,6 +811,7 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
+                self.riding.follow(&places);
                 self.rack.follow(&places, old, &doc);
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
@@ -826,6 +823,7 @@ impl Studio {
             }
             _ => {
                 self.solo.reset();
+                self.riding.forget();
                 self.arm.reset();
                 self.tape.ready = false;
                 self.rack.clear();
@@ -871,13 +869,17 @@ impl Studio {
                 Err(e) => {
                     self.cursor = old.ctrl.reached().min(end);
                     self.playback = Some(old);
+                    self.riding.joins = true;
                     self.end_playback("Stopped");
+                    self.riding.joins = false;
                     // The edit itself is done.
                     self.playback_warning = format!("Playback stopped: {e}");
                 }
             }
         } else {
+            self.riding.joins = true;
             self.end_playback("Stopped");
+            self.riding.joins = false;
         }
         // A selection that ended returns to its start.
         self.cursor = self.cursor.min(end);
@@ -902,12 +904,18 @@ impl Studio {
         };
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.playback = Some(playback);
+        self.riding.goes_on();
         self.paused = false;
         self.aside = false;
         self.prepared = self.setup();
         let told = if counting { count::TOLD } else { "Playing" };
         self.transport_status = told.into();
         self.playback_warning.clear();
+        if self.riding.waits() {
+            // It was made from what is written, which returns to the earlier
+            // automation. Faders that are still held do not.
+            self.mix();
+        }
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -935,6 +943,9 @@ impl Studio {
         }
         if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
             return self.record();
+        }
+        if matches!(a, Action::Play | Action::Stop | Action::Seek(_)) {
+            self.end_pass();
         }
         self.commit_pending_mix();
         match a {
@@ -1267,6 +1278,7 @@ impl Studio {
                 self.settle_point();
             }
             Action::Undo(redo) => {
+                self.break_rides();
                 let done = self.history.done();
                 let to = if redo {
                     Some(done + 1)
@@ -1277,7 +1289,10 @@ impl Studio {
                     self.travel(to)?;
                 }
             }
-            Action::Recall(done) => self.travel(done)?,
+            Action::Recall(done) => {
+                self.break_rides();
+                self.travel(done)?;
+            }
             Action::Command(command) => {
                 let bar = match command {
                     edits::Command::Meter(bar, ..) => Some(bar),
@@ -1563,7 +1578,7 @@ impl Studio {
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let mut player = doc.metered(&self.path, &mut self.pool)?;
-        self.riding.fresh();
+        self.riding.fresh(&*doc.heard()?);
         self.add_keys(doc, &mut player);
         self.meters.clear();
         let m = player.mixer();
@@ -1595,7 +1610,7 @@ impl Studio {
             // The stream has to stay until the take is finished.
             return live.stop();
         }
-        self.end_pass();
+        let held = self.finish_pass();
         self.paused = false;
         self.aside = false;
         if let Some(part) = self.part.take() {
@@ -1610,6 +1625,10 @@ impl Studio {
             self.transport_status = reason.into();
             self.settle_point();
         }
+        if held {
+            // Inputs go back to their own levels.
+            self.mix();
+        }
     }
     fn poll_playback(&mut self, ctx: &egui::Context) {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
@@ -1621,6 +1640,13 @@ impl Studio {
         self.hear_load();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
+            // It can be over already, and all of it counts.
+            self.ride();
+        } else {
+            // They may have waited for a dialog.
+            self.write_rides(false);
+        }
+        if let Some(p) = &self.playback {
             if p.failed() {
                 self.end_playback("Output stream error");
             } else if p.ctrl.done.load(Relaxed) {
@@ -1633,7 +1659,6 @@ impl Studio {
                 };
                 self.end_playback(reason);
             }
-            self.ride();
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.follow_count();
@@ -2912,8 +2937,8 @@ impl Studio {
         }
         if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
             self.settle_mix();
-            self.riding.let_go();
         }
+        self.release_faders(ui.ctx());
         if let Some(a) = action {
             self.action(a);
         }
@@ -3377,6 +3402,7 @@ impl Studio {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        self.write_rides(true);
         let changed = self.dirty()
             || self.clip_draft_changed()
             || self.gain_draft_changed()
