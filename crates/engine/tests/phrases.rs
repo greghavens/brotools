@@ -890,3 +890,57 @@ fn notes_played_together_stay_together_on_every_track() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn starts_move_back_together_even_where_a_key_repeats() -> Result<()> {
+    // The first note ends where the next of its key begins.
+    let first = track(&[(0, 200, 60), (200, 10, 60)], &[]);
+    let doc = session(vec![first, track(&[(200, 10, 62)], &[])])?;
+    let copies = [doc.copy_notes(0, 0..10_020)?, doc.copy_notes(1, 0..10_020)?];
+    let mut again = doc.clone();
+    again.repeat_notes(&BTreeSet::from([0, 1]), 0..10_020, 1, false, true)?;
+    assert_eq!(notes(&again, 0)[2..], [(201, 200, 60), (400, 10, 60)]);
+    assert_eq!(notes(&again, 1)[1..], [(400, 10, 62)]);
+    let mut pasted = doc.clone();
+    let rows = [(0, &copies[0]), (1, &copies[1])];
+    pasted.paste_once(&rows, 10_020..20_040, Paste::Replace)?;
+    assert_eq!(pasted, again);
+    Ok(())
+}
+#[test]
+fn two_frames_of_rounding_cost_no_note_at_a_fine_resolution() -> Result<()> {
+    let tempo = |tick, us: u32| mark(tick, 0x51, &us.to_be_bytes()[1..]);
+    let more = [tempo(0, 500_000), tempo(100, 510_000)];
+    let mut doc = session(vec![track(&[(99, 5, 60)], &more)])?;
+    let mut midi = doc.tracks[0].midi.clone().unwrap();
+    midi.ppq = 24_000;
+    doc.tracks[0].midi = Some(midi);
+    let new = doc.copy_notes(0, 0..100)?;
+    assert!(!new.is_empty());
+    let mut pasted = doc.clone();
+    pasted.paste_once(&[(0, &new)], 100..200, Paste::Replace)?;
+    assert!(!pasted.copy_notes(0, 100..200)?.is_empty());
+    doc.repeat_notes(&one(0), 0..100, 1, false, true)?;
+    assert!(!doc.copy_notes(0, 100..200)?.is_empty());
+    Ok(())
+}
+#[test]
+fn a_paste_at_a_slower_tempo_never_starts_just_past_its_end() -> Result<()> {
+    // From 120 beats a minute to 80, in ranges of any length and place.
+    for seed in 0..10_000 {
+        let mut dice = Dice(seed);
+        let tune = [60, 62, 64].map(|key| (dice.roll(300), 5, key));
+        let mut doc = session(vec![track(&tune, &[pace(960, 75)])])?;
+        let from = dice.roll(5_000);
+        let most = [100, 1_000, 10_000][dice.roll(3) as usize];
+        let range = from..from + 100 + dice.roll(most);
+        let new = doc.copy_notes(0, range.clone())?;
+        let at = 48_000 + dice.roll(20_000);
+        let to = at..at + (range.end - range.start);
+        doc.paste_once(&[(0, &new)], to.clone(), Paste::Replace)?;
+        let score = Score::compile(&doc)?;
+        for n in notes(&doc, 0).iter().filter(|n| n.0 >= 960) {
+            assert!(to.contains(&score.frame_at_tick(n.0)?), "{seed}");
+        }
+    }
+    Ok(())
+}
