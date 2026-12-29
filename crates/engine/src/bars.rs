@@ -219,7 +219,7 @@ impl Session {
             doc.put_song(all)?;
             let to = at.checked_add(length).ok_or(FAR)?;
             let from = Score::compile(doc)?.frame_at_tick(at)?;
-            doc.slide_ticks(at..at, to, true, true)?;
+            doc.slide_ticks(at..at, by(at, to), true, true)?;
             doc.put_song(song)?;
             let long = Score::compile(doc)?.frame_at_tick(to)? - from;
             doc.put_frames(from, long, &doc.framed(true, samples), samples)
@@ -238,7 +238,7 @@ impl Session {
             doc.put_song(all)?;
             let score = Score::compile(doc)?;
             let frames = score.frame_at_tick(range.start)?..score.frame_at_tick(range.end)?;
-            doc.slide_ticks(range.clone(), range.start, true, true)?;
+            doc.slide_ticks(range.clone(), by(range.end, range.start), true, true)?;
             doc.put_song(song)?;
             doc.take_frames(frames, &doc.framed(true, samples), samples)
         })
@@ -250,35 +250,52 @@ impl Session {
             doc.shiftable(&range, shifts)?;
             let long = range.end - range.start;
             let mut song = doc.gathered();
-            if shifts.rulers && range.start < song.start {
+            let ahead = range.start < song.start;
+            if ahead && (shifts.rulers || shifts.notes) {
                 doc.with_notes(shifts)?;
                 song.start = song.start.checked_add(long).ok_or(FAR)?;
                 doc.put_song(song)?;
             } else if shifts.rulers || shifts.notes {
                 doc.put_song(song.clone())?;
                 let score = Score::compile(doc)?;
-                let at = score.tick_at_frame(range.start)?;
-                let to = match shifts.rulers {
+                let rate = doc.sample_rate;
+                let at = closest(&score, song.ppq, rate, range.start)?;
+                if !shifts.rulers {
+                    // Every note goes to where it is heard that much later.
+                    let place = |t| {
+                        let frame = score.frame_at_tick(t)?;
+                        score.tick_at_frame(frame.checked_add(long).ok_or(FAR)?)
+                    };
+                    doc.slide_ticks(at..at, place, true, false)?;
+                    let tracks = doc.framed(true, shifts.samples);
+                    return doc.put_frames(range.start, long, &tracks, shifts.samples);
+                }
+                let to = {
                     // The tempo ahead of the new time goes on in it.
-                    true => {
-                        let mut held = song.clone();
-                        held.events.retain(|e| e.tick < at || e.tick == 0);
-                        held.spread.retain(|t| *t < at);
-                        let mut probe = doc.clone();
-                        probe.put_song(held)?;
-                        Score::compile(&probe)?.tick_at_frame(range.end)?
-                    }
-                    false => score.tick_at_frame(range.end)?,
+                    let mut held = song.clone();
+                    held.events.retain(|e| e.tick < at || e.tick == 0);
+                    held.spread.retain(|t| *t < at);
+                    let mut probe = doc.clone();
+                    probe.put_song(held)?;
+                    Score::compile(&probe)?.tick_at_frame(range.end)?
                 };
-                let length = to - at;
-                if length == 0 {
+                if to <= at {
                     return Err(SHORT.into());
                 }
-                if shifts.rulers {
-                    widen(&mut song, at, length, true)?;
-                }
-                doc.slide_ticks(at..at, to, shifts.notes, shifts.rulers)?;
+                let ppq = song.ppq;
+                widen(&mut song, at, to - at, true)?;
+                doc.slide_ticks(at..at, by(at, to), shifts.notes, true)?;
                 doc.put_song(song)?;
+                // A cut of the same samples has to find the same ticks.
+                let made = Score::compile(doc)?;
+                let ends = [(range.start, at), (range.end, to)];
+                for (frame, tick) in ends {
+                    if closest(&made, ppq, rate, frame)? != tick {
+                        return Err("the tempo changes just ahead of this place. \
+                                    Choose the change itself or a place further from it"
+                            .into());
+                    }
+                }
             }
             let tracks = doc.framed(shifts.notes, shifts.samples);
             doc.put_frames(range.start, long, &tracks, shifts.samples)
@@ -299,7 +316,8 @@ impl Session {
                 let score = Score::compile(doc)?;
                 // The closest ticks, as when time is put in, so that a cut is
                 // the exact opposite.
-                let ticks = score.tick_at_frame(range.start)?..score.tick_at_frame(range.end)?;
+                let near = |frame| closest(&score, song.ppq, doc.sample_rate, frame);
+                let ticks = near(range.start)?..near(range.end)?;
                 if ticks.is_empty() && lead == 0 {
                     return Err(SHORT.into());
                 }
@@ -307,8 +325,16 @@ impl Session {
                     song.start -= lead;
                     narrow(&mut song, &ticks, true);
                 }
-                if !ticks.is_empty() {
-                    doc.slide_ticks(ticks.clone(), ticks.start, shifts.notes, shifts.rulers)?;
+                let (start, end) = (ticks.start, ticks.end);
+                if shifts.rulers {
+                    doc.slide_ticks(ticks, by(end, start), shifts.notes, true)?;
+                } else {
+                    let place = |t| {
+                        let frame = score.frame_at_tick(t)?;
+                        let frame = frame.saturating_sub(range.end - range.start);
+                        Ok(score.tick_at_frame(frame)?.max(start))
+                    };
+                    doc.slide_ticks(ticks, place, true, false)?;
                 }
                 doc.put_song(song)?;
             }
@@ -406,6 +432,25 @@ impl Session {
         }
         Ok(())
     }
+}
+/// Moves all ticks as far as this one.
+fn by(from: u64, to: u64) -> impl Fn(u64) -> Result<u64> {
+    move |t| Ok((t - from).checked_add(to).ok_or(FAR)?)
+}
+/// The closest tick. Within half a tick of the tempo ahead of it, a change of
+/// tempo is the closest one, however short the ticks behind it are.
+fn closest(score: &Score, ppq: u16, rate: u32, frame: u64) -> Result<u64> {
+    let tick = score.tick_at_frame(frame)?;
+    let tempos = score.tempo_events();
+    let n = tempos.partition_point(|t| t.0 <= tick);
+    if let Some([ahead, change]) = tempos[..n].last_chunk::<2>() {
+        let past = frame.saturating_sub(score.frame_at_tick(change.0)?);
+        let past = u128::from(past) * 2 * u128::from(ppq) * 1_000_000;
+        if past <= u128::from(ahead.2) * u128::from(rate) {
+            return Ok(change.0);
+        }
+    }
+    Ok(tick)
 }
 /// Move what comes from this tick on, which may be the meters alone.
 fn widen(song: &mut Song, at: u64, length: u64, all: bool) -> Result<()> {
