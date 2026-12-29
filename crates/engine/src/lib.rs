@@ -59,7 +59,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-pub use wav::{STAMP, WavBatch, WavInspection, inspect as inspect_wav, stamp};
+pub use wav::{HEAD, WavBatch, WavInspection, WavTake, day, inspect as inspect_wav, stamp};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Frame = [f32; 2];
