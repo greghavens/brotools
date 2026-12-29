@@ -1480,6 +1480,26 @@ fn only_drift_that_matters_is_corrected() {
     }
 }
 #[test]
+fn a_corrected_take_is_held_to_its_last_frame() {
+    let mut clock = Clock::new(48000, 0, true);
+    clock.rolls = [240_000, 0];
+    let armed = arm(Path::new(""), &[Inputs::Mono(0)]);
+    let passes = Some(Passes {
+        frames: 100,
+        count: 1,
+    });
+    let shared = Shared::new(&armed, 48000, passes, Some(Arc::new(clock)));
+    let warp = retime::Warp {
+        origin: 1200.1,
+        lead: 1200,
+        step: 0.999,
+    };
+    // The last frame lies just behind the captured frame 241059.
+    assert!(!shared.holds(960, Some(warp), 241_060));
+    assert!(shared.holds(960, Some(warp), 241_061));
+    assert!(shared.holds(960, None, 241_060) && !shared.holds(960, None, 241_059));
+}
+#[test]
 fn a_gap_that_rules_out_correction_needs_no_room_for_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut run = Ended::new(dir.path(), 240_000, |_| 0.011, Some(507))?;
@@ -1494,8 +1514,9 @@ fn a_gap_that_rules_out_correction_needs_no_room_for_it() -> Result<()> {
         run.step(0.021, true);
     }
     let (lead, fit) = clock.ending().unwrap();
-    let least = |warp| clock.least(720_000, lead, warp);
-    assert!(least(None) <= most && least(fit.map(|f| f.warp)) > most);
+    let warp = fit.unwrap().warp;
+    let corrected = warp.length(most) as i64 - warp.lead;
+    assert!(most as i64 - lead >= 720_000 && corrected < 720_000);
     assert!((lead - kept).abs() > 48);
     shared.held.store(false, Release);
     let take = takes(run.take.finish()).remove(0);
@@ -1542,7 +1563,7 @@ fn a_take_may_move_to_all_that_was_captured() -> Result<()> {
     // More than up to that end, but all of it is there.
     let clock = shared.clock.as_ref().unwrap();
     let lead = clock.lead().unwrap();
-    let least = clock.least(720_000, lead, None);
+    let least = 720_000 + lead as u64;
     assert!(
         lead - kept > 48 && least > end,
         "{kept} {lead} {end} {least}"
