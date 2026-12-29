@@ -30,8 +30,10 @@ pub enum Strips {
 /// A document with the edits of a session in it. Nothing is on disk yet.
 pub struct Rewritten {
     pub bytes: Vec<u8>,
-    /// Edits the document could not take, one per line.
+    /// Edits the document could not take, one per line. A reason can follow them.
     pub missing: Vec<String>,
+    /// How many of those lines are edits.
+    pub edits: usize,
     pub strips: Strips,
     /// What opening the document shows.
     pub reopened: Session,

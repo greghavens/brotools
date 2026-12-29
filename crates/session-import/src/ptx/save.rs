@@ -907,7 +907,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     }
 }
 /// The reason why tracks could not move or go, if that is among what got lost.
-/// There is none if the file is too unfamiliar to tell.
+/// Without the general rule there is none if the file is too unfamiliar to tell.
 pub(super) fn why_tracks_stay(
     raw: &[u8],
     doc: &super::Document,
@@ -916,12 +916,15 @@ pub(super) fn why_tracks_stay(
     lost: &[Lost],
 ) -> Option<String> {
     let stay = |l: &Lost| l.what == "removed track" || *l == Lost::from("Track order");
-    let Ok(Some(mixer)) = &doc.mixer else {
-        return None;
-    };
     if !lost.iter().any(stay) {
         return None;
     }
+    if order::rows_stay() {
+        return Some("Tracks cannot be moved or removed yet in a Pro Tools file".into());
+    }
+    let Ok(Some(mixer)) = &doc.mixer else {
+        return None;
+    };
     let c = super::container::Container::parse(raw).ok()?;
     // Unknown groups have been refused already, without a reason to give.
     if order::has_master(&c, doc).unwrap_or(false) {
