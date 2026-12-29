@@ -139,6 +139,8 @@ impl Node {
 #[derive(Clone)]
 pub(super) struct Document {
     head: Vec<u8>,
+    /// Where the original has its index.
+    pointer: Option<u32>,
     /// Bytes it may take.
     pub most: usize,
     pub tables: Vec<Node>,
@@ -149,6 +151,7 @@ impl Document {
         let read = |b| Node::read(c.data(), b);
         Ok(Self {
             head: raw[..super::container::HEADER].to_vec(),
+            pointer: super::index::pointer(c.data()),
             most: super::container::MAX_BYTES as usize,
             tables: c.blocks.iter().map(read).collect(),
         })
@@ -171,6 +174,11 @@ impl Document {
         for table in &self.tables {
             table.write(&mut out)?;
         }
+        #[cfg(test)]
+        let old = out.clone();
+        let out = super::index::refresh(out, self.pointer)?;
+        #[cfg(test)]
+        super::tests::check::written(old, &out, self.pointer);
         // The mask undoes itself. The first page has none, so the header stays.
         Ok(super::container::unmask(&out))
     }

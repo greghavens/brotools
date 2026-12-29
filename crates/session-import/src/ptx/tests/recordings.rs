@@ -357,7 +357,7 @@ fn part(name: &str, offset: u32, frames: u32, media: u32, channel: u32) -> Vec<u
     block(0x2629, 7, &body)
 }
 /// The generated session with records like that.
-fn blocks(flag: u8) -> Vec<Vec<u8>> {
+pub(super) fn blocks(flag: u8) -> Vec<Vec<u8>> {
     let mono = record(1, [1, 16], 96_000, "Pro Tools", 0x1234_5678, flag);
     let wide = record(2, [2, 16], 48_000, "Another", 0x0102_0304, flag);
     listing([mono, wide])

@@ -25,6 +25,12 @@ fn listed(strips: &[Strip]) -> Vec<Vec<u8>> {
     all.push(block(0x2107, 1, &every));
     all
 }
+/// Tables of four tracks, for the generated session.
+pub(in super::super) fn four() -> Vec<Vec<u8>> {
+    let hall = aux("Hall", ("Hall", 103), vec![PLAIN_FEED]);
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    listed(&[mono, wide, hall, keys])
+}
 fn desk(strips: &[Strip]) -> Desk {
     desk_of(listed(strips))
 }
