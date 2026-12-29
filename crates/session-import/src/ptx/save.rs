@@ -625,7 +625,30 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session
             }
         }
     }
+    keep_names(&mut out, last);
     out
+}
+/// Tracks that got their saved name back have it alone. One that wanted the same
+/// gets its own back as well, and so on.
+fn keep_names(session: &mut Session, last: &Session) {
+    let saved = Tracks::of(last);
+    let saved = |t: &Track| Some(&saved.get(t.origin?)?.name);
+    loop {
+        let mut uses = BTreeMap::<&str, usize>::new();
+        for track in session.tracks.iter().filter(|t| t.origin.is_some()) {
+            *uses.entry(&track.name).or_default() += 1;
+        }
+        let mut tracks = session.tracks.iter();
+        let place = tracks.position(|t| {
+            let own = saved(t).is_some_and(|name| *name != t.name);
+            own && uses[&*t.name] > 1
+        });
+        let Some(place) = place else { return };
+        let track = &mut session.tracks[place];
+        if let Some(name) = saved(track).cloned() {
+            track.name = name;
+        }
+    }
 }
 /// Gives a reopened session the exact values it was written from, where the
 /// original format rounds them.
