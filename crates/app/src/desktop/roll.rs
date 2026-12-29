@@ -664,6 +664,8 @@ struct Drag {
 #[derive(Debug)]
 pub(super) enum Did {
     Edit(Edits),
+    /// Write notes that are copies of these.
+    Copy(Vec<(Id, NoteEdit)>),
     Seek(u64),
     Sound(usize, u8, u8),
     /// Zoom in, or out, around this moment.
@@ -1026,7 +1028,12 @@ impl Hand {
                     p.rect_filled(back, 2., C::from_black_alpha(200));
                     p.galley(at, galley, C::WHITE);
                 }
-                if stopped && !edits.is_empty() {
+                if stopped && drag.aim == Aim::Move(true) {
+                    let from = self.chosen.iter().filter(|id| pane.edit(**id).is_some());
+                    let new = edits.into_iter().filter_map(|e| e.1.1);
+                    let all: Vec<_> = from.copied().zip(new).collect();
+                    did.extend((!all.is_empty()).then_some(Did::Copy(all)));
+                } else if stopped && !edits.is_empty() {
                     did.push(Did::Edit(edits));
                 }
             }
