@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
-    Frame, GainPoint, Mixer, Pan, PanPoint, Result, Track,
-    automation::{Curve, Lane, Lanes, Trim},
+    Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
+    automation::{Curve, Lane, Lanes, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -50,6 +50,9 @@ pub struct Send {
     /// Moves the pan over time, in place of its positions.
     #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
     pub pan_points: Arc<[PanPoint]>,
+    /// Where it is while the automation of its track is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still: Option<Still>,
 }
 impl Track {
     pub fn auxiliary(name: String) -> Self {
@@ -647,7 +650,7 @@ impl Graph {
         out: &mut [Frame],
         timeline: std::ops::Range<u64>,
         offset: usize,
-        (mixer, monitor): (&Mixer, Option<&[[Trim; 4]]>),
+        (mixer, monitor): (&Mixer, Option<&[Trims]>),
         curves: &[Arc<[GainPoint]>],
         mut link: Link<'_>,
     ) {
@@ -694,7 +697,7 @@ impl Graph {
                 strip.iter().for_each(|x| louder(&mut before, *x));
             }
             // `open` holds the mute gate and the fader without the balance.
-            let [post, open, left, right] =
+            let [post, open, left, right, pair, grip] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // Faders, automation and pan of a resting strip are constant.
             let noted = match &mut link {
@@ -705,7 +708,8 @@ impl Graph {
             if let Some(to) = noted {
                 keys::tap(to, &buffers[i], open, offset);
             }
-            let still = !post.active() && !open.active() && !left.active() && !right.active();
+            let still = [post, open, left, right, pair, grip];
+            let still = !still.iter().any(Trim::active) && grip.at(0)[1] == 0.;
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
                 && node
                     .edges
@@ -765,6 +769,14 @@ impl Graph {
                     node.seek(timeline.start);
                 }
                 let gain = post.at(offset + n + 1);
+                let own = pair.at(offset + n + 1);
+                let [ridden, on] = grip.at(offset + n + 1);
+                // A held fader fades in over what it takes the place of.
+                let over = |played: f32, held: f32| match on {
+                    0. => played,
+                    1. => held,
+                    _ => played * (1. - on) + held * on,
+                };
                 let level = held.unwrap_or_else(|| {
                     if n == wrap {
                         curve = Curve::new(&curves[i], timeline.start);
@@ -779,7 +791,13 @@ impl Graph {
                     None if node.placed => place(src, [left.at(at), right.at(at)]),
                     None => src,
                 };
-                let fade = |x: Frame| [x[0] * gain[0] * level, x[1] * gain[1] * level];
+                let fade = |x: Frame| match on {
+                    0. => [x[0] * gain[0] * level, x[1] * gain[1] * level],
+                    _ => [
+                        x[0] * over(gain[0] * level, own[0]),
+                        x[1] * over(gain[1] * level, own[1]),
+                    ],
+                };
                 let mixed = fade(set);
                 louder(&mut after, mixed);
                 if let Some(pad) = &mut node.master {
@@ -799,7 +817,10 @@ impl Graph {
                     let signal = if edge.pre {
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {
-                        own.map_or(mixed, |x| x.map(|x| x * fader * level))
+                        own.map_or(mixed, |x| match on {
+                            0. => x.map(|x| x * fader * level),
+                            _ => x.map(|x| x * over(fader * level, ridden)),
+                        })
                     };
                     let signal = [signal[0] * drawn[0], signal[1] * drawn[1]];
                     let mut signal = signal;
