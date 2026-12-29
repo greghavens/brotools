@@ -339,6 +339,103 @@ fn a_slash_in_an_amount_does_not_nudge() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_pre_roll_reaches_ahead_of_the_first_bar() -> Result<()> {
+    let mut w = Window::new()?;
+    paced(&mut w.studio, [500_000; 2])?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    doc.song.as_mut().unwrap().start = 144_000;
+    w.studio.score = brotools_engine::midi::Score::compile(doc)?;
+    let bars = Bars::new(doc, &w.studio.score);
+    for (text, wanted, shown) in [
+        ("1", 96_000, "1|0|000"),
+        ("1|2", 144_000, "1|2|000"),
+        ("0|1", 24_000, "0|1|000"),
+        // There is no room for these.
+        ("2", 192_000, "2|0|000"),
+    ] {
+        let length = read(Units::Bars, 0, 144_000, text, &bars);
+        assert_eq!(length, Some(wanted), "{text}");
+        assert_eq!(written(Units::Bars, 0, 144_000, wanted, &bars), shown);
+    }
+    // Into the first bar from ahead of it.
+    assert_eq!(read(Units::Bars, 1, 96_000, "1", &bars), Some(96_000));
+    assert_eq!(bars.length(96_000, 192_000), "1|0|000");
+    Ok(())
+}
+#[test]
+fn bars_read_back_between_ticks_and_across_tempos() -> Result<()> {
+    let mut w = Window::new()?;
+    for pace in [[500_000; 2], [500_000, 1_000_000], [1_000_000, 500_000]] {
+        paced(&mut w.studio, pace)?;
+        for start in [0, 7, 50_000, 144_000] {
+            let doc = w.studio.doc.as_mut().unwrap();
+            doc.song.as_mut().unwrap().start = start;
+            w.studio.score = brotools_engine::midi::Score::compile(doc)?;
+            let bars = Bars::new(doc, &w.studio.score);
+            for at in [96_000, 96_013, 96_025, 144_000, 200_001] {
+                for text in ["0|0|002", "0|1|000", "0|3|100", "1|0|000"] {
+                    for n in [0, 1] {
+                        let Some(length) = read(Units::Bars, n, at, text, &bars) else {
+                            panic!("{text}");
+                        };
+                        // At its lower limit it takes what there is.
+                        if n == 0 && length == at {
+                            continue;
+                        }
+                        let shown = written(Units::Bars, n, at, length, &bars);
+                        assert_eq!(shown, text, "{pace:?} {start} {at} {n} {length}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn fast_typing_goes_to_the_amount_it_is_meant_for() -> Result<()> {
+    let mut w = Window::new()?;
+    select(&mut w, 24_000..36_000);
+    let mut bar = Bar {
+        ctx: egui::Context::default(),
+        studio: std::mem::take(&mut w.studio),
+    };
+    bar.studio.units = Units::Samples;
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let text = |t: &str| Event::Text(t.into());
+    for (first, wanted) in [("Pre-roll amount", [1, 2]), ("Post-roll amount", [2, 1])] {
+        bar.studio.rolls.amounts = [50, 60];
+        bar.press(first);
+        // All of it in one frame.
+        bar.frame(vec![text("1"), text("/"), text("2"), key(Key::Enter)]);
+        bar.frame(vec![]);
+        bar.frame(vec![]);
+        assert_eq!(bar.studio.rolls.amounts, wanted, "{first}");
+        assert!(bar.studio.rolls.typed.is_none());
+    }
+    bar.press("Pre-roll amount");
+    bar.frame(["7", "/", "8", "/", "9"].map(text).to_vec());
+    bar.frame(vec![]);
+    bar.frame(vec![]);
+    bar.key(Key::Enter);
+    assert_eq!(bar.studio.rolls.amounts, [9, 8]);
+    // The keys of the last digits are no commands.
+    bar.studio.board.focus = focus::Focus::Commands;
+    let zoom = bar.studio.zoom;
+    bar.press("Pre-roll amount");
+    bar.frame(vec![key(Key::T), text("5"), key(Key::Enter)]);
+    bar.frame(vec![]);
+    assert_eq!((bar.studio.rolls.amounts[0], bar.studio.zoom), (5, zoom));
+    bar.frame(vec![key(Key::T)]);
+    assert!(bar.studio.zoom != zoom);
+    Ok(())
+}
+#[test]
 fn an_empty_selection_does_not_hold_them_where_it_was() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.tool = tools::Tool::Select;
