@@ -1,6 +1,7 @@
 //! Tracks in another order.
 use super::super::Before;
 use super::index::{Song, tables_with};
+use super::remove::delete;
 use super::*;
 use brotools_engine::Track;
 
@@ -83,7 +84,7 @@ fn tables_of(mixer: Vec<Vec<u8>>, folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     blocks
 }
 /// The same, but every track is all of a group, so none of them can go.
-fn held(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
+pub(super) fn held(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut blocks = tables(folders);
     let groups = (0..6).map(|n| group("Alone", &[n])).collect::<Vec<_>>();
     let half = [&6u32.to_le_bytes()[..], &groups.concat()].concat();
@@ -707,4 +708,140 @@ pub(super) fn turned(song: &Path, audio: &Path, raw: &[u8], keep: bool) -> Sessi
     tracks.sort_by(|a, b| a.1.cmp(&b.1));
     now.tracks = tracks.into_iter().map(|t| t.0).collect();
     now
+}
+
+/// A session where these tracks have one more playlist, behind those of the others.
+pub(super) fn several(more: &[(&str, u32)]) -> Vec<Vec<u8>> {
+    let order = [
+        ("Keys", 1),
+        ("Mono", 2),
+        ("Bass", 3),
+        ("Wide", 4),
+        ("Hall", 5),
+    ];
+    let midi = |name| playlist(0x1057, 0x1056, name, &[At(0, MUSICAL | ORIGIN, PLAIN)]);
+    let mut blocks = tables_with(mixer::names::with_more(&order, more));
+    let mut put = |kind: u16, rows: &[Vec<u8>]| {
+        let own = blocks.iter_mut().find(|b| b[7..9] == kind.to_le_bytes());
+        *own.unwrap() = super::list(kind, rows);
+    };
+    put(0x1058, &[midi("Keys"), midi("Bass"), midi("Old notes")]);
+    let audio = [("Mono", &[0][..]), ("Wide", &[1, 2]), ("Old take", &[0])];
+    put(0x1015, &audio.map(|(name, lists)| track(name, lists)));
+    blocks
+}
+#[test]
+fn strips_know_all_playlists_of_their_track() {
+    for more in [[("Keys", 2), ("Mono", 2)], [("Bass", 2), ("Wide", 2)]] {
+        let (song, raw) = song(&several(&more));
+        let (mut now, original) = song.open();
+        put(&mut now, &["Bass", "Wide", "Hall", "Keys", "Mono"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, Vec::<String>::new());
+        assert_eq!(check::order::reordered(&raw, &out.bytes), 5);
+        assert!(out.reopened == now);
+    }
+}
+/// Every way that a strip can say something else, by where in the document.
+pub(super) fn odd_strips(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let tracks = check::order::tracks(raw);
+    let mut out = Vec::new();
+    let mut add = |what: String, at: usize| {
+        let mut plain = super::super::container::unmask(raw);
+        plain[at] ^= 0x40;
+        out.push((what, super::super::container::unmask(&plain)));
+    };
+    for (n, id) in tracks.order.iter().enumerate() {
+        let spots = &tracks.spots[id];
+        for (i, at) in spots.iter().enumerate() {
+            add(format!("number {i} of {n}"), *at);
+        }
+        let &[_, own, end, mine, ..] = &spots[..] else {
+            continue;
+        };
+        add(format!("count of {n}"), own + 4);
+        add(format!("behind the rows of {n}"), mine + 4);
+        if tracks.instruments.contains(id) {
+            add(format!("ahead of the row of {n}"), own - 1);
+            // One byte less in the block ahead, so there is one more behind it.
+            add(format!("size of the end of {n}"), end - 199 - 20 - 6);
+        } else {
+            add(format!("flag of {n}"), end + 4);
+            add(format!("value of {n}"), end - 4);
+            add(format!("ahead of the value of {n}"), end - 5);
+        }
+    }
+    out
+}
+#[test]
+fn odd_numbers_in_strips_keep_the_order() {
+    let blocks = several(&[("Keys", 2), ("Wide", 2)]);
+    let raw = document(&blocks, 0xc5);
+    let all = odd_strips(&raw);
+    assert_eq!(all.len(), 5 + 3 * 4 + 2 + 2 * 4 + 2 * 5);
+    for (what, raw) in all {
+        let song = Song::new(&raw);
+        let (mut now, original) = song.open();
+        put(&mut now, &["Mono", "Keys"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Track order"], "{what}");
+        assert!(out.bytes == raw, "{what}");
+        put(&mut now, &["Keys", "Mono", "Bass", "Wide", "Hall"]);
+        delete(&mut now, &["Hall"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Hall: removed track"], "{what}");
+        assert!(out.bytes == raw, "{what}");
+    }
+}
+#[test]
+fn a_strip_with_a_longer_end_keeps_the_order() {
+    let mut blocks = several(&[]);
+    let own = blocks.iter_mut().find(|b| b[7..9] == [0x24, 0x26]).unwrap();
+    // Keys is the first one, behind the number of strips.
+    let strip = 9 + 4;
+    let size = |b: &[u8], at: usize| u32::from_le_bytes(b[at + 3..at + 7].try_into().unwrap());
+    let end = strip + 7 + size(own, strip) as usize;
+    own.insert(end, 0);
+    for at in [0, strip] {
+        let more = size(own, at) + 1;
+        own[at + 3..at + 7].copy_from_slice(&more.to_le_bytes());
+    }
+    let (song, raw) = song(&blocks);
+    let (mut now, original) = song.open();
+    put(&mut now, &["Mono", "Keys"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Track order"]);
+    assert!(out.bytes == raw);
+}
+#[test]
+fn three_tracks_of_a_kind_can_take_turns() {
+    let order = [("Mono", 1), ("Wide", 2), ("Solo", 3), ("Hall", 4)];
+    let mut blocks = tables_with(mixer::names::with(&order));
+    let audio = [("Mono", &[0][..]), ("Wide", &[1, 2]), ("Solo", &[0])];
+    let own = blocks.iter_mut().find(|b| b[7..9] == [0x15, 0x10]);
+    *own.unwrap() = super::list(0x1015, &audio.map(|(name, lists)| track(name, lists)));
+    let (song, raw) = song(&blocks);
+    for wish in [["Wide", "Solo", "Mono"], ["Solo", "Mono", "Wide"]] {
+        let (mut now, original) = song.open();
+        put(&mut now, &wish);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, Vec::<String>::new());
+        assert_eq!(check::order::reordered(&raw, &out.bytes), 3);
+    }
+}
+#[test]
+fn a_playlist_belongs_to_one_track() {
+    // Two tracks want the same one, or one that is not there, or that of a track.
+    for more in [
+        [("Mono", 2), ("Wide", 2)],
+        [("Mono", 3), ("Hall", 0)],
+        [("Mono", 1), ("Hall", 0)],
+    ] {
+        let (song, raw) = song(&several(&more));
+        let (mut now, original) = song.open();
+        put(&mut now, &["Mono", "Keys"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Track order"], "{more:?}");
+        assert!(out.bytes == raw);
+    }
 }
