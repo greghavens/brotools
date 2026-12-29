@@ -179,14 +179,11 @@ impl<'a> Fit<'a> {
     }
     fn apply(&self, old: &Automation) -> Result<Automation> {
         let frames = self.to.end - self.to.start;
-        let near = |a: u64, b: u64| a.abs_diff(b) <= 1;
-        let ends =
-            |at: u64| Ok::<_, Box<dyn std::error::Error>>(self.spot(at)?.abs_diff(at.into()) <= 1);
-        // Places are rounded to frames before and after.
+        let kept = |at: u64| Ok::<_, Box<dyn std::error::Error>>(self.spot(at)? == at.into());
         if old.frames == frames
-            && ends(0)?
-            && ends(frames)?
-            && self.bends.iter().all(|b| near(b.0, b.1))
+            && kept(0)?
+            && kept(frames)?
+            && self.bends.iter().all(|b| b.0 == b.1)
         {
             return Ok(old.clone());
         }
@@ -221,6 +218,14 @@ impl Automation {
         let score = Score::compile(doc)?;
         let origin = phrases::first_tick(&score, to.start)?;
         Fit::new(&score, beats, origin, to)?.apply(self)
+    }
+    /// Refuses more points than one edit may make, before any copy is made.
+    pub fn fits<'a>(all: impl IntoIterator<Item = &'a Self>, times: u64) -> Result<()> {
+        let sizes = all.into_iter().map(Self::size).sum::<u64>();
+        match sizes.checked_mul(times).is_some_and(|n| n <= MOST) {
+            true => Ok(()),
+            false => Err(FULL.into()),
+        }
     }
     /// How many points one copy can take.
     fn size(&self) -> u64 {
