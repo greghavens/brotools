@@ -1021,7 +1021,14 @@ impl Look<'_> {
         let lit = self.target == Some(self.rack.id);
         let place = Rect::from_min_size(pos2(all.right() - 21., all.top() + 20.), vec2(17., 17.));
         let help = "Target: the next plug-in opens in this window";
-        if plate(ui, place, Key::new("Target", help).lit(lit, PICKED), "◎").clicked() {
+        let press = key(ui, place, Key::new("Target", help).lit(lit, PICKED));
+        icons::mark(
+            ui,
+            place,
+            "plugin-target",
+            if lit { C::WHITE } else { LABEL },
+        );
+        if press.clicked() {
             wish = Some(Wish::Target);
         }
         if self.s.is_some_and(|s| s.keyed) {
@@ -1743,7 +1750,15 @@ mod tests {
         let mut desk = Desk::new(&["comp", "eq7"])?;
         desk.studio.open_rack_at(0, 1);
         assert_eq!(desk.studio.rack.open.len(), 1);
-        desk.click("◎");
+        // It has a picture and no words, and is the last button of its size.
+        desk.find("Bypass");
+        let target = desk.ctx.viewport(|v| {
+            let rects = v.prev_pass.widgets.layers().flat_map(|(_, all)| all);
+            let same = rects.filter(|r| (r.rect.size() - vec2(17., 17.)).length() < 0.1);
+            let places = same.map(|r| r.rect.center());
+            places.max_by(|a, b| a.x.total_cmp(&b.x)).expect("Target")
+        });
+        desk.click_at(target);
         desk.studio.open_rack_at(0, 0);
         assert_eq!(desk.studio.rack.open.len(), 2);
         desk.frame(vec![]);

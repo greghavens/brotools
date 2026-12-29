@@ -11,6 +11,7 @@ use std::{fs, path::Path};
 mod check;
 mod mixer;
 mod original;
+mod recordings;
 mod save;
 
 const ORIGIN: u64 = 1_000_000_000_000;
@@ -300,6 +301,7 @@ fn listed_sessions_match_a_separate_reading() {
         automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
         original::survives_in_place(Path::new(song), Path::new(audio), &raw);
+        recordings::survive_saving(Path::new(song), Path::new(audio), &raw);
     }
 }
 
@@ -487,7 +489,15 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
 }
 /// The document with these edits, and those it could not take.
 fn saved(raw: &[u8], audio: &Path, project: &Path, now: &Session) -> (Vec<u8>, Vec<String>) {
-    let out = super::save(raw, audio, true, project, now, super::Before::Nothing).unwrap();
+    let out = super::save(
+        raw,
+        audio,
+        true,
+        project,
+        now,
+        super::Before::Nothing.into(),
+    )
+    .unwrap();
     (out.bytes, out.missing)
 }
 fn rewritten(raw: &[u8]) -> Vec<u8> {
