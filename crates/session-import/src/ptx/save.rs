@@ -674,6 +674,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
     if now.bit_depth != reopened.bit_depth {
         out.push("Bit depth of new recordings".into());
     }
+    if now.container != reopened.container {
+        out.push("Audio format of new recordings".into());
+    }
     if now.split_stereo != reopened.split_stereo {
         out.push("Interleaving of new recordings".into());
     }
