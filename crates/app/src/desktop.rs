@@ -34,6 +34,7 @@ mod tempo;
 mod toolbar;
 mod tools;
 mod tracks;
+mod usage;
 mod window;
 use super::*;
 use brotools_engine::{History, MediaPool};
@@ -212,6 +213,7 @@ struct Studio {
     solo: solo::Solo,
     floats: floats::Floats,
     palette: palette::Palette,
+    usage: usage::Usage,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
     zoom: f32,
@@ -568,6 +570,10 @@ impl Studio {
         self.commit_pending_mix();
         if self.path == path && self.doc.as_ref().is_some_and(|old| old.recolored(&doc)) {
             // Nothing that is playing or selected has changed.
+            // Going through several steps can still have moved the windows.
+            if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
+                self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
+            }
             self.doc = Some(doc);
             self.recovery.changed();
             return Ok(());
@@ -1149,6 +1155,7 @@ impl Studio {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
         self.meters.listen(mixer, strips);
+        self.hear_load();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
             self.peak = (self.peak * 0.90).max(f32::from_bits(p.ctrl.peak.swap(0, Relaxed) as u32));
