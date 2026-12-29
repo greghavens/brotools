@@ -205,8 +205,9 @@ impl Session {
         }
         let mut candidates = None;
         let stage = tempfile::tempdir_in(parent(destination))?;
-        let root = stage.path();
-        fs::create_dir(root.join("Audio"))?;
+        // A folder inside, as the outer one is closed to other users.
+        let root = &stage.path().join("Project");
+        fs::create_dir_all(root.join("Audio"))?;
         let mut records = Vec::new();
         let mut paths = BTreeMap::new();
         let mut unique = BTreeMap::<String, PathBuf>::new();
@@ -313,10 +314,55 @@ impl Session {
         let mut report = File::create_new(root.join("Media.json"))?;
         serde_json::to_writer_pretty(&mut report, &records)?;
         report.sync_all()?;
-        fs::create_dir(destination)?;
-        for part in ["Audio", "Media.json", name] {
-            fs::rename(root.join(part), destination.join(part))?;
-        }
+        // Windows moves no folder with an open file in it.
+        drop(report);
+        appear(root, destination)?;
         Ok(destination.join(name))
+    }
+}
+/// Gives a complete folder its place in one step. What is there stays.
+fn appear(from: &Path, to: &Path) -> Result<()> {
+    let taken = || Err("choose a new project folder".into());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => return taken(),
+            // Not every disk can do that.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+            Err(e) => return Err(io::Error::from(e).into()),
+        }
+    }
+    // A folder never replaces a file or a folder with something in it.
+    if to.symlink_metadata().is_ok() {
+        return taken();
+    }
+    Ok(fs::rename(from, to)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_appears_whole_and_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let [from, to] = ["from", "to"].map(|n| dir.path().join(n));
+        fs::create_dir_all(from.join("Audio")).unwrap();
+        fs::write(&to, "theirs").unwrap();
+        assert!(appear(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"theirs");
+        fs::remove_file(&to).unwrap();
+        // Not even an empty folder.
+        fs::create_dir(&to).unwrap();
+        assert!(appear(&from, &to).is_err());
+        assert!(from.join("Audio").is_dir());
+        fs::remove_dir(&to).unwrap();
+        appear(&from, &to).unwrap();
+        assert!(to.join("Audio").is_dir() && !from.exists());
     }
 }
