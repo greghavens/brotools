@@ -17,7 +17,28 @@ impl To {
         (Self::Next, "Until the Next Bar"),
     ];
 }
+/// What the window does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Page {
+    Meter,
+    Insert,
+    Cut,
+}
+impl Page {
+    const ALL: [(Self, &str); 3] = [
+        (Self::Meter, "Change Meter"),
+        (Self::Insert, "Insert Time"),
+        (Self::Cut, "Cut Time"),
+    ];
+}
 pub(super) struct Window {
+    page: Page,
+    /// The start, end and length of the time that goes in or out.
+    from: String,
+    until: String,
+    length: String,
+    /// Whether the new time gets the meter.
+    signed: bool,
     meter: Meter,
     to: To,
     bar: u64,
@@ -49,6 +70,11 @@ impl Seen {
 impl Default for Window {
     fn default() -> Self {
         Self {
+            page: Page::Meter,
+            from: String::new(),
+            until: String::new(),
+            length: String::new(),
+            signed: false,
             meter: Meter::default(),
             to: To::Selection,
             bar: 1,
@@ -67,6 +93,12 @@ impl Window {
         if self.seen.as_ref() != Some(&seen) {
             self.bar = seen.bars.0;
             self.old = seen.bars.1.saturating_sub(self.bar).max(1);
+            let (from, mut to) = (seen.range.start, seen.range.end);
+            if from == to {
+                to = bars.turned(from, true);
+            }
+            (self.from, self.until) = (bars.written(from), bars.written(to));
+            self.length = bars.length(from, to);
             (self.seen, self.fitted) = (Some(seen), None);
         }
         let new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
@@ -79,7 +111,13 @@ impl Window {
     fn ranged(&self) -> bool {
         self.seen.as_ref().is_some_and(|s| !s.range.is_empty())
     }
-    fn command(&self) -> Command {
+    fn command(&self) -> Result<Command> {
+        let ends = || {
+            Ok::<_, Box<dyn std::error::Error>>((
+                beats::place(&self.from)?,
+                beats::place(&self.until)?,
+            ))
+        };
         let reach = match self.to {
             To::End => Reach::End,
             To::Next => Reach::Bars { old: 1, new: 1 },
@@ -95,9 +133,74 @@ impl Window {
                 samples: self.samples,
             },
         };
-        Command::Meter(self.bar, self.meter, reach, realign)
+        Ok(match self.page {
+            Page::Meter => Command::Meter(self.bar, self.meter, reach, realign),
+            Page::Insert => {
+                let (from, to) = ends()?;
+                Command::InsertTime(from, to, self.signed.then_some(self.meter), realign)
+            }
+            Page::Cut => {
+                let (from, to) = ends()?;
+                Command::CutTime(from, to, realign)
+            }
+        })
     }
-    fn controls(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Typing the length moves the end, and typing a place changes the length.
+    fn typed(&mut self, bars: &Bars, length: bool) {
+        let frame = |text: &str| beats::parts(text, [1, 1, 0]).map(|p| bars.at(p));
+        let Ok(from) = frame(&self.from) else { return };
+        if length {
+            if let Ok(long) = beats::parts(&self.length, [0; 3]) {
+                self.until = bars.written(bars.on(from, long));
+            }
+        } else if let Ok(to) = frame(&self.until) {
+            self.length = bars.length(from, to.max(from));
+        }
+    }
+    fn places(&mut self, ui: &mut egui::Ui, bars: &Bars) {
+        egui::Grid::new("stretch of time")
+            .num_columns(2)
+            .show(ui, |ui| {
+                let mut row = |name, text: &mut String| {
+                    ui.label(name);
+                    let edit = egui::TextEdit::singleline(text).desired_width(90.);
+                    let changed = ui.add(edit).changed();
+                    ui.end_row();
+                    changed
+                };
+                let place = row("Start:", &mut self.from) | row("End:", &mut self.until);
+                let length = row("Length:", &mut self.length);
+                if place || length {
+                    self.typed(bars, length);
+                }
+                if self.page == Page::Insert {
+                    ui.checkbox(&mut self.signed, "Set Meter:");
+                    ui.add_enabled_ui(self.signed, |ui| {
+                        beats::meter_fields(ui, &mut self.meter, 0);
+                    });
+                    ui.end_row();
+                }
+            });
+    }
+    fn controls(&mut self, ui: &mut egui::Ui, bars: &Bars) -> bool {
+        let shown = Page::ALL.iter().find(|p| p.0 == self.page);
+        egui::ComboBox::from_id_salt("time operation")
+            .selected_text(shown.map_or("", |p| p.1))
+            .show_ui(ui, |ui| {
+                for (page, name) in Page::ALL {
+                    ui.selectable_value(&mut self.page, page, name);
+                }
+            });
+        ui.separator();
+        match self.page {
+            Page::Meter => self.meters(ui),
+            _ => self.places(ui, bars),
+        }
+        self.realigns(ui);
+        ui.separator();
+        ui.button("Apply").clicked()
+    }
+    fn meters(&mut self, ui: &mut egui::Ui) {
         egui::Grid::new("change meter")
             .num_columns(2)
             .show(ui, |ui| {
@@ -128,6 +231,8 @@ impl Window {
                 });
                 ui.end_row();
             });
+    }
+    fn realigns(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         ui.label("Realign");
         ui.radio_value(&mut self.ruler_only, true, "Meter Ruler Only");
@@ -150,18 +255,18 @@ impl Window {
                 ui.label("Audio Tracks and Memory Locations");
             });
         });
-        ui.separator();
-        ui.button("Apply").clicked()
     }
 }
 
 impl Studio {
-    pub(super) fn open_times(&mut self) {
+    /// Show the window, on this page or the last one.
+    pub(super) fn open_times(&mut self, page: Option<Page>) {
         if self.doc.is_none() {
             self.status = "Error · open a session".into();
             return;
         }
-        self.editing.times.get_or_insert_default();
+        let window = self.editing.times.get_or_insert_default();
+        window.page = page.unwrap_or(window.page);
     }
     pub(super) fn times_window(&mut self, ctx: &egui::Context) {
         let Some(mut window) = self.editing.times.take() else {
@@ -180,16 +285,17 @@ impl Studio {
             .collapsible(false)
             .default_pos(pos2(420., 300.))
             .show(ctx, |ui| {
-                ui.label("Change Meter");
-                ui.separator();
-                apply = window.controls(ui);
+                apply = window.controls(ui, &bars);
             });
         let command = window.command();
         if open {
             self.editing.times = Some(window);
         }
         if apply {
-            self.action(Action::Command(command));
+            match command {
+                Ok(command) => self.action(Action::Command(command)),
+                Err(e) => self.status = format!("Error · {e}"),
+            }
         }
     }
     /// The bar that a command gave a meter, once it has.
@@ -225,7 +331,7 @@ mod tests {
     const THREE: Meter = Meter { beats: 3, unit: 4 };
 
     fn open(w: &mut Shown) {
-        w.studio.open_times();
+        w.studio.open_times(Some(Page::Meter));
         w.frame(vec![]);
     }
     fn press(w: &mut Shown, set: impl FnOnce(&mut Window)) {
@@ -234,7 +340,7 @@ mod tests {
         w.studio.editing.times = Some(window);
         // The number of bars follows the meter.
         w.frame(vec![]);
-        let command = w.studio.editing.times.as_ref().unwrap().command();
+        let command = w.studio.editing.times.as_ref().unwrap().command().unwrap();
         w.studio.action(Action::Command(command));
         w.frame(vec![]);
     }
@@ -264,6 +370,57 @@ mod tests {
         w.studio.run(Action::Undo(false))?;
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, was);
+        Ok(())
+    }
+    #[test]
+    fn time_goes_in_by_length_and_comes_out_again() -> Result<()> {
+        let mut w = Shown::new()?;
+        w.studio.cursor = 0;
+        w.studio.open_times(Some(Page::Insert));
+        w.frame(vec![]);
+        let was = w.studio.doc.clone().unwrap();
+        let bars = |w: &Shown| Bars::new(&was, &w.studio.score).first(3);
+        let two = bars(&w);
+        let mut window = w.studio.editing.times.take().unwrap();
+        // One bar to begin with.
+        assert_eq!((&*window.from, &*window.until), ("1|1|000", "2|1|000"));
+        assert_eq!(window.length, "1|0|000");
+        window.length = "2".into();
+        window.typed(&Bars::new(&was, &w.studio.score), true);
+        assert_eq!(window.until, "3|1|000");
+        window.until = "2|3".into();
+        window.typed(&Bars::new(&was, &w.studio.score), false);
+        assert_eq!(window.length, "1|2|000");
+        window.length = "2|0|0".into();
+        window.typed(&Bars::new(&was, &w.studio.score), true);
+        w.studio.editing.times = Some(window);
+        let starts = |d: &Session| {
+            d.tracks[0]
+                .clips
+                .iter()
+                .map(|c| c.start)
+                .collect::<Vec<_>>()
+        };
+        press(&mut w, |_| ());
+        let doc = w.studio.doc.as_ref().unwrap();
+        let later = starts(&was).iter().map(|s| s + two).collect::<Vec<_>>();
+        assert_eq!(starts(doc), later, "{}", w.studio.status);
+        press(&mut w, |t| {
+            t.page = Page::Cut;
+            t.until = "3|1|0".into();
+        });
+        assert_eq!(
+            starts(w.studio.doc.as_ref().unwrap()),
+            starts(&was),
+            "{}",
+            w.studio.status
+        );
+        let mut window = w.studio.editing.times.take().unwrap();
+        window.until = "x".into();
+        assert!(window.command().is_err());
+        w.studio.run(Action::Undo(false))?;
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(w.studio.doc, Some(was));
         Ok(())
     }
     #[test]
