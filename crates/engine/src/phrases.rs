@@ -456,32 +456,68 @@ impl Sheet {
     /// The first end of a key is that of its first note. Where several of a key
     /// begin or end at one tick, put them in the order that says so.
     fn pair(&mut self, notes: &BTreeSet<usize>) {
+        self.order(notes, true);
+        self.order(notes, false);
+    }
+    /// The same for beginnings or for ends. Only these notes give way: others
+    /// stay where they are among pedals and programs.
+    fn order(&mut self, notes: &BTreeSet<usize>, on: bool) {
         let keys = notes.iter().map(|&n| self.notes[n].key);
         let keys = keys.collect::<BTreeSet<_>>();
-        let (mut ons, mut ends) = (BTreeMap::new(), BTreeMap::new());
+        let mut rank = self.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
+        let mut all = BTreeMap::<_, Vec<(usize, usize)>>::new();
         for (i, (e, n)) in self.events.iter().enumerate() {
             let Some(n) = n.filter(|n| keys.contains(&self.notes[*n].key)) else {
                 continue;
             };
-            let all = if e.on() { &mut ons } else { &mut ends };
-            let tied: &mut Vec<_> = all.entry((self.notes[n].key, e.tick)).or_default();
-            tied.push((i, n));
-        }
-        let mut rank = vec![0; self.notes.len()];
-        for tied in ons.values_mut() {
-            let places = tied.iter().map(|x| x.0).collect::<Vec<_>>();
-            tied.sort_by_key(|x| self.notes[x.1].stop);
-            for (i, &(_, n)) in places.into_iter().zip(&*tied) {
-                self.events[i] = (self.notes[n].on(), Some(n));
-                rank[n] = i;
+            if !on && e.on() {
+                rank[n] = i as u64;
+            }
+            if on == e.on() {
+                let tied = all.entry((self.notes[n].key, e.tick)).or_default();
+                tied.push((i, n));
             }
         }
-        for tied in ends.values_mut() {
+        let mut gone = BTreeSet::new();
+        let (mut ahead, mut behind) = (BTreeMap::new(), BTreeMap::new());
+        for tied in all.values_mut() {
+            if tied.is_sorted_by_key(|x| rank[x.1]) {
+                continue;
+            }
             let places = tied.iter().map(|x| x.0).collect::<Vec<_>>();
             tied.sort_by_key(|x| rank[x.1]);
-            for (i, &(_, n)) in places.into_iter().zip(&*tied) {
-                self.events[i] = (self.notes[n].end(), Some(n));
+            let still = |x: &&(usize, usize)| !notes.contains(&x.1);
+            let last = tied.iter().rfind(still).map(|x| x.0);
+            let parts = tied.iter().map(|x| self.events[x.0].clone());
+            let parts = parts.collect::<Vec<Part>>();
+            let Some(last) = last else {
+                for (i, part) in places.into_iter().zip(parts) {
+                    self.events[i] = part;
+                }
+                continue;
+            };
+            for (k, part) in parts.into_iter().enumerate() {
+                if still(&&tied[k]) {
+                    continue;
+                }
+                gone.insert(tied[k].0);
+                let all: &mut Vec<Part> = match tied[k..].iter().find(still) {
+                    Some(next) => ahead.entry(next.0).or_default(),
+                    None => behind.entry(last).or_default(),
+                };
+                all.push(part);
             }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.events);
+        for (i, part) in old.into_iter().enumerate() {
+            self.events.extend(ahead.remove(&i).unwrap_or_default());
+            if !gone.contains(&i) {
+                self.events.push(part);
+            }
+            self.events.extend(behind.remove(&i).unwrap_or_default());
         }
     }
     /// Add events that keep their own order too. At one tick, those up to the
