@@ -1,7 +1,7 @@
 //! Portable AIFF conversion. Read big-endian IFF lengths, honor SSND offsets,
 //! preserve the full original and emit a native project with a bound WAV.
 use super::*;
-use brotools_engine::{AiffFormat, Location};
+use brotools_engine::{AiffFormat, Location, aiff_take};
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Seek, SeekFrom},
@@ -95,12 +95,16 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
     copy.sync_all()?;
     drop(copy);
     let mut input = BufReader::new(File::open(&source)?);
+    // The sizes of a recording that broke off can disagree. It has no markers.
+    let take = aiff_take(&mut input)?;
+    let take = take.filter(|(_, start, bytes)| *bytes > 0 && start + bytes <= length);
+    input.rewind()?;
     let mut header = [0; 12];
     input.read_exact(&mut header)?;
     let compressed = &header[8..] == b"AIFC";
     if &header[..4] != b"FORM"
         || (!compressed && &header[8..] != b"AIFF")
-        || u64::from(long(&header[4..])?) + 8 != length
+        || (take.is_none() && u64::from(long(&header[4..])?) + 8 != length)
     {
         return Err("AIFF FORM length or type mismatch".into());
     }
@@ -109,6 +113,9 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
     let mut locations = None;
     let mut ignored = std::collections::BTreeSet::new();
     let mut pos = 12;
+    if let Some((known, start, bytes)) = take {
+        (format, payload, pos) = (Some(known), Some((start, bytes)), length);
+    }
     while pos < length {
         input.seek(SeekFrom::Start(pos))?;
         let mut chunk = [0; 8];
