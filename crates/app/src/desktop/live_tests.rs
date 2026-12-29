@@ -1428,7 +1428,8 @@ fn play_in_the_transport_ends_a_pass() -> Result<()> {
         // The main window and the floating one draw the same controls.
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                desk.studio.transport(ui, egui::pos2(100., 100.));
+                let at = egui::pos2(100., 100.);
+                desk.studio.transport(ui, at, toolbar::Form::Bar);
             });
         });
     };
