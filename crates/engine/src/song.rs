@@ -50,6 +50,7 @@ pub(super) fn sign(tick: u64, kind: u8, data: Vec<u8>) -> Event {
         status: 0xff,
         meta: Some(kind),
         data,
+        was: None,
     }
 }
 
@@ -73,7 +74,7 @@ impl Meter {
         }
     }
     /// Ticks in a beat, times 64.
-    fn beat(self, ppq: u16) -> u64 {
+    pub(super) fn beat(self, ppq: u16) -> u64 {
         u64::from(ppq) * 4 * 64 / u64::from(self.unit.max(1))
     }
     /// Ticks in a bar, times 64.

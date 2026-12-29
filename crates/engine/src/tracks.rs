@@ -149,7 +149,7 @@ impl Default for Duplicate {
 }
 const MAX_COPIES: usize = 256;
 /// Tempo, meter, key, markers and cues belong to the session.
-fn conducts(e: &midi::Event) -> bool {
+pub(super) fn conducts(e: &midi::Event) -> bool {
     e.status == 0xff && matches!(e.meta, Some(0x51 | 0x58 | 0x59 | 6 | 7))
 }
 fn defaults(e: &midi::Event) -> bool {

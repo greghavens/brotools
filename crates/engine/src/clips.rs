@@ -37,6 +37,9 @@ pub struct ClipProps {
     /// Red, green and blue, once one was chosen in place of the track's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    /// How far Quantize has moved it, for Restore Performance.
+    #[serde(skip_serializing_if = "still")]
+    pub moved: i64,
     /// What the last Ungroup took away, for Regroup.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ungrouped: Vec<ClipGroup>,
@@ -49,6 +52,9 @@ impl ClipProps {
 }
 fn bottom(layer: &i32) -> bool {
     *layer == 0
+}
+fn still(moved: &i64) -> bool {
+    *moved == 0
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]

@@ -13,6 +13,7 @@ fn event(tick: u64, status: u8, data: &[u8]) -> Event {
         status,
         meta: None,
         data: data.to_vec(),
+        was: None,
     }
 }
 /// A track with these notes, as start, stop, key and velocity, and events that

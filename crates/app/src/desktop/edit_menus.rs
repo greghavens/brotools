@@ -323,6 +323,11 @@ impl Studio {
                 Key::T,
                 ask(|s| s.open_midi_ops(Some(midi_ops::Page::Transpose))),
             ),
+            (
+                alt,
+                Key::Y,
+                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Pick))),
+            ),
         ];
         if let Some(start) = START {
             let far = all | alt | start;

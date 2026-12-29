@@ -2,7 +2,10 @@
 //! selected when Apply is pressed.
 use super::*;
 use brotools_engine::midi::{Grid, Score};
-use brotools_engine::{Clips, Duration, Length, Level, Lines, Notes, Pitch, Ramp, Shape, Velocity};
+use brotools_engine::{
+    ClipMoves, Clips, Criteria, Duration, Length, Level, Lines, Notes, Performed, Pick, Pitch,
+    Ramp, Shape, Split, Velocity,
+};
 use edits::Command;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -12,16 +15,22 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Page {
     Quantize,
+    Restore,
+    Flatten,
     Velocity,
     Duration,
     Transpose,
+    Pick,
 }
 impl Page {
-    const ALL: [(Self, &str); 4] = [
+    const ALL: [(Self, &str); 7] = [
         (Self::Quantize, "Quantize"),
+        (Self::Restore, "Restore Performance"),
+        (Self::Flatten, "Flatten Performance"),
         (Self::Velocity, "Change Velocity"),
         (Self::Duration, "Change Duration"),
         (Self::Transpose, "Transpose"),
+        (Self::Pick, "Select/Split Notes"),
     ];
 }
 /// What Apply does, with the seed of its random part.
@@ -31,6 +40,8 @@ pub(super) enum Change {
     Duration(Duration, u64),
     Transpose(Pitch),
     Quantize(Quantizing),
+    Restore(Performed),
+    Flatten(Performed),
 }
 /// What to quantize, and how.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,10 +63,155 @@ impl Change {
             Self::Duration(to, seed) => doc.change_duration(notes, to, seed),
             Self::Transpose(to) => doc.transpose_notes(notes, to),
             Self::Quantize(how) => doc.quantize_notes(notes, &how.to, how.seed),
+            Self::Restore(what) => doc.restore_notes(notes, what),
+            Self::Flatten(what) => doc.flatten_notes(notes, what),
+        }
+    }
+    /// Whether notes and audio clips are meant, and what becomes of them, for
+    /// the operations that take both.
+    pub fn both(&self) -> Option<(bool, bool, &'static str)> {
+        match self {
+            Self::Quantize(how) => Some((how.notes(), how.audio, "Quantized")),
+            Self::Restore(what) => Some((true, what.timing, "Restored")),
+            Self::Flatten(what) => Some((true, what.timing, "Flattened")),
+            _ => None,
+        }
+    }
+    /// How far it moves each clip.
+    pub fn moves(&self, doc: &Session, clips: &Clips) -> Result<ClipMoves> {
+        match self {
+            Self::Quantize(how) => doc.quantize_moves(clips, &how.to, how.seed),
+            Self::Restore(_) => doc.restore_moves(clips),
+            _ => Ok(ClipMoves::new()),
+        }
+    }
+    pub fn apply_audio(&self, doc: &mut Session, clips: &Clips) -> Result<()> {
+        match self {
+            Self::Quantize(how) => doc.quantize_audio(clips, &how.to, how.seed),
+            Self::Restore(_) => doc.restore_audio(clips),
+            Self::Flatten(_) => doc.flatten_audio(clips),
+            _ => Ok(()),
         }
     }
 }
 
+/// Where picked notes go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Target {
+    /// Whether they are cut.
+    Clipboard(bool),
+    Tracks(Split),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    All,
+    Between,
+    Top,
+    Bottom,
+}
+/// The page that picks notes. Beats and ticks are kept as ticks, and the first
+/// beat of a bar is 1.
+struct Picking {
+    way: Way,
+    between: (u8, u8),
+    top: u8,
+    bottom: u8,
+    velocity: (bool, (u8, u8)),
+    duration: (bool, (u64, u64)),
+    position: (bool, (u64, u64)),
+    split: bool,
+    cut: bool,
+    /// The clipboard, a track, or one for each pitch.
+    to: u8,
+    controllers: bool,
+}
+const PLACES: [&str; 3] = ["The Clipboard", "A New Track", "A New Track per Pitch"];
+impl Picking {
+    fn what(&self) -> (Criteria, Option<Target>) {
+        let beat = |at: u64| (at / QUARTER, at % QUARTER);
+        let by = Criteria {
+            pick: match self.way {
+                Way::All => Pick::All,
+                Way::Between => Pick::Between(self.between.0, self.between.1),
+                Way::Top => Pick::Top(self.top),
+                Way::Bottom => Pick::Bottom(self.bottom),
+            },
+            velocity: self.velocity.0.then_some(self.velocity.1),
+            duration: self.duration.0.then_some(self.duration.1),
+            position: (self.position.0)
+                .then_some((beat(self.position.1.0), beat(self.position.1.1))),
+        };
+        let to = match self.to {
+            0 => Target::Clipboard(self.cut),
+            to => Target::Tracks(Split {
+                cut: self.cut,
+                pitches: to == 2,
+                controllers: self.controllers,
+            }),
+        };
+        (by, self.split.then_some(to))
+    }
+    fn rows(&mut self, ui: &mut egui::Ui) {
+        let way = &mut self.way;
+        choice(ui, way, Way::All, "All notes", |_| false);
+        choice(ui, way, Way::Between, "Notes between", |ui| {
+            two(ui, &mut self.between, pitch)
+        });
+        for (this, name, count) in [
+            (Way::Top, "Top", &mut self.top),
+            (Way::Bottom, "Bottom", &mut self.bottom),
+        ] {
+            choice(ui, way, this, name, |ui| {
+                let changed = typed(ui, count, 1..=127, 0.1, |v| v.to_string(), whole);
+                ui.label("of each chord");
+                changed
+            });
+        }
+        switched(ui, &mut self.velocity, "Velocity between", |ui, v| {
+            two(ui, v, velocity)
+        });
+        switched(ui, &mut self.duration, "Duration between", |ui, v| {
+            two(ui, v, length)
+        });
+        switched(ui, &mut self.position, "Position between", |ui, v| {
+            two(ui, v, beat)
+        });
+        ui.radio_value(&mut self.split, false, "Select notes");
+        ui.end_row();
+        let split = &mut self.split;
+        choice(ui, split, true, "Split notes:", |ui| {
+            let was = (self.cut, self.to);
+            egui::ComboBox::from_id_salt("copy or cut")
+                .width(60.)
+                .selected_text(if self.cut { "Cut" } else { "Copy" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cut, false, "Copy");
+                    ui.selectable_value(&mut self.cut, true, "Cut");
+                });
+            ui.label("to");
+            egui::ComboBox::from_id_salt("where notes go")
+                .width(150.)
+                .selected_text(PLACES[usize::from(self.to)])
+                .show_ui(ui, |ui| {
+                    for (to, name) in (0..).zip(PLACES) {
+                        ui.selectable_value(&mut self.to, to, name);
+                    }
+                });
+            (self.cut, self.to) != was
+        });
+        ui.label("");
+        let controllers =
+            egui::Checkbox::new(&mut self.controllers, "Include all continuous MIDI data");
+        ui.add_enabled(self.split && self.to > 0, controllers);
+        ui.end_row();
+    }
+}
+/// The lowest and the highest value of a range.
+fn two<T>(ui: &mut egui::Ui, range: &mut (T, T), field: fn(&mut egui::Ui, &mut T) -> bool) -> bool {
+    let low = field(ui, &mut range.0);
+    ui.label("and");
+    field(ui, &mut range.1) | low
+}
 /// The operations of a page that share its limits and its random part.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum How {
@@ -341,6 +497,12 @@ fn percent(ui: &mut egui::Ui, value: &mut u16) -> bool {
 fn velocity(ui: &mut egui::Ui, value: &mut u8) -> bool {
     typed(ui, value, 1..=127, 1., |v| v.to_string(), whole)
 }
+/// A beat of the bar, and ticks.
+fn beat(ui: &mut egui::Ui, value: &mut u64) -> bool {
+    let show = |v| quarters(v as u64);
+    let read = |text: &str| Some(read_quarters(text).filter(|t| *t >= QUARTER)? as f64);
+    typed(ui, value, QUARTER..=129 * QUARTER - 1, 10., show, read)
+}
 /// Quarter notes and ticks.
 fn length(ui: &mut egui::Ui, value: &mut u64) -> bool {
     let show = |v| quarters(v as u64);
@@ -512,6 +674,8 @@ pub(super) struct Window {
     to: u8,
     steps: i16,
     settings: Settings,
+    performed: Performed,
+    picking: Picking,
     /// Quantize once with the settings as they are.
     pub now: bool,
 }
@@ -533,6 +697,25 @@ impl Default for Window {
             to: 60,
             steps: 0,
             settings: Settings::default(),
+            performed: Performed {
+                timing: true,
+                duration: true,
+                velocity: true,
+                pitch: true,
+            },
+            picking: Picking {
+                way: Way::All,
+                between: (60, 72),
+                top: 1,
+                bottom: 1,
+                velocity: (false, (1, 127)),
+                duration: (false, (0, QUARTER)),
+                position: (false, (QUARTER, QUARTER)),
+                split: false,
+                cut: false,
+                to: 0,
+                controllers: false,
+            },
             now: false,
         }
     }
@@ -541,6 +724,9 @@ impl Window {
     fn change(&self, page: Page, seed: u64, grid: Grid) -> Result<Change> {
         Ok(match page {
             Page::Quantize => Change::Quantize(self.settings.how(seed, grid)?),
+            Page::Pick => return Err("this page changes no notes".into()),
+            Page::Restore => Change::Restore(self.performed),
+            Page::Flatten => Change::Flatten(self.performed),
             Page::Velocity => {
                 let v = &self.levels;
                 let how = match v.how {
@@ -618,6 +804,18 @@ impl Window {
             .num_columns(2)
             .show(ui, |ui| match self.page {
                 Page::Quantize => self.settings.rows(ui),
+                Page::Restore | Page::Flatten => {
+                    let what = &mut self.performed;
+                    for (on, name) in [
+                        (&mut what.timing, "Timing (Quantization)"),
+                        (&mut what.duration, "Duration"),
+                        (&mut what.velocity, "Velocity"),
+                        (&mut what.pitch, "Pitch"),
+                    ] {
+                        ui.checkbox(on, name);
+                        ui.end_row();
+                    }
+                }
                 Page::Velocity => {
                     self.levels.first(ui, velocity);
                     let names = ["Change smoothly:", "Change smoothly by percentage:"];
@@ -625,6 +823,7 @@ impl Window {
                 }
                 Page::Duration => self.durations(ui),
                 Page::Transpose => self.pitches(ui),
+                Page::Pick => self.picking.rows(ui),
             });
         ui.separator();
         ui.button("Apply").clicked()
@@ -694,6 +893,10 @@ impl Studio {
         self.editing.midi_ops.now = true;
     }
     fn change_notes(&mut self, page: Page) {
+        if page == Page::Pick {
+            let (by, to) = self.editing.midi_ops.picking.what();
+            return self.action(Action::Pick(by, to));
+        }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let seed = now.map_or(0, |t| t.as_nanos() as u64);
         let grid = self.grid_value();
@@ -757,6 +960,69 @@ impl Studio {
             true => Err("no MIDI notes begin in the selection".into()),
             false => Ok(notes),
         }
+    }
+    /// The notes to pick from: the selected ones, or all of the tracks that
+    /// were clicked if nothing is selected.
+    fn pickable(&self) -> Result<Notes> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if !self.ranged() && self.selection.is_none() && !self.by_hand() {
+            let mut tracks = special::reach(doc, self.chosen());
+            tracks.retain(|&t| doc.tracks[t].midi.is_some());
+            if !tracks.is_empty() {
+                return doc.notes_in(&tracks, 0..u64::MAX);
+            }
+        }
+        self.picked_notes()
+    }
+    pub(super) fn pick_notes(&mut self, by: &Criteria, to: Option<Target>) -> Result<()> {
+        let from = self.pickable()?;
+        let doc = self.doc.clone().ok_or("open a session")?;
+        let notes = doc.pick_notes(&from, by)?;
+        let count = match notes.len() {
+            0 => return Err("no notes meet these criteria".into()),
+            1 => "1 note".to_owned(),
+            n => format!("{n} notes"),
+        };
+        match to {
+            None => {
+                let window = match self.chosen_notes() {
+                    Some((midi_editor::Source::Window(id), _)) if self.by_hand() => Some(id),
+                    _ => None,
+                };
+                let at = window.and_then(|id| self.editors.open.iter().position(|e| e.id == id));
+                if let Some(at) = at {
+                    let mut ed = self.editors.open.remove(at);
+                    ed.hand.time(None);
+                    ed.hand.choose(&doc, notes);
+                    self.note_turn(&mut ed);
+                    self.editors.open.insert(at, ed);
+                } else {
+                    (self.selection, self.span) = (None, None);
+                    self.editors.edit.time(None);
+                    self.editors.edit.choose(&doc, notes);
+                }
+                self.status = format!("Selected {count}");
+            }
+            Some(Target::Clipboard(cut)) => {
+                let read = |&id: &roll::Id| Some((id, roll::read(&doc, &self.score, id)?));
+                let all = notes.iter().map(read).collect::<Option<Vec<_>>>();
+                let all = all.ok_or("a note is not there any more")?;
+                let held = midi_edit::take(&doc, &self.score, &[], &all, None)?;
+                if cut {
+                    let gone = all.iter().map(|n| (n.0.0, (Some(n.0.1), None))).collect();
+                    self.edit_midi(|doc| midi_edit::write(doc, gone))?;
+                }
+                self.editors.held = Some(held);
+                self.clipboard = None;
+                let done = if cut { "Cut" } else { "Copied" };
+                self.status = format!("{done} {count}");
+            }
+            Some(Target::Tracks(how)) => {
+                let done = format!("Split {count} to new tracks");
+                self.rework(&done, |doc, _, _| doc.split_notes(&notes, &how))?;
+            }
+        }
+        Ok(())
     }
     pub(super) fn midi_ops_window(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.editing.midi_ops.now) && self.doc.is_some() {

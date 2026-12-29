@@ -4,6 +4,7 @@ mod audiosuite;
 mod automation;
 mod beats;
 mod board;
+mod choices;
 mod clip_view;
 mod clipboard;
 mod count;
@@ -299,6 +300,7 @@ struct Studio {
     mix_before: Option<Session>,
     rack: plugins::Racks,
     editing: edits::Editing,
+    choices: choices::Choices,
     board: board::Board,
 }
 struct ClipEdit {
@@ -470,6 +472,8 @@ enum Action {
     /// Give up the running take and its audio.
     Cancel,
     Undo(bool),
+    /// Select notes by what they are, or put them somewhere else.
+    Pick(brotools_engine::Criteria, Option<midi_ops::Target>),
     Split,
     DuplicateTake(usize),
     ChooseTake(usize),
@@ -600,9 +604,11 @@ impl Studio {
         self.selection = Some((track, clip));
     }
     fn action(&mut self, a: Action) {
+        self.note_choice();
         if let Err(e) = self.run(a.clone()) {
             self.refused(a, e);
         }
+        self.note_choice();
     }
     fn mix(&mut self) {
         self.hold_strips();
@@ -675,7 +681,8 @@ impl Studio {
         let Some(mut doc) = self.doc.clone() else {
             return Ok(());
         };
-        let from = self.history.done();
+        self.note_choice();
+        let (from, mut choice) = (self.history.done(), None);
         // Solos follow every edit on the way, as single steps would have them.
         let (mut solo, mut arm) = (self.solo.clone(), self.arm.clone());
         let ids = self.surfaces.ids.clone();
@@ -687,6 +694,7 @@ impl Studio {
             if !self.history.go(&mut doc, next) {
                 break;
             }
+            choice = self.step_choice(done < from, &before, &doc).or(choice);
             solo.follow(&before, &doc);
             let step = solo::Solo::places(&before, &doc);
             arm.follow(&step, &doc);
@@ -711,6 +719,7 @@ impl Studio {
         self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
+        self.recall_choice(choice);
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
@@ -1312,6 +1321,7 @@ impl Studio {
             }
             Action::Select(how) => self.reselect(how)?,
             Action::Extend => self.duplicate_and_extend()?,
+            Action::Pick(by, to) => self.pick_notes(&by, to)?,
             Action::AudioSuite(id) => self.render_audiosuite(id)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
@@ -1766,7 +1776,9 @@ impl Studio {
                     self.tool = tool;
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Only a range that is being drawn goes with its drag.
+            let other = !matches!(self.drag, Some(tools::Drag::Select)) && ctx.input(tools::held);
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !other {
                 self.picked();
                 self.span = None;
             }
@@ -2053,6 +2065,17 @@ impl Studio {
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
+        // The toolkit ends a drag on Escape as if the button had been let go.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            match self.drag {
+                Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
+                Some(tools::Drag::Roll(_, was)) => {
+                    self.rolls.amounts = was;
+                    self.drag = None;
+                }
+                _ => {}
+            }
+        }
         let mut open_tempo = false;
         let p = ui.painter();
         let mut divisions = Vec::new();
@@ -2333,7 +2356,7 @@ impl Studio {
                     flags.iter().rposition(hit).filter(|_| still)
                 })
             {
-                self.drag = Some(tools::Drag::Roll(n));
+                self.drag = Some(tools::Drag::Roll(n, self.rolls.amounts));
             } else if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
@@ -2821,7 +2844,7 @@ impl Studio {
         self.zooming.deep = pane.inner_rect.height();
         self.universe
             .seen(pane.state.offset.y, pane.inner_rect.height(), part);
-        if let Some(tools::Drag::Roll(n)) = self.drag {
+        if let Some(tools::Drag::Roll(n, _)) = self.drag {
             if let Some(at) = pointer {
                 let to = pointer_frame(at.x.clamp(left, r.right()));
                 let both = ui.input(|i| i.modifiers.alt);
@@ -2895,6 +2918,7 @@ impl Studio {
             self.action(a);
         }
         self.follow_selection();
+        self.note_choice();
     }
     /// The bar under the tracks: drag it to move through the session.
     fn scrollbar(&mut self, ui: &mut egui::Ui, left: f32, width: f32, visible: f64) {
