@@ -1,6 +1,6 @@
 //! Which of several identical ports is which, also after one is unplugged.
 use crate::keys::Found;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Ports as the system lists them: name and identifier.
 type Listed = [Port];
@@ -95,14 +95,14 @@ impl Inputs {
         Ok(Some(at))
     }
     pub fn play(&mut self, names: &[String], seen: &[Found], reused: bool) {
-        let new = self.played.expect(names, seen, reused);
-        // What came since the choice was shown was not chosen either. It is a
-        // twin even if the chosen one has gone meanwhile.
+        self.played.expect(names, seen, reused);
+        // One that came since the choice was shown is a twin too, even if the
+        // chosen one has gone meanwhile.
         let mut all: Vec<Port> = seen.iter().map(|s| s.port.clone()).collect();
-        let more = self.latest.iter().filter(|p| !all.contains(p));
-        let more: Vec<_> = more.cloned().collect();
-        all.extend(more);
-        self.played.leave(&all, &new);
+        all.extend(self.latest.iter().cloned());
+        all.sort();
+        all.dedup();
+        self.played.meet(&all);
         self.played.observe(&self.latest);
     }
 }
@@ -123,6 +123,9 @@ pub(crate) struct Identity {
     spare: Vec<Port>,
     /// Most units of a name that were there at once.
     crowd: BTreeMap<String, usize>,
+    /// For keyboards, the models of which several were there at once. One that
+    /// comes back needs its old identifier, whatever else is there or not.
+    twins: Option<BTreeSet<String>>,
 }
 
 /// The system's name and the number from 1.
@@ -141,35 +144,43 @@ impl Identity {
             reused,
             spare: vec![],
             crowd: BTreeMap::new(),
+            twins: None,
         }
     }
     /// Other names from now on. Those that stay keep their ports, and new ones
-    /// mean the ports they were `seen` with. Gives the models of the new ones.
-    pub fn expect(&mut self, names: &[String], seen: &[Found], reused: bool) -> Vec<String> {
-        let mut new = vec![];
+    /// mean the ports they were `seen` with. For keyboards, which are never
+    /// found by elimination among identical ones.
+    pub fn expect(&mut self, names: &[String], seen: &[Found], reused: bool) {
         self.reused = reused;
+        let twins = self.twins.get_or_insert_default();
         self.bound.retain(|name, _| names.contains(name));
         for name in names.iter().filter(|n| !self.expected.contains(n)) {
             let Some(Found { port, .. }) = seen.iter().find(|s| s.name == *name) else {
                 continue;
             };
-            if self.owner(&port.1).is_none() {
+            if !self.bound.values().any(|b| b.1 == port.1) {
                 // The first of its model starts afresh.
                 let base = &port.0;
                 if !self.bound.values().any(|b| b.0 == *base) {
                     self.spare.retain(|s| s.0 != *base);
                     self.crowd.remove(base);
+                    twins.remove(base);
                 }
                 self.spare.retain(|s| s != port);
                 self.bound.insert(name.clone(), port.clone());
-                new.push(port.0.clone());
             }
         }
         self.expected = names.to_vec();
         // The others beside them were not chosen.
         let seen: Vec<_> = seen.iter().map(|s| s.port.clone()).collect();
+        self.meet(&seen);
         self.mark(&seen);
-        new
+    }
+    fn meet(&mut self, listed: &Listed) {
+        let several = |base: &&String| listed.iter().filter(|(b, _)| b == *base).count() > 1;
+        if let Some(twins) = &mut self.twins {
+            twins.extend(listed.iter().map(|(b, _)| b).filter(several).cloned());
+        }
     }
     fn owner(&self, id: &str) -> Option<&str> {
         let owner = self.bound.iter().find(|(_, bound)| bound.1 == id);
@@ -187,21 +198,8 @@ impl Identity {
     /// its port, the others of that name are spare.
     pub fn observe(&mut self, listed: &Listed) {
         self.forget(listed);
+        self.meet(listed);
         self.mark(listed);
-    }
-    /// One of each of these `models` was just chosen, and the others that are
-    /// there were not. So they are spare, even if one chosen before is away.
-    fn leave(&mut self, listed: &Listed, models: &[String]) {
-        for base in models {
-            let twins: Vec<_> = listed.iter().filter(|(b, _)| b == base).collect();
-            let most = self.crowd.entry(base.clone()).or_default();
-            *most = twins.len().max(*most);
-            for port in twins {
-                if self.owner(&port.1).is_none() && !self.spare.contains(port) {
-                    self.spare.push(port.clone());
-                }
-            }
-        }
     }
     fn mark(&mut self, listed: &Listed) {
         for (base, id) in listed {
@@ -246,6 +244,12 @@ impl Identity {
         let free: Vec<&Port> = present.iter().copied().filter(unknown).collect();
         if free.is_empty() {
             return Err(format!("{name} is not connected"));
+        }
+        let had = |n: &String| split(n, listed).0 == base && self.bound.contains_key(n);
+        if self.expected.iter().any(had) && self.twins.as_ref().is_some_and(|t| t.contains(base)) {
+            return Err(format!(
+                "{name} cannot be told from other {base} units. If it is connected, untick it, click OK and tick it again"
+            ));
         }
         let mut twins: Vec<(usize, &String)> = self
             .expected
@@ -497,8 +501,8 @@ mod tests {
             }
             i.play(&["Desk".into()], &shown, true);
             assert!(i.open("Desk", 4, &twin).is_err());
-            // Beside its twin it is known again.
-            assert_eq!(i.open("Desk", 5, &both), Ok(Some(0)));
+            // Its identifier was free for a moment, so it proves nothing.
+            assert!(i.open("Desk", 5, &both).is_err());
         }
     }
     #[test]
@@ -515,6 +519,30 @@ mod tests {
         assert!(i.open("Desk #2", 4, &listed(&[a, c])).is_err());
         assert_eq!(i.open("Desk", 5, &listed(&[a, c])), Ok(Some(0)));
         assert_eq!(i.open("Desk #2", 6, &listed(&[c, b, a])), Ok(Some(1)));
+    }
+    #[test]
+    fn a_third_unit_never_replaces_one_that_came_back_unnoticed() {
+        let mut i = Inputs::default();
+        let (b, back, c) = (("Desk", "2"), ("Desk", "4"), ("Desk", "3"));
+        let both = seen(&[("Desk", "Desk", "1"), ("Desk #2", "Desk", "2")]);
+        i.look(1, &listed(&[("Desk", "1"), b]));
+        i.play(&["Desk".into()], &both, true);
+        i.look(2, &listed(&[b]));
+        i.look(3, &listed(&[b, back]));
+        i.play(&["Desk".into(), "Desk #2".into()], &both[1..], true);
+        for (n, now) in [&[b, back, c][..], &[b, c], &[b, back], &[c]]
+            .iter()
+            .enumerate()
+        {
+            let said = i.open("Desk", 4 + n as u64, &listed(now)).unwrap_err();
+            assert!(said.contains("untick it, click OK"), "{said}");
+        }
+        // Until it is chosen again.
+        let all = seen(&[("Desk #2", "Desk", "2"), ("Desk", "Desk", "4")]);
+        i.look(8, &listed(&[b, back]));
+        i.play(&["Desk #2".into()], &all, true);
+        i.play(&["Desk".into(), "Desk #2".into()], &all, true);
+        assert_eq!(i.open("Desk", 9, &listed(&[b, back])), Ok(Some(1)));
     }
     #[test]
     fn an_open_that_ends_after_switching_off_leaves_nothing() {
