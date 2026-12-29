@@ -106,18 +106,20 @@ impl Trouble {
         }
         true
     }
-    /// Passes on what came since the last block. Reports of one kind that came
-    /// together count once.
-    pub fn take(&self, mut tell: impl FnMut(cpal::ErrorKind)) {
-        if self.gaps.swap(0, Acquire) > 0 {
-            tell(cpal::ErrorKind::Xrun);
-        }
-        if self.changes.swap(0, Acquire) > 0 {
-            tell(cpal::ErrorKind::DeviceChanged);
+    /// Passes on what came since the last block, and how often.
+    pub fn take(&self, mut tell: impl FnMut(cpal::ErrorKind, u64)) {
+        for (count, kind) in [
+            (&self.gaps, cpal::ErrorKind::Xrun),
+            (&self.changes, cpal::ErrorKind::DeviceChanged),
+        ] {
+            let count = count.swap(0, Acquire);
+            if count > 0 {
+                tell(kind, count);
+            }
         }
         // This stays true for whoever comes next.
         if self.denied.load(Acquire) {
-            tell(cpal::ErrorKind::RealtimeDenied);
+            tell(cpal::ErrorKind::RealtimeDenied, 1);
         }
     }
 }
@@ -196,11 +198,9 @@ pub struct Stage {
     channels: usize,
     /// First of the picked outputs.
     first: usize,
-    /// How much of the voices' own buses is heard. Their share goes to a player
-    /// while one runs, as each bus should process all it gets at once.
-    own: f32,
-    /// Frames of any change.
-    fade: f32,
+    /// How much of the live inputs the players hold in each frame. Their own
+    /// buses give the rest, as each bus should process all it gets at once.
+    taken: [f32; CHUNK],
     scratch: Box<[[[f32; 2]; CHUNK]; 6]>,
 }
 impl Stage {
@@ -234,9 +234,9 @@ impl Stage {
     ) {
         // Whatever happened since the last block, happened to the last player.
         let now_playing = &self.now;
-        self.line.trouble.take(|kind| {
+        self.line.trouble.take(|kind, count| {
             if let Some(p) = now_playing {
-                p.trouble(kind);
+                p.trouble(kind, count);
             }
         });
         self.turn();
@@ -248,7 +248,10 @@ impl Stage {
         if let Some(old) = self.before.take_if(|v| v.fade[1] == 0) {
             self.voices.give_back(old);
         }
+        // One that still comes in is not told to leave.
+        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
         if self.before.is_none()
+            && settled
             && let Some(new) = self.voices.next()
         {
             self.before = self.voice.replace(new);
@@ -263,13 +266,13 @@ impl Stage {
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
         }
-        let carried = self.now.as_ref().is_some_and(|p| p.carries);
         let mut peak = 0f32;
-        let step = if carried { -1. } else { 1. } / self.fade;
         let [mix, other, live, buses, one, two] = &mut *self.scratch;
         for chunk in out.chunks_mut(CHUNK * self.channels) {
             let count = chunk.len() / self.channels;
             let frames = &mut mix[..count];
+            let taken = &mut self.taken[..count];
+            taken.fill(0.);
             let (live, buses) = (&mut live[..count], &mut buses[..count]);
             live.fill([0.; 2]);
             buses.fill([0.; 2]);
@@ -292,20 +295,21 @@ impl Stage {
                 _ => &[],
             };
             match &mut self.now {
-                Some(p) => p.fill(frames, feeds),
+                Some(p) => p.fill(frames, feeds, taken),
                 None => frames.fill([0.; 2]),
             }
             if let Some(p) = &mut self.leaving {
                 let old = &mut other[..count];
-                p.fill(old, &[]);
+                p.fill(old, &[], taken);
                 for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
                     *x += old;
                 }
             }
-            for ((x, live), bus) in frames.iter_mut().zip(live).zip(buses) {
-                self.own = (self.own + step).clamp(0., 1.);
-                x[0] += live[0] + bus[0] * self.own;
-                x[1] += live[1] + bus[1] * self.own;
+            let both = live.iter().zip(buses.iter()).zip(taken.iter());
+            for (x, ((live, bus), taken)) in frames.iter_mut().zip(both) {
+                let own = (1. - taken).clamp(0., 1.);
+                x[0] += live[0] + bus[0] * own;
+                x[1] += live[1] + bus[1] * own;
             }
             peak = peak.max(audio_io::place(chunk, self.channels, self.first, frames));
         }
@@ -344,7 +348,7 @@ impl Out {
         let config = audio_io::stream_config(config, block);
         let id = device.id()?.to_string();
         println!("{id} {format:?} {config:?}");
-        let (mut out, stage) = Self::prepare(id, usize::from(config.channels), first, rate);
+        let (mut out, stage) = Self::prepare(id, usize::from(config.channels), first);
         let watch = out.line.clone();
         let stream = match format {
             SampleFormat::F32 => stream::<f32>(&device, config, stage, watch)?,
@@ -359,7 +363,7 @@ impl Out {
         Ok(out)
     }
     /// Everything but the device.
-    pub fn prepare(id: String, channels: usize, first: usize, rate: u32) -> (Self, Stage) {
+    pub fn prepare(id: String, channels: usize, first: usize) -> (Self, Stage) {
         let line = Arc::<Line>::default();
         let (programs, next) = slot();
         let (inputs, heard) = slot();
@@ -376,8 +380,7 @@ impl Out {
             line: line.clone(),
             channels,
             first,
-            fade: (rate / 200).max(1) as f32,
-            own: 1.,
+            taken: [0.; CHUNK],
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
         };
         let out = Self {
