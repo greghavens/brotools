@@ -147,6 +147,8 @@ fn voices(sheet: &Sheet, tick: u64) -> [Voice; 16] {
 /// The end of a note that waits for pedals.
 struct Waits {
     note: usize,
+    /// Its place among the new events.
+    at: usize,
     /// Where the key was let go.
     near: u64,
     pedals: [u64; PEDALS.len()],
@@ -252,9 +254,9 @@ impl Writer<'_> {
         let mut pedal = [[0; PEDALS.len()]; 16];
         let mut late: [[Vec<usize>; PEDALS.len()]; 16] = Default::default();
         let mut undone = BTreeSet::new();
-        // The ends that wait for each pedal, by their place in `new`.
+        // The ends that have waited, and which of them wait for each pedal.
         let mut waiting: [[Vec<usize>; PEDALS.len()]; 16] = Default::default();
-        let mut ended = BTreeMap::<usize, Waits>::new();
+        let mut ended = Vec::<Waits>::new();
         // The last note of each key that was let go, and its end in `new`.
         let mut gone = BTreeMap::new();
         for &(at, bytes) in played {
@@ -281,14 +283,15 @@ impl Writer<'_> {
                         let never = std::mem::take(wait) > tick;
                         for i in waiting[channel][foot].drain(..) {
                             // What waited for it alone ends when it was let go.
-                            let Some(end) = ended.get_mut(&i).filter(|_| never) else {
+                            if !never {
                                 continue;
-                            };
+                            }
+                            let end = &mut ended[i];
                             end.pedals[foot] = 0;
                             let least = self.least(notes[end.note].start)?;
                             let note = &mut notes[end.note];
                             note.stop = end.stop(ticks.end).max(least).min(note.stop);
-                            new[i].0.tick = note.stop;
+                            new[end.at].0.tick = note.stop;
                         }
                     }
                     if tick < ticks.end {
@@ -315,6 +318,7 @@ impl Writer<'_> {
                     false => {
                         let end = Waits {
                             note: n,
+                            at: new.len(),
                             near,
                             pedals: pedal[channel],
                         };
@@ -322,10 +326,10 @@ impl Writer<'_> {
                         if stop > near {
                             for (all, wait) in waiting[channel].iter_mut().zip(end.pedals) {
                                 if wait > near {
-                                    all.push(new.len());
+                                    all.push(ended.len());
                                 }
                             }
-                            ended.insert(new.len(), end);
+                            ended.push(end);
                         }
                         stop
                     }
