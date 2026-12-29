@@ -310,6 +310,7 @@ fn tempo_map_changes_shared_clock_and_roundtrips_across_tracks() -> Result<()> {
             status: 255,
             meta: Some(81),
             data: vec![7, 161, 32],
+            was: None,
         },
     );
     doc.tracks[1].midi.as_mut().unwrap().events = events.into();
