@@ -411,20 +411,9 @@ impl Score {
             .collect()
     }
 
-    /// The same with places between two frames, for exact distances.
-    pub fn tempo_places(&self) -> Vec<(f64, u32)> {
-        let Some(clock) = &self.clock else {
-            return vec![(0., 500_000)];
-        };
-        let part = f64::from(clock.ppq) * 1e6;
-        let place = |past: u128| clock.start as f64 + past as f64 * f64::from(clock.rate) / part;
-        let all = clock.segments.iter();
-        all.map(|s| (place(s.1), s.2)).collect()
-    }
-
     /// The same by tick, with the microseconds up to there times the ticks in
     /// a quarter note.
-    pub(super) fn tempo_events(&self) -> Vec<(u64, u128, u32)> {
+    pub fn tempo_events(&self) -> Vec<(u64, u128, u32)> {
         let all = self.clock.as_ref().map(|c| c.segments.clone());
         all.unwrap_or_else(|| vec![(0, 0, 500_000)])
     }
