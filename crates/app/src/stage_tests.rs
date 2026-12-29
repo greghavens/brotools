@@ -948,9 +948,11 @@ fn a_pause_ends_the_count_off_and_a_seek_leaves_it() -> Result<()> {
     assert_eq!(playing.ctrl.waits.load(Relaxed), 5000 - 8 * 256);
     assert_eq!(playing.ctrl.cursor(), 9000);
     playing.ctrl.command.store(PAUSE, SeqCst);
-    let heard = desk.steps(40);
-    assert!(heard.iter().all(|x| *x == 0.));
+    // At once, not when its bars have passed.
+    let mut heard = desk.steps(2);
     assert_eq!(playing.ctrl.waits.load(Relaxed), 0);
+    heard.extend(desk.steps(40));
+    assert!(heard.iter().all(|x| *x == 0.));
     assert_eq!(playing.ctrl.cursor(), 9000);
     Ok(())
 }
