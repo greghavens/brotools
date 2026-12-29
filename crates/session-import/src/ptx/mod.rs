@@ -1280,6 +1280,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         song: None,
+        split_stereo: false,
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,

@@ -85,6 +85,7 @@ fn bench(rate: u32) -> Result<Bench> {
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         song: None,
+        split_stereo: false,
     };
     Ok(Bench {
         path: dir.path().join("song.brotools"),
