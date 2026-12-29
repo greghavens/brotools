@@ -40,6 +40,12 @@ impl Identity {
             crowd: BTreeMap::new(),
         }
     }
+    /// Other names from now on. Those that stay keep their ports.
+    pub fn expect(&mut self, names: &[String], reused: bool) {
+        self.expected = names.to_vec();
+        self.reused = reused;
+        self.bound.retain(|name, _| names.contains(name));
+    }
     fn owner(&self, id: &str) -> Option<&str> {
         let owner = self.bound.iter().find(|(_, bound)| *bound == id);
         owner.map(|(name, _)| &**name)
