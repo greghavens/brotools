@@ -1681,6 +1681,11 @@ fn colors_go_to_whole_groups_and_locked_clips_and_change_no_sound() -> Result<()
         clips.map(|c| c.props.color.is_some()).collect::<Vec<_>>()
     };
     assert_eq!(colors(&b.doc), [true, false, true]);
+    assert!(locked.recolored(&b.doc) && b.doc.recolored(&locked));
+    assert!(!locked.recolored(&locked));
+    let mut moved = b.doc.clone();
+    moved.tracks[0].clips[1].muted = true;
+    assert!(!locked.recolored(&moved));
     let read: Session = serde_json::from_str(&serde_json::to_string(&b.doc)?)?;
     assert_eq!(read, b.doc);
     b.doc.color_clips(&at(&[0, 2]), None)?;
