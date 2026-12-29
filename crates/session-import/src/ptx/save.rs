@@ -2,7 +2,7 @@
 //! what changed are touched, and the result is read again before it counts.
 use super::{
     Clock, Placed, Position,
-    clips::{self, Heard},
+    clips::{self, Heard, Unused},
     desk::level,
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
@@ -272,13 +272,22 @@ pub(super) fn rewrite(
             false => Some(document::Document::decode(&trial.write()?)?),
         };
         let doc = longer.as_ref().unwrap_or(doc);
-        let unused = clips::relay(&mut trial, doc, lanes, clock, before, &tracks, &added)?;
+        let Unused { all: unused, short } =
+            clips::relay(&mut trial, doc, lanes, clock, before, &tracks, &added)?;
         if unused.is_empty() {
             tree = trial;
             break;
         }
-        // Their track could not be written, so they have no place in the list.
-        new.retain(|media, _| !unused.contains(media));
+        // A recording has no place in the list if its track cannot be written.
+        // Where only room was missing, those that go make some for the others,
+        // so they go a few at a time.
+        let few = short.len().div_ceil(8);
+        let hopeless = unused.difference(&short).cloned().collect::<BTreeSet<_>>();
+        let gone = match hopeless.is_empty() {
+            true => short.into_iter().rev().take(few).collect(),
+            false => hopeless,
+        };
+        new.retain(|media, _| !gone.contains(media));
     }
     refused.extend(
         files
