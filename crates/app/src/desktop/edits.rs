@@ -733,7 +733,11 @@ impl Studio {
             whole.is_ok_and(|w| w == **all)
         });
         let first = self.selection.or(first.map(|f| f.0));
-        let drawn = self.drawn() && !matches!(command, Command::Snap(_) | Command::Quantize);
+        let lined = match &command {
+            Command::Notes(midi_ops::Change::Quantize(how)) => how.audio,
+            command => matches!(command, Command::Snap(_) | Command::Quantize),
+        };
+        let drawn = self.drawn() && !lined;
         let (span, selection) = (self.span.clone(), self.selection);
         let (target, chosen) = (self.paste_target, self.chosen());
         let steady = command.steady(&before, &next);
@@ -839,12 +843,53 @@ impl Studio {
                 let status = format!("Bar {from} is now bar {to}");
                 status.as_str().into()
             }
+            Command::Notes(midi_ops::Change::Quantize(how)) => {
+                let audio = how.audio.then(|| self.work());
+                let audio = audio.transpose();
+                // Either may be missing from a selection that has the other.
+                let notes = how.notes().then(|| self.picked_notes()).transpose();
+                let (notes, audio) = match (notes, audio) {
+                    (Err(e), Ok(None)) | (Ok(None), Err(e)) => return Err(e),
+                    (notes, audio) => (notes.ok().flatten(), audio.ok().flatten()),
+                };
+                let audio = audio.filter(|a| notes.is_none() || !a.clips.is_empty());
+                if notes.is_none() && audio.is_none() {
+                    return Err("select notes or audio clips to quantize".into());
+                }
+                let count = |n: usize, what| match n {
+                    1 => format!("1 {what}"),
+                    n => format!("{n} {what}s"),
+                };
+                let mut said = vec![];
+                let mut range = None;
+                if let Some(audio) = &audio {
+                    let clips = audio.whole()?;
+                    if follow {
+                        let moves = doc.quantize_moves(clips, &how.to, how.seed)?;
+                        let moved = doc.carried(&moves);
+                        doc.carry_automation(&moved)?;
+                    }
+                    doc.quantize_audio(clips, &how.to, how.seed)?;
+                    said.push(count(clips.len(), "clip"));
+                    if notes.is_none() && self.ranged() {
+                        range = Some(doc.clip_range(clips)?);
+                    }
+                }
+                if let Some(notes) = &notes {
+                    let now = doc.quantize_notes(notes, &how.to, how.seed)?;
+                    said.push(count(now.len(), "note"));
+                }
+                let mut done = Done::from(format!("Quantized {}", said.join(" and ")).as_str());
+                done.range = range;
+                done
+            }
             Command::Notes(change) => {
                 let notes = change.apply(doc, &self.picked_notes()?)?;
                 let what = match change {
                     midi_ops::Change::Velocity(..) => "Velocity",
                     midi_ops::Change::Duration(..) => "Duration",
                     midi_ops::Change::Transpose(_) => "Pitch",
+                    midi_ops::Change::Quantize(_) => "Timing",
                 };
                 let plural = if notes.len() == 1 { "" } else { "s" };
                 let status = format!("{what} of {} note{plural} changed", notes.len());
