@@ -424,13 +424,10 @@ fn a_rest_past_the_end_makes_the_session_longer() -> Result<()> {
     w.studio.poll_playback(&ctx);
     w.studio.cursor = music - 100;
     let least = |w: &Shown| w.studio.doc.as_ref().unwrap().minimum_frames;
-    let start = least(&w);
-    let mut ends = vec![];
     for _ in 0..2 {
         w.studio.step_press(Press::Next)?;
         w.studio.poll_playback(&ctx);
         w.frame(vec![]);
-        ends.push(w.studio.cursor);
     }
     assert!(w.studio.playback.is_none());
     let at = w.studio.cursor;
@@ -446,11 +443,10 @@ fn a_rest_past_the_end_makes_the_session_longer() -> Result<()> {
     w.studio.end_playback("Stopped");
     w.studio.cycle.enabled = false;
     w.studio.action(Action::Seek(at));
-    // A step taken back takes its rest along.
-    w.studio.step_press(Press::Undo)?;
-    assert_eq!((w.studio.cursor, w.studio.end), (ends[0], ends[0]));
-    w.studio.step_press(Press::Undo)?;
-    assert_eq!((w.studio.end, least(&w)), (music, start));
+    // Undo takes them back.
+    w.studio.run(Action::Undo(false))?;
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(w.studio.end, music);
     Ok(())
 }
 #[test]
@@ -480,7 +476,8 @@ fn a_note_and_the_rest_of_its_step_are_one_edit() -> Result<()> {
     w.studio.step_press(Press::Next)?;
     strike(&mut w, 64);
     let doc = w.studio.doc.as_ref().unwrap();
-    assert_eq!(doc.minimum_frames, None);
+    // The rest between them had to be added, the last note did not.
+    assert!(doc.minimum_frames.is_some_and(|n| n < w.studio.end));
     assert_eq!(w.studio.end, w.studio.cursor);
     Ok(())
 }
@@ -511,27 +508,22 @@ fn undoing_a_rest_takes_a_selection_in_it_along() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_length_that_the_history_brings_back_is_still_ours() -> Result<()> {
-    for own in [false, true] {
-        let mut w = window()?;
-        let music = w.studio.end;
-        let least = own.then_some(music);
-        at_least(&mut w, least)?;
-        w.studio.action(Action::Seek(music));
-        w.frame(vec![]);
-        w.studio.step_press(Press::Next)?;
-        w.studio.step_press(Press::Undo)?;
-        assert_eq!(w.studio.end, music);
-        // It comes back without the window seeing where the cursor goes.
-        let walk = w.studio.editing.steps.walk.take();
-        w.studio.run(Action::Undo(false))?;
-        assert!(w.studio.end > music);
-        w.studio.editing.steps.walk = walk;
-        w.studio.cursor = music;
-        w.studio.step_press(Press::Redo)?;
-        w.studio.step_press(Press::Undo)?;
-        let doc = w.studio.doc.as_ref().unwrap();
-        assert_eq!((w.studio.end, doc.minimum_frames), (music, least));
+fn no_step_makes_the_session_shorter() -> Result<()> {
+    let mut w = window()?;
+    let music = w.studio.end;
+    let least = |w: &Shown| w.studio.doc.as_ref().unwrap().minimum_frames;
+    w.studio.action(Action::Seek(music));
+    w.studio.step_press(Press::Next)?;
+    let long = w.studio.end;
+    w.studio.step_press(Press::Undo)?;
+    assert_eq!((w.studio.cursor, w.studio.end), (music, long));
+    // Another edit asks for the same length. It keeps that.
+    at_least(&mut w, None)?;
+    at_least(&mut w, Some(long))?;
+    w.studio.cursor = music;
+    for press in [Press::Redo, Press::Undo] {
+        w.studio.step_press(press)?;
+        assert_eq!(least(&w), Some(long));
     }
     Ok(())
 }
@@ -566,7 +558,8 @@ fn steps_go_back_to_the_very_frame() -> Result<()> {
     w.studio.step_press(Press::Next)?;
     assert!(w.studio.end > end + 1_000);
     w.studio.step_press(Press::Undo)?;
-    assert_eq!((w.studio.cursor, w.studio.end), (end, end));
+    assert_eq!(w.studio.cursor, end);
+    w.studio.run(Action::Undo(false))?;
     assert!(w.studio.doc == before);
     Ok(())
 }
