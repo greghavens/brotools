@@ -202,18 +202,15 @@ impl Studio {
     fn revert(&mut self) -> Result<()> {
         self.commit_pending_mix();
         let mut doc = Session::load(&self.path)?;
-        // The tracks are the saved ones, whatever they are called now.
+        // The tracks are the saved ones, whatever they are called now. If
+        // another program wrote the file since, all of them are new.
         let saved = self.saved.clone().filter(|s| *s == doc);
         let known = saved.is_some();
         doc = saved.unwrap_or(doc);
+        doc.mark_tracks();
         self.refresh(doc, self.path.clone(), MediaPool::default())?;
         if !known {
-            // Another program wrote the file since, so nothing tells.
-            let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
-            self.solo.reset();
-            self.rack.clear();
             self.board.hidden = None;
-            self.surfaces.follow(&[], count);
         }
         self.saved = self.doc.clone();
         self.history = History::default();
