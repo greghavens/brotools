@@ -4,6 +4,7 @@ mod audiosuite;
 mod automation;
 mod beats;
 mod board;
+mod choices;
 mod clip_view;
 mod clipboard;
 mod count;
@@ -295,6 +296,7 @@ struct Studio {
     mix_before: Option<Session>,
     rack: plugins::Racks,
     editing: edits::Editing,
+    choices: choices::Choices,
     board: board::Board,
 }
 struct ClipEdit {
@@ -586,9 +588,11 @@ impl Studio {
         self.selection = Some((track, clip));
     }
     fn action(&mut self, a: Action) {
+        self.note_choice();
         if let Err(e) = self.run(a.clone()) {
             self.refused(a, e);
         }
+        self.note_choice();
     }
     fn mix(&mut self) {
         self.hold_strips();
@@ -661,7 +665,8 @@ impl Studio {
         let Some(mut doc) = self.doc.clone() else {
             return Ok(());
         };
-        let from = self.history.done();
+        self.note_choice();
+        let (from, old) = (self.history.done(), doc.clone());
         // Solos follow every edit on the way, as single steps would have them.
         let (mut solo, mut arm) = (self.solo.clone(), self.arm.clone());
         let ids = self.surfaces.ids.clone();
@@ -697,6 +702,7 @@ impl Studio {
         self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
+        self.recall_choice(from, &old);
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
@@ -2853,6 +2859,7 @@ impl Studio {
             self.action(a);
         }
         self.follow_selection();
+        self.note_choice();
     }
     /// The bar under the tracks: drag it to move through the session.
     fn scrollbar(&mut self, ui: &mut egui::Ui, left: f32, width: f32, visible: f64) {
