@@ -28,6 +28,8 @@ pub struct TrackProps {
     /// Red, green and blue, once one was chosen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub comments: String,
 }
 impl TrackProps {
     pub fn is_plain(&self) -> bool {
@@ -35,10 +37,10 @@ impl TrackProps {
     }
     /// Nothing here has to do with the sound.
     fn is_silent(&self) -> bool {
-        let color = self.color;
         *self
             == Self {
-                color,
+                color: self.color,
+                comments: self.comments.clone(),
                 ..Self::default()
             }
     }
