@@ -134,9 +134,10 @@ fn index_folder(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
         let item = item?;
         let path = item.path();
         if item.file_type()?.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("bwf"))
+            && path.extension().is_some_and(|e| {
+                let audio = ["wav", "bwf", "aif", "aiff", "aifc"];
+                audio.iter().any(|a| e.eq_ignore_ascii_case(a))
+            })
         {
             let digest = transfer(&path, io::sink())?;
             index.entry(digest).or_insert(path);
@@ -250,7 +251,8 @@ impl Session {
             let target = if let Some(existing) = unique.get(&hash) {
                 existing.clone()
             } else {
-                let target = PathBuf::from(format!("Audio/{:06}.wav", unique.len() + 1));
+                let ending = super::aiff::ending(&file)?;
+                let target = PathBuf::from(format!("Audio/{:06}.{ending}", unique.len() + 1));
                 let mut out = File::create_new(root.join(&target))?;
                 if transfer(&file, &mut out)? != hash {
                     return Err(
