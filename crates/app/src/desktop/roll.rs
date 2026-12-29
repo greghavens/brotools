@@ -466,7 +466,12 @@ impl Pane<'_> {
             }
             Aim::Draw => {
                 for &track in self.pencil {
-                    let drawn = self.drawn(track, drag.from, to, free, shown);
+                    // One more than a stroke may write tells that it is too long.
+                    let room = (ROW + 1).saturating_sub(out.len());
+                    if room == 0 {
+                        break;
+                    }
+                    let drawn = self.drawn(track, (drag.from, to), free, shown, room);
                     out.extend(drawn.into_iter().map(|n| (track, (None, Some(n)))));
                 }
             }
@@ -476,8 +481,15 @@ impl Pane<'_> {
         out
     }
     /// One note, or a row of them, from a stroke of the pencil. A row that is
-    /// only shown leaves out what would share a pixel.
-    fn drawn(&self, track: usize, from: Pos2, to: Pos2, free: bool, shown: bool) -> Vec<NoteEdit> {
+    /// only shown leaves out what would share a pixel. Never more than `room`.
+    fn drawn(
+        &self,
+        track: usize,
+        (from, to): (Pos2, Pos2),
+        free: bool,
+        shown: bool,
+        room: usize,
+    ) -> Vec<NoteEdit> {
         let start = self.near((self.tick)(from.x), free);
         let snapped = self.snap.is_some() && !free;
         let length = self.length.ticks(self.bars, start);
@@ -502,7 +514,7 @@ impl Pane<'_> {
         }
         let mut out = Vec::new();
         let mut tick = start;
-        while (tick <= now || out.is_empty()) && out.len() <= ROW {
+        while (tick <= now || out.is_empty()) && out.len() < room {
             let n = out.len() as u64;
             // Up and down again in eight steps, or one after the other.
             let loud = match self.shape {
@@ -511,7 +523,7 @@ impl Pane<'_> {
                 Shape::Random => noise(start / self.bars.ppq() + n),
                 _ => 0.,
             };
-            let room = 127. - f32::from(self.velocity);
+            let louder = 127. - f32::from(self.velocity);
             let mut next = (self.line)(tick);
             if n == 0 && !snapped {
                 // A stroke that begins right ahead of a line leaves it out.
@@ -525,7 +537,7 @@ impl Pane<'_> {
             }
             out.push(NoteEdit {
                 tick,
-                velocity: self.velocity + (loud * room).round() as u8,
+                velocity: self.velocity + (loud * louder).round() as u8,
                 length: length.min(next - tick),
                 ..note
             });
@@ -940,7 +952,7 @@ impl Hand {
             (Aim::Draw, _) => {
                 let mut edits = Vec::new();
                 for &track in pane.pencil {
-                    let drawn = pane.drawn(track, at, at, m.command, false);
+                    let drawn = pane.drawn(track, (at, at), m.command, false, 1);
                     edits.extend(drawn.into_iter().map(|n| (track, (None, Some(n)))));
                 }
                 did.push(Did::Edit(edits));
@@ -1004,6 +1016,10 @@ impl Hand {
             }
             _ => {
                 let edits = pane.proposal(drag, &self.chosen, to, m, !stopped);
+                if stopped && drag.aim == Aim::Draw && edits.len() > ROW {
+                    did.push(Did::Crowd);
+                    return;
+                }
                 let held = drag.held.and_then(|id| {
                     let same = |e: &&(usize, NoteChange)| {
                         e.0 == id.0 && (e.1.0 == Some(id.1) || e.1.0.is_none())
@@ -1037,9 +1053,7 @@ impl Hand {
                     p.rect_filled(back, 2., C::from_black_alpha(200));
                     p.galley(at, galley, C::WHITE);
                 }
-                if stopped && drag.aim == Aim::Draw && edits.len() > ROW {
-                    did.push(Did::Crowd);
-                } else if stopped && !edits.is_empty() {
+                if stopped && !edits.is_empty() {
                     did.push(Did::Edit(edits));
                 }
             }
