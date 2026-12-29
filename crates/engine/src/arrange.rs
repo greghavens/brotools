@@ -173,7 +173,7 @@ impl Session {
     /// Move each clip to the nearest line of the grid, by its sync point if it
     /// has one.
     pub fn quantize_clips(&mut self, clips: &Clips, grid: Grid) -> Result<()> {
-        self.displace(&self.grid_moves(clips, grid)?)
+        self.displace_noted(&self.grid_moves(clips, grid)?)
     }
     /// How far that moves each clip.
     pub fn grid_moves(&self, clips: &Clips, grid: Grid) -> Result<ClipMoves> {
