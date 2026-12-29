@@ -496,7 +496,7 @@ impl Session {
             aimed: false,
             rest: 0,
             fresh: false,
-            held: false,
+            seen: None,
         })
     }
 
@@ -700,14 +700,37 @@ pub struct Player {
     rest: u64,
     /// The next reading of the faders is not to be faded to.
     fresh: bool,
-    /// The faders are being set, and are not to be read.
-    held: bool,
+    /// The faders, if its owner tells when to read them.
+    seen: Option<Box<Seen>>,
+}
+/// All faders as they were at one moment, and as they are being read.
+struct Seen {
+    now: Vec<[Frame; 4]>,
+    next: Vec<[Frame; 4]>,
 }
 impl Player {
-    /// Keeps the faders as they were last read, while several are set that
-    /// belong together.
-    pub fn hold(&mut self, on: bool) {
-        self.held = on;
+    /// From here on it reads its faders only by `look`, and follows them only
+    /// by `accept`. Call on the control thread.
+    pub fn lead(&mut self) {
+        let now = (0..self.curves.len()).map(|i| self.mixer.read(i));
+        let now = now.collect::<Vec<_>>();
+        let next = now.clone();
+        self.seen = Some(Box::new(Seen { now, next }));
+    }
+    /// Reads all faders. Safe to call while the device plays.
+    pub fn look(&mut self) {
+        let next = self.seen.iter_mut().flat_map(|s| &mut s.next);
+        for (i, next) in next.enumerate() {
+            *next = self.mixer.read(i);
+        }
+    }
+    /// What was read last counts from the next block on. Without this, all
+    /// stays as it was.
+    pub fn accept(&mut self) {
+        if let Some(seen) = &mut self.seen {
+            let Seen { now, next } = &mut **seen;
+            std::mem::swap(now, next);
+        }
     }
     pub fn into_score(self) -> midi::Score {
         self.score
@@ -760,13 +783,17 @@ impl Player {
             return;
         }
         let fresh = std::mem::take(&mut self.fresh);
-        if let Some(trims) = self.monitor.as_mut().filter(|_| fresh || !self.held) {
+        if let Some(trims) = &mut self.monitor {
             for (i, trim) in trims.iter_mut().enumerate() {
+                let levels = match &self.seen {
+                    Some(seen) => seen.now[i],
+                    None => self.mixer.read(i),
+                };
                 if fresh {
-                    *trim = self.mixer.read(i).map(automation::Trim::fixed);
+                    *trim = levels.map(automation::Trim::fixed);
                     continue;
                 }
-                for (t, level) in trim.iter_mut().zip(self.mixer.read(i)) {
+                for (t, level) in trim.iter_mut().zip(levels) {
                     t.retarget(level, (self.rate / 200).max(1));
                 }
             }
