@@ -91,6 +91,14 @@ impl Room {
         let mut out = vec![0f32; 2 * BLOCK];
         for _ in 0..blocks {
             self.studio.poll_playback(&self.ctx);
+            out = self.stall(1);
+        }
+        out
+    }
+    /// The callbacks go on while the window hangs. Returns the last block.
+    pub fn stall(&mut self, blocks: usize) -> Vec<f32> {
+        let mut out = vec![0f32; 2 * BLOCK];
+        for _ in 0..blocks {
             if let Some(input) = &mut *self.hardware.input.borrow_mut() {
                 let data = [0.1f32, 0.2, 0.3, 0.4].repeat(BLOCK);
                 input.push(&data, Instant::now(), Duration::ZERO);
