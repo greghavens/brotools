@@ -3,6 +3,7 @@
 //! The callback owns no file handles or blocking primitives.
 use super::*;
 use brotools_engine::Reserved;
+use brotools_engine::WavTake;
 use cpal::Sample;
 use listen::Ear;
 use overdub::Clock;
@@ -429,13 +430,8 @@ fn fill(
         .iter_mut()
         .zip(&mut faults)
         .map(|(file, fault)| {
-            let spec = hound::WavSpec {
-                channels: file.channels,
-                sample_rate: rate,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            };
-            let writer = hound::WavWriter::new(BufWriter::new(file.temp.as_file_mut()), spec);
+            let out = BufWriter::new(file.temp.as_file_mut());
+            let writer = WavTake::new(out, file.channels, rate);
             writer.map_err(|e| *fault = Some(e.to_string())).ok()
         })
         .collect::<Vec<_>>();
@@ -494,7 +490,7 @@ fn fill(
         shared.failed.store(true, Release);
     }
     for (writer, fault) in writers.into_iter().zip(&mut faults) {
-        if let Some(Err(e)) = writer.map(hound::WavWriter::finalize) {
+        if let Some(Err(e)) = writer.map(WavTake::finalize) {
             fault.get_or_insert(e.to_string());
         }
     }
@@ -505,12 +501,9 @@ fn fill(
     }
     (frames, faults)
 }
-fn flush<W: Write + Seek>(
-    writers: &mut [Option<hound::WavWriter<W>>],
-    faults: &mut [Option<String>],
-) {
+fn flush<W: Write + Seek>(writers: &mut [Option<WavTake<W>>], faults: &mut [Option<String>]) {
     for (writer, fault) in writers.iter_mut().zip(faults) {
-        if let Some(Err(e)) = writer.as_mut().map(hound::WavWriter::flush) {
+        if let Some(Err(e)) = writer.as_mut().map(WavTake::flush) {
             fault.get_or_insert(e.to_string());
         }
     }
@@ -974,6 +967,8 @@ impl Multitrack {
             add(&mut notices, "clock drift not measured");
         }
         let timed = clock.is_none_or(|c| c.unbroken());
+        // Clocks that disagree this much tell no time.
+        let timed = timed && warp.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
         for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
             let take = result.and_then(|raw| {
@@ -990,7 +985,9 @@ impl Multitrack {
                     partial: self.failed(),
                     notices: notices.clone(),
                 };
-                let mut times = vec![(take.path.clone(), take.lead)];
+                // Once measured, drift tells better when capture began.
+                let begun = warp.map_or(take.lead, |w| w.begun());
+                let mut times = vec![(take.path.clone(), begun)];
                 let mut total = frames;
                 if let Some(warp) = warp {
                     // Two devices always drift a little. Once corrected, that
@@ -1028,8 +1025,7 @@ impl Multitrack {
                     ));
                 }
                 for (path, lead) in times.iter().filter(|_| timed) {
-                    // Before the timeline's start there is no time to give.
-                    let Some(first) = first_frame(take.start, *lead) else {
+                    let Some(first) = first_frame(take.start, *lead, self.rate) else {
                         continue;
                     };
                     if let Err(e) = brotools_engine::stamp(path, first) {
@@ -1046,9 +1042,11 @@ impl Multitrack {
         done
     }
 }
-/// Timeline frame of a file's first sample, which `lead` frames precede.
-fn first_frame(start: u64, lead: i64) -> Option<u64> {
-    u64::try_from(i128::from(start) - i128::from(lead)).ok()
+/// Timeline frame of a file's first sample, `lead` frames ahead of the start.
+/// No file can tell of one before the timeline or past its first day.
+fn first_frame(start: u64, lead: i64, rate: u32) -> Option<u64> {
+    let first = u64::try_from(i128::from(start) - i128::from(lead)).ok()?;
+    (first < brotools_engine::day(rate)).then_some(first)
 }
 fn add(notices: &mut String, note: &str) {
     if !notices.is_empty() {
