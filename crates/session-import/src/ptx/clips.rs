@@ -47,7 +47,9 @@ impl Heard {
             }
         }
         let fits = fade_in.checked_add(fade_out)? <= clip.frames;
-        let plain = clip.gain == 1. && clip.props.is_plain();
+        let mut props = clip.props.clone();
+        props.color = None;
+        let plain = clip.gain == 1. && props.is_plain();
         (plain && clip.frames > 0 && fits).then_some(Self {
             start: clip.start,
             offset: clip.offset,
@@ -204,7 +206,20 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
     // Nothing was recorded ahead of the session start.
     let moved = |stamp: u64| Some(stamp.checked_add(offset)?.saturating_sub(old_offset));
     let [first, second] = [moved(stamps[0])?, moved(stamps[1])?].map(packed);
-    let rest = head[at..].to_vec();
+    let mut rest = head.get(at..)?.to_vec();
+    // Newer sessions end the clip with a second identity. The numbers ahead of
+    // the rest can look like one.
+    let end = match &mut *core.parts {
+        [_] => Some(&mut rest),
+        [_, .., Part::Bytes(end)] => Some(end),
+        _ => None,
+    };
+    if let Some(id) = end
+        .and_then(|e| e.last_chunk_mut::<16>())
+        .filter(|id| random(id))
+    {
+        renew(id, (1, name, offset, frames));
+    }
     let (o, l) = (packed(offset), packed(frames));
     let mut body = (name.len() as u32).to_le_bytes().to_vec();
     body.extend(name.as_bytes());
@@ -225,16 +240,26 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
     let Some(Part::Bytes(tail)) = row.parts.get_mut(place + 1) else {
         return None;
     };
-    let id = tail.get_mut(25..41)?;
+    let id = tail.get_mut(IDENTITY..)?.first_chunk_mut::<16>()?;
+    renew(id, (0, name, offset, frames));
+    Some(row)
+}
+/// Where the identity of a clip lies behind its core. All 911 clips of five real
+/// sessions have it there.
+const IDENTITY: usize = 23;
+/// Whether an identity is marked as a random one.
+fn random(id: &[u8; 16]) -> bool {
+    id[6] >> 4 == 4 && id[8] >> 6 == 2
+}
+/// Another random identity. The same edit gets the same one again.
+fn renew(id: &mut [u8; 16], from: impl Hash) {
     for (half, bytes) in id.chunks_mut(8).enumerate() {
         let mut hash = DefaultHasher::new();
-        (half, name, offset, frames, &*bytes).hash(&mut hash);
+        (half, &from, &*bytes).hash(&mut hash);
         bytes.copy_from_slice(&hash.finish().to_le_bytes());
     }
-    // Marks a random identity, which is what these are.
-    id[7] = id[7] & 0x0f | 0x40;
+    id[6] = id[6] & 0x0f | 0x40;
     id[8] = id[8] & 0x3f | 0x80;
-    Some(row)
 }
 /// Clips can note their range in samples and in the ticks of their source.
 /// One straight line is easy to extend. Anything longer was stretched.
@@ -278,8 +303,13 @@ impl Lane<'_> {
     /// Which clip of `now` still is which clip of `before`. A clip stays only
     /// together with every fade that touches it.
     fn kept(&self) -> Option<Vec<Option<usize>>> {
-        // Every field shows in this form, so equal text is an equal clip.
-        let whole = |c: &Clip| format!("{c:?}");
+        // Every field shows in this form, so equal text is an equal clip. The
+        // color is reported on its own.
+        let whole = |c: &Clip| {
+            let mut c = c.clone();
+            c.props.color = None;
+            format!("{c:?}")
+        };
         let mut free = HashMap::<_, VecDeque<usize>>::new();
         for (n, clip) in self.now.iter().enumerate() {
             free.entry(whole(clip)).or_default().push_back(n);
@@ -568,7 +598,7 @@ pub(super) fn relay(
             barred.insert(unit);
             continue;
         };
-        if old.clips == new.clips {
+        if uncolored(&old.clips) == uncolored(&new.clips) {
             continue;
         }
         changed.entry(unit).or_default().push(Lane {
@@ -677,4 +707,13 @@ pub(super) fn relay(
         tree.table(0x2630)?.refill(0, 0x262f, book.fades, false)?;
     }
     Ok(())
+}
+
+/// Colors are reported on their own and keep no clip from being written.
+pub(super) fn uncolored(clips: &[Clip]) -> Vec<Clip> {
+    let mut clips = clips.to_vec();
+    for clip in &mut clips {
+        clip.props.color = None;
+    }
+    clips
 }

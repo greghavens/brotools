@@ -327,32 +327,14 @@ impl Studio {
         if self.surfaces.desks.is_empty() {
             return false;
         }
-        let mut stop = false;
         let mut heard = Vec::new();
         for (n, desk) in self.surfaces.desks.iter_mut().enumerate() {
             if let Ok(worker) = &mut desk.worker {
                 heard.extend(worker.hear().into_iter().map(|e| (n, e)));
             }
         }
-        for (desk, event) in heard {
-            // An event of this same batch may have started the recording.
-            let rolling = self.tape.live.is_some();
-            let recording = self.recording.is_some();
-            if let Event::Button { button, down: true } = event
-                && (recording || rolling)
-                && matches!(button, Button::Stop | Button::Play | Button::Record)
-            {
-                if rolling && button == Button::Record {
-                    self.action(Action::Record);
-                    continue;
-                }
-                stop = true;
-                continue;
-            }
-            self.heed(desk, event, free && !recording);
-        }
-        let taping = self.recording.is_some() || self.tape.live.is_some();
-        self.wind(ctx, free && !taping);
+        let stop = self.heed_all(heard, free);
+        self.wind(ctx, free && !self.taken());
         if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
             self.commit_pending_mix();
         }
@@ -368,6 +350,29 @@ impl Studio {
                 let mut board = open(&worker.board);
                 (board.applied, board.state) = (worker.heard, state.clone());
             }
+        }
+        stop
+    }
+    /// Carries out events in order. Returns whether a recording should stop.
+    pub(super) fn heed_all(&mut self, heard: Vec<(usize, Event)>, free: bool) -> bool {
+        let mut stop = false;
+        for (desk, event) in heard {
+            // An event of this same batch may have started a recording, or
+            // brought up a question.
+            let taping = self.recording.is_some() || self.tape.live.is_some();
+            if let Event::Button { button, down: true } = event
+                && taping
+                && matches!(button, Button::Stop | Button::Play | Button::Record)
+            {
+                if self.tape.live.is_some() && button == Button::Record {
+                    self.action(Action::Record);
+                    continue;
+                }
+                stop = true;
+                continue;
+            }
+            // Faders go on working through a take on armed tracks.
+            self.heed(desk, event, free && !self.asked());
         }
         stop
     }

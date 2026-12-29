@@ -64,10 +64,12 @@
 <h1>Opening Pro Tools and other sessions</h1>
 <p class="lead">Pick the file and get to work.</p>
 <h2 id="open-a-session">Open a session</h2>
-<p>Choose <strong>Open</strong> and pick the file, or drop it on the window. Bro Tools converts it as needed. The original is never changed.</p>
+<p>Choose <strong>Open</strong> and pick the file, or drop it on the window. Bro Tools converts it as needed. Opening never changes the original.</p>
 <h2 id="pro-tools-sessions">Pro Tools sessions</h2>
 <p>Pick the .ptx file. Bro Tools finds the recordings beside it or in its <code>Audio Files</code> folder, and asks you for the folder if they are somewhere else.</p>
-<p>The session opens against those recordings and the original stays as it is. The first <strong>Save</strong> asks where to put the Bro Tools project and suggests a name beside the original. Until then, your edits are kept in recovery copies.</p>
+<p>A Pro Tools session stays a Pro Tools session. <strong>Save</strong> puts your edits into the same .ptx and keeps the previous version beside it as a <code>brotools-backup</code> file. If the file has no place for some edits, a list names them before anything is replaced.</p>
+<p><strong>Save As</strong> writes another .ptx, and in another folder it copies the recordings into <code>Audio Files</code> there. Pick <strong>Bro Tools session</strong> as the file type to turn it into a Bro Tools project instead.</p>
+<p>Files saved this way have not been opened in Pro Tools itself yet, so keep the backup.</p>
 <p>If some edits could not come across, a list appears. <strong>Media → What was left out</strong> shows it again.</p>
 <p>Audio clips, stereo pairs, fades, clip mutes, MIDI notes, tempo and markers come across.</p>
 <p>So do faders, pan, mutes, buses, sends and master faders, with volume, pan, mute and send automation. The moves of VCA masters are left out.</p>
