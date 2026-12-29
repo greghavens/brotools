@@ -566,16 +566,12 @@ impl Studio {
         }
         Ok(tracks)
     }
-    /// Frames of the grid are those of the session, also at another rate.
+    /// A timecode grid follows the rate and the start of the session.
     pub(super) fn fit_grid(&mut self) {
-        let rate = self.doc.as_ref().map(|d| d.timecode.rate);
-        if let (Grid::Frames(old, step), Some(rate)) = (self.grid, rate) {
-            let step = if step == old.count() {
-                rate.count()
-            } else {
-                step
-            };
-            self.grid = Grid::Frames(rate, step);
+        let Some(doc) = &self.doc else { return };
+        match &mut self.grid {
+            Grid::Frame(code) | Grid::Second(code) => *code = doc.timecode,
+            _ => {}
         }
     }
     /// The grid value in force. Without one the grid shows quarter notes.
@@ -733,7 +729,7 @@ impl Studio {
             }
             &Command::Clock(to, keep) => {
                 doc.set_timecode(to, keep)?;
-                let (start, rate) = (to.show(0, 1), to.rate.name());
+                let (start, rate) = (to.rate.show(to.start), to.rate.name());
                 Done {
                     status: format!("Session starts at {start} at {rate} fps"),
                     range: None,
