@@ -488,6 +488,11 @@ impl Studio {
             None => out.play(player, None),
         }
     }
+    /// The same, after a count-off of so many frames.
+    pub(super) fn start_after(&mut self, player: Player, wait: u64) -> Result<Playback> {
+        let out = self.open_out(player.sample_rate())?;
+        out.play_cued(player, None, None, wait)
+    }
     /// Records and plays from the next block on. Of the armed tracks, those in
     /// `heard` are heard from that block on, the others once they are punched.
     pub(super) fn start_take(
@@ -497,7 +502,7 @@ impl Studio {
         start: u64,
         passes: Option<Passes>,
         heard: &BTreeSet<usize>,
-        rolls: Option<([u64; 2], Gates)>,
+        around: multitrack::Around,
     ) -> Result<(Multitrack, Playback)> {
         self.open_out(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -517,7 +522,7 @@ impl Studio {
         let (Some((_, ear)), Some((_, out))) = (&mut self.ears.ear, &mut self.ears.out) else {
             return Err("no input".into());
         };
-        Multitrack::overdub(armed, ear, out, player, start, passes, rolls)
+        Multitrack::overdub(armed, ear, out, player, start, passes, around)
     }
     /// Keeps recordings silent on tracks in Input Only, and their inputs open.
     pub(super) fn poll_ears(&mut self, ctx: &egui::Context) {
