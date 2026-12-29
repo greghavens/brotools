@@ -33,6 +33,8 @@ struct Hold {
     /// Without the VCA masters above it.
     level: f32,
     ride: Ride,
+    /// The part that the session does not have yet.
+    rest: Ride,
     hands: Hands,
     open: bool,
     /// It was made ready for a pass that has not begun. Nothing is written yet.
@@ -43,6 +45,7 @@ struct Hold {
 impl Hold {
     fn note(&mut self, at: u64) {
         self.ride.note(at, self.level);
+        self.rest.note(at, self.level);
     }
     /// The moves over `now`, which the track has. If that is no longer what
     /// was written, an edit came between and has the earlier ones in it.
@@ -73,6 +76,10 @@ pub(super) struct Riding {
     /// Tracks in write mode that a pass has written. Another one would erase
     /// it, so they go on in touch mode.
     punched: BTreeSet<usize>,
+    /// These are taken out of write mode, so nothing begins there.
+    leaving: BTreeSet<usize>,
+    /// What was written while an edit was prepared, and whether that goes on.
+    tails: Option<Vec<(usize, bool, Ride)>>,
     /// The curves that the stream plays by.
     sent: Vec<Points>,
     /// It could not take others yet.
@@ -230,6 +237,8 @@ impl Studio {
         if !self.rides() || !self.is_loose(i) {
             return;
         }
+        // Until something was played there is nothing to write.
+        let fresh = !self.begun();
         let hand = self.riding.hand;
         let until = match hand {
             Hand::Desk(desk, id) if !self.surfaces.feels(desk, id) => {
@@ -244,7 +253,10 @@ impl Studio {
             }
             if self.riding.open(n).is_none() {
                 let level = self.riding.own(doc, n, self.cursor);
-                self.riding.holds.push(new(n, level, self.cursor));
+                self.riding.holds.push(Hold {
+                    fresh,
+                    ..new(n, level, self.cursor)
+                });
                 began = true;
             }
             let mut open = self.riding.holds.iter_mut().filter(|h| h.open);
@@ -260,10 +272,12 @@ impl Studio {
     pub(super) fn let_go(&mut self, who: impl Fn(Hand, Option<Instant>) -> bool) {
         let at = self.cursor;
         let mut over = false;
+        let begun = self.begun();
         let Some(doc) = &self.doc else { return };
         let punched = self.riding.punched.clone();
         for hold in self.riding.holds.iter_mut().filter(|h| h.open) {
             hold.hands.retain(|&hand, &mut until| !who(hand, until));
+            hold.fresh &= !begun;
             let mode = match punched.contains(&hold.track) {
                 true => AutomationMode::Touch,
                 false => doc.tracks[hold.track].props.automation.mode,
@@ -275,6 +289,7 @@ impl Studio {
             }
         }
         if over {
+            self.riding.holds.retain(|h| h.open || !h.fresh);
             self.write_rides();
             self.mix();
         }
@@ -341,6 +356,34 @@ impl Studio {
             self.mix();
         }
     }
+    /// Whether anything was played since the transport last began.
+    fn begun(&self) -> bool {
+        let now = self.ridden().and_then(|p| p.ctrl.moment());
+        now.is_some_and(|m| m.turns > 0 || m.at != m.began)
+    }
+    /// The stream goes on after a pause, which it may not even have noticed.
+    pub(super) fn resume_rides(&mut self) {
+        let now = self.ridden().and_then(|p| p.ctrl.moment());
+        self.riding.place = now.map(|m| (m.at, m.turns));
+    }
+    /// Whether the next pass writes tracks by itself.
+    pub(super) fn writes_next(&self) -> bool {
+        let mut tracks = self.doc.iter().flat_map(|d| &d.tracks);
+        tracks.any(|t| t.props.automation.mode == AutomationMode::Write)
+    }
+    /// The session gets all that was played up to now.
+    pub(super) fn follow_ride(&mut self) {
+        self.advance();
+        self.write_rides();
+    }
+    /// The same, and nothing more is written.
+    pub(super) fn rest_rides(&mut self) {
+        self.follow_ride();
+        if self.give_up() {
+            self.end_step();
+            self.mix();
+        }
+    }
     /// Notes all that the transport went through since the last time.
     fn advance(&mut self) {
         let Some(now) = self.ridden().and_then(|p| p.ctrl.moment()) else {
@@ -397,6 +440,7 @@ impl Studio {
         for (i, track) in doc.tracks.iter().enumerate() {
             // Only a basic folder has no fader.
             let writes = self.riding.mode(doc, i) == AutomationMode::Write;
+            let writes = writes && !self.riding.leaving.contains(&i);
             if writes && track.kind() != Kind::Folder && self.riding.open(i).is_none() {
                 let level = self.riding.own(doc, i, from);
                 // It begins once something was played.
@@ -480,28 +524,37 @@ impl Studio {
         if self.ridden().is_none() && !self.riding.waits() {
             return;
         }
+        self.riding.tails = Some(vec![]);
         match goes_on {
-            true => {
-                self.advance();
-                self.write_rides();
-            }
+            true => self.follow_ride(),
             false => {
                 self.finish_pass();
                 self.riding.of = None;
             }
         }
+        let tails = self.riding.tails.take().unwrap_or_default();
+        let written = self.riding.holds.iter_mut().filter(|h| !h.fresh);
+        written.for_each(|h| h.rest.restart());
         let Some(to) = self.doc.as_ref().filter(|to| **to != from) else {
             return;
         };
         let places = solo::Solo::places(&from, next);
         let pairs = from.tracks.iter().zip(&to.tracks).zip(places);
-        for ((was, is), place) in pairs {
+        let back = back(next);
+        for (i, ((was, is), place)) in pairs.enumerate() {
             let Some(track) = place.and_then(|n| next.tracks.get_mut(n)) else {
                 continue;
             };
-            // What the edit has set itself stays.
             if track.volume() == was.volume() {
                 (track.gain, track.gain_points) = is.volume();
+            } else {
+                // The edit has moved or set some of it itself, and this goes on
+                // top.
+                for (.., ride) in tails.iter().filter(|t| t.0 == i) {
+                    if let Ok(done) = write(&track.volume(), ride, back) {
+                        (track.gain, track.gain_points) = done;
+                    }
+                }
             }
             if track.props.automation.mode == was.props.automation.mode {
                 track.props.automation.mode = is.props.automation.mode;
@@ -573,6 +626,18 @@ impl Studio {
                     changed |= done != now;
                     (track.gain, track.gain_points) = done.clone();
                     (hold.ride, hold.wrote) = (ride, Some((base, done)));
+                    let Some(tails) = &mut self.riding.tails else {
+                        hold.rest.restart();
+                        continue;
+                    };
+                    // While it goes on it only gets longer.
+                    let own = |t: &&(usize, bool, Ride)| t.0 == hold.track && t.1;
+                    let same = tails.iter().rposition(|t| own(&t));
+                    let tail = (hold.track, hold.open, hold.rest.clone());
+                    match same {
+                        Some(n) => tails[n] = tail,
+                        None => tails.push(tail),
+                    }
                 }
                 Err(e) => {
                     self.status = format!("Error · {e}");
@@ -661,8 +726,10 @@ impl Studio {
         if heard {
             let choice = (self.selection, self.span.clone(), self.paste_target);
             self.editing.carry = true;
+            self.riding.leaving = own;
             let done = self.refresh(next, self.path.clone(), self.pool.clone());
             self.editing.carry = false;
+            self.riding.leaving.clear();
             if let Err(e) = done {
                 self.riding = kept;
                 return Err(e);
@@ -686,6 +753,7 @@ fn new(track: usize, level: f32, at: u64) -> Hold {
         track,
         level,
         ride: Ride::default(),
+        rest: Ride::default(),
         hands: Hands::new(),
         open: true,
         fresh: false,
