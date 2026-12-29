@@ -1318,6 +1318,7 @@ impl Studio {
                 }
                 if let Some(p) = &self.playback {
                     p.ctrl.seek(self.cursor);
+                    self.ready_writes();
                 }
                 self.settle_point();
             }
