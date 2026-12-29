@@ -1,9 +1,9 @@
 //! The automation of a stretch of time: copied, pasted, cleared, moved along
 //! with an edit, or thinned out. Points made at the edges keep the values
-//! outside the stretch. A pan that moves there is drawn between other places,
-//! which can change its level by less than 0.0005. Only where a pan moves by the
-//! last digit of its value beside hard left or right does the jump of the law
-//! there come at another frame.
+//! outside the stretch. Playback draws a moving pan in straight pieces between
+//! its points, so a new point inside a move also makes the pieces around it
+//! shorter. The level there changes by less than 0.001, but by more beside hard
+//! left and right, where the pan law is steep and long pieces miss it most.
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
