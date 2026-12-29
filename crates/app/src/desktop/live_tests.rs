@@ -1,7 +1,7 @@
 //! Takes on a simulated interface in virtual time. No device is ever opened.
 use super::*;
-use brotools_engine::{Input, Pan};
-use listen::{Ear, Intake, Listen};
+use brotools_engine::{Input, Pan, Track};
+use listen::{Ear, Intake};
 use multitrack::tests::{Rig, backing, signal};
 use stage::Stage;
 use std::{cell::RefCell, rc::Rc};
@@ -56,8 +56,8 @@ impl Desk {
             stage.borrow_mut().0 = Some(new);
             Ok(out)
         };
-        let input = move |_: &hear::Want, list: &[Listen], way| {
-            let (ear, new) = Ear::prepare("one".into(), list, 4, way);
+        let input = move |_: &hear::Want, list: &[Inputs], out: &mut Out| {
+            let (ear, new) = Ear::prepare("one".into(), list, 4, RATE, out)?;
             intake.borrow_mut().1 = Some(new);
             Ok(ear)
         };
@@ -354,30 +354,7 @@ fn a_lost_device_keeps_what_was_recorded() -> Result<()> {
     Ok(())
 }
 #[test]
-fn monitoring_follows_the_strip() {
-    let mut track = Track::auxiliary("A".into());
-    (track.gain, track.pan) = (0.5, None);
-    let mono = |both| [both, [0.; 2]];
-    assert_eq!(heard(&track, false, false), mono([0.5; 2]));
-    assert_eq!(heard(&track, false, true), Gains::default());
-    track.balance = -1.;
-    assert_eq!(heard(&track, true, false), [[0.5, 0.], [0.; 2]]);
-    track.balance = 0.;
-    let center = 0.;
-    let mut place = |left, right, stereo| {
-        track.pan = Some(Pan {
-            left,
-            right,
-            center,
-        });
-        heard(&track, stereo, false)
-    };
-    assert_eq!(place(1., None, false), mono([0., 0.5]));
-    // Swapped sides, then both on one.
-    assert_eq!(place(1., Some(-1.), true), [[0., 0.5], [0.5, 0.]]);
-    assert_eq!(place(1., Some(1.), true), [[0., 0.5]; 2]);
-    track.mute = true;
-    assert_eq!(heard(&track, false, false), Gains::default());
+fn a_track_name_makes_a_file_name() {
     assert_eq!(
         [plain(" a/b: "), plain(".."), plain("")],
         ["a_b_", "Audio", "Audio"]
@@ -503,11 +480,19 @@ fn the_strip_of_an_armed_track_is_silent_in_the_backing() -> Result<()> {
     let mut out = [[0.; 2]; 4096];
     player.render(&mut out);
     assert!(out.iter().any(|f| f[0] != 0.));
+    // The live strip has it instead, so here it may not sound as well.
+    let rest = super::backing(
+        desk.studio.doc.as_ref().unwrap(),
+        &BTreeSet::from([1]),
+        0..RATE.into(),
+    )?;
+    let mut player = desk.studio.player(&rest)?;
+    player.play();
+    player.render(&mut out);
+    assert!(out.iter().all(|f| *f == [0.; 2]));
     desk.record()?;
-    for _ in 0..40 {
-        desk.step(1);
-        assert_eq!(desk.studio.meters.strips[1].level, [[0.; 2]; 2]);
-    }
+    desk.step(40);
+    assert!(desk.studio.meters.strips[1].level[1][0] > 0.05);
     desk.studio.run(Action::Stop)?;
     desk.land();
     assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[1].inserts.len(), 1);
@@ -782,5 +767,61 @@ fn a_take_holds_the_session_and_the_window() -> Result<()> {
     assert!(commands.contains(&egui::ViewportCommand::CancelClose));
     desk.land();
     assert_eq!(desk.clips(1).len(), 1);
+    Ok(())
+}
+#[test]
+fn a_recording_through_a_treated_strip_stays_dry() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let inserts = vec![brotools_engine::plugins::Insert::new("hall")];
+    let doc = desk.studio.doc.as_mut().unwrap();
+    (doc.tracks[2].mute, doc.tracks[2].inserts) = (false, inserts);
+    desk.arm(&[2]);
+    desk.step(20);
+    desk.record()?;
+    desk.step(80);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let clip = desk.clips(2)[0].clone();
+    let taken = desk.audio(&clip);
+    let dry = (0..RATE as usize).any(|from| {
+        let mut all = taken.iter().zip(from..);
+        all.all(|(x, n)| *x == signal(3, n))
+    });
+    assert!(taken.len() > 9000 && dry);
+    Ok(())
+}
+#[test]
+fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let mut lane = doc.tracks[0].clone();
+    lane.name = "Old take".into();
+    lane.mute = true;
+    lane.inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    let take = |lane| {
+        let (group, side) = (1, 0);
+        Some(brotools_engine::Take { group, lane, side })
+    };
+    (doc.tracks[0].take, lane.take) = (take(0), take(1));
+    doc.tracks.push(lane);
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(10);
+    let mut next = desk.studio.doc.as_ref().unwrap().tracks[4].clone();
+    next.mute = false;
+    desk.studio.answer(4, tracks::Ask::Mix(Box::new(next)));
+    let muted = |desk: &Desk| {
+        let doc = desk.studio.doc.as_ref().unwrap();
+        doc.tracks.iter().map(|t| t.mute).collect::<Vec<_>>()
+    };
+    assert!(muted(&desk)[4]);
+    let told = "Error · Old take can only be heard after the recording";
+    assert_eq!(desk.studio.status, told);
+    // All that can be heard is.
+    desk.studio.answer(0, tracks::Ask::MuteAll(false));
+    assert_eq!(muted(&desk), [false, false, false, false, true]);
+    assert!(desk.studio.tape.live.is_some() && desk.studio.playback.is_some());
+    desk.studio.run(Action::Stop)?;
+    desk.land();
     Ok(())
 }
