@@ -317,6 +317,8 @@ impl Studio {
         let (name, art) = match (known, self.grid) {
             (Some(g), _) => (g.1.to_owned(), g.2),
             (None, Grid::Samples(n)) => (format!("{n} samples"), "timebase-samples"),
+            (None, Grid::Frames(_, 1)) => ("1 frame".into(), "timebase-samples"),
+            (None, Grid::Frames(..)) => ("1 second".into(), "timebase-samples"),
             _ => (GRIDS[0].1.to_owned(), GRIDS[0].2),
         };
         let place = at(o, 26., 54., 14., 98.);
@@ -339,6 +341,15 @@ impl Studio {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 for (value, name, _) in GRIDS {
+                    if ui.selectable_label(self.grid == value, name).clicked() {
+                        self.grid = value;
+                        ui.close();
+                    }
+                }
+                let rate = self.doc.as_ref().map(|d| d.timecode.rate);
+                let rate = rate.unwrap_or_default();
+                for (count, name) in [(1, "1 frame"), (rate.count(), "1 second of timecode")] {
+                    let value = Grid::Frames(rate, count);
                     if ui.selectable_label(self.grid == value, name).clicked() {
                         self.grid = value;
                         ui.close();
@@ -380,6 +391,7 @@ impl Studio {
             .as_ref()
             .map_or(self.cursor..self.cursor, tools::Span::range);
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
+        let none = rulers::show_length(self.units, 0, 0, &bars);
         let rolls = ["Pre-roll", "Post-roll", "Fade-in"];
         let selection = [
             ("Start", read(range.start)),
@@ -390,7 +402,7 @@ impl Studio {
             let y = first + step * n as f32;
             for (x, size, ink, words) in [
                 (columns[0], 9., NUMBER_DIM, roll),
-                (columns[1], 11., NUMBER_DIM, &*read(0)),
+                (columns[1], 11., NUMBER_DIM, &*none),
                 (columns[2], 9., C::WHITE, name),
                 (columns[3], 11., NUMBER, &*value),
             ] {
@@ -589,14 +601,21 @@ impl Studio {
             self.action(action);
         }
     }
-    /// One step of the main time scale away: a bar, or else a second.
+    /// One step of the main time scale away: a bar, a frame or else a second.
     fn nudged(&self, at: u64, forward: bool) -> u64 {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         if self.units == Units::Bars {
             return Bars::new(doc, &self.score).turned(at, forward);
         }
-        let second = u64::from(doc.sample_rate.max(1));
+        let hz = doc.sample_rate.max(1);
+        if self.units == Units::Timecode {
+            let rate = doc.timecode.rate;
+            let n = rate.frame_at(at, hz);
+            let to = if forward { n + 1 } else { n.saturating_sub(1) };
+            return rate.sample_of(to, hz);
+        }
+        let second = u64::from(hz);
         match forward {
             true => at + second,
             false => at.saturating_sub(second),
