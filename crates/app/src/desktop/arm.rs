@@ -7,6 +7,8 @@ use skin::*;
 use std::collections::BTreeSet;
 
 pub(super) const GREEN: C = C::from_rgb(64, 190, 88);
+/// Tracks of notes that can be armed together.
+const MOST_KEYS: usize = 32;
 
 /// The tracks one click is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +180,9 @@ impl Arm {
                 if on && reach != Reach::Every && self.safe.contains(&i) {
                     return Err("the track is record safe".into());
                 }
+                if on && self.keys.union(&keys).count() > MOST_KEYS {
+                    return Err(format!("up to {MOST_KEYS} MIDI tracks can record together").into());
+                }
                 tracks.retain(|n| !keys.contains(n));
                 match on {
                     true => self.keys.extend(keys),
@@ -226,6 +231,24 @@ impl Arm {
         let mut able = picked.iter().filter(|&&i| able(doc, i));
         let on = self.punch.contains(able.next()?);
         Some([on, able.any(|i| self.punch.contains(i) != on)])
+    }
+    /// Arm the next track of notes in place of this one, or of the only one
+    /// that is armed. Nothing happens if there is none.
+    pub fn pass_on(&mut self, doc: &Session, from: Option<usize>, back: bool) {
+        let only = self.keys.first().filter(|_| self.keys.len() == 1);
+        let armed = from.filter(|i| self.keys.contains(i));
+        let Some(from) = armed.or(only.copied()) else {
+            return;
+        };
+        let able = |i: &usize| playable(doc, *i) && doc.is_shown(*i) && !self.safe.contains(i);
+        let to = match back {
+            true => (0..from).rev().find(able),
+            false => (from + 1..doc.tracks.len()).find(able),
+        };
+        if let Some(to) = to {
+            self.keys.remove(&from);
+            self.keys.insert(to);
+        }
     }
     /// Between Auto Input and Input Only for every track that records.
     pub fn turn_input(&mut self) {
@@ -567,6 +590,16 @@ impl Studio {
                     live::Mode::Track => live::Mode::Normal,
                     _ => live::Mode::Track,
                 };
+            }
+            return true;
+        }
+        let back = pressed(Modifiers::COMMAND, Key::ArrowUp);
+        if back || pressed(Modifiers::COMMAND, Key::ArrowDown) {
+            let from = self.chosen().first().copied();
+            if self.tape.live.is_some() {
+                self.status = format!("Error · {}", live::BUSY);
+            } else if let Some(doc) = &self.doc {
+                self.arm.pass_on(doc, from, back);
             }
             return true;
         }
