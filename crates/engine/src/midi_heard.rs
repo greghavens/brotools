@@ -73,6 +73,8 @@ struct Down<T> {
 struct Hands<T> {
     down: BTreeMap<Kind, Vec<Down<T>>>,
     count: u64,
+    /// Keys whose strike the pass has.
+    sounds: BTreeSet<Kind>,
     /// Channels and keyboards with notes that only the pedal still holds.
     ring: BTreeSet<(u8, Arc<str>)>,
 }
@@ -81,6 +83,7 @@ impl<T> Default for Hands<T> {
         Self {
             down: BTreeMap::new(),
             count: 0,
+            sounds: BTreeSet::new(),
             ring: BTreeSet::new(),
         }
     }
@@ -132,18 +135,31 @@ impl<T: Copy> Hands<T> {
             say(now);
         }
     }
+    /// The note of this key ends, or rings on by the pedal.
+    fn stop(&mut self, key: Kind, port: &Arc<str>) {
+        let channel = key.0 & 15;
+        if self.sounds.remove(&key) && self.sustains(channel) {
+            self.ring.insert((channel, port.clone()));
+        }
+    }
+    /// A pass begins, with a strike of all that is held or without.
+    fn begin(&mut self, struck: bool) {
+        self.ring.clear();
+        self.sounds.clear();
+        if struck {
+            let keys = self.down.keys().filter(|k| k.0 >> 4 == 9);
+            self.sounds.extend(keys);
+        }
+    }
     fn release(&mut self, key: Kind, port: &Arc<str>, off: [u8; 3], say: &mut impl FnMut([u8; 3])) {
         let channel = key.0 & 15;
         let pressure = (0xa0 | channel, key.1);
-        let held = self.has(key, port);
         self.lift(key, port);
         if self.down.contains_key(&key) {
             return self.give_back(pressure, port, say);
         }
         self.lift(pressure, port);
-        if held && self.sustains(channel) {
-            self.ring.insert((channel, port.clone()));
-        }
+        self.stop(key, port);
         say(off);
     }
     /// Follow a message, and say what a track with all keyboards gets of it.
@@ -153,11 +169,20 @@ impl<T: Copy> Hands<T> {
         let (key, pressure) = ((0x90 | channel, first), (0xa0 | channel, first));
         match status >> 4 {
             9 if second > 0 => {
+                // It ends the note of the last one that struck this key.
+                let last = self.down.get(&key).and_then(|all| all.last());
+                if let Some(last) = last.map(|d| d.port.clone()) {
+                    self.stop(key, &last);
+                }
                 self.put(key, port, at, bytes);
+                self.sounds.insert(key);
                 say(bytes);
-                match self.down[&key].len() {
-                    1 => self.lift(pressure, port),
-                    _ => self.give_back(pressure, port, &mut say),
+                let was = self.now(pressure);
+                self.lift(pressure, port);
+                let now = self.now(pressure);
+                // The new note has none yet.
+                if self.down[&key].len() > 1 && (was != now || now != rest(pressure)) {
+                    say(now);
                 }
             }
             8 | 9 => self.release(key, port, bytes, &mut say),
@@ -173,12 +198,9 @@ impl<T: Copy> Hands<T> {
             0xb if first == 121 => {
                 for status in [0xa0, 0xb0, 0xd0, 0xe0] {
                     for (_, kind, bytes) in self.own(status | channel, port) {
-                        if bytes == rest(kind) {
-                            continue;
-                        }
                         if self.down[&kind].len() > 1 {
                             self.give_back(kind, port, &mut say);
-                        } else {
+                        } else if bytes != rest(kind) {
                             self.put(kind, port, at, rest(kind));
                             say(rest(kind));
                         }
@@ -316,7 +338,9 @@ fn cut(
             hands.play(&p.port, at, p.bytes, |_| {});
         }
         let mut played = Vec::new();
-        if last != Some(i128::from(pass.from)) {
+        let follows = last == Some(i128::from(pass.from));
+        hands.begin(!follows);
+        if !follows {
             held += hands.len();
             if held > most {
                 return Err("Too many keys are held in too many passes".into());
