@@ -20,6 +20,7 @@ mod grouping;
 pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
+mod keys;
 pub mod midi;
 mod naming;
 pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
@@ -476,6 +477,9 @@ impl Session {
             fed: false,
             drained: 0,
             since: u64::MAX / 2,
+            keys: None,
+            tap: None,
+            aimed: false,
         })
     }
 
@@ -669,6 +673,12 @@ pub struct Player {
     drained: u64,
     /// Frames rendered since all plug-ins and delays were silent.
     since: u64,
+    /// Plays the key inputs of live strips ahead of the rest.
+    keys: Option<Box<keys::Keys>>,
+    /// Notes what the tracks in it play into keys.
+    tap: Option<Feed>,
+    /// The faders and controls were read for the next block.
+    aimed: bool,
 }
 impl Player {
     pub fn into_score(self) -> midi::Score {
@@ -705,7 +715,31 @@ impl Player {
             self.since = 0;
         }
         if let Some(graph) = &mut self.graph {
+            if self.tap.is_none() {
+                graph.aim();
+            }
             graph.reset();
+        }
+        if let Some(keys) = &mut self.keys {
+            keys.follow(self.graph.as_ref(), self.monitor.as_deref());
+            keys.seek(self.pos);
+        }
+    }
+    /// Read the faders and controls. A block keeps to what they are here, and a
+    /// player for keys to what its owner has read.
+    fn aim(&mut self) {
+        if self.tap.is_some() {
+            return;
+        }
+        if let Some(trims) = &mut self.monitor {
+            for (i, trim) in trims.iter_mut().enumerate() {
+                for (t, level) in trim.iter_mut().zip(self.mixer.read(i)) {
+                    t.retarget(level, (self.rate / 200).max(1));
+                }
+            }
+        }
+        if let Some(graph) = &mut self.graph {
+            graph.aim();
         }
     }
     fn locate(&self, frame: u64) -> u64 {
@@ -717,6 +751,7 @@ impl Player {
     /// Offline rendering of at most one tile, past the session end if needed.
     fn step(&mut self, out: &mut [Frame]) {
         out.fill([0.; 2]);
+        self.aim();
         self.render_span(out, 0, &[], 0);
     }
     pub fn sample_rate(&self) -> u32 {
@@ -732,6 +767,9 @@ impl Player {
     pub fn enable_monitoring(&mut self) {
         // The inputs come over from their own buses while the player starts.
         self.since = 0;
+        if let Some(keys) = &mut self.keys {
+            keys.enable_monitoring();
+        }
         self.monitor = Some(
             (0..self.curves.len())
                 .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
@@ -745,6 +783,9 @@ impl Player {
         {
             return Err("loop must be a nonempty range inside the session".into());
         }
+        if let Some(keys) = &mut self.keys {
+            keys.set_loop(range.clone());
+        }
         self.repeat = range;
         self.seek(self.pos);
         Ok(())
@@ -755,10 +796,16 @@ impl Player {
         if at != self.pos {
             self.seek(at);
         }
-        self.playing = true
+        self.turn(true);
+    }
+    fn turn(&mut self, playing: bool) {
+        self.playing = playing;
+        if let Some(keys) = &mut self.keys {
+            keys.turn(playing);
+        }
     }
     pub fn pause(&mut self) {
-        self.playing = false
+        self.turn(false);
     }
     pub fn stop(&mut self) {
         self.pause();
@@ -799,21 +846,20 @@ impl Player {
     /// Returns whether anything was rendered.
     fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) -> bool {
         out.fill([0.; 2]);
+        let aimed = std::mem::take(&mut self.aimed);
         if !self.playing && (live.is_empty() || !self.finished()) {
             return false;
         }
-        if let Some(trims) = &mut self.monitor {
-            for (i, trim) in trims.iter_mut().enumerate() {
-                for (t, level) in trim.iter_mut().zip(self.mixer.read(i)) {
-                    t.retarget(level, (self.rate / 200).max(1));
-                }
-            }
+        if !aimed {
+            self.aim();
         }
         let mut ramping = self
             .monitor
             .as_ref()
             .is_some_and(|trims| trims.iter().flatten().any(automation::Trim::active));
         let processed = self.processed();
+        // Nothing may be copied that has to be noted.
+        let plain = live.is_empty() && self.tap.is_none();
         let mut offset = 0;
         let boundary = self.repeat.as_ref().map_or(self.end, |r| r.end);
         while offset < out.len() && self.pos < boundary {
@@ -839,12 +885,7 @@ impl Player {
                 self.pos = range.start;
                 // A full stateless cycle with stable faders is periodic. Copy
                 // within this block instead of rescheduling very short loops.
-                if live.is_empty()
-                    && !processed
-                    && !ramping
-                    && from == range.start
-                    && offset < out.len()
-                {
+                if plain && !processed && !ramping && from == range.start && offset < out.len() {
                     let remaining = out.len() - offset;
                     let base = offset - count;
                     while offset < out.len() {
@@ -853,7 +894,7 @@ impl Player {
                         offset += n;
                     }
                     self.pos += (remaining % count) as u64;
-                } else if live.is_empty()
+                } else if plain
                     && !processed
                     && ramping
                     && from == range.start
@@ -896,10 +937,11 @@ impl Player {
     }
     /// Let latency and tails sound after the last source, then stop.
     fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
-        let total = if self.fed {
-            self.latency() as u64 + self.tail()
-        } else {
-            0
+        let total = match (&self.tap, self.fed) {
+            // Its owner tells when it is over.
+            (Some(_), _) => u64::MAX,
+            (_, true) => self.latency() as u64 + self.tail(),
+            _ => 0,
         };
         for tile in out[from..].chunks_mut(routing::TILE) {
             let count = match live.is_empty() {
@@ -1015,9 +1057,10 @@ impl Player {
                 tile_offset,
                 (&self.mixer, self.monitor.as_deref()),
                 &self.curves,
-                match live.is_empty() {
-                    true => routing::Link::None,
-                    false => {
+                match (&mut self.tap, live.is_empty()) {
+                    (Some(tap), _) => routing::Link::Tap(tap, from),
+                    (None, true) => routing::Link::None,
+                    (None, false) => {
                         let since = entry.since + from as u64;
                         routing::Link::Take(live, from, routing::Entry { since, ..entry })
                     }
