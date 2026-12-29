@@ -1006,20 +1006,15 @@ pub(super) fn why_tracks_stay(
         return None;
     };
     let c = super::container::Container::parse(raw).ok()?;
-    // Unknown groups have been refused already, without a reason to give.
-    if order::has_master(&c, doc).unwrap_or(false) {
-        let why = "Tracks cannot be moved or removed yet in a Pro Tools file with a VCA master";
+    let vca = |n: usize| mixer.strips[n].kind == super::mixer::Kind::Vca;
+    if (0..mixer.strips.len()).any(vca) && order::linked_groups(&c, doc).is_err() {
+        let why = "Tracks cannot be moved or removed in this Pro Tools file, because its VCA \
+                   master does not match its groups";
         return Some(why.into());
     }
-    let instrument = |h: &&Home| {
-        let strip = mixer.strips.get(h.strip);
-        strip.is_some_and(|s| s.kind == super::mixer::Kind::Instrument)
-    };
-    let old = homes.iter().filter(instrument).map(|h| h.origin);
-    let old = old.collect::<Vec<_>>();
-    let new = now.tracks.iter().filter_map(|t| t.origin);
-    let same = new.filter(|o| old.contains(o)).eq(old.iter().copied());
-    let why = "Instrument tracks cannot be moved or removed yet in a Pro Tools file that links \
-               them to MIDI inputs";
-    (!same && order::has_inputs(&c).unwrap_or(false)).then(|| why.into())
+    let gone = super::remove::missing(doc, homes, now).ok()?;
+    let named = super::remove::with_ports(&c).ok()?;
+    let why = "Tracks that a list of MIDI inputs or outputs names cannot be removed yet in a \
+               Pro Tools file";
+    gone.iter().any(|n| named.contains(n)).then(|| why.into())
 }
