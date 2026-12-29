@@ -10,13 +10,13 @@ fn bars_last_as_long_as_the_meter_and_the_tempo_say() {
     let score = Score::default();
     let bars = Bars::new(&doc, &score);
     let mut count = Count::default();
-    assert_eq!(count.frames(0, true, &bars), 0);
+    assert_eq!(count.beats(0, true, &bars), (0, 0));
     count.on = true;
     // Two bars of four beats, half a second each.
-    assert_eq!(count.frames(0, false, &bars), 192_000);
+    assert_eq!(count.beats(0, false, &bars), (8, 192_000));
     count.recording = true;
-    assert_eq!(count.frames(0, false, &bars), 0);
-    assert_eq!(count.frames(0, true, &bars), 192_000);
+    assert_eq!(count.beats(0, false, &bars), (0, 0));
+    assert_eq!(count.beats(0, true, &bars), (8, 192_000));
 }
 fn frame(ctx: &egui::Context, studio: &mut Studio, events: Vec<Event>, time: f64) {
     let input = RawInput {
@@ -27,9 +27,7 @@ fn frame(ctx: &egui::Context, studio: &mut Studio, events: Vec<Event>, time: f64
     };
     let _ = ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            let empty = blank();
-            let score = Score::default();
-            let shown = studio.count_shown(&Bars::new(&empty, &score));
+            let shown = studio.count_shown();
             let place = Rect::from_min_size(pos2(20., 20.), vec2(137., 11.));
             studio.count_field(ui, place, &shown);
         });
