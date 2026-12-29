@@ -335,7 +335,9 @@ struct File {
     channels: u16,
 }
 /// Where each take ended up, or why it did not.
-type Written = Vec<std::result::Result<PathBuf, String>>;
+type Written = Vec<std::result::Result<Kept, String>>;
+/// A recording, and the open file itself, since another one may get its name.
+type Kept = (PathBuf, Option<std::fs::File>);
 
 /// Move everything queued to disk until told to stop, then publish each file.
 fn write(
@@ -358,7 +360,7 @@ fn write(
         if shared.cancelled.load(Acquire) {
             let gone = file.temp.close();
             return gone
-                .map(|()| retained.clone())
+                .map(|()| (retained.clone(), None))
                 .map_err(|e| format!("could not delete {}: {e}", retained.display()));
         }
         if let Some(e) = fault {
@@ -369,20 +371,20 @@ fn write(
         }
         // The caller was already told where these are.
         if shared.stalled.load(Acquire) {
-            return Ok(retained);
+            return Ok((retained, None));
         }
         if frames == 0 {
             let _ = file.temp.close();
             return Err("capture stopped before receiving any audio".into());
         }
-        Ok(settle(file.temp, &file.path, shared.reserved()).unwrap_or(retained))
+        Ok(settle(file.temp, &file.path, shared.reserved()))
     };
     let written = files.into_iter().zip(faults).map(publish).collect();
     (frames, written)
 }
 
 /// Give the file its name, or a free one beside it.
-fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Option<PathBuf> {
+fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Kept {
     let folder = path.parent().and_then(|p| p.canonicalize().ok());
     let barred = |target: &Path| {
         let whole = folder.as_ref().zip(target.file_name());
@@ -399,7 +401,7 @@ fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -
             continue;
         }
         match temp.persist_noclobber(&target) {
-            Ok(_) => return Some(target),
+            Ok(file) => return (target, Some(file)),
             Err(e) => {
                 temp = e.file;
                 if !target.exists() {
@@ -408,8 +410,11 @@ fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -
             }
         }
     }
-    let _ = temp.keep();
-    None
+    let retained = temp.path().to_owned();
+    match temp.keep() {
+        Ok((file, path)) => (path, Some(file)),
+        Err(_) => (retained, None),
+    }
 }
 
 fn fill(
@@ -981,7 +986,7 @@ impl Multitrack {
         let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
         for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
-            let take = result.and_then(|raw| {
+            let take = result.and_then(|(raw, raw_file)| {
                 let mut take = TrackTake {
                     track: *track,
                     path: raw,
@@ -997,16 +1002,16 @@ impl Multitrack {
                 };
                 // Once measured, drift tells better when capture began.
                 let begun = fit.map_or(take.lead, |w| w.begun());
-                let mut times = vec![(take.path.clone(), begun)];
+                let mut times = vec![(raw_file, begun)];
                 let mut total = frames;
                 if let Some(warp) = warp {
                     // Two devices always drift a little. Once corrected, that
                     // is no news.
-                    if let Some((path, length)) = fixed {
+                    if let Some(((path, file), length)) = fixed {
                         take.original = Some(std::mem::replace(&mut take.path, path));
                         (take.lead, total) = (warp.lead, length);
                         take.warp = Some(warp);
-                        times.push((take.path.clone(), take.lead));
+                        times.push((file, take.lead));
                     } else if warp.plausible() {
                         let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
                         let note = format!("{slip:.1} ms of clock drift not corrected");
@@ -1034,11 +1039,12 @@ impl Multitrack {
                         "recording ended before playback was heard. Audio kept at {kept}"
                     ));
                 }
-                for (path, lead) in times.iter().filter(|_| timed) {
+                for (file, lead) in times.iter().filter(|_| timed) {
                     let Some(first) = first_frame(take.start, *lead, self.rate) else {
                         continue;
                     };
-                    if let Err(e) = brotools_engine::stamp(path, first) {
+                    let file = file.as_ref().ok_or_else(|| "no access".into());
+                    if let Err(e) = file.and_then(|f| brotools_engine::stamp(f, first)) {
                         add(&mut take.notices, &format!("capture time not written: {e}"));
                     }
                 }
@@ -1069,7 +1075,7 @@ fn correct(
     written: &Written,
     warp: retime::Warp,
     reserved: &Reserved,
-) -> Option<Vec<Option<(PathBuf, u64)>>> {
+) -> Option<Vec<Option<(Kept, u64)>>> {
     let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
         let folder = raw.parent().ok_or("no take directory")?;
         let temp = tempfile::Builder::new()
@@ -1079,7 +1085,8 @@ fn correct(
         let length = retime::retime(raw, temp.as_file(), warp)?;
         Ok((temp, length))
     };
-    let raws = written.iter().flatten().collect::<Vec<_>>();
+    let raws = written.iter().flatten().map(|(raw, _)| raw);
+    let raws = raws.collect::<Vec<_>>();
     let mut copies = Vec::with_capacity(raws.len());
     let workers = thread::available_parallelism().map_or(1, |n| n.get());
     for group in raws.chunks(workers) {
@@ -1095,13 +1102,12 @@ fn correct(
         let (temp, length) = copies.next()?;
         let stem = raw.file_stem().unwrap_or_default().to_string_lossy();
         let target = raw.with_file_name(format!("{stem} in time.wav"));
-        let retained = temp.path().to_owned();
-        Some((settle(temp, &target, reserved).unwrap_or(retained), length))
+        Some((settle(temp, &target, reserved), length))
     };
     Some(
         written
             .iter()
-            .map(|raw| raw.as_ref().ok().and_then(&mut name))
+            .map(|raw| raw.as_ref().ok().and_then(|(raw, _)| name(raw)))
             .collect(),
     )
 }
