@@ -468,7 +468,10 @@ impl Session {
             for (i, spot) in new.spots.iter().enumerate() {
                 if *spot < range.end - at {
                     let same = first.checked_add(new.events[i].0.tick);
-                    placed.push((near_tick(&score, at + spot, &ticks, same)?, i));
+                    // Never ahead of the one before it, as they can play at once.
+                    let last = placed.last().map_or(0, |p: &(u64, usize)| p.0);
+                    let tick = near_tick(&score, at + spot, &ticks, same)?;
+                    placed.push((tick.max(last), i));
                 }
             }
         }
