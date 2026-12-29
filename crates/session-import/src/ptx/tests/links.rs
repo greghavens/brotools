@@ -333,3 +333,20 @@ fn audio_without_channels_is_not_taken_for_midi() {
     assert_eq!(first(&a, &b), Some(2 | STRAY));
     assert_eq!(first(&a, &decode(&["A"], &["B"])), Some(2));
 }
+
+#[test]
+fn sides_of_a_lost_track_pair_with_no_other() {
+    let ids = |wide| [("Wide", wide), ("Mono", 1), ("Hall", 3), ("Keys", 4)];
+    let here = with(&ids(2));
+    let song = Song::new(&here);
+    let pair = |s: &Session| {
+        let of = |t: &Track| Some((t.name.contains("Wide"), t.take?.group));
+        let all = s.tracks.iter().filter_map(of);
+        all.filter(|t| t.0).map(|t| t.1).collect::<Vec<_>>()
+    };
+    let there = with(&[("Mono", 1), ("Wide", 2), ("Hall", 3), ("Keys", 4)]);
+    assert_eq!(pair(&sides(&song, &there)), [2, 2]);
+    assert_eq!(pair(&carried(&song, &there, &here)), [1, 1]);
+    let lost = pair(&carried(&song, &there, &with(&ids(9))));
+    assert_eq!(lost, [2 | 1 << 31; 2]);
+}
