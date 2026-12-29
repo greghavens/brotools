@@ -65,6 +65,7 @@ impl Studio {
         let mut next = self.doc.clone().unwrap_or(Session {
             grouping: Default::default(),
             timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
