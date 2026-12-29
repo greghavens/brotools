@@ -1575,6 +1575,13 @@
     "sha256": "b007d2b18f8ed305c0d8dcdab8df3b929b79124da26852a21d940778eead21dc"
   },
   {
+    "file": "toolbar/clip-gain.svg",
+    "purpose": "Vector toolbar icon for clip-gain",
+    "width": 12,
+    "height": 12,
+    "sha256": "546e4d77772f94e11c84dc53f27912e675179f48d3fd0a0b9814dc9d496130e8"
+  },
+  {
     "file": "toolbar/clock-small.svg",
     "purpose": "Vector toolbar icon for clock-small",
     "width": 13,
@@ -2231,6 +2238,13 @@
     "width": 124,
     "height": 80,
     "sha256": "4b3429a90aec8bfd0faf21d9ae3f24816f7728b97acf184e4e31486da04e1bfc"
+  },
+  {
+    "file": "toolbar/clip-gain.png",
+    "purpose": "Raster toolbar icon for clip-gain",
+    "width": 48,
+    "height": 48,
+    "sha256": "fe22496ccb05ea313a6588844061bdcc1325009cc214955b1051f408805315ee"
   },
   {
     "file": "toolbar/clock-small.png",
