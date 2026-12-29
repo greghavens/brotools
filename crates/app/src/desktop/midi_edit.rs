@@ -167,22 +167,26 @@ impl Studio {
         let mut left = Vec::new();
         for did in did {
             match did {
-                Did::Edit(edits) => match self.edit_midi(|doc| write(doc, edits)) {
-                    Ok(written) => {
-                        hand.time(None);
-                        if let (Some(doc), false) = (&self.doc, written.is_empty()) {
-                            hand.choose(doc, written);
+                Did::Edit(edits) | Did::Draw(edits) => {
+                    match self.edit_midi(|doc| write(doc, edits)) {
+                        Ok(written) => {
+                            hand.time(None);
+                            if let (Some(doc), false) = (&self.doc, written.is_empty()) {
+                                hand.choose(doc, written);
+                            }
                         }
+                        Err(e) => self.status = format!("Error · {e}"),
                     }
-                    Err(e) => self.status = format!("Error · {e}"),
-                },
+                }
                 Did::Seek(tick) => {
                     let Some(doc) = &self.doc else { continue };
                     let frame = Bars::new(doc, &self.score).frame(tick);
                     self.action(Action::Seek(frame));
                     self.editors.mark = Some((tick, self.cursor));
                 }
-                Did::Sound(track, key, velocity) => self.sound_note(track, key, velocity),
+                Did::Sound(track, key, velocity) | Did::Preview(track, key, velocity) => {
+                    self.sound_note(track, key, velocity)
+                }
                 Did::Endless => {
                     self.status =
                         "Error · This note has no end, so it can only be looked at.".into();

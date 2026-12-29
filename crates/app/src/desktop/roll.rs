@@ -3,7 +3,7 @@
 use super::*;
 use brotools_engine::{
     NoteChange,
-    midi::{Event, Note, NoteEdit, Score},
+    midi::{Event, MidiTrack, Note, NoteEdit, Score},
 };
 use egui::Pos2;
 use rulers::Bars;
@@ -700,8 +700,12 @@ struct Drag {
 #[derive(Debug)]
 pub(super) enum Did {
     Edit(Edits),
+    /// Notes of the pencil. Nothing of the stroke is chosen until they are there.
+    Draw(Edits),
     Seek(u64),
     Sound(usize, u8, u8),
+    /// Hear what the pencil is about to draw. Nothing is chosen yet.
+    Preview(usize, u8, u8),
     /// Zoom in, or out, around this moment.
     Magnify(u64, bool),
     /// Fill the pane with this part.
@@ -779,6 +783,45 @@ impl Hand {
         }
         self.chosen = chosen;
     }
+    /// The same without a drag in progress.
+    pub fn at_rest(&self) -> Self {
+        Self {
+            drag: None,
+            rang: None,
+            ..self.clone()
+        }
+    }
+    /// Choose what was chosen in an earlier state of the session, which has
+    /// come back. A note is known by its event, so on a track that has other
+    /// events by now it would be another note.
+    pub fn again(&mut self, was: &Self, doc: &Session, shown: impl Fn(usize) -> bool) {
+        let turn = self.turn + 1;
+        *self = Self {
+            turn,
+            span: was.span.clone(),
+            scope: was.scope.clone(),
+            ..Self::default()
+        };
+        let same = |t: &usize| {
+            let now = doc.tracks.get(*t).and_then(|t| t.midi.as_ref());
+            let same = |(n, o): (&MidiTrack, _)| Arc::ptr_eq(&n.events, o) || n.events == *o;
+            shown(*t) && now.zip(was.seen.get(t)).is_some_and(same)
+        };
+        let tracks: BTreeSet<usize> = was.seen.keys().copied().filter(same).collect();
+        let there = |(t, _): &&Id| tracks.contains(t);
+        self.hold(doc, was.chosen.iter().filter(there).copied().collect());
+    }
+    /// Let go of chosen time on tracks that are not in view. `all` are those
+    /// that it can cover.
+    pub fn leave_hidden(&mut self, all: &[usize], seen: impl Fn(usize) -> bool) {
+        let covered = self.covered(all);
+        let left: BTreeSet<usize> = covered.iter().copied().filter(|t| seen(*t)).collect();
+        if left.is_empty() {
+            (self.span, self.scope) = (None, None);
+        } else if left.len() < covered.len() && self.span.is_some() {
+            self.scope = Some(left);
+        }
+    }
     /// Choose time by hand, which means every track in view.
     pub fn time(&mut self, range: Option<Range<u64>>) {
         self.turn += 1;
@@ -816,6 +859,10 @@ impl Hand {
     }
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
+    }
+    /// Whether a stroke of the pencil is under way.
+    pub fn drawing(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.aim == Aim::Draw)
     }
     /// Escape gives up a drag. Returns whether there was one.
     pub fn cancel(&mut self) -> bool {
@@ -867,7 +914,7 @@ impl Hand {
                     let key = pane.rows.key(at.y);
                     self.rang = Some(key);
                     let first = pane.pencil.iter().take(1);
-                    did.extend(first.map(|t| Did::Sound(*t, key, pane.velocity)));
+                    did.extend(first.map(|t| Did::Preview(*t, key, pane.velocity)));
                 }
                 _ => {}
             }
@@ -964,7 +1011,7 @@ impl Hand {
                     let drawn = pane.drawn(track, (at, at), m.command, false, 1);
                     edits.extend(drawn.into_iter().map(|n| (track, (None, Some(n)))));
                 }
-                did.push(Did::Edit(edits));
+                did.push(Did::Draw(edits));
             }
             (Aim::Marquee | Aim::Span | Aim::Notes, _) => {
                 self.let_go();
@@ -1041,7 +1088,11 @@ impl Hand {
                     && self.rang != Some(note.key)
                 {
                     self.rang = Some(note.key);
-                    did.push(Did::Sound(*track, note.key, note.velocity));
+                    let (track, key, velocity) = (*track, note.key, note.velocity);
+                    did.push(match drag.aim {
+                        Aim::Draw => Did::Preview(track, key, velocity),
+                        _ => Did::Sound(track, key, velocity),
+                    });
                 }
                 for (_, (_, new)) in &edits {
                     let Some(r) = new.as_ref().and_then(|n| pane.ghost(n)) else {
@@ -1063,7 +1114,10 @@ impl Hand {
                     p.galley(at, galley, C::WHITE);
                 }
                 if stopped && !edits.is_empty() {
-                    did.push(Did::Edit(edits));
+                    did.push(match drag.aim {
+                        Aim::Draw => Did::Draw(edits),
+                        _ => Did::Edit(edits),
+                    });
                 }
             }
         }

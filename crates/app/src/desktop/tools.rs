@@ -243,6 +243,16 @@ impl Span {
     pub fn tracks(&self) -> std::ops::RangeInclusive<usize> {
         self.anchor.0.min(self.head.0)..=self.anchor.0.max(self.head.0)
     }
+    /// The part from the first to the last of its tracks that are in view.
+    pub fn within(&self, seen: impl Fn(usize) -> bool) -> Option<Self> {
+        let first = self.tracks().find(|t| seen(*t))?;
+        let last = self.tracks().rev().find(|t| seen(*t))?;
+        let whole = (first..=last) == self.tracks();
+        Some(match whole {
+            true => self.clone(),
+            false => Self::over(first..=last, &self.range()),
+        })
+    }
 }
 /// Whether the mouse holds something, or let go of it just now. Escape gives
 /// that up then, and leaves alone what is chosen. Some controls can be dragged

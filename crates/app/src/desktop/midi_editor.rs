@@ -42,6 +42,9 @@ pub(super) struct Editors {
     /// The window that notes were chosen in last, and how often anything had
     /// been chosen in the Edit window then.
     recent: Option<(u64, Elsewhere)>,
+    /// The hand of the Edit window or a whole MIDI Editor is taken out, to work
+    /// with it and the session at once.
+    pub away: bool,
     /// Where the notes are that an operation changed.
     pub changed: std::cell::RefCell<Option<BTreeSet<roll::Id>>>,
 }
@@ -126,9 +129,9 @@ enum Scrolling {
 }
 
 pub(super) struct Editor {
-    id: u64,
+    pub id: u64,
     /// Follows the Edit window. Only one window does.
-    target: bool,
+    pub target: bool,
     pub shown: BTreeSet<usize>,
     pub pencil: BTreeSet<usize>,
     pub hand: Hand,
@@ -266,6 +269,23 @@ impl Studio {
     fn elsewhere(&self) -> Elsewhere {
         (self.editors.picks, self.editors.edit.turn)
     }
+    /// Notes that came back in the windows are no new choice there. Those of
+    /// this window were the last one.
+    pub(super) fn recall_window(&mut self, recent: Option<(u64, bool)>) {
+        for ed in &mut self.editors.open {
+            ed.turned = ed.hand.turn;
+        }
+        self.editors.recent = recent.map(|(id, _)| (id, self.elsewhere()));
+        if recent.is_some_and(|(_, last)| !last) {
+            self.picked();
+        }
+    }
+    /// The window that notes were chosen in last, and whether that was after
+    /// anything else.
+    pub(super) fn recent_window(&self) -> Option<(u64, bool)> {
+        let (id, then) = self.editors.recent.as_ref()?;
+        Some((*id, *then == self.elsewhere()))
+    }
     /// The user chose tracks, clips or time in the Edit window, the same ones
     /// again included.
     pub(super) fn picked(&mut self) {
@@ -358,20 +378,28 @@ impl Studio {
         let mut space = false;
         if free {
             let mut hand = std::mem::take(&mut self.editors.edit);
+            self.editors.away = true;
             self.spot_note(ctx, None, &mut hand);
             self.editors.edit = hand;
+            self.editors.away = false;
         }
+        // The keys of the Edit window work beside the mixer too.
+        self.note_choice();
         let mut n = 0;
         while n < self.editors.open.len() {
             let mut ed = self.editors.open.remove(n);
             let id = ed.id;
+            self.editors.away = true;
             let stays = self.midi_window(ctx, &mut ed, free, &mut space);
+            self.editors.away = false;
             self.note_turn(&mut ed);
             // Opening another session closes every window at once.
             if stays && self.doc.is_some() {
                 self.editors.open.insert(n, ed);
                 n += 1;
             }
+            // Its edits are steps of their own, whatever the main window shows.
+            self.note_choice();
             if self
                 .editors
                 .spot

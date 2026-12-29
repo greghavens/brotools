@@ -103,14 +103,21 @@ impl Strip<'_> {
             }
             return false;
         }
-        did.extend(hand.touch(ui, touch, &pane, self.mode == tools::Mode::Spot));
-        if touch.clicked() || touch.drag_started() {
+        let drew = hand.drawing();
+        let new = hand.touch(ui, touch, &pane, self.mode == tools::Mode::Spot);
+        // A stroke of the pencil chooses its track once it is written.
+        let stroke = drew || hand.drawing() || new.iter().any(of_a_stroke);
+        did.extend(new);
+        if !stroke && (touch.clicked() || touch.drag_started()) {
             // The track is chosen, whatever became of its notes.
             hand.turn += 1;
             *lane = Some(self.track);
         }
         true
     }
+}
+fn of_a_stroke(did: &Did) -> bool {
+    matches!(did, Did::Preview(..) | Did::Crowd | Did::Draw(_))
 }
 /// Rows for every note in use with some room around, as large as the track
 /// allows.
@@ -215,11 +222,27 @@ impl Studio {
             return;
         }
         // Notes were taken hold of, so nothing else is.
-        self.selection = None;
-        self.span = None;
+        if !did.iter().all(of_a_stroke) {
+            self.selection = None;
+            self.span = None;
+        }
+        let drawn = did.iter().find_map(|d| match d {
+            Did::Draw(edits) => edits.first().map(|e| e.0),
+            _ => None,
+        });
         let mut hand = std::mem::take(&mut self.editors.edit);
+        let turn = hand.turn;
+        self.editors.away = true;
         self.obey(&mut hand, None, did);
+        // The hand chooses the notes of a stroke once they are written. One that
+        // was refused leaves everything as it was.
+        if drawn.is_some() && hand.turn != turn {
+            self.selection = None;
+            self.span = None;
+            self.paste_target = drawn;
+        }
         self.editors.edit = hand;
+        self.editors.away = false;
     }
     /// Keys that mean chosen notes and not clips. Returns whether one did.
     pub(super) fn edit_window_notes(&mut self, ctx: &egui::Context) -> bool {
@@ -262,8 +285,10 @@ impl Studio {
             keys: &keys,
         };
         let mut hand = std::mem::take(&mut self.editors.edit);
+        self.editors.away = true;
         let done = self.note_command(&mut hand, &reach, act);
         self.editors.edit = hand;
+        self.editors.away = false;
         if done && matches!(act, Do::Copy | Do::Cut) {
             ctx.copy_text("Bro Tools notes".into());
         }
@@ -305,8 +330,10 @@ impl Studio {
             keys: &keys,
         };
         let mut hand = std::mem::take(&mut self.editors.edit);
+        self.editors.away = true;
         let done = self.try_note_command(&mut hand, &reach, Do::Paste);
         self.editors.edit = hand;
+        self.editors.away = false;
         done
     }
     /// Every track that can hold notes.
