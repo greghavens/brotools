@@ -64,6 +64,7 @@ fn emptied(doc: &Session) -> Session {
     doc.minimum_frames = None;
     for track in &mut doc.tracks {
         track.clips.clear();
+        track.frozen = None;
         if let Some(midi) = &mut track.midi {
             let kept = midi.events.iter().filter(|e| e.status == 0xff).cloned();
             midi.events = Arc::new(kept.collect());

@@ -55,7 +55,8 @@ pub(super) fn records(track: &Track) -> bool {
 /// side of its pair.
 pub(super) fn able(doc: &Session, i: usize) -> bool {
     let mut sides = doc.linked([i]).into_iter();
-    doc.tracks.get(i).is_some_and(records) && sides.all(|n| doc.is_active(n))
+    let free = |n| doc.is_active(n) && doc.tracks[n].frozen.is_none();
+    doc.tracks.get(i).is_some_and(records) && sides.all(free)
 }
 /// None where the track itself does not tell.
 fn stereo(track: &Track) -> Option<bool> {

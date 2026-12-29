@@ -574,3 +574,24 @@ fn a_pair_with_an_inactive_side_is_not_armed() -> Result<()> {
     assert_eq!(w.armed(), [2]);
     Ok(())
 }
+#[test]
+fn a_frozen_track_records_nothing() -> Result<()> {
+    let mut w = Window::new(mix::View::Edit)?;
+    let record = "Record Enable";
+    w.press(record, 0, Modifiers::ALT);
+    assert_eq!(w.armed(), [0, 1, 2]);
+    let mut next = w.studio.doc.clone().unwrap();
+    next.tracks[1].frozen = Some(Box::new(brotools_engine::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![],
+    }));
+    let places = (0..4).map(Some).collect::<Vec<_>>();
+    w.studio.arm.follow(&places, &next);
+    assert_eq!(w.armed(), [0, 2]);
+    w.studio.doc = Some(next);
+    w.press(record, 1, Modifiers::NONE);
+    w.press("Input Monitor", 1, Modifiers::NONE);
+    assert!(!w.studio.arm.has(1) && !w.studio.arm.lamp(1, None).input);
+    Ok(())
+}

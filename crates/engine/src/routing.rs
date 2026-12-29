@@ -20,6 +20,13 @@ pub struct Routing {
     /// None is the stereo master. Other names address unique auxiliary tracks.
     pub output: Option<String>,
     pub sends: Vec<Send>,
+    /// Plays audio of its own and takes no input. Only set for playback.
+    #[serde(skip)]
+    pub(super) frozen: bool,
+    /// How late the live sound would be where the frozen audio ends. What
+    /// comes after it moves with the clock, so it must not hear it sooner.
+    #[serde(skip)]
+    pub(super) printed: usize,
 }
 impl Routing {
     pub fn direct(&self) -> bool {
@@ -60,6 +67,7 @@ impl Track {
             inserts: vec![],
             props: Default::default(),
             clips: vec![],
+            frozen: None,
             routing: Routing {
                 auxiliary: true,
                 ..Default::default()
@@ -246,6 +254,49 @@ pub fn fits(end: u64, latency: usize, rate: u32) -> Result<()> {
     Ok(())
 }
 
+/// How late the sound reaches each of these tracks, ahead of its inserts.
+pub fn arrivals(tracks: &[Track], rate: u32) -> Result<Vec<usize>> {
+    let mut keys = 0;
+    let plan = |(t, asleep): (&Track, bool)| match asleep {
+        true => Ok(Plan::default()),
+        false => Plan::new(&t.inserts, &t.name, rate, &mut keys),
+    };
+    let plans = tracks.iter().zip(crate::takes::asleep(tracks)).map(plan);
+    let plans = plans.collect::<Result<Vec<_>>>()?;
+    let mut edges = Vec::new();
+    for (i, t) in tracks.iter().enumerate() {
+        let buses = t.routing.sends.iter().map(|s| &s.bus);
+        for bus in t.routing.output.iter().chain(buses) {
+            let found = tracks
+                .iter()
+                .position(|t| t.routing.auxiliary && t.name == *bus);
+            edges.extend(found.map(|to| (i, to)));
+        }
+        for (key, ..) in &plans[i].keys {
+            let found = tracks.iter().position(|t| t.name == *key);
+            edges.extend(found.map(|from| (from, i)));
+        }
+    }
+    let mut arrive = vec![0usize; tracks.len()];
+    for _ in 0..=tracks.len() {
+        let mut settled = true;
+        for &(from, to) in &edges {
+            let late = arrive[from] + plans[from].latency;
+            if arrive[to] < late {
+                (arrive[to], settled) = (late, false);
+            }
+        }
+        if settled {
+            return Ok(arrive);
+        }
+    }
+    Err("feedback cycle in auxiliary outputs, sends or key inputs".into())
+}
+/// How late these inserts are.
+pub fn latency(inserts: &[plugins::Insert], name: &str, rate: u32) -> Result<usize> {
+    Ok(Plan::new(inserts, name, rate, &mut 0)?.latency)
+}
+
 impl Graph {
     pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
         let made = Self::assemble(tracks, capture, rate, None)?;
@@ -301,7 +352,7 @@ impl Graph {
             .enumerate()
             .filter(|(_, t)| t.routing.auxiliary)
         {
-            if !t.clips.is_empty() || t.midi.is_some() {
+            if !t.routing.frozen && (!t.clips.is_empty() || t.midi.is_some()) {
                 return Err(format!("auxiliary {} cannot contain source regions", t.name).into());
             }
             if t.name.trim().is_empty()
@@ -343,7 +394,7 @@ impl Graph {
                 incoming[edge.target] += 1;
             }
             nodes.push(Node {
-                auxiliary: t.routing.auxiliary,
+                auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
                 arrive: 0,
                 entry: Pad::new(0),
@@ -387,8 +438,17 @@ impl Graph {
         if order.len() != tracks.len() {
             return Err("feedback cycle in auxiliary outputs, sends or key inputs".into());
         }
+        // What goes to a frozen auxiliary is in its audio already.
+        for node in &mut nodes {
+            node.edges
+                .retain(|e| e.key.is_some() || !tracks[e.target].routing.frozen);
+        }
         // Delay the early arrivals so parallel paths stay in phase.
         let mut arrive = vec![0usize; tracks.len()];
+        if processed {
+            let printed = arrive.iter_mut().zip(tracks);
+            printed.for_each(|(a, t)| *a = t.routing.printed);
+        }
         let mut late = vec![0usize; tracks.len()];
         for &i in &order {
             late[i] = arrive[i] + plans[i].latency;

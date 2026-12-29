@@ -76,6 +76,9 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
     let Ok(n) = u8::try_from(slot) else { return };
     if old.bypass != next.bypass {
         for i in doc.followers(track, Attribute::Bypass(n)) {
+            if doc.tracks[i].holds_insert(slot) {
+                continue;
+            }
             if let Some(insert) = doc.tracks[i].inserts.get_mut(slot) {
                 insert.bypass = next.bypass;
             }
@@ -88,6 +91,9 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
         return;
     }
     for i in doc.followers(track, Attribute::Plugin(n)) {
+        if doc.tracks[i].holds_insert(slot) {
+            continue;
+        }
         let insert = doc.tracks[i].inserts.get_mut(slot);
         let Some(insert) = insert.filter(|i| i.plugin == next.plugin) else {
             continue;

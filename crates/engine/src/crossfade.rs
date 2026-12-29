@@ -65,6 +65,7 @@ impl Track {
     /// Apply one overlap at a cursor, or all unambiguous overlaps in the
     /// track. Stage both sides of every transition before committing any.
     pub fn crossfade(&mut self, cursor: Option<u64>, shape: FadeShape) -> Result<usize> {
+        self.thawed()?;
         let mut spans = Vec::with_capacity(self.clips.len());
         let mut starts = BTreeSet::new();
         let mut ends = BTreeSet::new();

@@ -7,11 +7,15 @@ mod automation;
 pub use automation::{GainPoint, PanPoint};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
+mod commit;
+pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
 mod folders;
+mod freeze;
+pub use freeze::Frozen;
 mod grouping;
 pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
@@ -23,6 +27,8 @@ mod pan;
 pub mod plugins;
 mod ranges;
 pub use pan::Pan;
+mod render;
+pub use render::{Cancelled, Depth, NewFile, Watch, discard};
 mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
@@ -133,6 +139,9 @@ pub struct Track {
     pub clips: Vec<Clip>,
     #[serde(default, skip_serializing_if = "TrackProps::is_plain")]
     pub props: Box<TrackProps>,
+    /// Audio that plays in place of the clips, the notes and some inserts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Box<Frozen>>,
 }
 /// Channels of an audio interface, counted from zero.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
@@ -242,6 +251,7 @@ impl Session {
                 balance: 0.,
                 pan: None,
                 mute: false,
+                frozen: None,
                 clips: vec![Clip {
                     muted: false,
                     sha256: None,
@@ -309,8 +319,9 @@ impl Session {
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
         let mut player = self.plan(path, pool, true)?;
         if player.graph.is_none() {
-            (player.graph, _) =
-                routing::Graph::compile(&self.heard()?.tracks, true, self.sample_rate)?;
+            let heard = self.heard()?;
+            let tracks = &heard.played()?.tracks;
+            (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate)?;
         }
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
@@ -332,7 +343,7 @@ impl Session {
         // Inactive clips are still drawn, as far as their files can be found.
         for (i, track) in self.tracks.iter().enumerate() {
             if !self.is_active(i) {
-                for (media, _) in track.clips.iter().flat_map(Clip::files) {
+                for (media, _) in track.recordings().flat_map(Clip::files) {
                     if let Ok(full) = parent(path).join(media).canonicalize() {
                         let _ = pool.resolve(full, self.sample_rate, files[media].as_deref(), true);
                     }
@@ -351,6 +362,12 @@ impl Session {
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
         self.check_strips()?;
+        if let std::borrow::Cow::Owned(doc) = self.played()? {
+            let mut player = doc.plan_heard(path, pool, audition, identities, end)?;
+            // Frozen notes are still there to be seen.
+            player.score = midi::Score::compile(self)?;
+            return Ok(player);
+        }
         let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
@@ -532,6 +549,7 @@ impl Session {
         self.check_tracks()?;
         let heard = self.heard()?;
         heard.check_strips()?;
+        let heard = heard.played()?;
         let end = self.end()?;
         routing::Graph::check(&heard.tracks, self.sample_rate, end)?;
         let score = midi::Score::compile(&heard)?;

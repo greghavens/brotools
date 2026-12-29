@@ -628,7 +628,12 @@ impl Studio {
         }
         if let Some(&i) = tracks.iter().find(|&&i| !arm::able(doc, i)) {
             let name = &doc.tracks[i].name;
-            return Err(format!("{name} is inactive and cannot be recorded").into());
+            let mut sides = doc.linked([i]).into_iter();
+            let why = match sides.any(|n| doc.tracks[n].frozen.is_some()) {
+                true => "frozen",
+                false => "inactive",
+            };
+            return Err(format!("{name} is {why} and cannot be recorded").into());
         }
         let folder = self
             .path

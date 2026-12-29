@@ -1,0 +1,197 @@
+//! Frozen tracks. The rendered audio plays in place of the source and the
+//! inserts it holds. The source stays in the session, untouched, so that
+//! unfreezing brings back exactly what was there.
+use super::*;
+use render::{Job, Watch};
+use std::{borrow::Cow, collections::BTreeSet, time::SystemTime};
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Frozen {
+    /// Tells one freeze from every other.
+    pub made: u64,
+    /// How many inserts, from the top, the audio already went through.
+    pub inserts: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<Clip>,
+}
+
+impl Track {
+    /// The clips on the timeline and those of the frozen audio.
+    pub(super) fn recordings(&self) -> impl Iterator<Item = &Clip> {
+        self.clips.iter().chain(self.heard_frozen())
+    }
+    fn heard_frozen(&self) -> &[Clip] {
+        self.frozen.as_ref().map_or(&[], |f| &f.clips)
+    }
+    /// What plays: the frozen audio, or else the clips.
+    pub fn sounding(&self) -> &[Clip] {
+        match &self.frozen {
+            Some(frozen) => &frozen.clips,
+            None => &self.clips,
+        }
+    }
+    /// The insert at this place is part of the frozen audio.
+    pub fn holds_insert(&self, slot: usize) -> bool {
+        self.frozen.as_ref().is_some_and(|f| slot < f.inserts)
+    }
+    /// How many inserts a render up to this one goes through. An instrument
+    /// has to be among them, as nothing after it gets the notes.
+    pub(super) fn reach(&self, up_to: Option<usize>) -> Result<usize> {
+        let count = match up_to {
+            Some(slot) if slot < self.inserts.len() => slot + 1,
+            Some(_) => return Err(format!("choose an insert on {}", self.name).into()),
+            None => self.inserts.len(),
+        };
+        if self.inserts[count..].iter().any(plugins::Insert::plays) {
+            return Err(format!("choose the instrument on {} or a later insert", self.name).into());
+        }
+        Ok(count)
+    }
+    /// Refuse to touch the clips of a frozen track.
+    pub(super) fn thawed(&self) -> Result<()> {
+        match self.frozen {
+            Some(_) => Err(format!("{} is frozen. Unfreeze it to edit it.", self.name).into()),
+            None => Ok(()),
+        }
+    }
+    /// A copy is frozen for itself.
+    pub(super) fn restamp(&mut self, stamp: &mut u64) -> Result<()> {
+        if let Some(frozen) = &mut self.frozen {
+            frozen.made = *stamp;
+            *stamp = stamp.checked_add(1).ok_or("freeze limit")?;
+        }
+        Ok(())
+    }
+    fn same_source(&self, other: &Self, inserts: usize) -> bool {
+        let notes = |t: &Self| t.midi.as_ref().map(|m| (m.events.clone(), m.ppq, m.patch));
+        self.clips == other.clips
+            && notes(self) == notes(other)
+            && self.inserts.get(..inserts) == other.inserts.get(..inserts)
+    }
+}
+
+impl Session {
+    /// The session with every frozen track as it plays, on the same tracks and
+    /// insert slots. The same session if nothing is frozen.
+    pub(super) fn played(&self) -> Result<Cow<'_, Self>> {
+        if self.tracks.iter().all(|t| t.frozen.is_none()) {
+            return Ok(Cow::Borrowed(self));
+        }
+        let arrive = routing::arrivals(&self.tracks, self.sample_rate)?;
+        // A lane nobody hears holds nothing up.
+        let asleep = takes::asleep(&self.tracks);
+        let mut doc = self.clone();
+        doc.minimum_frames = Some(self.end()?);
+        for ((track, arrive), asleep) in doc.tracks.iter_mut().zip(arrive).zip(asleep) {
+            let Some(frozen) = track.frozen.take() else {
+                continue;
+            };
+            let slots = track.inserts.get_mut(..frozen.inserts);
+            let slots = slots.ok_or_else(|| format!("invalid frozen audio on {}", track.name))?;
+            let late = match asleep {
+                true => 0,
+                false => routing::latency(slots, &track.name, self.sample_rate)?,
+            };
+            // An unavailable plug-in keeps its slot and passes the audio on.
+            slots.fill(plugins::Insert::standing_in(Default::default()));
+            track.clips = frozen.clips;
+            (track.routing.frozen, track.routing.printed) = (true, arrive + late);
+            if let Some(midi) = &mut track.midi {
+                // The tempo stays, the notes are in the audio.
+                midi.hush();
+            }
+        }
+        Ok(Cow::Owned(doc))
+    }
+    /// Refuse an edit that reaches the source of a frozen track, or the tempo
+    /// that was in force when it was rendered.
+    pub fn check_frozen(&self, next: &Self) -> Result<()> {
+        let mut kept = false;
+        for track in &next.tracks {
+            let Some(frozen) = &track.frozen else {
+                continue;
+            };
+            let held = |t: &&Track| t.frozen.as_ref().is_some_and(|f| f.made == frozen.made);
+            let mut before = self.tracks.iter().filter(held).peekable();
+            if before.peek().is_none() {
+                continue;
+            }
+            kept = true;
+            if !before.any(|t| t.frozen == track.frozen && t.same_source(track, frozen.inserts)) {
+                return Err(format!("{} is frozen. Unfreeze it to edit it.", track.name).into());
+            }
+        }
+        if kept && midi::Score::compile(self)?.tempos() != midi::Score::compile(next)?.tempos() {
+            return Err("the tempo cannot change while tracks are frozen".into());
+        }
+        Ok(())
+    }
+    /// A number no frozen track has.
+    pub(super) fn free_stamp(&self) -> Result<u64> {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        let now = u64::try_from(now.as_nanos())?;
+        let used = self.tracks.iter().filter_map(|t| t.frozen.as_ref());
+        let used = used.map(|f| f.made).max().unwrap_or_default();
+        Ok(now.max(used.checked_add(1).ok_or("freeze limit")?))
+    }
+    /// Render these tracks, each through its inserts or up to the one named,
+    /// and play the audio in their place. Names in `reserved` belong to files
+    /// that undo may still need. Returns the new files.
+    pub fn freeze_tracks(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        tracks: &[(usize, Option<usize>)],
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Vec<NewFile>> {
+        let stamp = self.free_stamp()?;
+        stamp
+            .checked_add(tracks.len() as u64)
+            .ok_or("freeze limit")?;
+        let mut jobs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &(i, up_to) in tracks {
+            let track = self.source(i)?;
+            if !self.is_shown(i) {
+                return Err(format!("{} is hidden. Show it to freeze it.", track.name).into());
+            }
+            if track.frozen.is_some() || !seen.insert(i) {
+                return Err(format!("{} is already frozen", track.name).into());
+            }
+            let inserts = track.reach(up_to)?;
+            jobs.push(Job {
+                // Its input is only known by listening.
+                detect: track.routing.auxiliary,
+                ..Job::new(i, inserts)
+            });
+        }
+        if jobs.is_empty() {
+            return Err("select a track first".into());
+        }
+        let root = parent(project).canonicalize()?.join(FOLDER);
+        let made = self.render(project, pool, &jobs, &root, "freeze", (reserved, watch))?;
+        let mut doc = self.clone();
+        for (n, (job, clips)) in jobs.iter().zip(made.clips).enumerate() {
+            doc.tracks[job.track].frozen = Some(Box::new(Frozen {
+                made: stamp + n as u64,
+                inserts: job.inserts,
+                clips,
+            }));
+        }
+        if let Err(e) = doc.check_less(self) {
+            return Err(render::discard(&made.files, e));
+        }
+        *self = doc;
+        Ok(made.files)
+    }
+    /// Bring back the source and the inserts. Returns whether any was frozen.
+    pub fn unfreeze_tracks(&mut self, tracks: &BTreeSet<usize>) -> bool {
+        let chosen = self.tracks.iter_mut().enumerate();
+        let chosen = chosen.filter(|(i, _)| tracks.contains(i));
+        chosen.fold(false, |any, (_, t)| t.frozen.take().is_some() | any)
+    }
+}
+/// Frozen audio is kept apart from recordings, beside the session.
+const FOLDER: &str = "Rendered Files";

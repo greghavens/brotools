@@ -197,6 +197,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         }
         let mut track = Track {
             props: Default::default(),
+            frozen: None,
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),

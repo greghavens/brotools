@@ -205,6 +205,7 @@ impl Session {
     pub(super) fn staged<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let mut next = self.clone();
         let out = edit(&mut next)?;
+        self.check_frozen(&next)?;
         *self = next;
         Ok(out)
     }
@@ -323,6 +324,7 @@ impl Session {
         let whole = self.whole_clips(clips)?;
         let mut on = false;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             on |= !self.clip(at)?.props.lock.edit;
         }
         for (t, c) in whole {
@@ -335,6 +337,7 @@ impl Session {
         let whole = self.whole_clips(clips)?;
         let mut on = false;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             let clip = self.clip(at)?;
             clip.editable()?;
             on |= !clip.props.lock.time;
@@ -362,7 +365,11 @@ impl Session {
     /// Without a color clips look like their track. Locked ones may have one,
     /// since it changes neither place nor sound.
     pub fn color_clips(&mut self, clips: &Clips, color: Option<[u8; 3]>) -> Result<()> {
-        for (t, c) in self.whole_clips(clips)? {
+        let whole = self.whole_clips(clips)?;
+        for &(t, _) in &whole {
+            self.tracks[t].thawed()?;
+        }
+        for (t, c) in whole {
             self.tracks[t].clips[c].props.color = color;
         }
         Ok(())
@@ -375,6 +382,7 @@ impl Session {
         }
         let whole = self.whole_clips(clips)?;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             self.clip(at)?.editable()?;
         }
         for (t, c) in whole {
@@ -451,12 +459,14 @@ impl Session {
         for &at in &whole {
             self.clip(at)?.editable()?;
         }
-        for (t, c) in whole {
-            let clip = &mut self.tracks[t].clips[c];
-            clip.gain = 1.;
-            clip.props.line = Default::default();
-        }
-        Ok(())
+        self.staged(|doc| {
+            for (t, c) in whole {
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.gain = 1.;
+                clip.props.line = Default::default();
+            }
+            Ok(())
+        })
     }
 
     /// Mark the place in a clip that lines up with the grid.
@@ -488,6 +498,7 @@ impl Session {
     pub fn remove_sync_points(&mut self, clips: &Clips) -> Result<()> {
         let whole = self.whole_clips(clips)?;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             self.clip(at)?.editable()?;
         }
         for (t, c) in whole {

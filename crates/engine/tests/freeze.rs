@@ -1,0 +1,1345 @@
+//! Freezing, committing and bouncing tracks through the public session API.
+use brotools_engine::{
+    Bounce, Cancelled, Commit, CommitSource, Depth, Duplicate, FadeShape, Format, GainPoint, Group,
+    History, MediaPool, NewFile, Pan, Reserved, Result, Send, Session, Take, Track, Watch,
+    midi::{Event, MidiTrack},
+    plugins::{Insert, spec},
+};
+use std::{
+    collections::BTreeSet,
+    f64::consts::TAU,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+type Frame = [f32; 2];
+
+fn with(plugin: &str, values: &[(&str, f32)]) -> Insert {
+    let spec = spec(plugin).unwrap();
+    let mut insert = Insert::new(plugin);
+    for (id, value) in values {
+        let p = spec.params.iter().find(|p| p.id == *id).unwrap();
+        insert.set(p, *value);
+        assert_eq!(insert.value(p), *value, "{plugin} {id}");
+    }
+    insert
+}
+struct Bench {
+    dir: tempfile::TempDir,
+    project: PathBuf,
+    pool: MediaPool,
+    doc: Session,
+    rate: u32,
+}
+impl Bench {
+    /// Tones of one second, mono or stereo, each on its own track.
+    fn new(rate: u32, tracks: &[(&str, u16)]) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("mix.brotools");
+        let mut paths = vec![];
+        for (n, (name, channels)) in tracks.iter().enumerate() {
+            let path = dir.path().join(format!("{name}.wav"));
+            let spec = hound::WavSpec {
+                channels: *channels,
+                sample_rate: rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut w = hound::WavWriter::create(&path, spec)?;
+            for i in 0..rate {
+                for side in 0..*channels {
+                    let hz = 220. * (n + 1) as f64 + 110. * f64::from(side);
+                    let phase = TAU * hz * f64::from(i) / f64::from(rate);
+                    w.write_sample(0.4 * (phase.sin() as f32))?;
+                }
+            }
+            w.finalize()?;
+            paths.push(path);
+        }
+        let doc = Session::stems(&project, &paths)?;
+        Ok(Self {
+            dir,
+            project,
+            pool: MediaPool::default(),
+            doc,
+            rate,
+        })
+    }
+    fn freeze(&mut self, tracks: &[(usize, Option<usize>)]) -> Result<Vec<NewFile>> {
+        let watch = Watch::default();
+        self.doc.freeze_tracks(
+            &self.project,
+            &mut self.pool,
+            tracks,
+            &Reserved::default(),
+            &watch,
+        )
+    }
+    fn play(&self, seconds: f64) -> Result<Vec<Frame>> {
+        play(
+            &self.doc,
+            &self.project,
+            (seconds * f64::from(self.rate)) as usize,
+        )
+    }
+    /// Freezing changes nothing that can be heard, and unfreezing nothing at all.
+    #[track_caller]
+    fn stays_the_same(&mut self, tracks: &[(usize, Option<usize>)], seconds: f64) -> Result<()> {
+        let before = self.doc.clone();
+        let live = self.play(seconds)?;
+        assert!(live.iter().flatten().any(|x| x.abs() > 0.01));
+        self.freeze(tracks)?;
+        alike(&live, &self.play(seconds)?);
+        let text = serde_json::to_vec(&self.doc)?;
+        assert_eq!(serde_json::from_slice::<Session>(&text)?, self.doc);
+        let chosen = tracks.iter().map(|t| t.0).collect();
+        let frozen = self.doc.clone();
+        assert!(self.doc.unfreeze_tracks(&chosen));
+        assert_eq!(self.doc, before);
+        self.doc = frozen;
+        Ok(())
+    }
+}
+fn play(doc: &Session, project: &Path, frames: usize) -> Result<Vec<Frame>> {
+    let mut p = doc.prepare(project)?;
+    // Players trail the timeline by their latency.
+    let late = p.latency();
+    let mut out = vec![[0.; 2]; frames + late];
+    p.play();
+    out.chunks_mut(500).for_each(|part| p.render(part));
+    out.drain(..late);
+    Ok(out)
+}
+#[track_caller]
+fn alike(a: &[Frame], b: &[Frame]) {
+    assert_eq!(a.len(), b.len());
+    let pairs = a.iter().zip(b).enumerate();
+    let far = pairs.map(|(n, (a, b))| ((a[0] - b[0]).abs().max((a[1] - b[1]).abs()), n));
+    let (most, at) = far.fold((0f32, 0), |x, y| if y.0 > x.0 { y } else { x });
+    assert!(most < 1e-6, "{most} apart at {at}");
+}
+fn notes(rows: &[(u64, u8, u64)]) -> MidiTrack {
+    let mut events = vec![Event {
+        tick: 0,
+        status: 255,
+        meta: Some(0x51),
+        data: vec![0x07, 0xa1, 0x20],
+    }];
+    for &(tick, key, length) in rows {
+        for (tick, status, velocity) in [(tick, 0x90, 100), (tick + length, 0x80, 0)] {
+            events.push(Event {
+                tick,
+                status,
+                meta: None,
+                data: vec![key, velocity],
+            });
+        }
+    }
+    events.sort_by_key(|e| e.tick);
+    events.push(Event {
+        tick: events.last().map_or(0, |e| e.tick),
+        status: 255,
+        meta: Some(47),
+        data: vec![],
+    });
+    MidiTrack {
+        events: Arc::new(events),
+        ..MidiTrack::empty(480, "Keys")
+    }
+}
+fn send(bus: &str, gain: f32, pre_fader: bool) -> Send {
+    Send {
+        bus: bus.into(),
+        gain,
+        pre_fader,
+        ..Default::default()
+    }
+}
+fn line(points: &[(u64, f32)]) -> Arc<[GainPoint]> {
+    let point = |&(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    points.iter().map(point).collect()
+}
+fn plain(tracks: impl IntoIterator<Item = usize>) -> Commit {
+    Commit {
+        tracks: tracks.into_iter().collect(),
+        up_to: None,
+        range: None,
+        consolidate: false,
+        volume: false,
+        pan: false,
+        sends: true,
+        groups: true,
+        after_last: false,
+        source: CommitSource::Mute,
+    }
+}
+
+#[test]
+fn audio_tracks_freeze_at_every_rate_with_the_mixer_still_live() -> Result<()> {
+    for rate in [44_100, 48_000, 96_000] {
+        let mut b = Bench::new(rate, &[("Mono", 1), ("Wide", 2)])?;
+        for t in &mut b.doc.tracks {
+            t.inserts = vec![
+                with("eq7", &[("lf_gain", 6.)]),
+                Insert::new("limiter"),
+                with("moddelay", &[]),
+            ];
+        }
+        let t = &mut b.doc.tracks[0];
+        t.gain = 0.5;
+        t.gain_points = line(&[(0, 0.2), (u64::from(rate), 1.)]);
+        t.pan = Some(Pan {
+            left: -0.4,
+            right: None,
+            center: -3.,
+        });
+        t.clips[0].start = 1_000;
+        t.clips[0].gain = 0.7;
+        t.routing.sends = vec![send("Verb", 0.5, false)];
+        b.doc.tracks[1].routing.sends = vec![send("Verb", 0.3, true)];
+        let mut verb = Track::auxiliary("Verb".into());
+        // What moves by itself meets the audio at the same moment as before.
+        verb.inserts = vec![Insert::new("comp"), Insert::new("autopan")];
+        b.doc.tracks.push(verb);
+        b.stays_the_same(&[(0, None), (1, None)], 3.)?;
+        // The fader, the pan and the sends are not in the audio.
+        let at = |b: &Bench| -> Result<f32> { Ok(b.play(1.)?[24_000][1].abs()) };
+        let loud = at(&b)?;
+        b.doc.tracks[0].mute = true;
+        b.doc.tracks[1].mute = true;
+        assert!(loud > 0. && at(&b)? == 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_frozen_track_keeps_the_inserts_behind_the_chosen_one() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    b.doc.tracks[0].inserts = vec![
+        with("eq7", &[("lf_gain", 6.)]),
+        Insert::new("limiter"),
+        with("trim", &[("gain", -6.)]),
+    ];
+    b.stays_the_same(&[(0, Some(1))], 1.5)?;
+    let t = &b.doc.tracks[0];
+    assert!(t.holds_insert(0) && t.holds_insert(1) && !t.holds_insert(2));
+    // Live controls stay with their slots.
+    let player = b.doc.prepare(&b.project)?;
+    let live = &player.controls()[0];
+    assert!(live[0].is_none() && live[1].is_none() && live[2].is_some());
+    let mut next = b.doc.clone();
+    next.tracks[0].inserts[2].bypass = true;
+    b.doc.check_frozen(&next)?;
+    next.tracks[0].inserts.push(Insert::new("eq1"));
+    b.doc.check_frozen(&next)?;
+    next.tracks[0].inserts[0].bypass = true;
+    assert!(b.doc.check_frozen(&next).is_err());
+    assert!(b.freeze(&[(0, None)]).is_err());
+    assert!(b.doc.tracks[0].holds_insert(1));
+    Ok(())
+}
+
+#[test]
+fn instruments_freeze_with_their_notes_and_tempo() -> Result<()> {
+    for plugin in [None, Some("layers")] {
+        let mut b = Bench::new(48_000, &[("A", 1)])?;
+        b.doc.tracks[0].inserts = vec![with("trim", &[])];
+        let mut keys = Track::auxiliary("Keys".into());
+        keys.routing.auxiliary = false;
+        keys.midi = Some(notes(&[(240, 60, 240), (960, 67, 480)]));
+        keys.inserts = plugin.into_iter().map(Insert::new).collect();
+        keys.inserts.push(with("moddelay", &[]));
+        b.doc.tracks.push(keys);
+        if plugin.is_some() {
+            // Nothing behind the instrument gets the notes.
+            b.doc.tracks[1].inserts.swap(0, 1);
+            assert!(b.freeze(&[(1, Some(0))]).is_err());
+            b.doc.tracks[1].inserts.swap(0, 1);
+        }
+        b.stays_the_same(&[(1, Some(0))], 3.)?;
+        // The notes can still be seen, and so can the tempo.
+        let score = b.doc.prepare(&b.project)?.into_score();
+        assert_eq!(score.notes[1].len(), 2);
+        let mut next = b.doc.clone();
+        assert!(next.set_tempo(0, Some(400_000)).is_err());
+        next.unfreeze_tracks(&BTreeSet::from([1]));
+        next.set_tempo(0, Some(400_000))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn auxiliaries_freeze_what_reaches_them() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 2), ("Key", 1)])?;
+    let mut verb = Track::auxiliary("Verb".into());
+    verb.inserts = vec![Insert::new("limiter"), Insert::new("verb")];
+    let mut squash = with("comp", &[("threshold", -40.), ("ratio", 10.)]);
+    squash.key = Some("Key".into());
+    verb.inserts.push(squash);
+    b.doc.tracks.push(verb);
+    b.doc.tracks[0].routing.output = Some("Verb".into());
+    b.doc.tracks[1].routing.sends = vec![send("Verb", 0.5, false)];
+    b.doc.tracks[2].clips[0].start = 20_000;
+    b.stays_the_same(&[(3, None)], 5.)?;
+    // What feeds it is no longer heard through it.
+    b.doc.tracks[0].mute = true;
+    let with_a = b.play(1.)?;
+    b.doc.tracks[0].mute = false;
+    alike(&with_a, &b.play(1.)?);
+    // The frozen audio can be put on a track of its own.
+    let mut alone = b.doc.clone();
+    let watch = Watch::default();
+    alone.commit_tracks(
+        &b.project,
+        &mut b.pool,
+        &plain([3]),
+        &Reserved::default(),
+        &watch,
+    )?;
+    alone.tracks.retain(|t| t.name == "Verb.cm");
+    let mut only = b.doc.clone();
+    only.tracks.iter_mut().take(3).for_each(|t| t.mute = true);
+    alike(
+        &play(&only, &b.project, 48_000)?,
+        &play(&alone, &b.project, 48_000)?,
+    );
+    // A frozen track that still listens to another keeps doing so.
+    b.doc.unfreeze_tracks(&BTreeSet::from([3]));
+    b.stays_the_same(&[(3, Some(1))], 3.)
+}
+
+#[test]
+fn a_frozen_source_feeds_a_frozen_auxiliary() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    b.doc.tracks[0].inserts = vec![Insert::new("limiter")];
+    b.doc.tracks[0].routing.output = Some("Bus".into());
+    b.doc.tracks[1].routing.output = Some("Bus".into());
+    b.doc.tracks.push(Track::auxiliary("Bus".into()));
+    b.doc.tracks[2].inserts = vec![with("moddelay", &[])];
+    b.stays_the_same(&[(0, None)], 2.)?;
+    b.stays_the_same(&[(2, None)], 2.)
+}
+
+#[test]
+fn frozen_sessions_save_move_and_undo() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    b.doc.tracks[0].inserts = vec![with("moddelay", &[])];
+    let before = b.doc.clone();
+    assert!(!serde_json::to_string(&before)?.contains("frozen"));
+    b.freeze(&[(0, None)])?;
+    let mut history = History::default();
+    history.record(before.clone());
+    let frozen = b.doc.clone();
+    assert_eq!(history.steps(&frozen)[0].name, "Freeze · A");
+    assert!(history.undo(&mut b.doc) && b.doc == before);
+    assert!(history.redo(&mut b.doc) && b.doc == frozen);
+    let live = b.play(2.)?;
+    b.doc.save_new(&b.project)?;
+    assert_eq!(Session::load(&b.project)?, frozen);
+    // Collected and rebased sessions bring the frozen audio along.
+    let moved = b.dir.path().join("Moved");
+    let path = b.doc.collect_media(&b.project, &moved, None)?;
+    let other = Session::load(&path)?;
+    assert_eq!(std::fs::read_dir(moved.join("Audio"))?.count(), 2);
+    alike(&live, &play(&other, &path, live.len())?);
+    std::fs::create_dir(b.dir.path().join("Deep"))?;
+    let deep = b.dir.path().join("Deep/mix.brotools");
+    alike(
+        &live,
+        &play(&b.doc.rebase(&b.project, &deep)?, &deep, live.len())?,
+    );
+    b.doc.save_recovery_copy(&b.project, &deep)?;
+    alike(&live, &play(&Session::load(&deep)?, &deep, live.len())?);
+    // Stems play the frozen audio as well.
+    let stems = b.dir.path().join("Stems");
+    let stems = b.doc.print_stems(&b.project, &stems, None, &mut b.pool)?;
+    let end = b.doc.prepare(&b.project)?.end() as usize;
+    alike(&live[..end], &play(&Session::load(&stems)?, &stems, end)?);
+    Ok(())
+}
+
+#[test]
+fn frozen_sources_refuse_edits() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    b.doc.tracks[0].inserts = vec![with("moddelay", &[])];
+    b.freeze(&[(0, None)])?;
+    let clip = BTreeSet::from([(0, 0)]);
+    let mut next = b.doc.clone();
+    assert!(next.set_clip_gain(&clip, 0.5).is_err());
+    assert!(next.nudge_clips(&clip, 100).is_err());
+    assert_eq!(next, b.doc);
+    next.tracks[0].clips[0].muted = true;
+    assert!(b.doc.check_frozen(&next).is_err());
+    next = b.doc.clone();
+    next.set_clip_gain(&BTreeSet::from([(1, 0)]), 0.5)?;
+    next.tracks[0].gain = 0.3;
+    next.tracks[0].name = "Other".into();
+    next.tracks.swap(0, 1);
+    b.doc.check_frozen(&next)?;
+    next.tracks.pop();
+    b.doc.check_frozen(&next)
+}
+
+#[test]
+fn rendered_clips_end_with_their_echoes() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let one = b.doc.tracks[0].clips[0].clone();
+    let at = |start: u64, frames: u64| brotools_engine::Clip {
+        start,
+        frames,
+        ..one.clone()
+    };
+    b.doc.tracks[0].clips = vec![at(100, 1_000), at(1_100, 900), at(200_000, 1_000)];
+    let mut muted = at(150_000, 1_000);
+    muted.muted = true;
+    b.doc.tracks[0].clips.push(muted);
+    let spans = |t: &Track| {
+        let clips = t.sounding().iter();
+        clips.map(|c| (c.start, c.frames)).collect::<Vec<_>>()
+    };
+    b.freeze(&[(0, None)])?;
+    let dry = [(100, 1_000), (1_100, 900), (200_000, 1_000)];
+    assert_eq!(spans(&b.doc.tracks[0]), dry);
+    b.doc.unfreeze_tracks(&BTreeSet::from([0]));
+    b.doc.tracks[0].inserts = vec![with("moddelay", &[])];
+    b.freeze(&[(0, None)])?;
+    let wet = spans(&b.doc.tracks[0]);
+    assert_eq!((wet[0], wet.len()), (dry[0], 3));
+    assert!(wet[1].1 > 900 && wet[1].0 + wet[1].1 < 200_000, "{wet:?}");
+    // A reverb that reaches the next clip joins the two.
+    b.doc.unfreeze_tracks(&BTreeSet::from([0]));
+    b.doc.tracks[0].clips[2].start = 6_000;
+    b.doc.tracks[0].inserts = vec![Insert::new("verb")];
+    b.freeze(&[(0, None)])?;
+    let joined = spans(&b.doc.tracks[0]);
+    assert_eq!((joined[0], joined[1].0, joined.len()), (dry[0], 1_100, 2));
+    Ok(())
+}
+
+#[test]
+fn committed_tracks_sound_like_their_sources() -> Result<()> {
+    for (volume, pan) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut b = Bench::new(48_000, &[("A", 1), ("B", 2)])?;
+        let t = &mut b.doc.tracks[0];
+        t.inserts = vec![with("moddelay", &[]), Insert::new("limiter")];
+        t.gain = 0.5;
+        t.gain_points = line(&[(0, 0.2), (48_000, 1.)]);
+        t.pan = Some(Pan {
+            left: 0.5,
+            right: None,
+            center: -3.,
+        });
+        t.routing.sends = vec![send("Verb", 0.4, false), send("Verb", 0.1, true)];
+        b.doc.tracks.push(Track::auxiliary("Verb".into()));
+        // The send ahead of the fader is lost with a rendered fader.
+        let mut dry = b.doc.clone();
+        if volume {
+            dry.tracks[0].routing.sends.pop();
+        }
+        let whole = play(&dry, &b.project, 96_000)?;
+        let options = Commit {
+            volume,
+            pan,
+            source: CommitSource::Delete,
+            ..plain([0])
+        };
+        let watch = Watch::default();
+        let made = b.doc.commit_tracks(
+            &b.project,
+            &mut b.pool,
+            &options,
+            &Reserved::default(),
+            &watch,
+        )?;
+        assert_eq!(watch.share(), 1.);
+        assert_eq!(made.tracks, BTreeSet::from([0]));
+        let t = &b.doc.tracks[0];
+        assert_eq!((t.name.as_str(), b.doc.tracks.len()), ("A.cm", 3));
+        assert!(t.inserts.is_empty() && t.routing.sends.len() == if volume { 1 } else { 2 });
+        assert_eq!(t.gain == 1. && t.gain_points.is_empty(), volume);
+        let heard = b.play(2.)?;
+        // Ahead of the pan, a send takes both sides as they are.
+        if volume || !pan {
+            alike(&whole, &heard);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn commits_follow_the_selection_and_their_options() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 2), ("C", 1)])?;
+    let one = b.doc.tracks[0].clips[0].clone();
+    b.doc.tracks[0].clips = [(1_000, 2_000), (5_000, 2_000)]
+        .map(|(start, frames)| brotools_engine::Clip {
+            start,
+            frames,
+            ..one.clone()
+        })
+        .to_vec();
+    b.doc.tracks[0].inserts = vec![with("trim", &[("gain", -6.)]), Insert::new("eq1")];
+    let source = b.doc.clone();
+    let mut commit = |options: Commit| -> Result<Session> {
+        let mut doc = source.clone();
+        let watch = Watch::default();
+        doc.commit_tracks(
+            &b.project,
+            &mut b.pool,
+            &options,
+            &Reserved::default(),
+            &watch,
+        )?;
+        Ok(doc)
+    };
+    let spans = |t: &Track| {
+        let clips = t.clips.iter();
+        clips.map(|c| (c.start, c.frames)).collect::<Vec<_>>()
+    };
+    let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let doc = commit(plain([0, 1]))?;
+    assert_eq!(names(&doc), ["A", "A.cm", "B", "B.cm", "C"]);
+    assert_eq!(spans(&doc.tracks[1]), [(1_000, 2_000), (5_000, 2_000)]);
+    assert!(doc.tracks[0].mute && doc.tracks[2].mute && !doc.tracks[4].mute);
+    let doc = commit(Commit {
+        after_last: true,
+        consolidate: true,
+        source: CommitSource::Keep,
+        ..plain([0, 1])
+    })?;
+    assert_eq!(names(&doc), ["A", "B", "A.cm", "B.cm", "C"]);
+    assert_eq!(spans(&doc.tracks[2]), [(1_000, 6_000)]);
+    assert!(!doc.tracks[0].mute);
+    for (consolidate, want) in [
+        (false, vec![(500, 1_500), (5_000, 1_000)]),
+        (true, vec![(500, 5_500)]),
+    ] {
+        let doc = commit(Commit {
+            range: Some(500..6_000),
+            consolidate,
+            ..plain([0])
+        })?;
+        let first = spans(&doc.tracks[1]);
+        assert_eq!(first[0].0, want[0].0);
+        assert_eq!(first.last(), want.last(), "{consolidate}");
+    }
+    let doc = commit(Commit {
+        up_to: Some(0),
+        ..plain([0])
+    })?;
+    assert_eq!(doc.tracks[1].inserts, [Insert::new("eq1")]);
+    assert!(
+        commit(Commit {
+            up_to: Some(7),
+            ..plain([0])
+        })
+        .is_err()
+    );
+    assert!(commit(plain([])).is_err());
+    assert!(
+        commit(Commit {
+            range: Some(90_000..99_000),
+            ..plain([0])
+        })
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn sources_in_use_are_not_deleted() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    b.doc.tracks[0].routing.output = Some("Bus".into());
+    b.doc.tracks.push(Track::auxiliary("Bus".into()));
+    let before = b.doc.clone();
+    let options = Commit {
+        source: CommitSource::Delete,
+        ..plain([1])
+    };
+    let watch = Watch::default();
+    let gone = b.doc.commit_tracks(
+        &b.project,
+        &mut b.pool,
+        &options,
+        &Reserved::default(),
+        &watch,
+    );
+    assert!(gone.is_err() && b.doc == before);
+    // Together with what feeds it, it can go. The clips of its feeder stay.
+    let both = Commit {
+        source: CommitSource::Keep,
+        ..plain([1])
+    };
+    b.doc
+        .commit_tracks(&b.project, &mut b.pool, &both, &Reserved::default(), &watch)?;
+    let made = &b.doc.tracks[2];
+    assert!(!made.routing.auxiliary);
+    assert_eq!((made.clips[0].start, made.clips[0].frames), (0, 48_000));
+    Ok(())
+}
+
+#[test]
+fn cancelled_and_failed_renders_leave_nothing_behind() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let before = b.doc.clone();
+    let watch = Watch::default();
+    watch.cancel();
+    let error = b
+        .doc
+        .freeze_tracks(
+            &b.project,
+            &mut b.pool,
+            &[(0, None)],
+            &Reserved::default(),
+            &watch,
+        )
+        .unwrap_err();
+    assert!(error.is::<Cancelled>() && b.doc == before);
+    // The second track cannot be read, so the first render goes too.
+    b.doc.tracks[1].clips[0].media = "missing.wav".into();
+    assert!(b.freeze(&[(0, None), (1, None)]).is_err());
+    assert_eq!(
+        std::fs::read_dir(b.dir.path().join("Rendered Files"))?.count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn tracks_bounce_in_every_format() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 2), ("B", 1)])?;
+    b.doc.tracks[0].gain = 0.5;
+    b.doc.tracks[0].clips[0].start = 480;
+    b.doc.tracks.push(Track::auxiliary("Empty".into()));
+    let folder = b.dir.path().join("Bounced Files");
+    let base = Bounce {
+        tracks: BTreeSet::from([0]),
+        range: None,
+        volume: true,
+        pan: false,
+        name: "One".into(),
+        folder: folder.clone(),
+        format: Format::Interleaved,
+        depth: Depth::Int24,
+    };
+    let watch = Watch::default();
+    let mut bounce = |o: &Bounce| {
+        b.doc
+            .bounce_tracks(&b.project, &mut b.pool, o, &Reserved::default(), &watch)
+    };
+    let files = bounce(&base)?;
+    assert_eq!(files, [folder.join("One.wav")]);
+    let mut wav = hound::WavReader::open(&files[0])?;
+    let spec = wav.spec();
+    assert_eq!((spec.channels, spec.bits_per_sample), (2, 24));
+    // From the start of the session to the last sample on the track.
+    assert_eq!(wav.duration(), 48_480);
+    let peak = wav.samples::<i32>().map(|x| x.unwrap().abs()).max();
+    assert!((f64::from(peak.unwrap()) / f64::from(1 << 23) - 0.2).abs() < 1e-3);
+    assert!(bounce(&base).is_err(), "an existing file was replaced");
+    let sides = bounce(&Bounce {
+        name: "Sides".into(),
+        format: Format::MultipleMono,
+        depth: Depth::Int16,
+        range: Some(1_000..2_000),
+        ..base.clone()
+    })?;
+    assert_eq!(
+        sides,
+        ["Sides.L.wav", "Sides.R.wav"].map(|n| folder.join(n))
+    );
+    assert_eq!(hound::WavReader::open(&sides[1])?.duration(), 1_000);
+    let both = bounce(&Bounce {
+        name: "Both".into(),
+        tracks: BTreeSet::from([0, 1]),
+        depth: Depth::Float,
+        ..base.clone()
+    })?;
+    assert_eq!(
+        both,
+        ["Both_A_1.wav", "Both_B_2.wav"].map(|n| folder.join(n))
+    );
+    assert_eq!(hound::WavReader::open(&both[1])?.spec().channels, 1);
+    let sum = bounce(&Bounce {
+        name: "Sum".into(),
+        format: Format::Mono,
+        ..base.clone()
+    })?;
+    assert_eq!(hound::WavReader::open(&sum[0])?.spec().channels, 1);
+    let empty = Bounce {
+        name: "Nothing".into(),
+        tracks: BTreeSet::from([0, 2]),
+        ..base.clone()
+    };
+    assert!(bounce(&empty).is_err());
+    assert_eq!(std::fs::read_dir(&folder)?.count(), 6);
+    assert!(
+        bounce(&Bounce {
+            name: "../x".into(),
+            ..base
+        })
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn the_silence_of_a_group_and_impulse_files_are_kept() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("Room", 1)])?;
+    b.doc.tracks.truncate(1);
+    b.doc.tracks[0].clips[0].frames = 10_000;
+    b.doc.group_clips(&BTreeSet::from([0]), 0..30_000, None)?;
+    let mut space = with("space", &[("mix", 50.)]);
+    space.impulse = Some(brotools_engine::plugins::Impulse {
+        media: "Room.wav".into(),
+        sha256: None,
+    });
+    let watch = Watch::default();
+    let mut dry = b.doc.clone();
+    let options = Commit {
+        consolidate: true,
+        ..plain([0])
+    };
+    dry.commit_tracks(
+        &b.project,
+        &mut b.pool,
+        &options,
+        &Reserved::default(),
+        &watch,
+    )?;
+    assert_eq!(dry.tracks[1].clips[0].frames, 30_000);
+    assert_eq!(b.doc.prepare(&b.project)?.end(), 30_000);
+    b.doc.tracks[0].inserts = vec![space];
+    b.stays_the_same(&[(0, None)], 2.)?;
+    // Unfreezing needs the impulse, so it moves along with the audio.
+    let moved = b.dir.path().join("Moved");
+    let path = b.doc.collect_media(&b.project, &moved, None)?;
+    assert_eq!(std::fs::read_dir(moved.join("Audio"))?.count(), 3);
+    let mut other = Session::load(&path)?;
+    let frozen = play(&other, &path, 48_000)?;
+    other.unfreeze_tracks(&BTreeSet::from([0]));
+    alike(&frozen, &play(&other, &path, 48_000)?);
+    Ok(())
+}
+
+#[test]
+fn new_tracks_never_take_a_name_in_use() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1), ("C", 1)])?;
+    b.doc.tracks[1].name = "A".into();
+    b.doc.tracks[2].name = "A.cm".into();
+    let watch = Watch::default();
+    for _ in 0..2 {
+        b.doc.commit_tracks(
+            &b.project,
+            &mut b.pool,
+            &plain([0, 1]),
+            &Reserved::default(),
+            &watch,
+        )?;
+    }
+    let mut names = b.doc.tracks.iter().map(|t| &t.name).collect::<Vec<_>>();
+    names.retain(|n| n.as_str() != "A");
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!((names.len(), all), (5, 5), "{names:?}");
+    Ok(())
+}
+
+/// Two tones in a group with a master at half level.
+fn led() -> Result<(Bench, usize)> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let both = BTreeSet::from([0, 1]);
+    b.doc.put_group(Group::new(1, "Both"), &both, None, false)?;
+    let vca = b.doc.add_vca("Master", 2)?;
+    b.doc.assign_vca(vca, Some(1), false)?;
+    b.doc.tracks[vca].gain = 0.5;
+    b.doc.tracks[0].gain = 0.8;
+    Ok((b, vca))
+}
+#[test]
+fn commits_keep_the_level_of_their_masters() -> Result<()> {
+    let (b, vca) = led()?;
+    let heard = b.play(1.)?;
+    let watch = Watch::default();
+    for (groups, volume) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut doc = b.doc.clone();
+        let mut pool = MediaPool::default();
+        let options = Commit {
+            groups,
+            volume,
+            source: CommitSource::Inactive,
+            ..plain([0, 1])
+        };
+        let made = doc.commit_tracks(
+            &b.project,
+            &mut pool,
+            &options,
+            &Reserved::default(),
+            &watch,
+        )?;
+        alike(&heard, &play(&doc, &b.project, 48_000)?);
+        for &i in &made.tracks {
+            assert_eq!(doc.tracks[i].props.groups.contains(&1), groups);
+            assert!(doc.is_active(i));
+        }
+        assert_eq!(doc.tracks.iter().filter(|t| t.props.inactive).count(), 2);
+        // Only what is still in the group follows the master.
+        let master = doc.tracks.iter().position(|t| t.props.vca.is_some());
+        doc.tracks[master.unwrap()].mute = true;
+        let after = play(&doc, &b.project, 48_000)?;
+        match groups {
+            true => assert!(after.iter().flatten().all(|x| *x == 0.)),
+            false => alike(&heard, &after),
+        }
+    }
+    // Freezing leaves the fader and its master in charge.
+    let mut b = b;
+    b.stays_the_same(&[(0, None)], 1.)?;
+    b.doc.tracks[vca].mute = true;
+    assert!(b.play(1.)?.iter().flatten().all(|x| *x == 0.));
+    // A muted master stays with the copy that leaves it.
+    b.doc.unfreeze_tracks(&BTreeSet::from([0]));
+    let options = Commit {
+        groups: false,
+        source: CommitSource::HideInactive,
+        ..plain([0])
+    };
+    let made = b.doc.commit_tracks(
+        &b.project,
+        &mut b.pool,
+        &options,
+        &Reserved::default(),
+        &watch,
+    )?;
+    let new = *made.tracks.first().unwrap();
+    assert!(b.doc.tracks[new].mute && !b.doc.is_shown(0) && !b.doc.is_active(0));
+    Ok(())
+}
+#[test]
+fn routing_folders_freeze_and_commit() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let folder = b.doc.add_folder("Drums", 0, true)?;
+    b.doc
+        .move_tracks(&BTreeSet::from([1, 2]), 0, Some(folder))?;
+    for i in b
+        .doc
+        .members(b.doc.tracks.iter().position(|t| t.name == "Drums").unwrap())
+    {
+        b.doc.tracks[i].routing.output = Some("Drums".into());
+    }
+    let folder = b.doc.tracks.iter().position(|t| t.props.folder.is_some());
+    let folder = folder.unwrap();
+    b.doc.tracks[folder].inserts = vec![with("space", &[("mix", 30.)])];
+    let members = b.doc.members(folder);
+    assert_eq!(members.len(), 2);
+    b.stays_the_same(&[(folder, None)], 1.)?;
+    // Meters and stems go through the same path.
+    b.doc.metered(&b.project, &mut b.pool)?;
+    let stems = b.dir.path().join("Stems");
+    b.doc
+        .print_stems(&b.project, &stems, Some(0..100), &mut b.pool)?;
+    b.doc.unfreeze_tracks(&BTreeSet::from([folder]));
+    let heard = b.play(1.)?;
+    let watch = Watch::default();
+    let options = Commit {
+        volume: true,
+        pan: true,
+        ..plain([folder])
+    };
+    let made = b.doc.commit_tracks(
+        &b.project,
+        &mut b.pool,
+        &options,
+        &Reserved::default(),
+        &watch,
+    )?;
+    let new = *made.tracks.first().unwrap();
+    assert!(b.doc.tracks[new].props.folder.is_none());
+    assert_eq!(b.doc.members(folder).len(), 2);
+    alike(&heard, &b.play(1.)?);
+    Ok(())
+}
+#[test]
+fn inactive_and_hidden_tracks_do_not_render() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let first = BTreeSet::from([0]);
+    b.doc.set_hidden(&first, true)?;
+    assert!(b.freeze(&[(0, None)]).is_err());
+    b.doc.set_hidden(&first, false)?;
+    let folder = b.doc.add_folder("Folder", 2, false)?;
+    let vca = b.doc.add_vca("Master", 3)?;
+    let watch = Watch::default();
+    for i in [folder, vca] {
+        assert!(b.freeze(&[(i, None)]).is_err());
+        let made = b.doc.commit_tracks(
+            &b.project,
+            &mut b.pool,
+            &plain([i]),
+            &Reserved::default(),
+            &watch,
+        );
+        assert!(made.is_err());
+    }
+    // A frozen track that is made inactive is silent, and comes back frozen.
+    b.freeze(&[(0, None)])?;
+    let heard = b.play(1.)?;
+    let mut other = b.doc.clone();
+    other.tracks[0].mute = true;
+    let rest = play(&other, &b.project, 48_000)?;
+    b.doc.set_active(&first, false)?;
+    alike(&rest, &b.play(1.)?);
+    assert!(b.freeze(&[(0, None)]).is_err());
+    b.doc.set_active(&first, true)?;
+    alike(&heard, &b.play(1.)?);
+    Ok(())
+}
+#[test]
+fn frozen_tracks_duplicate_but_do_not_split() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 2)])?;
+    b.doc.tracks[0].inserts = vec![with("space", &[("mix", 50.)])];
+    b.freeze(&[(0, None)])?;
+    let first = BTreeSet::from([0]);
+    let before = b.doc.clone();
+    assert!(
+        b.doc
+            .split_to_mono(&b.project, &mut b.pool, &first)
+            .is_err()
+    );
+    assert_eq!(b.doc, before);
+    let new = b.doc.duplicate_tracks(&first, &Duplicate::default())?;
+    let copy = *new.first().unwrap();
+    let made = |i: usize| b.doc.tracks[i].frozen.as_ref().unwrap().made;
+    assert_ne!(made(0), made(copy));
+    // Each can be edited once it is free, whatever the other is.
+    b.doc.unfreeze_tracks(&BTreeSet::from([copy]));
+    b.doc.nudge_clips(&BTreeSet::from([(copy, 0)]), 10)?;
+    assert!(b.doc.nudge_clips(&BTreeSet::from([(0, 0)]), 10).is_err());
+    let dry = Duplicate {
+        inserts: false,
+        ..Duplicate::default()
+    };
+    let new = b.doc.duplicate_tracks(&first, &dry)?;
+    assert!(b.doc.tracks[*new.first().unwrap()].frozen.is_none());
+    b.play(1.)?;
+    Ok(())
+}
+
+#[test]
+fn later_movement_meets_frozen_audio_at_the_same_moment() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let late = || with("gate", &[("look_ahead", 1.), ("threshold", -80.)]);
+    b.doc.tracks[0].inserts = vec![late(), Insert::new("autopan")];
+    b.doc.tracks[0].routing.output = Some("Bus".into());
+    let mut bus = Track::auxiliary("Bus".into());
+    bus.inserts = vec![late(), Insert::new("chorus")];
+    b.doc.tracks.push(bus);
+    assert!(b.doc.prepare(&b.project)?.latency() > 0);
+    b.stays_the_same(&[(0, Some(0))], 1.)?;
+    b.doc.unfreeze_tracks(&BTreeSet::from([0]));
+    b.stays_the_same(&[(2, Some(0))], 1.)?;
+    // Both one after the other, and with nothing live any more.
+    b.doc.unfreeze_tracks(&BTreeSet::from([2]));
+    b.stays_the_same(&[(0, Some(0)), (2, Some(0))], 1.)?;
+    b.doc.unfreeze_tracks(&BTreeSet::from([0, 2]));
+    b.stays_the_same(&[(0, None), (2, None)], 1.)?;
+    Ok(())
+}
+#[test]
+fn plug_ins_that_sound_alone_are_rendered() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    b.doc.tracks[0].clips.clear();
+    b.doc.tracks[0].inserts = vec![with("signal", &[("level", -12.)])];
+    b.stays_the_same(&[(0, None)], 1.)?;
+    b.doc.unfreeze_tracks(&BTreeSet::from([0]));
+    let bounce = Bounce {
+        tracks: BTreeSet::from([0]),
+        range: None,
+        volume: false,
+        pan: false,
+        name: "Tone".into(),
+        folder: b.dir.path().join("Out"),
+        format: Format::Interleaved,
+        depth: Depth::Float,
+    };
+    let watch = Watch::default();
+    let none = Reserved::default();
+    let files = b
+        .doc
+        .bounce_tracks(&b.project, &mut b.pool, &bounce, &none, &watch)?;
+    assert!(hound::WavReader::open(&files[0])?.duration() >= 48_000);
+    Ok(())
+}
+#[test]
+fn every_way_to_edit_refuses_frozen_sources() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("L", 1), ("R", 1)])?;
+    // A linked pair, frozen on one side only.
+    for (n, t) in b.doc.tracks.iter_mut().enumerate() {
+        t.take = Some(Take {
+            group: 1,
+            lane: 0,
+            side: n as u8 + 1,
+        });
+        t.clips[0].gain = 0.5;
+    }
+    b.doc.duplicate_take(0)?;
+    let right = b.doc.tracks.iter().position(|t| {
+        let side = |t: Take| (t.lane, t.side) == (0, 2);
+        t.take.is_some_and(side)
+    });
+    let right = right.unwrap();
+    b.freeze(&[(right, None)])?;
+    let before = b.doc.clone();
+    let left = BTreeSet::from([0]);
+    let clip = BTreeSet::from([(0, 0)]);
+    let own = BTreeSet::from([(right, 0)]);
+    let part = 1_000..2_000;
+    let alternate = b.doc.tracks.iter().position(|t| {
+        let lane = |t: Take| t.lane != 0;
+        t.take.is_some_and(lane)
+    });
+    type Edit<'a> = Box<dyn Fn(&mut Session) -> bool + 'a>;
+    let edits: Vec<Edit> = vec![
+        Box::new(|d| d.clear_range(&left, part.clone(), false).is_err()),
+        Box::new(|d| d.separate_range(&left, part.clone()).is_err()),
+        Box::new(|d| d.comp_take(alternate.unwrap(), part.clone()).is_err()),
+        Box::new(|d| d.clear_clip_gain(&own).is_err()),
+        Box::new(|d| d.split(right, 0, 500).is_err()),
+        Box::new(|d| d.tracks[right].shuffle_delete(0).is_err()),
+        Box::new(|d| d.tracks[right].crossfade(None, FadeShape::Linear).is_err()),
+        Box::new(|d| d.rename_clips(&own, "x").is_err()),
+        Box::new(|d| d.toggle_edit_lock(&own).is_err()),
+        Box::new(|d| d.toggle_time_lock(&own).is_err()),
+        Box::new(|d| d.remove_sync_points(&own).is_err()),
+        Box::new(|d| d.separate_clips(&clip, 500).is_err()),
+    ];
+    for (n, edit) in edits.iter().enumerate() {
+        let mut doc = before.clone();
+        assert!(edit(&mut doc) && doc == before, "edit {n}");
+    }
+    Ok(())
+}
+#[test]
+fn frozen_notes_stay_and_long_gaps_still_play() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    // Alone, each step is short enough for a file. Without the notes the way
+    // to the end would not be.
+    let mut midi = notes(&[(0, 60, 240)]);
+    let far = |tick, status, meta, data: &[u8]| Event {
+        tick,
+        status,
+        meta,
+        data: data.to_vec(),
+    };
+    midi.ppq = 32_767;
+    let events = Arc::make_mut(&mut midi.events);
+    events[0].data = vec![0, 0, 1];
+    events.pop();
+    events.push(far(0x0c00_0000, 0x90, None, &[62, 90]));
+    events.push(far(0x0c00_0010, 0x80, None, &[62, 0]));
+    events.push(far(0x1800_0000, 0xff, Some(47), &[]));
+    keys.midi = Some(midi);
+    b.doc.tracks.push(keys);
+    let i = b.doc.tracks.len() - 1;
+    b.freeze(&[(i, None)])?;
+    b.doc.prepare(&b.project)?;
+    // Rendering another track goes past the same notes.
+    b.freeze(&[(0, None)])?;
+    let before = b.doc.clone();
+    assert!(b.doc.edit_note(i, Some(1), None).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
+fn folder_mutes_stay_with_the_folder() -> Result<()> {
+    for volume in [true, false] {
+        let (mut b, vca) = led()?;
+        let all = BTreeSet::from([0, 1, vca]);
+        let folder = b.doc.move_to_new_folder(&all, "Band", false, false)?;
+        b.doc.tracks[folder].mute = true;
+        let a = b.doc.tracks.iter().position(|t| t.name == "A").unwrap();
+        let options = Commit {
+            groups: false,
+            volume,
+            ..plain([a])
+        };
+        let none = Reserved::default();
+        let watch = Watch::default();
+        let made = b
+            .doc
+            .commit_tracks(&b.project, &mut b.pool, &options, &none, &watch)?;
+        let new = *made.tracks.first().unwrap();
+        assert!(!b.doc.tracks[new].mute);
+        assert!(b.play(0.5)?.iter().flatten().all(|x| *x == 0.));
+        let folder = b.doc.tracks.iter().position(|t| t.name == "Band");
+        b.doc.tracks[folder.unwrap()].mute = false;
+        for t in &mut b.doc.tracks {
+            t.mute |= t.name == "B";
+        }
+        assert!(b.play(0.5)?.iter().flatten().any(|x| x.abs() > 0.05));
+    }
+    Ok(())
+}
+#[test]
+fn both_sides_and_every_copy_are_kept_apart() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("L", 1), ("R", 1)])?;
+    for (n, t) in b.doc.tracks.iter_mut().enumerate() {
+        t.balance = [-1., 1.][n];
+        t.take = Some(Take {
+            group: 1,
+            lane: 0,
+            side: n as u8 + 1,
+        });
+    }
+    let heard = b.play(1.)?;
+    let whole = b.doc.clone();
+    let (none, watch) = (Reserved::default(), Watch::default());
+    let options = Commit {
+        source: CommitSource::Delete,
+        ..plain([0])
+    };
+    b.doc
+        .commit_tracks(&b.project, &mut b.pool, &options, &none, &watch)?;
+    assert_eq!(b.doc.tracks.len(), 2);
+    alike(&heard, &b.play(1.)?);
+    // A take of a frozen pair with a clip group is frozen for itself.
+    b.doc = whole;
+    b.doc
+        .group_clips(&BTreeSet::from([0, 1]), 0..48_000, None)?;
+    b.freeze(&[(0, None), (1, None)])?;
+    b.doc.duplicate_take(0)?;
+    let made = b.doc.tracks.iter().filter_map(|t| t.frozen.as_ref());
+    let made = made.map(|f| f.made).collect::<BTreeSet<_>>();
+    assert_eq!(made.len(), 4);
+    // A number at its limit is refused before anything is rendered.
+    for t in &mut b.doc.tracks {
+        t.frozen = None;
+    }
+    b.freeze(&[(0, None)])?;
+    b.doc.tracks[0].frozen.as_mut().unwrap().made = u64::MAX - 1;
+    let before = b.doc.clone();
+    assert!(b.freeze(&[(1, None), (2, None)]).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
+fn inactive_notes_stay_out_of_a_render() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(notes(&[(0, 60, 900)]));
+    b.doc.tracks.push(keys);
+    let mut comp = with("comp", &[("threshold", -40.)]);
+    comp.key = Some("Keys".into());
+    b.doc.tracks[0].inserts = vec![comp];
+    let live = b.play(1.)?;
+    b.doc.set_active(&BTreeSet::from([1]), false)?;
+    b.stays_the_same(&[(0, None)], 1.)?;
+    let quiet = b.play(1.)?;
+    let mut pairs = live.iter().zip(&quiet);
+    assert!(pairs.any(|(a, b)| (a[0] - b[0]).abs() > 0.01));
+    Ok(())
+}
+#[test]
+fn names_that_undo_needs_are_left_alone() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let taken = b.dir.path().canonicalize()?.join("a-CM-01.wav");
+    let reserved = Reserved::from_iter([taken]);
+    let watch = Watch::default();
+    let made = b
+        .doc
+        .commit_tracks(&b.project, &mut b.pool, &plain([0]), &reserved, &watch)?;
+    assert!(made.files[0].ends_with("A-cm-02.wav"), "{:?}", made.files);
+    let folder = b.dir.path().canonicalize()?;
+    let bounce = Bounce {
+        tracks: BTreeSet::from([0]),
+        range: None,
+        volume: false,
+        pan: false,
+        name: "A-cm-01".into(),
+        folder,
+        format: Format::Interleaved,
+        depth: Depth::Int16,
+    };
+    let refused = b
+        .doc
+        .bounce_tracks(&b.project, &mut b.pool, &bounce, &reserved, &watch);
+    assert!(refused.is_err());
+    Ok(())
+}
+
+#[test]
+fn live_inputs_stay_out_of_frozen_buses() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let mut verb = Track::auxiliary("Verb".into());
+    verb.inserts = vec![Insert::new("hall")];
+    b.doc.tracks.push(verb);
+    b.doc.tracks[0].routing.sends = vec![send("Verb", 1., false)];
+    let heard = BTreeSet::from([0]);
+    let mut buses = |doc: &Session| -> Result<[f32; 2]> {
+        let bare = doc.stripped(&heard).0;
+        let mut strips = bare.live_strips(&b.project, &mut b.pool, &heard, 1024)?;
+        strips.start(|_| true);
+        let mut loudest = [0f32; 2];
+        for _ in 0..40 {
+            let (mut own, mut buses) = ([[0.; 2]; 1024], [[0.; 2]; 1024]);
+            strips.render(
+                &mut own,
+                &mut buses,
+                |_| true,
+                |_, _, x| {
+                    x.iter_mut().step_by(7).for_each(|x| *x = [0.5; 2]);
+                },
+            );
+            for (most, part) in loudest.iter_mut().zip([own, buses]) {
+                let part = part.iter().flatten().map(|x| x.abs());
+                *most = part.fold(*most, f32::max);
+            }
+        }
+        Ok(loudest)
+    };
+    let [own, bus] = buses(&b.doc)?;
+    assert!(own > 0.1 && bus > 0.001);
+    let mut frozen = b.doc.clone();
+    let watch = Watch::default();
+    let none = Reserved::default();
+    frozen.freeze_tracks(
+        &b.project,
+        &mut MediaPool::default(),
+        &[(1, None)],
+        &none,
+        &watch,
+    )?;
+    let [same, bus] = buses(&frozen)?;
+    assert!(same == own && bus == 0., "{bus}");
+    Ok(())
+}
+#[test]
+fn takes_of_a_frozen_track_are_free_of_it() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    b.doc.tracks[0].inserts = vec![with("space", &[("mix", 50.)])];
+    b.freeze(&[(0, None)])?;
+    let clips = b.doc.tracks[0].clips.clone();
+    b.doc.add_takes(&[vec![(0, clips)]])?;
+    assert!(b.doc.tracks[0].frozen.is_some() && b.doc.tracks[1].frozen.is_none());
+    // The same clips again are frozen for themselves.
+    b.doc.duplicate_take(0)?;
+    let made = |i: usize| b.doc.tracks[i].frozen.as_ref().map(|f| f.made);
+    let all = (0..3).filter_map(made).collect::<BTreeSet<_>>();
+    assert_eq!(all.len(), 2);
+    Ok(())
+}
+#[test]
+fn sleeping_lanes_hold_nothing_up() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let late = || with("gate", &[("look_ahead", 1.), ("threshold", -80.)]);
+    for track in &mut b.doc.tracks {
+        track.routing.output = Some("Bus".into());
+    }
+    b.doc.duplicate_take(0)?;
+    let lane = b.doc.tracks.iter().position(|t| t.mute).unwrap();
+    b.doc.tracks[lane].inserts = vec![late(), late()];
+    let mut bus = Track::auxiliary("Bus".into());
+    bus.inserts = vec![Insert::new("chorus"), Insert::new("autopan")];
+    b.doc.tracks.push(bus);
+    let bus = b.doc.tracks.len() - 1;
+    assert_eq!(b.doc.prepare(&b.project)?.latency(), 0);
+    b.stays_the_same(&[(bus, Some(0))], 1.)?;
+    assert_eq!(b.doc.prepare(&b.project)?.latency(), 0);
+    b.doc.unfreeze_tracks(&BTreeSet::from([bus]));
+    // A lane frozen in its sleep sounds right once it is chosen.
+    let mut awake = b.doc.clone();
+    awake.select_take(lane)?;
+    let live = play(&awake, &b.project, 48_000)?;
+    b.freeze(&[(lane, None)])?;
+    // It does not hold up the others, while an effect elsewhere is at work.
+    b.doc.tracks[1].inserts = vec![Insert::new("eq7")];
+    assert_eq!(b.doc.prepare(&b.project)?.latency(), 0);
+    b.doc.tracks[1].inserts.clear();
+    b.doc.select_take(lane)?;
+    alike(&live, &b.play(1.)?);
+    Ok(())
+}
+
+#[test]
+fn only_new_files_are_thrown_away() -> Result<()> {
+    use brotools_engine::discard;
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1), ("C", 1)])?;
+    let files = b.freeze(&[(0, None), (1, None), (2, None)])?;
+    // One was moved away for another, one was written over.
+    std::fs::rename(&files[0], b.dir.path().join("moved.wav"))?;
+    std::fs::copy(b.dir.path().join("moved.wav"), &files[0])?;
+    std::fs::write(&files[1], b"theirs")?;
+    let error = discard(&files, "stopped".into()).to_string();
+    assert!(files[0].is_file() && b.dir.path().join("moved.wav").is_file());
+    assert_eq!(std::fs::read(&files[1])?, b"theirs");
+    assert!(!files[2].exists());
+    assert!(error.starts_with("stopped. ") && error.matches("stays").count() == 2);
+    Ok(())
+}
+#[test]
+fn names_stay_taken_while_their_folder_is_gone() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let before = b.doc.clone();
+    let mut history = History::default();
+    let first = b.freeze(&[(0, None)])?;
+    history.record(before.clone());
+    assert!(history.go(&mut b.doc, 0) && b.doc == before);
+    let folder = b.dir.path().join("Rendered Files");
+    std::fs::rename(&folder, b.dir.path().join("Offline"))?;
+    let reserved = history.reserved(&b.project, &b.doc);
+    assert!(reserved.contains(&first[0]));
+    let watch = Watch::default();
+    let made = b
+        .doc
+        .freeze_tracks(&b.project, &mut b.pool, &[(0, None)], &reserved, &watch)?;
+    assert_ne!(made[0].file_name(), first[0].file_name());
+    Ok(())
+}
+#[test]
+fn colors_of_frozen_clips_stay() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let both = BTreeSet::from([0, 1]);
+    b.doc.group_clips(&both, 0..48_000, Some("Both"))?;
+    b.freeze(&[(0, None)])?;
+    let before = b.doc.clone();
+    let clips = BTreeSet::from([(1, 0)]);
+    assert!(b.doc.color_clips(&clips, Some([1, 2, 3])).is_err());
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+/// The fader is printed ahead of the inserts that stay, as the options say.
+#[test]
+fn a_printed_fader_comes_before_the_inserts_that_stay() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let squash = with("comp", &[("threshold", -40.), ("ratio", 10.)]);
+    b.doc.tracks[0].gain = 0.25;
+    b.doc.tracks[0].inserts = vec![Insert::new("eq7"), squash.clone()];
+    let live = b.play(1.)?;
+    let (none, watch) = (Reserved::default(), Watch::default());
+    let up_to = |up_to| Commit {
+        up_to,
+        volume: true,
+        ..plain([0])
+    };
+    let mut all = b.doc.clone();
+    all.commit_tracks(&b.project, &mut b.pool, &up_to(Some(0)), &none, &watch)?;
+    all.tracks.retain(|t| t.name == "A.cm");
+    assert_eq!((all.tracks[0].gain, all.tracks[0].inserts.len()), (1., 1));
+    // The same as printing that much and adding the rest by hand.
+    let mut hand = b.doc.clone();
+    hand.tracks[0].inserts.truncate(1);
+    hand.commit_tracks(&b.project, &mut b.pool, &up_to(None), &none, &watch)?;
+    hand.tracks.retain(|t| t.name == "A.cm");
+    hand.tracks[0].inserts.push(squash);
+    let made = play(&all, &b.project, 48_000)?;
+    alike(&made, &play(&hand, &b.project, 48_000)?);
+    let mut pairs = made.iter().zip(&live);
+    assert!(pairs.any(|(a, b)| (a[0] - b[0]).abs() > 0.01));
+    Ok(())
+}

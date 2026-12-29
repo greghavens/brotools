@@ -425,6 +425,13 @@ impl Studio {
     }
     fn put_insert(&mut self, track: usize, slot: usize, next: Insert, step: bool) {
         let Some(doc) = &mut self.doc else { return };
+        if doc.tracks[track].holds_insert(slot) {
+            self.status = format!(
+                "Error · {} is frozen. Unfreeze it to edit it.",
+                doc.tracks[track].name
+            );
+            return;
+        }
         if step && self.mix_before.is_none() {
             self.mix_before = Some(doc.clone());
         }

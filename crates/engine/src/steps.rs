@@ -41,6 +41,12 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
     if changed.iter().any(|(a, b)| a.clips != b.clips) {
         kinds.push(clips(&changed));
     }
+    let frozen = |t: &Track| t.frozen.is_some();
+    match changed.iter().find(|(a, b)| frozen(a) != frozen(b)) {
+        Some((_, b)) if frozen(b) => kinds.push("Freeze"),
+        Some(_) => kinds.push("Unfreeze"),
+        None => {}
+    }
     type Differs = fn(&Track, &Track) -> bool;
     let fields: [(&str, Differs); 14] = [
         ("Rename Track", |a, b| a.name != b.name),

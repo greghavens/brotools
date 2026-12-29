@@ -18,7 +18,7 @@ pub(super) type Sounds = Vec<Vec<Vec<Sound>>>;
 pub(super) fn load(doc: &Session, path: &Path, pool: &MediaPool) -> Result<Sounds> {
     let mut all = Vec::new();
     for (i, t) in doc.tracks.iter().enumerate() {
-        let own = t.clips.iter().map(|c| {
+        let own = t.sounding().iter().map(|c| {
             let sides = pool.sounds(path, doc.sample_rate, c);
             // What does not play may be missing.
             match doc.is_active(i) {

@@ -17,7 +17,8 @@ impl Session {
         }
         let mut player = self.compile(project, pool)?;
         // What plays, not what the document says.
-        let doc = self.heard()?;
+        let heard = self.heard()?;
+        let doc = heard.played()?;
         // Whole sessions include plug-in tails. A chosen range stays exact.
         let limit = player.end() + if range.is_none() { player.tail() } else { 0 };
         let range = range.unwrap_or(0..limit);
