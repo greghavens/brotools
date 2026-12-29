@@ -188,10 +188,20 @@ impl Track {
         (self.gain, self.pan) = (still.gain, still.pan);
         (self.gain_points, self.pan_points) = Default::default();
         for send in &mut self.routing.sends {
-            if let Some(still) = send.still.take() {
-                (send.gain, send.pan) = (still.gain, still.pan);
-            }
             (send.gain_points, send.pan_points) = Default::default();
+            if let Some(still) = send.still.take() {
+                // Louder than the control alone can be, a point makes up for it.
+                send.gain = still.gain.min(MAX_GAIN);
+                if still.gain > MAX_GAIN {
+                    send.gain_points = vec![GainPoint {
+                        frame: 0,
+                        gain: still.gain / MAX_GAIN,
+                        step: true,
+                    }]
+                    .into();
+                }
+                send.pan = still.pan;
+            }
         }
     }
     fn set_mode(&mut self, mode: AutomationMode, frame: u64) {
