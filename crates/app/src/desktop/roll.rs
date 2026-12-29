@@ -769,6 +769,17 @@ impl Hand {
         let there = |(t, _): &&Id| tracks.contains(t);
         self.hold(doc, was.chosen.iter().filter(there).copied().collect());
     }
+    /// Let go of chosen time on tracks that are not in view. `all` are those
+    /// that it can cover.
+    pub fn leave_hidden(&mut self, all: &[usize], seen: impl Fn(usize) -> bool) {
+        let covered = self.covered(all);
+        let left: BTreeSet<usize> = covered.iter().copied().filter(|t| seen(*t)).collect();
+        if left.is_empty() {
+            (self.span, self.scope) = (None, None);
+        } else if left.len() < covered.len() && self.span.is_some() {
+            self.scope = Some(left);
+        }
+    }
     /// Choose time by hand, which means every track in view.
     pub fn time(&mut self, range: Option<Range<u64>>) {
         self.turn += 1;
