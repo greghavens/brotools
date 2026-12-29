@@ -442,7 +442,8 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         let mut tracks = now.tracks.iter_mut();
         let t = tracks.find(|t| t.origin == Some(home.origin)).unwrap();
         if t.gain_points.is_empty() {
-            t.gain = if t.gain > 0.5 { t.gain * 0.5 } else { 1. };
+            // Down, since a strip below a VCA master may have no room above.
+            t.gain = if t.gain > 1e-5 { t.gain * 0.5 } else { 1. };
             t.mute = !t.mute;
             moved += 1;
         }
@@ -547,7 +548,11 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
             drawn += 1;
         } else {
             let middle = points.len() / 2;
-            points[middle].gain *= 0.5;
+            // Half of a silent point would be no edit.
+            points[middle].gain = match points[middle].gain {
+                0. => 0.5,
+                gain => gain * 0.5,
+            };
             changed += 1;
         }
         t.gain_points = points.into();
@@ -555,15 +560,28 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let (bytes, lost) = saved(raw, audio, &project, &now);
     let count = lost.len();
     println!("{drawn} lanes drawn, {changed} changed, {count} differences");
-    // The level behind a moving mute is not known. All else has to go in.
+    // The level behind a moving mute is not known, and the lane of a strip that
+    // rests below a VCA master has no place for the master. All else has to go in.
     let mixer = doc.mixer.as_ref().unwrap().as_ref().unwrap();
     let hidden = |name: &str| {
         let mut strips = mixer.strips.iter().filter(|s| s.name == name);
         strips.any(|s| s.main.as_ref().is_some_and(|m| m.mutes.moves()))
     };
+    let below = |s: &&super::mixer::Strip| {
+        let main = s.main.as_ref();
+        main.is_some_and(|m| !m.volumes.moves() && m.own != Some(m.volume))
+    };
+    let below = mixer.strips.iter().filter(below).map(|s| s.name.as_str());
+    let below = below.collect::<Vec<_>>();
+    println!("{} strips rest below a VCA master", below.len());
     for line in &lost {
         let name = line.strip_suffix(": volume automation");
-        assert!(name.is_some_and(hidden), "{line}");
+        let known = |n: &str| hidden(n) || below.contains(&n);
+        assert!(name.is_some_and(known), "{line}");
+    }
+    for name in below {
+        let told = lost.contains(&format!("{name}: volume automation"));
+        assert!(told, "{name}");
     }
     let out = tempfile::tempdir().unwrap();
     let again = out.path().join("Again.ptx");
