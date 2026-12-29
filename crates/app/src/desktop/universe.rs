@@ -10,6 +10,8 @@ const SIDE: f32 = 16.;
 const EDGE: f32 = 4.;
 const LEAST: f32 = 24.;
 const MOST: f32 = 300.;
+/// What the tracks below keep at least.
+const REST: f32 = 100.;
 
 pub(super) struct Universe {
     pub open: bool,
@@ -21,6 +23,16 @@ pub(super) struct Universe {
     pane: [f32; 2],
     /// Where the pane goes with the next frame.
     jump: Option<f32>,
+    mark: Option<Mark>,
+}
+/// The frame around what the pane shows. Its place in the picture is kept, as
+/// the pane is drawn later.
+struct Mark {
+    p: egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    lines: Rect,
+    first: f32,
+    rows: Rows,
 }
 impl Default for Universe {
     fn default() -> Self {
@@ -30,6 +42,7 @@ impl Default for Universe {
             up: 0.,
             pane: [0., f32::MAX],
             jump: None,
+            mark: None,
         }
     }
 }
@@ -37,8 +50,18 @@ impl Universe {
     pub fn jump(&mut self) -> Option<f32> {
         self.jump.take()
     }
-    pub fn seen(&mut self, top: f32, height: f32) {
+    /// Top and height of the pane as it was drawn, and the part of the session
+    /// that is in it.
+    pub fn seen(&mut self, top: f32, height: f32, part: std::ops::Range<f64>) {
         self.pane = [top, height];
+        let Some(mark) = self.mark.take() else { return };
+        let lines = mark.lines;
+        let x = |part: f64| lines.left() + part as f32 * lines.width();
+        let y = [top, top + height].map(|at| mark.first + mark.rows.small(at));
+        let frame = Rect::from_x_y_ranges(x(part.start)..=x(part.end), y[0]..=y[1]);
+        let white = Stroke::new(1_f32, C::from_gray(224));
+        let shape = egui::Shape::rect_stroke(frame, 0., white, egui::StrokeKind::Inside);
+        mark.p.set(mark.slot, shape);
     }
 }
 /// The tracks in view with their heights in the pane.
@@ -97,13 +120,15 @@ impl Studio {
             return;
         };
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        let size = vec2(ui.available_width(), self.universe.tall + EDGE);
+        let room = ui.available_height() - self.show.rulers() - BOTTOM - EDGE - REST;
+        let tall = self.universe.tall.min(room).max(LEAST);
+        let size = vec2(ui.available_width(), tall + EDGE);
         let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let lines = Rect::from_min_max(area.min, area.max - vec2(SIDE, EDGE));
         let high = |i| self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
         let seen = (0..doc.tracks.len()).filter(|&i| board::seen(doc, i));
         let rows = Rows(seen.map(|i| (i, high(i))).collect());
-        let room = (rows.lines() - lines.height()).max(0.);
+        let more = (rows.lines() - lines.height()).max(0.);
         let end = self.end.max(1) as f64;
         let x = |frame: u64| lines.left() + (frame as f64 / end * f64::from(lines.width())) as f32;
 
@@ -111,7 +136,7 @@ impl Studio {
         p.rect_filled(area, 0., C::from_gray(24));
         let side = Rect::from_min_max(pos2(lines.right(), area.top()), area.max);
         p.rect_filled(side, 0., PANEL);
-        if room > 0. {
+        if more > 0. {
             for (n, sign) in ["⏶", "⏷"].into_iter().enumerate() {
                 let middle = side.center().x;
                 let y = [lines.top() + 8., lines.bottom() - 8.][n];
@@ -130,7 +155,7 @@ impl Studio {
                 self.universe.up -= ui.input(|i| i.smooth_scroll_delta.y);
             }
         }
-        self.universe.up = self.universe.up.clamp(0., room);
+        self.universe.up = self.universe.up.clamp(0., more);
         let first = lines.top() - self.universe.up;
 
         let p = p.with_clip_rect(lines);
@@ -155,16 +180,7 @@ impl Studio {
                 p.rect_filled(bar, 0., ink);
             }
         }
-        // What the tracks pane shows.
-        let visible = end / f64::from(self.zoom);
-        let hidden = (end - visible).max(0.);
-        let start = hidden * self.scroll;
-        let [top, height] = self.universe.pane;
-        let ends = [top, top + height].map(|at| first + rows.small(at));
-        let across = x(start as u64)..=x((start + visible) as u64);
-        let frame = Rect::from_x_y_ranges(across, ends[0]..=ends[1]);
-        let white = Stroke::new(1_f32, C::from_gray(224));
-        p.rect_stroke(frame, 0., white, egui::StrokeKind::Inside);
+        let slot = p.add(egui::Shape::Noop);
         let red = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
         p.vline(x(self.cursor), lines.y_range(), red);
 
@@ -179,6 +195,9 @@ impl Studio {
         if (touch.clicked() || touch.dragged())
             && let Some(at) = touch.interact_pointer_pos()
         {
+            let visible = end / f64::from(self.zoom);
+            let hidden = (end - visible).max(0.);
+            let height = self.universe.pane[1];
             let part = f64::from((at.x - lines.left()) / lines.width()).clamp(0., 1.);
             if hidden > 0. {
                 self.scroll = ((part * end - visible / 2.) / hidden).clamp(0., 1.);
@@ -200,13 +219,18 @@ impl Studio {
         if grip.dragged()
             && let Some(at) = grip.interact_pointer_pos()
         {
-            // The tracks below keep some room.
-            let most = (ui.max_rect().height() / 2.).clamp(LEAST, MOST);
-            self.universe.tall = (at.y - area.top()).clamp(LEAST, most);
+            self.universe.tall = (at.y - area.top()).clamp(LEAST, MOST.min(room.max(LEAST)));
         }
         if grip.double_clicked() {
             self.universe.open = false;
         }
+        self.universe.mark = Some(Mark {
+            p,
+            slot,
+            lines,
+            first,
+            rows,
+        });
     }
 }
 
@@ -274,6 +298,44 @@ mod tests {
         window.frame(vec![]);
         let [top, _] = window.studio.universe.pane;
         assert!((top + height / 2. - 577. * 1.5).abs() < 2., "{top}");
+        Ok(())
+    }
+    #[test]
+    fn the_frame_is_where_the_pane_went_at_once() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.universe.open = true;
+        window.studio.zoom = 10.;
+        window.frame(vec![]);
+        let whole = Window::WIDTH - SIDE;
+        let at = pos2(whole / 2., 4.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        window.frame(vec![egui::Event::PointerMoved(at), button(true)]);
+        let shapes = window.shapes(vec![button(false)]);
+        let white = C::from_gray(224);
+        let frame = shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(r) if r.stroke.color == white && r.rect.top() < 1. => Some(r.rect),
+            _ => None,
+        });
+        let frame = frame.unwrap();
+        assert!((frame.center().x - whole / 2.).abs() < 1., "{frame:?}");
+        assert!((frame.width() - whole / 10.).abs() < 1., "{frame:?}");
+        Ok(())
+    }
+    #[test]
+    fn the_tracks_keep_room_in_a_small_window() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.universe.open = true;
+        window.studio.universe.tall = 5_000.;
+        window.frame(vec![]);
+        let height = window.studio.universe.pane[1];
+        assert!((height - REST).abs() < 2., "{height}");
+        // A larger window gives the chosen height back.
+        assert_eq!(window.studio.universe.tall, 5_000.);
         Ok(())
     }
     #[test]
