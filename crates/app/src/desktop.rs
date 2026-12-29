@@ -600,6 +600,19 @@ impl Studio {
         }
     }
     fn mix(&mut self) {
+        // A group or a solo changes on all tracks with one block.
+        let together = self.ears.change();
+        let current = self.set_faders();
+        drop(together);
+        if !current && self.tape.live.is_none() {
+            // The strip was built for another kind of pan, or as a silent take.
+            // Prepare again on the next play.
+            self.end_playback("Stopped to change the mix");
+        }
+    }
+    /// The part of `mix` that belongs to one block. Returns whether playback
+    /// can still follow.
+    fn set_faders(&mut self) -> bool {
         self.hold_strips();
         self.ears.retry();
         if let Some(doc) = &self.doc {
@@ -620,11 +633,7 @@ impl Studio {
                 Err(_) => current = false,
             }
         }
-        if !current && self.tape.live.is_none() {
-            // The strip was built for another kind of pan, or as a silent take.
-            // Prepare again on the next play.
-            self.end_playback("Stopped to change the mix");
-        }
+        current
     }
     /// A running take cannot stop to prepare a track again, so such a change is
     /// taken back. The buttons then show what is heard.
