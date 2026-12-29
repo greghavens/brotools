@@ -427,6 +427,10 @@ impl Window {
                     ui.selectable_value(&mut self.page, page, name);
                 }
             });
+        // The fields below are those of the page that was chosen just now.
+        let mut fields = Typed::of(ui.ctx());
+        fields.page = self.page as u8;
+        fields.keep(ui.ctx());
         ui.separator();
         if self.page == Page::Velocity {
             ui.horizontal(|ui| {
@@ -528,7 +532,6 @@ impl Studio {
         let window = &mut self.editing.midi_ops;
         let mut fields = Typed::of(ctx);
         (fields.shown, fields.entered) = (vec![], false);
-        fields.page = window.page as u8;
         fields.keep(ctx);
         let (mut open, mut apply) = (true, false);
         egui::Window::new("MIDI Operations")
