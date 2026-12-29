@@ -442,6 +442,41 @@ fn an_order_that_cannot_be_saved_leaves_the_one_before() {
     assert_eq!(left[4..], ["Track order"]);
 }
 
+#[test]
+fn a_kept_track_stays_among_its_own() {
+    // Hall and Mono are removed, and Wide takes their folder to the front.
+    let (song, raw) = song(&tables(&[folder(1, &[2, 3])]));
+    let first = ["Room", "Hall", "Mono", "Wide", "Keys", "Master Fader"];
+    let left = over(&song, &raw, &first, |now| {
+        now.tracks
+            .retain(|t| !["Hall", "Mono"].contains(&t.name.as_str()));
+        put(now, &["Wide", "Room", "Keys", "Master Fader"]);
+    });
+    assert_eq!(left[..6], ALL);
+    let mut named = left[6..].to_vec();
+    named.sort_unstable();
+    assert_eq!(named, ["Hall: removed track", "Mono: removed track"]);
+}
+#[test]
+fn a_kept_track_can_be_what_stops_an_order() {
+    // Keys stays behind the track ahead of it, which would put it behind Bass.
+    let (song, raw) = song(&instruments(3));
+    for (first, then) in [
+        (["Mono", "Keys", "Bass", "Wide"], ["Bass", "Mono", "Wide"]),
+        // Without Keys this is how the file was opened, so nothing else shows it.
+        (["Wide", "Keys", "Bass", "Mono"], ["Mono", "Bass", "Wide"]),
+    ] {
+        let left = over(&song, &raw, &first, |now| {
+            now.tracks.retain(|t| t.name != "Keys");
+            put(now, &then);
+        });
+        assert_eq!(left[..4], first);
+        let mut named = left[4..].to_vec();
+        named.sort_unstable();
+        assert_eq!(named, ["Keys: removed track", "Track order"]);
+    }
+}
+
 /// Puts more into the block of each track in the mixer.
 fn into_strips(blocks: &mut [Vec<u8>], more: impl Fn(u8) -> Vec<u8>) {
     let strips = blocks.iter_mut().find(|b| b[7..9] == [0x24, 0x26]).unwrap();
