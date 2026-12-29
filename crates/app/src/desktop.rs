@@ -55,6 +55,7 @@ mod skin;
 mod solo;
 mod sounds;
 mod special;
+mod step_input;
 mod strip;
 mod surfaces;
 mod templates;
@@ -727,6 +728,9 @@ impl Studio {
             return Err(err);
         }
         self.editing.lose();
+        if self.history.done().abs_diff(from) > 1 {
+            self.editing.steps.lose();
+        }
         self.solo = solo;
         self.arm = arm;
         self.surfaces.ids = ids;
@@ -3063,7 +3067,8 @@ impl eframe::App for Studio {
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_audiosuite(ctx);
-        self.inputs.hear();
+        let played = self.inputs.hear();
+        self.editing.steps.hear(played);
         self.editors.sweep();
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.

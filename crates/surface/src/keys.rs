@@ -40,6 +40,15 @@ pub struct Message {
     bytes: [u8; 3],
 }
 impl Message {
+    /// One that comes from no keyboard, or nothing if it is not whole.
+    pub fn new(port: &str, at: Instant, bytes: &[u8]) -> Option<Self> {
+        let port = port.into();
+        Some(Self {
+            port,
+            at,
+            bytes: channel(bytes)?,
+        })
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..length(self.bytes[0])]
     }

@@ -961,7 +961,7 @@ fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
     })
 }
 /// An input of a setup that already plays notes.
-pub(super) fn played(pairs: &[Pair], keyboards: &[String]) -> Option<String> {
+fn played(pairs: &[Pair], keyboards: &[String]) -> Option<String> {
     let input = pairs
         .iter()
         .map(|p| &p.input)

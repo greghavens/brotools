@@ -21,9 +21,10 @@ pub(super) enum Page {
     Duration,
     Transpose,
     Pick,
+    Step,
 }
 impl Page {
-    const ALL: [(Self, &str); 7] = [
+    const ALL: [(Self, &str); 8] = [
         (Self::Quantize, "Quantize"),
         (Self::Restore, "Restore Performance"),
         (Self::Flatten, "Flatten Performance"),
@@ -31,6 +32,7 @@ impl Page {
         (Self::Duration, "Change Duration"),
         (Self::Transpose, "Transpose"),
         (Self::Pick, "Select/Split Notes"),
+        (Self::Step, "Step Input"),
     ];
 }
 /// What Apply does, with the seed of its random part.
@@ -375,7 +377,7 @@ fn note_name(note: Option<(u8, Shape)>) -> String {
     format!("1/{note}{shape}")
 }
 /// A value with a switch. A new value also turns it on.
-fn switched<T>(
+pub(super) fn switched<T>(
     ui: &mut egui::Ui,
     (on, value): &mut (bool, T),
     name: &str,
@@ -385,7 +387,7 @@ fn switched<T>(
     *on |= ui.horizontal(|ui| fields(ui, value)).inner;
     ui.end_row();
 }
-fn upto(ui: &mut egui::Ui, value: &mut u8, range: RangeInclusive<u8>) -> bool {
+pub(super) fn upto(ui: &mut egui::Ui, value: &mut u8, range: RangeInclusive<u8>) -> bool {
     typed(ui, value, range, 1., |v| format!("{v}%"), read_percent)
 }
 impl Settings {
@@ -494,7 +496,7 @@ fn choice<T: PartialEq>(
 fn percent(ui: &mut egui::Ui, value: &mut u16) -> bool {
     typed(ui, value, 1..=400, 1., |v| format!("{v}%"), read_percent)
 }
-fn velocity(ui: &mut egui::Ui, value: &mut u8) -> bool {
+pub(super) fn velocity(ui: &mut egui::Ui, value: &mut u8) -> bool {
     typed(ui, value, 1..=127, 1., |v| v.to_string(), whole)
 }
 /// A beat of the bar, and ticks.
@@ -520,7 +522,7 @@ fn number(ui: &mut egui::Ui, value: &mut i16, range: RangeInclusive<i16>, unit: 
 fn read_percent(text: &str) -> Option<f64> {
     whole(text.trim_end_matches('%'))
 }
-fn whole(text: &str) -> Option<f64> {
+pub(super) fn whole(text: &str) -> Option<f64> {
     Some(f64::from(text.trim().parse::<i32>().ok()?))
 }
 /// What is written in the fields of the window.
@@ -556,7 +558,7 @@ impl Typed {
     }
 }
 /// A field to drag or to write in. A text that cannot be read stays there.
-fn typed<T: egui::emath::Numeric>(
+pub(super) fn typed<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     value: &mut T,
     range: RangeInclusive<T>,
@@ -629,7 +631,7 @@ const NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 /// Middle C is C3.
-fn key_name(key: u8) -> String {
+pub(super) fn key_name(key: u8) -> String {
     let name = NAMES[usize::from(key % 12)];
     format!("{name}{}", i16::from(key / 12) - 2)
 }
@@ -724,7 +726,7 @@ impl Window {
     fn change(&self, page: Page, seed: u64, grid: Grid) -> Result<Change> {
         Ok(match page {
             Page::Quantize => Change::Quantize(self.settings.how(seed, grid)?),
-            Page::Pick => return Err("this page changes no notes".into()),
+            Page::Pick | Page::Step => return Err("this page changes no notes".into()),
             Page::Restore => Change::Restore(self.performed),
             Page::Flatten => Change::Flatten(self.performed),
             Page::Velocity => {
@@ -794,6 +796,9 @@ impl Window {
         fields.page = self.page as u8;
         fields.keep(ui.ctx());
         ui.separator();
+        if self.page == Page::Step {
+            return false;
+        }
         if self.page == Page::Velocity {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.on, "Note On");
@@ -824,6 +829,7 @@ impl Window {
                 Page::Duration => self.durations(ui),
                 Page::Transpose => self.pitches(ui),
                 Page::Pick => self.picking.rows(ui),
+                Page::Step => {}
             });
         ui.separator();
         ui.button("Apply").clicked()
@@ -1036,24 +1042,42 @@ impl Studio {
             }
         }
         if !self.editing.midi_ops.open || self.doc.is_none() {
+            self.step_rest();
             return;
         }
-        let window = &mut self.editing.midi_ops;
         let mut fields = Typed::of(ctx);
         (fields.shown, fields.entered) = (vec![], false);
         fields.keep(ctx);
-        let (mut open, mut apply) = (true, false);
+        let (mut open, mut apply, mut press) = (true, false, None);
         egui::Window::new("MIDI Operations")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .default_pos(pos2(420., 260.))
-            .show(ctx, |ui| apply = window.controls(ui));
+            .show(ctx, |ui| {
+                apply = self.editing.midi_ops.controls(ui);
+                if self.editing.midi_ops.page == Page::Step {
+                    press = self.step_page(ui);
+                }
+            });
         let mut fields = Typed::of(ctx);
         let shown = &fields.shown;
         fields.editing.take_if(|e| !shown.contains(&e.0));
         let (entered, wrong) = (fields.entered, fields.unreadable());
         fields.keep(ctx);
+        if self.editing.midi_ops.page == Page::Step {
+            if entered {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
+            self.editing.midi_ops.open = open;
+            // What came while it was being closed is not entered.
+            match open {
+                true => self.step_input(ctx, press, wrong.is_some()),
+                false => self.step_rest(),
+            }
+            return;
+        }
+        self.step_rest();
         // Enter in one of its fields applies and closes it.
         if entered {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
@@ -1066,9 +1090,9 @@ impl Studio {
             self.status = "Error · correct the value that is marked first".into();
             apply = false;
         }
-        window.open = open;
+        self.editing.midi_ops.open = open;
         if apply {
-            let page = window.page;
+            let page = self.editing.midi_ops.page;
             self.change_notes(page);
         }
     }
