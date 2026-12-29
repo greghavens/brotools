@@ -1402,12 +1402,10 @@ fn a_punch_trades_the_recording_for_the_input_before_the_next_frame() -> Result<
             }
             desk.step(5);
         }
-        // Neither side is set while a block may be reading them.
-        desk.studio.ears.read(true);
-        let since = Instant::now();
+        // Both sides are set within one change, which is over by now.
+        let changes = desk.studio.ears.changes();
         desk.studio.run(Action::Record)?;
-        assert!(since.elapsed() >= Duration::from_millis(100));
-        desk.studio.ears.read(false);
+        assert_eq!(desk.studio.ears.changes(), changes + 2);
         assert!(own.iter().all(|&i| !desk.studio.ears.open(i)));
         desk.studio.run(Action::Cancel)?;
         desk.land();
