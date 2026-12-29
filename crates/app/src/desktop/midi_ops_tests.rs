@@ -79,6 +79,18 @@ fn key(w: &mut Shown, key: Key, modifiers: Modifiers) {
     }
 }
 
+/// Go to the first field and write there.
+fn write(w: &mut Shown, text: &str) {
+    for _ in 0..20 {
+        key(w, Key::Tab, Modifiers::NONE);
+        w.frame(vec![egui::Event::Text(text.into())]);
+        if Typed::of(&w.ctx).editing.is_some() {
+            return;
+        }
+    }
+    panic!("no field to write in");
+}
+
 #[test]
 fn each_page_changes_the_selected_notes_in_one_step() -> Result<()> {
     let mut w = window()?;
@@ -131,15 +143,8 @@ fn a_key_opens_it_and_enter_applies_and_closes() -> Result<()> {
     key(&mut w, Key::P, Modifiers::ALT);
     let ops = &w.studio.editing.midi_ops;
     assert!(ops.open && ops.page == Page::Duration);
-    // Tab goes to its first field.
     let was = w.studio.cursor;
-    for _ in 0..20 {
-        key(&mut w, Key::Tab, Modifiers::NONE);
-        if w.ctx.wants_keyboard_input() {
-            break;
-        }
-    }
-    assert!(w.ctx.wants_keyboard_input());
+    write(&mut w, "1");
     key(&mut w, Key::Enter, Modifiers::NONE);
     assert!(!w.studio.editing.midi_ops.open, "{}", w.studio.status);
     assert_eq!(w.studio.history.done(), 1);
@@ -190,4 +195,55 @@ fn transpose_has_its_key_whatever_is_selected() -> Result<()> {
     w.studio.open_midi_ops(None);
     assert_eq!(w.studio.editing.midi_ops.page, Page::Transpose);
     Ok(())
+}
+#[test]
+fn a_value_that_cannot_be_read_applies_nothing() -> Result<()> {
+    for (page, wrong) in [
+        (Page::Transpose, "H3"),
+        (Page::Duration, "1|x"),
+        (Page::Velocity, "loud"),
+    ] {
+        let mut w = window()?;
+        mark(&mut w, 0..48_000, (2, 2));
+        let before = w.studio.doc.clone();
+        w.studio.open_midi_ops(Some(page));
+        w.frame(vec![]);
+        write(&mut w, wrong);
+        assert!(!Typed::of(&w.ctx).readable());
+        // It stays there and says so, however often one tries.
+        for _ in 0..2 {
+            key(&mut w, Key::Enter, Modifiers::NONE);
+            assert!(w.studio.status.contains("marked"), "{}", w.studio.status);
+            assert!(w.studio.editing.midi_ops.open);
+            assert_eq!(w.studio.doc, before);
+            let kept = Typed::of(&w.ctx).wrong.into_values();
+            assert_eq!(kept.collect::<Vec<_>>(), [(wrong.to_owned(), false)]);
+            w.frame(vec![]);
+        }
+        for _ in 0..wrong.len() {
+            key(&mut w, Key::Backspace, Modifiers::NONE);
+        }
+        w.frame(vec![egui::Event::Text("1".into())]);
+        key(&mut w, Key::Enter, Modifiers::NONE);
+        assert!(!w.studio.editing.midi_ops.open, "{}", w.studio.status);
+        assert_eq!(w.studio.history.done(), 1);
+        assert_ne!(w.studio.doc, before);
+    }
+    Ok(())
+}
+#[test]
+fn enter_on_a_switch_only_turns_it() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 0..48_000, (2, 2));
+    for _ in 0..20 {
+        w.studio.open_midi_ops(Some(Page::Velocity));
+        key(&mut w, Key::Tab, Modifiers::NONE);
+        key(&mut w, Key::Enter, Modifiers::NONE);
+        assert_eq!(w.studio.history.done(), 0);
+        if w.studio.editing.midi_ops.off {
+            assert!(w.studio.editing.midi_ops.open);
+            return Ok(());
+        }
+    }
+    panic!("the switch was not reached");
 }
