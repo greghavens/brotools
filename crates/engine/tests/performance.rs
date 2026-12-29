@@ -402,9 +402,120 @@ fn everything_else_stays_as_it_was() -> Result<()> {
             rest
         };
         assert_eq!(rest(&doc, &now), rest(&was, &picked));
+        let again = doc.clone().transpose_notes(&now, Pitch::By(0));
+        assert_eq!(again.ok(), Some(now).filter(|n| !n.is_empty()));
         let text = serde_json::to_string(&doc)?;
         assert_eq!(serde_json::from_str::<Session>(&text)?, doc);
     }
     assert!(done > 1_000, "{done}");
+    Ok(())
+}
+#[test]
+fn limits_and_percentages_have_bounds() {
+    let was = four();
+    let mut doc = was.clone();
+    let mut to = level(Level::Set(64));
+    for limit in [(0, 0), (0, 20), (100, 128), (128, 128)] {
+        to.limit = Some(limit);
+        assert!(doc.change_velocity(&all(&was), to, 1).is_err(), "{limit:?}");
+    }
+    for (by, good) in [(0, false), (1, true), (400, true), (401, false)] {
+        let ramp = |from, to| Ramp { from, to, curve: 0 };
+        for (from, to) in [(by, 100), (100, by)] {
+            let mut doc = was.clone();
+            let to = ramp(from, to);
+            let new = doc.change_velocity(&all(&was), level(Level::SmoothScale(to)), 1);
+            assert_eq!(new.is_ok(), good);
+            let new = doc.change_duration(&all(&was), length(Length::SmoothScale(to)), 1);
+            assert_eq!(new.is_ok(), good);
+        }
+        let mut doc = was.clone();
+        let new = doc.change_velocity(&all(&was), level(Level::Scale(by)), 1);
+        assert_eq!(new.is_ok(), good);
+        let new = doc.change_duration(&all(&was), length(Length::Scale(by)), 1);
+        assert_eq!(new.is_ok(), good);
+    }
+    assert_eq!(doc, was);
+}
+#[test]
+fn a_note_without_an_end_takes_none_from_others() -> Result<()> {
+    let first = event(0, 0x90, &[60, 90]);
+    let was = session(&[(0, 100, 61, 90)], &[first]);
+    let mut doc = was.clone();
+    let second = all(&was);
+    assert_eq!(second.len(), 1);
+    assert!(doc.transpose_notes(&second, Pitch::To(60)).is_err());
+    assert_eq!(doc, was);
+    doc.transpose_notes(&second, Pitch::To(62))?;
+    // Every track that was chosen has to hold notes.
+    let mut two = was.clone();
+    let mut audio = Track::auxiliary("Audio".into());
+    audio.routing.auxiliary = false;
+    two.tracks.push(audio);
+    let mut both = second.clone();
+    both.insert((1, 0));
+    let old = two.clone();
+    assert!(two.transpose_notes(&both, Pitch::By(1)).is_err());
+    assert!(
+        two.transpose_notes(&Notes::from([(1, 0)]), Pitch::By(1))
+            .is_err()
+    );
+    assert_eq!(two, old);
+    Ok(())
+}
+#[test]
+fn ends_that_meet_stay_with_their_notes() -> Result<()> {
+    let ends = |doc: &Session| {
+        let score = Score::compile(doc).unwrap();
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        let all = score.notes[0].iter();
+        let all = all.map(|n| (n.velocity, events[n.off.unwrap()].data[1]));
+        all.collect::<BTreeSet<_>>()
+    };
+    for start in [0, 50] {
+        // The velocity tells the notes apart, and so does that of their ends.
+        let mut was = session(&[(0, 100, 60, 80), (start, 200, 60, 90)], &[]);
+        let events = Arc::make_mut(&mut was.tracks[0].midi.as_mut().unwrap().events);
+        for e in events.iter_mut().filter(|e| e.status == 0x80) {
+            e.data[1] = if e.tick == 100 { 10 } else { 20 };
+        }
+        let second = notes(&was).iter().position(|n| n.3 == 90).unwrap();
+        let second = Notes::from([*all(&was).iter().nth(second).unwrap()]);
+        // As long as the first one lasts, and then shorter.
+        for stop in [100, 90] {
+            let mut doc = was.clone();
+            let long = length(Length::Set((stop - start) * 2));
+            let new = doc.change_duration(&second, long, 1);
+            if start == 50 && stop == 90 {
+                assert!(new.is_err(), "it would lie inside the first");
+                continue;
+            }
+            new?;
+            assert_eq!(
+                ends(&doc),
+                BTreeSet::from([(80, 10), (90, 20)]),
+                "{start} {stop}"
+            );
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_rolled_chord_ends_as_one() -> Result<()> {
+    let note = |start, key| (start, start + 2, key, 90);
+    let mut doc = session(
+        &[note(0, 60), note(10, 64), note(24, 67), note(100, 72)],
+        &[],
+    );
+    doc.change_duration(&all(&doc), length(Length::Legato(0)), 1)?;
+    assert_eq!(
+        notes(&doc).iter().map(|n| n.1).collect::<Vec<_>>(),
+        [24, 24, 100, 102]
+    );
+    // One tick of 24 is 40 of the counter, too far apart for a chord.
+    let mut doc = session(&[(0, 5, 60, 90), (1, 5, 64, 90)], &[]);
+    doc.tracks[0].midi.as_mut().unwrap().ppq = 24;
+    doc.change_duration(&all(&doc), length(Length::Legato(0)), 1)?;
+    assert_eq!(lengths(&doc), [1, 4]);
     Ok(())
 }
