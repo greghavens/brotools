@@ -909,6 +909,25 @@ fn hidden_clips_are_neither_rewritten_nor_restored() -> Result<()> {
         assert!(w.studio.run(Action::Command(edit)).is_err());
         assert_eq!(*doc(&w), before);
     }
+    let name = edits::Command::Rename(vec![((0, 0), "New".into())]);
+    assert!(w.studio.run(Action::Command(name)).is_err());
+    assert_eq!(*doc(&w), before);
+    // A clip that begins at the cursor is not the one that is trimmed there.
+    w.studio.arrange("", |d| {
+        let mut clip = d.tracks[0].clips[0].clone();
+        clip.props = Default::default();
+        clip.props.layer = 9;
+        (clip.start, clip.frames) = (9_000, 1_000);
+        d.tracks[0].clips.push(clip);
+        Ok(())
+    })?;
+    w.studio.pick_clip(0, 0);
+    w.studio.cursor = 9_000;
+    let other = doc(&w).tracks[1].clone();
+    let trim = edits::Command::Trim(edits::Cut::EndToInsertion);
+    assert!(w.studio.run(Action::Command(trim)).is_err());
+    assert_eq!(doc(&w).tracks[1], other);
+    undo(&mut w);
     span(&mut w, [0, 0], 1_000..2_000);
     let trim = edits::Command::Trim(edits::Cut::ToSelection);
     assert!(w.studio.run(Action::Command(trim)).is_err());
@@ -997,5 +1016,108 @@ fn solos_stay_when_two_tracks_swap_names() -> Result<()> {
         }
         assert!(w.studio.solo.has(0) && !w.studio.solo.has(1), "{redo:?}");
     }
+    Ok(())
+}
+#[test]
+fn a_clicked_clip_is_pasted_without_selecting_its_group() -> Result<()> {
+    let mut w = outer()?;
+    // A short clip on a track of its own, and one in its time on the group.
+    w.studio.arrange("", |d| {
+        for i in [1, 2] {
+            d.tracks[i].clips[0].frames = 5_000 - 1_000 * i as u64;
+        }
+        d.tracks[0].clips.clear();
+        Ok(())
+    })?;
+    w.studio.pick_clip(1, 0);
+    w.studio.run(Action::Copy(false))?;
+    w.studio.pick(0);
+    w.studio.selection = None;
+    w.studio.cursor = 0;
+    w.studio.run(Action::Paste)?;
+    assert_eq!(w.clips(0).len(), 1);
+    let _ = w.studio.run(Action::Delete);
+    assert_eq!(w.clips(2), [(0, 0, 3_000)]);
+    // Alone it is selected as before.
+    act(&mut w, Do::Group(groups::Act::Toggle(1)));
+    w.studio.pick(0);
+    w.studio.selection = None;
+    w.studio.cursor = 20_000;
+    w.studio.run(Action::Paste)?;
+    let made = w.clips(0).iter().position(|c| c.0 == 20_000);
+    assert_eq!(w.studio.selection, made.map(|c| (0, c)));
+    Ok(())
+}
+#[test]
+fn a_revert_knows_the_tracks_that_were_saved() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.run(Action::Save(false))?;
+    w.studio.answer(0, tracks::Ask::Solo(solo::Press::Toggle));
+    let swapped = [(0, "two".to_owned()), (1, "one".to_owned())];
+    w.studio.rework("", |d, _, _| {
+        d.rename_tracks(&swapped.into())?;
+        Ok(set([0]))
+    })?;
+    w.studio.dialog = Some(dialogs::Dialog::Revert);
+    w.frame(vec![]);
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    assert_eq!(w.studio.status, "Reverted to the saved session");
+    assert_eq!(names(&w), ["one", "two"]);
+    assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
+    Ok(())
+}
+#[test]
+fn remembered_selections_know_equal_tracks() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| {
+        d.tracks[1] = d.tracks[0].clone();
+        d.tracks[1].gain = 0.5;
+        d.tracks[1].props.mark = Default::default();
+        d.mark_tracks();
+        Ok(())
+    })?;
+    let before = doc(&w).clone();
+    assert!(edits::same_tracks(&before, &before.clone()));
+    w.studio
+        .rework("", |d, _, _| d.move_tracks(&set([1]), 0, None))?;
+    assert_eq!(doc(&w).tracks[0].gain, 0.5);
+    assert!(!edits::same_tracks(&before, doc(&w)));
+    Ok(())
+}
+#[test]
+fn a_recording_that_is_away_is_not_drawn_out() -> Result<()> {
+    let mut w = outer()?;
+    w.studio.arrange("", |d| {
+        for i in [0, 2] {
+            d.tracks[i].clips[0].frames = 20_000;
+        }
+        d.tracks[2].clips[0].media = "away.wav".into();
+        Ok(())
+    })?;
+    let edge = |w: &mut Window, zone, to| w.studio.run(Action::Edge(0, 0, zone, to));
+    w.studio.choose(set([2]));
+    act(&mut w, Do::Active(false));
+    let _ = edge(&mut w, tools::Zone::TrimEnd, 30_000);
+    assert_eq!((w.clips(0)[0].2, w.clips(2)[0].2), (20_000, 20_000));
+    edge(&mut w, tools::Zone::TrimEnd, 10_000)?;
+    assert_eq!((w.clips(0)[0].2, w.clips(2)[0].2), (10_000, 10_000));
+    Ok(())
+}
+#[test]
+fn hiding_with_inactive_can_be_restored_too() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.choose(set([1]));
+    act(&mut w, Do::HideOff);
+    assert!(!doc(&w).is_shown(1) && !doc(&w).is_active(1));
+    act(&mut w, Do::Restore);
+    assert!(doc(&w).is_shown(1) && !doc(&w).is_active(1));
+    Ok(())
+}
+#[test]
+fn a_dragged_clip_stands_for_its_own_group() -> Result<()> {
+    let w = outer()?;
+    // Whatever was selected when the drag began.
+    assert_eq!(edits::picked(doc(&w), (0, 0))?, [(0, 0), (2, 0)].into());
+    assert_eq!(edits::picked(doc(&w), (1, 0))?, [(1, 0)].into());
     Ok(())
 }
