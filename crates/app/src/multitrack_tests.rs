@@ -2333,6 +2333,60 @@ fn an_input_that_went_first_is_the_reason_and_not_the_file() -> Result<()> {
 }
 
 #[test]
+fn a_pause_after_a_failure_does_not_hide_it() -> Result<()> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop {
+        Never,
+        /// Playback had not heard of it.
+        Asked,
+        Heard,
+    }
+    for planned in [false, true] {
+        for stop in [Stop::Never, Stop::Asked, Stop::Heard] {
+            let dir = tempfile::tempdir()?;
+            let (_, player) = backing(dir.path(), 48000, 96_000)?;
+            let mut rig = Rig::new(2, 48000, 480);
+            // Everything that was asked for has come in.
+            rig.late = [0, 0];
+            let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+            let passes = planned.then_some(Passes {
+                frames: 90_000,
+                count: 1,
+            });
+            let (take, mut capture, mut renderer) =
+                rolled(&armed, &rig, player, 0, passes, [0; 2], false)?;
+            for _ in 0..40 {
+                rig.step(&mut capture, Some(&mut renderer));
+            }
+            let pause = || renderer.ctrl.command.store(PAUSE, SeqCst);
+            match stop {
+                Stop::Never => {}
+                Stop::Asked => take.leave(),
+                Stop::Heard => {
+                    pause();
+                    rig.step(&mut capture, Some(&mut renderer));
+                }
+            }
+            // Half a frame.
+            capture.push(&[0.; 3], Instant::now(), Duration::ZERO);
+            assert!(take.failed());
+            // As the window does.
+            renderer.ctrl.command.store(PAUSE, SeqCst);
+            rig.step(&mut capture, Some(&mut renderer));
+            let take = takes(take.finish()).remove(0);
+            let cause = match stop {
+                Stop::Never => "the input sent an incomplete block",
+                _ => "",
+            };
+            let told = (take.partial, take.cause);
+            assert_eq!(told, (stop == Stop::Never, cause), "{planned} {stop:?}");
+            assert_eq!(take.kept, 40 * 480);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn an_output_lost_in_the_post_roll_takes_nothing_from_the_take() -> Result<()> {
     let (before, own) = (4800, 24_000);
     for arrives in [true, false] {
