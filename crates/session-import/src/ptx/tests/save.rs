@@ -527,8 +527,13 @@ fn track_state_the_format_does_not_get_is_reported() {
         track.props.inactive = true;
         track.props.groups.insert(1);
         track.props.within = Some(1);
+        track.input = Some(brotools_engine::Input {
+            first: 1,
+            stereo: false,
+        });
     }
     let states = [
+        "input",
         "place in a folder",
         "groups",
         "active or inactive",
