@@ -66,6 +66,8 @@ pub(super) enum Command {
     ToMain,
     /// Automation without its clips.
     Special(special::Special),
+    /// The MIDI notes of the selection.
+    Notes(midi_ops::Change),
     /// A meter from this bar on.
     Meter(u64, Meter, Reach, Realign),
     InsertTime(Place, Place, Option<Meter>, Realign),
@@ -106,7 +108,11 @@ impl Command {
     fn steady(&self, old: &Session, new: &Session) -> bool {
         match self {
             Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
-            Self::Color(..) | Self::Clock(..) | Self::Depth(_) | Self::Special(_) => true,
+            Self::Color(..)
+            | Self::Clock(..)
+            | Self::Depth(_)
+            | Self::Special(_)
+            | Self::Notes(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Fade(_) | Self::Crossfade => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
@@ -143,6 +149,7 @@ pub(super) struct Editing {
     /// The selection that the last trim by nudging left, and its clips.
     pub trims: Option<(tools::Span, nudge::Held)>,
     pub times: Option<times::Window>,
+    pub midi_ops: midi_ops::Window,
     /// The user allowed the edit under way to change locked clips.
     allow: bool,
     /// The selection as it is, and the one before it.
@@ -830,6 +837,17 @@ impl Studio {
             Command::Renumber(from, to) => {
                 doc.renumber_bars(*from, *to)?;
                 let status = format!("Bar {from} is now bar {to}");
+                status.as_str().into()
+            }
+            Command::Notes(change) => {
+                let notes = change.apply(doc, &self.picked_notes()?)?;
+                let what = match change {
+                    midi_ops::Change::Velocity(..) => "Velocity",
+                    midi_ops::Change::Duration(..) => "Duration",
+                    midi_ops::Change::Transpose(_) => "Pitch",
+                };
+                let plural = if notes.len() == 1 { "" } else { "s" };
+                let status = format!("{what} of {} note{plural} changed", notes.len());
                 status.as_str().into()
             }
             Command::EditLock => {
