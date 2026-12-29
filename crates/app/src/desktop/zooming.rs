@@ -29,15 +29,9 @@ impl View {
     }
     /// The same part of the session, apart from rounding.
     fn beside(&self, other: &Self) -> bool {
-        self.near(self.first, other.first) && self.as_wide(other)
-    }
-    /// Whether both show the same length of time.
-    fn as_wide(&self, other: &Self) -> bool {
-        self.near(self.visible, other.visible)
-    }
-    /// A step of one frame counts, unless it is less than the zoom can tell.
-    fn near(&self, a: f64, b: f64) -> bool {
-        (a - b).abs() <= 2e-7 * self.visible + 1e-6
+        // A step of one frame counts, unless it is less than the zoom can tell.
+        let near = |a: f64, b: f64| (a - b).abs() <= 2e-7 * self.visible + 1e-6;
+        near(self.first, other.first) && near(self.visible, other.visible)
     }
     fn alike(&self, other: &Self) -> bool {
         self.beside(other) && (self.tall / other.tall - 1.).abs() < 1e-5
@@ -347,9 +341,10 @@ impl Studio {
         if ends && press.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if let Some((was, _)) = self.zooming.dragged.take() {
                 self.zooming.tall = was.tall;
-                // Playback may have scrolled since, and goes on doing so.
-                if was.visible > 0. && !was.as_wide(&self.sight()) {
+                let time = !matches!(how, Look::Taller(_));
+                if time && was.visible > 0. && !was.beside(&self.sight()) {
                     self.show_from(was.first, was.visible);
+                    self.scrolling.moved();
                 }
             }
             return;
