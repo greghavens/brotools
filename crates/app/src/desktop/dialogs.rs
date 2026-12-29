@@ -14,7 +14,7 @@ pub(super) enum Dialog {
     Revert,
     Tracks(Vec<Row>),
     Scroll { typed: String, at: usize },
-    Count(count::Count),
+    Count(count::Count, click::Click),
 }
 pub(super) struct Fresh {
     name: String,
@@ -274,8 +274,12 @@ impl Studio {
     }
     /// New tracks follow the picked one, or come last.
     fn add_tracks(&mut self, rows: &[Row]) -> Result<()> {
+        let made = tracks(self.doc.as_ref().ok_or("open a session")?, rows);
+        self.place_tracks(made).map(|_| ())
+    }
+    /// Returns where the first of them is.
+    fn place_tracks(&mut self, mut made: Vec<Track>) -> Result<usize> {
         let before = self.doc.clone().ok_or("open a session")?;
-        let mut made = tracks(&before, rows);
         let count = made.len();
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         // Both sides of a linked pair stay together.
@@ -312,6 +316,23 @@ impl Studio {
             1 => "Created 1 track".into(),
             _ => format!("Created {count} tracks"),
         };
+        Ok(at)
+    }
+    /// The mono Aux Input track that sounds the beats.
+    pub(super) fn create_click(&mut self) -> Result<()> {
+        let row = Row {
+            kind: Kind::Aux,
+            name: Some("Click".into()),
+            ..Row::default()
+        };
+        let mut made = tracks(self.doc.as_ref().ok_or("open a session")?, &[row]);
+        for track in &mut made {
+            track
+                .inserts
+                .push(brotools_engine::plugins::Insert::new("click"));
+        }
+        let at = self.place_tracks(made)?;
+        self.heights.insert(at, tracks::HEIGHTS[0].1);
         Ok(())
     }
     pub(super) fn dialog_window(&mut self, ctx: &egui::Context) {
@@ -402,7 +423,11 @@ impl Studio {
                 saving.show(ui);
                 buttons(ui, "OK", &mut ok, &mut done);
             }
-            Dialog::Count(count) => {
+            Dialog::Count(count, click) => {
+                ui.set_width(270.);
+                ui.heading("Click/Countoff Options");
+                click::form(click, ui);
+                ui.separator();
                 count.form(ui);
                 buttons(ui, "OK", &mut ok, &mut done);
             }
@@ -479,8 +504,10 @@ impl Studio {
                 }
                 Ok(())
             }
-            Dialog::Count(count) => {
+            Dialog::Count(count, click) => {
                 self.count = count.clone();
+                self.click.when = click.when;
+                self.update_inserts();
                 Ok(())
             }
             Dialog::Revert => self.revert(),
