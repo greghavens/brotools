@@ -377,7 +377,7 @@ fn instruments_have_lists_of_their_own() {
 fn over(song: &Song, raw: &[u8], first: &[&str], change: impl Fn(&mut Session)) -> Vec<String> {
     over_both(song, raw, first, |_| (), change)
 }
-fn over_both(
+pub(super) fn over_both(
     song: &Song,
     raw: &[u8],
     first: &[&str],
