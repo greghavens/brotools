@@ -733,3 +733,31 @@ fn a_live_bus_keeps_its_level_while_delays_fill() -> Result<()> {
     }
     Ok(())
 }
+/// Whatever the last one still plays before the next one starts.
+#[test]
+fn a_player_follows_the_last_one_to_the_frame() -> Result<()> {
+    for retired in [false, true] {
+        let mut desk = Desk::new(2, 0, 256, &[])?;
+        let player = desk.silence(48_000)?;
+        let last = desk.out.play(player, None)?;
+        desk.steps(4);
+        let seen = last.ctrl.position.load(Relaxed);
+        assert!(seen > 0);
+        // A change holds the next one back while the last one plays.
+        let change = desk.out.change();
+        let player = desk.silence(48_000)?;
+        let next = desk.out.follow(player, &last)?;
+        desk.step();
+        let one = last.ctrl.position.load(Relaxed) - seen;
+        assert!(one > 0);
+        if retired {
+            last.ctrl.retire.store(true, Relaxed);
+            desk.step();
+        }
+        drop(change);
+        desk.step();
+        assert_eq!(next.ctrl.position.load(Relaxed), seen + 2 * one);
+        assert!(last.ctrl.retire.load(Relaxed));
+    }
+    Ok(())
+}
