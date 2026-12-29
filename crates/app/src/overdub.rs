@@ -334,6 +334,10 @@ impl Clock {
     fn played(&self) -> u64 {
         self.played.load(Acquire) & !FAILED
     }
+    /// Timeline frames the output was given so far.
+    pub fn asked(&self) -> u64 {
+        self.played().saturating_sub(self.delay)
+    }
     pub fn plan(&self, total: u64) {
         self.planned.store(total, Relaxed);
     }
