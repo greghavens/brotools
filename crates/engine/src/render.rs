@@ -555,12 +555,39 @@ pub(super) enum Mode {
     Sum,
 }
 /// Size of the samples in a file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Depth {
+    #[serde(rename = "16")]
     Int16,
-    #[default]
+    #[serde(rename = "24")]
     Int24,
+    #[default]
+    #[serde(rename = "32f")]
     Float,
+}
+impl Depth {
+    pub const ALL: [Self; 3] = [Self::Int16, Self::Int24, Self::Float];
+
+    pub(super) fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+    /// Of one sample.
+    pub fn bytes(self) -> u32 {
+        match self {
+            Self::Int16 => 2,
+            Self::Int24 => 3,
+            Self::Float => 4,
+        }
+    }
+    /// A sample as an integer, without dither and limited to full scale. None
+    /// in float.
+    pub fn whole(self, x: f32) -> Option<i32> {
+        if self == Self::Float {
+            return None;
+        }
+        let full = f64::from(1u32 << (8 * self.bytes() - 1));
+        Some((f64::from(x) * full).round().clamp(-full, full - 1.) as i32)
+    }
 }
 impl Piece {
     pub fn encode(
@@ -586,24 +613,15 @@ impl Piece {
     ) -> Result<tempfile::NamedTempFile> {
         let file = tempfile::NamedTempFile::new_in(root)?;
         let channels = if mode == Mode::Stereo { 2 } else { 1 };
-        let bits = match depth {
-            Depth::Int16 => 16,
-            Depth::Int24 => 24,
-            Depth::Float => 32,
-        };
         let mut spec = float(channels, rate);
         if depth != Depth::Float {
-            (spec.bits_per_sample, spec.sample_format) = (bits, hound::SampleFormat::Int);
+            spec.bits_per_sample = 8 * depth.bytes() as u16;
+            spec.sample_format = hound::SampleFormat::Int;
         }
         let mut writer = hound::WavWriter::new(BufWriter::new(file.reopen()?), spec)?;
-        let mut put = |x: f32| {
-            if depth == Depth::Float {
-                return writer.write_sample(x);
-            }
-            // No dither, and full scale is the limit.
-            let full = f64::from(1u32 << (bits - 1));
-            let x = (f64::from(x) * full).round().clamp(-full, full - 1.);
-            writer.write_sample(x as i32)
+        let mut put = |x: f32| match depth.whole(x) {
+            Some(n) => writer.write_sample(n),
+            None => writer.write_sample(x),
         };
         let mut reader = hound::WavReader::open(self.file.path())?;
         let mut samples = reader.samples::<f32>();
@@ -840,6 +858,7 @@ mod tests {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
+            bit_depth: Default::default(),
         };
         // One by itself, the other through its folder.
         doc.set_active(&BTreeSet::from([1]), false)?;
