@@ -244,8 +244,18 @@ impl Writer<'_> {
             first.entry(kind(e)).or_insert(e.tick);
         }
         self.make_room(sheet, &room, ticks.end, &first);
-        settle(self.score, sheet, &mut notes)?;
-        follow(&mut new, &notes);
+        let bounds = bounds(&new, notes.len());
+        settle(self.score, sheet, &mut notes, &bounds)?;
+        for (e, n) in &mut new {
+            if let Some(n) = *n {
+                *e = if e.on() {
+                    notes[n].on()
+                } else {
+                    notes[n].end()
+                };
+            }
+        }
+        let mut new = ends_first(new);
         if self.how == Overdub::Merge(Merge::UntilNext) {
             new = again(sheet, new);
         }
@@ -419,54 +429,95 @@ fn revoice(
     }
     all
 }
-/// Take over where the notes begin and end now. One can move within its frame,
-/// and what was played ahead of it or behind it there stays so.
-fn follow(new: &mut [Part], notes: &[Held]) {
-    let mut least = 0;
-    for (e, n) in new.iter_mut() {
+/// The tick of the last controller ahead of a note, and of the next one.
+type Bounds = (Option<u64>, u64);
+/// The ticks between which each note can begin without passing a controller of
+/// the take.
+fn bounds(new: &[Part], count: usize) -> Vec<Bounds> {
+    let mut all = vec![(None, u64::MAX); count];
+    let mut last = None;
+    for (e, n) in new {
         match n {
-            Some(n) if e.on() => {
-                *e = notes[*n].on();
-                least = least.max(e.tick);
-            }
-            Some(n) => *e = notes[*n].end(),
-            None => e.tick = e.tick.max(least),
-        }
-    }
-    let mut most = u64::MAX;
-    for (e, n) in new.iter_mut().rev() {
-        match n {
-            Some(_) if e.on() => most = most.min(e.tick),
+            Some(n) if e.on() => all[*n].0 = last,
             Some(_) => {}
-            None => e.tick = e.tick.min(most),
+            None => last = Some(e.tick),
         }
     }
+    let mut next = u64::MAX;
+    for (e, n) in new.iter().rev() {
+        match n {
+            Some(n) if e.on() => all[*n].1 = next,
+            Some(_) => {}
+            None => next = e.tick,
+        }
+    }
+    all
 }
-/// Ends of notes go ahead of what is there at their tick, with all that was
-/// played before them. A controller among it that is there as well is set once
-/// more behind it, so that the take counts as it does elsewhere.
-fn again(sheet: &Sheet, mut new: Vec<Part>) -> Vec<Part> {
+/// Put the ends of notes ahead of all at their tick that makes no difference
+/// to them. Pedals do, and what a pedal holds.
+fn ends_first(mut new: Vec<Part>) -> Vec<Part> {
     new.sort_by_key(|x| x.0.tick);
+    let mut all = Vec::with_capacity(new.len());
+    for tick in new.chunk_by(|a, b| a.0.tick == b.0.tick) {
+        // For each channel: whether pedals, beginnings and all else matter to
+        // what goes first.
+        let mut needs = [[false; 3]; 16];
+        let mut first = vec![false; tick.len()];
+        for (i, (e, n)) in tick.iter().enumerate().rev() {
+            let needs = &mut needs[usize::from(e.status & 15)];
+            let pedal = match (e.status >> 4, e.data.first()) {
+                (0xb, Some(64 | 69)) => Some(false),
+                (0xb, Some(66 | 120..)) => Some(true),
+                _ => None,
+            };
+            first[i] = match (n, pedal) {
+                (Some(_), _) if !e.on() => {
+                    needs[0] = true;
+                    true
+                }
+                (Some(_), _) => {
+                    needs[2] |= needs[1];
+                    needs[1]
+                }
+                (_, Some(holds)) => {
+                    needs[1] |= holds && needs[0];
+                    needs[0]
+                }
+                _ => needs[2],
+            };
+        }
+        for part in [true, false] {
+            let own = tick.iter().zip(&first).filter(|x| *x.1 == part);
+            all.extend(own.map(|x| x.0.clone()));
+        }
+    }
+    all
+}
+/// Ends of notes go ahead of what is there at their tick, with what has to go
+/// before them. A controller among it that is there as well is set once more
+/// behind it, so that the take counts as it does elsewhere.
+fn again(sheet: &Sheet, new: Vec<Part>) -> Vec<Part> {
     let mut last = BTreeMap::new();
-    let mut set = BTreeMap::new();
+    let mut set = BTreeMap::<_, Vec<usize>>::new();
     for (i, x) in new.iter().enumerate() {
         if x.1.is_some() && !x.0.on() {
             last.insert(x.0.tick, i);
         } else if steers(x) {
-            set.insert((x.0.tick, kind(&x.0)), i);
+            set.entry((x.0.tick, kind(&x.0))).or_default().push(i);
         }
     }
-    let there = sheet.events.iter().filter(|x| steers(x));
-    let there = there.filter_map(|x| {
-        let i = *set.get(&(x.0.tick, kind(&x.0)))?;
-        let last = *last.get(&x.0.tick)?;
-        (i < last).then_some((last, i))
-    });
-    let there = there.collect::<BTreeSet<_>>();
-    let mut all = Vec::with_capacity(new.len() + there.len());
+    let mut more = BTreeSet::new();
+    for x in sheet.events.iter().filter(|x| steers(x)) {
+        if let Some(last) = last.get(&x.0.tick)
+            && let Some(own) = set.get(&(x.0.tick, kind(&x.0)))
+        {
+            more.extend(own.iter().filter(|i| *i < last).map(|i| (*last, *i)));
+        }
+    }
+    let mut all = Vec::with_capacity(new.len() + more.len());
     for (i, x) in new.iter().enumerate() {
         all.push(x.clone());
-        let own = there.range((i, 0)..=(i, usize::MAX));
+        let own = more.range((i, 0)..=(i, usize::MAX));
         all.extend(own.map(|x| new[x.1].clone()));
     }
     all
@@ -474,7 +525,7 @@ fn again(sheet: &Sheet, mut new: Vec<Part>) -> Vec<Part> {
 /// Of two notes of one key the earlier one ends where the later one begins, as
 /// on a keyboard. Those that begin in one frame are a tie, and all are heard.
 /// Ends without a note, and notes without an end, would part the new ones.
-fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held]) -> Result<()> {
+fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held], bounds: &[Bounds]) -> Result<()> {
     let mut own = BTreeMap::<_, Vec<usize>>::new();
     for (i, note) in notes.iter().enumerate() {
         own.entry(note.key).or_default().push(i);
@@ -536,6 +587,8 @@ fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held]) -> Result<()> {
     for (key, own) in own {
         let old = old.remove(&key).unwrap_or_default();
         let mut from = 0;
+        // Those that begin in one frame: of the track, and of the take.
+        let mut ties = BTreeMap::<_, (Range<usize>, Vec<usize>)>::new();
         for i in own {
             let note = &mut notes[i];
             let frame = score.frame_at_tick(note.start)?;
@@ -550,11 +603,17 @@ fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held]) -> Result<()> {
             // of its frame that end ahead of it and those that end behind it.
             let tied = &old[ahead..behind];
             let at = tied.partition_point(|&n| sheet.notes[n].stop <= note.stop);
+            let mut to = note.start;
             if at > 0 {
-                note.start = note.start.max(start(tied[at - 1]));
+                to = to.max(start(tied[at - 1]));
             }
             if let Some(&n) = tied.get(at) {
-                note.start = note.start.min(start(n));
+                to = to.min(start(n));
+            }
+            note.start = to.clamp(bounds[i].0.unwrap_or(0), bounds[i].1);
+            if !tied.is_empty() {
+                let tie = ties.entry(frame).or_insert((ahead..behind, vec![]));
+                tie.1.push(i);
             }
             // Those that began since the last one was struck.
             for &n in &old[from.min(ahead)..ahead] {
@@ -565,11 +624,51 @@ fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held]) -> Result<()> {
             }
             from = ahead;
         }
+        for (range, own) in ties.into_values() {
+            let old = old[range].iter().copied();
+            cut.extend(untangle(&mut sheet.notes, old, notes, &own, bounds));
+        }
     }
     sheet.renew(&cut);
     // Together, as several of a key can end at one tick now.
     sheet.pair(&(&ended | &cut));
     Ok(())
+}
+
+/// Where a note could not move, those of its key and frame exchange their ends,
+/// as nothing in a file tells whose they are. Tells which of the track changed.
+fn untangle(
+    old: &mut [Held],
+    tied: impl Iterator<Item = usize>,
+    new: &mut [Held],
+    own: &[usize],
+    bounds: &[Bounds],
+) -> Vec<usize> {
+    // New events come behind the old ones of their tick. One can go ahead of
+    // them only if no controller of the take does.
+    let place = |x: &Held, late: bool| (x.start, late, x.stop);
+    let tied = tied.map(|n| (place(&old[n], false), old[n].off, false, n));
+    let own = own.iter().map(|&n| {
+        let late = bounds[n].0 == Some(new[n].start);
+        (place(&new[n], late), new[n].off, true, n)
+    });
+    let mut all = tied.chain(own).collect::<Vec<_>>();
+    all.sort_by_key(|x| x.0);
+    let mut ends = all.iter().map(|x| (x.0.2, x.1)).collect::<Vec<_>>();
+    ends.sort_by_key(|x| x.0);
+    let mut changed = Vec::new();
+    for (((_, _, was), _, is_new, n), (stop, off)) in all.into_iter().zip(ends) {
+        if was == stop {
+            continue;
+        }
+        let note = if is_new { &mut new[n] } else { &mut old[n] };
+        note.shorten(stop);
+        note.off = off;
+        if !is_new {
+            changed.push(n);
+        }
+    }
+    changed
 }
 
 impl Session {
