@@ -66,6 +66,8 @@ pub(super) struct StepInput {
     walk: Option<Walk>,
     /// What came since the last frame.
     played: Vec<Message>,
+    /// Where the music ends while rests make the timeline longer.
+    pub music: Option<u64>,
     /// The page took part in this frame. Behind a dialog it does not.
     seen: bool,
 }
@@ -85,6 +87,7 @@ impl Default for StepInput {
             learning: None,
             walk: None,
             played: vec![],
+            music: None,
             seen: false,
         }
     }
@@ -122,8 +125,20 @@ impl StepInput {
     pub fn forget(&mut self) {
         self.walk = None;
     }
+    /// Several edits were passed over, and nobody saw what came between.
+    pub fn lose(&mut self) {
+        if let Some(walk) = &mut self.walk {
+            walk.own.clear();
+        }
+    }
+    /// The walk ends when the destination or the cursor is somewhere else.
+    fn settle(&mut self, cursor: u64) {
+        let to = self.to;
+        self.walk
+            .take_if(|w| Some(w.track) != to || w.cursor != cursor);
+    }
     /// The session has changed. A note that has gone is not ours any more, even
-    /// if one like it comes later.
+    /// if one like it comes later. Of two that begin alike neither is.
     pub fn follow(&mut self, old: &Session, doc: &Session) {
         let Some(walk) = &mut self.walk else { return };
         let events = |d: &Session| Some(d.tracks.get(walk.at)?.midi.as_ref()?.events.clone());
@@ -138,8 +153,13 @@ impl StepInput {
                     (9, &[key, hard]) if hard > 0 => Some((e.tick, e.status & 15, key, hard)),
                     _ => None,
                 });
-            let there: BTreeSet<Begin> = on.filter(|b| walk.own.contains(b)).collect();
-            walk.own = there;
+            let (mut there, mut twice) = (BTreeSet::new(), BTreeSet::new());
+            for begin in on.filter(|b| walk.own.contains(b)) {
+                if !there.insert(begin) {
+                    twice.insert(begin);
+                }
+            }
+            walk.own = &there - &twice;
         }
     }
     fn step(&self) -> Step {
@@ -306,18 +326,20 @@ impl Studio {
             self.editing.steps.to = first;
         }
         // Somewhere else the steps begin anew, also for Undo Step.
-        let steps = &mut self.editing.steps;
-        let to = steps.to;
-        steps
-            .walk
-            .take_if(|w| Some(w.track) != to || w.cursor != cursor);
+        self.editing.steps.settle(cursor);
         let press = self.editing.steps.rows(ui, &tracks)?;
         PRESSES.iter().position(|p| *p == press)
+    }
+    /// The end of what can be played, without rests that were only entered.
+    pub(super) fn music_end(&self) -> u64 {
+        self.editing.steps.music.unwrap_or(self.end)
     }
     /// Enters what came from the keyboards, the buttons and the keypad. The
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
         self.editing.steps.seen = true;
+        // The page may have chosen another destination just now.
+        self.editing.steps.settle(self.cursor);
         // What is held then is not entered later either.
         if !self.editing.steps.on || wrong || !self.stopped() {
             self.editing.steps.let_go();
@@ -440,8 +462,15 @@ impl Studio {
         }
         if after != before {
             let frame = self.score.frame_at_tick(after)?;
+            // A paused player knows nothing of the new end.
+            if self.playback.is_some() {
+                self.end_playback("Stopped");
+            }
             // A rest at the end is part of the timeline while steps go on.
-            self.end = self.end.max(frame);
+            if frame > self.end {
+                self.editing.steps.music.get_or_insert(self.end);
+                self.end = frame;
+            }
             self.action(Action::Seek(frame));
             if let Some(walk) = &mut self.editing.steps.walk {
                 walk.cursor = self.cursor;
@@ -474,6 +503,16 @@ impl Studio {
             }
         };
         self.edit_midi(|doc| midi_edit::write(doc, edits))?;
+        // One that begins like another cannot be told from it later.
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let events = doc.tracks.get(track).and_then(|t| t.midi.as_ref());
+        let events = &events.ok_or("unknown track")?.events;
+        begun.retain(|b| {
+            let same = |e: &&brotools_engine::midi::Event| {
+                (e.tick, e.status) == (b.0, 0x90 | b.1) && e.data == [b.2, b.3]
+            };
+            events.iter().filter(same).count() == 1
+        });
         if let Some(walk) = &mut self.editing.steps.walk {
             walk.own.extend(begun);
         }
