@@ -178,17 +178,23 @@ impl Writer<'_> {
         let played = played.filter(|m| inside(m.0, end)).collect::<Vec<_>>();
         let early = played.partition_point(|m| inside(m.0, from) || ticks.is_empty());
         let (early, played) = played.split_at(early);
+        // When it was struck, how, in which order, and how hard it is pressed.
         let mut down = BTreeMap::new();
-        for &(at, bytes) in early {
+        for (i, &(at, bytes)) in early.iter().enumerate() {
             let key = (bytes[0] & 15, bytes[1]);
             match bytes[0] >> 4 {
                 8 | 9 => {
                     let gone = match bytes[2] {
-                        1.. if bytes[0] >> 4 == 9 => down.insert(key, (at, bytes[2])),
+                        1.. if bytes[0] >> 4 == 9 => down.insert(key, (at, bytes[2], i, None)),
                         _ => down.remove(&key),
                     };
-                    let own = gone.is_some_and(|(at, _)| !inside(at, start));
+                    let own = gone.is_some_and(|d| !inside(d.0, start));
                     self.out.left_out += usize::from(own);
+                }
+                0xa => {
+                    if let Some(d) = down.get_mut(&key) {
+                        d.3 = Some(bytes[2]);
+                    }
                 }
                 _ => self.turn(bytes),
             }
@@ -210,8 +216,14 @@ impl Writer<'_> {
         let mut notes = Vec::<Held>::new();
         // The number of the note that each key plays.
         let mut on = BTreeMap::new();
-        for (key, (_, velocity)) in down {
+        let mut down = down.into_iter().collect::<Vec<_>>();
+        down.sort_by_key(|(_, d)| d.2);
+        for (key, (_, velocity, _, pressure)) in down {
             on.insert(key, press(&mut notes, &mut new, key, ticks.start, velocity));
+            if let Some(value) = pressure {
+                let bytes = [0xa0 | key.0, key.1, value];
+                new.push((event(ticks.start, bytes), None));
+            }
         }
         for &(at, bytes) in played {
             let near = self.score.tick_at_frame(u64::try_from(at)?)?;
@@ -492,7 +504,7 @@ fn ends_first(mut new: Vec<Part>) -> Vec<(Part, Option<usize>)> {
             let own = tick.iter().zip(&first).filter(goes);
             // Without such a channel `add` finds the same places by itself.
             let place = if part { 0 } else { LAST };
-            let place = Some(place).filter(|_| behind.contains(&true));
+            let place = behind.contains(&true).then_some(place);
             all.extend(own.map(|x| (x.0.clone(), place)));
         }
     }
