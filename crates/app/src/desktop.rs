@@ -1079,7 +1079,7 @@ impl Studio {
                     self.status = "Pasted range".into();
                     return Ok(());
                 }
-                let chosen = if matches!(a, Action::Duplicate) {
+                let (chosen, made) = if matches!(a, Action::Duplicate) {
                     // Not on a hidden track.
                     self.area()?;
                     let (i, j) = self.selection.ok_or("select a clip to duplicate")?;
@@ -1108,7 +1108,10 @@ impl Studio {
                 self.refresh(next, self.path.clone(), self.pool.clone())?;
                 self.history.record(before);
                 self.cursor = end;
-                self.selection = Some(chosen);
+                self.paste_target = Some(chosen.0);
+                self.pick_made(&made);
+                // The same clips from the side that was asked for.
+                self.selection = self.selection.map(|_| chosen);
                 self.status = "Inserted audio reference · Overlaps sum".into();
             }
             edit => {
@@ -2135,7 +2138,8 @@ impl Studio {
                             let to = snap(to).saturating_add_signed(-lead);
                             p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
                             // All that is selected with it goes along.
-                            for &(t, c) in &chosen_clips {
+                            let own = edits::picked(doc, (i, clip)).unwrap_or_default();
+                            for (t, c) in own {
                                 let mut ghost = doc.tracks[t].clips[c].clone();
                                 let by = to as i64 - from as i64;
                                 ghost.start = ghost.start.saturating_add_signed(by);
