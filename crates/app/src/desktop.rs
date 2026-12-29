@@ -26,6 +26,7 @@ mod groups;
 mod hear;
 mod icons;
 mod inputs;
+mod keytake;
 mod lanes;
 mod live;
 mod locations;
