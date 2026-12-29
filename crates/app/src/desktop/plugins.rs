@@ -1750,12 +1750,13 @@ mod tests {
         let mut desk = Desk::new(&["comp", "eq7"])?;
         desk.studio.open_rack_at(0, 1);
         assert_eq!(desk.studio.rack.open.len(), 1);
-        // It has a picture and no words.
+        // It has a picture and no words, and is the last button of its size.
         desk.find("Bypass");
         let target = desk.ctx.viewport(|v| {
-            let mut rects = v.prev_pass.widgets.layers().flat_map(|(_, all)| all);
-            let button = rects.find(|r| (r.rect.size() - vec2(17., 17.)).length() < 0.1);
-            button.expect("Target").rect.center()
+            let rects = v.prev_pass.widgets.layers().flat_map(|(_, all)| all);
+            let same = rects.filter(|r| (r.rect.size() - vec2(17., 17.)).length() < 0.1);
+            let places = same.map(|r| r.rect.center());
+            places.max_by(|a, b| a.x.total_cmp(&b.x)).expect("Target")
         });
         desk.click_at(target);
         desk.studio.open_rack_at(0, 0);
