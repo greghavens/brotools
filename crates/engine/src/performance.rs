@@ -203,6 +203,11 @@ impl Session {
                 let note = &mut sheet.notes[n];
                 let part = part_of(note.start, &span);
                 let long = note.stop - note.start;
+                if long == 0 {
+                    // Restore Performance could not bring that back.
+                    let text = "begins and ends at once. Trim its end first";
+                    return Err(format!("a note on {name} {text}").into());
+                }
                 let was = long as f64;
                 let ramp = |ramp: Ramp<u64>| {
                     let (from, to) = (own(ramp.from) as f64, own(ramp.to) as f64);
