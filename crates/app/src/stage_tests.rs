@@ -212,32 +212,47 @@ fn a_change_reaches_playback_and_inputs_with_one_block() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_change_waits_for_the_block_that_reads() {
-    let line = Arc::<Line>::default();
-    assert!(!line.enter(64));
-    let own = line.clone();
-    let change = std::thread::spawn(move || Change::new(own, |_| Duration::MAX));
-    while !line.changing.load(SeqCst) {
-        std::thread::yield_now();
+fn a_change_that_runs_into_a_look_waits_for_the_next_block() -> Result<()> {
+    for punched in [true, false] {
+        let mut desks = Vec::new();
+        for _ in 0..2 {
+            let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+            desk.constant = Some(0.25);
+            let (_, player) = backing(desk.dir.path(), 48000, 40000)?;
+            let playing = desk.out.play(player, None)?;
+            let files = ["Backing.brotools", "Backing.wav"].map(|f| desk.dir.path().join(f));
+            let track = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
+            let side = |on: bool| Track {
+                mute: !on,
+                ..track.clone()
+            };
+            assert!(playing.mixer.set(0, &side(punched)));
+            desk.gates[0].store(!punched, Relaxed);
+            desk.steps(20);
+            desks.push((desk, playing, side(!punched)));
+        }
+        let [(desk, playing, other), (twin, ..)] = &mut desks[..] else {
+            unreachable!()
+        };
+        assert_eq!(desk.steps(4), twin.steps(4));
+        // All of the punch happens after the faders were read, however long
+        // the callback was held up there, and before the gates are.
+        let (out, mixer) = (desk.out.line.clone(), playing.mixer.clone());
+        let (gates, other) = (desk.gates.clone(), other.clone());
+        desk.stage.meddle = Some(Box::new(move || {
+            let _together = Change::new(out);
+            assert!(mixer.set(0, &other));
+            gates[0].store(punched, Relaxed);
+        }));
+        assert_eq!(desk.steps(1), twin.steps(1));
+        assert!(desk.stage.meddle.is_none());
+        // The next one takes on both.
+        assert_ne!(desk.steps(1), twin.steps(1));
+        let tail = desk.steps(8).split_off(4 * 64 * 6);
+        let input = |f: &[f32; 4]| f[..2].iter().all(|x| (x - 0.25).abs() < 1e-6);
+        assert_eq!(tail.as_chunks::<4>().0.iter().all(input), punched);
     }
-    std::thread::sleep(Duration::from_millis(5));
-    // However late this thread is, the other one cannot have gone on.
-    assert!(!change.is_finished());
-    line.leave();
-    let change = change.join().unwrap();
-    // Blocks go on without it, and hold nobody up.
-    assert!(line.enter(64) && !line.reading.load(SeqCst));
-    drop(change);
-    assert!(!line.enter(64));
-    // A driver that hangs cannot hang the window.
-    drop(Change::new(line.clone(), |_| Duration::from_millis(1)));
-    assert!(!line.changing.load(SeqCst));
-    // Short blocks get a moment, and long ones more than they last.
-    assert_eq!(line.patience(48000), Duration::from_millis(100));
-    line.enter(4096);
-    assert_eq!(line.patience(32000), Duration::from_millis(512));
-    line.enter(64);
-    assert_eq!(line.patience(32000), Duration::from_millis(512));
+    Ok(())
 }
 #[test]
 fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
