@@ -543,6 +543,11 @@ fn a_failed_device_ends_what_runs_on_it() -> Result<()> {
         // By this computer's clock, the simulated output was never heard.
         let kept = done.takes.first().is_some_and(|t| t.partial);
         assert_eq!((kept, done.errors.len()), (lost == 0, lost));
+        let told = done.errors.iter().map(|e| &e.1);
+        assert!(
+            told.into_iter()
+                .all(|e| e.contains("the playback device failed"))
+        );
         assert_eq!(
             (desk.ear.failed(), desk.out.failed()),
             (lost == 0, lost == 1)
@@ -562,7 +567,7 @@ fn a_failure_reaches_the_player_and_the_take() -> Result<()> {
     desk.ear.unplug();
     desk.out.unplug();
     assert!(take.failed() && playback.failed());
-    assert!(take.notices().contains("playback device failed"));
+    assert!(take.trouble().contains("the playback device failed"));
     // Nothing starts on it any more.
     let player = desk.silence(48000)?;
     assert!(desk.out.play(player, None).is_err());
