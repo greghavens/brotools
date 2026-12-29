@@ -71,6 +71,13 @@ impl Container {
             at = block.body.end;
             blocks.push(block);
         }
+        // The first block holds the place of the last one instead of a kind.
+        if let Some(first) = blocks
+            .first_mut()
+            .filter(|b| b.body.end == HEADER + PREFIX + 4)
+        {
+            first.kind = 0;
+        }
         Ok(Self { data, blocks })
     }
     /// The only table of this kind. A second one would mean edits we cannot place.
