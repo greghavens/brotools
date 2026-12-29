@@ -187,6 +187,12 @@ impl Studio {
                     self.status =
                         "Error · This note has no end, so it can only be looked at.".into();
                 }
+                Did::Crowd => {
+                    self.status = format!(
+                        "Error · One stroke draws up to {} notes. Choose a wider grid or draw less.",
+                        roll::ROW
+                    );
+                }
                 Did::Spot(id, end) => {
                     let Some(doc) = &self.doc else { continue };
                     let Some(note) = roll::read(doc, &self.score, id) else {

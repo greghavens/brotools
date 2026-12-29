@@ -13,6 +13,7 @@ pub(super) struct Strip<'a> {
     pub lane: Rect,
     pub color: C,
     pub tool: tools::Tool,
+    pub shape: Shape,
     pub mode: tools::Mode,
     pub grid: Grid,
     pub x: &'a dyn Fn(u64) -> f32,
@@ -52,10 +53,11 @@ impl Strip<'_> {
                 tools::Tool::Trim => Kit::Trim,
                 tools::Tool::Select => Kit::Select,
                 tools::Tool::Grab => Kit::Grab,
+                tools::Tool::Pencil => Kit::Pencil,
             },
-            shape: Shape::Free,
+            shape: self.shape,
             snap: gridded.then_some(&nearest),
-            grid: value(self.grid),
+            line: &|tick| after(self.grid, tick, self.score, self.bars, rate),
             length: Value::new(4),
             velocity: 80,
         };
@@ -93,7 +95,9 @@ impl Strip<'_> {
         let ours = at.is_some_and(|at| self.lane.contains(at) && hand.wants(&pane, at, m));
         // A drag belongs to the track it began on.
         if !ours || busy && !touch.dragged() && !touch.drag_stopped() {
-            if touch.clicked() || touch.drag_started() {
+            // Looking closer chooses nothing, so the notes stay chosen.
+            let looks = self.tool == tools::Tool::Zoom;
+            if !looks && (touch.clicked() || touch.drag_started()) {
                 hand.let_go();
             }
             return false;
@@ -126,16 +130,76 @@ fn fit(keys: impl Iterator<Item = u8> + Clone, lane: Rect) -> Rows {
 /// The note value of the Edit window's grid. Samples have none.
 fn value(grid: Grid) -> Value {
     match grid {
-        Grid::Quarter => Value::new(4),
+        // Nothing picked yet shows as a quarter note.
+        Grid::Quarter | Grid::Slip => Value::new(4),
         Grid::Eighth => Value::new(8),
         Grid::EighthTriplet => Value {
             triplet: true,
             ..Value::new(8)
         },
         Grid::ThirtySecond => Value::new(32),
-        Grid::Slip | Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) | Grid::Sixteenth => {
-            Value::new(16)
+        Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) | Grid::Sixteenth => Value::new(16),
+    }
+}
+/// The first tick behind a place that a line of the Edit window's grid falls
+/// on. Its lines run through every bar, as `Score::snap` has them.
+fn after(grid: Grid, tick: u64, score: &Score, bars: &Bars, rate: u32) -> u64 {
+    // Without a grid a row has one note for each quarter.
+    let lines = match grid {
+        Grid::Slip => Grid::Quarter,
+        _ => grid,
+    };
+    let parts = match lines.parts() {
+        Some(parts) => parts,
+        None => {
+            let from = bars.frame(tick);
+            // Half way to the next tick is where that one begins to count.
+            let half = from.midpoint(bars.frame(tick.saturating_add(1)));
+            let mut frame = half.saturating_sub(2).max(from);
+            while let Some(next) = line(grid, frame, rate) {
+                let there = bars.tick(next);
+                if there > tick {
+                    return there;
+                }
+                frame = next;
+            }
+            return u64::MAX;
         }
+    };
+    let ppq = u128::from(bars.ppq());
+    let mut count = u64::try_from(u128::from(tick) * parts / ppq).unwrap_or(u64::MAX);
+    // A stroke begins on a tick that was found by way of its sample, so the
+    // lines behind it are found the same way.
+    while let Some(place) = score.grid_line(count, rate, lines) {
+        let there = bars.tick(place);
+        if there > tick {
+            return there;
+        }
+        let Some(next) = count.checked_add(1) else {
+            break;
+        };
+        count = next;
+    }
+    u64::MAX
+}
+/// The first line behind a frame, of a grid that counts time.
+fn line(grid: Grid, frame: u64, rate: u32) -> Option<u64> {
+    match grid {
+        Grid::Samples(step) => {
+            let step = u64::from(step.max(1));
+            (frame / step * step).checked_add(step)
+        }
+        Grid::Frame(code) => {
+            let now = code.at(frame, rate);
+            let mut next = (1..=2).filter_map(|by| code.spot(now.checked_add(by)?, rate));
+            next.find(|n| *n > frame)
+        }
+        Grid::Second(code) => {
+            let now = code.rate.second(code.at(frame, rate));
+            let start = |by| code.spot(code.rate.second_starts(now.checked_add(by)?)?, rate);
+            (1..=2).filter_map(start).find(|n| *n > frame)
+        }
+        _ => None,
     }
 }
 
@@ -153,6 +217,11 @@ impl Studio {
     }
     /// Keys that mean chosen notes and not clips. Returns whether one did.
     pub(super) fn edit_window_notes(&mut self, ctx: &egui::Context) -> bool {
+        // A drag comes first, whatever else is chosen.
+        let up = |i: &egui::InputState| i.key_pressed(egui::Key::Escape);
+        if self.editors.edit.dragging() && ctx.input(up) {
+            return self.editors.edit.cancel();
+        }
         // Before the first frame of a new session nothing is drawn of it yet.
         if self.doc.is_none() || self.ranged() || self.selection.is_some() {
             return false;
@@ -237,5 +306,61 @@ impl Studio {
         let tracks = self.doc.iter().flat_map(|d| d.tracks.iter().enumerate());
         let own = tracks.filter(|(_, t)| t.midi.is_some());
         own.map(|(i, _)| i).collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brotools_engine::midi::Event;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_row_goes_on_from_the_tick_its_first_note_was_given() {
+        let mut studio = Studio::default();
+        studio.add_midi(None).unwrap();
+        let mut doc = studio.doc.take().unwrap();
+        doc.sample_rate = 48_000;
+        let song = doc.tracks[0].midi.as_mut().unwrap();
+        song.ppq = 481;
+        // 666,667 microseconds put the first eighth between two ticks.
+        let tempo = Event {
+            tick: 0,
+            status: 0xff,
+            meta: Some(0x51),
+            data: vec![0x0a, 0x2c, 0x2b],
+        };
+        Arc::make_mut(&mut song.events).insert(0, tempo);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let grid = Grid::Eighth;
+        let first = bars.tick(score.snap(bars.frame(241), 48_000, grid));
+        assert_eq!(first, 240);
+        assert_eq!(after(grid, 0, &score, &bars, 48_000), first);
+        assert_eq!(after(grid, first, &score, &bars, 48_000), 481);
+    }
+    #[test]
+    fn a_row_keeps_every_line_across_a_change_of_tempo() {
+        let mut studio = Studio::default();
+        studio.add_midi(None).unwrap();
+        let mut doc = studio.doc.take().unwrap();
+        doc.sample_rate = 48_000;
+        let song = doc.tracks[0].midi.as_mut().unwrap();
+        song.ppq = 3;
+        // 300 BPM from the second of three ticks on.
+        let faster = Event {
+            tick: 2,
+            status: 0xff,
+            meta: Some(0x51),
+            data: vec![0x03, 0x0d, 0x40],
+        };
+        let events = Arc::make_mut(&mut song.events);
+        // The end of the track stays last.
+        let mut end = events.pop().unwrap();
+        end.tick = end.tick.max(3);
+        events.extend([faster, end]);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let next = |tick| after(Grid::Eighth, tick, &score, &bars, 48_000);
+        assert_eq!((next(0), next(2)), (2, 3));
     }
 }
