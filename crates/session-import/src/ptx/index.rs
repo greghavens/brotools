@@ -6,21 +6,30 @@
 //! `1u8, bytes u16, count u16, starts u32.., 6 zeros`. The entry of a list has
 //! the list itself as its first item and then one for each row. The levels lead
 //! to the last block of an entry. Others can have a neighbour around them.
-use super::container::{Block, Container, Cursor, HEADER, unmask};
+//!
+//! A level that is a list has the row around the next block, from 1. Blocks that
+//! follow the rows have none there, or the last. All other levels have none.
+use super::container::{Block, Container, Cursor, HEADER};
 use brotools_engine::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 const TABLE: u16 = 2;
+/// The list with all tracks. It has them twice, and the second ones are its rows.
+const TRACKS: u16 = 0x2519;
+const TRACK: u16 = 0x251a;
 /// Start of the block around one that is in no other.
 const NOWHERE: u32 = u32::MAX;
 const MAX_LEVELS: u32 = 24;
+/// Levels and starts in one index. Local sessions have less than a hundredth.
+const MAX_PLACES: usize = 200_000;
 /// Tag, version, size and kind of a block.
 const AHEAD: usize = 9;
 /// Its number lies behind tag, version and size, where others have a kind.
-const POINTER: std::ops::Range<usize> = HEADER + 7..HEADER + 11;
+const POINTER: Range<usize> = HEADER + 7..HEADER + 11;
 
-/// The kinds of the blocks around a block, and its own.
-type Path = Vec<u16>;
 /// A number in the table that says where a block starts.
 #[derive(Clone, Copy)]
 pub(super) struct Spot {
@@ -28,27 +37,39 @@ pub(super) struct Spot {
     pub at: usize,
     old: u32,
 }
+struct Level {
+    kind: u16,
+    /// The block around it. The first level has none.
+    around: Option<Spot>,
+    /// The row that the next level is in.
+    row: Option<u32>,
+}
 pub(super) struct Entry {
-    path: Path,
+    levels: Vec<Level>,
     /// The last level is a list, with one block for itself and one for each row.
     list: bool,
-    /// All levels but the last, from the outside in.
-    around: Vec<Spot>,
     blocks: Vec<Spot>,
 }
 impl Entry {
     pub fn spots(&self) -> impl Iterator<Item = &Spot> {
-        self.around.iter().chain(&self.blocks)
+        let around = self.levels.iter().filter_map(|l| l.around.as_ref());
+        around.chain(&self.blocks)
     }
 }
 fn unknown() -> Box<dyn std::error::Error> {
     "the block index of this session has an unknown layout, so it cannot be saved".into()
 }
+fn incomplete() -> Box<dyn std::error::Error> {
+    "the block index does not have all tracks and lists of this session, so it cannot be saved"
+        .into()
+}
 
 /// The whole table, read to its last byte.
 pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
     let mut r = Cursor::new(&data[table.body.clone()]);
-    let spot = |r: &mut Cursor| -> Result<Spot> {
+    let mut left = MAX_PLACES;
+    let mut spot = |r: &mut Cursor| -> Result<Spot> {
+        left = left.checked_sub(1).ok_or_else(unknown)?;
         let at = table.body.end - r.rest().len();
         Ok(Spot { at, old: r.u32()? })
     };
@@ -59,30 +80,37 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
             return Err(unknown());
         }
         let mut entry = Entry {
-            path: vec![],
+            levels: vec![],
             list: false,
-            around: vec![],
             blocks: vec![],
         };
-        for level in 0..levels {
-            entry.path.push(r.u16()?);
-            let start = spot(&mut r)?;
-            if (level == 0) != (start.old == NOWHERE) {
+        for level in 1..=levels {
+            let kind = r.u16()?;
+            let around = spot(&mut r)?;
+            if (level == 1) != (around.old == NOWHERE) {
                 return Err(unknown());
             }
-            if level > 0 {
-                entry.around.push(start);
+            let row = match (r.u8()?, r.u32()?) {
+                (0, 0) => None,
+                (1, row) => Some(row),
+                _ => return Err(unknown()),
+            };
+            if level == levels {
+                entry.list = row.is_some();
+                if row.is_some_and(|r| r > 0) {
+                    return Err(unknown());
+                }
             }
-            let (list, row) = (r.u8()?, r.u32()?);
-            if list > 1 {
-                return Err(unknown());
-            }
-            entry.list = list == 1 && row == 0;
+            entry.levels.push(Level {
+                kind,
+                around: (level > 1).then_some(around),
+                row,
+            });
         }
         for _ in 0..r.u32()? {
             let (tag, bytes, count) = (r.u8()?, r.u16()?, r.u16()?);
             let odd = tag != 1 || usize::from(bytes) != 4 * usize::from(count);
-            if odd || entry.list && count != 1 {
+            if odd || count == 0 || entry.list && count != 1 {
                 return Err(unknown());
             }
             for _ in 0..count {
@@ -106,107 +134,178 @@ pub(super) fn entries(data: &[u8], table: &Block) -> Result<Vec<Entry>> {
 fn start(block: &Block) -> usize {
     block.body.start - AHEAD
 }
-/// A block behind those around it, from the outside in.
-type Chain<'a> = Vec<&'a Block>;
-fn sort<'a>(
-    blocks: &'a [Block],
-    around: &mut (Path, Chain<'a>),
-    out: &mut BTreeMap<Path, Vec<Chain<'a>>>,
-) {
-    for block in blocks {
-        around.0.push(block.kind);
-        around.1.push(block);
-        let all = out.entry(around.0.clone()).or_default();
-        all.push(around.1.clone());
-        sort(&block.children, around, out);
-        around.0.pop();
-        around.1.pop();
+/// Every block of the document with the one around it, in the order they start.
+#[derive(Default)]
+struct Map<'a> {
+    all: Vec<(&'a Block, usize)>,
+    /// Numbers for the kinds from the outermost block to a block.
+    paths: BTreeMap<(usize, u16), usize>,
+    /// The blocks on each path.
+    on: Vec<Vec<usize>>,
+}
+/// Stands for no block around, and for the path that leads to none.
+const TOP: usize = usize::MAX;
+impl<'a> Map<'a> {
+    fn add(&mut self, blocks: &'a [Block], around: usize, path: usize) {
+        for block in blocks {
+            let next = self.on.len();
+            let own = *self.paths.entry((path, block.kind)).or_insert(next);
+            if own == next {
+                self.on.push(vec![]);
+            }
+            let place = self.all.len();
+            self.on[own].push(place);
+            self.all.push((block, around));
+            self.add(&block.children, place, own);
+        }
+    }
+    fn path(&self, entry: &Entry) -> Result<usize> {
+        let step = |path, level: &Level| self.paths.get(&(path, level.kind)).copied();
+        let path = entry.levels.iter().try_fold(TOP, step);
+        path.ok_or_else(unknown)
+    }
+    fn block(&self, place: usize) -> &'a Block {
+        self.all[place].0
     }
 }
-/// The rows of a list lie right behind their number. Blocks ahead of that, and
-/// those that follow the rows, have entries of their own. The number comes from the
-/// document, not from the index, so a row without an entry shows.
-fn rows<'a>(data: &[u8], list: &'a Block, count: usize) -> Result<&'a [Block]> {
-    let all = &list.children;
-    let said = |n: usize| -> Option<usize> {
-        let end = start(&all[n]);
-        let ahead = end.checked_sub(4).filter(|a| *a >= list.body.start)?;
-        Some(u32::from_le_bytes(data[ahead..end].try_into().ok()?) as usize)
+
+/// Which children of a list are its rows. The list starts with their number, and
+/// they lie right behind it. It comes from the document, not from the index, so a
+/// row without an entry shows.
+fn rows(data: &[u8], list: &Block, count: usize) -> Result<Range<usize>> {
+    let kids = &list.children;
+    let first = match list.kind {
+        TRACKS => {
+            let half = kids.iter().take(count).filter(|k| k.kind == TRACK);
+            half.count()
+        }
+        _ => 0,
     };
-    let rows = match (0..all.len()).rfind(|&n| said(n) == Some(count)) {
-        Some(n) => n.checked_add(count).and_then(|end| all.get(n..end)),
-        None if count == 0 && all.is_empty() => Some(&all[..]),
-        None => None,
+    let number = match first {
+        0 => list.body.start,
+        n => kids[n - 1].body.end,
     };
-    let adjoin = |r: &&[Block]| r.windows(2).all(|w| w[0].body.end == start(&w[1]));
-    rows.filter(adjoin).ok_or_else(|| {
-        "the block index does not have all tracks and lists of this session, so it cannot be saved"
-            .into()
-    })
+    let rows = first..first + count;
+    let found = kids.get(rows.clone()).ok_or_else(incomplete)?;
+    // Without tracks their list has no known place for the number.
+    if list.kind == TRACKS && count == 0 {
+        return match kids.iter().any(|k| k.kind == TRACK) {
+            true => Err(incomplete()),
+            false => Ok(rows),
+        };
+    }
+    let said = data[number..list.body.end].first_chunk::<4>();
+    let mut at = number + 4;
+    let adjoin = found.iter().all(|row| {
+        let is = start(row) == at;
+        at = row.body.end;
+        is
+    });
+    let said = said.is_some_and(|n| u32::from_le_bytes(*n) as usize == count);
+    if !said || !adjoin || list.kind == TRACKS && first != count {
+        return Err(incomplete());
+    }
+    Ok(rows)
 }
 
 /// Where the blocks that the table names are now. Old numbers only tell which
 /// are the same and in what order, so they can be out of date. Every one of them
 /// has to find its block, or nothing is written.
 fn renewed(data: &[u8], blocks: &[Block], entries: &[Entry]) -> Result<Vec<(Spot, usize)>> {
-    let mut all = BTreeMap::new();
-    sort(blocks, &mut Default::default(), &mut all);
+    // The pointer and the index itself are not in it.
+    let tables = blocks.get(1..blocks.len() - 1).ok_or_else(unknown)?;
+    let mut map = Map::default();
+    map.add(tables, TOP, TOP);
+    // The rows of each list, by its place.
+    let mut lists = BTreeMap::new();
     let mut in_list = BTreeSet::new();
-    let mut lists = Vec::new();
-    for entry in entries.iter().filter(|e| e.list) {
-        let Some([list]) = all.get(&entry.path).map(Vec::as_slice) else {
+    let mut out = Vec::new();
+    let mut last = Vec::new();
+    // Several entries can share the blocks on one path.
+    let mut wanted = BTreeMap::<usize, BTreeMap<u32, usize>>::new();
+    for entry in entries {
+        let path = map.path(entry)?;
+        if !entry.list {
+            let olds = entry.blocks.iter().map(|s| (s.old, TOP));
+            wanted.entry(path).or_default().extend(olds);
+            continue;
+        }
+        let [place] = map.on[path][..] else {
             return Err(unknown());
         };
-        let own = *list.last().ok_or_else(unknown)?;
-        let rows = rows(data, own, entry.blocks.len() - 1)?;
-        in_list.extend(rows.iter().map(start));
-        lists.push((entry, list, rows));
-    }
-    let mut out = Vec::new();
-    // The levels lead to this block.
-    let lead = |out: &mut Vec<_>, entry: &Entry, chain: &Chain| {
-        let around = entry.around.iter().zip(chain);
-        out.extend(around.map(|(spot, block)| (*spot, start(block))));
-    };
-    for (entry, list, rows) in lists {
-        lead(&mut out, entry, list);
-        let blocks = list.last().copied().into_iter().chain(rows);
-        out.extend(entry.blocks.iter().copied().zip(blocks.map(start)));
-    }
-    // Several entries can share the blocks of one kind.
-    let mut wanted = BTreeMap::<&Path, BTreeMap<u32, Option<&Chain>>>::new();
-    let others = || entries.iter().filter(|e| !e.list);
-    for entry in others() {
-        let olds = entry.blocks.iter().map(|s| (s.old, None));
-        wanted.entry(&entry.path).or_default().extend(olds);
+        // Reading the same list again and again would take forever.
+        if lists.contains_key(&place) {
+            return Err(unknown());
+        }
+        let list = map.block(place);
+        let rows = rows(data, list, entry.blocks.len() - 1)?;
+        let starts = list.children[rows.clone()].iter().map(start);
+        in_list.extend(starts.clone());
+        let own = [start(list)].into_iter().chain(starts);
+        out.extend(entry.blocks.iter().copied().zip(own));
+        lists.insert(place, rows);
+        last.push((entry, place));
     }
     for (path, olds) in &mut wanted {
-        let found = all.get(*path).map_or(&[][..], Vec::as_slice);
+        let found = &map.on[*path];
         // Rows can have blocks of their kind next to them.
-        let apart = found.iter().filter(|c| {
-            let own = c.last().map(|b| start(b));
-            own.is_some_and(|b| !in_list.contains(&b))
-        });
-        let apart = apart.collect::<Vec<_>>();
+        let apart = found
+            .iter()
+            .filter(|p| !in_list.contains(&start(map.block(**p))));
         let found = match found.len() == olds.len() {
-            true => found.iter().collect(),
-            false => apart,
+            true => found.clone(),
+            false => apart.copied().collect(),
         };
         if found.len() != olds.len() {
             return Err(unknown());
         }
-        for (old, chain) in olds.values_mut().zip(found) {
-            *old = Some(chain);
+        olds.values_mut().zip(found).for_each(|(o, p)| *o = p);
+    }
+    for entry in entries.iter().filter(|e| !e.list) {
+        let places = &wanted[&map.path(entry)?];
+        // The levels lead to one block, so a row says nothing about others.
+        let picks = entry.levels.iter().any(|l| l.row.is_some());
+        if picks && entry.blocks.len() > 1 {
+            return Err(unknown());
+        }
+        let mut own = entry.blocks.iter().map(|s| places[&s.old]);
+        let new = own.clone().map(|p| start(map.block(p)));
+        out.extend(entry.blocks.iter().copied().zip(new));
+        last.push((entry, own.next_back().ok_or_else(unknown)?));
+    }
+    for (entry, mut place) in last {
+        for pair in entry.levels.windows(2).rev() {
+            let next = start(map.block(place));
+            place = map.all[place].1;
+            let list = map.block(place);
+            out.extend(pair[1].around.map(|spot| (spot, start(list))));
+            let right = match (lists.get(&place), pair[0].row) {
+                (None, row) => row.is_none(),
+                (Some(rows), row) => {
+                    let kid = list.children.partition_point(|k| start(k) < next);
+                    match row {
+                        // Ahead of the rows are only the other half of the tracks.
+                        None => kid < rows.start,
+                        Some(row) if kid < rows.end => {
+                            kid >= rows.start && kid - rows.start + 1 == row as usize
+                        }
+                        Some(row) => row == 0 || row as usize == rows.len(),
+                    }
+                }
+            };
+            if !right {
+                return Err(unknown());
+            }
         }
     }
-    for entry in others() {
-        let mut last = None;
-        for spot in &entry.blocks {
-            let chain = wanted[&entry.path][&spot.old].ok_or_else(unknown)?;
-            out.push((*spot, chain.last().map_or(0, |b| start(b))));
-            last = Some(chain);
-        }
-        lead(&mut out, entry, last.ok_or_else(unknown)?);
+    // Every table has one entry.
+    let single = entries.iter().filter(|e| e.levels.len() == 1);
+    let named = single.flat_map(|e| &e.blocks[..if e.list { 1 } else { e.blocks.len() }]);
+    let mut named = named.map(|s| s.old).collect::<Vec<_>>();
+    named.sort_unstable();
+    let once = named.is_sorted_by(|a, b| a < b);
+    if !once || named.len() != tables.len() {
+        return Err(incomplete());
     }
     // One old number is one block, and blocks do not change places.
     let mut order = BTreeMap::new();
@@ -227,24 +326,26 @@ pub(super) fn pointer(data: &[u8]) -> Option<u32> {
 }
 /// Brings the index of a document without its mask up to date. `pointed` is what
 /// the original had for its place.
-pub(super) fn refresh(data: &mut [u8], pointed: Option<u32>) -> Result<()> {
-    let c = Container::parse(&unmask(data))?;
+pub(super) fn refresh(data: Vec<u8>, pointed: Option<u32>) -> Result<Vec<u8>> {
+    let c = Container::plain(data)?;
     let (Some(first), Some(table)) = (c.blocks.first(), c.top(TABLE)?) else {
         return Err("this session has no block index, so it cannot be saved".into());
     };
-    if first.body.end != POINTER.end || table.body.end != data.len() {
+    if first.body.end != POINTER.end || table.body.end != c.data().len() {
         return Err(unknown());
     }
-    let entries = entries(data, table).map_err(|_| unknown())?;
+    let entries = entries(c.data(), table).map_err(|_| unknown())?;
     // The table comes last.
     let mut spots = entries.iter().flat_map(Entry::spots);
     if spots.any(|s| Some(s.old) >= pointed) {
         return Err(unknown());
     }
-    for (spot, new) in renewed(data, &c.blocks, &entries)? {
-        let new = u32::try_from(new)?;
-        data[spot.at..spot.at + 4].copy_from_slice(&new.to_le_bytes());
+    let own = u32::try_from(start(table))?;
+    let new = renewed(c.data(), &c.blocks, &entries)?;
+    let mut data = c.into_data();
+    for (spot, new) in new {
+        data[spot.at..spot.at + 4].copy_from_slice(&u32::try_from(new)?.to_le_bytes());
     }
-    data[POINTER].copy_from_slice(&u32::try_from(start(table))?.to_le_bytes());
-    Ok(())
+    data[POINTER].copy_from_slice(&own.to_le_bytes());
+    Ok(data)
 }
