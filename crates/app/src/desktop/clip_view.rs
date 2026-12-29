@@ -56,8 +56,14 @@ pub(super) fn lead(clip: &Clip) -> i64 {
     let lead = i128::from(at) - i128::from(clip.start);
     i64::try_from(lead).unwrap_or_default()
 }
-/// The outline and name of every clip group.
-pub(super) fn groups(p: &egui::Painter, clips: &[Clip], lane: Rect, x: impl Fn(u64) -> f32) {
+/// The outline of every clip group, and its name when names are on.
+pub(super) fn groups(
+    p: &egui::Painter,
+    clips: &[Clip],
+    names: bool,
+    lane: Rect,
+    x: impl Fn(u64) -> f32,
+) {
     let mut seen = std::collections::BTreeSet::new();
     for clip in clips {
         let Some(group) = clip.props.groups.first() else {
@@ -75,7 +81,7 @@ pub(super) fn groups(p: &egui::Painter, clips: &[Clip], lane: Rect, x: impl Fn(u
         }
         let edge = Stroke::new(1_f32, C::from_gray(230));
         p.rect_stroke(place, 1., edge, egui::StrokeKind::Inside);
-        if group.pass.is_none() && seen.width() > 14. && seen.height() > 20. {
+        if names && group.pass.is_none() && seen.width() > 14. && seen.height() > 20. {
             let name = match group.name.is_empty() {
                 true => format!("Group · {}", name(clip)),
                 false => name(clip),
@@ -233,10 +239,12 @@ impl Look<'_> {
     fn labels(&self, ui: &egui::Ui, p: &egui::Painter, clip: &Clip, part: Rect) {
         let plate = C::from_black_alpha(150);
         let write = |s: String| p.layout_no_wrap(s, FontId::proportional(10.), C::WHITE);
-        // The lower edge belongs to gain and locks, unless there is one line.
+        // Gain and locks take the lower edge, or share the only line.
         let single = part.height() < 28.;
         let lower = part.bottom() - 1.;
-        let floor = if single { lower } else { lower - 13. };
+        let marks = marks(clip);
+        let below = self.show.gain_info || !marks.is_empty();
+        let floor = if below && !single { lower - 13. } else { lower };
         // A clip group carries one name for all of its clips.
         let alone = clip.props.groups.iter().all(|g| g.pass.is_some());
         let named = (self.show.name && alone).then(|| name(clip));
@@ -245,17 +253,20 @@ impl Look<'_> {
             [(self.time)(clip.start), (self.time)(end)]
         });
         let mut at = part.left_top() + vec2(1., 1.);
-        let mut left = at.x;
+        let (first, mut left, mut wide) = (at, at.x, 0_f32);
         for text in named.into_iter().chain(times.into_iter().flatten()) {
             let label = write(text);
             let size = label.size() + vec2(6., 0.);
-            if at.y + size.y > floor + 1. {
-                break;
+            if at.y + size.y > floor + 1. && at.y > first.y {
+                // The rest goes beside what is there.
+                at = pos2(at.x + wide + 2., first.y);
+                wide = 0.;
             }
             let place = Rect::from_min_size(at, size);
             p.rect_filled(place, 1., plate);
             p.galley(place.min + vec2(3., 0.), label, C::WHITE);
             at.y += size.y + 1.;
+            wide = wide.max(size.x);
             if single {
                 left = place.right() + 2.;
             }
@@ -273,7 +284,7 @@ impl Look<'_> {
             left = place.right() + 2.;
         }
         let mut right = part.right() - 2.;
-        for (mark, icon) in marks(clip) {
+        for (mark, icon) in marks {
             let label = write(if icon { String::new() } else { mark.into() });
             let wide = if icon { 14. } else { label.size().x + 6. };
             if right - wide < left {
@@ -291,16 +302,24 @@ impl Look<'_> {
     }
 }
 
-/// The shadow that a clip casts to both sides, on the clip in `on`.
-pub(super) fn shadow(p: &egui::Painter, caster: Rect, on: Rect) {
+/// The shadows that clips above cast to both sides on the clip in `on`.
+pub(super) fn shadows(p: &egui::Painter, above: impl Iterator<Item = Rect>, on: Rect) {
     const WIDE: f32 = 9.;
     let p = p.with_clip_rect(on.intersect(p.clip_rect()));
-    for (edge, away) in [(caster.left(), -WIDE), (caster.right(), WIDE)] {
-        if !(on.left()..=on.right()).contains(&edge) {
-            continue;
+    // Clips stacked on one place share one shadow.
+    let mut edges = std::collections::BTreeSet::new();
+    for clip in above {
+        if clip.left() > on.left() && clip.left() - WIDE < on.right() {
+            edges.insert((clip.left().round() as i32, false));
         }
+        if clip.right() < on.right() && clip.right() + WIDE > on.left() {
+            edges.insert((clip.right().round() as i32, true));
+        }
+    }
+    for (edge, right) in edges {
+        let away = if right { WIDE } else { -WIDE };
         let mut mesh = egui::Mesh::default();
-        for (x, dark) in [(edge, 150), (edge + away, 0)] {
+        for (x, dark) in [(edge as f32, 150), (edge as f32 + away, 0)] {
             for y in [on.top(), on.bottom()] {
                 mesh.colored_vertex(pos2(x, y), C::from_black_alpha(dark));
             }
@@ -538,5 +557,58 @@ mod tests {
             window.frame(vec![]);
         }
         Ok(())
+    }
+    #[test]
+    fn times_find_room_beside_the_name() {
+        let show = Shows {
+            times: true,
+            all_channels: true,
+            ..Default::default()
+        };
+        let all = ["Vox", "0", "100", "0 dB"];
+        // A clip on a small track, mono and with both sides shown.
+        assert_eq!(texts(&drawn(&clip(), show, 41., 1)), all);
+        assert_eq!(texts(&drawn(&clip(), show, 41., 2)), [all, all].concat());
+        for (tall, sides) in [(41., 1), (41., 2), (95., 1)] {
+            let shapes = drawn(&clip(), show, tall, sides);
+            let places = shapes.iter().filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                _ => None,
+            });
+            let places = places.collect::<Vec<_>>();
+            for (n, a) in places.iter().enumerate() {
+                assert!(a.bottom() <= tall + 1., "{a:?}");
+                let clear = places[n + 1..]
+                    .iter()
+                    .all(|b| !a.shrink(1.).intersects(b.shrink(1.)));
+                assert!(clear, "{tall} {sides} {places:?}");
+            }
+        }
+    }
+    #[test]
+    fn a_hidden_name_hides_that_of_a_group() -> Result<()> {
+        let mut window = Window::new()?;
+        let clips = &mut window.studio.doc.as_mut().unwrap().tracks[0].clips;
+        let group = serde_json::json!({"id": 1, "name": "Verse", "start": 0, "frames": 48_000});
+        clips[0].props.groups = vec![serde_json::from_value(group)?];
+        for on in [true, false] {
+            window.studio.clip_show.name = on;
+            window.shapes(vec![]);
+            let all = texts(&window.shapes(vec![]));
+            assert_eq!(all.iter().any(|t| t == "Verse"), on);
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_stack_of_clips_casts_one_shadow() {
+        let ctx = egui::Context::default();
+        let on = Rect::from_min_size(pos2(0., 0.), vec2(100., 50.));
+        let out = ctx.run(Default::default(), |ctx| {
+            let same = std::iter::repeat_n(on, 500);
+            let inner = std::iter::repeat_n(on.with_min_x(40.), 500);
+            shadows(&ctx.debug_painter(), same.chain(inner), on);
+        });
+        let shade = |s: &&egui::epaint::ClippedShape| matches!(s.shape, egui::Shape::Mesh(_));
+        assert_eq!(out.shapes.iter().filter(shade).count(), 1);
     }
 }
