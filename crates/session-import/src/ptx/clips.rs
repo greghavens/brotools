@@ -49,7 +49,7 @@ impl Heard {
         }
         let fits = fade_in.checked_add(fade_out)? <= clip.frames;
         let mut props = clip.props.clone();
-        props.color = None;
+        (props.color, props.moved) = (None, 0);
         let plain = clip.gain == 1. && props.is_plain();
         (plain && clip.frames > 0 && fits).then_some(Self {
             start: clip.start,
@@ -355,10 +355,10 @@ impl Lane<'_> {
     /// together with every fade that touches it.
     fn kept(&self) -> Option<Vec<Option<usize>>> {
         // Every field shows in this form, so equal text is an equal clip. The
-        // color is reported on its own.
+        // color and what Quantize did are reported on their own.
         let whole = |c: &Clip| {
             let mut c = c.clone();
-            c.props.color = None;
+            (c.props.color, c.props.moved) = (None, 0);
             format!("{c:?}")
         };
         let mut free = HashMap::<_, VecDeque<usize>>::new();
@@ -807,11 +807,12 @@ pub(super) fn relay(
     Ok(out)
 }
 
-/// Colors are reported on their own and keep no clip from being written.
+/// Colors and what Quantize did are reported on their own and keep no clip from
+/// being written.
 pub(super) fn uncolored(clips: &[Clip]) -> Vec<Clip> {
     let mut clips = clips.to_vec();
     for clip in &mut clips {
-        clip.props.color = None;
+        (clip.props.color, clip.props.moved) = (None, 0);
     }
     clips
 }
