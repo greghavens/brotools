@@ -152,6 +152,13 @@ fn a_heard_input_never_stops_for_playback_or_a_take() -> Result<()> {
             heard.extend(desk.steps(20));
             playback.ctrl.command.store(PAUSE, SeqCst);
             heard.extend(desk.steps(3));
+            // As the window does, wait for what is still on its way in.
+            let since = Instant::now();
+            while !take.reached_out() {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                heard.extend(desk.steps(1));
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let done = take.finish();
             assert_eq!((done.takes.len(), done.errors.len()), (1, 0));
             assert!(!done.takes[0].partial);
