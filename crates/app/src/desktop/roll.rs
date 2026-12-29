@@ -723,6 +723,15 @@ impl Hand {
         self.turn += 1;
         self.hold(doc, chosen);
     }
+    /// Choose notes that an operation changed. Chosen time goes on only if it
+    /// still stands for them and no others.
+    pub fn keep(&mut self, doc: &Session, score: &Score, tracks: &[usize], notes: BTreeSet<Id>) {
+        let covers = |s| begun(doc, score, &self.covered(tracks), s) == notes;
+        if !self.span.as_ref().is_some_and(covers) {
+            (self.span, self.scope) = (None, None);
+        }
+        self.choose(doc, notes);
+    }
     fn hold(&mut self, doc: &Session, chosen: BTreeSet<Id>) {
         self.seen.clear();
         for (t, _) in &chosen {
