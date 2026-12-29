@@ -29,6 +29,8 @@ pub mod midi;
 mod naming;
 pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 mod pan;
+mod performance;
+pub use performance::{Duration, Length, Level, Notes, Pitch, Ramp, Velocity};
 mod phrases;
 pub use phrases::{Close, Paste, Phrase};
 pub mod plugins;
