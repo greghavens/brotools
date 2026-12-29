@@ -1259,6 +1259,7 @@ fn a_fault_of_an_unwanted_file_is_told_and_the_file_deleted() -> Result<()> {
             temp,
             path: armed.path.clone(),
             channels: 1,
+            depth: armed.depth,
         })
     };
     let files = armed.iter().enumerate().map(file);
