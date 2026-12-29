@@ -216,9 +216,13 @@ fn a_change_waits_for_the_block_that_reads() {
     let line = Arc::<Line>::default();
     assert!(!line.enter());
     let own = line.clone();
-    let change = std::thread::spawn(move || Change::new(own));
-    std::thread::sleep(Duration::from_millis(20));
-    assert!(line.changing.load(SeqCst) && !change.is_finished());
+    let change = std::thread::spawn(move || Change::new(own, Duration::MAX));
+    while !line.changing.load(SeqCst) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    // However late this thread is, the other one cannot have gone on.
+    assert!(!change.is_finished());
     line.leave();
     let change = change.join().unwrap();
     // Blocks go on without it, and hold nobody up.
@@ -226,9 +230,8 @@ fn a_change_waits_for_the_block_that_reads() {
     drop(change);
     assert!(!line.enter());
     // A driver that hangs cannot hang the window.
-    let since = Instant::now();
-    drop(Change::new(line));
-    assert!(since.elapsed() < Duration::from_secs(5));
+    drop(Change::new(line.clone(), Duration::from_millis(1)));
+    assert!(!line.changing.load(SeqCst));
 }
 #[test]
 fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
