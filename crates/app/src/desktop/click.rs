@@ -136,45 +136,91 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
     Some(own)
 }
 
+/// The last count-off. Its player goes on through edits as it began, and only
+/// its faders and controls follow the session.
+#[derive(Default)]
+pub(super) struct Counted {
+    pub beats: u64,
+    pub frames: u64,
+    /// The strips it plays through, and how many frozen inserts each left out.
+    strips: Vec<(Track, usize)>,
+    /// Where those went in the session.
+    trail: plugins::Trail,
+}
+impl Counted {
+    pub fn follow(&mut self, trail: &plugins::Trail) {
+        self.trail.join(trail);
+    }
+    /// Sets its faders. `levels` has those of the session, as they are heard.
+    pub fn level(&self, levels: &[Track], mixer: &brotools_engine::Mixer) {
+        for (i, (strip, _)) in self.strips.iter().enumerate() {
+            let level = self.trail.track(i).and_then(|i| levels.get(i));
+            if level.is_none_or(|level| !mixer.set(i, level)) {
+                // It is gone, or pans in another way now.
+                let mut strip = strip.clone();
+                strip.mute = true;
+                mixer.set(i, &strip);
+            }
+        }
+    }
+    /// Sets its plug-in controls. One that is gone is bypassed.
+    pub fn wire(&self, doc: &Session, click: &Click, all: &brotools_engine::plugins::Controls) {
+        for (i, ((strip, held), live)) in self.strips.iter().zip(all.iter()).enumerate() {
+            for (n, (insert, live)) in strip.inserts.iter().zip(live).enumerate() {
+                let Some(live) = live else { continue };
+                let now = self.trail.insert(i, held + n);
+                let now = now.and_then(|(t, n)| doc.tracks.get(t)?.inserts.get(n));
+                match now {
+                    Some(now) => live.update(&click.counted(now)),
+                    None => live.update(&Insert {
+                        bypass: true,
+                        ..insert.clone()
+                    }),
+                }
+            }
+        }
+    }
+}
+
 impl Studio {
     /// What passes before the session plays from `at`.
     pub(super) fn count_in(&mut self, doc: &Session, at: u64) -> stage::Count {
         let bars = Bars::new(doc, &self.score);
-        self.counted = self.count.beats(at, self.click.records, &bars);
-        self.counted_from = at;
-        self.counting(doc)
-    }
-    /// The last count-off, all of it, with the clicks of `doc`.
-    pub(super) fn counting(&mut self, doc: &Session) -> stage::Count {
-        let (beats, frames) = self.counted;
-        let bars = Bars::new(doc, &self.score);
-        let mut own = counting(doc, &bars, self.counted_from, frames);
+        let (beats, frames) = self.count.beats(at, self.click.records, &bars);
+        let mut own = counting(doc, &bars, at, frames);
         // It can still be turned on while the bars pass.
         for track in own.iter_mut().flat_map(|own| &mut own.tracks) {
             for insert in &mut track.inserts {
                 *insert = self.click.counted(insert).into_owned();
             }
         }
-        let player = own.and_then(|own| match self.clicker(doc, &own) {
+        self.counted = Counted {
+            beats,
+            frames,
+            trail: plugins::Trail::new(doc),
+            strips: vec![],
+        };
+        let player = own.and_then(|own| match self.clicker(doc, own) {
             Ok(player) => Some(player),
             Err(e) => {
                 self.status = format!("Error · the count-off is silent: {e}");
                 None
             }
         });
-        stage::Count {
-            frames,
-            beats,
-            player,
-        }
+        stage::Count { frames, player }
     }
-    fn clicker(&mut self, doc: &Session, own: &Session) -> Result<Player> {
+    fn clicker(&mut self, doc: &Session, own: Session) -> Result<Player> {
         let player = own.metered(&self.path, &mut self.pool)?;
-        let mixer = player.mixer();
-        for (i, mut level) in groups::levels(doc, &self.solo)?.into_iter().enumerate() {
+        let mut levels = groups::levels(doc, &self.solo)?;
+        for (i, level) in levels.iter_mut().enumerate() {
             level.mute |= self.silent(i, &doc.tracks[i]);
-            mixer.set(i, &level);
         }
+        let clicks = clicking(doc);
+        let strips = own.tracks.into_iter().zip(&doc.tracks).enumerate();
+        let strips =
+            strips.map(|(i, (own, t))| (own, if clicks.contains(&i) { held(t) } else { 0 }));
+        self.counted.strips = strips.collect();
+        self.counted.level(&levels, &player.mixer());
         Ok(player)
     }
     /// The Metronome Click button, and Options > Click.
