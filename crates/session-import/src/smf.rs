@@ -103,6 +103,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
