@@ -363,6 +363,13 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let (bytes, lost) = saved(raw, audio, &project, &now);
     println!("{moved} strips saved, {} differences", lost.len());
     lost.iter().take(12).for_each(|l| println!("  {l}"));
+    // An inactive strip is silent whatever its mute says. All else has to go in.
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
+    for line in &lost {
+        let name = line.strip_suffix(": mute");
+        let off = |name: &str| strips.iter().any(|s| s.name == name && !s.active);
+        assert!(name.is_some_and(off), "{line}");
+    }
     assert_eq!(bytes.len(), raw.len());
 }
 /// Moves and renames every marker, and adds one.
