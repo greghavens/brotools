@@ -289,3 +289,534 @@ fn the_system_learns_that_something_was_copied() -> Result<()> {
     assert!(w.labels() && !w.labels());
     Ok(())
 }
+
+/// The key and start of each note on a track.
+fn notes(doc: &Session, track: usize) -> Vec<(u8, u64)> {
+    let events = &doc.tracks[track].midi.as_ref().unwrap().events;
+    let on = events.iter().filter(|e| e.status == 0x90);
+    on.map(|e| (e.data[0], e.tick)).collect()
+}
+/// The same window with a second instrument below the first, which plays
+/// another note at the same time.
+fn two_keys() -> Result<Window> {
+    let mut w = window()?;
+    let mut doc = w.now();
+    let mut pad = Track::auxiliary("Pad".into());
+    pad.routing.auxiliary = false;
+    let events = vec![
+        event(0, 0x90, &[72, 80]),
+        event(100, 0x80, &[72, 0]),
+        event(100, 0xff, &[]),
+    ];
+    pad.midi = Some(MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: events.into(),
+    });
+    doc.tracks.push(pad);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)?;
+    Ok(w)
+}
+
+#[test]
+fn notes_are_cut_and_pasted() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Copy(true));
+    w.fine();
+    let cut = w.now();
+    assert_eq!((notes(&cut, 3), notes(&cut, 4)), (vec![], vec![(72, 0)]));
+    // At the cursor of the track it was cut from, and then on another.
+    w.studio.cursor = 40_000;
+    w.studio.action(Action::Paste);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 800)]);
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 40_000..60_000);
+    // What is there gives way.
+    w.mark(0..0, (4, 4));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let made = w.now();
+    assert_eq!(notes(&made, 4), [(60, 0)]);
+    let wheel = |t: usize| {
+        let events = &made.tracks[t].midi.as_ref().unwrap().events;
+        events.iter().filter(|e| e.status == 0xb0).count()
+    };
+    assert_eq!((wheel(3), wheel(4)), (1, 1));
+    for (new, old) in made.tracks.iter().zip(&before.tracks) {
+        assert_eq!(new.clips, old.clips);
+    }
+    assert_eq!(w.studio.history.done(), 3);
+    for _ in 0..3 {
+        w.studio.action(Action::Undo(false));
+    }
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn audio_and_notes_go_to_tracks_of_their_kind() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    // Audio, a bus and an instrument.
+    w.mark(0..20_000, (1, 3));
+    w.studio.action(Action::Copy(false));
+    w.fine();
+    w.mark(40_000..40_000, (0, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let doc = w.now();
+    let own = before.copy_range(1, 0..20_000)?;
+    assert!(!own.is_empty());
+    assert_eq!(doc.copy_range(0, 40_000..60_000)?, own);
+    assert_eq!(doc.tracks[1], before.tracks[1]);
+    assert_eq!(doc.tracks[2], before.tracks[2]);
+    assert_eq!(notes(&doc, 3), [(60, 0), (60, 800)]);
+    assert_eq!(doc.tracks[4], before.tracks[4]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.now(), before);
+    // No audio track is left from here on, so nothing is pasted at all.
+    w.mark(40_000..40_000, (4, 4));
+    w.studio.action(Action::Paste);
+    assert!(
+        w.studio.status.contains("do not match"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(w.now(), before);
+    // Audio alone still needs an audio track.
+    w.mark(0..20_000, (0, 0));
+    w.studio.action(Action::Copy(false));
+    w.mark(0..0, (3, 3));
+    w.studio.action(Action::Paste);
+    assert!(
+        w.studio.status.contains("audio lane"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn merging_keeps_the_notes_that_are_there() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    w.mark(0..20_000, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(0..0, (4, 4));
+    w.studio.action(do_(Special::Merge));
+    w.fine();
+    assert_eq!(w.studio.status, "Merged MIDI");
+    let doc = w.now();
+    let mut all = notes(&doc, 4);
+    all.sort();
+    assert_eq!(all, [(60, 0), (72, 0)]);
+    assert_eq!(doc.tracks[..4], before.tracks[..4]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.now(), before);
+    // Controllers alone merge as well.
+    w.mark(0..20_000, (3, 3));
+    w.studio.copy_special(Moves::All, false)?;
+    w.mark(0..0, (4, 4));
+    w.studio.action(do_(Special::Merge));
+    w.fine();
+    let events = w.now().tracks[4].midi.clone().unwrap().events;
+    assert!(events.contains(&event(200, 0xb0, &[1, 90])));
+    assert_eq!(notes(&w.now(), 4), [(72, 0)]);
+    // Audio has nothing to merge.
+    let before = w.now();
+    w.mark(0..20_000, (0, 0));
+    w.studio.action(Action::Copy(false));
+    w.studio.action(do_(Special::Merge));
+    assert!(w.studio.status.starts_with("Error"));
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn notes_fill_the_selection() -> Result<()> {
+    let mut w = two_keys()?;
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(40_000..90_000, (4, 4));
+    w.studio.action(do_(Special::Paste { fill: true }));
+    w.fine();
+    let made = [(72, 0), (60, 800), (60, 1200), (60, 1600)];
+    assert_eq!(notes(&w.now(), 4), made);
+    assert_eq!(w.studio.history.done(), 1);
+    Ok(())
+}
+#[test]
+fn clearing_takes_notes_along_and_shuffle_closes_the_gap() -> Result<()> {
+    let mut w = two_keys()?;
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(40_000..40_000, (3, 3));
+    w.studio.action(Action::Paste);
+    let before = w.now();
+    // Shorter than a tick, only the audio changes.
+    w.mark(10_001..10_020, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    let doc = w.now();
+    assert_ne!(doc.tracks[0].clips, before.tracks[0].clips);
+    assert_eq!(doc.tracks[3], before.tracks[3]);
+    w.studio.action(Action::Undo(false));
+    w.studio.mode = tools::Mode::Shuffle;
+    w.mark(0..20_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    let doc = w.now();
+    assert_eq!(notes(&doc, 3), [(60, 400)]);
+    let rest = before.copy_range(0, 20_000..30_000)?;
+    assert_eq!(doc.copy_range(0, 0..10_000)?.len(), rest.len());
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn separating_cuts_notes_unless_audio_is_selected() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    w.mark(5_000..10_000, (3, 3));
+    w.studio.action(Action::SeparateRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 0), (60, 100), (60, 200)]);
+    w.studio.action(Action::Undo(false));
+    w.mark(5_000..10_000, (0, 3));
+    w.studio.action(Action::SeparateRange);
+    w.fine();
+    let doc = w.now();
+    assert_ne!(doc.tracks[0].clips, before.tracks[0].clips);
+    assert_eq!(doc.tracks[3], before.tracks[3]);
+    Ok(())
+}
+#[test]
+fn a_frozen_instrument_keeps_its_notes() -> Result<()> {
+    let mut w = two_keys()?;
+    let freeze = |d: &mut Session| {
+        d.tracks[3].frozen = Some(Box::new(Frozen {
+            made: 1,
+            inserts: 0,
+            clips: vec![],
+        }));
+    };
+    let before = set(&mut w, freeze)?;
+    w.mark(0..20_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert_eq!(w.now(), before);
+    // Where it has nothing to clear it is no obstacle.
+    w.mark(20_000..25_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_ne!(w.now().tracks[0].clips, before.tracks[0].clips);
+    assert_eq!(w.now().tracks[3], before.tracks[3]);
+    Ok(())
+}
+/// Another tempo from a tick on, in beats a minute.
+fn tempo(doc: &mut Session, track: usize, tick: u64, bpm: u32) {
+    let midi = doc.tracks[track].midi.as_mut().unwrap();
+    let mut events = midi.events.to_vec();
+    let place = events.iter().position(|e| e.tick >= tick);
+    let new = Event {
+        meta: Some(0x51),
+        ..event(tick, 0xff, &(60_000_000 / bpm).to_be_bytes()[1..])
+    };
+    events.insert(place.unwrap_or(events.len() - 1), new);
+    // The end of the track stays last.
+    let last = events.len() - 1;
+    events[last].tick = events[last].tick.max(tick);
+    midi.events = events.into();
+}
+fn play(doc: &mut Session, track: usize, all: &[(u8, u64, u64)]) {
+    let mut events = vec![];
+    for &(key, start, stop) in all {
+        events.push(event(start, 0x90, &[key, 100]));
+        events.push(event(stop, 0x80, &[key, 0]));
+    }
+    events.sort_by_key(|e| (e.tick, e.status));
+    let end = events.last().map_or(0, |e| e.tick);
+    events.push(event(end, 0xff, &[]));
+    doc.tracks[track].midi.as_mut().unwrap().events = events.into();
+}
+
+#[test]
+fn a_closed_folder_never_passes_a_paste_on_to_the_tracks_below() -> Result<()> {
+    for both in [true, false] {
+        let mut w = two_keys()?;
+        // One track of each kind in the folder, and one of each below it.
+        set(&mut w, |d| {
+            let own = BTreeSet::from([0, 3]);
+            let own = if both { own } else { BTreeSet::from([0]) };
+            let f = d.move_to_new_folder(&own, "F", false, false).unwrap();
+            d.open_folders(&BTreeSet::from([f]), false).unwrap();
+        })?;
+        let before = w.now();
+        let find = |name: &str| before.tracks.iter().position(|t| t.name == name).unwrap();
+        let (folder, keys, pad) = (find("F"), find("Keys"), find("Pad"));
+        let audio = (0..before.tracks.len())
+            .find(|&i| before.tracks[i].kind() == Kind::Audio && !before.is_folded(i));
+        let audio = audio.unwrap();
+        w.mark(0..20_000, (audio, pad));
+        let held = w.studio.span.clone().unwrap();
+        // One audio track and one instrument.
+        w.studio.clipboard = Some(clipboard::Audio::range(&before, &held)?);
+        if !both {
+            // Of two instruments only one is wanted.
+            let mut one = tools::Span::new(audio, 0);
+            one.extend(keys.min(pad), 20_000);
+            w.studio.clipboard = Some(clipboard::Audio::range(&before, &one)?);
+        }
+        w.mark(30_000..30_000, (folder, folder));
+        w.studio.action(Action::Paste);
+        let doc = w.now();
+        assert_eq!(doc.tracks[audio], before.tracks[audio]);
+        assert_eq!(doc.tracks[pad], before.tracks[pad]);
+        if both {
+            w.fine();
+            assert_ne!(doc.tracks[keys], before.tracks[keys]);
+        } else {
+            assert!(w.studio.status.contains("do not match"));
+            assert_eq!(doc, before);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn notes_pasted_with_audio_stay_inside_its_range() -> Result<()> {
+    // A second at 120 beats a minute, put where the tempo is another.
+    for (bpm, kept) in [(60, vec![(72, 5000)]), (240, vec![(72, 5000)])] {
+        let mut w = two_keys()?;
+        set(&mut w, |d| {
+            play(d, 3, &[(60, 0, 100), (61, 700, 800)]);
+            play(d, 4, &[(72, 5000, 5100)]);
+            tempo(d, 3, 960, bpm);
+        })?;
+        let doc = w.now();
+        // The place of tick 5000 there, and a range that ends just before it.
+        let score = brotools_engine::midi::Score::compile(&doc)?;
+        let at = score.frame_at_tick(5000)? - 48_100;
+        w.mark(0..48_000, (0, 3));
+        w.studio.action(Action::Copy(false));
+        w.mark(at..at, (0, 0));
+        w.studio.paste_target = None;
+        let before = w.now();
+        // Notes go to the first instrument, which plays nothing there.
+        w.studio.action(Action::Paste);
+        w.fine();
+        let made = w.now();
+        assert_eq!(w.studio.span.as_ref().unwrap().range(), at..at + 48_000);
+        let new = notes(&made, 3).split_off(notes(&before, 3).len());
+        assert_eq!(new.len(), if bpm == 60 { 1 } else { 2 });
+        let score = brotools_engine::midi::Score::compile(&made)?;
+        for (_, tick) in &new {
+            assert!((at..at + 48_000).contains(&score.frame_at_tick(*tick)?));
+        }
+        // On the other one, what sounds after the range stays.
+        w.studio.action(Action::Undo(false));
+        let mut goal = tools::Span::new(4, at);
+        goal.extend(4, at);
+        w.studio.span = Some(goal);
+        w.studio.action(Action::Paste);
+        assert_eq!(notes(&w.now(), 4), kept);
+    }
+    Ok(())
+}
+#[test]
+fn a_range_shorter_than_a_tick_never_takes_a_note() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    // Ticks are 50 frames apart. These start on one or lie across one.
+    for range in [0..1, 0..49] {
+        w.mark(range.clone(), (0, 3));
+        w.studio.action(Action::ClearRange);
+        w.fine();
+        assert_eq!(w.now().tracks[3], before.tracks[3]);
+        w.studio.action(Action::Undo(false));
+        w.mark(range, (3, 3));
+        for a in [
+            Action::ClearRange,
+            Action::Copy(true),
+            Action::SeparateRange,
+        ] {
+            w.studio.action(a);
+            assert!(w.studio.status.contains("shorter"), "{}", w.studio.status);
+        }
+        assert_eq!(w.now(), before);
+    }
+    w.mark(5_001..5_020, (3, 3));
+    w.studio.action(Action::SeparateRange);
+    assert!(w.studio.status.contains("shorter"), "{}", w.studio.status);
+    assert_eq!(w.now(), before);
+    // A whole tick is enough, and cuts lie inside the range.
+    w.mark(5_001..10_000, (3, 3));
+    w.studio.action(Action::SeparateRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 0), (60, 101), (60, 200)]);
+    w.mark(0..50, (3, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 101), (60, 200)]);
+    Ok(())
+}
+#[test]
+fn shuffle_never_parts_notes_from_audio() -> Result<()> {
+    let mut w = two_keys()?;
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 0, 100), (61, 960, 1000)]);
+        play(d, 4, &[]);
+        tempo(d, 3, 480, 60);
+    })?;
+    let before = w.now();
+    w.studio.mode = tools::Mode::Shuffle;
+    w.mark(0..24_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    assert!(
+        w.studio.status.contains("tempo changes"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(w.now(), before);
+    // Alone the notes close up by ticks.
+    w.mark(0..24_000, (3, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(61, 480)]);
+    w.studio.action(Action::Undo(false));
+    // Behind the change everything keeps together.
+    w.mark(24_000..48_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 0), (61, 720)]);
+    Ok(())
+}
+#[test]
+fn a_paste_that_changes_nothing_keeps_what_can_be_redone() -> Result<()> {
+    let mut w = two_keys()?;
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(0..20_000, (4, 4));
+    w.studio.action(Action::ClearRange);
+    let cleared = w.now();
+    w.studio.action(Action::Undo(false));
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    assert_eq!(w.studio.history.done(), 0);
+    w.studio.action(Action::Undo(true));
+    assert_eq!(w.now(), cleared);
+    Ok(())
+}
+#[test]
+fn a_place_between_ticks_costs_no_note() -> Result<()> {
+    let mut w = two_keys()?;
+    set(&mut w, |d| play(d, 3, &[(60, 0, 10), (61, 200, 210)]))?;
+    // The last note starts 20 frames before the end.
+    w.mark(0..10_020, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(20_010..20_010, (0, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let all = [(60, 0), (61, 200), (60, 401), (61, 601)];
+    assert_eq!(notes(&w.now(), 3), all);
+    let events = w.now().tracks[3].midi.clone().unwrap().events;
+    let ends = events.iter().filter(|e| e.status == 0x80).map(|e| e.tick);
+    assert_eq!(ends.collect::<Vec<_>>(), [10, 210, 411, 611]);
+    Ok(())
+}
+#[test]
+fn a_slower_tempo_puts_nothing_past_the_end() -> Result<()> {
+    let mut w = two_keys()?;
+    // Two ticks of 50 frames go where one tick lasts 100.
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 0, 1), (61, 1, 2), (62, 481, 490)]);
+        tempo(d, 3, 480, 60);
+    })?;
+    w.mark(0..100, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(24_000..24_000, (0, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let all = [(60, 0), (61, 1), (60, 480), (62, 481)];
+    assert_eq!(notes(&w.now(), 3), all);
+    Ok(())
+}
+#[test]
+fn ranges_across_a_change_of_tempo_are_measured_on_both_sides() -> Result<()> {
+    // Ticks of 50 frames, and from frame 24,000 on of 25 or 100.
+    let cases = [
+        (240, 23_976..24_001, false),
+        (240, 23_975..24_013, true),
+        (240, 23_975..24_012, false),
+        (60, 23_975..24_049, false),
+        (60, 23_975..24_050, true),
+        (60, 24_000..24_099, false),
+    ];
+    for (bpm, range, long) in cases {
+        let mut w = two_keys()?;
+        let doc = set(&mut w, |d| tempo(d, 3, 480, bpm))?;
+        assert_eq!(doc.holds_ticks(&range)?, long, "{bpm} {range:?}");
+    }
+    Ok(())
+}
+#[test]
+fn held_notes_do_not_keep_a_gap_from_closing() -> Result<()> {
+    let mut w = two_keys()?;
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 0, 960)]);
+        play(d, 4, &[]);
+        tempo(d, 3, 480, 60);
+    })?;
+    let before = w.now();
+    w.studio.mode = tools::Mode::Shuffle;
+    w.mark(6_000..18_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 0)]);
+    assert_ne!(w.now().tracks[0].clips, before.tracks[0].clips);
+    // Two ticks behind the change last twice as long as the gap.
+    let before = set(&mut w, |d| {
+        play(d, 3, &[(60, 10, 20)]);
+        tempo(d, 3, 2, 60);
+    })?;
+    w.mark(0..100, (0, 3));
+    w.studio.action(Action::ClearRange);
+    assert!(
+        w.studio.status.contains("tempo changes"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn closing_an_uneven_gap_moves_notes_as_far_as_audio() -> Result<()> {
+    let mut w = two_keys()?;
+    set(&mut w, |d| play(d, 3, &[(60, 3, 4), (61, 100, 110)]))?;
+    w.studio.mode = tools::Mode::Shuffle;
+    // Not quite two ticks, of which only one begins inside.
+    w.mark(1..100, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 1), (61, 98)]);
+    Ok(())
+}
+#[test]
+fn each_note_goes_by_its_own_place_in_time() -> Result<()> {
+    let mut w = two_keys()?;
+    // Ticks of 50 frames, of 100 from tick 480 on and of 25 from 482 on.
+    set(&mut w, |d| {
+        play(d, 3, &[(60, 1, 2), (61, 3, 4)]);
+        tempo(d, 3, 480, 60);
+        tempo(d, 3, 482, 240);
+    })?;
+    w.mark(0..151, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(24_020..24_020, (0, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 1), (61, 3), (61, 484)]);
+    Ok(())
+}

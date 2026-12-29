@@ -2,6 +2,7 @@
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Track,
     automation::{Curve, Lane, Lanes, Trim},
+    keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
 };
@@ -81,7 +82,11 @@ struct Edge {
     pre: bool,
     /// Feeds a detector buffer instead of the target strip.
     key: Option<usize>,
+    /// That of a bus.
+    bus: bool,
     pad: Pad,
+    /// The same for what a player plays into a key.
+    played: Pad,
     /// Placement of a send that does not follow its strip.
     place: Option<[Frame; 2]>,
     /// Automation of the level and the placement.
@@ -95,7 +100,9 @@ impl Edge {
             gain: 1.,
             pre: false,
             key: None,
+            bus: false,
             pad: Pad::new(0),
+            played: Pad::new(0),
             place: None,
             level: Lane::default(),
             path: Lane::default(),
@@ -143,6 +150,8 @@ pub(super) struct Graph {
     order: Vec<usize>,
     racks: Vec<Rack>,
     keys: Vec<[Frame; TILE]>,
+    /// What live strips let a listener have of each key.
+    own: Vec<[Frame; TILE]>,
     pub buffers: Vec<[Frame; TILE]>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
@@ -174,7 +183,7 @@ impl Feed {
     pub(super) fn clear(&mut self) {
         self.audio.fill([0.; 2]);
     }
-    fn part(&mut self, track: usize, from: usize, count: usize) -> Option<&mut [Frame]> {
+    pub(super) fn part(&mut self, track: usize, from: usize, count: usize) -> Option<&mut [Frame]> {
         let at = (*self.places.get(track)?)? * self.most;
         let end = (from + count).min(self.most);
         self.audio.get_mut(at + from.min(end)..at + end)
@@ -220,8 +229,11 @@ pub(super) enum Link<'a> {
     /// Adds what these hold from this frame on.
     Take(&'a [&'a Feed], usize, Entry),
     /// Notes what goes to the buses and keys from this frame on. The buses
-    /// themselves sound apart from the rest.
-    Give(&'a mut Feed, usize, &'a mut [Frame]),
+    /// themselves sound apart from the rest. What a player has for the keys
+    /// comes along.
+    Give(&'a mut Feed, usize, &'a mut [Frame], Option<&'a Feed>),
+    /// Notes what the tracks in it play into keys from this frame on.
+    Tap(&'a mut Feed, usize),
 }
 fn louder(peak: &mut Frame, x: Frame) {
     peak[0] = peak[0].max(x[0].abs());
@@ -421,6 +433,7 @@ impl Graph {
             nodes[source].edges.push(Edge {
                 pre: true,
                 key: Some(key),
+                bus: tracks[target].routing.auxiliary,
                 ..Edge::new(target)
             });
         }
@@ -482,7 +495,9 @@ impl Graph {
             frames += (lanes.count() * 2 * late[i]) as f64;
             for edge in &node.edges {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
-                frames += (arrive[edge.target] + extra - late[i]) as f64;
+                // A key has a second line, for what is played into it.
+                let lines = 1 + usize::from(edge.key.is_some());
+                frames += (lines * (arrive[edge.target] + extra - late[i])) as f64;
             }
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
@@ -511,6 +526,9 @@ impl Graph {
                 edge.path.delay(late);
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 edge.pad = Pad::new(arrive[edge.target] + extra - late);
+                if edge.key.is_some() {
+                    edge.played = Pad::new(arrive[edge.target] + extra - late);
+                }
             }
         }
         Ok(Some((
@@ -524,11 +542,22 @@ impl Graph {
                 order,
                 racks,
                 keys: vec![[[0.; 2]; TILE]; key_count],
+                own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
                 reach: vec![0.; tracks.len()],
             }),
             controls,
         )))
+    }
+    /// Read the controls of all plug-ins, for all of the next block.
+    pub fn aim(&mut self) {
+        self.racks.iter_mut().for_each(Rack::aim);
+    }
+    /// Take what another graph of the same tracks has read.
+    pub fn follow(&mut self, other: &Self) {
+        for (rack, other) in self.racks.iter_mut().zip(&other.racks) {
+            rack.follow(other);
+        }
     }
     /// Notes of each strip and the beats of the session.
     pub fn attach(&mut self, notes: &[Cues], beats: &Cues) {
@@ -573,6 +602,7 @@ impl Graph {
             }
             for edge in &mut node.edges {
                 edge.pad.reset();
+                edge.played.reset();
                 edge.level.reset();
                 edge.path.reset();
             }
@@ -622,7 +652,8 @@ impl Graph {
             nodes,
             order,
             racks,
-            keys,
+            keys: detectors,
+            own: heard,
             buffers,
             metered,
             late,
@@ -648,7 +679,11 @@ impl Graph {
             }
         }
         for &i in order.iter() {
-            racks[i].run(&mut buffers[i][..out.len()], keys, timeline.start);
+            let own = match &link {
+                Link::Give(..) => &heard[..],
+                _ => &[],
+            };
+            racks[i].run(&mut buffers[i][..out.len()], detectors, own, timeline.start);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
             if *metered {
@@ -659,14 +694,13 @@ impl Graph {
             let [post, open, left, right] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // Faders, automation and pan of a resting strip are constant.
-            if let Link::Give(feed, from, _) = &mut link
-                && !node.auxiliary
-                && let Some(tap) = feed.part(i, *from, out.len())
-            {
-                for (n, (x, src)) in tap.iter_mut().zip(&buffers[i]).enumerate() {
-                    let gate = open.at(offset + n + 1)[0];
-                    *x = src.map(|x| x * gate);
-                }
+            let noted = match &mut link {
+                Link::Give(feed, from, ..) if !node.auxiliary => feed.part(i, *from, out.len()),
+                Link::Tap(feed, from) => feed.part(i, *from, out.len()),
+                _ => None,
+            };
+            if let Some(to) = noted {
+                keys::tap(to, &buffers[i], open, offset);
             }
             let still = !post.active() && !open.active() && !left.active() && !right.active();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
@@ -686,7 +720,7 @@ impl Graph {
                 }
                 if node.master.is_some() {
                     let own = match &mut link {
-                        Link::Give(_, _, buses) if node.auxiliary => &mut **buses,
+                        Link::Give(_, _, buses, _) if node.auxiliary => &mut **buses,
                         _ => &mut *out,
                     };
                     lay(&buffers[i], own, spot, post.at(0), 1.);
@@ -708,7 +742,7 @@ impl Graph {
                     };
                     let spot = edge.place.or(spot.filter(|_| !edge.pre));
                     lay(input, &mut output[..out.len()], spot, gain, edge.gain);
-                    if let Link::Give(feed, from, _) = &mut link
+                    if let Link::Give(feed, from, ..) = &mut link
                         && !node.auxiliary
                         && let Some(sent) = feed.part(edge.target, *from, out.len())
                     {
@@ -748,7 +782,7 @@ impl Graph {
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
                     let dst = match &mut link {
-                        Link::Give(_, _, buses) if node.auxiliary => &mut buses[n],
+                        Link::Give(_, _, buses, _) if node.auxiliary => &mut buses[n],
                         _ => &mut out[n],
                     };
                     dst[0] += mixed[0];
@@ -777,16 +811,26 @@ impl Graph {
                             signal = [signal[0] + tap[0] * g, signal[1] + tap[1] * g];
                         }
                     }
-                    let signal = edge.pad.step(signal);
+                    let mut signal = edge.pad.step(signal);
                     if let Some(key) = edge.key {
-                        keys[key][n] = signal;
+                        if let Link::Give(_, from, _, played) = &link {
+                            let x = played.and_then(|p| p.read(i, from + n, 1).first());
+                            // It goes on moving while nothing plays.
+                            let x = edge.played.step(x.copied().unwrap_or_default());
+                            let both = [signal[0] + x[0], signal[1] + x[1]];
+                            // What a bus lets one listen to of a played key is in
+                            // what the player notes for that bus.
+                            heard[key][n] = if edge.bus { signal } else { both };
+                            signal = both;
+                        }
+                        detectors[key][n] = signal;
                         continue;
                     }
                     let to = &mut buffers[edge.target][n];
                     let sent = signal.map(|x| x * edge.gain);
                     to[0] += sent[0];
                     to[1] += sent[1];
-                    if let Link::Give(feed, from, _) = &mut link
+                    if let Link::Give(feed, from, ..) = &mut link
                         && !node.auxiliary
                         && let Some([to]) = feed.part(edge.target, *from + n, 1)
                     {

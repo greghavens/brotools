@@ -106,8 +106,11 @@ impl Studio {
             later(ui, &["Copy Clip Gain", "Copy Clip Effects"]);
         });
         ui.menu_button("Paste Special", |ui| {
-            later(ui, &["Merge MIDI", "Merge Markers"]);
-            let on = any && self.holds_curves();
+            let notes = self.clipboard.as_ref().is_some_and(|c| c.has_notes());
+            let merge = Command::Special(Special::Merge);
+            p.item(ui, open && notes, "Merge MIDI", "", merge);
+            later(ui, &["Merge Markers"]);
+            let on = any && self.holds_curves() || ranged && self.holds_tune();
             let fill = Command::Special(Special::Paste { fill: true });
             p.item(ui, on, "Repeat to Fill Selection", "", fill);
             later(ui, &["To Current Automation Type"]);
