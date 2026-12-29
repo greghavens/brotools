@@ -244,10 +244,8 @@ struct Studio {
     paused: bool,
     rolls: rolls::Rolls,
     count: count::Count,
-    /// Beats and frames of the last count-off.
-    counted: (u64, u64),
-    /// Where the session began behind it.
-    counted_from: u64,
+    /// The last count-off.
+    counted: click::Counted,
     click: click::Click,
     /// The selection that plays by itself, with its post-roll.
     part: Option<std::ops::Range<u64>>,
@@ -624,12 +622,13 @@ impl Studio {
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             match groups::levels(doc, &self.solo) {
                 Ok(levels) => {
-                    for (i, mut level) in levels.into_iter().enumerate() {
+                    let mut levels = levels;
+                    for (i, level) in levels.iter_mut().enumerate() {
                         level.mute |= self.silent(i, &doc.tracks[i]);
-                        current &= play.mixer.set(i, &level);
-                        if let Some((mixer, _)) = &play.count {
-                            mixer.set(i, &level);
-                        }
+                        current &= play.mixer.set(i, level);
+                    }
+                    if let Some((mixer, _)) = &play.count {
+                        self.counted.level(&levels, mixer);
                     }
                 }
                 Err(_) => current = false,
@@ -814,7 +813,7 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
-                self.rack.follow(&places, old, &doc);
+                self.counted.follow(&self.rack.follow(&places, old, &doc));
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
                     if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
@@ -865,13 +864,16 @@ impl Studio {
             && let Some(mut old) = self.playback.take()
         {
             // Bars that still pass are heard on.
-            let count = match old.ctrl.waits.load(Relaxed) {
-                0 => Default::default(),
-                _ => self.counting(&doc),
-            };
-            match next.and_then(|p| self.roll(p, Some(&mut old), count)) {
+            match next.and_then(|p| self.roll(p, Some(&mut old), Default::default())) {
                 // It fades as soon as the new one plays.
-                Ok(()) => self.retiring = Some((old, Instant::now())),
+                Ok(()) => {
+                    self.retiring = Some((old, Instant::now()));
+                    if self.playback.as_ref().is_some_and(|p| p.count.is_some()) {
+                        // The count-off was made for the session before.
+                        self.update_inserts();
+                        self.mix();
+                    }
+                }
                 Err(e) => {
                     self.cursor = old.ctrl.reached().min(end);
                     self.playback = Some(old);
