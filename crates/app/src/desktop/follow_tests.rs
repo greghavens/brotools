@@ -445,3 +445,40 @@ fn what_a_trim_cut_off_does_not_hold_a_clip_back() -> Result<()> {
     assert_eq!(heard(&w, &[100, 800, 2_000]), [200, 900, 2_000]);
     Ok(())
 }
+#[test]
+fn too_many_pieces_are_refused_before_they_are_laid_out() -> Result<()> {
+    let mut w = window(true)?;
+    let mut was = doc(&w);
+    was.tracks[0].clips = pieces(&was, 0, &[(0, 100)]);
+    was.tracks[1].clips = vec![];
+    let lone = was.tracks[1].clone();
+    let one = was.tracks[0].clone();
+    was.tracks = (0..2_000)
+        .map(|n| brotools_engine::Track {
+            name: format!("T{n}"),
+            props: Default::default(),
+            gain_points: if n == 0 {
+                one.gain_points.clone()
+            } else {
+                lone.gain_points.clone()
+            },
+            ..one.clone()
+        })
+        .collect();
+    let all = (0..was.tracks.len()).collect::<BTreeSet<_>>();
+    let area = |doc: &Session| {
+        clipboard::Audio::range(doc, &tools::Span::over(0..=1_999, &(0..100)), true)
+    };
+    let held = area(&was)?;
+    assert!(held.fits(999).is_err());
+    let targets = all.iter().copied().collect::<Vec<_>>();
+    let before = was.clone();
+    let start = std::time::Instant::now();
+    assert!(held.lay(&mut was, &targets, 100, 999).is_err());
+    assert!(start.elapsed().as_millis() < 500);
+    assert!(was == before);
+    // Tracks without any automation have nothing to lay.
+    was.tracks[0].gain_points = Default::default();
+    assert!(!area(&was)?.lay(&mut was, &targets, 100, 999)?);
+    Ok(())
+}
