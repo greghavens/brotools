@@ -343,8 +343,19 @@ impl Keyboards {
             from,
         }
     }
-    pub fn names(&self) -> Result<Vec<String>, String> {
-        guarded(|| self.source.names())
+    /// Asks for the names of all inputs. The answer comes later, because a
+    /// system can take its time.
+    pub fn names(&self) -> Receiver<Result<Vec<String>, String>> {
+        let (to, from) = sync_channel(1);
+        let (source, wake) = (self.source.clone(), self.wake.clone());
+        // Without a thread the answer is a closed channel.
+        let _ = std::thread::Builder::new()
+            .name("MIDI inputs".into())
+            .spawn(move || {
+                let _ = to.send(guarded(|| source.names()));
+                wake();
+            });
+        from
     }
     /// The keyboards to play from now on. Those already open stay open.
     pub fn choose(&mut self, names: &[String]) -> Result<(), String> {
