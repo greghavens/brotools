@@ -26,8 +26,7 @@ fn find(blocks: &mut [Vec<u8>], kind: u16) -> &mut Vec<u8> {
 }
 fn with_groups(folders: &[Vec<u8>], groups: &[Vec<u8>]) -> Vec<u8> {
     let mut blocks = tables(folders);
-    let half = [&(groups.len() as u32).to_le_bytes()[..], &groups.concat()].concat();
-    *find(&mut blocks, 0x202b) = block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat());
+    *find(&mut blocks, 0x202b) = super::order::table(groups);
     document(&blocks, 0xc5)
 }
 
@@ -694,7 +693,7 @@ fn a_vca_master_without_a_group_keeps_the_tracks() {
     for odd in [false, true] {
         let mut blocks = tables(&[]);
         if odd {
-            *find(&mut blocks, 0x202b) = block(0x202b, 1, &group("Odd", &[3, 1]));
+            *find(&mut blocks, 0x202b) = super::order::table(&[group("Odd", &[3, 1])]);
         }
         let strips = find(&mut blocks, 0x2624);
         let kind = 0x261du16.to_le_bytes();

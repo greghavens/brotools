@@ -1,7 +1,11 @@
 //! The Pro Tools file an open session came from, and goes back into.
 use super::{
-    Before, Earlier, FileId, Place, Sources, container, document::Document, exactly, identity,
-    links::Links, local_audio, read, recordings,
+    Before, Earlier, FileId, Place, Sources, container,
+    document::Document,
+    exactly, identity,
+    links::Links,
+    local_audio, read, recordings,
+    seconds::{Answers, Seconds},
 };
 use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
 use serde::{Deserialize, Serialize};
@@ -35,10 +39,18 @@ pub struct Rewritten {
     /// How many of those lines are edits.
     pub edits: usize,
     pub strips: Strips,
+    /// Controls whose second value looks like an earlier version left it behind.
+    pub seconds: Seconds,
     /// What opening the document shows.
     pub reopened: Session,
     /// The same with the sides of stereo tracks apart, as the document has them.
     pub(super) parted: Session,
+}
+impl Rewritten {
+    /// Repairs the second values that the user was asked about, or leaves them.
+    pub fn answer_seconds(&mut self, repair: bool) -> Result<()> {
+        self.seconds.answer(&mut self.bytes, repair)
+    }
 }
 /// The recordings that a save to another folder takes along.
 #[derive(Default)]
@@ -136,6 +148,9 @@ pub struct Original {
     project: PathBuf,
     /// The user wants to keep track numbers that look wrong.
     kept: bool,
+    /// What the user decided about old second values, in saves that are done. Every
+    /// save starts from `raw`, which has them again.
+    answers: Answers,
 }
 /// Where a recovered session belongs.
 #[derive(Serialize, Deserialize)]
@@ -256,6 +271,7 @@ impl Original {
             audio: audio.map(Path::to_owned),
             project: project.to_owned(),
             kept: false,
+            answers: Answers::new(),
         }
     }
     pub fn path(&self) -> &Path {
@@ -320,11 +336,14 @@ impl Original {
             repair,
             ..last.into()
         };
-        super::save(&self.raw, audio, picked, &self.project, session, earlier)
+        let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
+        out.seconds = Seconds::settle(&mut out.bytes, &self.answers)?;
+        Ok(out)
     }
     /// Replaces the file, if it still is what it was. Returns the backup of it,
     /// or nothing if the file already holds these bytes.
     pub fn replace(&mut self, out: Rewritten) -> Result<Option<PathBuf>> {
+        let answers = out.seconds.answers();
         let bytes = out.bytes;
         let known = self
             .disk
@@ -332,11 +351,13 @@ impl Original {
             .ok_or("the file changed on disk, use Save As")?;
         if bytes == **known && read(&self.path)? == bytes {
             self.last = Some(Arc::new(out.parted));
+            self.answers.extend(answers);
             return Ok(None);
         }
         let backup = replace_file(&self.path, known, &bytes, ".ptx")?;
         self.disk = Some(Arc::new(bytes));
         self.last = Some(Arc::new(out.parted));
+        self.answers.extend(answers);
         Ok(Some(backup))
     }
     fn stays(&self, home: &Path) -> bool {
@@ -370,6 +391,8 @@ impl Original {
         let home = folder(path).canonicalize()?;
         let project = path.with_extension("brotools");
         let mut session = session.clone();
+        let mut answers = self.answers.clone();
+        answers.extend(out.seconds.answers());
         let Rewritten {
             mut bytes,
             mut reopened,
@@ -416,6 +439,7 @@ impl Original {
             audio,
             project,
             kept: self.kept,
+            answers,
         };
         Ok(Moved {
             original,
@@ -548,6 +572,7 @@ impl Original {
             audio: about.audio,
             project: about.project,
             kept: false,
+            answers: Answers::new(),
         }))
     }
 }

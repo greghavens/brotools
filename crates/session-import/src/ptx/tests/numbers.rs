@@ -262,7 +262,7 @@ fn an_old_number_of_a_playlist_alone_is_told_apart() {
     assert!(mended(&raw).0 == right);
 }
 /// A session whose tracks moved without their numbers.
-fn old_numbers() -> Vec<u8> {
+pub(super) fn old_numbers() -> Vec<u8> {
     let raw = document(&several(&[]), 0xc5);
     let song = Song::new(&raw);
     let (mut now, original) = song.open();

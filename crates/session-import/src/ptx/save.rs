@@ -137,6 +137,9 @@ fn offset(feed: &Feed, master: bool) -> Option<i32> {
     }
     match feed.volumes.points.first().map(|p| p.1) {
         None => (own == feed.volume).then_some(0),
+        // The earlier version left the second one behind, and the share of the master
+        // cannot be told.
+        Some(at) if at == feed.volume && at != own && master => None,
         Some(at) if at == feed.volume => Some(0),
         Some(at) if at != own && !feed.volumes.moves() => None,
         _ => feed.volume.checked_sub(own),

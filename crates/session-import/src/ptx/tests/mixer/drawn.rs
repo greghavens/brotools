@@ -49,7 +49,7 @@ impl Desk {
         (saved, again)
     }
 }
-fn feed(raw: &[u8], name: &str) -> mixer::Feed {
+pub(super) fn feed(raw: &[u8], name: &str) -> mixer::Feed {
     let mixer = Document::decode(raw).unwrap().mixer.unwrap().unwrap();
     let mut strips = mixer.strips.into_iter();
     strips.find(|s| s.name == name).unwrap().main.unwrap()
@@ -394,7 +394,7 @@ fn comparing_goes_up_to_the_last_sample() {
 }
 
 /// Both volumes of a strip, and the points of its lane.
-fn volumes(raw: &[u8], name: &str) -> (i32, Option<i32>, Vec<i32>) {
+pub(super) fn volumes(raw: &[u8], name: &str) -> (i32, Option<i32>, Vec<i32>) {
     let feed = feed(raw, name);
     let points = feed.volumes.points.iter().map(|p| p.1);
     (feed.volume, feed.own, points.collect())
@@ -446,7 +446,7 @@ fn a_fader_below_a_vca_master_keeps_what_the_master_adds() {
     assert_eq!(volumes(&raw, "Mono"), (-120, Some(-100), vec![-100]));
 }
 /// The values of every main output and send below a block.
-fn each_values(node: &mut Node, edit: &dyn Fn(&mut Vec<u8>)) {
+pub(super) fn each_values(node: &mut Node, edit: &mut dyn FnMut(&mut Vec<u8>)) {
     if node.kind == 0x1029 {
         edit(node.head(172).unwrap());
     }
@@ -457,7 +457,7 @@ fn a_strip_without_a_second_value_keeps_its_controls() {
     let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
     let mut tree = Tree::read(&desk.raw).unwrap();
     for table in &mut tree.tables {
-        each_values(table, &|values| values.truncate(79));
+        each_values(table, &mut |values| values.truncate(79));
     }
     desk.raw = tree.write().unwrap();
     let wide = desk.track("Wide");
@@ -498,7 +498,7 @@ fn volumes_that_do_not_fit_together_are_told_apart() {
         let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
         let mut tree = Tree::read(&desk.raw).unwrap();
         for table in &mut tree.tables {
-            each_values(table, &|values| {
+            each_values(table, &mut |values| {
                 values[1..5].copy_from_slice(&first.to_le_bytes());
                 values[87..91].copy_from_slice(&second.to_le_bytes());
             });
@@ -525,7 +525,7 @@ fn volumes_that_do_not_fit_together_are_told_apart() {
 fn with_values(desk: &mut Desk, strip: usize, edit: &dyn Fn(&mut Vec<u8>)) {
     let mut tree = Tree::read(&desk.raw).unwrap();
     let table = tree.tables.iter_mut().find(|t| t.kind == 0x2624).unwrap();
-    each_values(table.nodes().nth(strip).unwrap(), edit);
+    each_values(table.nodes().nth(strip).unwrap(), &mut |v| edit(v));
     desk.put(&mut tree);
 }
 fn put_volumes(first: i32, second: i32) -> impl Fn(&mut Vec<u8>) {

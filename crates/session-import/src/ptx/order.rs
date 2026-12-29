@@ -438,12 +438,19 @@ pub(super) fn has_master(c: &Container, doc: &Document) -> Result<bool> {
     Ok(groups.iter().any(|g| g.master))
 }
 /// Whether a strip can have the share of a VCA master in its volume. That goes by the
-/// groups, and any strip can if they cannot be read.
+/// groups. Any strip can if they cannot be read, or if none of them has the master that
+/// is in the mixer.
 pub(super) fn below_master(raw: &[u8], doc: &Document) -> impl Fn(usize) -> bool {
     let read = || {
         let c = Container::parse(raw)?;
         let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
-        group_tracks(&c, mixer.ok_or_else(unknown)?.strips.len())
+        let strips = &mixer.ok_or_else(unknown)?.strips;
+        let groups = group_tracks(&c, strips.len())?;
+        let vca = strips.iter().any(|s| s.kind == Kind::Vca);
+        match vca && !groups.iter().any(|g| g.master) {
+            true => Err(unknown()),
+            false => Ok(groups),
+        }
     };
     let groups = read().ok();
     move |strip| match &groups {
@@ -456,10 +463,29 @@ pub(super) fn below_master(raw: &[u8], doc: &Document) -> impl Fn(usize) -> bool
 pub(super) fn has_inputs(c: &Container) -> Result<bool> {
     Ok(c.top(0x2004)?.is_some_and(|list| !list.children.is_empty()))
 }
+/// The groups are there twice, each time behind their number, and two zeros follow.
 pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
     let Some(list) = c.top(0x202b)? else {
         return Ok(vec![]);
     };
+    let mut rows = list.children.iter();
+    let mut at = list.body.start;
+    let mut number = None;
+    for _ in 0..2 {
+        let all = c.cursor(at..list.body.end).u32()?;
+        if *number.get_or_insert(all) != all {
+            return Err(unknown());
+        }
+        at += 4;
+        for _ in 0..all {
+            // The kind and the size of a block are nine bytes.
+            let row = rows.next().filter(|r| r.body.start == at + 9);
+            at = row.ok_or_else(unknown)?.body.end;
+        }
+    }
+    if c.cursor(at..list.body.end).rest() != [0; 2] {
+        return Err(unknown());
+    }
     let mut out = Vec::new();
     for group in &list.children {
         if group.kind != 0x202a {
