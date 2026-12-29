@@ -191,7 +191,6 @@ struct Control {
     seek_target: AtomicU64,
     seek_applied: AtomicU64,
     retire: AtomicBool,
-    failed: AtomicBool,
     done: AtomicBool,
     heartbeat: AtomicU64,
 }
@@ -298,6 +297,8 @@ struct Renderer {
     retiring: bool,
     playing: bool,
     applied: Option<u64>,
+    /// Live inputs sound through its buses in this block.
+    carries: bool,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
@@ -313,11 +314,22 @@ impl Renderer {
             retiring: false,
             playing: true,
             applied: None,
+            carries: false,
         }
     }
     /// Asked to end, and silent by now.
     fn faded(&self) -> bool {
         self.retiring && self.transition.finished()
+    }
+    /// The device skipped or changed since the last block.
+    fn trouble(&self, kind: cpal::ErrorKind) {
+        if kind == cpal::ErrorKind::Xrun
+            && let Some(clock) = &self.clock
+        {
+            clock.missed_output();
+        }
+        let at = self.ctrl.position.load(Relaxed);
+        self.ctrl.notices.recoverable(kind, at);
     }
     /// Before the first sample of a block of `count` frames.
     fn begin(&mut self, count: usize, time: cpal::OutputStreamTimestamp, now: Instant) {
@@ -351,9 +363,16 @@ impl Renderer {
         if self.drain_until.is_some_and(|end| time.callback >= end) {
             rt.done.store(true, Relaxed)
         }
+        // Past the end the inputs go back to their own buses.
+        let goes_on = self.playing && !self.retiring && !self.player.finished();
+        if self.carries && !goes_on && commands == [0; 2] {
+            self.transition.restart(self.player.sample_rate());
+        }
+        self.carries = goes_on && self.player.takes_live();
     }
-    fn fill(&mut self, frames: &mut [[f32; 2]]) {
-        self.player.render(frames);
+    fn fill(&mut self, frames: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
+        self.player
+            .render_with(frames, if self.carries { live } else { &[] });
         self.transition.apply(frames);
     }
     /// After the last sample of the block.
