@@ -71,6 +71,9 @@ impl Track {
         track.props.folder = None;
         if options.volume {
             (track.gain, track.gain_points, track.mute) = (1., Default::default(), false);
+            if let Some(still) = &mut track.props.automation.still {
+                still.gain = 1.;
+            }
         }
         let mono = self.pan.is_some_and(|p| p.right.is_none());
         let sends = &mut track.routing.sends;
@@ -87,6 +90,9 @@ impl Track {
                 right: Some(1.),
                 center: p.center,
             });
+            if let Some(still) = &mut track.props.automation.still {
+                still.pan = track.pan;
+            }
         }
         track
     }
