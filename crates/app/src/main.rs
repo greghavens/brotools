@@ -193,10 +193,17 @@ struct Control {
     retire: AtomicBool,
     /// One more than the frame it was told to retire at, once it has seen that.
     left: AtomicU64,
+    /// Ends this one, those it follows and those that follow it.
+    halt: Arc<AtomicBool>,
     done: AtomicBool,
     heartbeat: AtomicU64,
 }
 impl Control {
+    /// Ends the playback, whichever of its players is heard by now.
+    fn end(&self) {
+        self.retire.store(true, Relaxed);
+        self.halt.store(true, Relaxed);
+    }
     // The desktop is the sole producer. Odd generations mean an update is
     // in flight. The callback defers a contested read instead of spinning.
     fn seek(&self, frame: u64) {
@@ -407,7 +414,7 @@ impl Renderer {
         let rt = &self.ctrl;
         rt.heartbeat.fetch_add(1, Relaxed);
         self.applied = None;
-        let commands = if !self.retiring && rt.retire.load(Relaxed) {
+        let commands = if !self.retiring && (rt.retire.load(Relaxed) || rt.halt.load(Relaxed)) {
             self.retiring = true;
             // Stopping goes back to the start.
             rt.left.store(self.player.position() + 1, Relaxed);
