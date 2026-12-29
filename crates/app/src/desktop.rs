@@ -491,6 +491,8 @@ enum Action {
     Select(edits::Select),
     /// Duplicate the selection and select both.
     Extend,
+    /// Render from the AudioSuite window with this number.
+    AudioSuite(u64),
 }
 fn clock(frame: u64, hz: u32) -> String {
     let ms = u128::from(frame) * 1000 / u128::from(hz);
@@ -1293,6 +1295,7 @@ impl Studio {
             }
             Action::Select(how) => self.reselect(how)?,
             Action::Extend => self.duplicate_and_extend()?,
+            Action::AudioSuite(id) => self.render_audiosuite(id)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
