@@ -52,7 +52,7 @@ impl Desk {
         let ends = Rc::<RefCell<Ends>>::default();
         let (stage, intake) = (ends.clone(), ends.clone());
         let output = move |_: &hear::Route| {
-            let (out, new) = Out::prepare("one".into(), 4, 0, RATE);
+            let (out, new) = Out::prepare("one".into(), 4, 0);
             stage.borrow_mut().0 = Some(new);
             Ok(out)
         };
