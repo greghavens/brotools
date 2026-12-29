@@ -231,6 +231,25 @@ fn track_punch_has_its_own_lights_and_menu() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn the_menu_shows_what_the_picked_tracks_will_do() -> Result<()> {
+    let w = Window::new(mix::View::Edit)?;
+    let mut arm = w.studio.arm.clone();
+    let doc = w.studio.doc.as_ref().unwrap();
+    let both = BTreeSet::from([0, 1]);
+    assert_eq!(arm.picked_punch(doc, &both), Some([false; 2]));
+    assert_eq!(arm.picked_punch(doc, &BTreeSet::new()), None);
+    // The first one is on, so a click turns both off, also on the second.
+    arm.press(doc, 0, &both, Press::Punch(Reach::One), true)?;
+    assert_eq!(arm.picked_punch(doc, &both), Some([true, true]));
+    arm.press(doc, 1, &both, Press::Punch(Reach::Picked), true)?;
+    assert_eq!(arm.picked_punch(doc, &both), Some([false; 2]));
+    arm.press(doc, 1, &both, Press::Punch(Reach::One), true)?;
+    assert_eq!(arm.picked_punch(doc, &both), Some([false, true]));
+    arm.press(doc, 1, &both, Press::Punch(Reach::Picked), true)?;
+    assert_eq!(arm.picked_punch(doc, &both), Some([true, false]));
+    Ok(())
+}
 /// The colour of the button there.
 fn face(out: &egui::FullOutput, at: Pos2) -> [u8; 4] {
     let small = |r: Rect| r.contains(at) && r.width() < 30.;
