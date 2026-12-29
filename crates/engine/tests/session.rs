@@ -1684,6 +1684,7 @@ fn pans_and_sends_move_over_time() -> Result<()> {
         pan: Some(pan(0., Some(0.))),
         gain_points: vec![gain(10_000, 1., false), gain(20_000, 0., true)].into(),
         pan_points: moving(&[(0, -1., Some(1.), true), (15_000, 1., Some(-1.), true)]),
+        still: None,
     }];
     let plain = render(&doc, 0, 512, 24_000)?;
     near(plain[9_000], [0.25, 0.125], 1e-6);
