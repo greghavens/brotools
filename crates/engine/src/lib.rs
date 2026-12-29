@@ -27,6 +27,7 @@ mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
 pub mod midi;
+pub mod midi_heard;
 pub mod midi_take;
 mod notes;
 pub use notes::{Controller, NoteChange, NoteWrite, Past, Release};
