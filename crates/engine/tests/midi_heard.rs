@@ -290,6 +290,23 @@ fn a_reset_leaves_the_other_keyboards_alone() {
     let rounds = desk.cut(&Listen::default(), &one);
     let want = [(10, bend), (20, [0xe0, 0, 10]), (30, bend)];
     assert_eq!(rounds[0].played, struck(&want));
+    // It counts too where A has gone back by itself.
+    for at in [-50, 50, 1200] {
+        for (on, off) in [
+            (bend, [0xe0, 0, 64]),
+            ([0xb0, 64, 127], [0xb0, 64, 0]),
+            ([0xd0, 90, 0], [0xd0, 0, 0]),
+        ] {
+            let mut desk = Desk::new();
+            desk.ears.begin();
+            desk.play("B", &[(-90, on)]);
+            desk.play("A", &[(-80, off), (at, back)]);
+            let rounds = desk.cut(&Listen::default(), &two);
+            let last = |n: usize| rounds[n].played.last().unwrap().bytes;
+            assert_eq!(last(1), on, "{at}");
+            assert_eq!(last(0), if at < 1000 { on } else { off }, "{at}");
+        }
+    }
     // Expression goes back to its full value, but is not sent ahead.
     let (low, full) = ([0xb0, 11, 20], [0xb0, 11, 127]);
     let mut desk = Desk::new();
@@ -338,6 +355,45 @@ fn all_sound_off_stops_notes_that_the_pedal_holds() {
         desk.play("B", &[(150, [0x90, 64, 1]), (700, [0x80, 64, 0])]);
     });
     near(all, &[(60, 300), (64, 800), (62, 800)]);
+    // B strikes the key again, which ends the note of A.
+    let all = stops(&|desk| {
+        desk.play("A", &[(10, pedal), (100, key)]);
+        desk.play("B", &[(200, [0x90, 60, 2])]);
+        desk.play("A", &[(250, up), (300, stop), (900, [0xb0, 64, 0])]);
+        desk.play("B", &[(700, up)]);
+    });
+    near(all, &[(60, 300), (60, 900)]);
+    // Struck and stopped at once, it is only as long as it has to be.
+    let all = stops(&|desk| {
+        desk.play("A", &[(10, pedal), (100, key), (100, stop)]);
+        desk.play("A", &[(400, [0x90, 62, 1]), (500, [0x80, 62, 0])]);
+        desk.play("A", &[(800, [0xb0, 64, 0])]);
+    });
+    near(all, &[(60, 100), (62, 800)]);
+    // What A played ahead of the pass is not in it, so it stops nothing.
+    for early in [-300, -100] {
+        let mut desk = Desk::new();
+        let played = [(-200, pedal), (-190, key), (-180, up)];
+        if early < -200 {
+            desk.ears.begin();
+        }
+        desk.play("A", &played);
+        if early > -200 {
+            desk.ears.begin();
+        }
+        desk.play("B", &[(100, [0x90, 62, 1]), (200, [0x80, 62, 0])]);
+        desk.play("A", &[(300, stop)]);
+        let rounds = desk.cut(&Listen::default(), &[pass(0, 0, 1000)]);
+        assert!(rounds[0].played.iter().all(|s| s.frame < 300 * 48));
+    }
+    // Nor is one that was held round a loop.
+    let mut desk = Desk::new();
+    desk.ears.begin();
+    desk.play("A", &[(10, pedal), (900, key), (1100, up), (1300, stop)]);
+    desk.play("B", &[(1150, [0x90, 62, 1]), (1200, [0x80, 62, 0])]);
+    let two = [pass(0, 0, 1000), pass(1000, 0, 1000)];
+    let rounds = desk.cut(&Listen::default(), &two);
+    assert!(rounds[1].played.iter().all(|s| s.frame < 300 * 48));
     // One that plays nothing stops nothing.
     let all = stops(&|desk| {
         desk.play("A", &[(10, pedal), (100, key), (200, up)]);
@@ -386,6 +442,7 @@ fn a_shared_key_has_the_pressure_of_who_holds_it() {
         (10, a),
         (20, press(90)),
         (40, b),
+        (40, press(90)),
         (50, press(20)),
         (60, press(90)),
     ];
@@ -532,7 +589,10 @@ fn state<'a>(all: impl Iterator<Item = &'a Struck>) -> BTreeMap<(u8, u8), [u8; 2
         let [status, first, second] = *bytes;
         let at = |kind| (kind | status & 15, first);
         match status >> 4 {
-            9 => _ = now.insert(at(0x90), [0, 0]),
+            9 => {
+                now.insert(at(0x90), [0, 0]);
+                now.remove(&at(0xa0));
+            }
             8 => {
                 now.remove(&at(0x90));
                 now.remove(&at(0xa0));
