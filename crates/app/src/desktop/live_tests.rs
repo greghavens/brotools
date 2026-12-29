@@ -187,6 +187,44 @@ fn a_take_lands_on_every_armed_track_in_time_with_the_session() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_stereo_track_records_a_file_for_each_side_without_interleaving() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let folder = desk.dir.path().join("Audio Files");
+    std::fs::create_dir(&folder)?;
+    // One side of this name is taken, so neither gets it.
+    std::fs::write(folder.join("Keys_ L_R_01.R.wav"), b"other")?;
+    desk.studio
+        .run(Action::Command(edits::Command::Interleaved(false)))?;
+    desk.arm(&[2, 3]);
+    desk.studio.cursor = 5000;
+    desk.record()?;
+    desk.step(60);
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    assert_eq!((desk.clips(2).len(), desk.clips(3).len()), (1, 1));
+    // A mono track stays as it was.
+    let snare = &desk.clips(2)[0];
+    assert!(snare.right.is_none() && snare.media.ends_with("Snare_01.wav"));
+    let keys = desk.clips(3)[0].clone();
+    let right = keys.right.clone().unwrap();
+    assert!(keys.media.ends_with("Keys_ L_R_02.L.wav"));
+    assert!(right.media.ends_with("Keys_ L_R_02.R.wav"));
+    assert!(keys.sha256.is_some() && right.sha256.is_some());
+    assert_eq!((keys.start, keys.offset), (5000, snare.offset));
+    let other = Clip {
+        media: right.media.clone(),
+        ..keys.clone()
+    };
+    for (clip, c) in [(&keys, 2), (&other, 3)] {
+        let wanted = (0..clip.frames).map(|n| signal(c, (clip.offset + n) as usize));
+        assert!(desk.audio(clip).into_iter().eq(wanted));
+    }
+    desk.studio.run(Action::Undo(false))?;
+    assert!(desk.clips(3).is_empty() && folder.join("Keys_ L_R_02.R.wav").exists());
+    Ok(())
+}
+#[test]
 fn a_selection_sets_the_range_and_a_second_take_replaces_only_that() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
@@ -1330,6 +1368,7 @@ fn punches_follow_the_corrected_recording() -> Result<()> {
     let mut take = TrackTake {
         track: 1,
         path: "Kick_01 in time.wav".into(),
+        right: None,
         original: Some("Kick_01.wav".into()),
         warp: None,
         start: 5000,
