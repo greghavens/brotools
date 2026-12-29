@@ -278,6 +278,7 @@ mod tests {
                 status,
                 meta: None,
                 data: vec![60, 64],
+                was: None,
             };
             events.insert(n, note);
         }
