@@ -33,6 +33,7 @@ mod recovery;
 mod routes;
 mod rulers;
 mod scrolling;
+mod session_setup;
 mod skin;
 mod solo;
 mod sounds;
@@ -234,6 +235,7 @@ struct Studio {
     arm: arm::Arm,
     floats: floats::Floats,
     palette: palette::Palette,
+    setup: session_setup::Setup,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     universe: universe::Universe,
@@ -870,6 +872,7 @@ impl Studio {
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.editing = Default::default();
+                self.setup.forget();
                 self.unsaved = unsaved;
                 self.original = original;
                 self.unwritten = None;
@@ -922,6 +925,8 @@ impl Studio {
                 };
                 let mut next = self.doc.clone().unwrap_or_else(|| Session {
                     grouping: Default::default(),
+                    timecode: Default::default(),
+                    pan_depth: Default::default(),
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -930,6 +935,14 @@ impl Studio {
                 });
                 if incoming.sample_rate != next.sample_rate {
                     return Err("match the session sample rate before import".into());
+                }
+                if spot {
+                    // One clip per file, still at its time of day.
+                    let clips = incoming.tracks.iter_mut().flat_map(|t| &mut t.clips);
+                    for (clip, file) in clips.zip(&files) {
+                        let at = next.timecode.place(clip.start, next.sample_rate);
+                        clip.start = at.map_err(|e| format!("{}: {e}", file.display()))?;
+                    }
                 }
                 incoming.bind_media(&path)?;
                 next.tracks.append(&mut incoming.tracks);
@@ -1172,7 +1185,11 @@ impl Studio {
             }
             Action::Duplicate if self.repeats() => {
                 self.command(edits::Command::Repeat(1))?;
-                self.cursor = self.area()?.range.start.min(self.end);
+                let at = match self.span.as_ref().filter(|_| self.ranged()) {
+                    Some(span) => span.range().start,
+                    None => self.area()?.range.start,
+                };
+                self.cursor = at.min(self.end);
             }
             Action::Paste if self.holds_curves() => {
                 self.command(edits::Command::Special(special::Special::Paste {
@@ -1192,16 +1209,18 @@ impl Studio {
                     held.map_or(*span.tracks().start(), |h| h.upper(&before, span))
                 };
                 let goal = match &self.span {
-                    Some(span) => Some((upper(span), span.range().start)),
+                    Some(span) => Some((upper(span), span.range())),
                     None => {
                         let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
-                        chosen.map(|i| (i, self.cursor))
+                        chosen.map(|i| (i, self.cursor..self.cursor))
                     }
                 };
+                let shuffle = self.mode == tools::Mode::Shuffle;
                 if let Some(audio) = held.filter(|a| a.is_range()) {
-                    let (track, at) = goal.ok_or("click the target lane first")?;
+                    let (track, old) = goal.ok_or("click the target lane first")?;
+                    let at = old.start;
                     let pasted = edits::permit(self.allowed(), &mut next, |doc| {
-                        audio.replace(doc, track, at)
+                        audio.replace(doc, track, old, shuffle)
                     })?;
                     if next != before {
                         self.refresh(next, self.path.clone(), self.pool.clone())?;
@@ -1229,16 +1248,16 @@ impl Studio {
                         .start
                         .checked_add(source.frames)
                         .ok_or("timeline overflow")?;
-                    audio.paste(&mut next, i, at)?
+                    audio.paste(&mut next, i, at..at, false)?
                 } else {
-                    let (i, at) = goal.ok_or("click the target lane first")?;
+                    let (i, old) = goal.ok_or("click the target lane first")?;
                     if !before.is_shown(i) {
                         return Err("this track is hidden. Show it first.".into());
                     }
-                    self.clipboard
-                        .as_ref()
-                        .ok_or("copy an audio clip first")?
-                        .paste(&mut next, i, at)?
+                    let held = held.ok_or("copy an audio clip first")?;
+                    edits::permit(self.allowed(), &mut next, |doc| {
+                        held.paste(doc, i, old, shuffle)
+                    })?
                 };
                 let clip = &next.tracks[chosen.0].clips[chosen.1];
                 let end = clip
@@ -1455,6 +1474,10 @@ impl Studio {
             if pressed(all | Modifiers::ALT, Key::F) {
                 return self.scroll_to_track();
             }
+            if pressed(all, Key::Num2) && self.doc.is_some() {
+                self.setup.open ^= true;
+                return;
+            }
             if pressed(Modifiers::ALT, Key::Num7) {
                 self.universe.open ^= true;
                 return;
@@ -1623,6 +1646,7 @@ impl Studio {
         )?;
         if let Some(doc) = &self.doc {
             take.reserve(self.history.reserved(&self.path, doc));
+            take.clock(doc.timecode);
         }
         self.recording = Some(take);
         Ok(())
@@ -1851,6 +1875,7 @@ impl Studio {
         };
         let plain = (C::from_gray(45), C::from_gray(208));
         let none = !(self.show.minutes
+            || self.show.timecode
             || self.show.samples
             || self.show.tempo
             || self.show.meter
@@ -1865,6 +1890,10 @@ impl Studio {
         if self.show.minutes {
             let marks = rulers::seconds(view.clone(), sample_rate, most);
             ruler("Min:Secs", plain.0, plain.1, &marks);
+        }
+        if self.show.timecode {
+            let marks = rulers::timecodes(view.clone(), &bars, most);
+            ruler("Timecode", plain.0, plain.1, &marks);
         }
         if self.show.samples {
             let marks = rulers::seconds(view.clone(), sample_rate, most * 2 / 3);
@@ -2674,6 +2703,8 @@ impl Studio {
 fn blank() -> Session {
     Session {
         grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3193,6 +3224,8 @@ mod tests {
         let path = dir.path().join("next.brotools");
         Session {
             grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],

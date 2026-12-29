@@ -214,6 +214,8 @@ mod tests {
         other.take.as_mut().unwrap().side = 2;
         Session {
             grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

@@ -18,6 +18,7 @@ pub(super) struct Show {
     pub grid: bool,
     pub bars: bool,
     pub minutes: bool,
+    pub timecode: bool,
     pub samples: bool,
     pub tempo: bool,
     pub meter: bool,
@@ -37,6 +38,7 @@ impl Default for Show {
             grid: true,
             bars: true,
             minutes: true,
+            timecode: false,
             samples: false,
             tempo: true,
             meter: true,
@@ -80,6 +82,7 @@ impl Show {
         let all = [
             self.bars,
             self.minutes,
+            self.timecode,
             self.samples,
             self.tempo,
             self.meter,

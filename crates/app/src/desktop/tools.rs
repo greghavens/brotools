@@ -194,6 +194,12 @@ impl Span {
             head: (track, at),
         }
     }
+    pub fn over(tracks: std::ops::RangeInclusive<usize>, range: &std::ops::Range<u64>) -> Self {
+        Self {
+            anchor: (*tracks.start(), range.start),
+            head: (*tracks.end(), range.end),
+        }
+    }
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
     }
