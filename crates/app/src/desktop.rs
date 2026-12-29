@@ -2113,17 +2113,18 @@ impl Studio {
         // Without a selection they stand at the cursor, unless that moves.
         let row = lane(0);
         let flags = self.rolls.flags(&rolled).map(x);
-        let flags = [(flags[0], -7.), (flags[1], 7.)].map(|(at, wide)| {
-            Rect::from_two_pos(pos2(at, row.top() + 1.), pos2(at + wide, row.top() + 9.))
+        let flags = [(flags[0], -7.), (flags[1], 7.)].map(|(at, wide): (f32, f32)| {
+            let view = left - 0.5..=r.right() + 0.5;
+            // At the edge of the view a flag turns inwards.
+            let turned = view.contains(&at) && !view.contains(&(at + wide));
+            let tip = if turned { at - wide } else { at + wide };
+            let place = Rect::from_two_pos(pos2(at, row.top() + 1.), pos2(tip, row.top() + 9.));
+            (at, tip, place)
         });
-        for (n, flag) in flags.iter().enumerate().filter(|_| still) {
+        for (n, &(pole, tip, flag)) in flags.iter().enumerate().filter(|_| still) {
             let ink = match self.rolls.on[n] {
                 true => arm::GREEN,
                 false => C::from_gray(130),
-            };
-            let (pole, tip) = match n {
-                0 => (flag.right(), flag.left()),
-                _ => (flag.left(), flag.right()),
             };
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             p.vline(pole, row.y_range(), Stroke::new(1_f32, ink));
@@ -2232,9 +2233,11 @@ impl Studio {
             if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
-                && let Some(n) = flags
-                    .iter()
-                    .position(|f| still && f.expand(2.).contains(from))
+                // The later one is drawn above the other.
+                && let Some(n) = [0., 2.].into_iter().find_map(|more| {
+                    let hit = |f: &(f32, f32, Rect)| f.2.expand(more).contains(from);
+                    flags.iter().rposition(hit).filter(|_| still)
+                })
             {
                 self.drag = Some(tools::Drag::Roll(n));
             } else if response.drag_started()
