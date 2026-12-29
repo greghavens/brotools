@@ -141,9 +141,10 @@ fn a_broken_one_is_refused() -> Result<()> {
         assert!(inspect_wav(&path).is_err(), "{end}");
     }
     let at = |id: &[u8; 4]| good.windows(4).position(|w| w == id).unwrap() + 8;
-    // More frames than there are, an offset beyond the audio, blocks.
+    // More frames than there are, fewer, an offset beyond the audio, blocks.
     for (place, value) in [
         (at(b"COMM") + 2, 1u8),
+        (at(b"COMM") + 5, 99),
         (at(b"SSND") + 2, 1),
         (at(b"SSND") + 7, 1),
     ] {
