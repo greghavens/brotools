@@ -331,6 +331,7 @@ fn automation_of_notes_fits_the_tempo_where_it_goes() -> Result<()> {
         status,
         meta: (status == 0xff).then_some(0x2f),
         data: data.to_vec(),
+        was: None,
     };
     let events = vec![
         event(0, 0x90, &[60, 100]),
