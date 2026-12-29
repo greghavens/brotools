@@ -306,7 +306,6 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     };
     let song = |start| brotools_engine::Song {
         ppq: 24,
-        number: 1,
         start,
         events: vec![tempo(0, 500_000), tempo(24, 1_000_000)],
         spread: vec![],
