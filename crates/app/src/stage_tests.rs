@@ -839,7 +839,7 @@ fn a_player_follows_the_last_one_to_the_frame() -> Result<()> {
         // A change holds the next one back while the last one plays.
         let change = desk.out.change();
         let player = desk.silence(48_000)?;
-        let next = desk.out.follow(player, &mut last)?;
+        let next = desk.out.follow(player, &mut last, 0.into())?;
         desk.step();
         let one = last.ctrl.position.load(Relaxed) - seen;
         assert!(one > 0);
@@ -864,10 +864,10 @@ fn what_is_heard_plays_until_the_next_one_starts() -> Result<()> {
     let first = a.ctrl.clone();
     let change = desk.out.change();
     let player = desk.silence(48_000)?;
-    let mut b = desk.out.follow(player, &mut a)?;
+    let mut b = desk.out.follow(player, &mut a, 0.into())?;
     drop(a);
     let player = desk.silence(48_000)?;
-    let c = desk.out.follow(player, &mut b)?;
+    let c = desk.out.follow(player, &mut b, 0.into())?;
     let second = b.ctrl.clone();
     drop(b);
     let mut at = first.position.load(Relaxed);
@@ -896,9 +896,9 @@ fn a_stop_ends_all_that_follow_each_other() -> Result<()> {
     let mut a = desk.out.play(player, None)?;
     desk.steps(4);
     let player = desk.silence(48_000)?;
-    let mut b = desk.out.follow(player, &mut a)?;
+    let mut b = desk.out.follow(player, &mut a, 0.into())?;
     let player = desk.silence(48_000)?;
-    let c = desk.out.follow(player, &mut b)?;
+    let c = desk.out.follow(player, &mut b, 0.into())?;
     let all = [&a, &b, &c].map(|p| p.ctrl.clone());
     drop((a, b));
     c.ctrl.end();
@@ -924,7 +924,7 @@ fn a_count_off_ends_exact_to_the_sample() -> Result<()> {
         desk.constant = Some(0.25);
         let (music, player) = backing(desk.dir.path(), 48000, 40_000)?;
         desk.steps(20);
-        let playing = desk.out.play_cued(player, None, None, wait)?;
+        let playing = desk.out.play_cued(player, None, None, wait.into())?;
         assert_eq!(playing.ctrl.waits.load(Relaxed), wait);
         let heard = desk.steps(20_000 / block);
         let left = heard.as_chunks::<4>().0.iter().map(|f| f[0]);
@@ -941,7 +941,7 @@ fn a_count_off_ends_exact_to_the_sample() -> Result<()> {
 fn a_pause_ends_the_count_off_and_a_seek_leaves_it() -> Result<()> {
     let mut desk = Desk::new(4, 0, 256, &[])?;
     let (_, player) = backing(desk.dir.path(), 48000, 40_000)?;
-    let playing = desk.out.play_cued(player, None, None, 5000)?;
+    let playing = desk.out.play_cued(player, None, None, 5000.into())?;
     desk.steps(4);
     playing.ctrl.seek(9000);
     desk.steps(4);
@@ -960,10 +960,10 @@ fn a_pause_ends_the_count_off_and_a_seek_leaves_it() -> Result<()> {
 fn a_player_that_follows_goes_on_with_the_count_off() -> Result<()> {
     let mut desk = Desk::new(4, 0, 256, &[])?;
     let (music, player) = backing(desk.dir.path(), 48000, 40_000)?;
-    let mut old = desk.out.play_cued(player, None, None, 5000)?;
+    let mut old = desk.out.play_cued(player, None, None, 5000.into())?;
     let mut heard = desk.steps(4);
     let (_, player) = backing(desk.dir.path(), 48000, 40_000)?;
-    let next = desk.out.follow(player, &mut old)?;
+    let next = desk.out.follow(player, &mut old, 0.into())?;
     assert_eq!(next.ctrl.waits.load(Relaxed), 5000 - 4 * 256);
     heard.extend(desk.steps(40));
     let left = heard.as_chunks::<4>().0.iter().map(|f| f[0]);
@@ -1017,7 +1017,7 @@ fn a_count_off_leaves_keys_and_live_buses_in_step() -> Result<()> {
         let sources = doc.key_sources(&[0].into_iter().collect());
         assert_eq!(sources.len(), 1);
         played.add_keys(&mut player, &path, &mut pool, &sources, CHUNK)?;
-        let playing = desk.out.play_cued(player, None, None, wait)?;
+        let playing = desk.out.play_cued(player, None, None, wait.into())?;
         let quiet = desk.steps(wait as usize / 64);
         // Uncompressed, as nothing is played yet.
         assert!(quiet.iter().all(|x| (x - 0.5).abs() < 1e-4));
