@@ -680,6 +680,11 @@ impl Studio {
                     self.span = Some(span);
                 }
             }
+            // Notes have no clips to select again.
+            (Some(range), None) if span.is_some() => {
+                let tracks = span.as_ref().map(|s| s.tracks());
+                self.span = tracks.map(|t| tools::Span::over(t, &range));
+            }
             _ => {
                 self.span = span;
                 let doc = self.doc.as_ref();
@@ -867,9 +872,19 @@ impl Studio {
                 }
                 done
             }
+            Command::Repeat(times) if self.ranged() => {
+                let span = self.span.as_ref().ok_or("select a range first")?;
+                let made = clipboard::repeat(doc, span, *times, shuffle)?;
+                let first = self.area().ok().and_then(|a| a.clips.first().copied());
+                Done {
+                    clip: first.map(|c| (c.0, doc.tracks[c.0].clips.len() - 1)),
+                    range: Some(made),
+                    ..format!("Repeated {times} times").as_str().into()
+                }
+            }
             Command::Repeat(times) => {
                 let area = self.work()?;
-                let made = match self.ranged() || !strangers(doc, &area) {
+                let made = match !strangers(doc, &area) {
                     true => doc.repeat_range(&area.tracks, area.range, *times, shuffle)?,
                     false if shuffle => {
                         return Err("shuffle needs a clip without others in its range".into());
@@ -1245,6 +1260,17 @@ impl Studio {
     /// Copy the selection behind itself and select both.
     pub(super) fn duplicate_and_extend(&mut self) -> Result<()> {
         let old = self.doc.clone().ok_or("open a session")?;
+        let own = self.span.clone().filter(|_| self.ranged());
+        if let Some(own) = own.filter(|_| self.area().is_err()) {
+            self.run(Action::Duplicate)?;
+            let end = self
+                .span
+                .as_ref()
+                .map_or(own.range().end, |s| s.range().end);
+            let range = own.range().start..end;
+            self.span = Some(tools::Span::over(own.tracks(), &range));
+            return Ok(());
+        }
         let (from, drawn) = (self.area()?, self.drawn());
         self.run(Action::Duplicate)?;
         let mut area = self.area()?;
