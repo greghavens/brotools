@@ -50,23 +50,26 @@ impl Ask {
                 if n == 0 && ui.memory(|m| m.focused().is_none()) && !enter {
                     edit.request_focus();
                 }
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut end.meter.beats).range(1..=99));
-                    ui.label("/");
-                    egui::ComboBox::from_id_salt(("unit", n))
-                        .width(44.)
-                        .selected_text(end.meter.unit.to_string())
-                        .show_ui(ui, |ui| {
-                            for unit in [1, 2, 4, 8, 16, 32, 64] {
-                                let text = unit.to_string();
-                                ui.selectable_value(&mut end.meter.unit, unit, text);
-                            }
-                        });
-                });
+                meter_fields(ui, &mut end.meter, n);
                 ui.end_row();
             }
         });
     }
+}
+pub(super) fn meter_fields(ui: &mut egui::Ui, meter: &mut Meter, n: usize) {
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut meter.beats).range(1..=99));
+        ui.label("/");
+        egui::ComboBox::from_id_salt(("unit", n))
+            .width(44.)
+            .selected_text(meter.unit.to_string())
+            .show_ui(ui, |ui| {
+                for unit in [1, 2, 4, 8, 16, 32, 64] {
+                    let text = unit.to_string();
+                    ui.selectable_value(&mut meter.unit, unit, text);
+                }
+            });
+    });
 }
 impl End {
     fn read(&self) -> Result<Beat> {
