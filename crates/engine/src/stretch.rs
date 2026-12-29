@@ -38,18 +38,21 @@ pub struct Automation {
     volume: Vec<GainPoint>,
     pan: Vec<PanPoint>,
     /// By the bus they go to, and which of the sends there it is.
-    sends: Vec<(String, usize, Vec<GainPoint>, Vec<PanPoint>)>,
+    sends: Vec<Lanes>,
 }
+type Lanes = (String, usize, Vec<GainPoint>, Vec<PanPoint>);
 impl Automation {
     pub fn is_empty(&self) -> bool {
         self.volume.is_empty() && self.pan.is_empty() && self.sends.is_empty()
     }
 }
 
-/// Where the musical positions in a stretch lie.
+/// Where the musical positions in a stretch lie, as notes in it count them:
+/// from the first tick in it, to the first one behind it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Beats {
-    /// Frames and ticks from its start, at every tempo change and both ends.
+    ticks: u64,
+    /// Frames from its start and ticks, at every tempo change and both ends.
     spots: Vec<(u64, f64)>,
 }
 impl Beats {
@@ -59,11 +62,12 @@ impl Beats {
         let (a, b) = (self.spots[next - 1], self.spots[next]);
         a.1 + (b.1 - a.1) * (frame as f64 - a.0 as f64) / (b.0 - a.0) as f64
     }
-    /// Where the stretch ends if it starts at this frame.
-    pub fn end(&self, doc: &Session, at: u64) -> Result<u64> {
-        let score = Score::compile(doc)?;
-        let ticks = self.spots.last().map_or(0., |s| s.1);
-        frame_of(&score, tick_of(&score, at)? + ticks)
+    fn frame(&self, tick: f64) -> u64 {
+        let next = self.spots.partition_point(|s| s.1 <= tick);
+        let next = next.clamp(1, self.spots.len() - 1);
+        let (a, b) = (self.spots[next - 1], self.spots[next]);
+        let part = (tick - a.1) / (b.1 - a.1);
+        (a.0 as f64 + (b.0 - a.0) as f64 * part).round() as u64
     }
 }
 /// The musical position of a frame, between ticks too.
@@ -76,23 +80,121 @@ fn tick_of(score: &Score, frame: u64) -> Result<f64> {
     Ok(tick as f64 + (frame - at) as f64 / (end - at) as f64)
 }
 fn frame_of(score: &Score, tick: f64) -> Result<u64> {
-    let whole = tick.floor();
+    let whole = tick.max(0.).floor();
     let (at, end) = (whole as u64, whole as u64 + 1);
     let (at, end) = (score.frame_at_tick(at)?, score.frame_at_tick(end)?);
-    Ok(at + ((end - at) as f64 * (tick - whole)).round() as u64)
+    Ok(at + ((end - at) as f64 * (tick.max(0.) - whole)).round() as u64)
 }
-fn fitted<P: Point>(points: &[P], places: &impl Fn(u64) -> Result<u64>) -> Result<Vec<P>> {
-    let mut out = Vec::<P>::with_capacity(points.len());
-    for p in points {
-        let new = p.with(places(p.frame())?, p.spot(), p.step());
-        // Two at one frame leave the later one, but the start keeps its value.
-        match out.last_mut().filter(|o| o.frame() >= new.frame()) {
-            Some(old) if old.frame() > 0 => *old = new,
-            Some(_) => {}
-            None => out.push(new),
+/// Where a copied stretch goes at another tempo.
+struct Fit<'a> {
+    score: &'a Score,
+    beats: &'a Beats,
+    /// The tick there that its first one falls on.
+    origin: u64,
+    to: Range<u64>,
+    /// Places where the tempo changes, before and after.
+    bends: Vec<(u64, u64)>,
+}
+impl<'a> Fit<'a> {
+    fn new(score: &'a Score, beats: &'a Beats, origin: u64, to: Range<u64>) -> Result<Self> {
+        let mut fit = Self {
+            score,
+            beats,
+            origin,
+            to,
+            bends: vec![],
+        };
+        let inner = &beats.spots[1..beats.spots.len() - 1];
+        for &(frame, _) in inner {
+            fit.bends.push((frame, fit.place(frame)?));
         }
+        let frames = beats.spots[beats.spots.len() - 1].0;
+        for (at, _) in score.tempos() {
+            if fit.to.start < at && at < fit.to.end {
+                let from = beats.frame(tick_of(score, at)? - origin as f64);
+                if 0 < from && from < frames {
+                    fit.bends.push((from, at - fit.to.start));
+                }
+            }
+        }
+        fit.bends.sort_unstable();
+        fit.bends.dedup_by_key(|b| b.0);
+        Ok(fit)
     }
-    Ok(out)
+    fn place(&self, frame: u64) -> Result<u64> {
+        let new = frame_of(self.score, self.origin as f64 + self.beats.tick(frame))?;
+        let last = self.to.end - self.to.start - 1;
+        Ok(new.saturating_sub(self.to.start).min(last))
+    }
+    fn points<P: Point>(&self, points: &[P]) -> Result<Vec<P>> {
+        let (Some(first), Some(end)) = (points.first(), points.last()) else {
+            return Ok(vec![]);
+        };
+        let mut all = Vec::with_capacity(points.len() + self.bends.len());
+        for p in points {
+            all.push((p.frame(), self.place(p.frame())?, *p));
+        }
+        // A straight line bends where the tempo changes.
+        for &(from, to) in &self.bends {
+            let new = value(points, from).filter(|p| !p.step());
+            if let Some(new) = new.filter(|_| first.frame() < from && from < end.frame()) {
+                all.push((from, to, new));
+            }
+        }
+        all.sort_by_key(|a| a.0);
+        all.dedup_by_key(|a| a.0);
+        let mut out = Vec::<P>::with_capacity(all.len());
+        for (_, to, p) in all {
+            let new = p.with(to, p.spot(), p.step());
+            // Two at one frame leave the later one, but the start keeps its value.
+            match out.last_mut().filter(|o| o.frame() >= to) {
+                Some(old) if old.frame() > 0 => *old = new.with(old.frame(), p.spot(), p.step()),
+                Some(_) => {}
+                None => out.push(new),
+            }
+        }
+        // The value at the start holds until its first tick there.
+        if let Some(lead) = out
+            .first()
+            .copied()
+            .filter(|p| first.frame() == 0 && p.frame() > 0)
+        {
+            out.insert(0, lead.with(0, lead.spot(), false));
+        }
+        Ok(out)
+    }
+    fn apply(&self, old: &Automation) -> Result<Automation> {
+        let frames = self.to.end - self.to.start;
+        let near = |a: u64, b: u64| a.abs_diff(b) <= 1;
+        let last = old.frames.saturating_sub(1);
+        // Places are rounded to frames before and after.
+        if old.frames == frames
+            && near(self.place(last)?, last)
+            && self.bends.iter().all(|b| near(b.0, b.1))
+        {
+            return Ok(old.clone());
+        }
+        let send = |(bus, nth, gains, pans): &Lanes| {
+            Ok((bus.clone(), *nth, self.points(gains)?, self.points(pans)?))
+        };
+        Ok(Automation {
+            frames,
+            volume: self.points(&old.volume)?,
+            pan: self.points(&old.pan)?,
+            sends: old.sends.iter().map(send).collect::<Result<_>>()?,
+        })
+    }
+}
+/// The last value, held to the end of a piece, so that the next one starts anew.
+fn follow_on<P: Point>(all: &mut Vec<P>, at: u64, piece: &[P], frames: u64) {
+    all.extend(
+        piece
+            .iter()
+            .map(|p| p.with(at + p.frame(), p.spot(), p.step())),
+    );
+    if let Some(p) = piece.last().filter(|p| p.frame() + 1 < frames) {
+        all.push(p.with(at + frames - 1, p.spot(), p.step()));
+    }
 }
 impl Automation {
     /// The same at the tempo of this range, as notes copied along with it.
@@ -101,24 +203,23 @@ impl Automation {
             return Err("select a range first".into());
         }
         let score = Score::compile(doc)?;
-        let start = tick_of(&score, to.start)?;
-        let last = to.end - to.start - 1;
-        let place = |frame: u64| {
-            let new = frame_of(&score, start + beats.tick(frame))?;
-            let new = new.saturating_sub(to.start);
-            // Places are rounded to frames before and after.
-            Ok(if new.abs_diff(frame) <= 1 { frame } else { new }.min(last))
-        };
-        let send = |(bus, nth, gains, pans): &(String, usize, Vec<_>, Vec<_>)| {
-            let new = (fitted(gains, &place)?, fitted(pans, &place)?);
-            Ok((bus.clone(), *nth, new.0, new.1))
-        };
-        Ok(Self {
-            frames: to.end - to.start,
-            volume: fitted(&self.volume, &place)?,
-            pan: fitted(&self.pan, &place)?,
-            sends: self.sends.iter().map(send).collect::<Result<_>>()?,
-        })
+        let origin = phrases::first_tick(&score, to.start)?;
+        Fit::new(&score, beats, origin, to)?.apply(self)
+    }
+    /// How many points one copy can take.
+    fn size(&self) -> u64 {
+        let sends = self.sends.iter().map(|s| s.2.len() + s.3.len() + 2);
+        (self.volume.len() + self.pan.len() + 2 + sends.sum::<usize>()) as u64
+    }
+    fn append(&mut self, new: &Self) {
+        let at = self.frames;
+        follow_on(&mut self.volume, at, &new.volume, new.frames);
+        follow_on(&mut self.pan, at, &new.pan, new.frames);
+        for (all, new_lane) in self.sends.iter_mut().zip(&new.sends) {
+            follow_on(&mut all.2, at, &new_lane.2, new.frames);
+            follow_on(&mut all.3, at, &new_lane.3, new.frames);
+        }
+        self.frames += new.frames;
     }
     /// Whether it is for sends too that this track does not have.
     pub fn misses(&self, track: &Track) -> bool {
@@ -127,6 +228,54 @@ impl Automation {
             own.count() <= *nth
         })
     }
+}
+/// Copies of these behind their range, as often as the notes in it are repeated,
+/// each at the tempo where it goes.
+pub(super) fn repeated(
+    doc: &Session,
+    parts: &[(usize, Automation)],
+    (range, after): (&Range<u64>, &Range<u64>),
+    times: u32,
+) -> Result<Vec<(usize, Automation)>> {
+    let beats = doc.beats_of(range)?;
+    let score = Score::compile(doc)?;
+    let sizes = parts.iter().map(|p| p.1.size()).sum::<u64>();
+    if sizes.saturating_mul(times.into()) > MOST {
+        return Err("the range holds too many copies".into());
+    }
+    let first = phrases::first_tick(&score, range.end)?;
+    let place = |n: u64| {
+        let ticks = beats.ticks.checked_mul(n);
+        let tick = ticks.and_then(|t| first.checked_add(t));
+        Ok::<_, Box<dyn std::error::Error>>(tick.ok_or("no time left")?)
+    };
+    let mut out = parts
+        .iter()
+        .map(|(i, old)| {
+            let bare = |s: &Lanes| (s.0.clone(), s.1, vec![], vec![]);
+            let sends = old.sends.iter().map(bare).collect();
+            let new = Automation {
+                sends,
+                ..Default::default()
+            };
+            (*i, new)
+        })
+        .collect::<Vec<_>>();
+    let mut at = after.start;
+    for n in 0..u64::from(times) {
+        let end = match n + 1 == u64::from(times) {
+            true => after.end,
+            false => score.frame_at_tick(place(n + 1)?)?.min(after.end),
+        };
+        if at < end {
+            let fit = Fit::new(&score, &beats, place(n)?, at..end)?;
+            for ((_, all), (_, old)) in out.iter_mut().zip(parts) {
+                all.append(&fit.apply(old)?);
+            }
+            at = end;
+        }
+    }
+    Ok(out)
 }
 
 /// How far thinned automation may be from what it was, as a share of the value.
@@ -432,8 +581,10 @@ impl Session {
             return Err("select a range first".into());
         }
         let score = Score::compile(self)?;
-        let start = tick_of(&score, range.start)?;
-        let mut spots = vec![(0, 0.)];
+        let first = phrases::first_tick(&score, range.start)?;
+        let end = phrases::first_tick(&score, range.end)?;
+        let start = first as f64;
+        let mut spots = vec![(0, tick_of(&score, range.start)? - start)];
         for (frame, _) in score.tempos() {
             if range.start < frame && frame < range.end {
                 spots.push((frame - range.start, tick_of(&score, frame)? - start));
@@ -441,7 +592,10 @@ impl Session {
         }
         spots.push((range.end - range.start, tick_of(&score, range.end)? - start));
         spots.dedup_by_key(|s| s.0);
-        Ok(Beats { spots })
+        Ok(Beats {
+            ticks: end - first,
+            spots,
+        })
     }
     /// The automation of a track in this range, with its value at both ends.
     pub fn copy_automation(
@@ -495,15 +649,10 @@ impl Session {
                 own.entry(side).or_insert(new);
             }
         }
-        // Each copy can take one point more than it has.
-        let points = |a: &Automation| {
-            let sends = a.sends.iter().map(|s| s.2.len() + s.3.len() + 2);
-            (a.volume.len() + a.pan.len() + 2 + sends.sum::<usize>()) as u64
-        };
         let mut count = 0u64;
         for new in own.values() {
             let times = (range.end - range.start).div_ceil(new.frames);
-            let all = times.checked_mul(points(new));
+            let all = times.checked_mul(new.size());
             count = count.saturating_add(all.unwrap_or(u64::MAX));
         }
         if count > MOST {
