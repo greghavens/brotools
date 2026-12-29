@@ -14,6 +14,7 @@ mod edit_menus;
 mod edits;
 mod faces;
 mod floats;
+mod focus;
 mod follow;
 mod freeze;
 mod groups;
@@ -1464,7 +1465,7 @@ impl Studio {
         self.show_copied(ctx);
         if !ctx.wants_keyboard_input() {
             if self.render_keys(ctx)
-                || self.group_keys(ctx)
+                || self.focus_keys(ctx)
                 || self.track_shortcuts(ctx)
                 || self.edit_shortcuts(ctx)
             {
@@ -2051,7 +2052,8 @@ impl Studio {
             let row = lane(0);
             let (tip, back) = match side {
                 scrolling::Side::Before => (left + 2., left + 11.),
-                scrolling::Side::After => (r.right() - 2., r.right() - 11.),
+                // Beside the button of the Keyboard Focus.
+                scrolling::Side::After => (r.right() - 32., r.right() - 41.),
             };
             let corners = [
                 pos2(tip, row.center().y),
@@ -2066,6 +2068,13 @@ impl Studio {
             ));
             let mark = Rect::from_points(&corners).expand(3.);
             found = response.clicked() && pointer_at.is_some_and(|at| mark.contains(at));
+        }
+        let corner = lane(0);
+        let place = pos2(corner.right() - 15., corner.center().y);
+        let place = Rect::from_center_size(place, vec2(26., 12.));
+        let on = self.board.focus == focus::Focus::Commands;
+        if tracks::field(ui, place, "Commands Keyboard Focus", "a–z", on).clicked() {
+            self.board.press_focus(focus::Focus::Commands);
         }
         if found {
             action = None;

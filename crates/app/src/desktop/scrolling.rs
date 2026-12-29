@@ -283,9 +283,9 @@ mod tests {
         window.frame(vec![]);
         assert_eq!(window.studio.scroll, 0.);
         let at = window.at(1., 0, 0.);
-        // The marker sits at the right edge of the topmost ruler.
+        // The marker sits at the right of the topmost ruler, beside a button.
         window.click(eframe::egui::pos2(
-            at.x - 6.,
+            at.x - 36.,
             super::super::tracks::RULER / 2.,
         ));
         let start = window.studio.scroll * 48_000. * 0.9;
