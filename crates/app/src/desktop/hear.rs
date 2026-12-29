@@ -225,6 +225,11 @@ impl Ears {
     pub fn changes(&self) -> u64 {
         self.out.as_ref().unwrap().1.changes()
     }
+    /// Whether the output has taken these curves for the player.
+    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> bool {
+        let out = self.out.as_mut().map(|o| &mut o.1);
+        out.is_some_and(|o| o.turns() && o.turn(play, curves).is_ok())
+    }
     /// See `Out::change`.
     pub fn change(&self) -> Option<stage::Change> {
         self.out.as_ref().map(|o| o.1.change())
@@ -370,7 +375,7 @@ impl Studio {
                     gate.store(on.contains(track), Relaxed);
                 }
                 if made.is_some() {
-                    self.ears.level(doc, &self.solo);
+                    self.ears.level(&self.riding.staged(doc), &self.solo);
                 }
                 return Ok(());
             }
@@ -410,7 +415,7 @@ impl Studio {
         };
         // Solos are in place before the first block.
         let last = self.ears.sound.replace(sound);
-        self.ears.level(doc, &self.solo);
+        self.ears.level(&self.riding.staged(doc), &self.solo);
         let (_, out) = self.ears.out.as_mut().ok_or("no output")?;
         let sent = out.tune(strips, routes, gates, way);
         if sent.is_err() {
