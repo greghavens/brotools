@@ -778,7 +778,11 @@ fn a_recording_is_heard_around_its_take_and_the_input_within() -> Result<()> {
         } else {
             (3241..6001).for_each(|n| is(n, 1., [0.; 2]));
             (0..240).for_each(|n| is(6001 + n, 1. - (n + 1) as f32 / 240., old(6001 + n)));
-            (6241..7900).for_each(|n| is(n, 0., old(n)));
+            (6241..7761).for_each(|n| is(n, 0., old(n)));
+            // Nothing of what follows the post-roll is heard.
+            let last = |n: usize| old(n).map(|x| x * (8001 - n) as f32 / 240.);
+            (7761..8001).for_each(|n| is(n, 0., last(n)));
+            (8001..8300).for_each(|n| is(n, 0., [0.; 2]));
         }
         cancel(&mut room)?;
     }
