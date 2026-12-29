@@ -2,6 +2,7 @@
 use super::*;
 use edits::{Command, Paint};
 use skin::*;
+use std::collections::BTreeSet;
 
 const COLUMNS: usize = 23;
 const ROWS: usize = 3;
@@ -24,7 +25,7 @@ struct Seen {
     revision: u64,
     targets: Vec<(usize, usize)>,
     /// The one track and clip that were clicked last, under any range.
-    picked: (Option<usize>, Option<(usize, usize)>),
+    picked: (Option<usize>, Option<(usize, usize)>, BTreeSet<usize>),
 }
 
 /// Hues run across, with light, full and deep shades below each other.
@@ -68,9 +69,9 @@ impl Studio {
         let now = Seen {
             revision: self.history.revision(),
             targets: targets.clone(),
-            picked: (self.paste_target, self.selection),
+            picked: (self.paste_target, self.selection, self.board.chosen.clone()),
         };
-        let picked = now.picked;
+        let picked = now.picked.clone();
         let before = self.palette.seen.replace(now)?;
         let color = self.palette.held.filter(|_| self.palette.hold)?;
         // A range that goes away uncovers an earlier choice, which is not new.
@@ -301,6 +302,29 @@ mod tests {
         assert_eq!(studio.peaks.as_ptr(), peaks);
         assert_eq!(studio.transport_status, "Playing");
         assert!(studio.dirty());
+        Ok(())
+    }
+    #[test]
+    fn hold_colors_tracks_that_join_the_chosen_ones() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        let ctx = egui::Context::default();
+        studio.choose([0].into());
+        click(&ctx, &mut studio, 16., 370.);
+        click(&ctx, &mut studio, 44., 20.);
+        frame(&ctx, &mut studio, vec![]);
+        // As a shift click on its name does. The first one stays the anchor.
+        studio.choose([0, 1].into());
+        assert_eq!(studio.paste_target, Some(0));
+        for _ in 0..2 {
+            frame(&ctx, &mut studio, vec![]);
+        }
+        let red = Some(shade(0, 0));
+        assert_eq!((track(&studio, 0), track(&studio, 1)), (red, red));
+        studio.run(Action::Undo(false))?;
+        for _ in 0..3 {
+            frame(&ctx, &mut studio, vec![]);
+        }
+        assert_eq!((track(&studio, 0), track(&studio, 1)), (red, None));
         Ok(())
     }
     #[test]
