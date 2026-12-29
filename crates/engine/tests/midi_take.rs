@@ -795,6 +795,28 @@ fn a_gap_can_need_many_events() {
     }
 }
 #[test]
+fn a_pedal_that_waits_for_a_note_holds_up_no_other() {
+    // Ticks of 1000 frames. The pedal comes back at the end of the first note,
+    // and what is struck meanwhile keeps its place and rings on by it.
+    let mut doc = session(48_000, 24, &[]);
+    let played = [
+        (1000, [0xb0, 64, 127]),
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 64, 0]),
+        (5030, [0xb0, 64, 127]),
+        (5040, [0x90, 62, 9]),
+        (5050, [0x80, 62, 0]),
+        (9000, [0xb0, 64, 0]),
+    ];
+    let done = doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace);
+    assert_eq!(done.unwrap().notes, 2);
+    let score = Score::compile(&doc).unwrap();
+    let all = score.notes[0].iter().map(|n| (n.key, n.start, n.stop));
+    let all = all.collect::<Vec<_>>();
+    assert_eq!(all, [(60, 5000, 6000), (62, 5000, 9000)]);
+}
+#[test]
 fn a_take_can_leave_any_gap() {
     let far = 300_000_000;
     let old: &[(u64, &[u8])] = &[
