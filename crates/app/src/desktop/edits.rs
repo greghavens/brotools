@@ -482,6 +482,22 @@ fn repeat_members(doc: &mut Session, area: &Area, times: u32, follow: bool) -> R
     }
     Ok(area.range.end..at)
 }
+/// Put the automation of the selected clips where their copies will go.
+fn repeat_pieces(doc: &mut Session, area: &Area, times: u32, shuffle: bool) -> Result<()> {
+    let held = clipboard::Audio::members(doc, area, true)?;
+    let tracks = area.tracks.iter().copied().collect::<Vec<_>>();
+    let length = area.range.end - area.range.start;
+    let all = length.checked_mul(times.into());
+    let all = all.filter(|n| area.range.end.checked_add(*n).is_some());
+    let all = all.ok_or("the copies exceed the timeline")?;
+    if shuffle {
+        doc.open_along(&area.tracks, area.range.end, all)?;
+    }
+    for n in 0..u64::from(times) {
+        held.lay(doc, &tracks, area.range.end + n * length)?;
+    }
+    Ok(())
+}
 /// Grid lines inside a range. A line is found by going forward until the
 /// nearest one is another.
 fn grid_lines(score: &Score, rate: u32, grid: Grid, range: &Range<u64>) -> Result<Vec<u64>> {
@@ -959,7 +975,7 @@ impl Studio {
                 } else {
                     let range = area.range.clone();
                     if follow {
-                        clipboard::repeat_curves(doc, &area.tracks, &range, *times, shuffle)?;
+                        repeat_pieces(doc, &area, *times, shuffle)?;
                     }
                     doc.repeat_range(&area.tracks, range, *times, shuffle)?
                 };
