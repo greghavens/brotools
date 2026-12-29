@@ -148,7 +148,10 @@ fn said(record: &Node) -> Said {
 
 /// Puts a take of every kind on the tracks of a copy of a real session.
 pub(super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
-    let dir = tempfile::tempdir().unwrap();
+    // Beside the audio its copies can share space with it on some drives.
+    let near = std::env::var_os("BROTOOLS_PTX_NEAR");
+    let dir = near.map_or_else(tempfile::tempdir, tempfile::tempdir_in);
+    let dir = dir.unwrap();
     let home = dir.path().join("Song");
     let files = home.join("Audio Files");
     fs::create_dir_all(&files).unwrap();
@@ -261,7 +264,8 @@ pub(super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             }
             let count = |s: &Session| s.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
             assert_eq!(count(&fresh().session), count(&now));
-            let folder = dir.path().join("New");
+            let out = tempfile::tempdir().unwrap();
+            let folder = out.path().join("New");
             convert(&path, &files, &folder).unwrap();
             check::matches(&bytes, &folder, &files);
         }

@@ -951,6 +951,14 @@ impl Player {
             keys.approach(frame);
         }
     }
+    /// Goes on from where another player is. One that has not reached the loop
+    /// yet plays up to it.
+    pub fn go_on(&mut self, frame: u64) {
+        match self.repeat.as_ref().is_some_and(|r| frame < r.start) {
+            true => self.approach(frame),
+            false => self.seek(frame),
+        }
+    }
     /// Ends here instead of at the end of the session. What sounds then fades
     /// quickly, and only plug-ins ring on. Call before it plays.
     pub fn end_at(&mut self, frame: u64) {

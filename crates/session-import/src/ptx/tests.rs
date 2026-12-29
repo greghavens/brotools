@@ -364,6 +364,8 @@ fn listed_sessions_match_a_separate_reading() {
         convert(Path::new(song), Path::new(audio), &out).unwrap();
         let raw = fs::read(song).unwrap();
         println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
+        // Every check from here on makes copies of its own.
+        drop(dir);
         assert!(rewritten(&raw) == raw, "{song} changed");
         index::is_rebuilt(&raw);
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);

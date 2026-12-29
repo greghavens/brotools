@@ -43,6 +43,10 @@ pub(super) enum Command {
     Snap(Snap),
     /// Frames, later or earlier.
     Shift(i64),
+    /// Move the clips that are wholly selected by this value, later or not.
+    Nudge(nudge::Value, bool),
+    /// Trim their starts by it, or else their ends, or do so with these.
+    NudgeEnd(Option<Clips>, bool, nudge::Value, bool),
     Repeat(u32),
     Silence,
     Group,
@@ -103,7 +107,8 @@ impl Command {
             Self::Fade(_) | Self::Crossfade => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
-            Self::Trim(_) => {
+            Self::NudgeEnd(..) => true,
+            Self::Trim(_) | Self::Nudge(..) => {
                 let count = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
                 count(old) == count(new)
             }
@@ -131,6 +136,8 @@ pub(super) enum Select {
 pub(super) struct Editing {
     pub dialog: Option<edit_dialogs::Dialog>,
     pub strip: Option<strip::Window>,
+    /// The selection that the last trim by nudging left, and its clips.
+    pub trims: Option<(tools::Span, nudge::Held)>,
     pub times: Option<times::Window>,
     /// The user allowed the edit under way to change locked clips.
     allow: bool,
@@ -143,6 +150,8 @@ pub(super) struct Editing {
     pub apart: bool,
     /// The edit under way leaves every clip its place in the list.
     pub steady: bool,
+    /// The edit under way lets the session play on.
+    pub carry: bool,
     /// Something was copied, which the clipboard of the system has to show, or
     /// it sends no Paste.
     pub label: bool,
@@ -718,10 +727,20 @@ impl Studio {
         let (target, chosen) = (self.paste_target, self.chosen());
         let steady = command.steady(&before, &next);
         self.editing.steady = steady;
+        self.editing.carry = matches!(command, Command::Nudge(..) | Command::NudgeEnd(..));
+        // The clips of the first of several trims stay the ones to trim.
+        let trimmed = match &command {
+            Command::NudgeEnd(clips, ..) => {
+                let own = || area.as_ref().map(|a| a.clips.clone());
+                clips.clone().or_else(own)
+            }
+            _ => None,
+        };
         let shown = match same {
             true => Ok(()),
             false => self.refresh(next, self.path.clone(), pool),
         };
+        self.editing.carry = false;
         if let Err(e) = shown {
             // Written a moment ago for this step, and nothing refers to it.
             for file in &done.files {
@@ -760,6 +779,10 @@ impl Studio {
                 self.selection = kept.and_then(|one| follow(&before, doc?, one, steady));
             }
         }
+        if let Some(clips) = trimmed {
+            self.editing.trims = self.span.clone().zip(self.held(clips));
+        }
+        self.settle_point();
         if !same {
             self.history.record(before);
         }
@@ -1067,6 +1090,39 @@ impl Studio {
                 }
                 done
             }
+            &Command::Nudge(by, later) => {
+                let area = self.work()?;
+                let clips = area.whole()?;
+                let by = self.nudge_by(doc, area.range.start, by, later)?;
+                follow::nudge(doc, clips, by, follow)?;
+                let mut done = Done::from("Nudged");
+                if self.ranged() {
+                    let to = |at: u64| at.checked_add_signed(by).ok_or("the nudge is too long");
+                    done.range = Some(to(area.range.start)?..to(area.range.end)?);
+                }
+                done
+            }
+            &Command::NudgeEnd(ref clips, start, by, later) => {
+                let area = self.work()?;
+                let clips = match clips {
+                    Some(clips) => clips.clone(),
+                    None => area.whole()?.clone(),
+                };
+                if hidden(doc, &clips)? {
+                    return Err(HIDDEN.into());
+                }
+                self.nudge_ends(doc, pool, &clips, (start, by, later))?;
+                let mut done = Done::from("Trimmed");
+                // The clips stay wholly selected, for the next press.
+                if self.ranged() {
+                    let now = doc.clip_range(&clips)?;
+                    done.range = Some(match start {
+                        true => now.start.min(area.range.end)..area.range.end,
+                        false => area.range.start..now.end,
+                    });
+                }
+                done
+            }
             Command::Repeat(times) if self.ranged() => {
                 let span = self.span.as_ref().ok_or("select a range first")?;
                 let made = clipboard::repeat(doc, span, *times, shuffle, follow)?;
@@ -1337,6 +1393,7 @@ impl Studio {
     pub(super) fn follow_selection(&mut self) {
         if let Some(drag) = &self.drag {
             if matches!(drag, tools::Drag::Select) {
+                self.editing.trims = None;
                 self.editing.made = None;
             }
             return;
@@ -1359,6 +1416,11 @@ impl Studio {
             }),
             _ => clip(),
         };
+        let trims = self.editing.trims.as_ref();
+        if trims.is_some_and(|t| self.span.as_ref() != Some(&t.0)) {
+            // The same range drawn again is a new one.
+            self.editing.trims = None;
+        }
         let same = match (&now, &self.editing.seen) {
             (Some(a), Some(b)) => a.same(b),
             (a, b) => a.is_none() && b.is_none(),
@@ -1478,6 +1540,7 @@ impl Studio {
     /// Select a range, with the insertion point and the target at its start.
     pub(super) fn mark(&mut self, span: tools::Span) -> Result<()> {
         self.selection = None;
+        self.editing.trims = None;
         let first = *span.tracks().start();
         self.paste_target = Some(first);
         self.board.pick(first);
@@ -1486,7 +1549,19 @@ impl Studio {
             self.run(Action::Seek(span.range().start))?;
         }
         self.span = Some(span);
+        self.settle_point();
         Ok(())
+    }
+    /// An empty selection is the insertion point, which is where the cursor
+    /// is. While the session plays the cursor belongs to the playback.
+    pub(super) fn settle_point(&mut self) {
+        let still = self.playback.is_none() || self.paused;
+        if let Some(span) = self.span.as_ref().filter(|_| still)
+            && span.range().is_empty()
+        {
+            let at = self.cursor..self.cursor;
+            self.span = Some(tools::Span::over(span.tracks(), &at));
+        }
     }
     /// Copy the selection behind itself and select both.
     pub(super) fn duplicate_and_extend(&mut self) -> Result<()> {
