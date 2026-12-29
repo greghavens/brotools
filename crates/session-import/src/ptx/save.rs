@@ -1002,17 +1002,34 @@ pub(super) fn why_tracks_stay(
     if order::rows_stay() {
         return Some("Tracks cannot be moved or removed yet in a Pro Tools file".into());
     }
-    let Ok(Some(mixer)) = &doc.mixer else {
-        return None;
-    };
     let c = super::container::Container::parse(raw).ok()?;
-    let vca = |n: usize| mixer.strips[n].kind == super::mixer::Kind::Vca;
-    if (0..mixer.strips.len()).any(vca) && order::linked_groups(&c, doc).is_err() {
-        let why = "Tracks cannot be moved or removed in this Pro Tools file, because its VCA \
-                   master does not match its groups";
-        return Some(why.into());
+    if !matches!(doc.mixer, Ok(Some(_))) {
+        return None;
+    }
+    let all = "Tracks cannot be moved or removed in this Pro Tools file, because";
+    match order::known_groups(&c, doc) {
+        Err(_) => return Some(format!("{all} its groups have an unknown layout")),
+        Ok(groups) if !order::masters_match(doc, &groups) => {
+            return Some(format!("{all} its VCA master does not match its groups"));
+        }
+        Ok(_) => {}
+    }
+    if order::ports(&c).is_err() {
+        let what = "its lists of MIDI inputs and outputs have an unknown layout";
+        return Some(format!("{all} {what}"));
     }
     let gone = super::remove::missing(doc, homes, now).ok()?;
+    let strips = doc.mixer.as_ref().ok()?.as_ref()?.strips.len();
+    let Ok(held) = order::held_rows(&c, strips) else {
+        return Some(format!("{all} its tracks have an unknown layout"));
+    };
+    let last = held.last().copied();
+    let order = lost.contains(&Lost::from("Track order"));
+    if last.is_some_and(|last| order || gone.iter().any(|n| *n <= last)) {
+        let why = "Some tracks have to keep their place in this Pro Tools file, because it may \
+                   name them by their number";
+        return Some(why.into());
+    }
     let named = super::remove::with_ports(&c).ok()?;
     let why = "Tracks that a list of MIDI inputs or outputs names cannot be removed yet in a \
                Pro Tools file";
