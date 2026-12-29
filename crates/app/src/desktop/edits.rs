@@ -150,6 +150,7 @@ pub(super) struct Editing {
     pub trims: Option<(tools::Span, nudge::Held)>,
     pub times: Option<times::Window>,
     pub midi_ops: midi_ops::Window,
+    pub steps: step_input::StepInput,
     /// The user allowed the edit under way to change locked clips.
     allow: bool,
     /// The selection as it is, and the one before it.
