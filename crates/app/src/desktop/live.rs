@@ -122,6 +122,11 @@ pub(super) struct Live {
     ctrl: Arc<Control>,
     lanes: Vec<Lane>,
     pub start: u64,
+    /// Where the take ends and playback goes on.
+    until: u64,
+    /// Tracks whose inputs open with the take and close with it, if anything
+    /// plays around it.
+    cue: Option<stage::Gates>,
     at: u64,
     /// Frames captured by then.
     taken: u64,
@@ -192,9 +197,24 @@ impl Live {
     pub fn holds(&self, track: usize) -> bool {
         self.lanes.iter().any(|l| l.track == track)
     }
+    /// Between what plays before the take and what plays after it.
+    fn within(&self) -> bool {
+        self.button.is_none() && (self.start..self.until).contains(&self.at)
+    }
+    /// Whether the input of the track waits for the take, or has had it.
+    pub fn cued(&self, track: usize) -> bool {
+        let cue = self.cue.as_ref().and_then(|c| c.get(track));
+        cue.is_some_and(|c| c.load(Relaxed))
+    }
+    /// Tracks in Input Only hear their inputs all the time.
+    pub fn cue(&self, only: &BTreeSet<usize>) {
+        for (i, gate) in self.cue.iter().flat_map(|c| c.iter()).enumerate() {
+            gate.store(self.holds(i) && !only.contains(&i), Relaxed);
+        }
+    }
     /// Whether what is played now goes into the session.
     pub fn records_now(&self) -> bool {
-        self.button.is_none() || self.lanes.iter().any(|l| l.punches.open.is_some())
+        self.within() || self.lanes.iter().any(|l| l.punches.open.is_some())
     }
     /// The same, on a track whose recording would play otherwise.
     pub fn punched(&self, track: usize) -> bool {
@@ -203,7 +223,7 @@ impl Live {
     /// Whether the input of the track is heard in place of its recording.
     pub fn takes_over(&self, track: usize) -> bool {
         let mut lanes = self.lanes.iter().filter(|l| l.track == track);
-        lanes.any(|l| self.button.is_none() || l.punches.open.is_some())
+        lanes.any(|l| self.within() || l.punches.open.is_some())
     }
     /// Stops and gives up the audio. Too late once the files are finished.
     pub fn cancel(&mut self) {
@@ -213,15 +233,25 @@ impl Live {
         }
     }
     fn told(&self) -> &'static str {
+        if self.button.is_none() && !self.within() {
+            return match self.at < self.start {
+                true => "Pre-roll",
+                false => "Post-roll",
+            };
+        }
         match (self.records_now(), self.by_track && self.button()) {
             (true, _) => "Recording",
             (_, true) => "Playing · Record Enable punches a track in",
             _ => "Playing · Record punches in",
         }
     }
-    /// Whether this is a pass that was never punched.
+    /// Whether this is a pass that was never punched, or a take that ended
+    /// before its start.
     fn unused(&self) -> bool {
-        self.button.is_some() && !self.lanes.iter().any(|l| l.punches.any())
+        match self.button {
+            Some(_) => !self.lanes.iter().any(|l| l.punches.any()),
+            None => self.at < self.start,
+        }
     }
     /// Takes in what was captured since the last call.
     fn follow(&mut self) {
@@ -235,6 +265,11 @@ impl Live {
             // Each pass draws over the last one.
             self.pass = pass;
             self.lanes.iter_mut().for_each(|l| l.loud.clear());
+        }
+        if self.at < self.start || self.at >= self.until {
+            // Takes what is around the take off the meters.
+            (0..self.lanes.len()).for_each(|n| _ = take.peaks(n));
+            return;
         }
         let column = (self.at - self.start) * u64::from(COLUMNS) / u64::from(self.rate);
         for (n, lane) in self.lanes.iter_mut().enumerate() {
@@ -262,7 +297,10 @@ impl Live {
             Some(_) => {
                 (own.punches.list(self.at)).for_each(|part| self.draw_part(p, own, part, lane, &x))
             }
-            None => self.draw_part(p, own, self.start..self.at, lane, &x),
+            None => {
+                let end = self.at.min(self.until).max(self.start);
+                self.draw_part(p, own, self.start..end, lane, &x);
+            }
         }
     }
     fn draw_part(
@@ -330,6 +368,17 @@ fn backing(doc: &Session, armed: &BTreeSet<usize>) -> Result<Session> {
     for &i in armed {
         rest.tracks[i].inserts.clear();
         rest.tracks[i].routing.sends.clear();
+    }
+    Ok(rest)
+}
+/// The same if something plays around the take. The tracks are heard as they
+/// are, but for `range`.
+fn around(doc: &Session, armed: &BTreeSet<usize>, range: Range<u64>) -> Result<Session> {
+    let mut rest = doc.clone();
+    rest.allow_locked(|d| d.clear_range(armed, range, false))?;
+    for &i in armed {
+        // It sounds with the input already.
+        rest.tracks[i].inserts.retain(|i| i.plugin != "signal");
     }
     Ok(rest)
 }
@@ -650,7 +699,7 @@ impl Studio {
         let range = self.span.as_ref().map(tools::Span::range);
         let quick = self.tape.mode.punches();
         let range = range.filter(|r| !r.is_empty() && !quick);
-        let start = range.as_ref().map_or(self.cursor, |r| r.start);
+        let mut start = range.as_ref().map_or(self.cursor, |r| r.start);
         let looped = self.tape.mode == Mode::Loop;
         let second = u64::from(doc.sample_rate);
         if looped && range.as_ref().is_none_or(|r| r.end - r.start < second) {
@@ -658,16 +707,28 @@ impl Studio {
         }
         let armed = self.armed(&doc)?;
         let wide = armed.iter().any(|a| matches!(a.inputs, Inputs::Stereo(..)));
+        let [before, after] = self.rolls.active();
+        let before = before.min(start);
+        // The file holds what comes before the first pass too.
+        let spare = 60 * second + before;
         let passes = range.clone().map(|r| match (looped, r.end - r.start) {
-            (true, frames) => Passes::endless(frames, 1 + u16::from(wide), 60 * second),
+            (true, frames) => Passes::endless(frames, 1 + u16::from(wide), spare),
             (false, frames) => Passes { frames, count: 1 },
         });
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
+        // Nothing follows what goes on until it is stopped.
+        let after = after * u64::from(passes.is_some() && !looped);
+        if quick && !at_once {
+            start -= before;
+        }
+        let rolled = !quick && (before > 0 || after > 0);
         let end = passes.map_or(u64::MAX, |p| start + p.frames);
+        let until = if after > 0 { end } else { u64::MAX };
         let mut rest = match quick {
             // They play until they are punched.
             true => doc.clone(),
+            false if rolled => around(&doc, &tracks, start..until)?,
             false => backing(&doc, &tracks)?,
         };
         if looped {
@@ -680,7 +741,7 @@ impl Studio {
         // What is recorded into the session from the first frame on.
         let open = match quick {
             true => &tracks & &self.armed_lanes(),
-            false => tracks,
+            false => tracks.clone(),
         };
         let open = if at_once || !quick {
             open
@@ -695,7 +756,14 @@ impl Studio {
                 player.mixer().set(i, &muted);
             }
         }
-        let (take, playback) = self.start_take(&armed, player, start, passes, &open)?;
+        let cue = rolled.then(|| {
+            let own = |i| tracks.contains(&i) && !self.arm.only().contains(&i);
+            let gate = |i| AtomicBool::new(own(i));
+            (0..doc.tracks.len()).map(gate).collect::<stage::Gates>()
+        });
+        let rolls = cue.clone().map(|cue| ([before, after], cue));
+        let (take, playback) = self.start_take(&armed, player, start, passes, &open, rolls)?;
+        let at = if rolled { start - before } else { start };
         take.reserve(self.history.reserved(&self.path, &doc));
         take.clock(doc.timecode);
         let lanes = armed.iter().map(|a| Lane {
@@ -715,7 +783,9 @@ impl Studio {
             ctrl: playback.ctrl.clone(),
             lanes: lanes.collect(),
             start,
-            at: start,
+            until,
+            cue,
+            at,
             taken: 0,
             rate: doc.sample_rate,
             end: self.end,
@@ -732,7 +802,7 @@ impl Studio {
         // It can be over before the next frame.
         self.scrolling.watch(true);
         self.prepared = self.setup();
-        self.cursor = start;
+        self.cursor = at;
         self.playback_warning.clear();
         self.transport_status = self.tape.live.as_ref().map_or("", Live::told).into();
         self.mix();
@@ -836,7 +906,11 @@ impl Studio {
             return;
         };
         ctx.request_repaint_after(Duration::from_millis(16));
+        let last = live.told();
         live.follow();
+        if live.stopping.is_none() && live.told() != last {
+            self.transport_status = live.told().into();
+        }
         self.cursor = live.at;
         if self.cursor >= self.end {
             // Room ahead of the take, so that the picture rarely changes scale.
@@ -885,6 +959,8 @@ impl Studio {
             let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
             let unused = live.as_ref().is_some_and(Live::unused);
             let ended = live.as_ref().map(|l| l.trouble.clone());
+            let early = unused && live.as_ref().is_some_and(|l| l.button.is_none());
+            let to = cancelled.filter(|_| early);
             let cancelled = cancelled.filter(|_| !unused);
             let punches = live.as_ref().filter(|l| l.button.is_some());
             let punches = punches.map(|l| {
@@ -908,6 +984,7 @@ impl Studio {
                         let ended = ended.filter(|e| !e.is_empty());
                         let all = ended.into_iter().chain(left).collect::<Vec<_>>();
                         match all.is_empty() {
+                            true if early => "Stopped before the take began".into(),
                             true => "Stopped · nothing was punched in".into(),
                             false => format!("Error · {}", all.join(" · ")),
                         }
@@ -920,7 +997,7 @@ impl Studio {
             }
             self.end_playback("Stopped");
             self.ears.renew();
-            self.cursor = cancelled.unwrap_or(self.cursor).min(self.end);
+            self.cursor = cancelled.or(to).unwrap_or(self.cursor).min(self.end);
         }
     }
     /// Says what became of the take. No audio is given up here.
