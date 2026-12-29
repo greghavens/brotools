@@ -508,6 +508,7 @@ impl Studio {
     }
     fn mix(&mut self) {
         self.hold_strips();
+        self.ears.retry();
         if let Some(doc) = &self.doc {
             self.ears.level(doc, &self.solo);
         }
