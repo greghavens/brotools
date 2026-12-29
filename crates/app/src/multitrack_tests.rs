@@ -18,6 +18,7 @@ fn arm(dir: &Path, inputs: &[Inputs]) -> Vec<Armed> {
         track: 100 + i,
         inputs: *inputs,
         depth: Default::default(),
+        right: None,
         path: dir.join(format!("Track {i}.wav")),
     };
     inputs.iter().enumerate().map(arm).collect()
@@ -259,6 +260,61 @@ fn takes_play_back_at_each_bit_depth() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_split_track_has_a_file_for_each_side() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut armed = arm(
+        dir.path(),
+        &[Inputs::Stereo(1, 2), Inputs::Mono(3), Inputs::Stereo(0, 3)],
+    );
+    let right = dir.path().join("Track 0.R.wav");
+    armed[0].path = dir.path().join("Track 0.L.wav");
+    armed[0].right = Some(right.clone());
+    let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 7000, None, None)?;
+    push(&mut capture, &block(4, 0..5000));
+    assert_eq!(take.peaks(0), [signal(1, 4095), signal(2, 4095)]);
+    assert_eq!(take.peaks(1)[0], signal(3, 4095));
+    let takes = takes(take.finish());
+    let tracks = takes.iter().map(|t| t.track).collect::<Vec<_>>();
+    assert_eq!(tracks, [100, 101, 102]);
+    assert_eq!(takes[0].right.as_ref(), Some(&right));
+    check(&takes[0].path, Inputs::Mono(1), 0..5000);
+    check(&right, Inputs::Mono(2), 0..5000);
+    assert_eq!(time(&takes[0].path), Some(7000));
+    assert_eq!(time(&right), Some(7000));
+    check(&takes[1].path, Inputs::Mono(3), 0..5000);
+    check(&takes[2].path, Inputs::Stereo(0, 3), 0..5000);
+    // Both sides are one clip of one track.
+    let doc = takes[0].session(&dir.path().join("one.brotools"))?;
+    assert_eq!((doc.tracks.len(), doc.tracks[0].clips.len()), (1, 1));
+    assert_eq!(doc.tracks[0].name, "Track 0");
+    let heard = replay(&takes[0], dir.path(), 7000, 5000)?;
+    let sent = (0..5000).map(|n| [signal(1, n), signal(2, n)]);
+    assert!(heard.into_iter().eq(sent));
+    // A saved position keeps both.
+    let saved = Session::load(&takes[0].recover()?)?;
+    assert!(saved.tracks[0].clips[0].right.is_some());
+    // No file is there twice, and mono has one side.
+    let (left, mono) = (dir.path().join("a.wav"), Inputs::Mono(0));
+    let mut again = arm(dir.path(), &[Inputs::Stereo(0, 1)]);
+    (again[0].path, again[0].right) = (left.clone(), Some(left));
+    assert!(Multitrack::prepare(&again, 4, 48000, 0, None, None).is_err());
+    again[0].right = Some(dir.path().join("b.wav"));
+    again[0].inputs = mono;
+    assert!(Multitrack::prepare(&again, 4, 48000, 0, None, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn one_side_alone_is_no_take() {
+    let kept = |name: &str| Ok((PathBuf::from(name), None));
+    let two = together(vec![kept("a.L.wav"), kept("a.R.wav")]);
+    assert_eq!(two.unwrap().len(), 2);
+    let told = together(vec![kept("a.L.wav"), Err("disk full".into())]);
+    let told = told.err().unwrap();
+    assert!(told.contains("disk full") && told.contains("a.L.wav"));
 }
 
 #[test]
@@ -525,6 +581,7 @@ fn late_capture_starts_later_and_an_unheard_take_is_empty() {
     let mut take = TrackTake {
         warp: None,
         track: 0,
+        right: None,
         path: "x.wav".into(),
         original: None,
         start: 1000,
@@ -731,6 +788,7 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
     });
     let armed = [Armed {
         depth: Default::default(),
+        right: None,
         path: dir.path().join("Long.wav"),
         ..armed[0].clone()
     }];
@@ -978,6 +1036,7 @@ fn a_stop_waits_for_the_block_in_flight() -> Result<()> {
     // A driver that never returns cannot hang the program or lose the file.
     let armed = [Armed {
         depth: Default::default(),
+        right: None,
         path: dir.path().join("Stuck.wav"),
         ..armed[0].clone()
     }];
@@ -1046,6 +1105,7 @@ fn a_planned_take_that_came_up_short_is_partial() -> Result<()> {
     for limit in [900, 1000] {
         let armed = [Armed {
             depth: Default::default(),
+            right: None,
             path: dir.path().join(format!("{limit}.wav")),
             ..armed[0].clone()
         }];
@@ -1071,6 +1131,7 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
     for (gap, counts) in [(996, true), (1000, false)] {
         let armed = [Armed {
             depth: Default::default(),
+            right: None,
             path: dir.path().join(format!("{gap}.wav")),
             ..armed[0].clone()
         }];
@@ -1183,6 +1244,46 @@ fn each_file_of_a_drifting_take_has_its_own_time() -> Result<()> {
             assert!(near(raw), "{:?}", time(raw));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn both_files_of_a_drifting_take_are_corrected_alike() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Stereo(0, 1)]);
+    armed[1].path = dir.path().join("Wide.L.wav");
+    armed[1].right = Some(dir.path().join("Wide.R.wav"));
+    let clock = Arc::new(Clock::new(48000, 0, true));
+    let link = Some(clock.clone());
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 90_000, None, link)?;
+    let epoch = Instant::now() + Duration::from_secs(1);
+    let data = [0.25, 0.5].repeat(480);
+    for n in 0..1100u64 {
+        let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48048.);
+        capture.push(&data, at, Duration::ZERO);
+        if n >= 100 {
+            clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+        }
+        thread::sleep(Duration::from_micros(100));
+    }
+    let takes = takes(take.finish());
+    let (mono, wide) = (&takes[0], &takes[1]);
+    assert!(mono.original.is_some() && wide.original.is_some());
+    let right = wide.right.as_ref().unwrap();
+    assert!(right.ends_with("Wide.R in time.wav"));
+    // Left and mono heard the same input, and right was twice as loud.
+    let (left, right_side) = (samples(&wide.path), samples(right));
+    assert!(left == samples(&mono.path) && left.len() == right_side.len());
+    assert!(
+        left.iter()
+            .zip(&right_side)
+            .all(|(l, r)| (2. * l - r).abs() < 1e-6)
+    );
+    assert_eq!(time(&wide.path), time(right));
+    let doc = wide.session(&dir.path().join("one.brotools"))?;
+    assert_eq!(doc.tracks[0].name, "Wide in time");
+    assert_eq!(both_sides("Mr.Lee"), "Mr.Lee");
+    assert!(doc.tracks[0].clips[0].right.is_some());
     Ok(())
 }
 
