@@ -4,7 +4,7 @@
 use super::*;
 use midi::{Event, Score};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::{Bound, Range},
 };
 
@@ -132,8 +132,10 @@ fn tick_of(meters: &BTreeMap<u64, Meter>, ppq: u16, place: Place) -> Result<u64>
     let ticks = beat.checked_add(into.into()).ok_or(FAR)?.div_ceil(64);
     // The counter has to read the same there.
     let shown = (ticks * 64 - beat) * 960 / (64 * u128::from(ppq));
-    if place.tick > 0 && shown != place.tick.into() {
-        return Err("the notes of this session have no such tick. Choose one next to it".into());
+    if shown != place.tick.into() {
+        return Err(
+            "the notes of this session have no tick at this place. Choose one next to it".into(),
+        );
     }
     let tick = u64::try_from(ticks).ok().and_then(|t| at.checked_add(t));
     let tick = tick.ok_or(FAR)?;
@@ -165,6 +167,7 @@ struct Fitted {
 fn fit(spots: &[Spot], song: &Song, score: &Score, rate: u32, late: bool) -> Result<Fitted> {
     const NONE: &str = "no tempo fits. Check the bars and beats";
     let old = score.tempo_events();
+    let spread = song.spread.iter().collect::<BTreeSet<_>>();
     let start = spots[0].frame;
     let unit = u128::from(song.ppq) * 1_000_000;
     let rate = u128::from(rate);
@@ -198,9 +201,10 @@ fn fit(spots: &[Spot], song: &Song, score: &Score, rate: u32, late: bool) -> Res
                 continue;
             }
             let until = next.map_or(u64::MAX, |s| s.tick);
-            for s in old.iter().filter(|s| (spot.tick..until).contains(&s.0)) {
+            let first = old.partition_point(|s| s.0 < spot.tick);
+            for s in old[first..].iter().take_while(|s| s.0 < until) {
                 out.tempos.insert(s.0, s.2);
-                if song.spread.contains(&s.0) {
+                if spread.contains(&s.0) {
                     out.spread.push(s.0);
                 }
             }
@@ -250,14 +254,15 @@ impl Session {
             spread: own.map_or(vec![], |s| s.spread.clone()),
         }
     }
-    /// The meters as they are heard, without changes that change nothing.
+    /// The meters as clicks follow them. Each one begins a bar, even if it is
+    /// the same as the one before.
     pub(super) fn accents(&self) -> Vec<(u64, Meter)> {
         let mut out = vec![(0, Meter::default())];
         for ((_, tick), data) in self.conductor().range((METER, 0)..=(METER, u64::MAX)) {
             let meter = Meter::read(data);
             if *tick == 0 {
                 out[0].1 = meter;
-            } else if out[out.len() - 1].1 != meter {
+            } else {
                 out.push((*tick, meter));
             }
         }
@@ -347,11 +352,12 @@ impl Session {
 
             // Tempo changes are places that hold still.
             let mut spots = Vec::new();
+            let spread = song.spread.iter().copied().collect::<BTreeSet<_>>();
             for (tick, base, _) in score.tempo_events() {
                 let frame = score.frame_at_tick(tick)?;
                 let inside = range.start <= frame && frame <= range.end;
                 let named = tick == first || tick == last;
-                if !inside && !named && !song.spread.contains(&tick) {
+                if !inside && !named && !spread.contains(&tick) {
                     let base = Some(base);
                     spots.push(Spot { tick, frame, base });
                 }
