@@ -2,7 +2,7 @@
 //! printed into new files, a preview, and the wait for a render.
 use super::*;
 use brotools_engine::{
-    audiosuite::{AudioSuite, Files, Handles, MAX_HANDLE, Pass, Progress, Target, rings},
+    audiosuite::{AudioSuite, Files, Handles, MAX_HANDLE, Pass, Progress, Target, rings, suits},
     plugins::{CATALOG, Insert, Spec, spec},
 };
 use egui::Pos2;
@@ -38,7 +38,10 @@ const CATEGORIES: [(&str, &str); 11] = [
 pub(super) fn choose(ui: &mut egui::Ui) -> Option<&'static Spec> {
     let mut chosen = None;
     for (name, family) in CATEGORIES {
-        let mut all: Vec<_> = CATALOG.iter().filter(|s| s.family == family).collect();
+        let mut all: Vec<_> = CATALOG
+            .iter()
+            .filter(|s| s.family == family && suits(s))
+            .collect();
         if all.is_empty() {
             continue;
         }
@@ -255,12 +258,7 @@ impl Studio {
             None
         } else {
             self.editors.ringing.clear();
-            Some(output(
-                player,
-                self.io.output.as_deref(),
-                self.io.block,
-                self.io.output_pick,
-            )?)
+            Some(self.start_audition(player)?)
         };
         self.suites.preview = Some(Preview {
             owner,
@@ -278,7 +276,7 @@ impl Studio {
     pub(super) fn poll_audiosuite(&mut self, ctx: &egui::Context) {
         let seen = (self.history.revision(), &self.path);
         if let Some(p) = &mut self.suites.preview {
-            let over = p.play.as_ref().is_some_and(|p| p.ctrl.failed.load(Relaxed));
+            let over = p.play.as_ref().is_some_and(Playback::failed);
             let owned = self.suites.open.iter().any(|s| s.id == p.owner);
             if over {
                 self.status = "Error · Previewing has been aborted.".into();
