@@ -299,12 +299,19 @@ struct Renderer {
     applied: Option<u64>,
     /// Live inputs sound through its buses in this block.
     carries: bool,
+    /// They did in the last one.
+    fed: bool,
+    /// How much of them its output holds, now and when it last changed over.
+    share: [f32; 2],
+    /// Frames until they come in at full level.
+    coming: usize,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
         player.enable_monitoring();
         ctrl.position.store(player.position(), Relaxed);
         player.play();
+        let coming = (player.sample_rate() / 200).max(1) as usize;
         Self {
             player,
             ctrl,
@@ -315,6 +322,9 @@ impl Renderer {
             playing: true,
             applied: None,
             carries: false,
+            fed: false,
+            share: [0.; 2],
+            coming,
         }
     }
     /// Asked to end, and silent by now.
@@ -322,14 +332,14 @@ impl Renderer {
         self.retiring && self.transition.finished()
     }
     /// The device skipped or changed since the last block.
-    fn trouble(&self, kind: cpal::ErrorKind) {
+    fn trouble(&self, kind: cpal::ErrorKind, count: u64) {
         if kind == cpal::ErrorKind::Xrun
             && let Some(clock) = &self.clock
         {
             clock.missed_output();
         }
         let at = self.ctrl.position.load(Relaxed);
-        self.ctrl.notices.recoverable(kind, at);
+        self.ctrl.notices.add(kind, count, at);
     }
     /// Before the first sample of a block of `count` frames.
     fn begin(&mut self, count: usize, time: cpal::OutputStreamTimestamp, now: Instant) {
@@ -354,25 +364,51 @@ impl Renderer {
             clock.playing(count, now, time.playback.duration_since(time.callback));
         }
         if commands != [0; 2] {
-            self.transition.restart(self.player.sample_rate());
+            self.change();
             self.drain_until = None;
         }
         for command in commands {
             transport_command(&mut self.player, &mut self.playing, command);
         }
         if self.drain_until.is_some_and(|end| time.callback >= end) {
-            rt.done.store(true, Relaxed)
+            self.ctrl.done.store(true, Relaxed)
         }
         // Past the end the inputs go back to their own buses.
         let goes_on = self.playing && !self.retiring && !self.player.finished();
-        if self.carries && !goes_on && commands == [0; 2] {
-            self.transition.restart(self.player.sample_rate());
+        if self.fed && !goes_on {
+            if commands == [0; 2] {
+                self.change();
+            }
+            self.fed = false;
         }
         self.carries = goes_on && self.player.takes_live();
     }
-    fn fill(&mut self, frames: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
-        self.player
-            .render_with(frames, if self.carries { live } else { &[] });
+    fn change(&mut self) {
+        self.transition.restart(self.player.sample_rate());
+        self.share[1] = self.share[0];
+    }
+    /// Notes in `taken` how much of the live inputs each frame holds, so that
+    /// their own buses can make up for the rest.
+    fn fill(
+        &mut self,
+        frames: &mut [[f32; 2]],
+        live: &[&brotools_engine::Feed],
+        taken: &mut [f32],
+    ) {
+        let live = if self.carries { live } else { &[] };
+        self.fed |= !live.is_empty();
+        self.player.render_with(frames, live);
+        let length = (self.player.sample_rate() / 200).max(1) as usize;
+        for (n, taken) in taken.iter_mut().enumerate() {
+            self.coming = self.coming.saturating_sub(1);
+            let level = match self.carries {
+                true => 1. - self.coming as f32 / length as f32,
+                false => 0.,
+            };
+            let old = self.transition.left(n);
+            self.share[0] = self.share[1] * old + level * (1. - old);
+            *taken += self.share[0];
+        }
         self.transition.apply(frames);
     }
     /// After the last sample of the block.
@@ -381,7 +417,10 @@ impl Renderer {
             .publish_position(self.player.position(), self.applied);
         // An overdub may run past the last clip, so only retiring ends it.
         let ended = self.clock.is_none() && self.playing && self.player.finished();
-        if (self.retiring || ended) && self.transition.finished() && self.drain_until.is_none() {
+        if (self.retiring || ended && !self.fed)
+            && self.transition.finished()
+            && self.drain_until.is_none()
+        {
             self.drain_until = time.playback.checked_add(Duration::from_secs_f64(
                 count as f64 / f64::from(self.player.sample_rate()),
             ));
