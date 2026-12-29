@@ -89,11 +89,13 @@ impl Default for Line {
 /// is set meanwhile reaches playback and inputs with one block.
 pub struct Change(Arc<Line>);
 impl Change {
-    fn new(line: Arc<Line>) -> Self {
+    /// The block that may be reading ends first. One that takes longer than
+    /// `most` has long been heard as a dropout, and may then see half of the
+    /// change. That is accepted, as the window must not hang with a driver.
+    fn new(line: Arc<Line>, most: Duration) -> Self {
         line.changing.store(true, SeqCst);
-        // The block that may be reading ends first, unless its driver hangs.
         let since = Instant::now();
-        while line.reading.load(SeqCst) && since.elapsed() < Duration::from_millis(100) {
+        while line.reading.load(SeqCst) && since.elapsed() < most {
             std::thread::sleep(Duration::from_micros(50));
         }
         Self(line)
@@ -517,7 +519,7 @@ impl Out {
     }
     /// Call this before setting faders and gates that have to change together.
     pub fn change(&self) -> Change {
-        Change::new(self.line.clone())
+        Change::new(self.line.clone(), Duration::from_millis(100))
     }
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
