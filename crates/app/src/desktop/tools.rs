@@ -250,8 +250,8 @@ pub(super) enum Drag {
         zone: Zone,
     },
     Select,
-    /// The flag of the pre-roll or the post-roll.
-    Roll(usize),
+    /// The flag of the pre-roll or the post-roll, and both amounts before.
+    Roll(usize, [u64; 2]),
 }
 
 #[cfg(test)]
