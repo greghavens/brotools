@@ -262,6 +262,8 @@ pub struct Clock {
     played: AtomicU64,
     /// Timeline frames the take is planned to cover.
     planned: AtomicU64,
+    /// Frames that play before the take and after it.
+    pub rolls: [u64; 2],
     moved: AtomicU64,
     lost: AtomicU64,
 }
@@ -279,6 +281,7 @@ impl Clock {
             history: Mutex::default(),
             played: AtomicU64::new(0),
             planned: AtomicU64::new(u64::MAX),
+            rolls: [0; 2],
             moved: AtomicU64::new(u64::MAX),
             lost: AtomicU64::new(u64::MAX),
         }
@@ -287,7 +290,8 @@ impl Clock {
     /// playback is heard, and for drift.
     pub fn spare(&self, total: u64) -> u64 {
         let drift = if self.independent { total / 500 } else { 0 };
-        5 * u64::from(self.rate) + self.delay + drift
+        let rolls = self.rolls[0].saturating_add(self.rolls[1]);
+        rolls.saturating_add(5 * u64::from(self.rate) + self.delay + drift)
     }
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64
