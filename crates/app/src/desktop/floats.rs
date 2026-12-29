@@ -38,7 +38,7 @@ impl Studio {
     /// whether Space was pressed in one of these windows then.
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         let mut act = None;
-        let mut keys = [None, None, None, None, None];
+        let mut keys = [None, None, None, None, None, None];
         let free = free && !self.taken();
         if self.floats.transport {
             let size = vec2(317., 84.);
@@ -69,6 +69,7 @@ impl Studio {
             );
         }
         keys[3] = self.plugin_windows(ctx, free);
+        keys[5] = self.usage_window(ctx);
         let paint;
         (keys[4], paint) = self.palette_window(ctx, free);
         if !self.floats.undo {
