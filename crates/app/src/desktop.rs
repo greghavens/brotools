@@ -2214,7 +2214,7 @@ impl Studio {
         }
         let mut zoom_to = None;
         let mut spot = None;
-        let (pointer, alt) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers.alt));
+        let pointer = ui.input(|i| i.pointer.latest_pos());
         let marked = match self.span.as_ref().filter(|s| !s.range().is_empty()) {
             Some(span) => {
                 let own = span.tracks().filter(|&i| board::seen(doc, i));
@@ -2457,6 +2457,7 @@ impl Studio {
                     let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
                     if zone == tools::Zone::Zoom {
                         // Looking closer selects nothing.
+                        let alt = zooming::clicked_with(ui.ctx()).alt;
                         zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
                     } else {
                         self.paste_target = Some(i);
