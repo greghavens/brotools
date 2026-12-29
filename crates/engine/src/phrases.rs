@@ -122,6 +122,17 @@ pub enum Paste {
     Merge,
 }
 
+/// Whether what follows a cleared range moves up to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    Leave,
+    /// By the ticks in the range.
+    Gap,
+    /// As far as audio moves, to the nearest tick. Refused if a change of
+    /// tempo would part them.
+    WithAudio,
+}
+
 /// The channel and kind of an event, with the number of a controller or key.
 fn kind(e: &Event) -> (u8, Option<u8>) {
     let numbered = matches!(e.status >> 4, 0xa | 0xb);
@@ -141,6 +152,8 @@ impl Moves {
 }
 
 const FAR: &str = "the notes go past the end of time";
+const APART: &str = "the tempo changes later on, so notes and audio would no longer play together. \
+                     Edit them one after the other, or in another edit mode.";
 /// Notes and controllers one edit may make, and the bytes they may hold.
 const MOST: u64 = 1_000_000;
 const BYTES: u64 = 1 << 26;
@@ -267,6 +280,10 @@ impl Sheet {
         self.events.retain(|(e, n)| {
             n.is_some() || !Self::plays(e) || !range.contains(&e.tick) || !meant(e)
         });
+    }
+    /// Whether an event goes along when everything from this tick on moves.
+    fn moves(&self, (e, n): &Part, from: u64) -> bool {
+        Self::plays(e) && n.map_or(e.tick, |n| self.notes[n].start) >= from
     }
     /// Give what plays other places, in the same order. Notes that began ahead
     /// of this tick stay where they are, with their ends.
@@ -449,29 +466,6 @@ impl Session {
             _ => true,
         })
     }
-    /// Whether closing this range moves the later notes and controllers of
-    /// these tracks by as much time as it takes out. They move by ticks, so a
-    /// change of tempo can part them from audio.
-    pub fn closes_evenly(&self, tracks: &BTreeSet<usize>, range: &Range<u64>) -> Result<bool> {
-        let score = Score::compile(self)?;
-        let ticks = ticks(&score, range)?;
-        let gap = score.frame_at_tick(ticks.end)? - score.frame_at_tick(ticks.start)?;
-        for &i in tracks {
-            let sheet = Sheet::new(self, &score, i)?;
-            let moves = |(e, n): &&Part| {
-                let from = n.map_or(e.tick, |n| sheet.notes[n].start);
-                Sheet::plays(e) && from >= ticks.end
-            };
-            for (e, _) in sheet.events.iter().filter(moves) {
-                let to = score.frame_at_tick(e.tick - (ticks.end - ticks.start))?;
-                // Each place is rounded to a frame.
-                if (score.frame_at_tick(e.tick)? - to).abs_diff(gap) > 1 {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
     /// The range that one copy takes up here. It is as long as the one it came
     /// from, unless the tempo differs.
     pub fn phrase_range(&self, at: u64, new: &Phrase) -> Result<Range<u64>> {
@@ -570,8 +564,8 @@ impl Session {
         let ticks = ticks(&Score::compile(self)?, &range)?;
         self.put(track, ticks, new, how, None)
     }
-    /// The same for a single copy, however long the range is. What would start
-    /// past the end only as places are rounded to ticks starts on the last one.
+    /// The same for a single copy, however long the range is. Rounding to ticks
+    /// can put a start just past the end, but costs no note.
     pub fn paste_once(
         &mut self,
         track: usize,
@@ -582,15 +576,25 @@ impl Session {
         let score = Score::compile(self)?;
         let ticks = ticks(&score, &range)?;
         let late = score.frame_at_tick(ticks.start)? - range.start;
-        let mut reach = 0;
+        let mut begins = vec![None; new.notes.len()];
+        let mut fits = Vec::new();
         for ((e, note), spot) in new.events.iter().zip(&new.spots) {
-            let tick = ticks.start.checked_add(e.tick).ok_or(FAR)?;
-            let starts = note.is_none_or(|n| new.notes[n].start == e.tick);
-            if starts && score.frame_at_tick(tick)? - range.start <= spot + late + 1 {
-                reach = reach.max(e.tick + 1);
+            // A note goes by its start, whose event comes first.
+            let own = note.and_then(|n| begins[n]);
+            let fit = match own {
+                Some(fit) => fit,
+                None => {
+                    let tick = ticks.start.checked_add(e.tick).ok_or(FAR)?;
+                    let at = score.frame_at_tick(tick)? - range.start;
+                    tick < ticks.end || at <= spot + late + 1
+                }
+            };
+            if let Some(n) = note {
+                begins[*n] = Some(fit);
             }
+            fits.push(fit);
         }
-        self.put(track, ticks, new, how, Some(reach))
+        self.put(track, ticks, new, how, Some(&fits))
     }
     /// The same for one copy that begins here.
     pub fn paste_phrase(
@@ -602,7 +606,7 @@ impl Session {
     ) -> Result<bool> {
         let from = first_tick(&Score::compile(self)?, at)?;
         let to = from.checked_add(new.ticks).ok_or(FAR)?;
-        self.put(track, from..to, new, how, Some(0))
+        self.put(track, from..to, new, how, None)
     }
     fn put(
         &mut self,
@@ -610,7 +614,7 @@ impl Session {
         ticks: Range<u64>,
         new: &Phrase,
         how: Paste,
-        once: Option<u64>,
+        once: Option<&[bool]>,
     ) -> Result<bool> {
         self.plays_notes(track)?;
         self.sheets(&BTreeSet::from([track]), |ppq, sheet| {
@@ -618,11 +622,10 @@ impl Session {
                 return Err("the copied notes have another resolution".into());
             }
             let length = ticks.end - ticks.start;
-            let last = ticks.end - 1;
-            // A single copy may count on some ticks more than there are.
-            let length = once.map_or(length, |reach| length.max(reach).min(new.ticks));
-            let stop = ticks.start.checked_add(length).ok_or(FAR)?;
-            let times = new.copies(length, new.ticks)?;
+            let times = match once {
+                Some(_) => 1,
+                None => new.copies(length, new.ticks)?,
+            };
             if how == Paste::Replace {
                 sheet.clear(&ticks);
             }
@@ -632,28 +635,26 @@ impl Session {
                 let mut ids = BTreeMap::new();
                 // Whether the events at a tick are those it was copied from.
                 let mut same = (None, false);
-                for ((e, note), behind) in new.events.iter().zip(&new.behind) {
+                for (i, ((e, note), behind)) in new.events.iter().zip(&new.behind).enumerate() {
                     let begins = note.map_or(e.tick, |n| new.notes[n].start);
-                    if begins >= stop - at {
+                    let fits = once.map_or(begins < ticks.end - at, |fits| fits[i]);
+                    if !fits {
                         continue;
                     }
                     let mut id = None;
                     let tick = e.tick.checked_add(at).ok_or(FAR)?;
-                    let mut starts = note.is_none();
                     if let Some(note) = *note {
                         if let std::collections::btree_map::Entry::Vacant(e) = ids.entry(note) {
                             let own = &new.notes[note];
                             e.insert(notes.len());
-                            starts = true;
                             notes.push(Held {
-                                start: own.start.checked_add(at).ok_or(FAR)?.min(last),
+                                start: own.start.checked_add(at).ok_or(FAR)?,
                                 stop: own.stop.checked_add(at).ok_or(FAR)?,
                                 ..own.clone()
                             });
                         }
                         id = Some(ids[&note]);
                     }
-                    let tick = if starts { tick.min(last) } else { tick };
                     if same.0 != Some((tick, e.tick)) {
                         let around = new.around.get(&e.tick);
                         same = (Some((tick, e.tick)), sheet.holds(tick, around));
@@ -666,24 +667,40 @@ impl Session {
             Ok(())
         })
     }
-    /// Remove the notes that start in this range and its controllers. With
-    /// `close` everything later moves up.
+    /// Remove the notes that start in this range and its controllers.
     pub fn clear_notes(
         &mut self,
         tracks: &BTreeSet<usize>,
         range: Range<u64>,
-        close: bool,
+        close: Close,
     ) -> Result<bool> {
-        let ticks = ticks(&Score::compile(self)?, &range)?;
+        let score = Score::compile(self)?;
+        let ticks = ticks(&score, &range)?;
+        let end = score.frame_at_tick(ticks.end)?;
+        let to = match close {
+            Close::WithAudio => score.tick_at_frame(end - (range.end - range.start))?,
+            _ => ticks.start,
+        };
+        let gap = ticks.end - to;
+        let length = end - score.frame_at_tick(to)?;
         self.sheets(tracks, |_, sheet| {
             sheet.clear(&ticks);
-            if close {
-                sheet.shift(ticks.start, |t| match t < ticks.end {
-                    true => Some(t.min(ticks.start)),
-                    false => Some(t - (ticks.end - ticks.start)),
-                })?;
+            if close == Close::Leave {
+                return Ok(());
             }
-            Ok(())
+            if close == Close::WithAudio {
+                for (e, _) in sheet.events.iter().filter(|x| sheet.moves(x, ticks.end)) {
+                    let own = score.frame_at_tick(e.tick)? - score.frame_at_tick(e.tick - gap)?;
+                    // Each place is rounded to a frame.
+                    if own.abs_diff(length) > 1 {
+                        return Err(APART.into());
+                    }
+                }
+            }
+            sheet.shift(ticks.start, |t| match t < ticks.end {
+                true => Some(t.min(to)),
+                false => Some(t - gap),
+            })
         })
     }
     /// Move the notes that start from this range on by its length.
