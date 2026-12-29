@@ -975,6 +975,7 @@ fn locations(doc: &Document, clock: &Clock, warnings: &mut Warnings) -> Vec<Loca
 }
 
 use order::Order;
+use original::Strips;
 use save::{Homes, Origin};
 
 /// Read a session against its original recordings without writing anything.
@@ -1009,6 +1010,8 @@ pub(super) struct Earlier<'a> {
     pub disk: Option<&'a [u8]>,
     /// Bytes the document may take.
     pub most: usize,
+    /// Puts wrong track numbers in strips right. Only the user can decide that.
+    pub repair: bool,
 }
 impl<'a> From<Before<'a>> for Earlier<'a> {
     fn from(last: Before<'a>) -> Self {
@@ -1016,6 +1019,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             last,
             disk: None,
             most: container::MAX_BYTES as usize,
+            repair: false,
         }
     }
 }
@@ -1028,22 +1032,26 @@ pub(super) fn save(
     now: &Session,
     earlier: Earlier,
 ) -> Result<original::Rewritten> {
-    let Earlier { last, disk, most } = earlier;
+    let Earlier {
+        last,
+        disk,
+        most,
+        repair,
+    } = earlier;
     let doc = Document::decode(raw)?;
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
     let mut before = shown(&doc)?;
     before.session.bind_media(project)?;
     let state = numbers::state(raw, &doc);
-    let base = match &state {
-        numbers::State::Mended(right) => right,
-        _ => raw,
+    // The user can have had the file put right by an earlier save.
+    let right = |bytes| -> Result<bool> { Ok(numbers::right(bytes, &Document::decode(bytes)?)) };
+    let (base, strips) = match &state {
+        numbers::State::Fine => (raw, Strips::Fine),
+        numbers::State::Wrong => (raw, Strips::Wrong),
+        numbers::State::Mended(new) if disk.map_or(Ok(false), right)? => (&new[..], Strips::Fine),
+        numbers::State::Mended(new) if repair => (&new[..], Strips::Repaired),
+        numbers::State::Mended(_) => (raw, Strips::Repairable),
     };
-    // An earlier save can have put the file right already.
-    let mended = |bytes| -> Result<bool> {
-        let state = numbers::state(bytes, &Document::decode(bytes)?);
-        Ok(matches!(state, numbers::State::Mended(_)))
-    };
-    let repaired = base != raw && disk.map_or(Ok(true), mended)?;
     // A file made from this one, with every track known for what it was here.
     let again = |bytes: &[u8]| -> Result<Session> {
         let mut written = Document::decode(bytes)?;
@@ -1135,8 +1143,7 @@ pub(super) fn save(
     Ok(original::Rewritten {
         bytes,
         missing: save::lines(&save::unite(lost, &whole), &undone),
-        wrong: matches!(state, numbers::State::Wrong).then_some(original::WRONG),
-        repaired: repaired.then_some(original::REPAIRED),
+        strips,
         reopened,
         parted,
     })
