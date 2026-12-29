@@ -2159,6 +2159,42 @@ fn a_stop_right_at_the_punch_in_leaves_nothing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_stop_waits_for_audio_that_is_still_on_its_way() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    rolled(&mut desk, 10_240..20_480, [1024, 0])?;
+    desk.step(3);
+    // The output is a block into the take, and then stops. The input is late.
+    let mut held = Vec::new();
+    for n in 0..4 {
+        if n == 2 {
+            desk.studio.run(Action::Stop)?;
+        }
+        let ends = desk.ends.clone();
+        desk.rig.turn(
+            |out, time, now| ends.borrow_mut().0.as_mut().unwrap().render(out, time, now),
+            |data, now, late| held.push((data.to_vec(), now, late)),
+        );
+        for _ in 0..20 {
+            desk.poll();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        assert!(live.early && !live.cancelled && live.take.is_some());
+    }
+    let ends = desk.ends.clone();
+    for (data, now, late) in held {
+        let mut ends = ends.borrow_mut();
+        ends.1.as_mut().unwrap().push(&data, now, late);
+    }
+    desk.land();
+    let [clip] = desk.clips(1) else {
+        panic!("{}", desk.studio.status);
+    };
+    assert_eq!((clip.start, clip.frames), (10_240, 256));
+    Ok(())
+}
+#[test]
 fn a_loop_is_led_into_once() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
