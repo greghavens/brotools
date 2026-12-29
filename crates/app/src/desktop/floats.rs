@@ -183,7 +183,9 @@ impl Studio {
         });
         icons::mark(ui, place, "menu-round", LABEL);
         window::choices(&press, |ui| self.floats.parts.choices(ui));
-        let menu = egui::Popup::is_any_open(ui.ctx());
+        // Inside the main window a menu may leave this one.
+        let alone = ui.ctx().viewport_id() != egui::ViewportId::ROOT;
+        let menu = alone && egui::Popup::is_any_open(ui.ctx());
         if menu != self.floats.parts.menu {
             self.floats.parts.menu = menu;
             // The main window sets the size of this one.
@@ -635,11 +637,13 @@ mod tests {
         let (mut studio, _dir) = studio()?;
         studio.floats.parts.expanded = false;
         let ctx = egui::Context::default();
+        let id = egui::ViewportId(egui::Id::new("Transport"));
         let least = studio.floats.parts.window();
         assert_eq!(least.y, 46.);
         let pos = egui::pos2(least.x - 10., 12.);
         let run = |studio: &mut Studio, events| {
-            let input = egui::RawInput {
+            let mut input = egui::RawInput {
+                viewport_id: id,
                 // As the window manager follows the size asked for.
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -648,6 +652,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
+            input.viewports.insert(id, Default::default());
             ctx.run(input, |ctx| {
                 let frame = egui::Frame::NONE;
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -675,6 +680,22 @@ mod tests {
         assert!(studio.floats.parts.expanded);
         (0..3).for_each(|_| _ = run(&mut studio, vec![]));
         assert_eq!(studio.floats.parts.window().y, 102.);
+        Ok(())
+    }
+    #[test]
+    fn a_menu_of_the_main_window_leaves_the_transport_as_it_is() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        studio.floats.parts.expanded = false;
+        let ctx = egui::Context::default();
+        egui::Popup::open_id(&ctx, egui::Id::new("some menu"));
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::Popup::open_id(ui.ctx(), egui::Id::new("some menu"));
+                assert!(egui::Popup::is_any_open(ui.ctx()));
+                studio.transport_face(ui, true);
+            });
+        });
+        assert_eq!(studio.floats.parts.window().y, 46.);
         Ok(())
     }
     #[test]
@@ -715,6 +736,13 @@ mod tests {
             run(&mut studio, both);
             run(&mut studio, vec![]);
             assert_eq!(studio.cursor, at + step);
+            // The end of one click and all of the next.
+            let at = studio.cursor;
+            run(&mut studio, press(on, true));
+            let rest = [press(on, false), press(on, true), press(on, false)].concat();
+            run(&mut studio, rest);
+            run(&mut studio, vec![]);
+            assert_eq!(studio.cursor, at + 2 * step);
             let before = studio.cursor + step;
             run(&mut studio, press(on, true));
             assert_eq!(studio.cursor, before);
