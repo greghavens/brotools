@@ -45,7 +45,7 @@ impl Editors {
     /// Close the outputs of notes that are over, or that a device never ended.
     pub fn sweep(&mut self) {
         self.ringing.retain(|(p, since)| {
-            let over = p.ctrl.done.load(Relaxed) || p.ctrl.failed.load(Relaxed);
+            let over = p.ctrl.done.load(Relaxed) || p.failed();
             !over && since.elapsed() < Duration::from_secs(8)
         });
     }
@@ -138,7 +138,7 @@ pub(super) struct Editor {
     /// Bring the first notes into view.
     fresh: bool,
     /// The Edit window's view when it was last followed.
-    seen: Option<(f32, f32)>,
+    seen: Option<(f32, f64)>,
     played: bool,
     /// Where time was taken hold of on the ruler.
     ruled: Option<u64>,
@@ -692,7 +692,7 @@ impl Studio {
             let now = (self.zoom, self.scroll);
             if ed.seen.is_some_and(|s| s != now) {
                 let visible = self.end as f64 / f64::from(self.zoom);
-                let first = (self.end as f64 - visible).max(0.) * f64::from(self.scroll);
+                let first = (self.end as f64 - visible).max(0.) * self.scroll;
                 let ticks = [first, first + visible].map(|f| bars.tick(f as u64) as f64);
                 ed.from = ticks[0];
                 ed.wide = (f64::from(wide) / (ticks[1] - ticks[0]).max(1.)) as f32 * ppq;
