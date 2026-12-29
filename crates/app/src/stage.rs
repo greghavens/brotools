@@ -7,6 +7,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{
     AtomicU32,
     Ordering::{Acquire, Release},
+    fence,
 };
 
 /// Hands things to a callback, and frees what the callback is done with.
@@ -66,12 +67,9 @@ pub struct Line {
     /// When it failed, in nanoseconds since then.
     lost: AtomicU64,
     pub trouble: Trouble,
-    /// A change is being written, and no block may read it.
-    changing: AtomicBool,
-    /// A block that may read is on its way.
-    reading: AtomicBool,
-    /// Frames of the longest block so far.
-    longest: AtomicU64,
+    /// Counts the beginning and the end of each `Change`, so it is odd during
+    /// one.
+    changes: AtomicU64,
 }
 impl Default for Line {
     fn default() -> Self {
@@ -82,54 +80,35 @@ impl Default for Line {
             began: Instant::now(),
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
-            changing: AtomicBool::new(false),
-            reading: AtomicBool::new(false),
-            longest: AtomicU64::new(0),
+            changes: AtomicU64::new(0),
         }
     }
 }
 /// While this lives, blocks keep to the faders and gates they had before. What
-/// is set meanwhile reaches playback and inputs with one block.
+/// is set meanwhile reaches playback and inputs with one block. Only one at a
+/// time, on the control thread.
 pub struct Change(Arc<Line>);
 impl Change {
-    /// The block that may be reading ends first. One that takes longer than
-    /// `most` has long been heard as a dropout, and may then see half of the
-    /// change. That is accepted, as the window must not hang with a driver.
-    fn new(line: Arc<Line>, most: impl Fn(&Line) -> Duration) -> Self {
-        line.changing.store(true, SeqCst);
-        let since = Instant::now();
-        while line.reading.load(SeqCst) && since.elapsed() < most(&line) {
-            std::thread::sleep(Duration::from_micros(50));
-        }
+    fn new(line: Arc<Line>) -> Self {
+        // Whoever sees anything that is set from here on sees this as well.
+        line.changes.fetch_add(1, Relaxed);
+        fence(Release);
         Self(line)
     }
 }
 impl Drop for Change {
     fn drop(&mut self) {
-        self.0.changing.store(false, SeqCst);
+        self.0.changes.fetch_add(1, Release);
     }
 }
 impl Line {
-    /// Longer than any block can take without a dropout, even if the driver
-    /// keeps a few of them ahead.
-    fn patience(&self, rate: u32) -> Duration {
-        let four = 4 * self.longest.load(SeqCst);
-        let four = Duration::from_secs_f64(four as f64 / f64::from(rate.max(1)));
-        four.max(Duration::from_millis(100))
-    }
-    /// The callback's end, which never waits. Returns whether this block of so
-    /// many frames has to keep to what it knows.
-    fn enter(&self, frames: usize) -> bool {
-        self.longest.fetch_max(frames as u64, SeqCst);
-        self.reading.store(true, SeqCst);
-        let held = self.changing.load(SeqCst);
-        if held {
-            self.leave();
-        }
-        held
-    }
-    fn leave(&self) {
-        self.reading.store(false, SeqCst);
+    /// The callback's end, which never waits. Returns whether no change ran
+    /// into what `read` did, so that all of it belongs together.
+    fn whole(&self, read: impl FnOnce()) -> bool {
+        let before = self.changes.load(Acquire);
+        read();
+        fence(Acquire);
+        before.is_multiple_of(2) && self.changes.load(Relaxed) == before
     }
     /// When the device failed, if it has.
     pub fn lost(&self) -> Option<Instant> {
@@ -203,6 +182,11 @@ impl Voice {
         let open = |i: usize| of[i].is_some_and(|n| gates[n].load(Relaxed));
         self.strips.start(open);
     }
+    fn look(&mut self) {
+        let (of, gates) = (&self.routes_of, &self.gates);
+        let open = |i: usize| of[i].is_some_and(|n| gates[n].load(Relaxed));
+        self.strips.look(open);
+    }
     /// Adds its tracks to `mix` and its buses to `buses`, and leaves in its feed
     /// what the buses of a player need. `into` is where the change leads.
     fn add(
@@ -267,6 +251,9 @@ pub struct Stage {
     /// buses give the rest, as each bus should process all it gets at once.
     taken: [f32; CHUNK],
     scratch: Box<[[[f32; 2]; CHUNK]; 6]>,
+    /// Runs in the middle of the next look.
+    #[cfg(test)]
+    meddle: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Stage {
     /// Between two blocks.
@@ -291,6 +278,32 @@ impl Stage {
             }
         }
     }
+    /// Reads all faders and gates for the block. If a change runs into that,
+    /// the block keeps those of the last one, for playback and inputs alike.
+    fn look(&mut self) {
+        let mut players = [&mut self.now, &mut self.leaving];
+        let mut voices = [&mut self.voice, &mut self.before];
+        let whole = self.line.whole(|| {
+            for p in players.iter_mut().filter_map(|p| p.as_mut()) {
+                p.player.look();
+            }
+            #[cfg(test)]
+            if let Some(meddle) = self.meddle.take() {
+                meddle();
+            }
+            for voice in voices.iter_mut().filter_map(|v| v.as_mut()) {
+                voice.look();
+            }
+        });
+        if whole {
+            for p in players.into_iter().flatten() {
+                p.player.accept();
+            }
+            for voice in voices.into_iter().flatten() {
+                voice.strips.accept();
+            }
+        }
+    }
     pub fn render<T: SizedSample + FromSample<f32>>(
         &mut self,
         out: &mut [T],
@@ -304,11 +317,7 @@ impl Stage {
                 p.trouble(kind, count);
             }
         });
-        let held = self.line.enter(out.len() / self.channels);
-        if !held {
-            // Whoever is new has yet to read everything.
-            self.turn();
-        }
+        self.turn();
         if let Some(new) = self.inputs.next()
             && let Some(old) = self.heard.replace(new)
         {
@@ -319,25 +328,25 @@ impl Stage {
         }
         // One that still comes in is not told to leave.
         let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
+        let mut entered = false;
         if self.before.is_none()
             && settled
-            && !held
-            && let Some(mut new) = self.voices.next()
+            && let Some(new) = self.voices.next()
         {
-            // The gates may have moved while it waited.
-            new.start();
+            entered = true;
             self.before = self.voice.replace(new);
             if let Some(old) = &mut self.before {
                 old.fade[1] = old.fade[0];
             }
         }
+        self.look();
+        if entered && let Some(new) = &mut self.voice {
+            // The gates may have moved while it waited.
+            new.start();
+        }
         let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
-            p.player.hold(held);
             p.begin(count, time, now);
-        }
-        for voice in [&mut self.voice, &mut self.before].into_iter().flatten() {
-            voice.strips.hold(held);
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
@@ -394,9 +403,6 @@ impl Stage {
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
         }
-        if !held {
-            self.line.leave();
-        }
         for (shared, peak) in self.line.peak.iter().zip(peak) {
             shared.fetch_max(peak.to_bits(), Relaxed);
         }
@@ -407,8 +413,6 @@ pub struct Out {
     /// None without a device, in tests.
     _stream: Option<cpal::Stream>,
     pub id: String,
-    /// Frames in a second.
-    rate: u32,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
     inputs: Feed<MonitorOut>,
@@ -445,7 +449,6 @@ impl Out {
         };
         stream.play()?;
         out._stream = Some(stream);
-        out.rate = rate;
         Ok(out)
     }
     /// Everything but the device.
@@ -468,11 +471,12 @@ impl Out {
             first,
             taken: [0.; CHUNK],
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
+            #[cfg(test)]
+            meddle: None,
         };
         let out = Self {
             _stream: None,
             id,
-            rate: 48000,
             line,
             programs,
             inputs,
@@ -493,7 +497,8 @@ impl Out {
             line: self.line.clone(),
             clock: clock.clone(),
         };
-        let program = Renderer::new(player, playback.ctrl.clone(), clock);
+        let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
+        program.player.lead();
         self.programs.send(Box::new(program))?;
         Ok(playback)
     }
@@ -511,12 +516,13 @@ impl Out {
     /// Changes over to these strips, for the channels that come by this way.
     pub fn tune(
         &mut self,
-        strips: Strips,
+        mut strips: Strips,
         routes: Vec<Channels>,
         gates: Gates,
         way: u64,
     ) -> Result<()> {
         let of = |i| routes.iter().position(|r| r.0 == i);
+        strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
         self.voices.send(Box::new(Voice {
             routes_of: (0..strips.count()).map(of).collect(),
@@ -534,7 +540,7 @@ impl Out {
     }
     /// Call this before setting faders and gates that have to change together.
     pub fn change(&self) -> Change {
-        Change::new(self.line.clone(), |line| line.patience(self.rate))
+        Change::new(self.line.clone())
     }
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
@@ -553,10 +559,9 @@ impl Out {
         self.inputs.sweep();
         self.voices.sweep();
     }
-    /// As if a block were on its way.
     #[cfg(test)]
-    pub fn read(&self, on: bool) {
-        self.line.reading.store(on, SeqCst);
+    pub fn changes(&self) -> u64 {
+        self.line.changes.load(Relaxed)
     }
     #[cfg(test)]
     pub fn unplug(&self) {
