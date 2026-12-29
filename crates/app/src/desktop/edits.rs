@@ -1529,6 +1529,11 @@ impl Studio {
         }
     }
     pub(super) fn reselect(&mut self, how: Select) -> Result<()> {
+        self.choose_time(how)?;
+        self.picked();
+        Ok(())
+    }
+    fn choose_time(&mut self, how: Select) -> Result<()> {
         self.follow_selection();
         let tracks = self.doc.as_ref().ok_or("open a session")?.tracks.len();
         if how == Select::Restore {
@@ -1636,8 +1641,6 @@ impl Studio {
     }
     /// Select a range, with the insertion point and the target at its start.
     pub(super) fn mark(&mut self, span: tools::Span) -> Result<()> {
-        // The same range again is a choice too.
-        self.editors.edit.turn += 1;
         self.selection = None;
         self.editing.trims = None;
         self.zooming.toggle.forget_span();
