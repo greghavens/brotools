@@ -2,6 +2,7 @@
 use brotools_engine::{
     Criteria, Notes, Pick, Session, Split, Track,
     midi::{Event, MidiTrack, Score},
+    plugins::Insert,
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -184,4 +185,73 @@ fn each_pitch_gets_its_track() {
     assert_eq!(doc.tracks[0], before.tracks[0]);
     assert_eq!(keys(&doc, 1).len(), 4);
     assert!(has(&doc, 1, &pedal));
+}
+#[test]
+fn a_lone_track_of_a_simple_file_is_split() {
+    for pitches in [false, true] {
+        let keys = track("Keys", &[(0, 100, 60, 90), (200, 300, 62, 90)]);
+        let mut doc = session(vec![keys]);
+        doc.tracks[0].midi.as_mut().unwrap().format = 0;
+        let all = doc.notes_in(&BTreeSet::from([0]), 0..u64::MAX).unwrap();
+        let how = Split {
+            pitches,
+            ..Default::default()
+        };
+        let made = doc.split_notes(&all, &how).unwrap();
+        assert_eq!(made.len(), if pitches { 2 } else { 1 });
+        assert!(
+            doc.tracks
+                .iter()
+                .all(|t| t.midi.as_ref().unwrap().format == 1)
+        );
+    }
+}
+#[test]
+fn a_split_is_measured_by_what_it_leaves() {
+    // Each of these notes sounds twice. As many copies of all of them would be
+    // more than a session plays.
+    let notes = (0..10_000_u64).map(|n| (n * 10, n * 10 + 9, 10 + (n % 110) as u8, 90));
+    let mut own = track("Keys", &notes.collect::<Vec<_>>());
+    let mut stack = Insert::new("notestack");
+    stack.params.insert("note_2".into(), 1.);
+    stack.params.insert("note_2_offset".into(), 1.);
+    own.inserts.push(stack);
+    let mut doc = session(vec![own]);
+    let own = all(&doc);
+    let how = Split {
+        cut: true,
+        pitches: true,
+        ..Default::default()
+    };
+    let made = doc.split_notes(&own, &how).unwrap();
+    assert_eq!(made.len(), 110);
+    assert!(keys(&doc, 0).is_empty());
+    let count = |t: usize| keys(&doc, t).len();
+    assert_eq!(made.iter().map(|&t| count(t)).sum::<usize>(), 10_000);
+}
+#[test]
+fn an_end_without_a_note_stays_on_its_track() {
+    for stray in [event(700, 0x80, &[36, 0]), event(700, 0x90, &[36, 0])] {
+        let mut doc = session(vec![track("Keys", &[(0, 100, 60, 90), (200, 300, 64, 90)])]);
+        let events = &mut doc.tracks[0].midi.as_mut().unwrap().events;
+        let events = Arc::make_mut(events);
+        let at = events.iter().position(|e| e.tick > 700).unwrap();
+        events.insert(at, stray.clone());
+        let own = all(&doc);
+        let how = Split {
+            cut: true,
+            pitches: true,
+            controllers: true,
+        };
+        let made = doc.split_notes(&own, &how).unwrap();
+        let has = |t: usize| doc.tracks[t].midi.as_ref().unwrap().events.contains(&stray);
+        assert!(has(0));
+        assert!(made.len() == 2 && made.iter().all(|&t| !has(t)));
+        // The pedal went along.
+        let pedal = |t: &usize| {
+            let events = &doc.tracks[*t].midi.as_ref().unwrap().events;
+            events.iter().filter(|e| e.status == 0xb0).count()
+        };
+        assert!(made.iter().all(|t| pedal(t) == 2));
+    }
 }
