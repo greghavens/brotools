@@ -2,7 +2,7 @@
 //! track keeps its bytes and its order, and a refused edit changes nothing.
 use crate::{
     Result, Session,
-    midi::{Event, MidiTrack, NoteEdit, Score},
+    midi::{Event, MidiTrack, NoteEdit, Played, Score, first},
 };
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
@@ -15,6 +15,18 @@ pub struct Release {
     pub off: bool,
     pub velocity: u8,
 }
+
+/// How a written note was first played.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Past {
+    /// As the note it replaces, if it does.
+    #[default]
+    Own,
+    /// As the note it is a copy or a part of.
+    Of(Option<Box<Played>>),
+}
+/// A change, how the new note ends unless that stays, and how it was played.
+pub type NoteWrite = (NoteChange, Option<Release>, Past);
 
 /// A stream of values in a track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,6 +73,7 @@ impl Controller {
             status: status | channel,
             meta: None,
             data,
+            was: None,
         }
     }
 }
@@ -124,6 +137,11 @@ impl Session {
         track: usize,
         changes: &[(NoteChange, Option<Release>)],
     ) -> Result<Vec<usize>> {
+        let changes = changes.iter().map(|(c, ends)| (*c, *ends, Past::Own));
+        self.write_notes(track, &changes.collect::<Vec<_>>())
+    }
+    /// As `edit_released`, for notes that bring how they were played too.
+    pub fn write_notes(&mut self, track: usize, changes: &[NoteWrite]) -> Result<Vec<usize>> {
         let score = Score::compile(self)?;
         let notes = score.notes.get(track).ok_or("unknown track")?;
         let midi = self.tracks[track].midi.as_ref().ok_or("not a MIDI track")?;
@@ -136,7 +154,7 @@ impl Session {
         let mut used = std::collections::BTreeSet::new();
         let mut fresh = Vec::new();
         let mut written = Vec::new();
-        for (n, &((old, new), ends)) in changes.iter().enumerate() {
+        for (n, &((old, new), ends, ref past)) in changes.iter().enumerate() {
             let (on, off) = match old {
                 Some(on) => {
                     if !used.insert(on) {
@@ -173,8 +191,27 @@ impl Session {
                 status: status | edit.channel,
                 meta: None,
                 data: vec![edit.key, velocity],
+                was: None,
             };
-            fresh.push((on, make(edit.tick, 0x90, edit.velocity)));
+            // How the note was played stays with it.
+            let own = |on: usize| {
+                let (old, long) = (&events[on], events[off].tick - events[on].tick);
+                let mut was = old.was.as_deref().cloned().unwrap_or_default();
+                was.velocity = first(was.velocity, old.data[1], &edit.velocity);
+                was.release = first(was.release, events[off].data[1], &release);
+                if edit.length != long {
+                    // Another start is another performance.
+                    let same = edit.tick == old.tick;
+                    was.length = first(was.length, long, &edit.length).filter(|_| same && long > 0);
+                }
+                was.boxed()
+            };
+            let was = match past {
+                Past::Own => old.and_then(own),
+                Past::Of(was) => was.clone(),
+            };
+            let attack = make(edit.tick, 0x90, edit.velocity);
+            fresh.push((on, Event { was, ..attack }));
             fresh.push((off, make(stop, status, release)));
             expected.insert(on, Some(off));
             written.push(on);

@@ -74,6 +74,7 @@ impl<'a> Reader<'a> {
                 status,
                 meta,
                 data,
+                was: None,
             };
             if !event.valid() {
                 return Err(format!("malformed MIDI event at tick {tick}").into());
@@ -214,6 +215,7 @@ pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
             status: 0xff,
             meta: Some(0x2f),
             data: vec![],
+            was: None,
         });
         events
     });

@@ -2,7 +2,10 @@
 //! selected when Apply is pressed.
 use super::*;
 use brotools_engine::midi::{Grid, Score};
-use brotools_engine::{Clips, Duration, Length, Level, Lines, Notes, Pitch, Ramp, Shape, Velocity};
+use brotools_engine::{
+    ClipMoves, Clips, Duration, Length, Level, Lines, Notes, Performed, Pitch, Ramp, Shape,
+    Velocity,
+};
 use edits::Command;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -12,13 +15,17 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Page {
     Quantize,
+    Restore,
+    Flatten,
     Velocity,
     Duration,
     Transpose,
 }
 impl Page {
-    const ALL: [(Self, &str); 4] = [
+    const ALL: [(Self, &str); 6] = [
         (Self::Quantize, "Quantize"),
+        (Self::Restore, "Restore Performance"),
+        (Self::Flatten, "Flatten Performance"),
         (Self::Velocity, "Change Velocity"),
         (Self::Duration, "Change Duration"),
         (Self::Transpose, "Transpose"),
@@ -31,6 +38,8 @@ pub(super) enum Change {
     Duration(Duration, u64),
     Transpose(Pitch),
     Quantize(Quantizing),
+    Restore(Performed),
+    Flatten(Performed),
 }
 /// What to quantize, and how.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +61,34 @@ impl Change {
             Self::Duration(to, seed) => doc.change_duration(notes, to, seed),
             Self::Transpose(to) => doc.transpose_notes(notes, to),
             Self::Quantize(how) => doc.quantize_notes(notes, &how.to, how.seed),
+            Self::Restore(what) => doc.restore_notes(notes, what),
+            Self::Flatten(what) => doc.flatten_notes(notes, what),
+        }
+    }
+    /// Whether notes and audio clips are meant, and what becomes of them, for
+    /// the operations that take both.
+    pub fn both(&self) -> Option<(bool, bool, &'static str)> {
+        match self {
+            Self::Quantize(how) => Some((how.notes(), how.audio, "Quantized")),
+            Self::Restore(what) => Some((true, what.timing, "Restored")),
+            Self::Flatten(what) => Some((true, what.timing, "Flattened")),
+            _ => None,
+        }
+    }
+    /// How far it moves each clip.
+    pub fn moves(&self, doc: &Session, clips: &Clips) -> Result<ClipMoves> {
+        match self {
+            Self::Quantize(how) => doc.quantize_moves(clips, &how.to, how.seed),
+            Self::Restore(_) => doc.restore_moves(clips),
+            _ => Ok(ClipMoves::new()),
+        }
+    }
+    pub fn apply_audio(&self, doc: &mut Session, clips: &Clips) -> Result<()> {
+        match self {
+            Self::Quantize(how) => doc.quantize_audio(clips, &how.to, how.seed),
+            Self::Restore(_) => doc.restore_audio(clips),
+            Self::Flatten(_) => doc.flatten_audio(clips),
+            _ => Ok(()),
         }
     }
 }
@@ -512,6 +549,7 @@ pub(super) struct Window {
     to: u8,
     steps: i16,
     settings: Settings,
+    performed: Performed,
     /// Quantize once with the settings as they are.
     pub now: bool,
 }
@@ -533,6 +571,12 @@ impl Default for Window {
             to: 60,
             steps: 0,
             settings: Settings::default(),
+            performed: Performed {
+                timing: true,
+                duration: true,
+                velocity: true,
+                pitch: true,
+            },
             now: false,
         }
     }
@@ -541,6 +585,8 @@ impl Window {
     fn change(&self, page: Page, seed: u64, grid: Grid) -> Result<Change> {
         Ok(match page {
             Page::Quantize => Change::Quantize(self.settings.how(seed, grid)?),
+            Page::Restore => Change::Restore(self.performed),
+            Page::Flatten => Change::Flatten(self.performed),
             Page::Velocity => {
                 let v = &self.levels;
                 let how = match v.how {
@@ -618,6 +664,18 @@ impl Window {
             .num_columns(2)
             .show(ui, |ui| match self.page {
                 Page::Quantize => self.settings.rows(ui),
+                Page::Restore | Page::Flatten => {
+                    let what = &mut self.performed;
+                    for (on, name) in [
+                        (&mut what.timing, "Timing (Quantization)"),
+                        (&mut what.duration, "Duration"),
+                        (&mut what.velocity, "Velocity"),
+                        (&mut what.pitch, "Pitch"),
+                    ] {
+                        ui.checkbox(on, name);
+                        ui.end_row();
+                    }
+                }
                 Page::Velocity => {
                     self.levels.first(ui, velocity);
                     let names = ["Change smoothly:", "Change smoothly by percentage:"];

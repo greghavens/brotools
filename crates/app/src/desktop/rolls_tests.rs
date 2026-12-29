@@ -262,6 +262,7 @@ fn paced(studio: &mut Studio, [first, then]: [u32; 2]) -> Result<()> {
         status: 255,
         meta: Some(0x51),
         data: micros.to_be_bytes()[1..].to_vec(),
+        was: None,
     };
     let doc = studio.doc.as_mut().unwrap();
     doc.song = Some(Box::new(brotools_engine::Song {

@@ -1290,6 +1290,7 @@ fn a_row_of_notes_runs_through_short_bars_like_the_grid_it_is_drawn_on() {
                 status: 0xff,
                 meta: Some(0x58),
                 data: vec![3, 3, 24, 8],
+                was: None,
             };
             std::sync::Arc::make_mut(&mut midi.events).insert(0, meter);
             Ok(Default::default())
@@ -1385,9 +1386,20 @@ fn a_long_row_is_whole_or_not_drawn_at_all() {
         .unwrap();
     rig.studio.grid = brotools_engine::midi::Grid::Samples(1);
     rig.studio.editors.shape = Shape::Square;
+    // Refused, it leaves what was chosen elsewhere alone.
+    rig.studio.span = Some(tools::Span::over(1..=1, &(100..900)));
+    rig.studio.paste_target = Some(1);
+    rig.studio.picked();
+    edit_window(&mut rig, vec![]);
+    let state = |rig: &Rig| {
+        let s = &rig.studio;
+        (s.span.clone(), s.paste_target, s.editors.edit.turn)
+    };
+    let chosen = state(&rig);
     let (before, steps) = (rig.notes(0), rig.steps());
     draw(&mut rig, (0., 150_000.), Modifiers::NONE);
     assert_eq!((rig.notes(0), rig.steps()), (before, steps));
+    assert_eq!(state(&rig), chosen);
     assert!(rig.studio.status.contains("wider grid"));
 }
 #[test]
@@ -1552,6 +1564,142 @@ fn a_quick_quantize_key_in_the_window_keeps_its_modifiers() {
         assert_eq!(quick(both), (true, false));
         assert_eq!(quick(Modifiers::ALT), (false, true));
     }
+}
+/// A note at 250 that commands brought to 240, a fourth up, to velocity 40
+/// and from 90 to 100 ticks.
+fn performed() -> Rig {
+    use brotools_engine::{Duration, Length, Level, Lines, Pitch, Quantize, Shape, Velocity};
+    let mut rig = Rig::new(&[note(60, 250, 90)]);
+    let eighths = Quantize {
+        starts: true,
+        ends: false,
+        keep: true,
+        lines: Lines {
+            note: 8,
+            kind: Shape::Straight,
+            tuplet: None,
+            offset: 0,
+            swing: 0,
+        },
+        include: None,
+        exclude: None,
+        strength: 100,
+        random: 0,
+    };
+    let softer = Velocity {
+        on: true,
+        off: true,
+        how: Level::Set(40),
+        limit: None,
+        random: 0,
+    };
+    let longer = Duration {
+        // The command counts 960 to a quarter note.
+        how: Length::Set(200),
+        limit: None,
+        random: 0,
+    };
+    rig.studio
+        .edit_midi(|doc| {
+            let own = every(doc);
+            let own = doc.change_duration(&own, longer, 0)?;
+            let own = doc.quantize_notes(&own, &eighths, 0)?;
+            let own = doc.change_velocity(&own, softer, 0)?;
+            doc.transpose_notes(&own, Pitch::By(5))
+        })
+        .unwrap();
+    rig.studio.history = History::default();
+    rig.frame(vec![]);
+    assert_eq!(rig.notes(0), [(65, 240, 100, 40)]);
+    rig
+}
+fn every(doc: &Session) -> BTreeSet<(usize, usize)> {
+    doc.notes_in(&BTreeSet::from([0]), 0..u64::MAX).unwrap()
+}
+/// What Restore Performance makes of every note.
+fn restored(rig: &mut Rig) -> Vec<(u8, u64, u64, u8)> {
+    let what = brotools_engine::Performed {
+        timing: true,
+        duration: true,
+        velocity: true,
+        pitch: true,
+    };
+    let done = rig
+        .studio
+        .edit_midi(|doc| doc.restore_notes(&every(doc), what));
+    done.unwrap();
+    // The release came along as well.
+    let doc = rig.studio.doc.as_ref().unwrap();
+    let m = doc.tracks[0].midi.as_ref().unwrap();
+    for n in &rig.studio.score.notes[0] {
+        assert_eq!(m.release(n.off.unwrap()).unwrap().velocity, 0);
+    }
+    rig.notes(0)
+}
+#[test]
+fn copies_remember_how_the_note_was_played() {
+    // Cut and pasted, duplicated, dragged and copied with the arrows.
+    let first = (60, 250, 90, 90);
+    let mut rig = performed();
+    rig.key(Key::A, Modifiers::COMMAND);
+    rig.ed.hand.time(None);
+    let doc = rig.studio.doc.clone().unwrap();
+    rig.ed.hand.choose(&doc, every(&doc));
+    rig.studio.midi_command(&mut rig.ed, Do::Cut);
+    assert_eq!(rig.notes(0), []);
+    rig.studio.cursor = 36_000;
+    rig.studio.editors.mark = Some((720, 36_000));
+    rig.studio.midi_command(&mut rig.ed, Do::Paste);
+    assert_eq!(rig.notes(0), [(65, 720, 100, 40)], "{}", rig.studio.status);
+    assert_eq!(restored(&mut rig), [(60, 730, 90, 90)]);
+
+    let mut rig = performed();
+    rig.click(rig.at(290, 65));
+    rig.studio.midi_command(&mut rig.ed, Do::Duplicate);
+    assert_eq!(rig.notes(0).len(), 2);
+    assert_eq!(restored(&mut rig), [first, (60, 350, 90, 90)]);
+
+    let mut rig = performed();
+    let from = rig.at(290, 65);
+    rig.mods = Modifiers::ALT;
+    rig.drag(from, rig.at(290, 67));
+    rig.mods = Modifiers::NONE;
+    assert_eq!(rig.notes(0).len(), 2, "{}", rig.studio.status);
+    assert_eq!(rig.steps(), 1);
+    assert_eq!(restored(&mut rig), [first, (62, 250, 90, 90)]);
+
+    let mut rig = performed();
+    rig.click(rig.at(290, 65));
+    rig.key(Key::ArrowUp, Modifiers::ALT);
+    assert_eq!(rig.notes(0).len(), 2);
+    assert_eq!(restored(&mut rig), [first, (61, 250, 90, 90)]);
+}
+#[test]
+fn parts_of_a_note_remember_all_but_its_length() {
+    let mut rig = performed();
+    rig.click(pos2(rig.x(280), 45.));
+    // The click went to the grid.
+    let at = 280;
+    (rig.studio.cursor, rig.studio.editors.mark) = (14_000, Some((at, 14_000)));
+    rig.key(Key::E, Modifiers::COMMAND);
+    let (one, two) = (at - 240, 340 - at);
+    assert_eq!(rig.notes(0), [(65, 240, one, 40), (65, at, two, 40)]);
+    let split = rig.studio.doc.clone();
+    let parts = [(60, 250, one, 90), (60, at + 10, two, 90)];
+    assert_eq!(restored(&mut rig), parts);
+    // Joined again, the whole is as long as it is now.
+    let mut rig = performed();
+    let put = |doc: &mut Session| {
+        *doc = split.unwrap();
+        Ok(BTreeSet::new())
+    };
+    rig.studio.edit_midi(put).unwrap();
+    rig.frame(vec![]);
+    let doc = rig.studio.doc.clone().unwrap();
+    rig.ed.hand.choose(&doc, every(&doc));
+    rig.studio.midi_command(&mut rig.ed, Do::Consolidate);
+    assert_eq!(rig.notes(0), [(65, 240, 100, 40)], "{}", rig.studio.status);
+    assert_eq!(restored(&mut rig), [(60, 250, 100, 90)]);
 }
 #[test]
 fn a_zoom_click_on_a_track_leaves_the_last_choice_alone() {

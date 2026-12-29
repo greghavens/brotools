@@ -2453,6 +2453,7 @@ fn paced(desk: &mut Desk, ppq: u16, [first, then]: [u32; 2]) -> Result<()> {
         status: 255,
         meta: Some(0x51),
         data: micros.to_be_bytes()[1..].to_vec(),
+        was: None,
     };
     let studio = &mut desk.studio;
     let mut doc = studio.doc.clone().unwrap();
