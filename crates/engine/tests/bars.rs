@@ -1,6 +1,6 @@
 //! Change Meter, through the public session API.
 use brotools_engine::{
-    Beat, Clip, GainPoint, Location, Meter, Place, Reach, Realign, Result, Session, Track,
+    Beat, Clip, GainPoint, Location, Meter, Place, Reach, Realign, Result, Session, Shifts, Track,
     midi::{Event, MidiTrack, Score},
 };
 use std::sync::Arc;
@@ -472,6 +472,128 @@ fn meters_in_a_cut_go_with_it() -> Result<()> {
     doc.change_meter(3, FOUR, Reach::End, ALL)?;
     doc.cut_time(at(1, 1), at(4, 1), ALL)?;
     assert_eq!(meters(&doc), [(0, 3, 4)]);
+    Ok(())
+}
+const EVERY: Shifts = Shifts {
+    rulers: true,
+    notes: true,
+    samples: true,
+};
+#[test]
+fn time_in_samples_moves_audio_by_exactly_that() -> Result<()> {
+    for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+        let was = session(rate);
+        let beat = u64::from(rate) / 2;
+        let half = u64::from(rate) / (4 * 480) + 1;
+        for long in [beat * 3, 10_007, 9_990, 777] {
+            let mut doc = was.clone();
+            let range = 8 * beat..8 * beat + long;
+            doc.insert_frames(range.clone(), EVERY)?;
+            let start = |d: &Session, n: usize| d.tracks[0].clips[n].start;
+            assert_eq!(
+                (start(&doc, 7), start(&doc, 8)),
+                (7 * beat, 8 * beat + long)
+            );
+            assert_eq!(doc.locations[1].start, 8 * beat + long);
+            aligned(&doc, half)?;
+            doc.cut_frames(range, EVERY)?;
+            assert_eq!(notes(&doc), notes(&was));
+            assert_eq!(doc.tracks[0].clips, was.tracks[0].clips);
+            assert_eq!(doc.tracks[0].gain_points, was.tracks[0].gain_points);
+            assert_eq!(doc.locations, was.locations);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_cut_is_the_opposite_of_an_insert_at_any_sample() -> Result<()> {
+    let mut dice = Dice(0xcafe);
+    for turn in 0..300 {
+        let rate = [44_100, 48_000, 192_000][turn % 3];
+        let mut was = session(rate);
+        was.set_tempo(0, Some(300_000 + dice.roll(500_000) as u32))?;
+        was.change_meter(4, THREE, Reach::End, Realign::Meter)?;
+        let from = dice.roll(u64::from(rate) * 12);
+        let range = from..from + 200 + dice.roll(u64::from(rate) * 5);
+        let mut doc = was.clone();
+        doc.insert_frames(range.clone(), EVERY)?;
+        assert_eq!(notes(&doc).len(), 32);
+        doc.cut_frames(range.clone(), EVERY)?;
+        assert_eq!(notes(&doc), notes(&was), "{range:?} at {rate}");
+        assert_eq!((&doc.song, &doc.locations), (&was.song, &was.locations));
+    }
+    Ok(())
+}
+#[test]
+fn rulers_notes_and_audio_move_on_their_own() -> Result<()> {
+    let mut was = session(48_000);
+    was.set_tempo(8 * 480, Some(400_000))?;
+    let tempos = |d: &Session| -> Result<Vec<u64>> {
+        Ok(Score::compile(d)?.tempos().iter().map(|t| t.0).collect())
+    };
+    let old = tempos(&was)?;
+    let none = Shifts {
+        rulers: false,
+        notes: false,
+        samples: false,
+    };
+    // Two beats at the start of the second bar.
+    let range = 96_000..144_000;
+    let put = |shifts| -> Result<Session> {
+        let mut doc = was.clone();
+        doc.insert_frames(range.clone(), shifts)?;
+        Ok(doc)
+    };
+    assert!(put(none).is_err());
+    let doc = put(Shifts {
+        rulers: true,
+        ..none
+    })?;
+    assert_eq!((notes(&doc), &doc.tracks[0]), (notes(&was), &was.tracks[0]));
+    // It was in the third bar, at sample 192000.
+    assert_eq!(tempos(&doc)?.last(), Some(&240_000));
+    let doc = put(Shifts {
+        notes: true,
+        ..none
+    })?;
+    assert_eq!(
+        (tempos(&doc)?, &doc.tracks[0]),
+        (old.clone(), &was.tracks[0])
+    );
+    assert_eq!(notes(&doc)[4], (4, 6 * 480));
+    let doc = put(Shifts {
+        samples: true,
+        ..none
+    })?;
+    assert_eq!((notes(&doc), tempos(&doc)?), (notes(&was), old));
+    assert_eq!(doc.tracks[0].clips[4].start, 144_000);
+    Ok(())
+}
+#[test]
+fn time_ahead_of_bar_one_moves_bar_one() -> Result<()> {
+    let mut doc = session(48_000);
+    let one = Beat {
+        place: at(1, 1),
+        meter: FOUR,
+    };
+    doc.identify_beat(48_000..48_000, one, one)?;
+    let was = doc.clone();
+    let start = |d: &Session| d.song.as_ref().unwrap().start;
+    doc.insert_frames(100..1_107, EVERY)?;
+    assert_eq!((start(&doc), notes(&doc)), (49_007, notes(&was)));
+    doc.cut_frames(100..1_107, EVERY)?;
+    assert_eq!(start(&doc), 48_000);
+    // Half a second ahead of it, and its first beat.
+    doc.cut_frames(24_000..72_000, EVERY)?;
+    assert_eq!((start(&doc), notes(&doc)[0]), (24_000, (1, 0)));
+    let mut doc = was.clone();
+    let alone = Shifts {
+        notes: false,
+        ..EVERY
+    };
+    assert!(doc.insert_frames(100..200, alone).is_err());
+    assert!(doc.cut_frames(100..200, alone).is_err());
+    assert_eq!(doc, was);
     Ok(())
 }
 #[test]
