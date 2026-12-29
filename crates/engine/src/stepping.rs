@@ -1,7 +1,7 @@
 //! Notes entered one step at a time. This only keeps count of steps. Who calls
 //! it brings the keys, and writes the notes that come out.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// Steps of any note value and tuplet are whole numbers of these, so many of
 /// them never drift. It divides by 32 and by everything up to 16.
@@ -85,13 +85,22 @@ pub struct Stepper {
     /// The tick it began at, and the steps since.
     first: u64,
     at: u64,
-    /// Keys of the chord being played, and those of it still down.
+    /// Keys of the chord being played, and how often each is still down. Two
+    /// keyboards can hold the same one.
     chord: Vec<(u8, u8, u8)>,
-    down: BTreeSet<(u8, u8)>,
+    down: BTreeMap<(u8, u8), usize>,
     /// The steps the chord has lasted for, each with its spacing and length.
     held: Vec<(u64, u8)>,
     made: Vec<Made>,
     undone: Vec<Made>,
+    /// The last move, for `cancel`. A new step brings what it made final.
+    last: Option<(Turn, Vec<Made>)>,
+}
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    New,
+    Undo,
+    Redo,
 }
 impl Stepper {
     pub fn new(ppq: u16, tick: u64) -> Result<Self> {
@@ -103,10 +112,11 @@ impl Stepper {
             first: tick,
             at: 0,
             chord: vec![],
-            down: BTreeSet::new(),
+            down: BTreeMap::new(),
             held: vec![],
             made: vec![],
             undone: vec![],
+            last: None,
         })
     }
     fn tick(&self, at: u64) -> Result<u64> {
@@ -144,7 +154,7 @@ impl Stepper {
             self.chord.clear();
             self.held = vec![(spacing, step.length)];
         }
-        self.down.insert((channel, key));
+        *self.down.entry((channel, key)).or_default() += 1;
         if !self.chord.iter().any(|n| (n.0, n.1) == (channel, key)) {
             self.chord.push((channel, key, velocity));
         }
@@ -152,7 +162,14 @@ impl Stepper {
     }
     /// A key went up. The chord is written once all of them are.
     pub fn release(&mut self, channel: u8, key: u8) -> Result<Option<Change>> {
-        if !self.down.remove(&(channel, key)) || !self.down.is_empty() {
+        let Some(times) = self.down.get_mut(&(channel, key)) else {
+            return Ok(None);
+        };
+        *times -= 1;
+        if *times == 0 {
+            self.down.remove(&(channel, key));
+        }
+        if !self.down.is_empty() {
             return Ok(None);
         }
         let (from, held) = (self.at, std::mem::take(&mut self.held));
@@ -181,7 +198,26 @@ impl Stepper {
     fn go(&mut self, made: Made) {
         self.at = made.to;
         self.made.push(made);
-        self.undone.clear();
+        self.last = Some((Turn::New, std::mem::take(&mut self.undone)));
+    }
+    /// Takes back the last step, undo or redo, which could not be written.
+    pub fn cancel(&mut self) {
+        let Some((turn, undone)) = self.last.take() else {
+            return;
+        };
+        let (from, to) = match turn {
+            Turn::Undo => (&mut self.undone, &mut self.made),
+            _ => (&mut self.made, &mut self.undone),
+        };
+        let Some(made) = from.pop() else { return };
+        self.at = match turn {
+            Turn::Undo => made.to,
+            _ => made.from,
+        };
+        match turn {
+            Turn::New => self.undone = undone,
+            _ => to.push(made),
+        }
     }
     /// Lengthen what is held, or leave a rest.
     pub fn next(&mut self, step: &Step) -> Result<()> {
@@ -212,6 +248,7 @@ impl Stepper {
         self.at = made.from;
         let notes = made.notes.clone();
         self.undone.push(made);
+        self.last = Some((Turn::Undo, vec![]));
         (!notes.is_empty()).then_some(Change::Remove(notes))
     }
     pub fn redo(&mut self) -> Option<Change> {
@@ -222,6 +259,7 @@ impl Stepper {
         self.at = made.to;
         let notes = made.notes.clone();
         self.made.push(made);
+        self.last = Some((Turn::Redo, vec![]));
         (!notes.is_empty()).then_some(Change::Write(notes))
     }
     /// Forget what is held, as when the keyboard goes away.
