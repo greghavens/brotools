@@ -5,6 +5,7 @@ mod beats;
 mod board;
 mod clip_view;
 mod clipboard;
+mod count;
 mod curves;
 mod cycle;
 mod devices;
@@ -233,6 +234,7 @@ struct Studio {
     /// The open stream waits with its echoes intact.
     paused: bool,
     rolls: rolls::Rolls,
+    count: count::Count,
     /// The selection that plays by itself, with its post-roll.
     part: Option<std::ops::Range<u64>>,
     /// Loop and device the open stream was prepared for.
@@ -826,7 +828,7 @@ impl Studio {
         if let Some(next) = next.filter(|_| rolls && self.cursor < end)
             && let Some(mut old) = self.playback.take()
         {
-            match next.and_then(|p| self.roll(p, Some(&mut old))) {
+            match next.and_then(|p| self.roll(p, Some(&mut old), 0)) {
                 // It fades as soon as the new one plays.
                 Ok(()) => self.retiring = Some((old, Instant::now())),
                 Err(e) => {
@@ -854,13 +856,19 @@ impl Studio {
         p.go_on(self.cursor);
         Ok(p)
     }
-    /// Play this, or have it go on from the last one. It neither records nor
-    /// punches.
-    fn roll(&mut self, p: Player, last: Option<&mut Playback>) -> Result<()> {
-        self.playback = Some(self.start(p, last)?);
+    /// Play this after a count-off of `count` frames, or have it go on from the
+    /// last one. It neither records nor punches.
+    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: u64) -> Result<()> {
+        let playback = match last {
+            None => self.start_after(p, count)?,
+            last => self.start(p, last)?,
+        };
+        let counting = playback.ctrl.waits.load(Relaxed) > 0;
+        self.playback = Some(playback);
         self.paused = false;
         self.prepared = self.setup();
-        self.transport_status = "Playing".into();
+        let told = if counting { count::TOLD } else { "Playing" };
+        self.transport_status = told.into();
         self.playback_warning.clear();
         Ok(())
     }
@@ -1136,7 +1144,9 @@ impl Studio {
                         self.transport_status = "Paused".into();
                         return Ok(());
                     }
-                    if self.prepared == self.setup() {
+                    // A count-off comes before every start.
+                    let counts = self.count.on && !self.count.recording;
+                    if !counts && self.prepared == self.setup() {
                         play.ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
                         self.scrolling.watch(true);
@@ -1170,7 +1180,9 @@ impl Studio {
                     Some(range) => p.approach(range.start.saturating_sub(before)),
                     None => p.seek(self.cursor.saturating_sub(before)),
                 }
-                self.roll(p, None)?;
+                let doc = self.doc.as_ref();
+                let count = doc.map_or(0, |d| self.count_off(d, p.position(), false));
+                self.roll(p, None, count)?;
                 self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
@@ -1553,6 +1565,7 @@ impl Studio {
             }
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+        self.follow_count();
         self.poll_live(ctx);
         self.poll_ears(ctx);
         let fresh = self.ears.peak();
