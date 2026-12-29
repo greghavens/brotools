@@ -2,7 +2,7 @@
 use super::Result;
 use std::{
     fs::File,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    io::{BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -116,6 +116,42 @@ fn time_reference(path: &Path) -> Result<u64> {
         }
     }
     reference.ok_or_else(|| "missing BWF time reference".into())
+}
+
+/// Bytes that `stamp` adds to a file.
+pub const STAMP: u32 = 8 + 602;
+
+/// Give a finished WAV its time reference, the timeline frame of its first
+/// sample. The audio is not touched, and the header counts the new chunk only
+/// once that is on the disk.
+pub fn stamp(path: &Path, frame: u64) -> Result<()> {
+    let mut file = File::options().read(true).write(true).open(path)?;
+    let mut chunks = Chunks::new(&mut file)?;
+    while let Some((tag, _)) = chunks.next(&mut file)? {
+        if &tag == b"bext" {
+            return Err("the recording already has a time reference".into());
+        }
+    }
+    let end = file.seek(SeekFrom::End(0))?;
+    if end != chunks.end || !end.is_multiple_of(2) {
+        return Err("unexpected data after the recording".into());
+    }
+    let size = u32::try_from(end - 8 + u64::from(STAMP))?;
+    let mut chunk = [0; STAMP as usize];
+    chunk[..4].copy_from_slice(b"bext");
+    chunk[4..8].copy_from_slice(&(STAMP - 8).to_le_bytes());
+    chunk[346..354].copy_from_slice(&frame.to_le_bytes());
+    // Version 1 of the chunk, with an empty identifier.
+    chunk[354] = 1;
+    let added = file.write_all(&chunk).and_then(|()| file.sync_all());
+    if let Err(e) = added {
+        file.set_len(end)?;
+        return Err(e.into());
+    }
+    file.seek(SeekFrom::Start(4))?;
+    file.write_all(&size.to_le_bytes())?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Header inspection uses the same compatibility reader as playback.
