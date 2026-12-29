@@ -21,6 +21,8 @@ pub struct Round {
     pub range: Range<u64>,
     /// In the order it was played.
     pub played: Vec<Struck>,
+    /// Notes that ended ahead of bar 1 and are not in `played`.
+    pub left_out: usize,
 }
 /// What becomes of the notes and controllers that are there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +157,7 @@ impl Writer<'_> {
     }
     fn round(&mut self, sheet: &mut Sheet, round: &Round) -> Result<()> {
         let Range { start, end } = round.range;
+        self.out.left_out += round.left_out;
         let from = start.max(self.score.start());
         let room = match from < end {
             true => first_tick(self.score, from)?..first_tick(self.score, end)?,
@@ -228,27 +231,51 @@ impl Writer<'_> {
         // Where the last note of a channel ends that had to be made longer, and
         // the earliest place for its pedal.
         let (mut ends, mut pedal) = ([0; 16], [0; 16]);
+        // What it plays behind another pedal that had to wait does so too.
+        let mut hold = [0; 16];
+        // Where the pedal is in `new`, and what is taken out there again.
+        let mut late: [Vec<usize>; 16] = Default::default();
+        let mut undone = BTreeSet::new();
+        // The last note of each key that was let go, and its end in `new`.
+        let mut gone = BTreeMap::new();
         for &(at, bytes) in played {
             let key = (bytes[0] & 15, bytes[1]);
             let channel = usize::from(key.0);
-            // All of the channel waits with its pedal.
-            let wait = Some(pedal[channel]).filter(|&p| p < ticks.end);
             let near = self.score.tick_at_frame(u64::try_from(at)?)?;
-            let near = near.max(wait.unwrap_or(0));
+            let near = near.max(hold[channel]);
             let tick = near.clamp(ticks.start, ticks.end - 1);
+            // Ends wait with the pedal. Strikes do not, or many short notes
+            // would drive the channel further and further back.
+            let wait = Some(pedal[channel]).filter(|&p| p < ticks.end);
+            let wait = wait.unwrap_or(0);
             if !is_note(bytes[0]) {
                 let mut tick = tick;
-                if bytes[0] >> 4 == 0xb && bytes[1] == 64 {
-                    let was = self.set.get(&(bytes[0], Some(64)));
-                    let up = was.is_none_or(|data| data[1] < 64);
-                    if up && bytes[2] >= 64 {
-                        // Or it would hold notes that were let go before.
-                        pedal[channel] = pedal[channel].max(ends[channel]);
+                match (bytes[0] >> 4, bytes[1]) {
+                    (0xb, 64) if bytes[2] >= 64 => {
+                        let was = self.set.get(&(bytes[0], Some(64)));
+                        if was.is_none_or(|data| data[1] < 64) {
+                            // Or it would hold notes that were let go before.
+                            pedal[channel] = pedal[channel].max(ends[channel]);
+                        }
+                        tick = tick.max(pedal[channel]);
                     }
-                    tick = tick.max(pedal[channel]);
+                    (0xb, 64) => {
+                        // It goes up before it could go down.
+                        let all = late[channel].drain(..);
+                        undone.extend(all.filter(|&i| new[i].0.tick > tick));
+                    }
+                    // They hold keys that are down, too.
+                    (0xb, 66 | 69) if wait > tick => {
+                        tick = wait;
+                        hold[channel] = wait;
+                    }
+                    _ => {}
                 }
                 self.turn(bytes);
                 if tick < ticks.end {
+                    if bytes[0] >> 4 == 0xb && bytes[1] == 64 {
+                        late[channel].push(new.len());
+                    }
                     new.push((event(tick, bytes), None));
                 }
                 continue;
@@ -260,12 +287,24 @@ impl Writer<'_> {
                     false => (bytes[0] & 0xf0, bytes[2]),
                 };
                 // It can last up to the end, where no other may begin.
-                let stop = if strikes { tick } else { near.min(ticks.end) };
+                let stop = match strikes {
+                    true => tick,
+                    false => near.max(wait).min(ticks.end),
+                };
+                gone.insert(key, (n, new.len()));
                 self.lift(&mut notes, &mut new, n, stop, off)?;
                 let end = &mut ends[channel];
                 *end = notes[n].stop.max(*end);
             }
             if strikes {
+                if let Some((n, end)) = gone.remove(&key)
+                    && notes[n].start < tick
+                    && notes[n].stop > tick
+                {
+                    // It waited, but the key goes down once more.
+                    notes[n].stop = tick.max(self.least(notes[n].start)?);
+                    new[end].0.tick = notes[n].stop;
+                }
                 on.insert(key, press(&mut notes, &mut new, key, tick, bytes[2]));
             }
         }
@@ -273,6 +312,8 @@ impl Writer<'_> {
             self.lift(&mut notes, &mut new, n, ticks.end, (0x80, 64))?;
         }
         self.out.notes += notes.len();
+        let mut i = 0..;
+        new.retain(|_| !undone.contains(&i.next().unwrap_or(0)));
         for (e, _) in new.iter().filter(|x| steers(x)) {
             first.entry(kind(e)).or_insert(e.tick);
         }
@@ -306,6 +347,10 @@ impl Writer<'_> {
         self.end(sheet, was, &there, ticks.end);
         Ok(())
     }
+    /// The first end that lets a note be heard.
+    fn least(&self, start: u64) -> Result<u64> {
+        first_tick(self.score, self.score.frame_at_tick(start)? + 1)
+    }
     /// End a note, but let it be heard.
     fn lift(
         &self,
@@ -316,8 +361,7 @@ impl Writer<'_> {
         off: (u8, u8),
     ) -> Result<()> {
         let note = &mut notes[n];
-        let least = self.score.frame_at_tick(note.start)? + 1;
-        note.stop = tick.max(first_tick(self.score, least)?);
+        note.stop = tick.max(self.least(note.start)?);
         note.off = off;
         new.push((note.end(), Some(n)));
         Ok(())
