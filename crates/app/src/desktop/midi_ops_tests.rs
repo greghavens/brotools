@@ -810,3 +810,138 @@ fn the_selection_goes_along_with_quantized_notes_and_clips() -> Result<()> {
     assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..48_000);
     Ok(())
 }
+/// Apply the page for picking notes with these settings.
+fn pick(w: &mut Shown, set: impl FnOnce(&mut Picking)) {
+    w.studio.open_midi_ops(Some(Page::Pick));
+    set(&mut w.studio.editing.midi_ops.picking);
+    w.frame(vec![]);
+    w.studio.change_notes(Page::Pick);
+    w.frame(vec![]);
+}
+fn chosen_keys(w: &Shown) -> Vec<u8> {
+    let events = &w.studio.doc.as_ref().unwrap().tracks[2];
+    let events = &events.midi.as_ref().unwrap().events;
+    let chosen = w.studio.editors.edit.chosen.iter();
+    chosen.map(|&(_, on)| events[on].data[0]).collect()
+}
+#[test]
+fn picked_notes_are_what_the_next_operation_changes() -> Result<()> {
+    let mut w = window()?;
+    let steps = w.studio.history.done();
+    mark(&mut w, 0..48_000, (2, 2));
+    pick(&mut w, |p| {
+        p.way = Way::Between;
+        p.between = (62, 64);
+    });
+    assert_eq!(chosen_keys(&w), [62, 64], "{}", w.studio.status);
+    assert_eq!(w.studio.status, "Selected 2 notes");
+    // Only the selection changed.
+    assert_eq!((w.studio.history.done(), &w.studio.span), (steps, &None));
+    // Picking again goes on from what is selected.
+    pick(&mut w, |p| {
+        p.position = (true, (QUARTER + 900, 2 * QUARTER))
+    });
+    assert_eq!(chosen_keys(&w), [64], "{}", w.studio.status);
+    press(&mut w, Page::Transpose, |p| {
+        (p.way, p.to) = (Move::To, 70);
+    });
+    let keys: Vec<_> = notes(&w).iter().map(|n| n.0).collect();
+    assert_eq!(keys, [60, 62, 70, 65]);
+    // Nothing fits, so what is selected stays.
+    pick(&mut w, |p| p.between = (1, 2));
+    assert_eq!(chosen_keys(&w), [70]);
+    assert!(w.studio.status.contains("no notes meet"));
+    Ok(())
+}
+#[test]
+fn a_track_that_was_clicked_gives_all_its_notes() -> Result<()> {
+    let mut w = window()?;
+    w.studio.paste_target = Some(2);
+    pick(&mut w, |p| p.way = Way::Bottom);
+    assert_eq!(chosen_keys(&w), [60, 62, 64, 65], "{}", w.studio.status);
+    // Not beside a range, nor on an audio track.
+    w.studio.editors.edit.let_go();
+    mark(&mut w, 0..12_000, (2, 2));
+    w.studio.paste_target = Some(2);
+    pick(&mut w, |_| {});
+    assert_eq!(chosen_keys(&w), [60]);
+    w.studio.editors.edit.let_go();
+    w.studio.paste_target = Some(0);
+    pick(&mut w, |_| {});
+    assert!(chosen_keys(&w).is_empty());
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    Ok(())
+}
+#[test]
+fn notes_picked_in_a_midi_editor_stay_in_it() -> Result<()> {
+    let mut w = window()?;
+    choose_in_a_window(&mut w);
+    let hand = |w: &Shown| w.studio.editors.open[0].hand.chosen.clone();
+    let before = hand(&w);
+    assert!(!before.is_empty());
+    pick(&mut w, |_| {});
+    assert_eq!(hand(&w), before, "{}", w.studio.status);
+    assert!(w.studio.editors.edit.chosen.is_empty());
+    assert!(w.studio.by_hand());
+    Ok(())
+}
+#[test]
+fn split_notes_go_to_the_clipboard_or_to_new_tracks() -> Result<()> {
+    let mut w = window()?;
+    let first = w.studio.doc.clone().unwrap();
+    let steps = w.studio.history.done();
+    let names = |w: &Shown| {
+        let tracks = &w.studio.doc.as_ref().unwrap().tracks;
+        tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+    };
+    // Copied, and pasted again at the cursor.
+    mark(&mut w, 0..48_000, (2, 2));
+    pick(&mut w, |p| {
+        (p.split, p.way, p.between) = (true, Way::Between, (62, 64));
+    });
+    assert_eq!(w.studio.status, "Copied 2 notes");
+    assert_eq!(w.studio.doc.as_ref(), Some(&first));
+    assert!(w.studio.editors.held.is_some());
+    // Cut is one step.
+    pick(&mut w, |p| p.cut = true);
+    let keys = |w: &Shown| notes(w).iter().map(|n| n.0).collect::<Vec<_>>();
+    assert_eq!(
+        (keys(&w), w.studio.history.done()),
+        (vec![60, 65], steps + 1)
+    );
+    w.studio.span = None;
+    w.studio.selection = None;
+    w.studio.cursor = 48_000;
+    w.studio.paste_target = Some(2);
+    w.studio.paste_notes()?;
+    assert_eq!(keys(&w), [60, 65, 62, 64]);
+    w.studio.action(Action::Recall(steps));
+    assert_eq!(w.studio.doc.as_ref(), Some(&first));
+    // A track for each pitch, again in one step.
+    mark(&mut w, 0..48_000, (2, 2));
+    pick(&mut w, |p| p.to = 2);
+    assert_eq!(w.studio.history.done(), steps + 1);
+    let all = names(&w);
+    assert_eq!(
+        all[2..],
+        ["Keys", "Keys D3", "Keys E3"],
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(keys(&w), [60, 65]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.doc.as_ref(), Some(&first));
+    Ok(())
+}
+#[test]
+fn the_page_for_picking_has_its_key_and_reads_places() -> Result<()> {
+    let mut w = window()?;
+    key(&mut w, Key::Y, Modifiers::ALT);
+    assert!(w.studio.editing.midi_ops.open);
+    assert_eq!(w.studio.editing.midi_ops.page, Page::Pick);
+    let page = &mut w.studio.editing.midi_ops.picking;
+    page.position = (true, (QUARTER, 2 * QUARTER + 480));
+    let (by, to) = page.what();
+    assert_eq!((by.position, to), (Some(((1, 0), (2, 480))), None));
+    Ok(())
+}
