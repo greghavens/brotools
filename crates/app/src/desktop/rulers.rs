@@ -228,6 +228,15 @@ impl<'a> Bars<'a> {
         let m = self.meter(self.bar(self.tick(frame)));
         (m.beats, m.unit)
     }
+    /// Frames that so many bars take by the meter and the tempo of this place.
+    pub fn lasting(&self, frame: u64, bars: u32) -> u64 {
+        let (beats, unit) = self.signature(frame);
+        let micros = self.score.tempo_at_tick(self.tick(frame));
+        let quarters = u128::from(bars) * u128::from(beats) * 4;
+        let time = quarters * u128::from(micros) * u128::from(self.rate);
+        let whole = u128::from(unit.max(1)) * 1_000_000;
+        narrow((time + whole / 2) / whole)
+    }
     pub fn written(&self, frame: u64) -> String {
         let (bar, beat, tick) = self.place(frame);
         format!("{bar}|{beat}|{tick:03}")
