@@ -267,6 +267,18 @@ impl Studio {
         let span = span.map(|s| (s.tracks().into_inner(), s.range()));
         (span, self.selection, self.editors.edit.turn)
     }
+    /// Make this window the one that notes were chosen in last, or none.
+    pub(super) fn recall_window(&mut self, id: Option<u64>) {
+        for ed in &mut self.editors.open {
+            ed.turned = ed.hand.turn;
+        }
+        self.editors.recent = id.map(|id| (id, self.elsewhere()));
+    }
+    /// The window that notes were chosen in after anything else.
+    pub(super) fn last_window(&self) -> Option<u64> {
+        let (id, then) = self.editors.recent.as_ref()?;
+        (*then == self.elsewhere()).then_some(*id)
+    }
     /// Remember the window that notes were chosen in last.
     fn note_turn(&mut self, ed: &mut Editor) {
         let turned = std::mem::replace(&mut ed.turned, ed.hand.turn) != ed.hand.turn;
