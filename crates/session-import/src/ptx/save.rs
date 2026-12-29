@@ -6,7 +6,7 @@ use super::{
     desk::level,
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
-    names,
+    names, order,
     recordings::{self, New, Shelf},
     tree::{Document, Node},
 };
@@ -302,7 +302,10 @@ pub(super) fn rewrite(
             .map(|(media, what)| Lost::file(media, what)),
     );
     markers::write(&mut tree, clock, before, now);
-    Ok((tree.write()?, refused))
+    let bytes = tree.write()?;
+    // Tracks that cannot move stay, and the comparison afterwards says so.
+    let moved = order::arrange(&bytes, doc, homes, now).ok().flatten();
+    Ok((moved.unwrap_or(bytes), refused))
 }
 /// The document after one attempt.
 struct Round {
