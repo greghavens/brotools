@@ -81,6 +81,15 @@
 <h2 id="loop-record">Loop record</h2>
 <p>Choose <strong>Options → Loop Record</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>Loop</strong>. Select at least one second, arm your tracks and record. The selection repeats, and every pass is a new take, until you stop.</p>
 <p>The latest take plays on the track. Earlier takes land in muted lanes beside it, ready for a comp. If you stop in the first half of a pass, that pass is left out unless it is the only one. One <strong>Undo</strong> removes them all.</p>
+<h2 id="quickpunch">QuickPunch</h2>
+<p>Punch in and out while the session plays. Choose <strong>Options → QuickPunch</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>QuickPunch</strong>. A “P” appears on the button.</p>
+<ul>
+  <li><p>Arm your tracks and press <strong>Play</strong>. They play their recordings, and <strong>Record</strong> flashes.</p></li>
+  <li><p>Press <strong>Record</strong> or <kbd>F12</kbd> to punch in, and again to punch out. While punched in you hear the inputs, and after it the recordings again. One pass holds up to 200 punches.</p></li>
+  <li><p><kbd>Space</kbd> ends the pass. Each punch becomes a clip with a 10 ms crossfade before and after it, where there is audio to fade into. One <strong>Undo</strong> removes them all.</p></li>
+  <li><p>The whole pass is recorded in the background, so you can trim a clip outwards to recover an early or late punch. A pass without a punch leaves no file.</p></li>
+</ul>
+<p>To begin inside a punch, press <strong>Record</strong> before <strong>Play</strong>. A pass starts at the cursor and ignores the selection and loop playback.</p>
 <h2 id="record-loop-passes">Record loop passes</h2>
 <p>Define the in and exclusive out points in <strong>Loop</strong>, enable repeat, then choose <strong>Media → Record loop passes…</strong>. Set 1 to 128 passes. Choose a new WAV.</p>
 <p>This records the selected input continuously with playback stopped. Each pass begins at the loop in point on a separate linked take lane. The first pass is audible. Choose <strong>T</strong> on a lane to audition alternatives or build a comp.</p>

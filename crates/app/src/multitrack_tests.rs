@@ -475,6 +475,7 @@ fn planned_passes_end_inside_a_block() -> Result<()> {
 #[test]
 fn late_capture_starts_later_and_an_unheard_take_is_empty() {
     let mut take = TrackTake {
+        warp: None,
         track: 0,
         path: "x.wav".into(),
         original: None,
@@ -849,6 +850,12 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
         }
         // Two frames of a 440 Hz tone. Uncorrected, it would slip 96 or more.
         assert!(worst < 0.06, "{ppm} ppm: {worst}");
+        // What was captured at a moment is placed where it is now.
+        for captured in [1000u32, 200_000, 470_000] {
+            let heard = f64::from(captured) / real - 0.01;
+            let off = take.place(captured.into()) as f64 - heard * 48000.;
+            assert!(off.abs() < 3., "{ppm} ppm: {off}");
+        }
     }
     Ok(())
 }

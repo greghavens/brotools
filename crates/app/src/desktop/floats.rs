@@ -85,6 +85,10 @@ impl Studio {
             self.action(action);
         }
         if !free {
+            if matches!(key, Some(Action::Record)) && self.tape.live.is_some() {
+                self.action(Action::Record);
+                return false;
+            }
             return matches!(key, Some(Action::Play | Action::Record));
         }
         if let Some(action) = act.or(paint).or(key) {

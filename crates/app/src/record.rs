@@ -58,6 +58,7 @@ impl Take {
         TrackTake {
             track: 0,
             path: self.path.clone(),
+            warp: None,
             original: None,
             start: self.start,
             lead: 0,

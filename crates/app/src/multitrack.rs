@@ -532,6 +532,8 @@ pub struct TrackTake {
     /// The recording as captured, if `path` holds a copy with drift removed.
     #[allow(dead_code)] // The editor records on one device.
     pub original: Option<PathBuf>,
+    /// How that copy was made.
+    pub warp: Option<retime::Warp>,
     /// Timeline frame where recording was asked to begin.
     pub start: u64,
     /// Captured frames before that point, negative if capture began late.
@@ -544,6 +546,14 @@ pub struct TrackTake {
     pub notices: String,
 }
 impl TrackTake {
+    /// Timeline frame of what lies after so many captured frames.
+    pub fn place(&self, captured: u64) -> u64 {
+        let after = match &self.warp {
+            Some(w) => ((captured as f64 - w.origin) / w.step).round() as i64,
+            None => captured as i64 - self.lead,
+        };
+        self.start.saturating_add(after.max(0) as u64)
+    }
     /// Clips for a file of `total` frames, one per loop pass.
     pub fn placements(&self, total: u64) -> Vec<Placement> {
         let heard = i128::from(total) - i128::from(self.lead);
@@ -970,6 +980,7 @@ impl Multitrack {
                     track: *track,
                     path: raw,
                     original: None,
+                    warp: None,
                     start: self.start,
                     lead: self.shared.lead(),
                     span: self.shared.span(),
@@ -985,6 +996,7 @@ impl Multitrack {
                     if let Some((path, length)) = fixed {
                         take.original = Some(std::mem::replace(&mut take.path, path));
                         (take.lead, total) = (warp.lead, length);
+                        take.warp = Some(warp);
                     } else if warp.plausible() {
                         let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
                         let note = format!("{slip:.1} ms of clock drift not corrected");
