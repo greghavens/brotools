@@ -92,13 +92,38 @@ fn plain(doc: &Document) -> impl Iterator<Item = (&str, Option<usize>)> {
 pub(super) const STRAY: u64 = 1 << 63;
 
 /// Places in one document and the same in another. None if they are the same.
-pub(super) struct Links(Option<BTreeMap<u64, u64>>);
+pub(super) struct Links(Option<Places>);
+struct Places {
+    tracks: BTreeMap<u64, u64>,
+    /// The numbers that opening gives to the sides of stereo tracks. They come
+    /// from the place of the left one.
+    pairs: BTreeMap<u32, u32>,
+}
+impl Places {
+    fn new(from: &Document, tracks: BTreeMap<u64, u64>) -> Self {
+        let mut pairs = BTreeMap::new();
+        let mut place = 0;
+        for row in &from.tracks {
+            let old = place as u32 + 1;
+            // Numbers of pairs without a place are out of the way of all others.
+            let new = match tracks.get(&origin(Origin::Audio, place)) {
+                Some(to) => (to / 4) as u32 + 1,
+                None => old | 1 << 31,
+            };
+            if row.channels.len() == 2 {
+                pairs.insert(old, new);
+            }
+            place += row.channels.len();
+        }
+        Self { tracks, pairs }
+    }
+}
 impl Links {
     pub fn between(from: &Document, to: &Document) -> Self {
         let (a, b) = match (tracks(from), tracks(to)) {
             (Some(a), Some(b)) => (a, b),
             (None, None) if plain(from).eq(plain(to)) => return Self(None),
-            _ => return Self(Some(BTreeMap::new())),
+            _ => return Self(Some(Places::new(from, BTreeMap::new()))),
         };
         fn count<'a>(all: &'a [Known]) -> BTreeMap<Key, Vec<&'a Known<'a>>> {
             let mut out = BTreeMap::<_, Vec<_>>::new();
@@ -122,12 +147,23 @@ impl Links {
                 out.extend(twin.map(|t| (one.place, t.place)));
             }
         }
-        Self(Some(out))
+        Self(Some(Places::new(from, out)))
+    }
+    /// The tempo stays with the MIDI track that showed it in the other document.
+    pub fn conduct(&self, from: &mut Document) {
+        let Some(places) = &self.0 else { return };
+        let first = origin(Origin::Midi, 0);
+        let is = |&n: &usize| places.tracks.get(&origin(Origin::Midi, n)) == Some(&first);
+        let found = (0..from.midi_playlists.len()).find(is);
+        from.conductor = found.unwrap_or(0);
     }
     /// Tracks without a place in the other document get one that no track has.
     pub fn carry(&self, session: &mut Session) {
         let Some(places) = &self.0 else { return };
-        let link = |o: &mut u64| *o = places.get(o).copied().unwrap_or(*o | STRAY);
+        for take in session.tracks.iter_mut().filter_map(|t| t.take.as_mut()) {
+            take.group = places.pairs.get(&take.group).copied().unwrap_or(take.group);
+        }
+        let link = |o: &mut u64| *o = places.tracks.get(o).copied().unwrap_or(*o | STRAY);
         let origins = session.tracks.iter_mut().filter_map(|t| t.origin.as_mut());
         origins.for_each(link);
     }
