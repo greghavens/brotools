@@ -1211,10 +1211,7 @@ impl Ended {
             let lost = gap.is_some_and(|gap| self.n >= gap);
             let late = late(self.n);
             self.step(if lost { late + 0.01 } else { late }, true);
-            while self.capture.queue.slots() < self.capture.queue.buffer().capacity() {
-                assert!(since.elapsed() < Duration::from_secs(60));
-                thread::sleep(Duration::from_micros(100));
-            }
+            self.drain();
             // It looks once more after the queue is empty.
             let given = u64::from(self.n) * 480 >= self.before + self.own;
             thread::sleep(Duration::from_millis(if given { 10 } else { 0 }));
@@ -1223,9 +1220,17 @@ impl Ended {
             self.end = if limit < shared.ceiling { limit } else { 0 };
         }
     }
+    fn drain(&self) {
+        let (queue, since) = (&self.capture.queue, Instant::now());
+        while queue.slots() < queue.buffer().capacity() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_micros(100));
+        }
+    }
     /// The writer waits from here on.
     fn hold(&self) {
         let (shared, since) = (&self.take.shared, Instant::now());
+        shared.waits.store(false, Release);
         shared.held.store(true, Release);
         while !shared.waits.load(Acquire) {
             assert!(since.elapsed() < Duration::from_secs(20));
@@ -1448,7 +1453,7 @@ fn an_end_put_off_during_a_block_is_not_shut() {
     assert_eq!(shared.room(10_080 | SHUT, 10_080, 480), 0);
     assert_eq!(shared.limit.load(Acquire), 9000 | SHUT);
     // Moved within the block, either way. A full queue has no room for more.
-    for (saw, now) in [(7780, 7900), (7900, 7780)] {
+    for (saw, now) in [(7780, 7900), (7900, 7780), (7780, 8159)] {
         shared.limit.store(now, Release);
         assert_eq!(shared.room(saw, 7680, 480), now - 7680);
         assert_eq!(shared.limit.load(Acquire), now | SHUT);
@@ -1501,6 +1506,58 @@ fn a_gap_that_rules_out_correction_needs_no_room_for_it() -> Result<()> {
     // Behind the gap the input is 21 ms late.
     let end = placed[0].offset + placed[0].frames - 1;
     assert_eq!(audio[end as usize] * RAMP, (end + 1008) as f32);
+    Ok(())
+}
+#[test]
+fn a_take_may_move_to_all_that_was_captured() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Ended::start(dir.path(), 480_000, 240_000, 30)?;
+    let shared = run.take.shared.clone();
+    while run.n < 1512 {
+        if run.n == 1007 {
+            shared.fault(ErrorKind::Xrun);
+        }
+        // From before the last block is handed out until well after it.
+        match run.n {
+            ..1480 => run.drain(),
+            1480 => run.hold(),
+            _ => (),
+        }
+        run.step(if run.n < 1007 { 0.011 } else { 0.021 }, true);
+    }
+    assert_eq!(shared.limit(), shared.ceiling);
+    shared.held.store(false, Release);
+    let since = Instant::now();
+    while shared.limit() == shared.ceiling {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(1));
+    }
+    run.hold();
+    let (kept, end) = (shared.lead(), shared.limit());
+    assert!(end < 722_000 && run.take.frames() == 725_760);
+    run.heard = 57;
+    for _ in 0..200 {
+        run.step(0.021, true);
+    }
+    // More than up to that end, but all of it is there.
+    let clock = shared.clock.as_ref().unwrap();
+    let lead = clock.lead().unwrap();
+    let least = clock.least(720_000, lead, None);
+    assert!(
+        lead - kept > 48 && least > end,
+        "{kept} {lead} {end} {least}"
+    );
+    shared.held.store(false, Release);
+    let take = takes(run.take.finish()).remove(0);
+    assert_eq!((take.lead, take.original.is_none()), (lead + 480_000, true));
+    let audio = samples(&take.path);
+    let placed = take.placements(audio.len() as u64)[0].clone();
+    assert!(!take.partial && placed.frames == 240_000);
+    // The input is 11 ms late ahead of the gap, and 21 ms behind it.
+    let sounded = |n: u64| audio[n as usize] * RAMP;
+    let last = placed.offset + placed.frames - 1;
+    assert_eq!(sounded(placed.offset), (placed.offset + 528) as f32);
+    assert_eq!(sounded(last), (last + 1008) as f32);
     Ok(())
 }
 #[test]
