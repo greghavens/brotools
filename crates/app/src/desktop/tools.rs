@@ -244,6 +244,11 @@ impl Span {
         self.anchor.0.min(self.head.0)..=self.anchor.0.max(self.head.0)
     }
 }
+/// Whether the mouse holds something, or let go of it just now. Escape gives
+/// that up then, and leaves alone what is chosen.
+pub(super) fn held(i: &egui::InputState) -> bool {
+    i.pointer.primary_down() || i.pointer.primary_released()
+}
 
 /// A drag in progress.
 #[derive(Clone, Debug)]
