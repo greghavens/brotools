@@ -1,7 +1,7 @@
 //! A take on the armed tracks while the rest of the session plays. Nothing may
 //! rebuild the session until the take has its place in it.
 use super::*;
-use brotools_engine::Clip;
+use brotools_engine::{Clip, plugins::Insert};
 use multitrack::{Armed, Inputs, Multitrack, TrackTake};
 use record::Passes;
 use std::{
@@ -146,6 +146,14 @@ pub(super) struct Live {
     written: Option<thread::JoinHandle<Written>>,
 }
 impl Live {
+    /// What the player of a take is to know of an insert that was changed.
+    pub fn heard(&self, track: usize, insert: &Insert) -> Insert {
+        let mut insert = insert.clone();
+        if self.cue.is_some() && self.lanes.iter().any(|l| l.track == track) {
+            still(&mut insert);
+        }
+        insert
+    }
     /// Playback stops where it is, and the take ends with what was heard.
     pub fn stop(&mut self) {
         if self.stopping.is_none() {
@@ -371,14 +379,20 @@ fn backing(doc: &Session, armed: &BTreeSet<usize>) -> Result<Session> {
     }
     Ok(rest)
 }
+/// A generator sounds with the input already. It keeps its place, as controls
+/// are found by it.
+fn still(insert: &mut Insert) {
+    if insert.plugin == "signal" {
+        insert.params.insert("level".into(), -95.);
+    }
+}
 /// The same if something plays around the take. The tracks are heard as they
 /// are, but for `range`.
 fn around(doc: &Session, armed: &BTreeSet<usize>, range: Range<u64>) -> Result<Session> {
     let mut rest = doc.clone();
     rest.allow_locked(|d| d.clear_range(armed, range, false))?;
     for &i in armed {
-        // It sounds with the input already.
-        rest.tracks[i].inserts.retain(|i| i.plugin != "signal");
+        rest.tracks[i].inserts.iter_mut().for_each(still);
     }
     Ok(rest)
 }
