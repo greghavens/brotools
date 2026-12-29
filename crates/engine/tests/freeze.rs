@@ -1257,6 +1257,10 @@ fn sleeping_lanes_hold_nothing_up() -> Result<()> {
     awake.select_take(lane)?;
     let live = play(&awake, &b.project, 48_000)?;
     b.freeze(&[(lane, None)])?;
+    // It does not hold up the others, while an effect elsewhere is at work.
+    b.doc.tracks[1].inserts = vec![Insert::new("eq7")];
+    assert_eq!(b.doc.prepare(&b.project)?.latency(), 0);
+    b.doc.tracks[1].inserts.clear();
     b.doc.select_take(lane)?;
     alike(&live, &b.play(1.)?);
     Ok(())

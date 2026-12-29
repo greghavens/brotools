@@ -79,15 +79,20 @@ impl Session {
             return Ok(Cow::Borrowed(self));
         }
         let arrive = routing::arrivals(&self.tracks, self.sample_rate)?;
+        // A lane nobody hears holds nothing up.
+        let asleep = takes::asleep(&self.tracks);
         let mut doc = self.clone();
         doc.minimum_frames = Some(self.end()?);
-        for (track, arrive) in doc.tracks.iter_mut().zip(arrive) {
+        for ((track, arrive), asleep) in doc.tracks.iter_mut().zip(arrive).zip(asleep) {
             let Some(frozen) = track.frozen.take() else {
                 continue;
             };
             let slots = track.inserts.get_mut(..frozen.inserts);
             let slots = slots.ok_or_else(|| format!("invalid frozen audio on {}", track.name))?;
-            let late = routing::latency(slots, &track.name, self.sample_rate)?;
+            let late = match asleep {
+                true => 0,
+                false => routing::latency(slots, &track.name, self.sample_rate)?,
+            };
             // An unavailable plug-in keeps its slot and passes the audio on.
             slots.fill(plugins::Insert::standing_in(Default::default()));
             track.clips = frozen.clips;
