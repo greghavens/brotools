@@ -137,6 +137,30 @@ fn a_drag_sets_the_velocity_and_a_click_silences_edits() {
     assert!(!bar.studio.editors.silent);
 }
 #[test]
+fn a_length_without_a_symbol_is_written_out() {
+    let value = |part, dotted, triplet| Value {
+        part,
+        dotted,
+        triplet,
+    };
+    assert_eq!(symbol(Value::new(4)), Ok("note-quarter"));
+    assert_eq!(symbol(value(8, false, true)), Ok("note-eighth-triplet"));
+    for (value, words) in [
+        (Value::new(0), "1"),
+        (Value::new(2), "1/2"),
+        (Value::new(64), "1/64"),
+        (value(4, true, false), "1/4."),
+        (value(16, false, true), "1/16T"),
+    ] {
+        assert_eq!(symbol(value), Err(words.into()));
+        let mut bar = Bar::new(true);
+        bar.studio.editors.entry.set(value, false);
+        let shown = bar.frame(vec![]);
+        let near = |t: &&(String, Pos2)| t.0 == words && (t.1 - DURATION).length() < 12.;
+        assert!(shown.iter().any(|t| near(&t)), "{words}: {shown:?}");
+    }
+}
+#[test]
 fn nothing_answers_without_a_track_for_notes() {
     let mut bar = Bar::new(false);
     bar.click(SPEAKER);
