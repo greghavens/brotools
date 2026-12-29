@@ -292,6 +292,7 @@ impl Studio {
             }
             Ask::Pick(held) => self.click_name(i, held),
             Ask::Drag => self.board.drag = Some(i),
+            Ask::Track(board::Do::Render(press)) => self.press_render(i, press),
             Ask::Track(what) => self.track_do_on(i, what),
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
