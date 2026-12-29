@@ -574,10 +574,14 @@ impl Studio {
         }
         let places = solo::Solo::places(&before, &next);
         let heights = self.heights.clone();
+        let toggled = self.zooming.toggle.rows();
         self.refresh(next, self.path.clone(), pool)?;
         self.history.record(before);
         let place = |(i, high): (usize, f32)| Some((places.get(i).copied().flatten()?, high));
         self.heights = heights.into_iter().filter_map(place).collect();
+        let place = |(i, high)| Some((places.get(i).copied().flatten()?, high));
+        let toggled = toggled.into_iter().filter_map(place).collect();
+        self.zooming.toggle.set_rows(toggled);
         self.reveal = chosen.first().copied();
         self.choose(chosen);
         self.status = done.into();
