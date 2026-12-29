@@ -329,6 +329,15 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     bars = Bars::new(&doc, &score);
     assert_eq!(quarter.from(0, true, &bars), Some(29_768));
     assert_eq!(score.frame_at_tick(24)?, 29_768);
+    // As far as places are kept exactly.
+    let mut own = song(0);
+    (own.ppq, own.events) = (32_767, vec![tempo(0, 16_000_000)]);
+    doc.song = Some(Box::new(own));
+    doc.sample_rate = 384_000;
+    score = brotools_engine::midi::Score::compile(&doc)?;
+    bars = Bars::new(&doc, &score);
+    let to = Value::Bars(1).from(3_981_312_000_000, true, &bars);
+    assert_eq!(to, Some(3_981_336_576_000));
     Ok(())
 }
 /// The same range chosen again is a new selection.
