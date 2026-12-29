@@ -492,6 +492,16 @@ impl Rack {
             }
         }
     }
+    /// The same for all but the beats, unless they end before.
+    pub fn rest_at(&mut self, frame: u64) {
+        let rests = |s: &&mut Slot| s.spec.role != Role::Beats;
+        for slot in self.slots.iter_mut().filter(rests) {
+            slot.until = slot.until.min(frame);
+            if let Some(feed) = &mut slot.feed {
+                feed.until = feed.until.min(frame);
+            }
+        }
+    }
     /// Hand over the sound files, in the order of the inserts using them.
     pub fn load(&mut self, mut files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         for slot in self.slots.iter_mut().filter(|s| s.spec.impulse) {
