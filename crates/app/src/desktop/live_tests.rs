@@ -1391,7 +1391,7 @@ fn the_first_block_of_a_pass_holds_one_source_only() -> Result<()> {
                 |out, time, now| stage.render(out, time, now),
                 |data, now, late| intake.push(data, now, late),
             );
-            heard.extend(out.chunks_exact(4).map(|f| f[0]));
+            heard.extend(out.as_chunks::<4>().0.iter().map(|f| f[0]));
         }
         let played = desk.audio(&music);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
