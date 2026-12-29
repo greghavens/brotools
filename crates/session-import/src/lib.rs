@@ -522,6 +522,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
     }
     let mut session = Session {
         grouping: Default::default(),
+        timecode: Default::default(),
         version: 1,
         locations: report.markers.clone(),
         minimum_frames: None,
