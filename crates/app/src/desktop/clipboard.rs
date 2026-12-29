@@ -252,7 +252,7 @@ pub(super) fn repeat(
     }
     let made = repeat_held(doc, span, times, shuffle)?;
     if follow && audio.is_empty() {
-        doc.repeat_automation(&all, range, made.clone(), shuffle, true)?;
+        doc.repeat_automation(&all, range, made.clone(), shuffle, Some(times))?;
     }
     Ok(made)
 }
@@ -268,7 +268,7 @@ pub(super) fn repeat_curves(
     let end = length.and_then(|n| range.end.checked_add(n));
     let after = range.end..end.ok_or("repeats exceed the timeline")?;
     if !after.is_empty() {
-        doc.repeat_automation(tracks, range.clone(), after, shuffle, false)?;
+        doc.repeat_automation(tracks, range.clone(), after, shuffle, None)?;
     }
     Ok(())
 }
@@ -451,7 +451,10 @@ impl Audio {
             }
         });
         // Of the clips alone, too.
-        let moved = doc.carried(&area.clips.iter().map(|&c| (c, 0)).collect());
+        let moved = match follow {
+            true => doc.carried(&area.clips.iter().map(|&c| (c, 0)).collect()),
+            false => Default::default(),
+        };
         let pieces = |i: &usize| {
             let own = moved.get(i).into_iter().flatten();
             let own = own.map(|(span, _)| {
