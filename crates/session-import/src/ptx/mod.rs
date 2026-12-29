@@ -422,7 +422,8 @@ impl Sources<'_> {
         }
         let target = match self.place {
             Place::Copy(root) => {
-                let target = PathBuf::from(format!("Audio/{:06}.wav", self.mapped.len() + 1));
+                let ending = brotools_engine::audio_ending(&from)?;
+                let target = PathBuf::from(format!("Audio/{:06}.{ending}", self.mapped.len() + 1));
                 let file = root.join(&target);
                 let mut out = File::create_new(&file)?;
                 super::copy_recording(&from, &mut out)?;
