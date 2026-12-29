@@ -178,6 +178,69 @@ pub(super) fn clear(doc: &mut Session, span: &tools::Span, close: bool) -> Resul
     }
     Ok(changed)
 }
+/// Clear a range, which may be empty, and leave time of this length in its
+/// place. Whatever follows moves.
+fn make_room(
+    doc: &mut Session,
+    audio: &BTreeSet<usize>,
+    notes: &BTreeSet<usize>,
+    old: &Range<u64>,
+    length: u64,
+) -> Result<()> {
+    if !notes.is_empty() {
+        let how = match audio.is_empty() {
+            true => Close::Gap,
+            false => Close::WithAudio,
+        };
+        doc.slide_notes(notes, old.clone(), length, how)?;
+    }
+    if !audio.is_empty() {
+        if !old.is_empty() {
+            doc.clear_range(audio, old.clone(), true)?;
+        }
+        let end = old.start.checked_add(length);
+        let end = end.ok_or("paste exceeds the timeline")?;
+        doc.insert_silence(audio, old.start..end, true)?;
+    }
+    Ok(())
+}
+/// Put copies of the selected range behind it. Returns where they are.
+pub(super) fn repeat(
+    doc: &mut Session,
+    span: &tools::Span,
+    times: u32,
+    shuffle: bool,
+) -> Result<Range<u64>> {
+    let range = span.range();
+    let audio = Holds::Audio.reach(doc, span.tracks());
+    let notes = tuned(doc, span, !audio.is_empty())?;
+    let mut full = false;
+    for &i in &notes {
+        full |= !doc.copy_notes(i, range.clone())?.is_empty();
+    }
+    if !full || notes.is_empty() {
+        if audio.is_empty() {
+            return Err("select clips or notes to repeat".into());
+        }
+        if notes.is_empty() {
+            return doc.repeat_range(&audio, range, times, shuffle);
+        }
+    }
+    let after = doc.repeat_notes(&notes, range.clone(), times, shuffle, !audio.is_empty())?;
+    if audio.is_empty() {
+        return Ok(after);
+    }
+    // Silence repeats too, along with notes.
+    let mut silent = true;
+    for &i in &audio {
+        silent &= doc.copy_range(i, range.clone())?.is_empty();
+    }
+    if silent && full {
+        doc.insert_silence(&audio, after.clone(), shuffle)?;
+        return Ok(after);
+    }
+    doc.repeat_range(&audio, range, times, shuffle)
+}
 /// Cut at both ends of the selected range. Notes stay whole where audio is
 /// selected too.
 pub(super) fn separate(doc: &mut Session, span: &tools::Span) -> Result<bool> {
@@ -326,8 +389,17 @@ impl Audio {
             .zip(tunes.rows.iter().map(|r| &r.1))
             .collect())
     }
-    /// Puts a range in place of whatever plays there, silence included.
-    pub fn replace(&self, doc: &mut Session, track: usize, at: u64) -> Result<Pasted> {
+    /// Puts a range in place of whatever plays there, silence included. With
+    /// `shuffle` it takes the place of this one, which may be empty, and what
+    /// follows moves along.
+    pub fn replace(
+        &self,
+        doc: &mut Session,
+        track: usize,
+        old: Range<u64>,
+        shuffle: bool,
+    ) -> Result<Pasted> {
+        let at = old.start;
         let Self::Range {
             frames,
             lanes,
@@ -350,17 +422,22 @@ impl Audio {
             Some((_, new)) if lanes.is_empty() => doc.phrase_range(at, new)?,
             _ => at..at.checked_add(*frames).ok_or("paste exceeds timeline")?,
         };
+        let audio = targets.iter().copied().collect::<BTreeSet<_>>();
+        let own = notes.iter().map(|n| n.0).collect::<BTreeSet<_>>();
+        let mut how = Paste::Replace;
+        if shuffle && old != range {
+            make_room(doc, &audio, &own, &old, range.end - range.start)?;
+            how = Paste::Merge;
+        }
         let clips = match lanes.is_empty() {
             true => Clips::new(),
             false => self.put(doc, &targets, at)?,
         };
         for (i, new) in &notes {
-            doc.paste_once(*i, range.clone(), new, Paste::Replace)?;
+            doc.paste_once(*i, range.clone(), new, how)?;
         }
-        let audio = targets.into_iter().collect::<BTreeSet<_>>();
-        let notes = notes.iter().map(|n| n.0).collect::<BTreeSet<_>>();
         Ok(Pasted {
-            span: again(doc, &audio, &notes, range),
+            span: again(doc, &audio, &own, range),
             clips,
         })
     }
@@ -390,8 +467,10 @@ impl Audio {
         &self,
         doc: &mut Session,
         destination: usize,
-        at: u64,
+        old: Range<u64>,
+        shuffle: bool,
     ) -> Result<((usize, usize), Clips)> {
+        let at = old.start;
         let Self::Clip(clips) = self else {
             return Err("copy a clip first".into());
         };
@@ -422,7 +501,12 @@ impl Audio {
         if tracks.len() != clips.len() {
             return Err("match the source and target stereo layouts".into());
         }
-        let selected = (destination, track.clips.len());
+        if shuffle {
+            let all = tracks.iter().copied().collect();
+            let length = clips.iter().map(|c| c.frames).max().unwrap_or_default();
+            make_room(doc, &all, &BTreeSet::new(), &old, length)?;
+        }
+        let selected = (destination, doc.tracks[destination].clips.len());
         let mut copies = clips.clone();
         doc.renew_groups(&mut copies)?;
         let mut made = Clips::new();
