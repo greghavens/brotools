@@ -377,7 +377,10 @@ fn cut(new: &mut New, takes: &[TrackTake], punches: &[Range<u64>]) -> usize {
             continue;
         };
         let stem = whole.media.file_stem().unwrap_or_default();
-        let stem = stem.to_string_lossy().into_owned();
+        let mut stem = stem.to_string_lossy().into_owned();
+        if whole.right.is_some() {
+            stem = multitrack::both_sides(&stem);
+        }
         let end = whole.start + whole.frames;
         for (n, part) in punches.iter().enumerate() {
             let place = |taken: u64| match taken {
@@ -655,13 +658,24 @@ impl Studio {
             let name = plain(&track.name);
             std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
             let whole = folder.canonicalize().ok();
-            let mut paths = (1..100_000).map(|n| folder.join(format!("{name}_{n:02}.wav")));
+            let sides: &[&str] = match input.stereo && doc.split_stereo {
+                true => &[".L", ".R"],
+                false => &[""],
+            };
+            let mut names = (1..100_000).map(|n| {
+                let one = |side: &&str| folder.join(format!("{name}_{n:02}{side}.wav"));
+                sides.iter().map(one).collect::<Vec<_>>()
+            });
             let free = |path: &PathBuf| {
                 !path.exists()
-                    && out.iter().all(|a| a.path != *path)
+                    && out
+                        .iter()
+                        .all(|a| a.path != *path && a.right.as_ref() != Some(path))
                     && self.history.verify_take_path(&self.path, doc, path).is_ok()
                     && !whole.as_ref().is_some_and(|w| barred(w, path))
             };
+            let names = names.find(|all| all.iter().all(free));
+            let mut names = names.ok_or("no take name left")?.into_iter();
             out.push(Armed {
                 track: i,
                 inputs: audio_io::Pick {
@@ -670,7 +684,8 @@ impl Studio {
                 }
                 .into(),
                 depth: doc.bit_depth,
-                path: paths.find(free).ok_or("no take name left")?,
+                path: names.next().ok_or("no take name left")?,
+                right: names.next(),
             });
         }
         Ok(out)
@@ -878,7 +893,9 @@ impl Studio {
                         clock(to, take.rate)
                     )
                 });
-                format!("{e}. Audio kept at {}{at}", take.path.display())
+                let paths = std::iter::once(&take.path).chain(&take.right);
+                let paths = paths.map(|p| p.display().to_string()).collect::<Vec<_>>();
+                format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
         let mut notes = Vec::new();
