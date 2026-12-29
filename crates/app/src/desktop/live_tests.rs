@@ -187,6 +187,44 @@ fn a_take_lands_on_every_armed_track_in_time_with_the_session() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_stereo_track_records_a_file_for_each_side_without_interleaving() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let folder = desk.dir.path().join("Audio Files");
+    std::fs::create_dir(&folder)?;
+    // One side of this name is taken, so neither gets it.
+    std::fs::write(folder.join("Keys_ L_R_01.R.wav"), b"other")?;
+    desk.studio
+        .run(Action::Command(edits::Command::Interleaved(false)))?;
+    desk.arm(&[2, 3]);
+    desk.studio.cursor = 5000;
+    desk.record()?;
+    desk.step(60);
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    assert_eq!((desk.clips(2).len(), desk.clips(3).len()), (1, 1));
+    // A mono track stays as it was.
+    let snare = &desk.clips(2)[0];
+    assert!(snare.right.is_none() && snare.media.ends_with("Snare_01.wav"));
+    let keys = desk.clips(3)[0].clone();
+    let right = keys.right.clone().unwrap();
+    assert!(keys.media.ends_with("Keys_ L_R_02.L.wav"));
+    assert!(right.media.ends_with("Keys_ L_R_02.R.wav"));
+    assert!(keys.sha256.is_some() && right.sha256.is_some());
+    assert_eq!((keys.start, keys.offset), (5000, snare.offset));
+    let other = Clip {
+        media: right.media.clone(),
+        ..keys.clone()
+    };
+    for (clip, c) in [(&keys, 2), (&other, 3)] {
+        let wanted = (0..clip.frames).map(|n| signal(c, (clip.offset + n) as usize));
+        assert!(desk.audio(clip).into_iter().eq(wanted));
+    }
+    desk.studio.run(Action::Undo(false))?;
+    assert!(desk.clips(3).is_empty() && folder.join("Keys_ L_R_02.R.wav").exists());
+    Ok(())
+}
+#[test]
 fn a_selection_sets_the_range_and_a_second_take_replaces_only_that() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
@@ -1030,6 +1068,36 @@ fn punches_are_cut_from_one_background_recording() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_punch_is_cut_from_the_files_of_both_sides() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio
+        .run(Action::Command(edits::Command::Interleaved(false)))?;
+    desk.arm(&[3]);
+    quick(&mut desk)?;
+    desk.step(20);
+    let punched = punch(&mut desk, 20)?;
+    desk.step(10);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let clips = desk.clips(3);
+    assert_eq!(clips.len(), 1);
+    let keys = clips[0].clone();
+    assert_eq!(keys.start..keys.start + keys.frames, punched);
+    assert_eq!(tracks::title(&keys), "Keys_ L_R_01-01");
+    let right = keys.right.clone().unwrap();
+    assert!(keys.media.ends_with("Keys_ L_R_01.L.wav"));
+    assert!(right.media.ends_with("Keys_ L_R_01.R.wav"));
+    let other = Clip {
+        media: right.media,
+        ..keys.clone()
+    };
+    for (clip, c) in [(&keys, 2), (&other, 3)] {
+        let wanted = (0..clip.frames).map(|n| signal(c, (clip.offset + n) as usize));
+        assert!(desk.audio(clip).into_iter().eq(wanted));
+    }
+    Ok(())
+}
+#[test]
 fn a_pass_without_a_punch_leaves_nothing() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
@@ -1663,6 +1731,7 @@ fn punches_follow_the_corrected_recording() -> Result<()> {
     let mut take = TrackTake {
         track: 1,
         path: "Kick_01 in time.wav".into(),
+        right: None,
         original: Some("Kick_01.wav".into()),
         warp: None,
         start: 5000,
@@ -2016,6 +2085,25 @@ fn a_stop_in_the_pre_roll_leaves_everything_as_it_was() -> Result<()> {
     assert!(desk.studio.doc == before && desk.studio.cursor == 20_000);
     let folder = desk.dir.path().join("Audio Files");
     assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    Ok(())
+}
+#[test]
+fn a_long_pre_roll_leaves_room_for_fewer_passes() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.tape.mode = Mode::Loop;
+    let (length, before) = (1_000_000, 300_000_000);
+    rolled(&mut desk, 400_000_000..400_000_000 + length, [before, 0])?;
+    let live = desk.studio.tape.live.as_ref().unwrap();
+    let (_, pass) = live.take.as_ref().unwrap().pass_position();
+    let count = u64::from(pass.unwrap().1);
+    let fits = |count: u64| {
+        let own = count * length;
+        own + before + overdub::spare(RATE, 0, true, own) <= record::riff_limit(1)
+    };
+    assert!(fits(count) && !fits(count + 1), "{count}");
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
     Ok(())
 }
 #[test]

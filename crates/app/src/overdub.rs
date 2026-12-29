@@ -267,6 +267,11 @@ pub struct Clock {
     moved: AtomicU64,
     lost: AtomicU64,
 }
+/// What `Clock::spare` tells, before there is a clock.
+pub fn spare(rate: u32, delay: u64, independent: bool, total: u64) -> u64 {
+    let drift = if independent { total / 500 } else { 0 };
+    5 * u64::from(rate) + delay + drift
+}
 /// Callbacks use only what is atomic here: `captured`, `playing`, the two that
 /// report a gap, `lose` and `moved`. The rest reads the history.
 impl Clock {
@@ -289,9 +294,9 @@ impl Clock {
     /// Frames to reserve beside a take of `total` for what is captured before
     /// playback is heard, and for drift.
     pub fn spare(&self, total: u64) -> u64 {
-        let drift = if self.independent { total / 500 } else { 0 };
-        let rolls = self.rolls[0].saturating_add(self.rolls[1]);
-        rolls.saturating_add(5 * u64::from(self.rate) + self.delay + drift)
+        let own = spare(self.rate, self.delay, self.independent, total);
+        let [before, after] = self.rolls;
+        own.saturating_add(before).saturating_add(after)
     }
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64

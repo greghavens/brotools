@@ -20,6 +20,7 @@ pub(super) struct Fresh {
     folder: PathBuf,
     rate: u32,
     depth: Depth,
+    interleaved: bool,
     /// The template to begin from, while that option is on.
     from: Option<PathBuf>,
     group: String,
@@ -147,6 +148,7 @@ impl Studio {
             },
             rate: 48_000,
             depth: Depth::Int24,
+            interleaved: true,
             from: None,
             group: shelf.keys().next().cloned().unwrap_or_default(),
             shelf,
@@ -226,6 +228,7 @@ impl Studio {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: fresh.depth,
+            split_stereo: !fresh.interleaved,
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -363,6 +366,13 @@ impl Studio {
                                     ui.selectable_value(&mut fresh.depth, depth, bits(depth));
                                 }
                             });
+                        ui.end_row();
+                        ui.label("Interleaved:");
+                        if fresh.from.is_none() {
+                            ui.checkbox(&mut fresh.interleaved, "");
+                        } else {
+                            ui.label("From template");
+                        }
                         ui.end_row();
                     });
                 template_list(ui, fresh);
@@ -604,6 +614,7 @@ mod tests {
             folder: dir.path().into(),
             rate: 96_000,
             depth: Depth::Int16,
+            interleaved: false,
             from: None,
             group: String::new(),
             shelf: Default::default(),

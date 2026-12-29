@@ -674,6 +674,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
     if now.bit_depth != reopened.bit_depth {
         out.push("Bit depth of new recordings".into());
     }
+    if now.split_stereo != reopened.split_stereo {
+        out.push("Interleaving of new recordings".into());
+    }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
     let mut last = None;
     let mut sorted = true;

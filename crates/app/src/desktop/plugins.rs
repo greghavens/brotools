@@ -1471,6 +1471,7 @@ mod tests {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            split_stereo: false,
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1526,6 +1527,7 @@ mod tests {
                 timecode: Default::default(),
                 pan_depth: Default::default(),
                 bit_depth: Default::default(),
+                split_stereo: false,
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;
