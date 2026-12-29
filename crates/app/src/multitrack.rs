@@ -778,7 +778,7 @@ impl Multitrack {
             let fade = u64::from(rate / 200).max(1);
             stage::Cue {
                 tracks,
-                open: if before < fade { 0..end } else { start..end },
+                open: if before == 0 { 0..end } else { start..end },
                 gone: 0,
                 fade,
             }
@@ -1060,7 +1060,7 @@ impl Multitrack {
         let whole = |w: &retime::Warp| {
             let held = i128::from(w.length(frames)) - i128::from(w.lead);
             let heard = held.clamp(0, i128::from(self.shared.needed())) as u64;
-            let read = w.first()..w.needed(heard).min(frames) as i64;
+            let read = w.first(self.shared.rolls()[0])..w.needed(heard).min(frames) as i64;
             clock.is_some_and(|c| !c.broken(heard, read))
         };
         if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
