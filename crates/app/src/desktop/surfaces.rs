@@ -652,6 +652,17 @@ impl Studio {
                     millis: (ms % 1000) as u32,
                 }
             }
+            rulers::Units::Timecode => {
+                let at = doc.timecode.rate.frame_at(self.cursor, rate);
+                let label = doc.timecode.rate.label(doc.timecode.start + at);
+                let [hours, minutes, seconds, frames] = label.map(|v| v as u8);
+                Counter::Timecode {
+                    hours,
+                    minutes,
+                    seconds,
+                    frames,
+                }
+            }
             rulers::Units::Samples => Counter::Samples(self.cursor),
         };
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
@@ -902,6 +913,7 @@ mod tests {
         let names = ["Kick", "Vox", "Verb"];
         let doc = Session {
             grouping: Default::default(),
+            timecode: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
