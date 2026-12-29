@@ -185,6 +185,8 @@ impl Player {
             done = left as usize;
             keys.player.render(&mut keys.spare[..done]);
             // The last frames may have opened up a reverb.
+            // Plug-ins behind the keys count as they were before this block, so
+            // one that is turned in it can put the end off by part of a block.
             let now = keys.player.graph.as_ref();
             let tail = self.tail_with(now.map(|graph| (graph, &keys.kept[..])));
             due = due.max(left + late + tail).min(count as u64);
