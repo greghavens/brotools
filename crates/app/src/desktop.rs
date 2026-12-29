@@ -1710,6 +1710,8 @@ impl Studio {
     fn timeline(&mut self, ui: &mut egui::Ui) {
         self.universe(ui);
         let picks = self.chosen();
+        let picked = self.doc.as_ref();
+        let picked = picked.and_then(|d| self.arm.picked_punch(d, &picks));
         let chosen_clips = match self.selection {
             Some(_) if !self.ranged() => self.area().map(|a| a.clips).unwrap_or_default(),
             one => one.into_iter().collect(),
@@ -2107,7 +2109,10 @@ impl Studio {
                     show: &self.show,
                     solo: self.solo.has(i),
                     safe: self.solo.safe(i, &doc.tracks[i]),
-                    arm: self.arm.lamp_now(i, self.io.width(true), &self.tape),
+                    arm: arm::Lamp {
+                        picked,
+                        ..self.arm.lamp_now(i, self.io.width(true), &self.tape)
+                    },
                     picked: picks.contains(&i),
                     doc,
                     track: i,
