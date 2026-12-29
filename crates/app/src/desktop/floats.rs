@@ -92,8 +92,9 @@ impl Studio {
     /// `free` is false while a dialog or a recording holds the session. Returns
     /// whether a key that stops a recording was pressed in one of them then.
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        self.fit_grid();
         let mut act = None;
-        let mut keys = [None, None, None, None, None, None];
+        let mut keys = [None, None, None, None, None, None, None];
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
@@ -127,6 +128,8 @@ impl Studio {
         keys[5] = self.usage_window(ctx);
         let paint;
         (keys[4], paint) = self.palette_window(ctx, free);
+        let clock;
+        (keys[6], clock) = self.setup_window(ctx, free);
         if !self.floats.undo {
             self.floats.seen = None;
             self.floats.steps.clear();
@@ -145,7 +148,7 @@ impl Studio {
             }
             return matches!(key, Some(Action::Play | Action::Record));
         }
-        if let Some(action) = act.or(paint).or(key) {
+        if let Some(action) = act.or(paint).or(clock).or(key) {
             self.action(action);
         }
         false
@@ -706,6 +709,7 @@ mod tests {
         for (units, step) in [
             (rulers::Units::Bars, 96_000),
             (rulers::Units::Minutes, 48_000),
+            (rulers::Units::Timecode, 1_600),
         ] {
             studio.units = units;
             studio.cursor = 200_000;

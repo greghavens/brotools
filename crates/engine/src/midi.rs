@@ -171,6 +171,9 @@ pub enum Grid {
     #[default]
     Slip,
     Samples(u32),
+    /// Every frame or every second of timecode, counted from its start.
+    Frame(crate::timecode::Timecode),
+    Second(crate::timecode::Timecode),
     Quarter,
     Eighth,
     EighthTriplet,
@@ -193,6 +196,21 @@ impl Score {
                 let step = u64::from(step.max(1));
                 let before = frame / step * step;
                 return nearest(frame, before, before.checked_add(step));
+            }
+            Grid::Frame(code) | Grid::Second(code) => {
+                let n = code.at(frame, rate);
+                let edge = |by: u64| match grid {
+                    Grid::Frame(_) => code.spot(n.checked_add(by)?, rate),
+                    _ => {
+                        let second = code.rate.second(n).checked_add(by)?;
+                        code.spot(code.rate.second_starts(second)?, rate)
+                    }
+                };
+                // The first second can begin ahead of the timeline.
+                return match (edge(0), edge(1)) {
+                    (Some(before), after) => nearest(frame, before, after),
+                    (None, after) => after.unwrap_or(frame),
+                };
             }
             Grid::Quarter => 1u128,
             Grid::Eighth => 2,

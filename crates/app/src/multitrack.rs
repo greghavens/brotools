@@ -4,6 +4,7 @@
 use super::*;
 use brotools_engine::Reserved;
 use brotools_engine::WavTake;
+use brotools_engine::timecode::Timecode;
 use cpal::Sample;
 use listen::Ear;
 use overdub::Clock;
@@ -93,6 +94,8 @@ pub struct Shared {
     output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
     reserved: OnceLock<Reserved>,
+    /// The clock that capture times are written in.
+    code: OnceLock<Timecode>,
 }
 impl Shared {
     fn unwanted(&self, n: usize) -> bool {
@@ -121,6 +124,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             output: OnceLock::new(),
             reserved: OnceLock::new(),
+            code: OnceLock::new(),
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -879,6 +883,11 @@ impl Multitrack {
     pub fn reserve(&self, names: Reserved) {
         let _ = self.shared.reserved.set(names);
     }
+    /// The clock of the session, for capture times. Without one the timeline
+    /// starts at midnight. Tell it before the take ends. Only the first counts.
+    pub fn clock(&self, code: Timecode) {
+        let _ = self.shared.code.set(code);
+    }
     pub fn frames(&self) -> u64 {
         self.shared.frames.load(Acquire)
     }
@@ -1071,8 +1080,10 @@ impl Multitrack {
                         "recording ended before playback was heard. Audio kept at {kept}"
                     ));
                 }
+                let code = self.shared.code.get().copied().unwrap_or_default();
                 for (file, lead) in times.iter().filter(|_| timed) {
-                    let Some(first) = first_frame(take.start, *lead, self.rate) else {
+                    let first = first_frame(take.start, *lead);
+                    let Some(first) = first.and_then(|f| code.stamp(f, self.rate)) else {
                         continue;
                     };
                     let file = file.as_ref().ok_or_else(|| "no access".into());
@@ -1091,10 +1102,9 @@ impl Multitrack {
     }
 }
 /// Timeline frame of a file's first sample, `lead` frames ahead of the start.
-/// No file can tell of one before the timeline or past its first day.
-fn first_frame(start: u64, lead: i64, rate: u32) -> Option<u64> {
-    let first = u64::try_from(i128::from(start) - i128::from(lead)).ok()?;
-    (first < brotools_engine::day(rate)).then_some(first)
+/// One before the timeline is not told.
+fn first_frame(start: u64, lead: i64) -> Option<u64> {
+    u64::try_from(i128::from(start) - i128::from(lead)).ok()
 }
 fn add(notices: &mut String, note: &str) {
     if !notices.is_empty() {

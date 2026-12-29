@@ -1268,6 +1268,32 @@ fn drift_too_small_to_correct_still_tells_when_capture_began() -> Result<()> {
 }
 
 #[test]
+fn capture_times_count_from_midnight_and_not_from_the_session_start() -> Result<()> {
+    let rate = brotools_engine::timecode::Rate::default();
+    let hour = |h: u64| Timecode {
+        rate,
+        start: rate.day() / 24 * h,
+    };
+    // The second one is recorded past midnight.
+    for (code, start, told) in [
+        (hour(1), 500, 172_800_500),
+        (hour(23), 172_800_500, 500),
+        (hour(0), 500, 500),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, start, None, None)?;
+        take.clock(code);
+        push(&mut capture, &block(4, 0..100));
+        let take = takes(take.finish()).remove(0);
+        assert_eq!(time(&take.path), Some(told));
+        // So a spotted import puts it back where it was.
+        assert_eq!(code.place(told, 48000)?, start);
+    }
+    Ok(())
+}
+
+#[test]
 fn the_time_goes_to_the_recording_and_not_to_its_name() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0)]);

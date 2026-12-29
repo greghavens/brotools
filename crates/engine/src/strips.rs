@@ -70,6 +70,8 @@ impl Session {
             minimum_frames: None,
             locations: vec![],
             grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
             tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)

@@ -122,6 +122,9 @@ impl Recording {
     pub fn reserve(&self, names: brotools_engine::Reserved) {
         self.inner.reserve(names);
     }
+    pub fn clock(&self, code: brotools_engine::timecode::Timecode) {
+        self.inner.clock(code);
+    }
     pub fn frames(&self) -> u64 {
         self.inner.frames()
     }

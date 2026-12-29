@@ -1,6 +1,7 @@
 //! Dialogs of the File and Track menus: New, Revert to Saved, New Tracks and
 //! Scroll To Track.
 use super::*;
+use brotools_engine::PanDepth;
 use brotools_engine::midi::MidiTrack;
 use brotools_engine::{Folder, Pan, Track, Vca};
 use egui::Key;
@@ -75,7 +76,7 @@ impl Default for Row {
     }
 }
 impl Row {
-    fn make(&self, name: String, ppq: u16) -> Track {
+    fn make(&self, name: String, ppq: u16, depth: PanDepth) -> Track {
         let mut track = Track::auxiliary(name);
         track.routing.auxiliary = matches!(self.kind, Kind::Aux | Kind::Routing);
         match self.kind {
@@ -96,7 +97,7 @@ impl Row {
         track.pan = sounds.then_some(Pan {
             left: if self.stereo { -1. } else { 0. },
             right: self.stereo.then_some(1.),
-            center: -3.,
+            center: depth.decibels(),
         });
         track
     }
@@ -124,7 +125,7 @@ fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
                     break name;
                 }
             };
-            made.push(row.make(name, ppq.unwrap_or(480)));
+            made.push(row.make(name, ppq.unwrap_or(480), doc.pan_depth));
         }
     }
     made
@@ -219,6 +220,8 @@ impl Studio {
         let path = folder.join(format!("{name}.brotools"));
         let doc = Session {
             grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

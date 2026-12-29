@@ -695,6 +695,7 @@ impl Studio {
         }
         let (take, playback) = self.start_take(&armed, player, start, passes, &open)?;
         take.reserve(self.history.reserved(&self.path, &doc));
+        take.clock(doc.timecode);
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
             stereo: matches!(a.inputs, Inputs::Stereo(..)),

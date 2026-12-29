@@ -805,7 +805,7 @@ impl Session {
                             .into());
                         }
                     }
-                    one_sided(track, &files)
+                    one_sided(track, &files, doc.pan_depth)
                 };
                 let name = made[0].name.trim_end_matches(" · L").to_owned();
                 for (t, side) in made.iter_mut().zip(["L", "R"]) {
@@ -830,7 +830,7 @@ impl Session {
 
 /// Both sides of a stereo track as mono tracks. Without plug-ins they sum to
 /// the same sound. Plug-ins become their mono versions.
-fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>) -> [Track; 2] {
+fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>, depth: PanDepth) -> [Track; 2] {
     [0u8, 1].map(|side| {
         let right = side == 1;
         let own = if right { 1. } else { -1. };
@@ -846,7 +846,7 @@ fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>) -> [Track; 2] {
         let hard = Pan {
             left: own,
             right: None,
-            center: -3.,
+            center: depth.decibels(),
         };
         let points = |points: &[PanPoint]| {
             let one = |p: &PanPoint| PanPoint {
