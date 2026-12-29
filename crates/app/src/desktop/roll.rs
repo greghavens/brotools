@@ -704,6 +704,8 @@ pub(super) enum Did {
     Copy(Vec<(Id, NoteEdit)>),
     Seek(u64),
     Sound(usize, u8, u8),
+    /// Hear what the pencil is about to draw. Nothing is chosen yet.
+    Preview(usize, u8, u8),
     /// Zoom in, or out, around this moment.
     Magnify(u64, bool),
     /// Fill the pane with this part.
@@ -858,6 +860,10 @@ impl Hand {
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
+    /// Whether a stroke of the pencil is under way.
+    pub fn drawing(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.aim == Aim::Draw)
+    }
     /// Escape gives up a drag. Returns whether there was one.
     pub fn cancel(&mut self) -> bool {
         self.drag.take().is_some()
@@ -908,7 +914,7 @@ impl Hand {
                     let key = pane.rows.key(at.y);
                     self.rang = Some(key);
                     let first = pane.pencil.iter().take(1);
-                    did.extend(first.map(|t| Did::Sound(*t, key, pane.velocity)));
+                    did.extend(first.map(|t| Did::Preview(*t, key, pane.velocity)));
                 }
                 _ => {}
             }

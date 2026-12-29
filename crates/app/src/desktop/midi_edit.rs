@@ -186,7 +186,9 @@ impl Studio {
                     self.action(Action::Seek(frame));
                     self.editors.mark = Some((tick, self.cursor));
                 }
-                Did::Sound(track, key, velocity) => self.sound_note(track, key, velocity),
+                Did::Sound(track, key, velocity) | Did::Preview(track, key, velocity) => {
+                    self.sound_note(track, key, velocity)
+                }
                 Did::Endless => {
                     self.status =
                         "Error · This note has no end, so it can only be looked at.".into();

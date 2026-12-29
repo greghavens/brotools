@@ -462,3 +462,57 @@ fn chosen_time_on_hidden_tracks_stays_behind() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn undoing_a_stroke_of_the_pencil_brings_the_selection_back() -> Result<()> {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    // A click, and a drag that sets the length, over a clip and over a range.
+    for (drag, clip) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut w = window()?;
+        w.studio.tool = tools::Tool::Pencil;
+        match clip {
+            true => w.studio.selection = Some((1, 0)),
+            false => mark(&mut w, (0, 1), 9_000..20_000),
+        }
+        w.studio.paste_target = Some(1);
+        w.studio.picked();
+        w.frame(vec![]);
+        let state = |w: &Window| {
+            let s = &w.studio;
+            (s.selection, s.span.clone(), s.paste_target)
+        };
+        let before = state(&w);
+        assert!(before.0.is_some() || before.1.is_some());
+        let steps = w.studio.history.done();
+        // Above the notes there are, with a frame for every move of the button.
+        let from = w.at(0.2, 2, 0.1);
+        if drag {
+            w.drag(from, w.at(0.6, 2, 0.1));
+        } else {
+            w.frame(vec![egui::Event::PointerMoved(from)]);
+            w.frame(vec![button(from, true)]);
+            w.frame(vec![button(from, false)]);
+            w.frame(vec![]);
+        }
+        let drawn = |w: &Window| {
+            let s = &w.studio;
+            let chosen = &s.editors.edit.chosen;
+            chosen.len() == 1
+                && chosen.iter().all(|n| n.0 == 2)
+                && s.selection.is_none()
+                && s.span.is_none()
+        };
+        assert_eq!(w.studio.history.done(), steps + 1, "{}", w.studio.status);
+        assert!(drawn(&w));
+        act(&mut w, Action::Undo(false));
+        assert_eq!(state(&w), before);
+        assert!(w.studio.editors.edit.chosen.is_empty());
+        act(&mut w, Action::Undo(true));
+        assert!(drawn(&w));
+    }
+    Ok(())
+}
