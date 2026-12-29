@@ -924,7 +924,7 @@ fn a_count_off_ends_exact_to_the_sample() -> Result<()> {
         desk.constant = Some(0.25);
         let (music, player) = backing(desk.dir.path(), 48000, 40_000)?;
         desk.steps(20);
-        let playing = desk.out.play_cued(player, None, None, wait)?;
+        let playing = desk.out.play_cued(player, None, None, wait.into())?;
         assert_eq!(playing.ctrl.waits.load(Relaxed), wait);
         let heard = desk.steps(20_000 / block);
         let left = heard.as_chunks::<4>().0.iter().map(|f| f[0]);
@@ -941,7 +941,7 @@ fn a_count_off_ends_exact_to_the_sample() -> Result<()> {
 fn a_pause_ends_the_count_off_and_a_seek_leaves_it() -> Result<()> {
     let mut desk = Desk::new(4, 0, 256, &[])?;
     let (_, player) = backing(desk.dir.path(), 48000, 40_000)?;
-    let playing = desk.out.play_cued(player, None, None, 5000)?;
+    let playing = desk.out.play_cued(player, None, None, 5000.into())?;
     desk.steps(4);
     playing.ctrl.seek(9000);
     desk.steps(4);
@@ -960,7 +960,7 @@ fn a_pause_ends_the_count_off_and_a_seek_leaves_it() -> Result<()> {
 fn a_player_that_follows_goes_on_with_the_count_off() -> Result<()> {
     let mut desk = Desk::new(4, 0, 256, &[])?;
     let (music, player) = backing(desk.dir.path(), 48000, 40_000)?;
-    let mut old = desk.out.play_cued(player, None, None, 5000)?;
+    let mut old = desk.out.play_cued(player, None, None, 5000.into())?;
     let mut heard = desk.steps(4);
     let (_, player) = backing(desk.dir.path(), 48000, 40_000)?;
     let next = desk.out.follow(player, &mut old)?;
@@ -1017,7 +1017,7 @@ fn a_count_off_leaves_keys_and_live_buses_in_step() -> Result<()> {
         let sources = doc.key_sources(&[0].into_iter().collect());
         assert_eq!(sources.len(), 1);
         played.add_keys(&mut player, &path, &mut pool, &sources, CHUNK)?;
-        let playing = desk.out.play_cued(player, None, None, wait)?;
+        let playing = desk.out.play_cued(player, None, None, wait.into())?;
         let quiet = desk.steps(wait as usize / 64);
         // Uncompressed, as nothing is played yet.
         assert!(quiet.iter().all(|x| (x - 0.5).abs() < 1e-4));
@@ -1029,5 +1029,36 @@ fn a_count_off_leaves_keys_and_live_buses_in_step() -> Result<()> {
     assert!(plain.iter().any(|x| *x < 0.4), "the key does nothing");
     let off = plain.iter().zip(&late).map(|(a, b)| (a - b).abs());
     assert!(off.fold(0., f32::max) < 1e-4);
+    Ok(())
+}
+#[test]
+fn a_change_reaches_a_count_off_with_one_block() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[])?;
+    let (_, sound) = backing(desk.dir.path(), 48000, 40_000)?;
+    let files = ["Backing.brotools", "Backing.wav"].map(|f| desk.dir.path().join(f));
+    let mut muted = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
+    muted.mute = true;
+    let count = Count {
+        frames: 20_000,
+        player: Some(sound),
+    };
+    let playing = desk
+        .out
+        .play_cued(desk.silence(48_000)?, None, None, count)?;
+    let loud = |heard: &[f32]| heard.iter().any(|x| x.abs() > 1e-3);
+    assert!(loud(&desk.steps(20)));
+    // It runs into the look, so this block keeps what it had.
+    let out = desk.out.line.clone();
+    let mixer = playing.count.as_ref().unwrap().0.clone();
+    let held = Arc::new(std::sync::Mutex::new(None));
+    let keep = held.clone();
+    desk.stage.meddle = Some(Box::new(move || {
+        *keep.lock().unwrap() = Some(Change::new(out));
+        assert!(mixer.set(0, &muted));
+    }));
+    // As long as the change goes on, nothing of it is heard.
+    assert!(loud(&desk.steps(40).split_off(30 * 64 * 4)));
+    held.lock().unwrap().take();
+    assert!(!loud(&desk.steps(40).split_off(30 * 64 * 4)));
     Ok(())
 }
