@@ -558,3 +558,38 @@ fn controllers_keep_their_time_at_another_tempo() -> Result<()> {
     assert_eq!(at(&doc), [&wanted[..4], &twice].concat());
     Ok(())
 }
+#[test]
+fn controllers_that_meet_at_one_tick_keep_their_order() -> Result<()> {
+    let more = [
+        event(1, 0xc0, &[7]),
+        event(1, 0xb0, &[64, 127]),
+        event(2, 0xb0, &[64, 0]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+        event(961, 0xc0, &[7]),
+    ];
+    let mut doc = session(vec![track(&[], &more)])?;
+    let own = doc.copy_controllers(0, 0..200, Moves::All)?;
+    assert!(doc.paste_controllers(0, 48_040..48_240, &own)?);
+    let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+    let late = events.iter().filter(|e| e.tick >= 960 && e.status == 0xb0);
+    let pedal = late.map(|e| (e.tick, e.data[1])).collect::<Vec<_>>();
+    assert_eq!(pedal, [(961, 127), (961, 0)]);
+    Ok(())
+}
+#[test]
+fn a_controller_goes_to_the_nearest_tick() -> Result<()> {
+    let more = [
+        event(1, 0xb0, &[1, 10]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+    ];
+    let doc = session(vec![track(&[], &more)])?;
+    // One frame into the copy.
+    let own = doc.copy_controllers(0, 49..249, Moves::All)?;
+    for (at, tick) in [(48_000, 960), (48_040, 961), (48_060, 961), (48_105, 962)] {
+        let mut next = doc.clone();
+        assert!(next.paste_controllers(0, at..at + 200, &own)?);
+        let events = &next.tracks[0].midi.as_ref().unwrap().events;
+        assert!(events.contains(&event(tick, 0xb0, &[1, 10])), "{at}");
+    }
+    Ok(())
+}
