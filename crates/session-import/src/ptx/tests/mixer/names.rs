@@ -26,7 +26,10 @@ fn listed(strips: &[Strip]) -> Vec<Vec<u8>> {
     all
 }
 fn desk(strips: &[Strip]) -> Desk {
-    Desk::of(converted(listed(strips), check::matches))
+    desk_of(listed(strips))
+}
+fn desk_of(blocks: Vec<Vec<u8>>) -> Desk {
+    Desk::of(converted(blocks, check::matches))
 }
 fn times(raw: &[u8], name: &str) -> usize {
     let plain = super::super::super::container::unmask(raw);
@@ -71,4 +74,71 @@ fn tracks_cannot_share_a_name() {
     assert_eq!(lost, ["Wide: name"]);
     assert_eq!(times(&raw, "Voice"), 4 + 2);
     assert_eq!(times(&raw, "Keys"), times(&desk.raw, "Keys"));
+}
+
+#[test]
+fn a_name_that_is_not_given_up_is_not_taken() {
+    let mut desk = desk(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    // The playlist of Mono has a name of its own, so Mono cannot be renamed.
+    let mut tree = super::super::super::tree::Document::read(&desk.raw).unwrap();
+    let lists = tree.table(0x1054).unwrap();
+    let name = lists.nodes().next().unwrap().head(8).unwrap();
+    assert!(name[..8] == text("Mono"));
+    name[4..8].copy_from_slice(b"Solo");
+    desk.raw = tree.write().unwrap();
+    desk.track("Mono").name = "Voice".into();
+    desk.track("Keys").name = "Mono".into();
+    let (raw, lost) = desk.save();
+    assert!(raw == desk.raw);
+    assert_eq!(lost, ["Voice: name", "Mono: name"]);
+}
+
+#[test]
+fn tracks_can_swap_names() {
+    let hall = aux("Hall", ("Hall", 103), vec![PLAIN_FEED]);
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let mut desk = desk(&[mono, wide, hall, keys]);
+    desk.track("Hall").name = "Swap".into();
+    desk.track("Mono").name = "Hall".into();
+    desk.track("Swap").name = "Mono".into();
+    desk.kept();
+}
+
+#[test]
+fn a_second_list_of_all_tracks_stops_new_names() {
+    let mut blocks = listed(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    blocks.push(block(0x2107, 1, b"something else"));
+    let mut desk = desk_of(blocks);
+    desk.track("Mono").name = "Voice".into();
+    let (raw, lost) = desk.save();
+    assert!(raw == desk.raw);
+    assert_eq!(lost, ["Voice: name"]);
+}
+
+#[test]
+fn a_title_of_its_own_is_an_edit() {
+    use std::sync::Arc;
+    let mut desk = desk(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    let before = desk.track("Keys").midi.clone();
+    let events = |desk: &mut Desk, edit: fn(&mut Vec<brotools_engine::midi::Event>)| {
+        let midi = desk.track("Keys").midi.as_mut().unwrap();
+        edit(Arc::make_mut(&mut midi.events));
+        desk.save().1
+    };
+    let none = Vec::<String>::new();
+    assert_eq!(desk.save().1, none);
+    assert_eq!(
+        events(&mut desk, |e| e[0].data = b"Other".to_vec()),
+        ["Keys: notes"]
+    );
+    desk.track("Keys").midi.clone_from(&before);
+    assert_eq!(events(&mut desk, |e| drop(e.remove(0))), ["Keys: notes"]);
+    desk.track("Keys").midi.clone_from(&before);
+    let later = |e: &mut Vec<brotools_engine::midi::Event>| {
+        let mut title = e[0].clone();
+        title.tick = e.last().unwrap().tick;
+        let end = e.len() - 1;
+        e.insert(end, title);
+    };
+    assert_eq!(events(&mut desk, later), ["Keys: notes"]);
 }
