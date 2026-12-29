@@ -60,8 +60,8 @@ pub(super) struct Window {
     /// The new number of its bar, if it gets one.
     number: (bool, i64),
     alone: bool,
-    /// The scale and the song start that were filled in.
-    filled: Option<(Units, u64)>,
+    /// The scale, the song start and the number of its bar that were filled in.
+    filled: Option<(Units, u64, i64)>,
     seen: Option<Seen>,
     /// What the number of new bars was worked out for, and what came out.
     fitted: Option<(u64, u64, Meter, u64)>,
@@ -72,6 +72,7 @@ struct Seen {
     range: std::ops::Range<u64>,
     bars: (u64, u64),
     song: Option<Box<brotools_engine::Song>>,
+    first: i64,
 }
 impl Seen {
     fn new(doc: &Session, bars: &Bars, range: std::ops::Range<u64>) -> Self {
@@ -79,6 +80,7 @@ impl Seen {
             bars: (bars.near(range.start), bars.near(range.end)),
             range,
             song: doc.song.clone(),
+            first: doc.first_bar(),
         }
     }
 }
@@ -133,9 +135,10 @@ impl Window {
         }
         let scale = *self.scale.get_or_insert(units);
         let start = doc.song.as_ref().map_or(0, |s| s.start);
-        if self.filled != Some((scale, start)) {
+        let now = (scale, start, bars.number(1));
+        if self.filled != Some(now) {
             self.start = rulers::show(scale, start, bars);
-            self.filled = Some((scale, start));
+            self.filled = Some(now);
         }
         let new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
         let now = (self.bar, self.old, self.meter, new);
@@ -150,9 +153,9 @@ impl Window {
     fn command(&self, bars: &Bars) -> Result<Command> {
         if self.page == Page::Start {
             // What was not typed is as exact as before.
-            let same = |(scale, at): &(Units, u64)| self.start == rulers::show(*scale, *at, bars);
+            let same = |f: &(Units, u64, i64)| self.start == rulers::show(f.0, f.1, bars);
             let to = match self.filled.filter(same) {
-                Some((_, at)) => Some(at),
+                Some((_, at, _)) => Some(at),
                 None => rulers::read(self.scale.unwrap_or(self.units), &self.start, bars),
             };
             let along = match self.alone {
@@ -433,7 +436,7 @@ impl Studio {
         };
         let bars = Bars::new(doc, &self.score);
         let at = self.span.as_ref().map_or(self.cursor, |s| s.range().start);
-        let number = bars.number(bars.near(at));
+        let number = bars.number(bars.place(at).0);
         self.editing.dialog = Some(edit_dialogs::Dialog::Number(number, number));
     }
     /// The bar that a command gave a meter, once it has.
@@ -527,7 +530,17 @@ mod tests {
         });
         // The scale alone leaves the start where it is.
         let doc = w.studio.doc.clone().unwrap();
-        assert_eq!((doc.first_bar(), doc.song.unwrap().start), (5, 0));
+        assert_eq!((doc.first_bar(), &doc.song), (5, &was.song));
+        // The number that the window shows follows, so nothing moves now either.
+        press(&mut w, |t| {
+            (t.scale, t.number) = (Some(Units::Bars), (false, 1))
+        });
+        assert_eq!(w.studio.editing.times.as_ref().unwrap().start, "5|1|000");
+        press(&mut w, |t| t.number = (true, 7));
+        press(&mut w, |t| t.number = (true, 5));
+        assert_eq!(w.studio.doc, Some(doc));
+        w.studio.editing.times.as_mut().unwrap().scale = Some(Units::Minutes);
+        w.frame(vec![]);
         press(&mut w, |t| t.start = "0:01.5".into());
         let doc = w.studio.doc.clone().unwrap();
         assert_eq!(
@@ -549,6 +562,11 @@ mod tests {
     fn bars_are_renumbered_in_one_step() -> Result<()> {
         let mut w = Shown::new()?;
         let was = w.studio.doc.clone();
+        // Late in the first bar, it is still that one.
+        w.studio.cursor = u64::from(was.as_ref().unwrap().sample_rate) * 7 / 4;
+        w.studio.ask_number();
+        let asked = w.studio.editing.dialog.take();
+        assert!(matches!(asked, Some(edit_dialogs::Dialog::Number(1, 1))));
         w.studio.cursor = u64::from(was.as_ref().unwrap().sample_rate) * 2;
         w.studio.ask_number();
         w.frame(vec![]);
