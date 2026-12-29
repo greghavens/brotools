@@ -262,8 +262,10 @@ pub struct Clock {
     played: AtomicU64,
     /// Timeline frames the take is planned to cover.
     planned: AtomicU64,
-    /// Frames that play before the take and after it.
+    /// Frames that pass before the take and after it.
     pub rolls: [u64; 2],
+    /// How many of those before it are a count-off, which come first.
+    pub counted: u64,
     moved: AtomicU64,
     lost: AtomicU64,
 }
@@ -289,6 +291,7 @@ impl Clock {
             played: AtomicU64::new(0),
             planned: AtomicU64::new(u64::MAX),
             rolls: [0; 2],
+            counted: 0,
             moved: AtomicU64::new(u64::MAX),
             lost: AtomicU64::new(u64::MAX),
         }
@@ -370,9 +373,9 @@ impl Clock {
                 return false;
             };
             let first = v.input.first().is_some_and(|f| std::ptr::eq(f, input));
-            // Until the plug-in delay has passed, nothing of the timeline was
-            // played yet, so a gap there delays all of it.
-            first && output.began <= self.delay
+            // Until the count-off and the plug-in delay have passed, nothing of
+            // the timeline was played yet, so a gap there delays all of it.
+            first && output.began <= self.delay.saturating_add(self.counted)
         })
     }
     /// How capture ran against playback, once both have run long enough.
@@ -818,8 +821,15 @@ mod tests {
         };
         assert_eq!((lead(2), lead(10), lead(500)), (2400, 0, 0));
         // Within the plug-in delay, a gap holds up the whole timeline.
-        for (delay, whole) in [(960, true), (959, false)] {
-            let clock = Clock::new(48000, delay, false);
+        // So does one in the count-off.
+        for (delay, counted, whole) in [
+            (960, 0, true),
+            (959, 0, false),
+            (0, 960, true),
+            (0, 959, false),
+        ] {
+            let mut clock = Clock::new(48000, delay, false);
+            (clock.rolls[0], clock.counted) = (counted, counted);
             for n in 0..200 {
                 if n == 2 {
                     clock.missed_output();

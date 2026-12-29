@@ -53,6 +53,16 @@ impl From<audio_io::Pick> for Inputs {
     }
 }
 
+/// What passes around a take. It is captured as well, but is no part of it.
+#[derive(Clone, Default)]
+pub struct Around {
+    /// Frames of a count-off, in which nothing plays yet.
+    pub count: u64,
+    /// Frames that are played before the take and after it.
+    pub rolls: [u64; 2],
+    /// Tracks whose inputs are heard in the take only, and in the count-off.
+    pub cue: Option<Arc<[AtomicBool]>>,
+}
 /// One armed track.
 #[derive(Clone, Debug)]
 pub struct Armed {
@@ -150,6 +160,9 @@ impl Shared {
     }
     fn rolls(&self) -> [u64; 2] {
         self.clock.as_ref().map_or([0; 2], |c| c.rolls)
+    }
+    fn counted(&self) -> u64 {
+        self.clock.as_ref().map_or(0, |c| c.counted)
     }
     /// All that is planned to play, with what comes before and after.
     fn total(&self) -> u64 {
@@ -785,17 +798,18 @@ impl Multitrack {
         mut player: Player,
         start: u64,
         passes: Option<Passes>,
-        rolls: Option<([u64; 2], Arc<[AtomicBool]>)>,
+        around: Around,
     ) -> Result<(Self, Playback)> {
         let rate = player.sample_rate();
         let independent = !audio_io::one_clock(&ear.id, &out.id);
-        let (rolls, tracks) = rolls.unzip();
-        let [before, after] = rolls.unwrap_or_default();
+        let Around { count, rolls, cue } = around;
+        let [before, after] = rolls;
         let before = before.min(start);
         player.approach(start - before);
         let mut clock = Clock::new(rate, player.latency() as u64, independent);
         // Without an end there is nothing after it.
-        clock.rolls = [before, passes.map_or(0, |_| after)];
+        clock.rolls = [count + before, passes.map_or(0, |_| after)];
+        clock.counted = count;
         let clock = Arc::new(clock);
         let tied = Some(clock.clone());
         let (mut take, capture) =
@@ -810,7 +824,7 @@ impl Multitrack {
         if take.failed() || deaf(&take) {
             return Err(take.abandon("the input delivers no audio"));
         }
-        let cue = tracks.map(|tracks| {
+        let cue = cue.map(|tracks| {
             // What plays reaches the output this late.
             let start = before + player.latency() as u64;
             let end = passes.filter(|_| after > 0);
@@ -821,9 +835,10 @@ impl Multitrack {
                 open: if before == 0 { 0..end } else { start..end },
                 gone: 0,
                 fade,
+                wait: count,
             }
         });
-        match out.play_cued(player, tied, cue) {
+        match out.play_cued(player, tied, cue, count) {
             Ok(playback) => {
                 let _ = take.shared.output.set(playback.line());
                 take.playback = Some(playback.ctrl.clone());
@@ -906,6 +921,12 @@ impl Multitrack {
             let spare = clock.as_ref().map_or(0, |c| c.spare(p.total()));
             if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
                 return Err("choose passes fitting a single recording".into());
+            }
+        } else if let Some(clock) = &clock {
+            // At least a second of the take itself.
+            let least = u64::from(rate);
+            if clock.spare(least).saturating_add(least) > record::riff_limit(widest(armed)) {
+                return Err("the count-off and the pre-roll leave no room for a recording".into());
             }
         }
         let files = armed
@@ -991,7 +1012,9 @@ impl Multitrack {
         let before = self.shared.rolls()[0];
         if frames < before {
             let first = self.shared.passes.map(|p| (1, p.count));
-            return (self.start - before + frames, first);
+            // The timeline stands still during the count-off.
+            let left = before - frames.max(self.shared.counted());
+            return (self.start - left, first);
         }
         let frames = frames - before;
         if let Some(p) = self.shared.passes {
@@ -1003,6 +1026,11 @@ impl Multitrack {
         } else {
             (self.start.saturating_add(frames), None)
         }
+    }
+    /// The count-off is still heard.
+    pub fn counting(&self) -> bool {
+        let heard = self.frames().saturating_add_signed(-self.shared.lead());
+        heard.min(self.shared.span()) < self.shared.counted()
     }
     /// So far only what plays before the take was heard.
     pub fn early(&self) -> bool {
@@ -1214,7 +1242,7 @@ impl Multitrack {
                 }
                 let code = self.shared.code.get().copied().unwrap_or_default();
                 for (file, lead) in times.iter().filter(|_| timed) {
-                    let first = first_frame(take.start - self.shared.rolls()[0], *lead);
+                    let first = first_frame(take.start, self.shared.rolls()[0], *lead);
                     let Some(first) = first.and_then(|f| code.stamp(f, self.rate)) else {
                         continue;
                     };
@@ -1261,8 +1289,8 @@ fn together(files: Written) -> std::result::Result<Vec<Kept>, String> {
 }
 /// Timeline frame of a file's first sample, `lead` frames ahead of the start.
 /// One before the timeline is not told.
-fn first_frame(start: u64, lead: i64) -> Option<u64> {
-    u64::try_from(i128::from(start) - i128::from(lead)).ok()
+fn first_frame(start: u64, before: u64, lead: i64) -> Option<u64> {
+    u64::try_from(i128::from(start) - i128::from(before) - i128::from(lead)).ok()
 }
 fn add(notices: &mut String, note: &str) {
     if !notices.is_empty() {
