@@ -27,6 +27,7 @@ mod menus;
 mod mix;
 mod names;
 mod notes;
+mod nudge;
 mod palette;
 mod plugins;
 mod preflight;
@@ -194,6 +195,7 @@ struct Studio {
     score: brotools_engine::midi::Score,
     /// Grid value used by the Grid mode.
     grid: brotools_engine::midi::Grid,
+    nudge: nudge::Nudge,
     view: mix::View,
     meters: mix::Meters,
     mode: tools::Mode,
@@ -1456,6 +1458,7 @@ impl Studio {
         if !ctx.wants_keyboard_input() {
             if self.render_keys(ctx)
                 || self.focus_keys(ctx)
+                || self.nudge_keys(ctx)
                 || self.track_shortcuts(ctx)
                 || self.edit_shortcuts(ctx)
             {
