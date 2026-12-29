@@ -54,6 +54,7 @@ fn round(from: i64, to: i64, played: &[(i64, [u8; 3])]) -> Round {
     Round {
         range: (from * T) as u64..(to * T) as u64,
         played: played.collect(),
+        left_out: 0,
     }
 }
 /// Start, stop, key and velocity in ticks.
@@ -411,6 +412,7 @@ fn frames(from: u64, to: u64, played: &[(i64, [u8; 3])]) -> Round {
     Round {
         range: from..to,
         played: played.collect(),
+        left_out: 0,
     }
 }
 /// First and last frame of every note, as the pedals let it sound.
@@ -795,6 +797,40 @@ fn a_gap_can_need_many_events() {
     }
 }
 #[test]
+fn a_channel_waits_with_its_pedal() {
+    // Ticks of 1000 frames. The pedal comes back at the end of the first note.
+    // What is let go meanwhile rings on by it. All strikes keep their place.
+    let mut doc = session(48_000, 24, &[]);
+    let played = [
+        (1000, [0xb0, 64, 127]),
+        (2000, [0x90, 64, 9]),
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 64, 0]),
+        (5030, [0xb0, 64, 127]),
+        (5040, [0x80, 64, 0]),
+        (5040, [0x90, 62, 9]),
+        (5050, [0x80, 62, 0]),
+        (5060, [0x91, 70, 9]),
+        (5070, [0xb1, 7, 9]),
+        (7000, [0x81, 70, 0]),
+        (9000, [0xb0, 64, 0]),
+    ];
+    let done = doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace);
+    assert_eq!(done.unwrap().notes, 4);
+    let score = Score::compile(&doc).unwrap();
+    let all = score.notes[0].iter().map(|n| (n.key, n.start, n.stop));
+    let mut all = all.collect::<Vec<_>>();
+    all.sort();
+    let want = [
+        (60, 5000, 6000),
+        (62, 5000, 9000),
+        (64, 2000, 9000),
+        (70, 5000, 7000),
+    ];
+    assert_eq!(all, want);
+}
+#[test]
 fn a_take_can_leave_any_gap() {
     let far = 300_000_000;
     let old: &[(u64, &[u8])] = &[
@@ -850,6 +886,251 @@ fn a_key_struck_twice_ahead_of_bar_one_counts_twice() {
             .unwrap();
         assert_eq!((done.notes, done.left_out), want);
     }
+}
+
+#[test]
+fn short_notes_and_pedals_do_not_drive_a_channel_back() {
+    // Ticks of 1000 frames, and all is played in the fifth.
+    let (up, down) = ([0xb0, 64, 0], [0xb0, 64, 127]);
+    let mut played = vec![(1000, down)];
+    for n in 0..20 {
+        let at = 5000 + i64::from(n) * 10;
+        let key = 60 + n;
+        played.extend([(at, [0x90, key, 9]), (at + 1, [0x80, key, 0])]);
+        played.extend([(at + 2, up), (at + 3, down)]);
+    }
+    played.extend([(5300, [0x90, 90, 9]), (5301, [0x80, 90, 0]), (9000, up)]);
+    for how in [Overdub::Replace, LATCH, NEXT] {
+        let mut doc = session(48_000, 24, &[]);
+        doc.record_midi(0, &[frames(0, 20_000, &played)], how)
+            .unwrap();
+        let score = Score::compile(&doc).unwrap();
+        let all = score.notes[0].iter().map(|n| (n.key, n.start, n.stop));
+        let mut all = all.collect::<Vec<_>>();
+        all.sort();
+        let mut want = (60..80).map(|k| (k, 5000, 6000)).collect::<Vec<_>>();
+        want.push((90, 5000, 9000));
+        assert_eq!(all, want, "{how:?}");
+    }
+}
+#[test]
+fn a_key_struck_while_its_end_waits_begins_in_time() {
+    let mut doc = session(48_000, 24, &[]);
+    let played = [
+        (1000, [0xb0, 64, 127]),
+        (2000, [0x90, 64, 9]),
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 64, 0]),
+        (5030, [0xb0, 64, 127]),
+        (5040, [0x80, 64, 0]),
+        (5050, [0x90, 64, 8]),
+        (8000, [0x80, 64, 0]),
+        (9000, [0xb0, 64, 0]),
+    ];
+    doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+        .unwrap();
+    let score = Score::compile(&doc).unwrap();
+    let all = score.notes[0].iter().map(|n| (n.key, n.start, n.stop));
+    let mut all = all.collect::<Vec<_>>();
+    all.sort();
+    let want = [(60, 5000, 6000), (64, 2000, 5000), (64, 5000, 9000)];
+    assert_eq!(all, want);
+}
+#[test]
+fn a_middle_pedal_does_not_catch_a_key_that_was_let_go() {
+    let mut doc = session(48_000, 24, &[]);
+    let played = [
+        (1000, [0xb0, 64, 127]),
+        (2000, [0x90, 64, 9]),
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 64, 0]),
+        (5030, [0xb0, 64, 127]),
+        (5040, [0x80, 64, 0]),
+        (5050, [0xb0, 66, 127]),
+        (5060, [0x90, 62, 9]),
+        (9000, [0x80, 62, 0]),
+    ];
+    doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+        .unwrap();
+    let places = order(&doc, &[&[0x80, 64, 0], &[0xb0, 66, 127]]);
+    assert!(places.is_sorted(), "{places:?}");
+    // Nor one that is only made longer, without any other pedal.
+    let mut doc = session(48_000, 24, &[]);
+    let played = [
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 66, 127]),
+    ];
+    doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+        .unwrap();
+    let places = order(&doc, &[&[0x80, 60, 0], &[0xb0, 66, 127]]);
+    assert!(places.is_sorted(), "{places:?}");
+}
+#[test]
+fn a_pedal_that_went_up_again_holds_nothing_back() {
+    for foot in [66, 69] {
+        let mut played = vec![];
+        for n in 0..10 {
+            let at = 5000 + i64::from(n) * 50;
+            played.extend([
+                (at, [0x90, 60 + n, 9]),
+                (at + 10, [0x80, 60 + n, 0]),
+                (at + 20, [0xb0, 64, 127]),
+                (at + 30, [0xb0, 64, 0]),
+                (at + 35, [0xb0, foot, 127]),
+                (at + 40, [0x90, 80 + n, 9]),
+                (at + 45, [0xb0, foot, 0]),
+            ]);
+        }
+        let mut doc = session(48_000, 24, &[]);
+        doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+            .unwrap();
+        for n in 0..10 {
+            for key in [60 + n, 80 + n] {
+                assert!(notes(&doc).iter().any(|x| (x.0, x.2) == (5, key)));
+            }
+        }
+        let downs = rest(&doc).into_iter().filter(|e| e.1[2] == 127);
+        assert_eq!(downs.count(), 0);
+    }
+    // A key that is let go behind it ends in time as well.
+    let played = [
+        (2000, [0x90, 64, 9]),
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 64, 127]),
+        (5030, [0xb0, 64, 0]),
+        (5040, [0x80, 64, 0]),
+    ];
+    let mut doc = session(48_000, 24, &[]);
+    doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+        .unwrap();
+    assert_eq!(notes(&doc), [(2, 5, 64, 9), (5, 6, 60, 9)]);
+}
+#[test]
+fn no_strike_is_moved_by_pedals() {
+    let seeds: u64 = std::env::var("TAKE_SEEDS").map_or(2_000, |n| n.parse().unwrap());
+    for seed in 1..=seeds {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let ppq = [24, 480, 32_767][dice.below(3) as usize];
+        let (mut at, mut played) = (3000, vec![]);
+        let spread = [3, 300, 3000][dice.below(3) as usize];
+        for n in 0..40 {
+            // Every key is struck once, so none has to make room.
+            played.push((at, [0x90, 40 + n, 9]));
+            for _ in 0..dice.below(5) {
+                at += dice.below(spread) as i64;
+                let key = 40 + dice.below(u64::from(n) + 1) as u8;
+                played.push(match dice.below(5) {
+                    0 | 1 => (at, [0x80, key, 0]),
+                    2 => (at, [0xb0, 7, 9]),
+                    _ => {
+                        let foot = [64, 66, 69][dice.below(3) as usize];
+                        (at, [0xb0, foot, dice.below(3) as u8 * 63])
+                    }
+                });
+            }
+        }
+        let mut doc = session(48_000, ppq, &[]);
+        let end = at as u64 + 9000;
+        doc.record_midi(0, &[frames(0, end, &played)], Overdub::Replace)
+            .unwrap();
+        let score = Score::compile(&doc).unwrap();
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        for (at, [_, key, _]) in played.iter().filter(|p| p.1[0] == 0x90) {
+            let tick = score.tick_at_frame(*at as u64).unwrap();
+            let on = events
+                .iter()
+                .find(|e| e.status == 0x90 && e.data[0] == *key);
+            assert_eq!(on.unwrap().tick, tick, "seed {seed}");
+        }
+        assert!(
+            score.notes[0].iter().all(|n| n.start < n.stop),
+            "seed {seed}"
+        );
+    }
+}
+#[test]
+fn a_release_does_not_wait_for_a_pedal_that_never_came() {
+    for foot in [64, 66, 69] {
+        let mut played = vec![
+            (2000, [0x90, 64, 9]),
+            (5000, [0x90, 60, 9]),
+            (5010, [0x80, 60, 0]),
+            (5020, [0xb0, foot, 127]),
+            (5030, [0x80, 64, 0]),
+            (5040, [0xb0, foot, 0]),
+        ];
+        let take = |played: &[_]| {
+            let mut doc = session(48_000, 24, &[]);
+            doc.record_midi(0, &[frames(0, 20_000, played)], Overdub::Replace)
+                .unwrap();
+            notes(&doc)
+        };
+        assert_eq!(take(&played), [(2, 5, 64, 9), (5, 6, 60, 9)]);
+        // Another pedal that stays down still holds it back.
+        let other = if foot == 64 { 66 } else { 64 };
+        played.insert(4, (5025, [0xb0, other, 127]));
+        assert_eq!(take(&played), [(2, 6, 64, 9), (5, 6, 60, 9)]);
+        // One that is struck again meanwhile ends there at the latest.
+        played.remove(4);
+        played.insert(5, (5035, [0x90, 64, 9]));
+        played.push((9000, [0x80, 64, 0]));
+        let all = take(&played);
+        assert!(all.contains(&(2, 5, 64, 9)), "{all:?}");
+        // Also if the other pedal stays down.
+        played.insert(4, (5025, [0xb0, other, 127]));
+        let all = take(&played);
+        assert!(all.contains(&(2, 5, 64, 9)), "{all:?}");
+        // A pedal that did come is waited for, also once it is up again.
+        let stays = [
+            &played[..4],
+            &[(5030, [0x80, 64, 0]), (9000, [0xb0, foot, 0])],
+        ];
+        assert_eq!(take(&stays.concat()), [(2, 6, 64, 9), (5, 6, 60, 9)]);
+    }
+}
+#[test]
+fn pedals_that_leave_nothing_behind_change_no_note() {
+    let seeds: u64 = std::env::var("TAKE_SEEDS").map_or(3_000, |n| n.parse().unwrap());
+    let mut met = 0;
+    for seed in 1..=seeds {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let (mut at, mut played) = (3000, vec![]);
+        let spread = [20, 200, 900][dice.below(3) as usize];
+        for _ in 0..24 {
+            at += dice.below(spread) as i64;
+            let key = 60 + dice.below(5) as u8;
+            let foot = [64, 66, 69][dice.below(3) as usize];
+            match dice.below(4) {
+                0 => played.push((at, [0x90, key, 9])),
+                1 => played.push((at, [0x80, key, 0])),
+                _ => {
+                    played.push((at, [0xb0, foot, 127]));
+                    at += dice.below(spread / 4) as i64;
+                    played.push((at, [0x80, key, 0]));
+                    played.push((at, [0xb0, foot, 0]));
+                }
+            }
+        }
+        let take = |played: &[_]| {
+            let mut doc = session(48_000, 24, &[]);
+            let end = at as u64 + 9000;
+            doc.record_midi(0, &[frames(0, end, played)], Overdub::Replace)
+                .unwrap();
+            doc
+        };
+        let doc = take(&played);
+        if rest(&doc).iter().any(|e| e.1[2] == 127) {
+            continue;
+        }
+        met += 1;
+        played.retain(|p| p.1[0] != 0xb0);
+        assert_eq!(notes(&doc), notes(&take(&played)), "seed {seed}");
+    }
+    assert!(met > seeds / 100, "{met} of {seeds}");
 }
 
 struct Dice(u64);
@@ -946,6 +1227,7 @@ fn any_take_fits_any_track() {
             take.push(Round {
                 range: start..end,
                 played,
+                left_out: 0,
             });
         }
         let before = doc.clone();
