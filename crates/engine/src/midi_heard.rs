@@ -11,6 +11,7 @@ use std::{
 
 /// Messages one take can hold. No hand plays more in a day.
 const MOST: usize = 4_000_000;
+const TOO_MANY: &str = "Too many keys are held in too many passes";
 
 /// A message of one channel, when it was played on the clock of this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,17 +167,14 @@ impl<T: Copy> Hands<T> {
                 *port = last.port.clone();
             }
         }
-        let mut all = self.all();
-        all.retain(|d| {
-            let key = (0x90 | d.bytes[0] & 15, d.bytes[1]);
-            let last = || self.down[&key].last().map(|l| l.count);
-            match d.bytes[0] >> 4 {
-                9 => self.sounds.contains_key(&key) && last() == Some(d.count),
-                0xa => self.sounds.contains_key(&key),
-                _ => false,
-            }
+        let all = self.sounds.keys().flat_map(|key| {
+            let pressure = (0xa0 | key.0 & 15, key.1);
+            let last = self.down.get(key).and_then(|all| all.last());
+            let last = last.map(|d| (*key, d));
+            let all = self.down.get(&pressure).into_iter().flatten();
+            last.into_iter().chain(all.map(move |d| (pressure, d)))
         });
-        all
+        self.sorted(all)
     }
     fn release(&mut self, key: Kind, port: &Arc<str>, off: [u8; 3], say: &mut impl FnMut([u8; 3])) {
         let channel = key.0 & 15;
@@ -268,8 +266,15 @@ impl<T: Copy> Hands<T> {
     fn len(&self) -> usize {
         self.down.values().map(Vec::len).sum()
     }
-    /// In the order it was played, but pressure behind all strikes of its key.
     fn all(&self) -> Vec<&Down<T>> {
+        let all = self.down.iter();
+        self.sorted(all.flat_map(|(kind, all)| all.iter().map(|d| (*kind, d))))
+    }
+    /// In the order it was played, but pressure behind all strikes of its key.
+    fn sorted<'a>(&self, all: impl Iterator<Item = (Kind, &'a Down<T>)>) -> Vec<&'a Down<T>>
+    where
+        T: 'a,
+    {
         let count = |(status, number): Kind, d: &Down<T>| {
             let key = (0x90 | status & 15, number);
             let strike = match status >> 4 {
@@ -278,8 +283,7 @@ impl<T: Copy> Hands<T> {
             };
             strike.map_or(d.count, |s| s.count.max(d.count))
         };
-        let all = self.down.iter();
-        let all = all.flat_map(|(kind, all)| all.iter().map(|d| (count(*kind, d), d)));
+        let all = all.map(|(kind, d)| (count(kind, d), d));
         let mut all = all.collect::<Vec<_>>();
         all.sort_by_key(|(count, d)| (*count, d.bytes[0] >> 4 == 0xa, d.count));
         all.into_iter().map(|x| x.1).collect()
@@ -388,7 +392,7 @@ fn cut(
         if !follows {
             held += hands.len();
             if held > most {
-                return Err("Too many keys are held in too many passes".into());
+                return Err(TOO_MANY.into());
             }
             for d in hands.all().into_iter().filter(|d| !expression(d)) {
                 played.push(Struck {
@@ -407,8 +411,15 @@ fn cut(
             }
             left_out = over(&played, pass.range.start);
             // Bar 1 finds what is held there, whoever struck it before.
+            let before = played.len();
             played.retain(|s| !matches!(s.bytes[0] >> 4, 8..=0xa));
-            for d in hands.anew() {
+            let anew = hands.anew();
+            // Pressure of all keyboards can come again in every pass.
+            held += anew.len().saturating_sub(before - played.len());
+            if held > most {
+                return Err(TOO_MANY.into());
+            }
+            for d in anew {
                 played.push(Struck {
                     frame: pass.place(d.at)?,
                     bytes: d.bytes,
@@ -469,6 +480,39 @@ mod tests {
         let cut = |most| cut(&take, &Listen::default(), &all, 0, |_| Some(0), most);
         assert_eq!(cut(100).unwrap().len(), 10);
         assert!(cut(99).is_err());
+    }
+    #[test]
+    fn pressure_that_comes_again_in_every_pass_is_limited() {
+        let zero = Instant::now();
+        let played = |port: usize, at: u64, bytes| Played {
+            port: port.to_string().into(),
+            at: zero + std::time::Duration::from_secs(at),
+            bytes,
+        };
+        let mut take = vec![];
+        for port in 0..10 {
+            take.push(played(port, 0, [0x90, 60, 1]));
+            take.push(played(port, 0, [0xa0, 60, 9]));
+        }
+        // Each pass is ten long, and bar 1 is in its middle.
+        let struck = (0..10).map(|n| played(0, 11 + n * 10, [0x90, 60, 2]));
+        let all = (0..10).map(|n| Pass {
+            from: 10 + n * 10,
+            range: 0..10,
+        });
+        let all = all.collect::<Vec<_>>();
+        let cut = |take: &[Played], most| {
+            let clock = |at: Instant| Some((at - zero).as_secs() as i64);
+            cut(take, &Listen::default(), &all, 5, clock, most)
+        };
+        // Keys that are only held cost nothing in the passes that follow.
+        assert!(cut(&take, 20).is_ok());
+        take.extend(struck);
+        let rounds = cut(&take, 200).unwrap();
+        let all = rounds.iter().map(|r| r.played.len()).sum::<usize>();
+        // The strike of each pass is replaced by the one at bar 1.
+        assert!((10..=20 + 10 * 10).contains(&all), "{all}");
+        assert!(cut(&take, 60).is_err());
     }
     #[test]
     fn the_last_frame_of_the_clock_counts() {
