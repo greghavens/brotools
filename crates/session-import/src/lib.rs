@@ -12,7 +12,10 @@ mod bridge;
 mod locations;
 mod ptx;
 mod smf;
-pub use ptx::{PluginRef, inspect as inspect_ptx};
+pub use ptx::{
+    PluginRef, inspect as inspect_ptx,
+    original::{Copies, Moved, Original, Rewritten},
+};
 pub use smf::{export_midi, read_midi};
 pub fn is_midi(path: &std::path::Path) -> bool {
     path.extension()
@@ -76,27 +79,8 @@ pub struct Opened {
     pub note: String,
     /// Edits in this session that did not come across, one per line.
     pub left_out: Vec<String>,
-}
-/// A Pro Tools document with the edits of a session that was opened from it.
-pub struct Rewritten {
-    pub bytes: Vec<u8>,
-    /// Edits the document could not take, one per line.
-    pub missing: Vec<String>,
-}
-/// Put edits back into the Pro Tools session they were made in. Nothing is
-/// written here. `original` is the document as it was opened, `project` the
-/// location its media paths are relative to.
-pub fn rewrite(
-    original: &[u8],
-    folder: &Path,
-    project: &Path,
-    choices: &Choices,
-    session: &Session,
-) -> Result<Rewritten> {
-    let picked = choices.audio.as_deref();
-    let audio = picked.unwrap_or(folder);
-    let (bytes, missing) = ptx::save(original, audio, picked.is_some(), project, session)?;
-    Ok(Rewritten { bytes, missing })
+    /// The Pro Tools file this session is saved to.
+    pub original: Option<Original>,
 }
 /// Open another application's session, converting whatever it needs.
 ///
@@ -114,11 +98,13 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
     let picked = choices.audio.as_deref();
     if ptx::is_document(path) {
         let project = path.with_extension("brotools");
+        let raw = ptx::read(path)?;
         let (mut session, left_out) =
-            ptx::open(path, picked.unwrap_or(parent), picked.is_some(), &project)?;
+            ptx::open(&raw, picked.unwrap_or(parent), picked.is_some(), &project)?;
         session.join_sides();
         return Ok(Opened {
             session,
+            original: Some(Original::new(path, raw, picked, &project)),
             project,
             saved: false,
             note: "plug-in automation is not loaded yet".into(),
@@ -162,6 +148,7 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
         saved: true,
         note,
         left_out: vec![],
+        original: None,
     })
 }
 use brotools_engine::{Result, Session, Track};
@@ -551,6 +538,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
+            input: None,
             origin: None,
             pan_points: Default::default(),
             inserts: vec![],

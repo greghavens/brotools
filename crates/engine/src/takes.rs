@@ -1,7 +1,10 @@
 //! Editable take lanes. All changes operate on native clip references.
-use super::{Clip, Kind, Result, Session, Track};
+use super::{Clip, Kind, Result, Session, Track, groups::Numbers};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +43,106 @@ pub(super) fn validate(tracks: &[Track]) -> Result<()> {
     Ok(())
 }
 
+/// Muted lanes, whose inserts are not built until the lane is chosen. A key
+/// input may still listen to one.
+pub(super) fn asleep(tracks: &[Track]) -> Vec<bool> {
+    let keys = tracks.iter().flat_map(|t| &t.inserts);
+    let keys = keys.filter_map(|i| i.key.as_ref()).collect::<HashSet<_>>();
+    let asleep =
+        |t: &Track| t.take.is_some() && t.mute && !t.inserts.is_empty() && !keys.contains(&t.name);
+    tracks.iter().map(asleep).collect()
+}
+
+/// What new lanes must not repeat, kept up as they are added.
+struct Branches {
+    names: HashSet<String>,
+    /// Highest lane of each group.
+    lanes: BTreeMap<u32, u32>,
+    numbers: Numbers,
+    /// For copies of frozen audio.
+    stamp: u64,
+}
+impl Branches {
+    fn new(doc: &Session) -> Result<Self> {
+        let mut lanes = BTreeMap::new();
+        for take in doc.tracks.iter().filter_map(|t| t.take) {
+            let last = lanes.entry(take.group).or_insert(take.lane);
+            *last = take.lane.max(*last);
+        }
+        Ok(Self {
+            names: doc.tracks.iter().map(|t| t.name.clone()).collect(),
+            lanes,
+            numbers: Numbers::new(doc),
+            stamp: doc.free_stamp()?,
+        })
+    }
+    fn add(
+        &mut self,
+        doc: &mut Session,
+        index: usize,
+        clips: Option<&[(usize, Vec<Clip>)]>,
+    ) -> Result<()> {
+        let source = doc.tracks.get(index).ok_or("unknown source track")?;
+        if source.kind() != Kind::Audio {
+            return Err("choose an audio track".into());
+        }
+        let last = self.lanes.last_key_value().map_or(0, |(g, _)| *g);
+        let origin = match source.take {
+            Some(take) => take,
+            None => Take {
+                group: last.checked_add(1).ok_or("take group limit")?,
+                lane: 0,
+                side: 0,
+            },
+        };
+        let lane = self.lanes.entry(origin.group).or_insert(0);
+        *lane = lane.checked_add(1).ok_or("take number limit")?;
+        let lane = *lane;
+        doc.tracks[index].take = Some(origin);
+        let mut copies = Vec::<Track>::new();
+        for (i, track) in doc.tracks.iter().enumerate() {
+            if let Some(take) = track.take
+                && (take.group, take.lane) == (origin.group, origin.lane)
+            {
+                let own = match clips {
+                    Some(all) => {
+                        let own = all.iter().find(|(t, _)| *t == i);
+                        &own.ok_or("a side of the take is missing")?.1
+                    }
+                    None => &track.clips,
+                };
+                // Key inputs find their source by name, so no two may match.
+                let name = format!("{} · Take {lane}", track.name);
+                let more = (2..).map(|n| format!("{name} ({n})"));
+                let mut names = std::iter::once(name.clone()).chain(more);
+                let name = names.find(|n| !self.names.contains(n));
+                let name = name.ok_or("track name limit")?;
+                self.names.insert(name.clone());
+                let mut props = track.props.clone();
+                props.mark = Default::default();
+                let mut copy = Track {
+                    name,
+                    props,
+                    clips: own.clone(),
+                    mute: true,
+                    take: Some(Take { lane, ..take }),
+                    ..track.clone()
+                };
+                match clips {
+                    // Another recording is not what was frozen.
+                    Some(_) => copy.frozen = None,
+                    None => copy.restamp(&mut self.stamp)?,
+                }
+                copies.push(copy);
+            }
+        }
+        self.numbers
+            .renew(copies.iter_mut().flat_map(|t| &mut t.clips))?;
+        doc.tracks.extend(copies);
+        Ok(())
+    }
+}
+
 impl Session {
     /// Select a complete lane, retaining clip mute and original track controls.
     pub fn select_take(&mut self, index: usize) -> Result<()> {
@@ -61,63 +164,31 @@ impl Session {
 
     /// Branch current clips without making another recording or copying samples.
     pub fn duplicate_take(&mut self, index: usize) -> Result<()> {
-        self.staged(|doc| doc.branch_take(index))
+        self.staged(|doc| {
+            validate(&doc.tracks)?;
+            Branches::new(doc)?.add(doc, index, None)?;
+            doc.arrange();
+            Ok(())
+        })
     }
-    fn branch_take(&mut self, index: usize) -> Result<()> {
-        validate(&self.tracks)?;
-        let source = self.tracks.get(index).ok_or("unknown source track")?;
-        if source.kind() != Kind::Audio {
-            return Err("choose an audio track".into());
-        }
-        let group = match source.take {
-            Some(t) => t.group,
-            None => self
-                .tracks
-                .iter()
-                .filter_map(|t| t.take.map(|v| v.group))
-                .max()
-                .unwrap_or_default()
-                .checked_add(1)
-                .ok_or("take group limit")?,
-        };
-        let lane = self
-            .tracks
-            .iter()
-            .filter_map(|t| t.take.filter(|v| v.group == group).map(|v| v.lane))
-            .max()
-            .unwrap_or_default()
-            .checked_add(1)
-            .ok_or("take number limit")?;
-        let origin = source.take.unwrap_or(Take {
-            group,
-            lane: 0,
-            side: 0,
-        });
-        let mut stamp = self.free_stamp()?;
-        self.tracks[index].take = Some(origin);
-        let mut copies = Vec::<Track>::new();
-        for track in &self.tracks {
-            if let Some(take) = track.take
-                && (take.group, take.lane) == (group, origin.lane)
-            {
-                let mut copy = track.clone();
-                // Key inputs find their source by name, so no two may match.
-                let name = format!("{} · Take {lane}", track.name);
-                let taken = |n: &str| self.tracks.iter().chain(&copies).any(|t| t.name == n);
-                let more = (2..).map(|n| format!("{name} ({n})"));
-                let mut names = std::iter::once(name.clone()).chain(more);
-                copy.name = names.find(|n| !taken(n)).ok_or("track name limit")?;
-                copy.mute = true;
-                copy.props.mark = Default::default();
-                copy.restamp(&mut stamp)?;
-                copy.take = Some(Take { lane, ..take });
-                copies.push(copy);
+    /// The same with other clips, many at once. Each pass names every track it
+    /// has clips for, so a split pair is there with both sides.
+    pub fn add_takes(&mut self, passes: &[Vec<(usize, Vec<Clip>)>]) -> Result<()> {
+        self.staged(|doc| {
+            validate(&doc.tracks)?;
+            let mut branches = Branches::new(doc)?;
+            for pass in passes {
+                for (track, _) in pass {
+                    // One call adds both sides of a pair.
+                    if doc.linked([*track]).first() == Some(track) {
+                        branches.add(doc, *track, Some(pass))?;
+                    }
+                }
             }
-        }
-        self.renew_groups(copies.iter_mut().flat_map(|t| &mut t.clips))?;
-        self.tracks.extend(copies);
-        self.arrange();
-        Ok(())
+            // The passes name tracks by their old places until here.
+            doc.arrange();
+            Ok(())
+        })
     }
 
     /// Replace a half-open timeline selection on the main lane. Stage both

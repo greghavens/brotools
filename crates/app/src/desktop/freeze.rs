@@ -377,7 +377,11 @@ impl Studio {
         + Send
         + 'static,
     ) -> Result<()> {
-        if self.freezer.job.is_some() || self.recording.is_some() || self.collection.is_some() {
+        if self.freezer.job.is_some()
+            || self.recording.is_some()
+            || self.tape.live.is_some()
+            || self.collection.is_some()
+        {
             return Err("wait for the running render or recording".into());
         }
         if self.path.as_os_str().is_empty() {

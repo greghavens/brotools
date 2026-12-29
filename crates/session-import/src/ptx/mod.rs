@@ -3,7 +3,11 @@ mod clips;
 mod container;
 mod desk;
 mod document;
+mod lanes;
+mod markers;
 mod mixer;
+mod names;
+pub(crate) mod original;
 mod save;
 mod settings;
 #[cfg(test)]
@@ -236,7 +240,7 @@ pub(super) fn is_document(path: &Path) -> bool {
     })
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -367,10 +371,7 @@ impl Sources<'_> {
             .local
             .get(&name.to_lowercase())
             .map_or(&[][..], Vec::as_slice);
-        let exact = all
-            .iter()
-            .filter(|p| p.file_name().is_some_and(|n| n == name.as_str()))
-            .collect::<Vec<_>>();
+        let exact = exactly(all, name);
         // Copies between volumes can change letter case. Accept a single variant
         // only from a folder the user picked for this session.
         match (exact.as_slice(), all) {
@@ -461,6 +462,11 @@ fn needs_audio(why: String) -> Box<dyn std::error::Error> {
     super::Trouble::Audio(why).into()
 }
 
+/// The files that are spelled like this, capitals included.
+fn exactly<'a>(all: &'a [PathBuf], name: &str) -> Vec<&'a PathBuf> {
+    let same = |p: &&PathBuf| p.file_name().is_some_and(|n| n == name);
+    all.iter().filter(same).collect()
+}
 fn local_audio(folder: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
     let mut found = BTreeMap::<String, Vec<PathBuf>>::new();
     let nested = folder.join("Audio Files");
@@ -755,6 +761,7 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        input: None,
         origin: None,
         pan_points: Default::default(),
         inserts: vec![],
@@ -946,12 +953,12 @@ use save::{Homes, Origin};
 
 /// Read a session against its original recordings without writing anything.
 pub(super) fn open(
-    input: &Path,
+    raw: &[u8],
     folder: &Path,
     chosen: bool,
     project: &Path,
 ) -> Result<(Session, Vec<String>)> {
-    let doc = Document::decode(&read(input)?)?;
+    let doc = Document::decode(raw)?;
     let Assembled {
         mut session,
         warnings,
@@ -964,6 +971,12 @@ pub(super) fn open(
     Ok((session, warnings.iter().map(describe).collect()))
 }
 
+/// What an earlier save put into the file.
+pub(super) enum Before<'a> {
+    Nothing,
+    Known(&'a Session),
+    File(&'a [u8]),
+}
 /// The document `raw` with the edits in `now`, and any it could not take.
 pub(super) fn save(
     raw: &[u8],
@@ -971,21 +984,78 @@ pub(super) fn save(
     chosen: bool,
     project: &Path,
     now: &Session,
-) -> Result<(Vec<u8>, Vec<String>)> {
+    last: Before,
+) -> Result<original::Rewritten> {
     let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
         let doc = Document::decode(raw)?;
-        let mut out = assemble(&doc, folder, chosen, Place::Keep(project))?;
-        out.session.bind_media(project)?;
+        let out = assemble(&doc, folder, chosen, Place::Keep(project))?;
         Ok((doc, out))
     };
-    let (doc, before) = read(raw)?;
+    let (doc, mut before) = read(raw)?;
+    before.session.bind_media(project)?;
     // The document keeps the sides of a stereo track apart.
-    let now = &now.part_sides(&before.session);
+    let whole = now.whole_tracks(&before.session);
+    let mut now = now.part_sides(&before.session);
+    save::follow(&mut now, &before.session);
+    let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
-    let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
-    let (_, after) = read(&bytes)?;
-    Ok((bytes, save::unwritten(now, &after.session)))
+    let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
+        let (bytes, refused) = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
+        let mut reopened = read(&bytes)?.1.session;
+        recognize(&mut reopened, &before.session, project)?;
+        save::settle(&mut reopened, now, &before.session, &refused);
+        Ok((bytes, reopened, refused))
+    };
+    let (mut bytes, mut parted, refused) = write(now)?;
+    let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+    let mut undone = vec![];
+    let held;
+    let last = match last {
+        _ if lost.is_empty() => None,
+        Before::Nothing => None,
+        Before::Known(last) => Some(last),
+        Before::File(bytes) => {
+            let mut last = read(bytes)?.1.session;
+            recognize(&mut last, &before.session, project)?;
+            held = last;
+            Some(&held)
+        }
+    };
+    if let Some(last) = last {
+        let again;
+        (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
+        lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+        undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
+    }
+    let mut reopened = parted.clone();
+    reopened.join_sides();
+    Ok(original::Rewritten {
+        bytes,
+        missing: save::lines(&save::unite(lost, &whole), &undone),
+        reopened,
+        parted,
+    })
+}
+/// Gives recordings the identities that were just found for the same files.
+fn recognize(session: &mut Session, known: &Session, project: &Path) -> Result<()> {
+    let clips = known.tracks.iter().flat_map(|t| &t.clips);
+    let files = clips.flat_map(|c| c.files());
+    let files = files.collect::<HashMap<_, _>>();
+    let mut all = true;
+    let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    for (media, sha256) in clips.flat_map(|c| c.files_mut()) {
+        *sha256 = files
+            .get(media.as_path())
+            .copied()
+            .flatten()
+            .map(Into::into);
+        all &= sha256.is_some();
+    }
+    if !all {
+        session.bind_media(project)?;
+    }
+    Ok(())
 }
 
 pub(super) fn import(input: &Path, folder: &Path, root: &Path) -> Result<Session> {

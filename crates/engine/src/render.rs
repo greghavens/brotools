@@ -325,6 +325,14 @@ impl Session {
         {
             doc.tracks[job.track].frozen = None;
         }
+        // The rendered lane is awake, the others sleep as they do in playback.
+        doc.tracks[job.track].take = None;
+        let asleep = takes::asleep(&doc.tracks);
+        for (t, _) in doc.tracks.iter_mut().zip(asleep).filter(|(_, a)| *a) {
+            t.inserts.clear();
+            t.clips.clear();
+            t.frozen = None;
+        }
         let end = self.end()?;
         let mut doc = doc.played()?.into_owned();
         doc.minimum_frames = Some(end);

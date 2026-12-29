@@ -1147,3 +1147,237 @@ fn bypassed_listeners_add_no_tail() -> Result<()> {
     assert_eq!(bypassed, read(&file)?.len());
     Ok(())
 }
+
+#[test]
+fn a_live_input_sounds_like_its_recording_played_back() -> Result<()> {
+    use brotools_engine::{MediaPool, Pan, Track};
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("Live.brotools");
+    let wav = dir.path().join("Voice.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let audio = (0..24000)
+        .map(|n| {
+            [
+                (n as f32 * 0.05).sin() * 0.5,
+                (n as f32 * 0.031).sin() * 0.3,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut writer = hound::WavWriter::create(&wav, spec)?;
+    for x in audio.iter().flatten() {
+        writer.write_sample(*x)?;
+    }
+    writer.finalize()?;
+    let mut doc = Session::stems(&project, &[wav])?;
+    let send = |bus: &str, pre_fader| brotools_engine::Send {
+        bus: bus.into(),
+        gain: 0.7,
+        pre_fader,
+        ..Default::default()
+    };
+    let voice = &mut doc.tracks[0];
+    (voice.gain, voice.balance) = (0.6, 0.);
+    voice.pan = Some(Pan {
+        left: -0.5,
+        right: Some(1.),
+        center: 0.,
+    });
+    voice.inserts = vec![Insert::new("comp"), Insert::new("limiter")];
+    voice.routing.sends = vec![send("Verb", true), send("Echo", false)];
+    voice.routing.output = Some("Group".into());
+    for (name, insert) in [
+        ("Verb", "hall"),
+        ("Echo", "moddelay"),
+        ("Group", "eq7"),
+        ("Other", "hall"),
+    ] {
+        let mut bus = Track::auxiliary(name.into());
+        bus.inserts = vec![Insert::new(insert)];
+        doc.tracks.push(bus);
+    }
+    let mut played = vec![[0.; 2]; audio.len()];
+    let mut player = doc.metered(&project, &mut MediaPool::default())?;
+    player.enable_monitoring();
+    player.play();
+    player.render(&mut played);
+    let heard = [0].into_iter().collect();
+    let (bare, reached) = doc.stripped(&heard);
+    assert!(reached.into_iter().eq(0..4));
+    assert!(bare.tracks[4].inserts.is_empty() && !bare.tracks[1].inserts.is_empty());
+    assert!(bare.tracks[0].clips.is_empty());
+    let mut strips = bare.live_strips(&project, &mut MediaPool::default(), &heard, 1024)?;
+    let mut live = vec![[0.; 2]; audio.len()];
+    let mut at = 0;
+    // Any size of block.
+    for size in [64, 1024, 7, 500].into_iter().cycle() {
+        let count = size.min(audio.len() - at);
+        if count == 0 {
+            break;
+        }
+        let mut buses = [[0.; 2]; 1024];
+        let own = &mut live[at..at + count];
+        let input = |track, from, out: &mut [Frame]| {
+            assert_eq!(track, 0);
+            out.copy_from_slice(&audio[at + from..][..out.len()]);
+        };
+        strips.render(own, &mut buses[..count], |_| true, input);
+        for (x, bus) in own.iter_mut().zip(buses) {
+            *x = [x[0] + bus[0], x[1] + bus[1]];
+        }
+        at += count;
+    }
+    let late = live
+        .iter()
+        .zip(&played)
+        .flat_map(|(a, b)| [(a[0], b[0]), (a[1], b[1])]);
+    let off = late.map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+    assert!(
+        played.iter().any(|x| x[0].abs() > 0.05) && off < 1e-3,
+        "{off}"
+    );
+    let level = strips.mixer().take_peaks(0);
+    assert!(level[0][0] > 0. && level[1][0] > 0. && strips.controls()[0].len() == 2);
+    Ok(())
+}
+
+/// Renders `doc` with track 0 played live, and returns the mix. The buses of
+/// the live strips are left out, as the player has them.
+fn live_mix(
+    project: &Path,
+    doc: &Session,
+    voice: &[Frame],
+    open: impl Fn(usize) -> bool + Copy,
+) -> Result<Vec<Frame>> {
+    use brotools_engine::MediaPool;
+    let heard = [0].into_iter().collect();
+    let mut pool = MediaPool::default();
+    let bare = doc.stripped(&heard).0;
+    let mut strips = bare.live_strips(project, &mut pool, &heard, 1024)?;
+    strips.start(open);
+    let mut rest = doc.clone();
+    rest.tracks[0].clips.clear();
+    rest.tracks[0].inserts.clear();
+    rest.tracks[0].routing.sends.clear();
+    rest.minimum_frames = Some(voice.len() as u64);
+    let mut player = rest.metered(project, &mut pool)?;
+    player.enable_monitoring();
+    player.play();
+    let mut mix = vec![[0.; 2]; voice.len()];
+    for (n, out) in mix.chunks_mut(500).enumerate() {
+        let (mut own, mut buses) = ([[0.; 2]; 500], [[0.; 2]; 500]);
+        let count = out.len();
+        let input = |_, from, x: &mut [Frame]| {
+            x.copy_from_slice(&voice[n * 500 + from..][..x.len()]);
+        };
+        strips.render(&mut own[..count], &mut buses[..count], open, input);
+        player.render_with(out, &[&strips.feed]);
+        for (x, own) in out.iter_mut().zip(own) {
+            *x = [x[0] + own[0], x[1] + own[1]];
+        }
+    }
+    Ok(mix)
+}
+fn furthest(a: &[Frame], b: &[Frame]) -> f32 {
+    let pairs = a.iter().flatten().zip(b.iter().flatten());
+    pairs.map(|(a, b)| (a - b).abs()).fold(0., f32::max)
+}
+#[test]
+fn a_bus_takes_live_and_recorded_audio_together() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let loud = sine(200., 0.6).collect::<Vec<_>>();
+    let voice = loud.iter().map(|x| [*x; 2]).collect::<Vec<_>>();
+    let files = vec![("Voice", loud), ("Band", sine(90., 0.5).collect())];
+    let (project, mut doc) = session(dir.path(), files)?;
+    for track in &mut doc.tracks {
+        track.routing.output = Some("Group".into());
+    }
+    let mut bus = brotools_engine::Track::auxiliary("Group".into());
+    bus.inserts = vec![Insert::new("comp")];
+    doc.tracks.push(bus);
+    let play = |doc: &Session| -> Result<Vec<Frame>> {
+        let mut player = doc.metered(&project, &mut Default::default())?;
+        player.enable_monitoring();
+        player.play();
+        let mut out = vec![[0.; 2]; voice.len()];
+        player.render(&mut out);
+        Ok(out)
+    };
+    // The input comes in over the first 5 ms, and the compressor settles.
+    let late = 24000..;
+    let together = play(&doc)?;
+    let live = live_mix(&project, &doc, &voice, |_| true)?;
+    let off = furthest(&live[late.clone()], &together[late.clone()]);
+    assert!(off < 1e-3, "{off}");
+    // It would not be so if each had the bus to itself.
+    let alone = |i: usize| {
+        let mut doc = doc.clone();
+        doc.tracks[i].mute = true;
+        play(&doc)
+    };
+    let (a, b) = (alone(0)?, alone(1)?);
+    let apart = a.iter().zip(&b).map(|(a, b)| [a[0] + b[0], a[1] + b[1]]);
+    let apart = apart.collect::<Vec<_>>();
+    assert!(furthest(&apart[late.clone()], &together[late]) > 0.01);
+    // A generator on the bus sounds once.
+    doc.tracks[2].inserts = vec![Insert::new("signal")];
+    let together = play(&doc)?;
+    let live = live_mix(&project, &doc, &voice, |_| true)?;
+    assert!(furthest(&live[1000..], &together[1000..]) < 1e-4);
+    Ok(())
+}
+#[test]
+fn a_closed_live_strip_lets_nothing_out() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let quiet = vec![0f32; 48000];
+    let files = vec![("Voice", quiet.clone()), ("Band", quiet)];
+    let (project, mut doc) = session(dir.path(), files)?;
+    doc.tracks[0].inserts = vec![Insert::new("signal")];
+    doc.tracks[0].routing.sends = vec![brotools_engine::Send {
+        bus: "Verb".into(),
+        gain: 1.,
+        pre_fader: true,
+        ..Default::default()
+    }];
+    let mut bus = brotools_engine::Track::auxiliary("Verb".into());
+    bus.gain = 0.5;
+    doc.tracks.push(bus);
+    let voice = vec![[0.; 2]; 48000];
+    let live = live_mix(&project, &doc, &voice, |_| true)?;
+    assert!(live[1000..].iter().any(|x| x[0].abs() > 0.05));
+    let live = live_mix(&project, &doc, &voice, |_| false)?;
+    assert!(live.iter().all(|x| *x == [0.; 2]));
+    Ok(())
+}
+#[test]
+fn a_live_key_is_heard_once_and_in_time() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Bursts, so that the time of the key matters.
+    let voice = sine(300., 0.7).enumerate();
+    let voice = voice.map(|(n, x)| if n / 6000 % 2 == 0 { x } else { 0. });
+    let voice = voice.collect::<Vec<_>>();
+    let live = voice.iter().map(|x| [*x; 2]).collect::<Vec<_>>();
+    let files = vec![("Voice", voice), ("Band", sine(90., 0.5).collect())];
+    let (project, mut doc) = session(dir.path(), files)?;
+    doc.tracks[0].routing.output = Some("Group".into());
+    doc.tracks
+        .push(brotools_engine::Track::auxiliary("Group".into()));
+    for key in ["Voice", "Group"] {
+        let mut insert = Insert::new("comp");
+        insert.key = Some(key.into());
+        doc.tracks[1].inserts = vec![insert];
+        let mut player = doc.metered(&project, &mut Default::default())?;
+        player.enable_monitoring();
+        player.play();
+        let mut wanted = vec![[0.; 2]; live.len()];
+        player.render(&mut wanted);
+        let mix = live_mix(&project, &doc, &live, |_| true)?;
+        let off = furthest(&mix[12000..], &wanted[12000..]);
+        assert!(off < 2e-3, "{key}: {off}");
+    }
+    Ok(())
+}

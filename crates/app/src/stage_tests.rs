@@ -1,0 +1,560 @@
+//! Players, takes and heard inputs on one pair of simulated streams.
+use super::*;
+use brotools_engine::{MediaPool, Pan, Track};
+use listen::{Ear, Intake};
+use multitrack::{
+    Armed, Inputs, Multitrack,
+    tests::{Rig, backing, signal},
+};
+
+struct Desk {
+    rig: Rig,
+    out: Out,
+    ear: Ear,
+    stage: Stage,
+    intake: Intake,
+    /// All inputs hold this in place of the signal.
+    constant: Option<f32>,
+    /// Of the tracks that hear the inputs.
+    mixer: Mixer,
+    tracks: Vec<Track>,
+    dir: tempfile::TempDir,
+}
+fn listen(inputs: Inputs, gain: f32) -> (Inputs, Track) {
+    let mut track = Track::auxiliary(format!("{inputs:?}"));
+    (track.routing.auxiliary, track.gain) = (false, gain);
+    (inputs, track)
+}
+impl Desk {
+    fn new(channels: usize, first: usize, block: usize, list: &[(Inputs, Track)]) -> Result<Self> {
+        let mut rig = Rig::new(channels, 48000, block);
+        rig.first = first;
+        let (mut out, stage) = Out::prepare("one".into(), channels, first);
+        let inputs = list.iter().map(|l| l.0).collect::<Vec<_>>();
+        let (ear, intake) = Ear::prepare("one".into(), &inputs, channels, 48000, &mut out)?;
+        let dir = tempfile::tempdir()?;
+        let tracks = list.iter().map(|l| l.1.clone()).collect::<Vec<_>>();
+        let doc = Session {
+            sample_rate: 48000,
+            version: 1,
+            tracks: tracks.clone(),
+            locations: vec![],
+            grouping: Default::default(),
+            minimum_frames: None,
+        };
+        let all = (0..list.len()).collect();
+        let strips = doc.stripped(&all).0;
+        let strips = strips.live_strips(dir.path(), &mut MediaPool::default(), &all, CHUNK)?;
+        let mixer = strips.mixer();
+        let sides = |i: &Inputs| match *i {
+            Inputs::Mono(n) => [n.into(); 2],
+            Inputs::Stereo(l, r) => [l.into(), r.into()],
+        };
+        let routes = inputs.iter().map(sides).enumerate().collect::<Vec<_>>();
+        let gates = routes.iter().map(|_| AtomicBool::new(true)).collect();
+        out.tune(strips, routes, gates, ear.way)?;
+        Ok(Self {
+            rig,
+            out,
+            ear,
+            stage,
+            intake,
+            constant: None,
+            mixer,
+            tracks,
+            dir,
+        })
+    }
+    fn set(&mut self, i: usize, change: impl Fn(&mut Track)) {
+        change(&mut self.tracks[i]);
+        assert!(self.mixer.set(i, &self.tracks[i]));
+    }
+    /// Hears input 1 through track 0 of this.
+    fn tune(&mut self, doc: &Session) -> Result<()> {
+        let heard = [0].into_iter().collect();
+        let bare = doc.stripped(&heard).0;
+        let strips = bare.live_strips(self.dir.path(), &mut MediaPool::default(), &heard, CHUNK)?;
+        let gates = [AtomicBool::new(true)].into_iter().collect();
+        let routes = vec![(0, [1; 2])];
+        self.out.tune(strips, routes, gates, self.ear.way)
+    }
+    fn step(&mut self) -> Vec<f32> {
+        let constant = self.constant;
+        let (stage, intake) = (&mut self.stage, &mut self.intake);
+        self.rig.turn(
+            |out, time, now| stage.render(out, time, now),
+            |data, now, late| match constant {
+                Some(x) => intake.push(&vec![x; data.len()], now, late),
+                None => intake.push(data, now, late),
+            },
+        )
+    }
+    fn steps(&mut self, blocks: usize) -> Vec<f32> {
+        (0..blocks).flat_map(|_| self.step()).collect()
+    }
+    fn arm(&self, name: &str, inputs: Inputs) -> Armed {
+        Armed {
+            track: 7,
+            inputs,
+            path: self.dir.path().join(name),
+        }
+    }
+    fn silence(&self, frames: u64) -> Result<Player> {
+        let doc = Session {
+            sample_rate: 48000,
+            version: 1,
+            tracks: vec![],
+            locations: vec![],
+            grouping: Default::default(),
+            minimum_frames: Some(frames),
+        };
+        doc.prepare(&self.dir.path().join("Silence.brotools"))
+    }
+}
+
+#[test]
+fn a_heard_input_never_stops_for_playback_or_a_take() -> Result<()> {
+    for block in [32, 256, 1024] {
+        let mut desk = Desk::new(4, 0, block, &[listen(Inputs::Stereo(2, 3), 1.)])?;
+        // The strips fade in, and the first block finds its way out.
+        desk.steps(12);
+        let mut heard = desk.steps(3);
+        let first = desk.silence(48000)?;
+        let playing = desk.out.play(first, None)?;
+        heard.extend(desk.steps(5));
+        drop(playing);
+        heard.extend(desk.steps(1));
+        for take in 0..3 {
+            let armed = [desk.arm(&format!("{take}.wav"), Inputs::Mono(2))];
+            let player = desk.silence(48000)?;
+            let (ear, out) = (&mut desk.ear, &mut desk.out);
+            let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None)?;
+            heard.extend(desk.steps(20));
+            playback.ctrl.command.store(PAUSE, SeqCst);
+            heard.extend(desk.steps(3));
+            let done = take.finish();
+            assert_eq!((done.takes.len(), done.errors.len()), (1, 0));
+            assert!(!done.takes[0].partial);
+            drop(playback);
+            heard.extend(desk.steps(2));
+        }
+        // Every sample of both inputs, one constant delay late.
+        let frames = heard.as_chunks::<4>().0;
+        let late = (0..12 * block).find(|late| {
+            let mut all = frames.iter().zip(12 * block - late..);
+            all.all(|(f, n)| f[..2] == [signal(2, n), signal(3, n)])
+        });
+        assert!(late.is_some(), "blocks of {block}");
+    }
+    Ok(())
+}
+#[test]
+fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 128, &[listen(Inputs::Mono(3), 0.)])?;
+    let (music, player) = backing(desk.dir.path(), 48000, 40000)?;
+    // The streams have long been running, and another player with them.
+    let other = desk.silence(48000)?;
+    let playing = desk.out.play(other, None)?;
+    desk.steps(77);
+    drop(playing);
+    let armed = [
+        desk.arm("Cable.wav", Inputs::Stereo(0, 1)),
+        desk.arm("Other.wav", Inputs::Mono(3)),
+    ];
+    let from = desk.rig.now;
+    let (ear, out) = (&mut desk.ear, &mut desk.out);
+    let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 900, None)?;
+    desk.steps(100);
+    playback.ctrl.command.store(PAUSE, SeqCst);
+    desk.steps(5);
+    let done = take.finish();
+    let place = done.takes[0].placements(u64::MAX >> 1)[0];
+    let wav = hound::WavReader::open(&done.takes[0].path)?;
+    let taken = wav
+        .into_samples::<f32>()
+        .collect::<hound::Result<Vec<_>>>()?;
+    let taken = &taken.as_chunks::<2>().0[place.offset as usize..];
+    // It holds the music from the frame where it was asked to begin.
+    assert!((900..902).contains(&place.start));
+    let music = &music[place.start as usize..];
+    assert!(
+        taken
+            .iter()
+            .zip(music)
+            .skip(300)
+            .take(12000)
+            .all(|(a, b)| a == b)
+    );
+    // The other track began with the same block.
+    let wav = hound::WavReader::open(&done.takes[1].path)?;
+    let other = wav
+        .into_samples::<f32>()
+        .collect::<hound::Result<Vec<_>>>()?;
+    let wanted = (from..).map(|n| signal(3, n));
+    assert!(other.len() > 12000 && other.into_iter().zip(wanted).all(|(a, b)| a == b));
+    Ok(())
+}
+#[test]
+fn the_next_player_starts_at_once_while_the_last_one_fades() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 64, &[])?;
+    let (music, player) = backing(desk.dir.path(), 48000, 40000)?;
+    let old = desk.out.play(player, None)?;
+    desk.steps(10);
+    let quiet = desk.silence(48000)?;
+    let next = desk.out.play(quiet, None)?;
+    let tail = desk.steps(10);
+    // Nothing but the last sample of the old one, on its way to silence.
+    let last = music[639];
+    let tail = tail.as_chunks::<2>().0;
+    for (n, f) in tail.iter().enumerate() {
+        let left = (1. - (n + 1) as f32 / 240.).max(0.);
+        assert!((0..2).all(|s| (f[s] - last[s] * left).abs() < 1e-5), "{n}");
+    }
+    assert_eq!(next.ctrl.cursor(), 640);
+    desk.steps(20);
+    assert!(old.ctrl.done.load(Relaxed) && !next.ctrl.done.load(Relaxed));
+    // The callback let go of it, and it is freed out here.
+    let ctrl = Arc::downgrade(&old.ctrl);
+    drop(old);
+    assert!(ctrl.upgrade().is_some());
+    desk.out.sweep();
+    assert!(ctrl.upgrade().is_none());
+    // A player that starts anew sounds from its first sample.
+    let project = desk.dir.path().join("Backing.brotools");
+    let wav = desk.dir.path().join("Backing.wav");
+    let player = Session::stems(&project, &[wav])?.prepare(&project)?;
+    let _playing = desk.out.play(player, None)?;
+    let start = desk.steps(4);
+    assert!(start.as_chunks::<2>().0.iter().eq(&music[..256]));
+    Ok(())
+}
+#[test]
+fn a_callback_keeps_what_it_could_not_give_back() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 64, &[])?;
+    // Nobody sweeps, so the way back fills up.
+    let mut players = Vec::new();
+    for _ in 0..40 {
+        let player = desk.silence(48000)?;
+        let ctrl = Arc::default();
+        players.push(Arc::downgrade(&ctrl));
+        let program = Box::new(Renderer::new(player, ctrl, None));
+        let _ = desk.out.programs.fresh.push(program);
+        desk.steps(20);
+    }
+    let kept = |players: &[std::sync::Weak<Control>]| {
+        players.iter().filter(|p| p.upgrade().is_some()).count()
+    };
+    // Those refused at the door were freed here, and none in the callback.
+    let taken = kept(&players);
+    assert!((8..=10).contains(&taken), "{taken}");
+    desk.out.sweep();
+    desk.steps(60);
+    desk.out.sweep();
+    assert_eq!(kept(&players), 1);
+    Ok(())
+}
+#[test]
+fn a_failed_device_ends_what_runs_on_it() -> Result<()> {
+    for lost in [0, 1] {
+        let mut desk = Desk::new(2, 0, 128, &[])?;
+        let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
+        let player = desk.silence(48000)?;
+        let (ear, out) = (&mut desk.ear, &mut desk.out);
+        let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None)?;
+        desk.steps(40);
+        assert!(!take.failed() && !playback.failed());
+        match lost {
+            0 => desk.ear.unplug(),
+            _ => desk.out.unplug(),
+        }
+        assert_eq!(playback.failed(), lost == 1);
+        let since = Instant::now();
+        while !take.failed() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            desk.steps(1);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let done = take.finish();
+        // By this computer's clock, the simulated output was never heard.
+        let kept = done.takes.first().is_some_and(|t| t.partial);
+        assert_eq!((kept, done.errors.len()), (lost == 0, lost));
+        assert_eq!(
+            (desk.ear.failed(), desk.out.failed()),
+            (lost == 0, lost == 1)
+        );
+    }
+    Ok(())
+}
+#[test]
+fn a_failure_reaches_the_player_and_the_take() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 128, &[])?;
+    let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
+    let player = desk.silence(48000)?;
+    let (ear, out) = (&mut desk.ear, &mut desk.out);
+    let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None)?;
+    desk.steps(4);
+    desk.ear.unplug();
+    desk.out.unplug();
+    assert!(take.failed() && playback.failed());
+    assert!(take.notices().contains("playback device failed"));
+    // Nothing starts on it any more.
+    let player = desk.silence(48000)?;
+    assert!(desk.out.play(player, None).is_err());
+    assert!(take.finish().takes.iter().all(|t| t.partial));
+    Ok(())
+}
+#[test]
+fn trouble_after_a_take_is_none_of_its_business() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 128, &[])?;
+    let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
+    let player = desk.silence(48000)?;
+    let (ear, out) = (&mut desk.ear, &mut desk.out);
+    let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None)?;
+    desk.steps(40);
+    playback.ctrl.command.store(PAUSE, SeqCst);
+    desk.steps(4);
+    let shared = take.shared();
+    let done = take.finish();
+    desk.ear.unplug();
+    assert!(!shared.failed() && !done.takes[0].partial);
+    Ok(())
+}
+
+#[test]
+fn an_input_is_heard_from_the_first_block() -> Result<()> {
+    let list = [listen(Inputs::Mono(5), 0.), listen(Inputs::Mono(6), 1.)];
+    let mut desk = Desk::new(8, 0, 64, &list)?;
+    // Nobody sets a level in between.
+    assert!(desk.steps(4).iter().any(|x| *x != 0.));
+    assert!(desk.mixer.take_peaks(1)[1][0] > 0.);
+    assert_eq!(desk.mixer.take_peaks(0)[1], [0.; 2]);
+    assert!(desk.ear.reaches(Inputs::Mono(7)) && !desk.ear.reaches(Inputs::Stereo(0, 8)));
+    Ok(())
+}
+#[test]
+fn inputs_are_heard_as_they_are_panned_on_the_picked_pair_alone() -> Result<()> {
+    let pan = |left, right| {
+        let (right, center) = (Some(right), 0.);
+        Some(Pan {
+            left,
+            right,
+            center,
+        })
+    };
+    let mut list = [
+        listen(Inputs::Mono(5), 1.),
+        listen(Inputs::Stereo(6, 7), 0.),
+    ];
+    (list[0].1.balance, list[1].1.pan) = (-0.5, pan(-1., 1.));
+    let mut desk = Desk::new(8, 2, 64, &list)?;
+    let find = |out: &[f32], scale: [f32; 2], inputs: [usize; 2]| {
+        // Whole blocks of the input, a short and constant time later.
+        (0..4096).any(|from| {
+            out.as_chunks::<8>().0.iter().enumerate().all(|(n, f)| {
+                let wanted = [0, 1].map(|s| signal(inputs[s], from + n) * scale[s]);
+                f[2..4] == wanted && f[..2] == [0.; 2] && f[4..] == [0.; 4]
+            })
+        })
+    };
+    desk.steps(20);
+    assert!(find(&desk.step(), [1., 0.5], [5, 5]));
+    let [l, r] = desk.mixer.take_peaks(0)[1];
+    assert!(l > 0. && r == l / 2. && desk.mixer.take_peaks(1)[1] == [0.; 2]);
+    desk.set(0, |t| t.gain = 0.);
+    // Each side is panned to the other one.
+    desk.set(1, |t| (t.gain, t.pan) = (1., pan(1., -1.)));
+    desk.steps(8);
+    assert!(find(&desk.step(), [1.; 2], [7, 6]));
+    // Both on the left.
+    desk.set(1, |t| t.pan = pan(-1., -1.));
+    desk.steps(8);
+    let last = desk.step();
+    let both = |f: &[f32; 8]| f[2] != 0. && f[3] == 0.;
+    assert!(last.as_chunks::<8>().0.iter().all(both));
+    desk.set(1, |t| t.mute = true);
+    desk.steps(8);
+    assert!(desk.step().iter().all(|x| *x == 0.));
+    Ok(())
+}
+#[test]
+fn trouble_belongs_to_the_player_that_was_taken_on() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 64, &[])?;
+    let xrun = |desk: &Desk| desk.out.line.report(cpal::ErrorKind::Xrun);
+    let count = |p: &Playback| p.ctrl.notices.xruns();
+    let quiet = desk.silence(48000)?;
+    let old = desk.out.play(quiet, None)?;
+    desk.steps(4);
+    // The next two wait, and a third is refused.
+    let quiet = desk.silence(48000)?;
+    let next = desk.out.play(quiet, None)?;
+    let quiet = desk.silence(48000)?;
+    let last = desk.out.play(quiet, None)?;
+    let quiet = desk.silence(48000)?;
+    assert!(desk.out.play(quiet, None).is_err());
+    // It is passed on with the next block, even as that one takes over.
+    xrun(&desk);
+    desk.steps(1);
+    assert_eq!([&old, &next, &last].map(count), [1, 0, 0]);
+    xrun(&desk);
+    desk.steps(1);
+    assert_eq!([&old, &next, &last].map(count), [1, 1, 0]);
+    desk.steps(20);
+    xrun(&desk);
+    desk.steps(1);
+    assert_eq!([&old, &next, &last].map(count), [1, 1, 1]);
+    Ok(())
+}
+#[test]
+fn nothing_plays_for_a_take_that_hears_nothing() -> Result<()> {
+    for failed in [true, false] {
+        let mut desk = Desk::new(2, 0, 128, &[])?;
+        let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
+        let player = desk.silence(48000)?;
+        // As a real device, which now fails or goes quiet.
+        desk.ear.runs = true;
+        if failed {
+            desk.ear.unplug();
+        }
+        let (ear, out) = (&mut desk.ear, &mut desk.out);
+        let Err(e) = Multitrack::overdub(&armed, ear, out, player, 0, None) else {
+            panic!("it recorded");
+        };
+        let told = "recording could not start: the input delivers no audio";
+        assert!(e.to_string().starts_with(told), "{e}");
+        desk.steps(3);
+        assert!(desk.stage.now.is_none());
+    }
+    Ok(())
+}
+/// An input on a bus with one insert-free fader, heard on blocks of 64.
+fn bused() -> Result<(Desk, Session)> {
+    let (inputs, mut track) = listen(Inputs::Mono(1), 1.);
+    let mut desk = Desk::new(2, 0, 64, &[(inputs, track.clone())])?;
+    track.routing.output = Some("Group".into());
+    let bus = Track::auxiliary("Group".into());
+    let doc = Session {
+        sample_rate: 48000,
+        version: 1,
+        tracks: vec![track, bus],
+        locations: vec![],
+        grouping: Default::default(),
+        minimum_frames: Some(4800),
+    };
+    desk.tune(&doc)?;
+    Ok((desk, doc))
+}
+#[test]
+fn a_live_bus_keeps_its_level_through_any_change_of_players() -> Result<()> {
+    let (mut desk, mut doc) = bused()?;
+    let project = desk.dir.path().join("Bused.brotools");
+    doc.tracks[0].mute = true;
+    // What is written is heard at once, so nothing is left to drain.
+    desk.rig.late[1] = 0;
+    let mut pool = MediaPool::default();
+    let mut player = || doc.metered(&project, &mut pool);
+    desk.constant = Some(0.5);
+    desk.steps(20);
+    let level = |desk: &mut Desk, blocks: usize, what: &str| {
+        for x in desk.steps(blocks) {
+            assert!((x - 0.5).abs() < 1e-4, "{what}: {x}");
+        }
+    };
+    level(&mut desk, 4, "alone");
+    // One after another, each before the last one has settled.
+    let mut all = Vec::new();
+    for blocks in [1, 1, 2, 3, 20] {
+        all.push(desk.out.play(player()?, None)?);
+        level(&mut desk, blocks, "replaced");
+    }
+    level(&mut desk, 10, "replaced");
+    let last = all.pop().unwrap();
+    for (command, blocks) in [
+        (PAUSE, 1),
+        (PLAY, 1),
+        (PAUSE, 2),
+        (PLAY, 20),
+        (100, 2),
+        (900, 20),
+    ] {
+        last.ctrl.command.store(command, SeqCst);
+        level(&mut desk, blocks, "moved");
+    }
+    // To its end, which comes in the middle of a block, and gone after it.
+    while !last.ctrl.done.load(Relaxed) {
+        assert!(desk.rig.now < 1_000_000);
+        level(&mut desk, 1, "ended");
+    }
+    // It gave the input back before it let go.
+    assert_eq!(desk.stage.now.as_ref().map(|p| p.share[0]), Some(0.));
+    drop(last);
+    level(&mut desk, 20, "alone again");
+    Ok(())
+}
+#[test]
+fn new_strips_wait_for_the_first_ones_to_come_in() -> Result<()> {
+    let (mut desk, doc) = bused()?;
+    desk.constant = Some(0.5);
+    // The input flows before anything hears it.
+    while desk.stage.voices.next().is_some() {}
+    assert!(desk.steps(20).iter().all(|x| *x == 0.));
+    // The first ones come in with the next ones already waiting.
+    desk.tune(&doc)?;
+    desk.tune(&doc)?;
+    let mut out = Vec::new();
+    out.extend(desk.steps(20));
+    // No step from one frame to the next beyond that of the fade itself.
+    let start = out.iter().position(|x| *x != 0.).unwrap();
+    let frames = out[start..].as_chunks::<2>().0;
+    let steps = frames.windows(2).map(|w| (w[1][0] - w[0][0]).abs());
+    assert!(steps.fold(0., f32::max) < 0.5 / 200.);
+    assert!((frames.last().unwrap()[0] - 0.5).abs() < 1e-4);
+    Ok(())
+}
+#[test]
+fn a_live_bus_keeps_its_level_while_delays_fill() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    // Look-ahead beside the bus, ahead of it, and on a second bus after it.
+    for place in 0..3 {
+        let (mut desk, mut doc) = bused()?;
+        desk.constant = Some(0.5);
+        let ahead = || {
+            let mut gate = Insert::new("gate");
+            // It only waits, and lets everything through.
+            gate.params
+                .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+            vec![gate]
+        };
+        let mut quiet = listen(Inputs::Mono(0), 1.).1;
+        (quiet.name, quiet.inserts) = ("Quiet".into(), ahead());
+        if place > 0 {
+            quiet.routing.output = Some("Group".into());
+        }
+        doc.tracks.push(quiet);
+        if place == 2 {
+            let mut last = Track::auxiliary("Last".into());
+            last.inserts = ahead();
+            doc.tracks[1].routing.output = Some("Last".into());
+            doc.tracks.push(last);
+            desk.steps(20);
+            desk.tune(&doc)?;
+        }
+        doc.tracks[0].mute = true;
+        let project = desk.dir.path().join("Ahead.brotools");
+        let mut pool = MediaPool::default();
+        desk.steps(20);
+        let player = doc.metered(&project, &mut pool)?;
+        assert!(player.latency() > 64, "{place}");
+        let playback = desk.out.play(player, None)?;
+        for (seek, blocks) in [(0, 40), (101, 1), (301, 2), (501, 4), (PAUSE, 3), (PLAY, 9)] {
+            if seek > 0 {
+                playback.ctrl.command.store(seek, SeqCst);
+            }
+            for x in desk.steps(blocks) {
+                assert!((x - 0.5).abs() < 1e-4, "{place} {seek}: {x}");
+            }
+        }
+        drop(playback);
+        assert!(desk.steps(20).iter().all(|x| (x - 0.5).abs() < 1e-4));
+    }
+    Ok(())
+}

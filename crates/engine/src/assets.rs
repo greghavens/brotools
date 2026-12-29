@@ -31,12 +31,14 @@ pub(super) fn transfer(path: &Path, mut to: impl Write) -> Result<String> {
     if total != before.len() || total != after.len() || before.modified()? != after.modified()? {
         return Err(format!("changed during read: {}", path.display()).into());
     }
-    let mut hex = String::with_capacity(64);
-    for byte in hash.finalize() {
-        use std::fmt::Write as _;
-        write!(hex, "{byte:02x}")?;
-    }
-    Ok(hex)
+    Ok(hex(&hash.finalize()))
+}
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+/// The identity a file with these contents has.
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 /// Whole-file identity used to associate a saved project with its transfer snapshot.

@@ -1172,3 +1172,92 @@ fn names_that_undo_needs_are_left_alone() -> Result<()> {
     assert!(refused.is_err());
     Ok(())
 }
+
+#[test]
+fn live_inputs_stay_out_of_frozen_buses() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let mut verb = Track::auxiliary("Verb".into());
+    verb.inserts = vec![Insert::new("hall")];
+    b.doc.tracks.push(verb);
+    b.doc.tracks[0].routing.sends = vec![send("Verb", 1., false)];
+    let heard = BTreeSet::from([0]);
+    let mut buses = |doc: &Session| -> Result<[f32; 2]> {
+        let bare = doc.stripped(&heard).0;
+        let mut strips = bare.live_strips(&b.project, &mut b.pool, &heard, 1024)?;
+        strips.start(|_| true);
+        let mut loudest = [0f32; 2];
+        for _ in 0..40 {
+            let (mut own, mut buses) = ([[0.; 2]; 1024], [[0.; 2]; 1024]);
+            strips.render(
+                &mut own,
+                &mut buses,
+                |_| true,
+                |_, _, x| {
+                    x.iter_mut().step_by(7).for_each(|x| *x = [0.5; 2]);
+                },
+            );
+            for (most, part) in loudest.iter_mut().zip([own, buses]) {
+                let part = part.iter().flatten().map(|x| x.abs());
+                *most = part.fold(*most, f32::max);
+            }
+        }
+        Ok(loudest)
+    };
+    let [own, bus] = buses(&b.doc)?;
+    assert!(own > 0.1 && bus > 0.001);
+    let mut frozen = b.doc.clone();
+    let watch = Watch::default();
+    let none = Reserved::default();
+    frozen.freeze_tracks(
+        &b.project,
+        &mut MediaPool::default(),
+        &[(1, None)],
+        &none,
+        &watch,
+    )?;
+    let [same, bus] = buses(&frozen)?;
+    assert!(same == own && bus == 0., "{bus}");
+    Ok(())
+}
+#[test]
+fn takes_of_a_frozen_track_are_free_of_it() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    b.doc.tracks[0].inserts = vec![with("space", &[("mix", 50.)])];
+    b.freeze(&[(0, None)])?;
+    let clips = b.doc.tracks[0].clips.clone();
+    b.doc.add_takes(&[vec![(0, clips)]])?;
+    assert!(b.doc.tracks[0].frozen.is_some() && b.doc.tracks[1].frozen.is_none());
+    // The same clips again are frozen for themselves.
+    b.doc.duplicate_take(0)?;
+    let made = |i: usize| b.doc.tracks[i].frozen.as_ref().map(|f| f.made);
+    let all = (0..3).filter_map(made).collect::<BTreeSet<_>>();
+    assert_eq!(all.len(), 2);
+    Ok(())
+}
+#[test]
+fn sleeping_lanes_hold_nothing_up() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    let late = || with("gate", &[("look_ahead", 1.), ("threshold", -80.)]);
+    for track in &mut b.doc.tracks {
+        track.routing.output = Some("Bus".into());
+    }
+    b.doc.duplicate_take(0)?;
+    let lane = b.doc.tracks.iter().position(|t| t.mute).unwrap();
+    b.doc.tracks[lane].inserts = vec![late(), late()];
+    let mut bus = Track::auxiliary("Bus".into());
+    bus.inserts = vec![Insert::new("chorus"), Insert::new("autopan")];
+    b.doc.tracks.push(bus);
+    let bus = b.doc.tracks.len() - 1;
+    assert_eq!(b.doc.prepare(&b.project)?.latency(), 0);
+    b.stays_the_same(&[(bus, Some(0))], 1.)?;
+    assert_eq!(b.doc.prepare(&b.project)?.latency(), 0);
+    b.doc.unfreeze_tracks(&BTreeSet::from([bus]));
+    // A lane frozen in its sleep sounds right once it is chosen.
+    let mut awake = b.doc.clone();
+    awake.select_take(lane)?;
+    let live = play(&awake, &b.project, 48_000)?;
+    b.freeze(&[(lane, None)])?;
+    b.doc.select_take(lane)?;
+    alike(&live, &b.play(1.)?);
+    Ok(())
+}

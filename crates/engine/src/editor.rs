@@ -10,6 +10,8 @@ pub struct Mixer(Arc<[Strip]>);
 struct Strip {
     /// Prepared with a pan of its own. The graph is built for one or the other.
     placed: bool,
+    /// Prepared without its inserts, as a take lane nobody hears.
+    asleep: bool,
     /// Fader and balance in one word, so a mute reaches every output at once.
     level: AtomicU64,
     /// Where the left and right inputs go.
@@ -30,24 +32,33 @@ fn unpack(pair: u64) -> Frame {
 }
 impl Mixer {
     pub(super) fn new(tracks: &[Track]) -> Self {
-        let strip = |t: &Track| Strip {
+        let asleep = crate::takes::asleep(tracks);
+        let strip = |(t, asleep): (&Track, bool)| Strip {
             placed: t.pan.is_some(),
+            asleep,
             level: Default::default(),
             places: Default::default(),
             peaks: Default::default(),
         };
-        let m = Self(tracks.iter().map(strip).collect());
+        let m = Self(tracks.iter().zip(asleep).map(strip).collect());
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
         }
         m
     }
-    /// Returns false and changes nothing when the strip gained or lost a pan of
-    /// its own. The session then has to be prepared again.
+    /// Whether the strip was prepared for this. It is not when the track gained
+    /// or lost a pan of its own, or a sleeping take lane is to be heard. The
+    /// session then has to be prepared again.
+    pub fn fits(&self, i: usize, t: &Track) -> bool {
+        let strip = self.0.get(i);
+        strip.is_some_and(|s| s.placed == t.pan.is_some() && (t.mute || !s.asleep))
+    }
+    /// Returns false and changes nothing when the strip does not fit.
     pub fn set(&self, i: usize, t: &Track) -> bool {
-        let Some(strip) = self.0.get(i).filter(|s| s.placed == t.pan.is_some()) else {
+        if !self.fits(i, t) {
             return false;
-        };
+        }
+        let strip = &self.0[i];
         let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
         for (place, pair) in strip.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
@@ -136,7 +147,7 @@ impl MediaPool {
     /// Evict obsolete media before an import. Undoable edits keep their original
     /// cache entries so a later undo cannot silently substitute a replacement.
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
-        let unique = history.media(current).collect::<HashSet<_>>();
+        let unique = history.media(current).map(|f| f.0).collect::<HashSet<_>>();
         let mut keep = HashSet::new();
         for path in unique {
             // If an offline volume hides the canonical path, keep all snapshots.
@@ -484,29 +495,126 @@ impl Session {
         if &serde_json::from_slice::<Session>(&bytes)? != previous {
             return Err("project changed on disk, use Save As".into());
         }
-        let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), self)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
-            temp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        temp.as_file().sync_all()?;
-        let mut backup = tempfile::Builder::new()
-            .prefix("brotools-backup-")
-            .suffix(".json")
-            .tempfile_in(parent(path))?;
-        backup.write_all(&bytes)?;
-        backup.as_file().sync_all()?;
-        let (_, saved) = backup.keep()?;
-        if std::fs::read(path)? != bytes {
-            return Err("project changed during save".into());
-        }
-        temp.persist(path)?;
-        Ok(saved)
+        replace_file(path, &bytes, &serde_json::to_vec_pretty(self)?, ".json")
     }
+}
+
+/// Held while a file is replaced. Every window of this computer that saves to
+/// the same file waits for the same lock, which lies outside the user's folder.
+fn turn(path: &Path) -> Result<std::fs::File> {
+    let place = parent(path).canonicalize()?;
+    let place = place.join(path.file_name().ok_or("missing file name")?);
+    let name = assets::sha256(place.as_os_str().as_encoded_bytes());
+    let lock = std::env::temp_dir().join(format!("brotools-{name}.lock"));
+    let mut options = std::fs::OpenOptions::new();
+    let file = options.create(true).truncate(false).write(true).open(&lock);
+    // Another user of this computer may have made it.
+    let file = file.or_else(|_| std::fs::File::open(&lock))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Puts new contents in place of the known ones. The previous file becomes a
+/// backup next to it, which is returned.
+pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Result<PathBuf> {
+    if path.symlink_metadata()?.is_symlink() {
+        return Err("use Save As for symbolic links".into());
+    }
+    // Trading places with the file turns this one into the backup.
+    let mut temp = tempfile::Builder::new()
+        .prefix("brotools-backup-")
+        .suffix(suffix)
+        .tempfile_in(parent(path))?;
+    temp.write_all(next)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    temp.as_file().sync_all()?;
+    let temp = temp.into_temp_path();
+    let _turn = turn(path)?;
+    if std::fs::read(path)? != known {
+        return Err("the file changed on disk, use Save As".into());
+    }
+    match trade(&temp, path) {
+        Ok(()) => settle(temp, path, known, next),
+        // Not every system and disk can do that.
+        Err(_) => step_aside(temp, path, known, suffix),
+    }
+}
+/// Exchanges two files in one step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn trade(a: &Path, b: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn trade(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+const MEANWHILE: &str = "another program saved the file at the same time";
+/// `displaced` was the file until a moment ago. If that was not the known one,
+/// it goes back.
+fn settle(
+    displaced: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    next: &[u8],
+) -> Result<PathBuf> {
+    // From here on it is the only copy, so nothing may clean it up.
+    let displaced = displaced.keep()?;
+    let refused = match std::fs::read(&displaced) {
+        Ok(was) if was == known => return Ok(displaced),
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => format!("the previous version cannot be read ({e})"),
+    };
+    let place = displaced.display();
+    if let Err(e) = trade(&displaced, path) {
+        return Err(format!("{refused} and is now in {place} ({e})").into());
+    }
+    // Only our own version may go.
+    if !std::fs::read(&displaced).is_ok_and(|now| now == next) {
+        return Err(format!("{refused}, another version is in {place}").into());
+    }
+    std::fs::remove_file(&displaced)?;
+    Err(format!("{refused}, use Save As").into())
+}
+/// Moves the file out of the way, then puts the new one there. Nothing is ever
+/// overwritten, but for a moment there is no file.
+fn step_aside(
+    next: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    suffix: &str,
+) -> Result<PathBuf> {
+    let mut backup = tempfile::Builder::new();
+    let backup = backup.prefix("brotools-backup-").suffix(suffix);
+    let backup = backup.make_in(parent(path), |to| match to.symlink_metadata() {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(_) => std::fs::rename(path, to),
+    })?;
+    let backup = backup.into_temp_path().keep()?;
+    let refused = match std::fs::read(&backup) {
+        Ok(was) if was == known => match next.persist_noclobber(path) {
+            Ok(()) => return Ok(backup),
+            Err(e) => e.error.to_string(),
+        },
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => e.to_string(),
+    };
+    // Back to its place, unless there is a newer file by now.
+    let back = tempfile::TempPath::try_from_path(&backup)?.persist_noclobber(path);
+    Err(match back {
+        Ok(()) => format!("{refused}, use Save As"),
+        Err(e) => {
+            let place = e.path.keep()?;
+            format!("{refused}, the previous version is in {}", place.display())
+        }
+    }
+    .into())
 }
 
 /// One operation in the undo history.
@@ -545,15 +653,19 @@ pub struct History {
     revision: u64,
 }
 impl History {
-    fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
+    /// Every file the session or a step of its history plays.
+    pub fn media<'a>(
+        &'a self,
+        current: &'a Session,
+    ) -> impl Iterator<Item = (&'a Path, Option<&'a str>)> {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
-            .flat_map(|session| assets::sources(session).map(|f| f.0))
+            .flat_map(assets::sources)
     }
 
     /// Files the document or an undo step still refers to, present or not.
     pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
-        let paths = self.media(current).collect::<HashSet<_>>();
+        let paths = self.media(current).map(|f| f.0).collect::<HashSet<_>>();
         let whole = |path: &Path| {
             let source = parent(project).join(path);
             Some(
@@ -695,5 +807,68 @@ impl Track {
         ranges::shove(&mut clips, end, stop, |start| Some(start - length))?;
         self.clips = clips;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replacing {
+    use super::*;
+
+    fn files(dir: &Path) -> Vec<Vec<u8>> {
+        let all = std::fs::read_dir(dir).unwrap();
+        let mut all = all
+            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        all.sort();
+        all
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn something_unreadable_goes_back_to_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.ptx");
+        // Reading a folder fails for everyone.
+        std::fs::create_dir(&path).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        temp.write_all(b"next").unwrap();
+        let temp = temp.into_temp_path();
+        if trade(&temp, &path).is_err() {
+            return;
+        }
+        let error = settle(temp, &path, b"known", b"next").unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    /// Both ways, with another program saving after the last look at the file.
+    #[test]
+    fn a_version_saved_in_the_last_moment_survives() {
+        for traded in [true, false] {
+            for (there, kept) in [(&b"known"[..], true), (b"theirs", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("Song.ptx");
+                std::fs::write(&path, there).unwrap();
+                let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                temp.write_all(b"next").unwrap();
+                let temp = temp.into_temp_path();
+                let done = if traded {
+                    if trade(&temp, &path).is_err() {
+                        continue;
+                    }
+                    settle(temp, &path, b"known", b"next")
+                } else {
+                    step_aside(temp, &path, b"known", ".ptx")
+                };
+                assert_eq!(done.is_ok(), kept);
+                let now = std::fs::read(&path).unwrap();
+                if kept {
+                    assert_eq!(now, b"next");
+                    assert_eq!(std::fs::read(done.unwrap()).unwrap(), b"known");
+                } else {
+                    assert_eq!(now, b"theirs");
+                    assert_eq!(files(dir.path()), [b"theirs"]);
+                }
+            }
+        }
     }
 }

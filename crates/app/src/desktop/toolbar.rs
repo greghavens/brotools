@@ -400,7 +400,8 @@ impl Studio {
             );
         }
         let open = self.doc.is_some();
-        let playing = self.playback.is_some() && !self.paused;
+        let rolling = self.tape.live.is_some();
+        let playing = rolling || (self.playback.is_some() && !self.paused);
         let second = u64::from(doc.sample_rate.max(1));
         let mut act = None;
         for (left, name, art, help, action) in [
@@ -455,8 +456,11 @@ impl Studio {
         let place = at(o, 58., 197., 20., 31.);
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
-        if press.clicked() && playing {
-            act = Some(Action::Play);
+        if press.clicked() {
+            self.tape.ready = false;
+            if playing {
+                act = Some(Action::Play);
+            }
         }
         let place = at(o, 58., 232., 20., 31.);
         let art = match self.cycle.enabled {
@@ -475,16 +479,71 @@ impl Studio {
             act = Some(Action::Play);
         }
         let place = at(o, 58., 267., 20., 31.);
+        // Flashes until it records.
+        let color = if self.tape.ready { arm::flash(ui) } else { RED };
+        let lit = rolling || self.tape.ready;
         let press = key(
             ui,
             place,
-            Key::new("Record", "Record a new take at the cursor"),
+            Key::new(
+                "Record",
+                "Record · Play then starts it · F12 or Ctrl+Space at once",
+            )
+            .lit(lit, color),
         );
-        icons::mark(ui, place, "record", RED);
+        icons::mark(ui, place, "record", if lit { C::WHITE } else { RED });
+        if self.tape.mode == live::Mode::Loop {
+            // Stands in for the loop symbol.
+            let spot = place.right_top() + vec2(-3., 2.);
+            let ink = if lit { C::WHITE } else { LABEL };
+            let font = FontId::proportional(8.);
+            ui.painter().text(spot, Align2::RIGHT_TOP, "L", font, ink);
+        }
+        if !rolling {
+            press.context_menu(|ui| {
+                for (mode, name) in [(live::Mode::Normal, "Normal"), (live::Mode::Loop, "Loop")] {
+                    if ui.radio(self.tape.mode == mode, name).clicked() {
+                        self.tape.mode = mode;
+                        ui.close();
+                    }
+                }
+            });
+        }
         if press.clicked()
-            && let Err(e) = self.begin_take(None)
+            && let Err(e) = self.press_record()
         {
             self.status = format!("Error · {e}");
+        }
+        let any = self.arm.any();
+        for (n, (name, art, help, color)) in [
+            (
+                "Track Record Enabled",
+                "status-record-enabled",
+                "Lit while a track is record-enabled",
+                RED,
+            ),
+            (
+                "Input Monitor On",
+                "status-input-monitor",
+                "Lit while a track is in Input Only",
+                arm::GREEN,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let place = at(o, 58. + 10. * n as f32, 300., 10., 14.);
+            let ink = if any[n] {
+                color
+            } else {
+                LABEL.gamma_multiply(0.4)
+            };
+            icons::mark(ui, place, art, ink);
+            let touch = ui.interact(place, ui.id().with(name), egui::Sense::hover());
+            touch.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Label, true, any[n], name)
+            });
+            touch.on_hover_text(help);
         }
         if let Some(action) = act {
             self.action(action);

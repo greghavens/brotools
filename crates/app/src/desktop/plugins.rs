@@ -319,9 +319,11 @@ impl Studio {
     pub(super) fn holding(&self) -> bool {
         self.surfaces.holding() || self.rack.holding()
     }
-    pub(super) fn update_inserts(&self) {
-        if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
-            for (track, live) in doc.tracks.iter().zip(play.inserts.iter()) {
+    pub(super) fn update_inserts(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let playing = self.playback.as_ref().map(|p| &p.inserts);
+        for all in playing.into_iter().chain(self.ears.controls()) {
+            for (track, live) in doc.tracks.iter().zip(all.iter()) {
                 for (insert, live) in track.inserts.iter().zip(live) {
                     if let Some(live) = live {
                         live.update(insert);
@@ -329,6 +331,8 @@ impl Studio {
                 }
             }
         }
+        self.ears.rewired(doc);
+        self.ears.retry();
     }
     /// Change the chain as one operation. Returns whether there was a change.
     fn change_chain(&mut self, track: usize, change: Change) -> Result<bool> {
@@ -530,10 +534,12 @@ impl Studio {
         let origin = insert
             .as_ref()
             .map(|i| shelf.origin((rack.track, rack.slot), i, session.as_deref()));
-        let lane = self
-            .playback
-            .as_ref()
-            .and_then(|p| p.inserts.get(rack.track));
+        let playing = self.playback.as_ref().map(|p| &p.inserts);
+        let all = match self.ears.hears(rack.track) {
+            true => self.ears.controls(),
+            false => playing,
+        };
+        let lane = all.and_then(|all| all.get(rack.track));
         rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
         let s = insert.as_ref().and_then(|i| spec(&i.plugin));
         let face = s.map(Face::new);

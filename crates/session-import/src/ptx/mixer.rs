@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 /// Identifies tracks and signal paths across tables.
 pub(super) type Id = [u8; 8];
 /// Marks an identifier.
-const TAG: u32 = 0x2a;
+pub(super) const TAG: u32 = 0x2a;
 const NO_PATH: u16 = u16::MAX;
 /// Lanes repeat across hundreds of plug-in controls, but stay far below this.
 const MAX_POINTS: usize = 4_000_000;
@@ -38,6 +38,10 @@ pub(super) struct PathRef {
 /// Breakpoints of one control. A single point means it never moves.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Lane {
+    /// False where the document has no record for it.
+    pub present: bool,
+    /// Points are musical, even if there is none yet.
+    pub musical: bool,
     pub points: Vec<(Position, i32)>,
 }
 impl Lane {
@@ -81,6 +85,7 @@ impl Slot {
 }
 #[derive(Clone, Debug)]
 pub(super) struct Strip {
+    pub id: Id,
     pub kind: Kind,
     pub name: String,
     pub active: bool,
@@ -187,6 +192,7 @@ fn strip(c: &Container, block: &Block, name: String, id: Id, budget: &mut usize)
         other => return Err(format!("unknown strip kind {other:#x}").into()),
     };
     let mut out = Strip {
+        id,
         kind,
         name,
         active: true,
@@ -362,5 +368,9 @@ fn lane(c: &Container, b: &Block, budget: &mut usize) -> Result<Lane> {
     if points.len() != count || !r.rest().is_empty() {
         return Err("automation lane has a wrong point count".into());
     }
-    Ok(Lane { points })
+    Ok(Lane {
+        present: true,
+        musical: ticks,
+        points,
+    })
 }

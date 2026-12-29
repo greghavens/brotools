@@ -40,8 +40,12 @@ pub(super) fn show(
             .show(ctx, |ui| add(ui));
         // Letters typed into a field are not commands.
         let typing = ctx.wants_keyboard_input();
-        ctx.input(|i| {
-            let key = if typing {
+        ctx.input_mut(|i| {
+            let key = if live::cancel_key(i) {
+                Some(Action::Cancel)
+            } else if live::record_key(i) {
+                Some(Action::Record)
+            } else if typing {
                 None
             } else if i.key_pressed(egui::Key::Space) {
                 Some(Action::Play)

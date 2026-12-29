@@ -5,7 +5,7 @@ use cpal::{ErrorKind, I24, OutputStreamTimestamp, StreamInstant};
 const RATES: [u32; 6] = [44100, 48000, 88200, 96000, 176400, 192000];
 
 /// Names its channel and frame, exactly, for up to 64 channels.
-fn signal(channel: usize, frame: usize) -> f32 {
+pub(crate) fn signal(channel: usize, frame: usize) -> f32 {
     (channel * 4096 + frame % 4096) as f32 / 262_144.
 }
 fn block(channels: usize, frames: std::ops::Range<usize>) -> Vec<f32> {
@@ -18,7 +18,6 @@ fn arm(dir: &Path, inputs: &[Inputs]) -> Vec<Armed> {
         track: 100 + i,
         inputs: *inputs,
         path: dir.join(format!("Track {i}.wav")),
-        monitor: [0.; 2],
     };
     inputs.iter().enumerate().map(arm).collect()
 }
@@ -31,6 +30,37 @@ fn check(path: &Path, inputs: Inputs, frames: std::ops::Range<usize>) {
     let wanted = frames.flat_map(|n| list.iter().map(move |c| signal(usize::from(*c), n)));
     assert!(samples(path).into_iter().eq(wanted), "{inputs:?}");
 }
+impl Multitrack {
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+}
+impl Shared {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Acquire)
+    }
+}
+impl Renderer {
+    /// A player alone on an output of so many channels, from the second number
+    /// on.
+    fn render(
+        &mut self,
+        out: &mut [f32],
+        [channels, first]: [usize; 2],
+        time: OutputStreamTimestamp,
+        now: Instant,
+    ) {
+        let count = out.len() / channels;
+        let mut frames = vec![[0.; 2]; count];
+        self.begin(count, time, now);
+        // As the device would ask for it.
+        frames
+            .chunks_mut(1024)
+            .for_each(|f| self.fill(f, &[], &mut []));
+        audio_io::place(out, channels, first, &frames);
+        self.end(count, time);
+    }
+}
 fn takes(done: Finished) -> Vec<TrackTake> {
     assert_eq!(done.errors, []);
     done.takes
@@ -40,20 +70,20 @@ fn push(capture: &mut Capture, data: &[f32]) {
 }
 
 /// An interface whose first two outputs are cabled to its first two inputs.
-struct Rig {
+pub(crate) struct Rig {
     channels: usize,
     /// Picked output, cabled with its neighbour.
-    first: usize,
+    pub(crate) first: usize,
     rate: u32,
     block: usize,
     /// Converter and driver delays in frames.
-    late: [usize; 2],
+    pub(crate) late: [usize; 2],
     epoch: Instant,
-    now: usize,
+    pub(crate) now: usize,
     cable: Vec<[f32; 2]>,
 }
 impl Rig {
-    fn new(channels: usize, rate: u32, block: usize) -> Self {
+    pub(crate) fn new(channels: usize, rate: u32, block: usize) -> Self {
         Self {
             channels,
             first: 0,
@@ -69,16 +99,30 @@ impl Rig {
         Duration::from_secs_f64(frames as f64 / f64::from(self.rate))
     }
     fn step(&mut self, capture: &mut Capture, renderer: Option<&mut Renderer>) -> Vec<f32> {
+        let wide = [self.channels, self.first];
+        self.turn(
+            |out, time, now| {
+                if let Some(renderer) = renderer {
+                    renderer.render(out, wide, time, now);
+                }
+            },
+            |data, now, late| capture.push(data, now, late),
+        )
+    }
+    /// One block through the output callback, then through the input's.
+    pub(crate) fn turn(
+        &mut self,
+        play: impl FnOnce(&mut [f32], OutputStreamTimestamp, Instant),
+        hear: impl FnOnce(&[f32], Instant, Duration),
+    ) -> Vec<f32> {
         let (from, to) = (self.now, self.now + self.block);
         let mut out = vec![0.; self.block * self.channels];
-        if let Some(renderer) = renderer {
-            let callback = StreamInstant::ZERO + self.time(from);
-            let time = OutputStreamTimestamp {
-                callback,
-                playback: callback + self.time(self.late[1]),
-            };
-            renderer.render(&mut out, time, self.epoch + self.time(from));
-        }
+        let callback = StreamInstant::ZERO + self.time(from);
+        let time = OutputStreamTimestamp {
+            callback,
+            playback: callback + self.time(self.late[1]),
+        };
+        play(&mut out, time, self.epoch + self.time(from));
         self.cable.resize(from + self.late[1], [0.; 2]);
         let heard = out.chunks_exact(self.channels);
         self.cable
@@ -90,14 +134,14 @@ impl Rig {
         }
         let done = to + self.late[0];
         let latency = self.time(done - from);
-        capture.push(&data, self.epoch + self.time(done), latency);
+        hear(&data, self.epoch + self.time(done), latency);
         self.now = to;
         out
     }
 }
 
 /// A session with one stereo recording, and a player for it.
-fn backing(dir: &Path, rate: u32, frames: usize) -> Result<(Vec<[f32; 2]>, Player)> {
+pub(crate) fn backing(dir: &Path, rate: u32, frames: usize) -> Result<(Vec<[f32; 2]>, Player)> {
     let path = dir.join("Backing.wav");
     let spec = hound::WavSpec {
         channels: 2,
@@ -130,16 +174,10 @@ fn duplex(
 ) -> Result<(Multitrack, Capture, Renderer)> {
     player.seek(start);
     let clock = Arc::new(Clock::new(rig.rate, player.latency() as u64, false));
-    let (sender, monitor) = overdub::monitor(rig.rate);
-    let link = Some((clock.clone(), sender));
+    let tied = Some(clock.clone());
     let (mut take, capture) =
-        Multitrack::prepare(armed, rig.channels, rig.rate, start, passes, link)?;
-    let renderer = Renderer::new(
-        player,
-        rig.channels,
-        rig.first,
-        Some(Tap { clock, monitor }),
-    );
+        Multitrack::prepare(armed, rig.channels, rig.rate, start, passes, tied)?;
+    let renderer = Renderer::new(player, Arc::default(), Some(clock));
     take.playback = Some(renderer.ctrl.clone());
     Ok((take, capture, renderer))
 }
@@ -303,56 +341,11 @@ fn a_seek_ends_the_take_where_the_timeline_broke() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn monitoring_follows_each_track_and_reaches_only_the_picked_pair() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (_, mut player) = backing(dir.path(), 48000, 100)?;
-    player.seek(100);
-    let mut rig = Rig::new(8, 48000, 64);
-    rig.first = 2;
-    let mut armed = arm(dir.path(), &[Inputs::Mono(5), Inputs::Stereo(6, 7)]);
-    armed[0].monitor = [1., 0.5];
-    let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 100, None)?;
-    for _ in 0..20 {
-        rig.step(&mut capture, Some(&mut renderer));
-    }
-    let find = |out: &[f32], scale: [f32; 2], inputs: [usize; 2]| {
-        // Whole blocks of the input, a short and constant time later.
-        (0..4096).any(|from| {
-            out.as_chunks::<8>().0.iter().enumerate().all(|(n, f)| {
-                let wanted = [0, 1].map(|s| signal(inputs[s], from + n) * scale[s]);
-                f[2..4] == wanted && f[..2] == [0.; 2] && f[4..] == [0.; 4]
-            })
-        })
-    };
-    let out = rig.step(&mut capture, Some(&mut renderer));
-    assert!(find(&out, [1., 0.5], [5, 5]));
-    take.monitor(0, [0.; 2]);
-    take.monitor(1, [1.; 2]);
-    let mut last = vec![];
-    for _ in 0..8 {
-        last = rig.step(&mut capture, Some(&mut renderer));
-    }
-    assert!(
-        last.as_chunks::<8>()
-            .0
-            .iter()
-            .all(|f| f[2] != 0. && f[3] > f[2])
-    );
-    take.monitor(1, [0.; 2]);
-    for _ in 0..8 {
-        last = rig.step(&mut capture, Some(&mut renderer));
-    }
-    assert!(last.iter().all(|x| *x == 0.));
-    takes(take.finish());
-    Ok(())
-}
-
 fn queued(armed: &[Armed], frames: usize) -> (Capture, Consumer<f32>, Arc<Shared>, Vec<File>) {
     let width = armed.iter().map(|a| a.inputs.list().len()).sum::<usize>();
     let (sender, queue) = RingBuffer::new(frames * width);
     let shared = Arc::new(Shared::new(armed, 48000, None, None));
-    let capture = Capture::new(armed, 4, shared.clone(), sender, None);
+    let capture = Capture::new(armed, 4, shared.clone(), sender);
     let file = |a: &Armed| File {
         temp: tempfile::NamedTempFile::new_in(a.path.parent().unwrap()).unwrap(),
         path: a.path.clone(),
@@ -579,6 +572,27 @@ fn a_name_that_undo_still_needs_stays_free() -> Result<()> {
 }
 
 #[test]
+fn a_cancelled_take_is_deleted_even_when_the_driver_returns_late() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, None, None)?;
+    push(&mut capture, &block(4, 0..100));
+    // The driver is in the middle of a block and does not come back.
+    let shared = take.shared.clone();
+    shared.busy.store(true, SeqCst);
+    let left = take.cancel();
+    assert!(left.len() == 2 && left[0].ends_with("once the driver answers again"));
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    shared.busy.store(false, SeqCst);
+    let since = Instant::now();
+    while std::fs::read_dir(dir.path())?.count() > 0 {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
@@ -641,7 +655,7 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
     (small.ceiling, small.limit) = (150, AtomicU64::new(150));
     let shared = Arc::new(small);
     let (sender, mut queue) = RingBuffer::new(18000);
-    let mut capture = Capture::new(&armed, 4, shared.clone(), sender, None);
+    let mut capture = Capture::new(&armed, 4, shared.clone(), sender);
     push(&mut capture, &block(4, 0..100));
     assert!(!shared.failed.load(Acquire));
     push(&mut capture, &block(4, 100..200));
@@ -650,7 +664,7 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
     let mut exact = Shared::new(&armed, 48000, None, None);
     (exact.ceiling, exact.limit) = (100, AtomicU64::new(100));
     let exact = Arc::new(exact);
-    let mut other = Capture::new(&armed, 4, exact.clone(), RingBuffer::new(18000).0, None);
+    let mut other = Capture::new(&armed, 4, exact.clone(), RingBuffer::new(18000).0);
     push(&mut other, &block(4, 0..100));
     assert!(exact.failed.load(Acquire) && exact.frames.load(Relaxed) == 100);
     let (frames, written) = finish(capture, &mut queue, &shared, files);
@@ -665,10 +679,7 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
         path: dir.path().join("Long.wav"),
         ..armed[0].clone()
     }];
-    let link = (
-        Arc::new(Clock::new(48000, 0, false)),
-        overdub::monitor(48000).0,
-    );
+    let link = Arc::new(Clock::new(48000, 0, false));
     assert!(Multitrack::prepare(&armed, 2, 48000, 0, passes, Some(link)).is_err());
     assert!(Multitrack::prepare(&armed, 2, 48000, 0, passes, None).is_ok());
     Ok(())
@@ -765,14 +776,13 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Stereo(0, 1)]);
     let clock = Arc::new(Clock::new(48000, 0, true));
-    let (sender, monitor) = overdub::monitor(48000);
-    let link = Some((clock.clone(), sender));
+    let link = Some(clock.clone());
     let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, passes, link)?;
     let (_, mut player) = backing(dir.path(), 48000, 480_000)?;
     if let Some(p) = passes {
         player.set_loop(Some(0..p.frames))?;
     }
-    let mut renderer = Renderer::new(player, 2, 0, Some(Tap { clock, monitor }));
+    let mut renderer = Renderer::new(player, Arc::default(), Some(clock));
     // Playback times a tone, and the input captures it at its own rate.
     let real = 48000. * (1. + ppm * 1e-6);
     let tone = |s: f64| (s * 440. * std::f64::consts::TAU).sin() as f32 * 0.5;
@@ -794,7 +804,7 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             playback: zero + Duration::from_millis(10),
         };
         let now = Duration::from_secs_f64(from / 48000.);
-        renderer.render(&mut out, time, epoch + now);
+        renderer.render(&mut out, [2, 0], time, epoch + now);
         thread::sleep(Duration::from_micros(200));
     }
     assert_eq!(take.reached_out(), passes.is_some());
@@ -805,7 +815,16 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             assert_eq!(take.original, None);
             continue;
         }
-        assert!(take.notices.contains("drift removed"), "{}", take.notices);
+        if ppm > 2000. {
+            assert!(
+                take.notices
+                    .starts_with("input and output ran at different")
+            );
+            assert_eq!(take.original, None);
+            continue;
+        }
+        // What was put right is no cause for a message.
+        assert_eq!(take.notices, "");
         assert!(!take.partial && take.original.as_ref().unwrap().is_file());
         let channels = if take.track == 100 { 1 } else { 2 };
         let data = samples(&take.path);
@@ -817,7 +836,14 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
         }
         // Playback frame j was heard 10 ms after the epoch.
         let mut worst = 0f32;
-        for j in (1000..total - 100).step_by(997).chain([total - 1]) {
+        // The filter has nothing past the last frame of an open take, and
+        // spare audio after a planned one.
+        let last = if passes.is_some() {
+            total - 1
+        } else {
+            total - 33
+        };
+        for j in (1000..total - 100).step_by(997).chain([last]) {
             let at = (j as i64 + take.lead) as usize * channels;
             worst = worst.max((data[at] - tone(0.01 + j as f64 / 48000.)).abs());
         }
@@ -834,6 +860,10 @@ fn separate_converters_are_brought_back_together() -> Result<()> {
         count: 1,
     };
     drifted(200., None, None)?;
+    // As much as ordinary interfaces differ.
+    drifted(60., None, None)?;
+    // One of them runs at another rate than it says.
+    drifted(5000., None, None)?;
     drifted(200., Some(passes), None)?;
     drifted(-200., Some(passes), None)?;
     // A dropout counts only if the take needs what was lost.
@@ -923,19 +953,14 @@ fn a_lost_output_is_seen_after_the_limit() -> Result<()> {
         let clock = Arc::new(Clock::new(48000, 0, false));
         let shared = Shared::new(&armed, 48000, Some(passes), Some(clock.clone()));
         let (_, player) = backing(dir.path(), 48000, 9600)?;
-        let monitor = overdub::monitor(48000).1;
-        let tap = Tap {
-            clock: clock.clone(),
-            monitor,
-        };
-        let mut renderer = Renderer::new(player, 2, 0, Some(tap));
+        let mut renderer = Renderer::new(player, Arc::default(), Some(clock.clone()));
         let epoch = Instant::now() + Duration::from_secs(1);
         clock.captured(0, epoch, Duration::ZERO);
         let time = OutputStreamTimestamp {
             callback: StreamInstant::ZERO,
             playback: StreamInstant::ZERO,
         };
-        renderer.render(&mut vec![0.; 19200], time, epoch);
+        renderer.render(&mut vec![0.; 19200], [2, 0], time, epoch);
         clock.lose(epoch + Duration::from_millis(lost));
         // Capture got to its end before the writer looked.
         shared.limit.store(9600, Release);
@@ -979,25 +1004,20 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
     };
     // The input starts 100 ms late and runs 1000 ppm fast, so the whole pass
     // takes fewer captured frames than it has.
-    for (gap, fate) in [(996, "not corrected"), (1000, "removed")] {
+    for (gap, counts) in [(996, true), (1000, false)] {
         let armed = [Armed {
             path: dir.path().join(format!("{gap}.wav")),
             ..armed[0].clone()
         }];
         let clock = Arc::new(Clock::new(48000, 0, true));
-        let (sender, monitor) = overdub::monitor(48000);
-        let link = Some((clock.clone(), sender));
+        let link = Some(clock.clone());
         let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 0, Some(passes), link)?;
-        let mut tap = Tap {
-            clock: clock.clone(),
-            monitor,
-        };
         let epoch = Instant::now() + Duration::from_secs(1);
         for n in 0..1100 {
             if n == gap {
                 clock.missed_output();
             }
-            tap.begin(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+            clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
             // The input is ten blocks behind, as in real time.
             if let Some(n) = n.checked_sub(10) {
                 let late = Duration::from_secs_f64(0.1 + (n * 480) as f64 / 48048.);
@@ -1008,7 +1028,8 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
         }
         assert!(take.reached_out() && take.frames() < 478_080);
         let take = takes(take.finish()).remove(0);
-        assert!(take.notices.ends_with(fate), "{}", take.notices);
+        assert_eq!(take.notices.ends_with("not corrected"), counts);
+        assert_eq!(take.original.is_none(), counts);
     }
     Ok(())
 }
@@ -1023,13 +1044,8 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let armed = arm(dir.path(), &[Inputs::Mono(0)]);
         let clock = Arc::new(Clock::new(48000, 0, false));
-        let (sender, monitor) = overdub::monitor(48000);
-        let link = Some((clock.clone(), sender));
+        let link = Some(clock.clone());
         let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 0, Some(passes), link)?;
-        let mut tap = Tap {
-            clock: clock.clone(),
-            monitor,
-        };
         let epoch = Instant::now() + Duration::from_secs(1);
         // Playback stands still for 75 blocks, or for good, after 64.
         for n in 0..400u64 {
@@ -1038,7 +1054,7 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
                 clock.missed_output();
             }
             if n < 64 || resumes && n >= 139 {
-                tap.begin(32, now, Duration::ZERO);
+                clock.playing(32, now, Duration::ZERO);
             }
             let from = n as usize * 32;
             capture.push(&block(1, from..from + 32), now, Duration::ZERO);

@@ -239,6 +239,12 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     p.item(ui, true, "Delete…", "", Do::Delete);
     p.0
 }
+/// The tracks in a folder whose clips show on its lane.
+pub(super) fn inside(doc: &Session, folder: usize) -> Vec<usize> {
+    let mut all = Vec::from_iter(doc.members(folder));
+    all.retain(|&i| doc.tracks[i].kind() == Kind::Audio);
+    all
+}
 /// Blocks for the clips of the tracks in a folder.
 pub(super) fn overview(
     p: &egui::Painter,
@@ -247,13 +253,9 @@ pub(super) fn overview(
     lane: Rect,
     x: impl Fn(u64) -> f32,
 ) {
-    let tracks = doc.members(folder);
-    let tracks = tracks
-        .iter()
-        .filter(|&&i| doc.tracks[i].kind() == Kind::Audio);
-    let tracks = tracks.collect::<Vec<_>>();
+    let tracks = inside(doc, folder);
     let tall = (lane.height() - 4.) / tracks.len().max(1) as f32;
-    for (n, &&i) in tracks.iter().enumerate() {
+    for (n, &i) in tracks.iter().enumerate() {
         let top = lane.top() + 2. + n as f32 * tall;
         let ink = tracks::color(doc, i).gamma_multiply(0.7);
         for clip in &doc.tracks[i].clips {
@@ -849,6 +851,14 @@ impl Studio {
         self.render_menu(ui);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
+        for (name, only) in [("Input Only", true), ("Auto Input", false)] {
+            let name = format!("Set Record Tracks to {name}");
+            let button = egui::Button::new(name).shortcut_text("Alt+K");
+            if ui.add_enabled(self.arm.any()[0], button).clicked() {
+                ui.close();
+                self.arm.set_input(only);
+            }
+        }
         let button = egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F");
         if ui.add_enabled(open, button).clicked() {
             ui.close();

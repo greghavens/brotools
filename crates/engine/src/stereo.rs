@@ -80,7 +80,34 @@ fn title(left: &Track) -> &str {
     left.name.strip_suffix(" · L").unwrap_or(&left.name)
 }
 
+impl Track {
+    /// Where a track that is no single side came from.
+    fn whole_origin(&self) -> Option<u64> {
+        let whole = !self.routing.auxiliary && self.take.is_none_or(|t| t.side == 0);
+        self.origin.filter(|_| whole)
+    }
+}
+
 impl Session {
+    /// The pairs by the origin of the track they make together.
+    fn known_pairs(&self) -> BTreeMap<u64, Pair> {
+        let pairs = self.pairs().into_iter();
+        pairs
+            .filter_map(|p| Some((self.tracks[p.home()].origin?, p)))
+            .collect()
+    }
+    /// The tracks that [`Self::part_sides`] takes apart, each with the origins
+    /// of its sides.
+    pub fn whole_tracks(&self, before: &Self) -> Vec<(&Track, [Option<u64>; 2])> {
+        let known = before.known_pairs();
+        let tracks = self.tracks.iter();
+        tracks
+            .filter_map(|t| {
+                let pair = known.get(&t.whole_origin()?)?;
+                Some((t, [pair.left, pair.right].map(|n| before.tracks[n].origin)))
+            })
+            .collect()
+    }
     fn pairs(&self) -> Vec<Pair> {
         let mut sides = BTreeMap::<(u32, u32), [Option<usize>; 2]>::new();
         for (i, t) in self.tracks.iter().enumerate() {
@@ -203,17 +230,11 @@ impl Session {
     /// Undo `join_sides`, for a format that keeps the sides apart. `before` is
     /// the session as it was before joining. Tracks are matched by origin.
     pub fn part_sides(&self, before: &Self) -> Self {
-        let mut known = BTreeMap::new();
-        for pair in before.pairs() {
-            if let Some(origin) = before.tracks[pair.home()].origin {
-                known.insert(origin, pair);
-            }
-        }
+        let known = before.known_pairs();
         let mut out = self.clone();
         out.tracks.clear();
         for track in &self.tracks {
-            let whole = !track.routing.auxiliary && track.take.is_none_or(|t| t.side == 0);
-            let pair = track.origin.filter(|_| whole).and_then(|o| known.get(&o));
+            let pair = track.whole_origin().and_then(|o| known.get(&o));
             let Some(pair) = pair else {
                 out.tracks.push(track.clone());
                 continue;
@@ -246,12 +267,22 @@ impl Session {
                 side.clips = clips;
                 side
             });
-            if pair.bus.is_some() {
+            if let Some(old) = pair.bus {
+                let mut sides = sides;
+                if track.name != before.tracks[old].name {
+                    // The sides are named after the track and play into it.
+                    for (side, label) in sides.iter_mut().zip(["L", "R"]) {
+                        side.name = format!("{} · {label}", track.name);
+                        side.routing.output = Some(track.name.clone());
+                    }
+                }
                 let mut bus = track.clone();
                 bus.clips.clear();
                 bus.take = None;
                 bus.routing.auxiliary = true;
                 out.tracks.push(bus);
+                out.tracks.extend(sides);
+                continue;
             } else if track.name != title(&before.tracks[pair.left]) {
                 let mut sides = sides;
                 sides[0].name = format!("{} · L", track.name);
