@@ -1,0 +1,188 @@
+//! What a session plays into the key inputs of live strips. The tracks that are
+//! listened to are played a second time, just ahead of each block, as the
+//! strips come before the player that takes in what they send.
+use super::{
+    Feed, Frame, MediaPool, Player, Result, Session, assets, automation::Trim, plugins::Pad,
+    routing, schedule, takes,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+pub(super) struct Keys {
+    /// Follows the faders and the plug-in controls of the one it belongs to.
+    player: Player,
+    /// These come as late as they are heard.
+    pads: Vec<(usize, Pad)>,
+    /// Nobody listens to its mix.
+    spare: Vec<Frame>,
+}
+impl Session {
+    /// The tracks that plug-ins on these tracks, or on what those lead to, have
+    /// as their key inputs.
+    pub fn key_sources(&self, heard: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let bare = self.stripped(heard).0;
+        let inserts = bare.tracks.iter().flat_map(|t| &t.inserts);
+        let names = inserts.filter_map(|i| i.key.as_ref());
+        let names = names.collect::<BTreeSet<_>>();
+        let tracks = self.tracks.iter().enumerate();
+        let found = tracks.filter(|(_, t)| names.contains(&t.name));
+        found.map(|(i, _)| i).collect()
+    }
+    /// These and all tracks that can be heard in them.
+    fn upstream(&self, sources: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut into = BTreeMap::<&str, Vec<usize>>::new();
+        let places = self.tracks.iter().enumerate();
+        let places = places.map(|(i, t)| (t.name.as_str(), i));
+        let places = places.collect::<BTreeMap<_, _>>();
+        // What goes to a frozen bus is in its audio already.
+        let frozen = |bus: &String| {
+            let place = places.get(bus.as_str());
+            place.is_some_and(|&i| self.tracks[i].routing.frozen)
+        };
+        for (i, t) in self.tracks.iter().enumerate() {
+            let sends = t.routing.sends.iter().map(|s| &s.bus);
+            let buses = sends.chain(&t.routing.output);
+            for bus in buses.filter(|bus| !frozen(bus)) {
+                into.entry(bus).or_default().push(i);
+            }
+            for key in t.inserts.iter().filter_map(|insert| insert.key.as_ref()) {
+                let source = places.get(key.as_str());
+                into.entry(&t.name).or_default().extend(source);
+            }
+        }
+        let mut kept = sources.clone();
+        let mut next = sources.iter().copied().collect::<Vec<_>>();
+        while let Some(i) = next.pop() {
+            let from = into.get(self.tracks[i].name.as_str());
+            next.extend(from.into_iter().flatten().filter(|&&n| kept.insert(n)));
+        }
+        kept
+    }
+    /// Has `player`, which was made from this session, play these tracks for
+    /// key inputs too, in blocks of up to `most` frames.
+    pub fn add_keys(
+        &self,
+        player: &mut Player,
+        path: &Path,
+        pool: &mut MediaPool,
+        sources: &BTreeSet<usize>,
+        most: usize,
+    ) -> Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        if sources.iter().any(|&i| i >= self.tracks.len()) {
+            return Err("unknown key track".into());
+        }
+        let files = assets::listed(self)?;
+        let mut doc = self.heard()?.played()?.into_owned();
+        // Lanes that nobody hears have no plug-ins in the player either.
+        let asleep = takes::asleep(&doc.tracks);
+        for (t, asleep) in std::iter::zip(&mut doc.tracks, asleep) {
+            if asleep {
+                t.inserts.clear();
+            }
+        }
+        let kept = doc.upstream(sources);
+        let names = kept.iter().map(|&i| doc.tracks[i].name.clone());
+        let names = names.collect::<BTreeSet<_>>();
+        for (i, t) in doc.tracks.iter_mut().enumerate() {
+            if !kept.contains(&i) {
+                t.inserts.clear();
+            }
+            t.routing.sends.retain(|s| names.contains(&s.bus));
+            t.routing.output.take_if(|name| !names.contains(name));
+            // Mutes come from the mixer. A muted lane that is listened to has
+            // its plug-ins.
+            t.mute = false;
+        }
+        let mut own = doc.plan_heard(path, pool, true, &files, player.end)?;
+        if own.graph.is_none() {
+            own.graph = routing::Graph::compile(&doc.tracks, true, own.rate)?.0;
+        }
+        own.regions.retain(|r| kept.contains(&r.track));
+        own.schedule = schedule::Schedule::compile(&own.regions);
+        own.mixer = player.mixer.clone();
+        let graph = own.graph.as_mut().ok_or("missing routing graph")?;
+        graph.direct_capture = false;
+        let whole = player.latency();
+        let late = |&i: &usize| (i, Pad::new(whole.saturating_sub(graph.late[i])));
+        let pads = sources.iter().map(late).collect();
+        own.tap = Some(Feed::new(doc.tracks.len(), sources, most));
+        player.keys = Some(Box::new(Keys {
+            player: own,
+            pads,
+            spare: vec![[0.; 2]; most],
+        }));
+        Ok(())
+    }
+}
+impl Keys {
+    pub fn set_loop(&mut self, range: Option<std::ops::Range<u64>>) {
+        // The end is the same, so the range fits here too.
+        self.player.repeat = range;
+    }
+    /// Takes the faders and controls that its owner has read.
+    pub fn follow(&mut self, graph: Option<&routing::Graph>, trims: Option<&[[Trim; 4]]>) {
+        if let (Some(own), Some(graph)) = (&mut self.player.graph, graph) {
+            own.follow(graph);
+        }
+        if let (Some(own), Some(trims)) = (&mut self.player.monitor, trims) {
+            for (own, trim) in own.iter_mut().zip(trims) {
+                *own = *trim;
+            }
+        }
+    }
+    pub fn seek(&mut self, frame: u64) {
+        self.player.seek(frame);
+        self.pads.iter_mut().for_each(|p| p.1.reset());
+    }
+    pub fn turn(&mut self, playing: bool) {
+        self.player.playing = playing;
+    }
+    pub fn enable_monitoring(&mut self) {
+        self.player.enable_monitoring();
+    }
+}
+impl Player {
+    /// What it will play into key inputs in the next `count` frames. Render
+    /// those right after, and say whether that is with `live` inputs.
+    pub fn render_keys(&mut self, count: usize, live: bool) -> Option<&Feed> {
+        self.keys.as_mut()?.player.tap.as_mut()?.clear();
+        let mut due = count as u64;
+        if self.playing {
+            self.aim();
+            self.aimed = true;
+            if self.repeat.is_none() && !live {
+                let rest = match self.processed() {
+                    true => self.latency() as u64 + self.tail(),
+                    false => 0,
+                };
+                due = due.min(self.end - self.pos + rest.saturating_sub(self.drained));
+            }
+        }
+        let keys = self.keys.as_mut()?;
+        let count = count.min(keys.spare.len());
+        let due = count.min(due as usize);
+        keys.follow(self.graph.as_ref(), self.monitor.as_deref());
+        keys.player.render(&mut keys.spare[..due]);
+        let tap = keys.player.tap.as_mut()?;
+        if self.playing {
+            for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
+                for x in tap.part(*i, 0, count).into_iter().flatten() {
+                    *x = pad.step(*x);
+                }
+            }
+        }
+        Some(tap)
+    }
+}
+/// The gate of a strip. Keys are taken ahead of the fader, but a mute holds.
+pub(super) fn tap(to: &mut [Frame], from: &[Frame], gate: Trim, offset: usize) {
+    for (n, (x, src)) in to.iter_mut().zip(from).enumerate() {
+        let gate = gate.at(offset + n + 1)[0];
+        *x = src.map(|x| x * gate);
+    }
+}
