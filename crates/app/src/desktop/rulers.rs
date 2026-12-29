@@ -281,12 +281,17 @@ impl<'a> Bars<'a> {
         }
         tick
     }
+    /// Beats of a bar, their unit, and microseconds of a quarter note, by the
+    /// changes that have come at a frame.
+    pub fn pace(&self, frame: u64) -> (u8, u32, u32) {
+        let tick = self.reached(frame);
+        let meter = self.meter(self.bar(tick));
+        (meter.beats, meter.unit, self.score.tempo_at_tick(tick))
+    }
     /// Beats of so many bars, and the frames they take, by the meter and the
     /// tempo of this place.
     pub fn lasting(&self, frame: u64, bars: u32) -> (u64, u64) {
-        let tick = self.reached(frame);
-        let Meter { beats, unit, .. } = *self.meter(self.bar(tick));
-        let micros = self.score.tempo_at_tick(tick);
+        let (beats, unit, micros) = self.pace(frame);
         let beats = u64::from(bars) * u64::from(beats);
         let quarters = u128::from(beats) * 4;
         let time = quarters * u128::from(micros) * u128::from(self.rate);
