@@ -251,6 +251,10 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     let mut edits = Edits::new();
     let mut drawn: Option<Drawn> = None;
     let mut held: Option<(usize, (u64, u16))> = None;
+    // The toolkit ends a drag on Escape as if the button had been let go.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        lane.cancel();
+    }
     if let Some(mut pull) = lane.pull.take()
         && (touch.dragged() || touch.drag_stopped())
         && let Some(to) = now
