@@ -978,17 +978,32 @@ pub(super) enum Before<'a> {
     Known(&'a Session),
     File(&'a [u8]),
 }
-/// The document `raw` with the edits in `now`, and any it could not take. `disk`
-/// is the file as an earlier save left it.
+pub(super) struct Earlier<'a> {
+    pub last: Before<'a>,
+    /// The file as that save left it.
+    pub disk: Option<&'a [u8]>,
+    /// Bytes the document may take.
+    pub most: usize,
+}
+impl<'a> From<Before<'a>> for Earlier<'a> {
+    fn from(last: Before<'a>) -> Self {
+        Self {
+            last,
+            disk: None,
+            most: container::MAX_BYTES as usize,
+        }
+    }
+}
+/// The document `raw` with the edits in `now`, and any it could not take.
 pub(super) fn save(
     raw: &[u8],
     folder: &Path,
     chosen: bool,
     project: &Path,
     now: &Session,
-    last: Before,
-    disk: Option<&[u8]>,
+    earlier: Earlier,
 ) -> Result<original::Rewritten> {
+    let Earlier { last, disk, most } = earlier;
     let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
         let doc = Document::decode(raw)?;
         let out = assemble(&doc, folder, chosen, Place::Keep(project))?;
@@ -1007,6 +1022,7 @@ pub(super) fn save(
         home: project.parent().unwrap_or(Path::new("")),
         local: local_audio(folder)?,
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
+        most,
     };
     let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
         let (bytes, refused) =
@@ -1035,8 +1051,19 @@ pub(super) fn save(
         let again;
         (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
         // Recordings of the earlier save can be gone by now.
-        let files = again.iter().filter(|l| l.is_file() && !refused.contains(l));
+        let files = again
+            .iter()
+            .filter(|l| l.file.is_some() && !refused.contains(l));
         refused.extend(files.cloned().collect::<Vec<_>>());
+        // Others were only in the way of what is not written now.
+        let clips = parted.tracks.iter().flat_map(|t| &t.clips);
+        let there = clips.flat_map(|c| c.files()).map(|f| f.0);
+        let there = there.collect::<BTreeSet<_>>();
+        refused.retain(|l| {
+            l.file
+                .as_ref()
+                .is_none_or(|f: &PathBuf| !there.contains(f.as_path()))
+        });
         lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
         undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
     }
