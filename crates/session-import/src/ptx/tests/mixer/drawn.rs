@@ -701,3 +701,28 @@ fn damaged_lane_levels_hold_only_the_fader_back() {
         }
     }
 }
+#[test]
+fn a_level_hidden_by_a_jump_holds_only_the_fader_back() {
+    for moves in [
+        [(0, -1440), (1, 0), (1, -1440)],
+        [(0, -1440), (1, 120), (1, -1440)],
+    ] {
+        let mono = Feed {
+            volume: -60,
+            volumes: &moves,
+            ..PLAIN_FEED
+        };
+        let mut desk = Desk::new(&sources(vec![mono], vec![PLAIN_FEED]));
+        let old = volumes(&desk.raw, "Mono");
+        let mono = desk.track("Mono");
+        assert!(mono.gain > 0. && !mono.gain_points.is_empty());
+        assert!(mono.gain_points.iter().all(|p| p.gain == 0.));
+        mono.mute = true;
+        mono.gain = 0.;
+        let (raw, lost) = desk.save();
+        assert!(feed(&raw, "Mono").mute);
+        let named = ["Mono: fader", "Mono: volume automation"];
+        assert!(lost.iter().any(|l| named.contains(&l.as_str())), "{lost:?}");
+        assert_eq!(volumes(&raw, "Mono"), old);
+    }
+}
