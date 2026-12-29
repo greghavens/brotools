@@ -466,7 +466,8 @@ fn a_disk_that_cannot_keep_up_is_told_with_tracks_and_length() -> Result<()> {
 }
 #[test]
 fn an_input_that_falls_silent_during_a_stop_is_told() -> Result<()> {
-    for silent in [false, true] {
+    // The output may stop answering as well, so that it never says where.
+    for (silent, both) in [(false, false), (true, false), (true, true)] {
         let mut desk = Desk::new()?;
         desk.arm(&[2]);
         desk.record()?;
@@ -477,9 +478,13 @@ fn an_input_that_falls_silent_during_a_stop_is_told() -> Result<()> {
             false => None,
         };
         desk.step(40);
+        let stage = match both {
+            true => desk.ends.borrow_mut().0.take(),
+            false => None,
+        };
         desk.studio.run(Action::Stop)?;
         desk.land();
-        drop(intake);
+        drop((intake, stage));
         let status = &desk.studio.status;
         let kept = clock(desk.clips(2)[0].frames, RATE);
         let told = format!(
@@ -500,12 +505,12 @@ fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
     let mut takes = finished(&mut desk);
     takes.retain(|t| t.track == 2);
     let [take] = &mut takes[..] else { panic!() };
-    (take.partial, take.cause, take.kept) = (true, "", 24_000);
-    take.notices = "playback device failed".into();
+    (take.partial, take.cause, take.kept) = (true, "the playback device failed", 24_000);
+    take.notices = "1 device change(s)".into();
     let takes = takes.into_iter().map(|t| (t, Err("unreadable".into())));
     let told = desk.studio.place_live((takes.collect(), vec![]), None);
     let wanted = format!(
-        "Error · Recorded 0 tracks · {name} cut short, 00:00:00.500 kept · playback device failed · "
+        "Error · Recorded 0 tracks · {name} cut short, 00:00:00.500 kept: the playback device failed · 1 device change(s) · "
     );
     assert!(told.starts_with(&wanted), "{told}");
     Ok(())
