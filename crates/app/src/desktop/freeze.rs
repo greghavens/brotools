@@ -2,8 +2,8 @@
 //! the two dialogs, and the render that runs beside the window.
 use super::*;
 use brotools_engine::{
-    Bounce, Cancelled, Commit, CommitSource, Committed, Depth, Format, Kind, Reserved, Track,
-    Watch, discard,
+    Bounce, Cancelled, Commit, CommitSource, Committed, Depth, Format, Kind, NewFile, Reserved,
+    Track, Watch, discard,
 };
 use egui::{Key as Button, Modifiers};
 use skin::*;
@@ -122,7 +122,7 @@ struct Rendered {
     doc: Option<Session>,
     /// It holds the new audio already.
     pool: MediaPool,
-    files: Vec<PathBuf>,
+    files: Vec<NewFile>,
     /// New tracks.
     tracks: BTreeSet<usize>,
 }
@@ -267,15 +267,26 @@ impl Studio {
         all.extend(doc.linked(all.iter().copied()));
         all
     }
-    /// Tracks of these kinds. Alternate takes are not heard, so they stay out.
-    fn every_track(&self, kinds: Kinds) -> BTreeSet<usize> {
+    /// Tracks of these kinds. To freeze them, only the takes that play count.
+    fn every_track(&self, kinds: Kinds, freeze: bool) -> BTreeSet<usize> {
         let Some(doc) = &self.doc else {
             return BTreeSet::new();
         };
-        let main = |t: &Track| t.take.is_none_or(|t| t.lane == 0);
+        // The main one also stands for a group that is muted as a whole.
+        let open = doc.tracks.iter().filter(|t| !t.mute);
+        let open = open.filter_map(|t| Some(t.take?.group));
+        let open = open.collect::<BTreeSet<_>>();
+        let plays = |t: &Track| {
+            t.take
+                .is_none_or(|take| !t.mute || take.lane == 0 && !open.contains(&take.group))
+        };
         let all = doc.tracks.iter().enumerate();
-        let all = all.filter(|(i, t)| kinds.has(t) && main(t) && able(doc, *i));
+        let all = all.filter(|(i, t)| kinds.has(t) && (!freeze || plays(t)) && able(doc, *i));
         all.map(|(i, _)| i).collect()
+    }
+    fn any_loose(&self, tracks: &BTreeSet<usize>) -> bool {
+        let doc = self.doc.as_ref();
+        doc.is_some_and(|d| tracks.iter().any(|&i| d.tracks[i].frozen.is_none()))
     }
     fn any_frozen(&self) -> bool {
         self.doc.as_ref().is_some_and(|d| {
@@ -294,11 +305,12 @@ impl Studio {
             Press::Toggle => self.freeze(&own, on),
             Press::Menu => self.freeze(&self.chosen_or(own), on),
             Press::Selected => {
-                let mut all = self.chosen_tracks();
-                all.extend(own);
+                // They decide by themselves, whichever track was clicked.
+                let all = self.chosen_tracks();
+                let on = self.any_loose(&all);
                 self.freeze(&all, on)
             }
-            Press::Every => self.freeze(&self.every_track(Kinds::ALL), on),
+            Press::Every => self.freeze(&self.every_track(Kinds::ALL, on), on),
             Press::UpTo(n) => self.begin_freeze(own.into_iter().map(|i| (i, Some(n))).collect()),
             Press::Commit => {
                 self.ask_commit(self.chosen_or(own), None);
@@ -309,7 +321,7 @@ impl Studio {
                 Ok(())
             }
             Press::CommitUpTo(n, true) => {
-                let mut all = self.every_track(Kinds::ALL);
+                let mut all = self.every_track(Kinds::ALL, true);
                 let doc = self.doc.as_ref();
                 all.retain(|&i| doc.is_some_and(|d| d.tracks[i].inserts.len() > n));
                 self.ask_commit(all, Some(n));
@@ -434,6 +446,18 @@ impl Studio {
             return Ok(());
         };
         let made = worker.join().map_err(|_| "the render stopped")?;
+        // Cancel can come while the new audio is decoded, or later still.
+        let made = made.and_then(|made| match job.watch.go_on() {
+            Ok(()) => Ok(made),
+            Err(e) => {
+                let e = discard(&made.files, e);
+                Err(if e.is::<Cancelled>() {
+                    String::new()
+                } else {
+                    e.to_string()
+                })
+            }
+        });
         let made = match made {
             Ok(made) => made,
             Err(e) if e.is_empty() => {
@@ -505,9 +529,7 @@ impl Studio {
     /// The entries of the Track menu.
     pub(super) fn render_menu(&mut self, ui: &mut egui::Ui) {
         let all = self.chosen_tracks();
-        let doc = self.doc.as_ref();
-        let frozen = |i: &usize| doc.is_some_and(|d| d.tracks[*i].frozen.is_some());
-        let off = !all.is_empty() && all.iter().all(frozen);
+        let off = !all.is_empty() && !self.any_loose(&all);
         let mut item = |name: &str, held: Modifiers, key: Option<Button>| {
             let keys = key.map(|k| {
                 ui.ctx()
@@ -558,9 +580,13 @@ impl Studio {
         let mut want = None;
         if press.clicked() {
             let held = ui.input(|i| i.modifiers);
-            want = match (held.alt, held.command) {
-                (true, _) => Some((!on, Kinds::ALL)),
-                (_, true) => Some((!on, self.freezer.kinds)),
+            want = match (held.alt, held.shift, held.command) {
+                (true, true, _) => {
+                    self.press_render(0, Press::Selected);
+                    None
+                }
+                (true, ..) => Some((!on, Kinds::ALL)),
+                (.., true) => Some((!on, self.freezer.kinds)),
                 _ => None,
             };
         }
@@ -585,7 +611,7 @@ impl Studio {
             "{all}-click to freeze or unfreeze all tracks, {some}-click only the kinds chosen with a right-click"
         ));
         if let Some((freeze, kinds)) = want
-            && let Err(e) = self.freeze(&self.every_track(kinds), freeze)
+            && let Err(e) = self.freeze(&self.every_track(kinds, freeze), freeze)
         {
             self.status = match freeze {
                 true => format!("Error · {e}"),
