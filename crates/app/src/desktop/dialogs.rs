@@ -349,6 +349,7 @@ impl Studio {
             }
         });
         if done {
+            self.choose_again();
             return;
         }
         if !ok {
@@ -375,7 +376,11 @@ impl Studio {
             }
         };
         if let Err(e) = result {
+            self.choose_again();
             self.status = format!("Error · {e}");
+        }
+        if self.dialog.is_none() {
+            self.board.before = None;
         }
     }
 }
