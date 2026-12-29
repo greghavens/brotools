@@ -74,6 +74,7 @@ impl Session {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             split_stereo: false,
+            container: Default::default(),
             tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)
