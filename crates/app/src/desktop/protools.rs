@@ -85,6 +85,9 @@ fn keep_marks(read: &mut Session, known: &Session) {
         let own = track.name.strip_prefix(&to.name).unwrap_or(&track.name);
         Some((own, Some(to.props.mark.id()?)))
     }
+    fn roles(doc: &Session) -> Vec<Option<(&str, Option<u64>)>> {
+        (0..doc.tracks.len()).map(|i| role(doc, i)).collect()
+    }
     for track in read.tracks.iter_mut().filter(|t| t.origin.is_some()) {
         let same = known.tracks.iter().filter(|t| t.origin == track.origin);
         if let Some(same) = only(same) {
@@ -93,11 +96,6 @@ fn keep_marks(read: &mut Session, known: &Session) {
     }
     // Such buses can play into each other. Each round reaches one further.
     loop {
-        let roles = |doc: &Session| {
-            (0..doc.tracks.len())
-                .map(|i| role(doc, i))
-                .collect::<Vec<_>>()
-        };
         let (here, there) = (roles(read), roles(known));
         let open = |i: &usize| read.tracks[*i].props.mark.id().is_none();
         let found = (0..here.len()).filter(open).filter_map(|i| {
