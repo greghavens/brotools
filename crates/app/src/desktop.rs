@@ -1105,7 +1105,7 @@ impl Studio {
                     let to = self.cursor;
                     self.end_playback("Stopped");
                     self.cursor = to;
-                    return self.run(Action::Play);
+                    return self.play_on();
                 }
                 if self.paused && self.prepared != self.setup() {
                     // This stream still folds positions into its old loop.
@@ -1401,6 +1401,20 @@ impl Studio {
             }
         }
         Ok(player)
+    }
+    /// Play from the cursor to the end of the session, whatever else the Play
+    /// button would do now.
+    fn play_on(&mut self) -> Result<()> {
+        let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
+            return Ok(());
+        };
+        let mut player = self.player(&doc)?;
+        player.seek(self.cursor);
+        self.playback = Some(self.start(player)?);
+        self.scrolling.watch(true);
+        self.transport_status = "Playing".into();
+        self.playback_warning.clear();
+        Ok(())
     }
     fn end_playback(&mut self, reason: &str) {
         if let Some(live) = &mut self.tape.live {
