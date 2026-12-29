@@ -132,3 +132,27 @@ fn signed_odd_mono_padding_and_integer_extended_rate() -> Result<()> {
     assert_eq!(data, [[-1.; 2], [1. / 128.; 2], [127. / 128.; 2], [0.; 2]]);
     Ok(())
 }
+
+#[test]
+fn a_recording_that_broke_off_opens_by_itself() -> Result<()> {
+    use brotools_engine::{Container, Depth, WavTake};
+    let temp = tempfile::tempdir()?;
+    for depth in Depth::ALL {
+        let path = temp.path().join(format!("{depth:?}.aif"));
+        let out = fs::File::create(&path)?;
+        let mut take = WavTake::within(Container::Aiff, out, 1, 48_000, depth)?;
+        (0..40).try_for_each(|n| take.write_sample(n as f32 / 64.))?;
+        take.finalize()?;
+        drop(take);
+        // More audio than any size counts, and the first size cut in two.
+        let mut bytes = fs::read(&path)?;
+        bytes.extend([1; 24]);
+        bytes[6] = 0xff;
+        fs::write(&path, &bytes)?;
+        let root = temp.path().join(format!("{depth:?}"));
+        let doc = Session::load(&convert(&path, temp.path(), &root)?)?;
+        assert_eq!(doc.tracks[0].clips[0].frames, 40, "{depth:?}");
+        assert_eq!(fs::read(root.join("Source.aiff"))?, bytes);
+    }
+    Ok(())
+}
