@@ -1204,13 +1204,61 @@ fn silenced(surface: bool) -> Result<()> {
     assert!(every(&room.step(1), [0.1; 2]));
     Ok(())
 }
+#[derive(Clone, Copy)]
+enum Tried {
+    Note(usize),
+    Clip { reverse: bool },
+}
+/// Hear something beside the transport for a moment.
+fn try_out(room: &mut Room, what: Tried) -> Result<()> {
+    match what {
+        Tried::Note(synth) => {
+            room.studio.sound_note(synth, 60, 100);
+            room.step(4);
+        }
+        Tried::Clip { reverse } => {
+            room.studio.selection = Some((0, 0));
+            room.studio.preview_first(reverse)?;
+            let since = Instant::now();
+            while room.studio.suites.busy() {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(5));
+                room.studio.poll_audiosuite(&room.ctx);
+            }
+            assert!(room.studio.suites.previews(), "{}", room.studio.status);
+            // A reverb alone answers a little later.
+            assert!(room.step(20).iter().any(|x| *x != 0.));
+            room.studio.quiet_audiosuite();
+            room.step(4);
+        }
+    }
+    Ok(())
+}
 #[test]
-fn a_pause_goes_on_from_there_after_a_note_was_tried() -> Result<()> {
-    let mut room = Room::new()?;
-    let synth = instrument(&mut room, 480)?;
+fn a_pause_goes_on_from_there_after_a_preview() -> Result<()> {
+    let clip = |reverse| Tried::Clip { reverse };
+    for n in 0..5 {
+        let mut room = Room::new()?;
+        let note = Tried::Note(instrument(&mut room, 480)?);
+        let verb = brotools_engine::plugins::spec("verb").ok_or("no plug-in")?;
+        room.studio.open_audiosuite(verb);
+        let tries = [
+            [note, note],
+            [clip(false), clip(false)],
+            [clip(true), clip(true)],
+            [note, clip(false)],
+            [clip(true), note],
+        ][n];
+        goes_on(&mut room, tries).map_err(|e| format!("case {n}: {e}"))?;
+    }
+    Ok(())
+}
+fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
     (room.studio.rolls.amounts, room.studio.rolls.on) = ([4000, 0], [true, false]);
     let at = |room: &Room| room.studio.playback.as_ref().unwrap().ctrl.cursor();
     let pause = |room: &mut Room| -> Result<u64> {
+        // No clip is selected, so the cursor alone says where to start.
+        room.studio.selection = None;
         room.studio.run(Action::Seek(20_000))?;
         room.play()?;
         assert_eq!(at(room), 16_000);
@@ -1219,24 +1267,23 @@ fn a_pause_goes_on_from_there_after_a_note_was_tried() -> Result<()> {
         assert!(room.studio.paused);
         let there = at(room);
         assert!(there > 16_000);
-        // More than one note can be tried meanwhile.
-        for _ in 0..2 {
-            room.studio.sound_note(synth, 60, 100);
-            room.step(4);
+        for what in tries {
+            try_out(room, what)?;
         }
         assert!(room.studio.playback.is_none());
         Ok(there)
     };
-    let there = pause(&mut room)?;
+    let there = pause(room)?;
     room.studio.run(Action::Play)?;
-    assert!(at(&room).abs_diff(there) <= 512, "{there} {}", at(&room));
+    assert!(at(room).abs_diff(there) <= 512, "{there} {}", at(room));
     // After Stop a start is a new one, with its pre-roll.
     room.studio.run(Action::Stop)?;
     room.step(4);
-    pause(&mut room)?;
+    pause(room)?;
     room.studio.run(Action::Stop)?;
+    room.studio.selection = None;
     room.studio.run(Action::Seek(20_000))?;
     room.studio.run(Action::Play)?;
-    assert_eq!(at(&room), 16_000);
+    assert_eq!(at(room), 16_000);
     Ok(())
 }
