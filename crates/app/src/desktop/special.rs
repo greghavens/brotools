@@ -229,6 +229,9 @@ impl Studio {
                 let held = self.clipboard.as_ref().ok_or("copy notes first")?;
                 let span = self.span.as_ref().filter(|_| self.ranged());
                 let span = span.ok_or("select a range to fill first")?;
+                if !doc.holds_ticks(&span.range())? {
+                    return Err(clipboard::SHORT.into());
+                }
                 for (i, new) in held.tunes(doc, held.upper(doc, span))? {
                     doc.paste_notes(i, span.range(), new, Paste::Replace)?;
                 }
