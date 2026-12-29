@@ -73,10 +73,11 @@ fn old() -> [Vec<u8>; 3] {
     assert!(old != out.bytes);
     [raw, out.bytes, old]
 }
-const ALL: [&str; 5] = [
+const ALL: [&str; 6] = [
     "Mono: volume",
     "Mono: mute",
-    "Wide: pan",
+    "Wide: left pan",
+    "Wide: right pan",
     "Hall: volume",
     "Keys: mute",
 ];
@@ -103,13 +104,13 @@ fn old_second_values_are_repaired_only_if_the_user_says_so() {
     assert!(out.bytes == old && out.missing.is_empty());
     out.answer_seconds(false).unwrap();
     assert_eq!(names(&out.seconds.left), ALL);
-    assert!(out.bytes == old && counts(&out) == [0, 0, 5, 0]);
+    assert!(out.bytes == old && counts(&out) == [0, 0, 6, 0]);
     // Nothing was saved, so nothing is remembered.
     let mut out = original.rewrite(&now).unwrap();
-    assert_eq!(counts(&out), [5, 0, 0, 0]);
+    assert_eq!(counts(&out), [6, 0, 0, 0]);
     out.answer_seconds(true).unwrap();
     assert_eq!(names(&out.seconds.repaired), ALL);
-    assert!(out.bytes == good && counts(&out) == [0, 5, 0, 0]);
+    assert!(out.bytes == good && counts(&out) == [0, 6, 0, 0]);
 }
 #[test]
 fn an_answer_lasts_until_the_file_is_opened_again() {
@@ -124,7 +125,7 @@ fn an_answer_lasts_until_the_file_is_opened_again() {
         assert!(fs::read(&song.path).unwrap() == *saved);
         // The document that was opened still has them.
         let same = original.rewrite(&now).unwrap();
-        let after = [0, 0, if repair { 0 } else { 5 }, 0];
+        let after = [0, 0, if repair { 0 } else { 6 }, 0];
         assert!(same.bytes == *saved && counts(&same) == after);
         mute(&mut now, "Wide");
         let out = original.rewrite(&now).unwrap();
@@ -140,7 +141,7 @@ fn an_answer_lasts_until_the_file_is_opened_again() {
         for path in [&song.path, &copy] {
             let again = open(path, &Choices::default()).unwrap();
             let out = again.original.unwrap().rewrite(&again.session).unwrap();
-            let asked = if repair { 0 } else { 5 };
+            let asked = if repair { 0 } else { 6 };
             assert_eq!(counts(&out), [asked, 0, 0, 0], "{}", path.display());
         }
         // An answer that comes with a copy counts for it, and not for the file.
@@ -183,12 +184,102 @@ fn put(at: usize, value: i32) -> impl FnMut(&mut Vec<u8>) {
 }
 /// The fader and the mute of a strip below a VCA master, both old.
 fn below() -> Vec<u8> {
+    grouped(order::table(&[order::group_of("Two", &[0, 3], 1)]))
+}
+fn grouped(groups: Vec<u8>) -> Vec<u8> {
     let mut all = blocks();
-    let one = [&1u32.to_le_bytes()[..], &order::group_of("Two", &[0, 3], 1)].concat();
-    all.push(block(0x202b, 1, &[&one[..], &one, &[0, 0]].concat()));
+    all.push(groups);
     let raw = document(&all, 0xc5);
     let raw = with(&raw, 0, &mut put(87, -70));
     with(&raw, 0, &mut put(91, 1))
+}
+#[test]
+fn each_side_of_a_panner_is_asked_about() {
+    let raw = old()[2].clone();
+    let song = Song::new(&raw);
+    let (mut now, mut original) = song.open();
+    let right = |now: &mut Session, to| {
+        let wide = now.tracks.iter_mut().find(|t| t.name == "Wide").unwrap();
+        std::mem::replace(&mut wide.pan.as_mut().unwrap().right, to)
+    };
+    let was = right(&mut now, Some(0.75));
+    let mut out = original.rewrite(&now).unwrap();
+    let shown = out.seconds.open.clone();
+    assert!(names(&shown).contains(&"Wide: left pan"));
+    assert!(!names(&shown).contains(&"Wide: right pan"));
+    out.answer_seconds(true).unwrap();
+    original.replace(out).unwrap();
+    right(&mut now, was);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(names(&out.seconds.open), ["Wide: right pan"]);
+    assert!(out.seconds.open != shown);
+}
+#[test]
+fn strips_with_one_identifier_are_asked_about_apart() {
+    let tracks = [("Hall", 1), ("Mono", 2), ("Wide", 3), ("Room", 1)];
+    let raw = document(
+        &super::super::index::tables_with(names::with(&tracks)),
+        0xc5,
+    );
+    let raw = with(&raw, 0, &mut put(91, 1));
+    let raw = with(&raw, 3, &mut put(91, 1));
+    for repair in [false, true] {
+        let song = Song::new(&raw);
+        let (mut now, mut original) = song.open();
+        mute(&mut now, "Room");
+        let mut out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, Vec::<String>::new());
+        assert_eq!(names(&out.seconds.open), ["Hall: mute"]);
+        let shown = out.seconds.open.clone();
+        out.answer_seconds(repair).unwrap();
+        original.replace(out).unwrap();
+        mute(&mut now, "Room");
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(names(&out.seconds.open), ["Room: mute"]);
+        assert!(out.seconds.open != shown);
+        // The answer still counts for the other one.
+        assert_eq!(names(&out.seconds.left).len(), usize::from(!repair));
+    }
+}
+#[test]
+fn groups_that_cannot_be_read_protect_every_volume() {
+    let whole = order::table(&[order::group_of("Two", &[0, 3], 1)]);
+    let two = 2u32.to_le_bytes();
+    for (what, groups) in [
+        ("no rows", block(0x202b, 1, &1u32.to_le_bytes())),
+        (
+            "less than the number",
+            block(0x202b, 1, &[&two[..], &whole[13..]].concat()),
+        ),
+        ("nothing", block(0x202b, 1, &[])),
+    ] {
+        let raw = grouped(groups);
+        let song = Song::new(&raw);
+        let (mut now, original) = song.open();
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(names(&out.seconds.stuck), ["Mono: volume"], "{what}");
+        assert_eq!(names(&out.seconds.open), ["Mono: mute"], "{what}");
+        let mono = now.tracks.iter_mut().find(|t| t.name == "Mono").unwrap();
+        mono.gain = 0.5;
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Mono: fader"], "{what}");
+        assert_eq!(volumes(&out.bytes, "Mono"), (0, Some(-70), vec![0]));
+    }
+    // Nor does a list without groups hide a master that is in the mixer.
+    for (master, stuck) in [(false, 0), (true, 1)] {
+        let mut all = names::with(&[("Mono", 1), ("Wide", 2), ("Master", 3)]);
+        all.push(order::table(&[]));
+        let strips = all.iter_mut().find(|b| b[7..9] == [0x24, 0x26]).unwrap();
+        let mut at = (7..strips.len()).filter(|&n| strips[n - 7] == 0x5a);
+        let at = at.find(|&n| strips[n..n + 2] == [0x1d, 0x26]).unwrap();
+        strips[at] += if master { 2 } else { 0 };
+        let raw = with(&document(&all, 0xc5), 0, &mut put(87, -70));
+        assert_eq!(order::has_master(&raw), master);
+        let song = Song::new(&raw);
+        let (now, original) = song.open();
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(counts(&out), [1 - stuck, 0, 0, stuck]);
+    }
 }
 #[test]
 fn a_volume_below_a_vca_master_is_never_repaired() {
@@ -278,7 +369,10 @@ fn a_panner_that_moves_can_have_old_values() {
     let song = Song::new(&behind(&good.bytes, &raw));
     let (now, original) = song.open();
     let mut out = original.rewrite(&now).unwrap();
-    assert_eq!(names(&out.seconds.open), ["Wide: pan"]);
+    assert_eq!(
+        names(&out.seconds.open),
+        ["Wide: left pan", "Wide: right pan"]
+    );
     out.answer_seconds(true).unwrap();
     assert!(out.bytes == good.bytes);
 }
