@@ -1191,6 +1191,7 @@ fn live_inputs_stay_out_of_frozen_buses() -> Result<()> {
             strips.render(
                 &mut own,
                 &mut buses,
+                None,
                 |_| true,
                 |_, _, x| {
                     x.iter_mut().step_by(7).for_each(|x| *x = [0.5; 2]);

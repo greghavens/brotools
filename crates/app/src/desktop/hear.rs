@@ -443,6 +443,18 @@ impl Studio {
         self.ears.ear = Some((want.clone(), ear));
         Ok(())
     }
+    /// Has the player send what it plays to the key inputs of tracks that may be
+    /// heard live. Playback goes on without that.
+    pub(super) fn add_keys(&mut self, played: &Session, player: &mut Player) {
+        let Some(doc) = &self.doc else { return };
+        // Any of them can be armed while it plays.
+        let live = all(doc).iter().map(|l| l.track).collect();
+        let sources = doc.key_sources(&live);
+        let (path, pool) = (&self.path, &mut self.pool);
+        if let Err(e) = played.add_keys(player, path, pool, &sources, overdub::CHUNK) {
+            self.status = format!("Error · inputs do not hear their key tracks: {e}");
+        }
+    }
     /// Plays from the next block on. Inputs heard meanwhile go on.
     pub(super) fn start(&mut self, player: Player) -> Result<Playback> {
         self.open_out(player.sample_rate())?.play(player, None)

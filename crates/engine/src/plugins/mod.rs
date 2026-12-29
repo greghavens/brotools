@@ -163,6 +163,15 @@ pub(super) trait Process: Send {
     fn set(&mut self, params: &[f32]);
     /// Returns the largest gain reduction in dB, zero or negative.
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32;
+    /// The same, but whoever listens to the key hears `own` instead.
+    fn run_apart(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        _own: Option<&[Frame]>,
+    ) -> f32 {
+        self.run(audio, key)
+    }
     fn reset(&mut self);
     fn latency(&self) -> usize {
         0
@@ -340,6 +349,9 @@ struct Slot {
     process: Box<dyn Process>,
     spec: &'static Spec,
     live: Arc<Live>,
+    /// What the controls were at the start of the block.
+    want: Vec<f32>,
+    on: bool,
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
@@ -389,6 +401,8 @@ impl Rack {
                 process,
                 spec,
                 live,
+                want: values.clone(),
+                on: !insert.bypass,
                 current: values,
                 key,
                 feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
@@ -401,6 +415,24 @@ impl Rack {
             late += own;
         }
         (rack, controls)
+    }
+    /// Read the controls, for all of the next block.
+    pub fn aim(&mut self) {
+        for slot in &mut self.slots {
+            slot.on = !slot.live.bypass.load(Relaxed);
+            for (want, live) in slot.want.iter_mut().zip(&slot.live.values) {
+                *want = f32::from_bits(live.load(Relaxed));
+            }
+        }
+    }
+    /// Take what the same inserts elsewhere have read.
+    pub fn follow(&mut self, other: &Self) {
+        for (slot, other) in self.slots.iter_mut().zip(&other.slots) {
+            slot.on = other.on;
+            for (want, other) in slot.want.iter_mut().zip(&other.want) {
+                *want = *other;
+            }
+        }
     }
     /// Hand over what the session plays.
     pub fn attach(&mut self, notes: &Cues, beats: &Cues) {
@@ -422,13 +454,20 @@ impl Rack {
             }
         }
     }
-    /// `from` is the session frame of the first sample.
-    pub fn run(&mut self, audio: &mut [Frame], keys: &[[Frame; TILE]], from: u64) {
+    /// `from` is the session frame of the first sample. `own` has what there is
+    /// to listen to in each key, or nothing if that is the key itself.
+    pub fn run(
+        &mut self,
+        audio: &mut [Frame],
+        keys: &[[Frame; TILE]],
+        own: &[[Frame; TILE]],
+        from: u64,
+    ) {
         for slot in &mut self.slots {
-            slot.run(audio, keys, from);
+            slot.run(audio, keys, own, from);
         }
     }
-    /// Return to a freshly prepared state at the current settings.
+    /// Return to a freshly prepared state at the settings last read.
     pub fn reset(&mut self) {
         for slot in &mut self.slots {
             slot.process.reset();
@@ -442,14 +481,16 @@ impl Rack {
         }
     }
     pub fn tail(&self) -> f64 {
-        let active = self.slots.iter().filter(|s| s.blend > 0.);
+        let active = self.slots.iter().filter(|s| s.sounds());
         active.map(|s| s.process.tail()).sum()
     }
-    /// Whether the insert reading this key buffer passes it on as audio.
+    /// Whether the insert reading this key buffer passes it on as audio, or
+    /// will by the end of the block.
     pub fn hears(&self, key: usize) -> bool {
         self.slots.iter().any(|s| {
             let listen = s.spec.params.iter().position(|p| p.id == "key_listen");
-            s.blend > 0. && s.key == Some(key) && listen.is_some_and(|i| s.current[i] > 0.5)
+            let on = |i: usize| s.current[i].max(s.want[i]) > 0.5;
+            s.sounds() && s.key == Some(key) && listen.is_some_and(on)
         })
     }
 }
@@ -462,12 +503,12 @@ fn bounded(x: f32) -> f32 {
     }
 }
 impl Slot {
+    /// It is not bypassed all through this block.
+    fn sounds(&self) -> bool {
+        self.on || self.blend > 0.
+    }
     fn target(&self) -> f32 {
-        if self.live.bypass.load(Relaxed) {
-            0.
-        } else {
-            1.
-        }
+        if self.on { 1. } else { 0. }
     }
     /// Move the controls part of the way to their live values.
     fn steer(&mut self, share: f32) {
@@ -475,10 +516,10 @@ impl Slot {
         for ((now, want), p) in self
             .current
             .iter_mut()
-            .zip(&self.live.values)
+            .zip(&self.want)
             .zip(self.spec.params)
         {
-            let want = f32::from_bits(want.load(Relaxed));
+            let want = *want;
             if *now == want || p.structural {
                 continue;
             }
@@ -495,7 +536,13 @@ impl Slot {
             self.process.set(&self.current);
         }
     }
-    fn run(&mut self, mut audio: &mut [Frame], keys: &[[Frame; TILE]], frame: u64) {
+    fn run(
+        &mut self,
+        mut audio: &mut [Frame],
+        keys: &[[Frame; TILE]],
+        own: &[[Frame; TILE]],
+        frame: u64,
+    ) {
         let mut from = 0;
         if let Some(feed) = &mut self.feed {
             feed.enter(frame, audio.len());
@@ -511,13 +558,15 @@ impl Slot {
                 count = count.min(feed.quiet(from, count));
             }
             let (part, rest) = audio.split_at_mut(count);
-            self.part(part, self.key.map(|k| &keys[k][from..from + count]));
+            let place = self.key;
+            let [key, own] = [keys, own].map(|all| Some(&all.get(place?)?[from..from + count]));
+            self.part(part, key, own);
             self.clock -= count;
             from += count;
             audio = rest;
         }
     }
-    fn part(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) {
+    fn part(&mut self, audio: &mut [Frame], key: Option<&[Frame]>, own: Option<&[Frame]>) {
         for x in audio.iter_mut().flatten() {
             *x = bounded(*x);
         }
@@ -525,7 +574,7 @@ impl Slot {
         for (h, x) in held.iter_mut().zip(audio.iter()) {
             *h = self.dry.step(*x);
         }
-        let reduction = self.process.run(audio, key);
+        let reduction = self.process.run_apart(audio, key, own);
         // Processors work in double precision, so only the result can leave
         // the range. Hold it at the limit, sample by sample.
         let mut broken = false;

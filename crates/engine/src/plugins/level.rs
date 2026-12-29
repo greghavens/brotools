@@ -110,10 +110,18 @@ impl Process for Expander {
         self.key.set(&p[13..16]);
     }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        self.run_apart(audio, key, None)
+    }
+    fn run_apart(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        own: Option<&[Frame]>,
+    ) -> f32 {
         let mut most = 0f64;
         for (i, f) in audio.iter_mut().enumerate() {
             let x = f.map(|x| narrow(f64::from(x) * self.trims[0]));
-            let side = self.key.run(key.map_or(x, |k| k[i]));
+            let [side, heard] = (self.key).run(key.map_or(x, |k| k[i]), own.map(|o| o[i]));
             let want = self.want(db(peak(side)));
             // Away from rest for the loud modes, towards it for the quiet one.
             let rising = if self.mode == 0 {
@@ -139,7 +147,7 @@ impl Process for Expander {
             let g = gain(self.held) * (1. - self.dry) + self.dry;
             for ch in 0..2 {
                 self.lines[ch].push(x[ch].into());
-                self.heard[ch].push(side[ch].into());
+                self.heard[ch].push(heard[ch].into());
                 f[ch] = narrow(if self.key.listen {
                     self.heard[ch].tap(self.ahead)
                 } else {
@@ -381,7 +389,15 @@ impl Process for Bus {
             .set(&[p[0], ratio, p[2], p[3], knee, p[4], depth, p[5], p[6], p[7]]);
     }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
-        self.0.run(audio, key)
+        self.run_apart(audio, key, None)
+    }
+    fn run_apart(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        own: Option<&[Frame]>,
+    ) -> f32 {
+        self.0.run_apart(audio, key, own)
     }
     fn reset(&mut self) {
         self.0.reset();
