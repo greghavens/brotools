@@ -788,7 +788,7 @@ impl Studio {
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.rack.follow(&places, old, &doc);
                 // A session that was read again still has the same tracks.
-                for (old, place) in old.tracks.iter().zip(places) {
+                for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
                     if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
                         new.props.mark = old.props.mark;
                     }
