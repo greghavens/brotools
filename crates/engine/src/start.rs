@@ -70,44 +70,40 @@ impl Session {
     fn start_later(&mut self, to: u64) -> Result<()> {
         let mut song = self.gathered();
         let score = Score::compile(self)?;
+        // All places here are in 64ths of a tick, where every bar is whole,
+        // and all times in one exact unit from the first tick on.
+        let tempos = score.tempo_events();
+        let hz = u128::from(self.sample_rate);
+        let now = u128::from(to - song.start) * u128::from(song.ppq) * 64_000_000;
+        let time = |place: u128| {
+            let own = tempos.partition_point(|t| u128::from(t.0) * 64 <= place) - 1;
+            let (tick, base, tempo) = tempos[own];
+            (base * 64 + (place - u128::from(tick) * 64) * u128::from(tempo)) * hz
+        };
+        let own = tempos.partition_point(|t| t.1 * 64 * hz <= now) - 1;
+        let (tick, base, tempo) = tempos[own];
+        let since = now - base * 64 * hz;
+        let place = u128::from(tick) * 64 + since / (u128::from(tempo) * hz);
+        let tick = u64::try_from(place / 64)?;
         let all = meters(&song);
-        let tick = score.tick_at_frame(to)?;
         let four = (&0, &Meter::default());
         let (&from, meter) = all.range(..=tick).next_back().unwrap_or(four);
+        let (from, long) = (u128::from(from) * 64, u128::from(meter.bar(song.ppq)));
+        let here = from + (place - from) / long * long;
         // A new meter begins a bar, however short the one ahead of it is.
-        let next = all.range(tick + 1..).next().map(|m| *m.0);
-        let long = u128::from(meter.bar(song.ppq));
-        let bars = u128::from(tick - from) * 64 / long;
-        // Where a bar begins: the tick, and the 64ths of one behind it.
-        let edge = |bars: u128| -> Result<(u64, u128)> {
-            let (at, rest) = (bars * long / 64, bars * long % 64);
-            let at = u64::try_from(u128::from(from) + at)?;
-            Ok(match next.filter(|n| *n <= at + u64::from(rest > 0)) {
-                Some(next) => (next, 0),
-                None => (at, rest),
-            })
+        let next = all.range(tick + 1..).next().map(|m| u128::from(*m.0) * 64);
+        let next = (here + long).min(next.unwrap_or(u128::MAX));
+        let there = match time(next) - now <= now - time(here) {
+            true => next,
+            false => here,
         };
-        let (here, there) = (edge(bars)?, edge(bars + 1)?);
-        // How far that is from the place, in 64ths of a sample.
-        let away = |(at, rest): (u64, u128)| -> Result<u128> {
-            let start = u128::from(score.frame_at_tick(at)?);
-            let long = match rest {
-                0 => 0,
-                _ => u128::from(score.frame_at_tick(at + 1)?) - start,
-            };
-            Ok((start * 64 + rest * long).abs_diff(u128::from(to) * 64))
-        };
-        let (there, rest) = if away(there)? <= away(here)? {
-            there
-        } else {
-            here
-        };
-        if (there, rest) == (0, 0) {
+        if there == 0 {
             return Err(NEAR.into());
         }
-        if rest > 0 {
+        if !there.is_multiple_of(64) {
             return Err(NO_TICK.into());
         }
+        let there = u64::try_from(there / 64)?;
         let cut = 0..there;
         for (track, notes) in self.tracks.iter().zip(&score.notes) {
             let Some(midi) = &track.midi else { continue };
