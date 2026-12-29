@@ -112,6 +112,9 @@ pub(super) struct Editing {
     pub made: Option<tools::Span>,
     /// The edit under way leaves every clip its place in the list.
     pub steady: bool,
+    /// Something was copied, which the clipboard of the system has to show, or
+    /// it sends no Paste.
+    pub label: bool,
 }
 /// A selection to come back to.
 #[derive(Clone)]
@@ -531,7 +534,7 @@ impl Studio {
     }
     /// The same for an edit. What belongs to a picked clip changes as one, so
     /// all of it has to show.
-    fn work(&self) -> Result<Area> {
+    pub(super) fn work(&self) -> Result<Area> {
         let area = self.area()?;
         match area.hidden && !self.ranged() {
             true => Err(HIDDEN.into()),
