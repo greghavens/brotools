@@ -754,6 +754,7 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        input: None,
         origin: None,
         pan_points: Default::default(),
         inserts: vec![],

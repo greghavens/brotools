@@ -120,10 +120,19 @@ pub(super) struct Meters {
     pub ahead: bool,
 }
 impl Meters {
-    pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>, count: usize) {
+    /// The playback of the tracks in `other` is silent and not shown.
+    pub fn listen(
+        &mut self,
+        mixer: Option<&brotools_engine::Mixer>,
+        count: usize,
+        other: &std::collections::BTreeSet<usize>,
+    ) {
         self.strips.resize(count, Meter::default());
         for (i, meter) in self.strips.iter_mut().enumerate() {
-            let fresh = mixer.map(|m| m.take_peaks(i)).unwrap_or_default();
+            let mut fresh = mixer.map(|m| m.take_peaks(i)).unwrap_or_default();
+            if other.contains(&i) {
+                fresh = Default::default();
+            }
             let bars = meter.level.iter_mut().flatten();
             for (bar, peak) in bars.zip(fresh.into_iter().flatten()) {
                 *bar = (*bar * 0.9).max(peak);
@@ -134,6 +143,18 @@ impl Meters {
             }
             meter.peak = fresh[1].into_iter().fold(meter.peak, f32::max);
         }
+    }
+    /// The input of a track that records takes the place of its playback.
+    pub fn feed(&mut self, i: usize, levels: [[f32; 2]; 2]) {
+        let Some(meter) = self.strips.get_mut(i) else {
+            return;
+        };
+        let bars = meter.level.iter_mut().flatten();
+        for (bar, peak) in bars.zip(levels.into_iter().flatten()) {
+            *bar = bar.max(peak);
+            meter.clipped |= peak >= 1.;
+        }
+        meter.peak = levels[1].into_iter().fold(meter.peak, f32::max);
     }
     /// A new stream starts with the lights off.
     pub fn clear(&mut self) {
@@ -225,6 +246,7 @@ impl Studio {
                         color: tracks::color(doc, i),
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, track),
+                        arm: self.arm.lamp(i, self.io.width(true)),
                         picked: chosen.contains(&i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,
@@ -278,6 +300,8 @@ impl Studio {
                 self.solo.press(doc, i, how);
                 self.mix();
             }
+            Ask::Arm(how) => self.arm(i, how),
+            Ask::Source(choice) => self.choose_source(i, choice),
             Ask::MuteAll(mute) => {
                 self.mix_before.get_or_insert_with(|| doc.clone());
                 doc.tracks.iter_mut().for_each(|t| t.mute = mute);
@@ -401,6 +425,7 @@ struct Strip<'a> {
     color: C,
     solo: bool,
     safe: bool,
+    arm: arm::Lamp,
     picked: bool,
     meter: Meter,
     ahead: bool,
@@ -480,7 +505,9 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
             .rect_filled(at(y + 2., 3., 49., part), 2., SHADE);
         head(ui, y, "I / O");
         if sounds {
-            tracks::source(ui, at(y + 14., 5., 17., slot), track);
+            let place = at(y + 14., 5., 17., slot);
+            let choice = arm::source(ui, place, track, look.arm.width);
+            ask = choice.map(Ask::Source).or(ask);
             ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.buses).or(ask);
         }
         if vca {
@@ -530,6 +557,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         },
         track,
         (look.solo, look.safe),
+        look.arm,
     )
     .or(ask);
     let mut gain = track.gain;
@@ -816,10 +844,10 @@ mod tests {
     #[test]
     fn meters_fall_and_the_clip_light_stays() {
         let mut meters = Meters::default();
-        meters.listen(None, 1);
+        meters.listen(None, 1, &Default::default());
         meters.strips[0].level[1] = [1., 0.5];
         meters.strips[0].clipped = true;
-        (0..200).for_each(|_| meters.listen(None, 1));
+        (0..200).for_each(|_| meters.listen(None, 1, &Default::default()));
         assert_eq!(meters.strips[0].level[1], [0.; 2]);
         assert!(meters.strips[0].clipped);
     }
@@ -999,7 +1027,7 @@ mod tests {
     fn another_session_starts_with_dark_meters() -> Result<()> {
         let mut window = Window::new()?;
         let path = window.studio.path.clone();
-        window.studio.meters.listen(None, 1);
+        window.studio.meters.listen(None, 1, &Default::default());
         window.studio.meters.strips[0].clipped = true;
         window.studio.run(Action::Open(path))?;
         assert!(window.studio.meters.strips.iter().all(|m| !m.clipped));

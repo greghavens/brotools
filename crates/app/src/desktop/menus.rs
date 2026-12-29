@@ -156,7 +156,18 @@ impl Studio {
                     self.solo.choices(ui);
                     later(ui, &["Momentary"]);
                 });
-                later(ui, &["Destructive Record", "Loop Record", "QuickPunch"]);
+                later(ui, &["Destructive Record"]);
+                let mut on = self.tape.mode == live::Mode::Loop;
+                let still = self.tape.live.is_none();
+                let press = ui.add_enabled(still, egui::Checkbox::new(&mut on, "Loop Record"));
+                if press.changed() {
+                    self.tape.mode = if on {
+                        live::Mode::Loop
+                    } else {
+                        live::Mode::Normal
+                    };
+                }
+                later(ui, &["QuickPunch"]);
                 later(ui, &["Pre/Post-Roll", "Dynamic Transport", "Click"]);
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
                 ui.menu_button("Edit Window Scrolling", |ui| {

@@ -336,15 +336,19 @@ impl Studio {
         }
         for (desk, event) in heard {
             // An event of this same batch may have started the recording.
+            let rolling = self.tape.live.is_some();
             let recording = self.recording.is_some();
             if let Event::Button { button, down: true } = event
-                && recording
+                && (recording || rolling)
+                && matches!(button, Button::Stop | Button::Play | Button::Record)
             {
-                stop |= matches!(button, Button::Stop | Button::Play | Button::Record);
+                stop = true;
+                continue;
             }
             self.heed(desk, event, free && !recording);
         }
-        self.wind(ctx, free && self.recording.is_none());
+        let taping = self.recording.is_some() || self.tape.live.is_some();
+        self.wind(ctx, free && !taping);
         if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
             self.commit_pending_mix();
         }
@@ -383,6 +387,16 @@ impl Studio {
         self.action(Action::Seek(to.max(0.) as u64));
     }
     fn heed(&mut self, desk: usize, event: Event, free: bool) {
+        if matches!(
+            event,
+            Event::Button {
+                button: Button::Stop,
+                down: true
+            }
+        ) {
+            // Even behind a dialog, or a later Play would record.
+            self.tape.ready = false;
+        }
         // Holds are followed in every state, or one could last for ever.
         match event {
             Event::Touch { on, held } => {
@@ -442,6 +456,9 @@ impl Studio {
                     StripKey::Mute => self.turn(track, |t| t.mute = on),
                     StripKey::Solo if self.solo.has(i) != on => {
                         self.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
+                    }
+                    StripKey::Arm if self.arm.has(i) != on => {
+                        self.arm(i, arm::Press::Record(arm::Reach::One));
                     }
                     _ => {}
                 }
@@ -516,7 +533,8 @@ impl Studio {
                     self.answer(i, tracks::Ask::Rack(0));
                 }
             }
-            StripKey::Arm | StripKey::Auto => {}
+            StripKey::Arm => self.arm(i, arm::Press::Record(arm::Reach::One)),
+            StripKey::Auto => {}
         }
     }
     fn button(&mut self, button: Button) {
@@ -534,7 +552,7 @@ impl Studio {
             Button::Delete => self.deletion(),
             Button::Separate => self.separation(),
             Button::Record => {
-                if let Err(e) = self.begin_take(None) {
+                if let Err(e) = self.press_record() {
                     self.status = format!("Error · {e}");
                 }
                 return;
@@ -574,17 +592,17 @@ impl Studio {
             self.action(action);
         }
     }
-    fn shown(&self) -> State {
+    pub(super) fn shown(&self) -> State {
         let mut state = State {
             assignment: "PN".into(),
             ..State::default()
         };
         let playing = self.playback.is_some() && !self.paused;
-        let recording = self.recording.is_some();
+        let recording = self.recording.is_some() || self.tape.live.is_some();
         for (light, on) in [
             (Button::Play, playing || recording),
             (Button::Stop, !playing && !recording),
-            (Button::Record, recording),
+            (Button::Record, recording || self.tape.ready),
             (Button::Loop, self.cycle.enabled),
             (Button::ShowMix, self.view == mix::View::Mix),
             (Button::ShowEdit, self.view == mix::View::Edit),
@@ -644,7 +662,7 @@ impl Studio {
                     },
                     mute: t.mute,
                     solo: self.solo.has(i),
-                    arm: false,
+                    arm: self.arm.has(i),
                     select: picked == Some(i),
                     peak: bars.map(|level| 20. * level.log10()),
                     clip: meter.clipped,
@@ -1228,5 +1246,18 @@ mod tests {
             tablet.send_to(&osc(address, 0.25), listen)?;
         }
         Ok(())
+    }
+    #[test]
+    fn stop_takes_back_a_pressed_record() {
+        let mut studio = studio();
+        studio.button(Button::Record);
+        assert!(studio.tape.ready);
+        let stop = Event::Button {
+            button: Button::Stop,
+            down: true,
+        };
+        // A dialog holds the session.
+        studio.heed(0, stop, false);
+        assert!(!studio.tape.ready && studio.playback.is_none());
     }
 }

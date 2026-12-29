@@ -1,4 +1,5 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
+mod arm;
 mod automation;
 mod board;
 mod clip_view;
@@ -13,7 +14,9 @@ mod edits;
 mod faces;
 mod floats;
 mod groups;
+mod hear;
 mod icons;
+mod live;
 mod locations;
 mod media;
 mod menus;
@@ -207,11 +210,13 @@ struct Studio {
     powers: waves::Tiles,
     waves: waves::Waves,
     recording: Option<record::Recording>,
+    tape: live::Tape,
     playback: Option<Playback>,
     /// The open stream waits with its echoes intact.
     paused: bool,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
+    ears: hear::Ears,
     retiring: Option<(Playback, Instant)>,
     transport_status: String,
     playback_warning: String,
@@ -220,6 +225,7 @@ struct Studio {
     end: u64,
     selection: Option<(usize, usize)>,
     solo: solo::Solo,
+    arm: arm::Arm,
     floats: floats::Floats,
     palette: palette::Palette,
     scrolling: scrolling::Scrolling,
@@ -417,6 +423,10 @@ enum Action {
     Bounce,
     Play,
     Stop,
+    /// Record at once, or stop the running take.
+    Record,
+    /// Give up the running take and its audio.
+    Cancel,
     Undo(bool),
     Split,
     DuplicateTake(usize),
@@ -542,21 +552,71 @@ impl Studio {
         }
     }
     fn mix(&mut self) {
+        self.hold_strips();
+        self.ears.retry();
+        if let Some(doc) = &self.doc {
+            self.ears.level(doc, &self.solo);
+        }
         let mut current = true;
         if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
             match groups::levels(doc, &self.solo) {
                 Ok(levels) => {
-                    for (i, level) in levels.iter().enumerate() {
-                        current &= play.mixer.set(i, level);
+                    for (i, mut level) in levels.into_iter().enumerate() {
+                        level.mute |= self.silent(i, &doc.tracks[i]);
+                        current &= play.mixer.set(i, &level);
                     }
                 }
                 Err(_) => current = false,
             }
         }
-        if !current {
-            // The strip changed its kind of pan. Prepare again on the next play.
+        if !current && self.tape.live.is_none() {
+            // The strip was built for another kind of pan, or as a silent take.
+            // Prepare again on the next play.
             self.end_playback("Stopped to change the mix");
         }
+    }
+    /// A running take cannot stop to prepare a track again, so such a change is
+    /// taken back. The buttons then show what is heard.
+    fn hold_strips(&mut self) {
+        let (Some(_), Some(play), Some(doc)) = (&self.tape.live, &self.playback, &mut self.doc)
+        else {
+            return;
+        };
+        let misfits = |doc: &Session| {
+            let heard = doc.heard().ok();
+            let all = heard.iter().flat_map(|d| d.tracks.iter().enumerate());
+            let held = all.filter(|(i, t)| !play.mixer.fits(*i, t));
+            held.map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        let held = misfits(doc);
+        if held.is_empty() {
+            return;
+        }
+        let old = self.mix_before.as_ref();
+        for &i in &held {
+            let track = &mut doc.tracks[i];
+            match old.and_then(|d| d.tracks.get(i)) {
+                Some(old) => {
+                    track.mute = old.mute;
+                    // Only another kind of pan does not fit. A move does.
+                    if track.pan.is_some() != old.pan.is_some() {
+                        track.pan = old.pan;
+                    }
+                }
+                None => track.mute = true,
+            }
+        }
+        if !misfits(doc).is_empty()
+            && let Some(old) = old
+        {
+            // The mute of a folder or VCA master is what woke them.
+            for (track, old) in doc.tracks.iter_mut().zip(&old.tracks) {
+                track.mute = old.mute;
+            }
+        }
+        let names = held.iter().map(|&i| doc.tracks[i].name.as_str());
+        let names = names.collect::<Vec<_>>().join(", ");
+        self.status = format!("Error · {names} can only be heard after the recording");
     }
     fn travel(&mut self, done: usize) -> Result<()> {
         let Some(mut doc) = self.doc.clone() else {
@@ -564,7 +624,7 @@ impl Studio {
         };
         let from = self.history.done();
         // Solos follow every edit on the way, as single steps would have them.
-        let mut solo = self.solo.clone();
+        let (mut solo, mut arm) = (self.solo.clone(), self.arm.clone());
         let ids = self.surfaces.ids.clone();
         let mut places: Vec<_> = (0..doc.tracks.len()).map(Some).collect();
         let mut trail = plugins::Trail::new(&doc);
@@ -576,6 +636,7 @@ impl Studio {
             }
             solo.follow(&before, &doc);
             let step = solo::Solo::places(&before, &doc);
+            arm.follow(&step, &doc);
             trail.step(&step, &before, &doc);
             for place in &mut places {
                 *place = place.and_then(|i| step.get(i).copied().flatten());
@@ -592,6 +653,7 @@ impl Studio {
         }
         self.editing.lose();
         self.solo = solo;
+        self.arm = arm;
         self.surfaces.ids = ids;
         self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
@@ -601,6 +663,9 @@ impl Studio {
         Ok(())
     }
     fn refresh(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         let steady = std::mem::take(&mut self.editing.steady);
         self.commit_pending_mix();
         // Two tracks that differ only in color can have changed places.
@@ -656,6 +721,7 @@ impl Studio {
             Some(old) if self.path == path => {
                 self.solo.follow(old, &doc);
                 let places = solo::Solo::places(old, &doc);
+                self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.rack.follow(&places, old, &doc);
                 // A session that was read again still has the same tracks.
@@ -667,6 +733,8 @@ impl Studio {
             }
             _ => {
                 self.solo.reset();
+                self.arm.reset();
+                self.tape.ready = false;
                 self.rack.clear();
                 self.board.hidden = None;
                 self.surfaces.follow(&[], doc.tracks.len());
@@ -680,6 +748,7 @@ impl Studio {
         self.pool = pool;
         self.path = path;
         self.doc = Some(doc);
+        self.ears.stale();
         self.recovery.changed();
         self.end = end;
         self.cycle.resize(end);
@@ -694,6 +763,27 @@ impl Studio {
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
+        if let Some(live) = &mut self.tape.live {
+            return match a {
+                Action::Play | Action::Stop | Action::Record => {
+                    live.stop();
+                    Ok(())
+                }
+                Action::Cancel => {
+                    live.cancel();
+                    Ok(())
+                }
+                _ => Err(live::BUSY.into()),
+            };
+        }
+        if matches!(a, Action::Cancel) {
+            // The take is over already.
+            return Ok(());
+        }
+        let idle = self.playback.is_none() || self.paused;
+        if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
+            return self.record();
+        }
         self.commit_pending_mix();
         match a {
             Action::DuplicateTake(i) | Action::ChooseTake(i) | Action::CompTake(i) => {
@@ -934,25 +1024,10 @@ impl Studio {
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
-                let mut p = doc.metered(&self.path, &mut self.pool)?;
-                self.meters.clear();
+                let mut p = self.player(&doc.clone())?;
                 p.set_loop(self.cycle.active())?;
                 p.seek(self.cursor);
-                let m = p.mixer();
-                for (i, t) in doc.tracks.iter().enumerate() {
-                    if self.solo.hides(i, t) {
-                        let mut muted = t.clone();
-                        muted.mute = true;
-                        m.set(i, &muted);
-                    }
-                }
-                self.retiring = None;
-                self.playback = Some(output(
-                    p,
-                    self.io.output.as_deref(),
-                    self.io.block,
-                    self.io.output_pick,
-                )?);
+                self.playback = Some(self.start(p)?);
                 self.paused = false;
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
@@ -961,6 +1036,7 @@ impl Studio {
                 self.playback_warning.clear();
             }
             Action::Stop => {
+                self.tape.ready = false;
                 self.end_playback("Stopped");
                 self.cursor = 0;
                 self.transport_status = "Stopped".into();
@@ -1219,11 +1295,33 @@ impl Studio {
             self.io.output_pick,
         )
     }
+    /// Whether a recording is kept from sounding by other than its own mute.
+    fn silent(&self, i: usize, t: &brotools_engine::Track) -> bool {
+        self.solo.hides(i, t) || self.arm.only().contains(&i)
+    }
+    /// The session as the solo and input buttons leave it.
+    fn player(&mut self, doc: &Session) -> Result<Player> {
+        let player = doc.metered(&self.path, &mut self.pool)?;
+        self.meters.clear();
+        let m = player.mixer();
+        for (i, t) in doc.tracks.iter().enumerate() {
+            if self.silent(i, t) {
+                let mut muted = t.clone();
+                muted.mute = true;
+                m.set(i, &muted);
+            }
+        }
+        Ok(player)
+    }
     fn end_playback(&mut self, reason: &str) {
+        if let Some(live) = &mut self.tape.live {
+            // The stream has to stay until the take is finished.
+            return live.stop();
+        }
         self.paused = false;
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
-            if !p.ctrl.failed.load(Relaxed) && !p.ctrl.done.load(Relaxed) {
+            if !p.failed() && !p.ctrl.done.load(Relaxed) {
                 p.ctrl.retire.store(true, Relaxed);
                 self.retiring = Some((p, Instant::now()));
             }
@@ -1233,12 +1331,11 @@ impl Studio {
     fn poll_playback(&mut self, ctx: &egui::Context) {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
-        self.meters.listen(mixer, strips);
+        self.meters.listen(mixer, strips, self.arm.only());
         self.hear_load();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
-            self.peak = (self.peak * 0.90).max(f32::from_bits(p.ctrl.peak.swap(0, Relaxed) as u32));
-            if p.ctrl.failed.load(Relaxed) {
+            if p.failed() {
                 self.end_playback("Output stream error");
             } else if p.ctrl.done.load(Relaxed) {
                 let reason = if p.ctrl.requested_seek().is_some() {
@@ -1249,9 +1346,11 @@ impl Studio {
                 self.end_playback(reason);
             }
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else {
-            self.peak = 0.;
         }
+        self.poll_live(ctx);
+        self.poll_ears(ctx);
+        let fresh = self.ears.peak();
+        self.peak = fresh.map_or(0., |fresh| (self.peak * 0.90).max(fresh));
     }
     /// A selected range comes first, then the selected clip.
     fn deletion(&self) -> Action {
@@ -1294,6 +1393,9 @@ impl Studio {
             }
             if plain(egui::Key::R) {
                 self.open_routes();
+                return;
+            }
+            if self.arm_keys(ctx) {
                 return;
             }
             // The longer combinations come first, or the short ones take them.
@@ -1339,6 +1441,9 @@ impl Studio {
                 if pressed(all, key) {
                     return self.magnify(self.cursor, factor);
                 }
+            }
+            if ctx.input_mut(live::record_key) {
+                return self.action(Action::Record);
             }
             for (held, key, action) in [
                 (all | Modifiers::ALT, Key::B, Action::Bounce),
@@ -1438,7 +1543,7 @@ impl Studio {
 
 impl Studio {
     fn begin_take(&mut self, passes: Option<record::Passes>) -> Result<()> {
-        if self.recording.is_some() {
+        if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
         let Some(mut path) = FileDialog::new()
@@ -1464,6 +1569,7 @@ impl Studio {
             self.pool.retain_referenced(&self.path, doc, &self.history);
         }
         self.end_playback("Stopped");
+        self.ears.close();
         let take = record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),
@@ -1960,6 +2066,7 @@ impl Studio {
                     show: &self.show,
                     solo: self.solo.has(i),
                     safe: self.solo.safe(i, &doc.tracks[i]),
+                    arm: self.arm.lamp(i, self.io.width(true)),
                     picked: picks.contains(&i),
                     doc,
                     track: i,
@@ -2288,6 +2395,9 @@ impl Studio {
                         }
                     }
                 }
+                if let Some(live) = &self.tape.live {
+                    live.draw(&p, i, lane, x);
+                }
                 if let Some(span) = &self.span
                     && marked.contains(&i)
                     && !span.range().is_empty()
@@ -2475,7 +2585,7 @@ impl eframe::App for Studio {
         }
         if let Some((stream, since)) = &self.retiring {
             if stream.ctrl.done.load(Relaxed)
-                || stream.ctrl.failed.load(Relaxed)
+                || stream.failed()
                 || since.elapsed() > Duration::from_secs(1)
             {
                 self.retiring = None;
@@ -2550,7 +2660,9 @@ impl eframe::App for Studio {
                 mix::View::Mix => mix::View::Edit,
             };
         }
+        self.stop_keys(ctx);
         self.poll_playback(ctx);
+        self.poll_devices(ctx);
         let playing = self.playback.is_some() && !self.paused;
         self.scrolling.watch(playing);
         if !self.confirm_close
@@ -2734,12 +2846,16 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.poll_recovery(ctx);
-        // A take or a dialog can have begun since, and holds the session.
-        self.floats(ctx, free);
-        if self.surfaces(ctx, free && !self.taken())
-            && let Err(e) = self.finish_take()
-        {
-            self.status = format!("Error · {e}");
+        // A take or a dialog can have begun since, and holds the session. The
+        // faders of a surface go on working through a take on armed tracks.
+        let mut stop = self.floats(ctx, free) && self.tape.live.is_some();
+        stop |= self.surfaces(ctx, free && !self.asked());
+        if stop {
+            if let Some(live) = &mut self.tape.live {
+                live.stop();
+            } else if let Err(e) = self.finish_take() {
+                self.status = format!("Error · {e}");
+            }
         }
         self.closing(ctx);
     }
@@ -2747,6 +2863,11 @@ impl eframe::App for Studio {
 impl Studio {
     /// A recording or a dialog has the session to itself.
     fn taken(&self) -> bool {
+        self.tape.live.is_some() || self.asked()
+    }
+    /// The same but for a take on armed tracks, which leaves the transport and
+    /// the faders in use.
+    fn asked(&self) -> bool {
         self.recording.is_some()
             || self.confirm_close
             || self.scan.as_ref().is_some_and(|scan| !scan.dismissed)
@@ -2785,6 +2906,10 @@ impl Studio {
             // It can have begun in this very frame.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Export still writing · close when it completes".into();
+        } else if let Some(live) = &mut self.tape.live {
+            // The window stays until the take is safe, and then asks as usual.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            live.stop();
         } else if self.recording.is_some() {
             // The next frame offers to stop the take.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

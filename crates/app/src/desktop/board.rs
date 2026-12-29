@@ -846,6 +846,14 @@ impl Studio {
         later(ui, &["Freeze", "Commit…", "Bounce…"]);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
+        for (name, only) in [("Input Only", true), ("Auto Input", false)] {
+            let name = format!("Set Record Tracks to {name}");
+            let button = egui::Button::new(name).shortcut_text("Alt+K");
+            if ui.add_enabled(self.arm.any()[0], button).clicked() {
+                ui.close();
+                self.arm.set_input(only);
+            }
+        }
         let button = egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F");
         if ui.add_enabled(open, button).clicked() {
             ui.close();

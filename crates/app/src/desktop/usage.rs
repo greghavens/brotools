@@ -137,7 +137,7 @@ fn section(ui: &mut egui::Ui, name: &str, folded: &mut bool) -> bool {
 impl Studio {
     /// Take up what the audio callback measured since the last frame.
     pub(super) fn hear_load(&mut self) {
-        let fresh = self.playback.as_ref().map(|p| p.ctrl.load.swap(0, Relaxed));
+        let fresh = self.ears.load();
         let fresh = fresh.map(|f| f as f32 / 1000.);
         self.usage.load.hear(fresh, Instant::now());
     }
