@@ -67,6 +67,75 @@ impl Phrase {
             ..*self
         }
     }
+    /// The tick that an event goes by, which is the start of its note.
+    fn begins(&self, (e, note): &Part) -> u64 {
+        note.map_or(e.tick, |n| self.notes[n].start)
+    }
+    /// Every event counted from this tick.
+    fn whole(&self, at: u64) -> Vec<Option<u64>> {
+        vec![Some(at); self.events.len()]
+    }
+    /// Where the events go in a range that audio takes up, which can lie between
+    /// ticks. What starts past its end because of that alone moves back by a
+    /// tick, with everything else if there is room ahead. What a slower tempo
+    /// puts there stays there if `all` is wanted, and is left out if not.
+    fn beside_audio(
+        &self,
+        score: &Score,
+        range: &Range<u64>,
+        all: bool,
+    ) -> Result<Vec<Option<u64>>> {
+        let (at, end) = (
+            first_tick(score, range.start)?,
+            first_tick(score, range.end)?,
+        );
+        let late = score.frame_at_tick(at)? - range.start;
+        let last = end.saturating_sub(1).max(at);
+        let edge = score.frame_at_tick(last)?;
+        // How far an event moves back.
+        let back = |begins: u64| {
+            let tick = at.checked_add(begins).ok_or(FAR)?;
+            let place = score.frame_at_tick(tick)?;
+            let near = tick == last + 1 || place <= edge + 1;
+            let rounded = tick >= end && tick > last && near && place - late < range.end;
+            Ok::<_, Box<dyn std::error::Error>>(if rounded { tick - last } else { 0 })
+        };
+        let own = self.events.iter().map(|x| self.begins(x));
+        let own = own.collect::<Vec<_>>();
+        let moves = own.iter().map(|&b| back(b));
+        let moves = moves.collect::<Result<Vec<_>>>()?;
+        let most = moves.iter().copied().max().unwrap_or(0);
+        let together = most > 0 && own.iter().all(|b| *b >= most);
+        // The start of the same key can meet the end of the note before it.
+        let meets = |note: Option<usize>, back: u64| {
+            let note = note.map(|n| &self.notes[n]);
+            note.is_some_and(|n| {
+                let same = self.notes.iter().filter(|o| o.key == n.key);
+                same.clone()
+                    .any(|o| o.start < n.start && o.stop > n.start - back)
+            })
+        };
+        let mut out = Vec::with_capacity(own.len());
+        let mut starts = vec![None; self.notes.len()];
+        for (i, (_, note)) in self.events.iter().enumerate() {
+            let tick = at.checked_add(own[i]).ok_or(FAR)?;
+            let back = match moves[i] {
+                _ if together => most,
+                0 => 0,
+                back if meets(*note, back) => 0,
+                back => back,
+            };
+            // The start of a note, which comes first, stands for all of it.
+            let spot = match note {
+                Some(n) => *starts[*n].get_or_insert(self.spots[i]),
+                None => self.spots[i],
+            };
+            let fits = all || tick < end || moves[i] > 0;
+            let fits = fits || score.frame_at_tick(tick)? - range.start <= spot + late + 1;
+            out.push(fits.then_some(at - back));
+        }
+        Ok(out)
+    }
     /// How often this goes into a length, unless that makes too much.
     fn copies(&self, length: u64, own: u64) -> Result<u64> {
         if own == 0 {
@@ -563,17 +632,16 @@ impl Session {
     ) -> Result<bool> {
         let ticks = ticks(&Score::compile(self)?, &range)?;
         let times = new.copies(ticks.end - ticks.start, new.ticks)?;
-        let starts = (0..times).map(|n| ticks.start + n * new.ticks);
-        let starts = starts.collect::<Vec<_>>();
-        let inside = |at: u64, i: usize| {
-            let (e, note) = &new.events[i];
-            note.map_or(e.tick, |n| new.notes[n].start) < ticks.end - at
-        };
+        let copies = (0..times).map(|n| {
+            let at = ticks.start + n * new.ticks;
+            let begins = new.events.iter().map(|x| new.begins(x));
+            begins.map(|b| (b < ticks.end - at).then_some(at)).collect()
+        });
+        let copies = copies.collect::<Vec<_>>();
         let gone = (how == Paste::Replace).then_some(&ticks);
-        self.put(track, gone, new, &starts, inside)
+        self.put(track, gone, new, &copies)
     }
-    /// The same for a single copy, however long the range is. Rounding to ticks
-    /// can put a start just past the end, but costs no note.
+    /// The same for a single copy along with audio, however long the range is.
     pub fn paste_once(
         &mut self,
         track: usize,
@@ -583,27 +651,9 @@ impl Session {
     ) -> Result<bool> {
         let score = Score::compile(self)?;
         let ticks = ticks(&score, &range)?;
-        let late = score.frame_at_tick(ticks.start)? - range.start;
-        let mut begins = vec![None; new.notes.len()];
-        let mut fits = Vec::new();
-        for ((e, note), spot) in new.events.iter().zip(&new.spots) {
-            // A note goes by its start, whose event comes first.
-            let own = note.and_then(|n| begins[n]);
-            let fit = match own {
-                Some(fit) => fit,
-                None => {
-                    let tick = ticks.start.checked_add(e.tick).ok_or(FAR)?;
-                    let at = score.frame_at_tick(tick)? - range.start;
-                    tick < ticks.end || at <= spot + late + 1
-                }
-            };
-            if let Some(n) = note {
-                begins[*n] = Some(fit);
-            }
-            fits.push(fit);
-        }
+        let copy = new.beside_audio(&score, &range, false)?;
         let gone = (how == Paste::Replace).then_some(&ticks);
-        self.put(track, gone, new, &[ticks.start], |_, i| fits[i])
+        self.put(track, gone, new, &[copy])
     }
     /// The same for one copy that begins here.
     pub fn paste_phrase(
@@ -616,21 +666,20 @@ impl Session {
         let from = first_tick(&Score::compile(self)?, at)?;
         let to = from.checked_add(new.ticks).ok_or(FAR)?;
         let gone = (how == Paste::Replace).then_some(from..to);
-        self.put(track, gone.as_ref(), new, &[from], |_, _| true)
+        self.put(track, gone.as_ref(), new, &[new.whole(from)])
     }
-    /// Put a copy at each of these ticks, of the events that fit there, given
-    /// the tick and the number of the event.
+    /// Put in copies, each given as the tick that every event is counted from,
+    /// or none for what is left out.
     fn put(
         &mut self,
         track: usize,
         gone: Option<&Range<u64>>,
         new: &Phrase,
-        starts: &[u64],
-        fits: impl Fn(u64, usize) -> bool,
+        copies: &[Vec<Option<u64>>],
     ) -> Result<bool> {
         self.plays_notes(track)?;
         // Not more than one edit may make.
-        new.copies(starts.len() as u64, 1)?;
+        new.copies(copies.len() as u64, 1)?;
         self.sheets(&BTreeSet::from([track]), |ppq, sheet| {
             if ppq != new.ppq {
                 return Err("the copied notes have another resolution".into());
@@ -639,14 +688,13 @@ impl Session {
                 sheet.clear(ticks);
             }
             let (mut notes, mut events) = (Vec::new(), Vec::new());
-            for &at in starts {
+            for copy in copies {
                 let mut ids = BTreeMap::new();
                 // Whether the events at a tick are those it was copied from.
                 let mut same = (None, false);
-                for (i, ((e, note), behind)) in new.events.iter().zip(&new.behind).enumerate() {
-                    if !fits(at, i) {
-                        continue;
-                    }
+                let all = new.events.iter().zip(&new.behind).zip(copy);
+                for (((e, note), behind), at) in all {
+                    let Some(at) = *at else { continue };
                     let mut id = None;
                     let tick = e.tick.checked_add(at).ok_or(FAR)?;
                     if let Some(note) = *note {
@@ -669,6 +717,8 @@ impl Session {
                     events.push(((Event { tick, ..e.clone() }, id), behind));
                 }
             }
+            // A note that moved can pass the end of another.
+            events.sort_by_key(|x: &(Part, _)| x.0.0.tick);
             sheet.add(notes, events);
             Ok(())
         })
@@ -757,17 +807,6 @@ impl Session {
             return Err("choose how often to repeat".into());
         }
         let length = range.end - range.start;
-        let starts = (0..times).map(|n| match audio {
-            true => {
-                let at = length.checked_mul(n).and_then(|n| n.checked_add(range.end));
-                first_tick(&score, at.ok_or(FAR)?)
-            }
-            false => {
-                let at = (own.end - own.start).checked_mul(n);
-                Ok(at.and_then(|n| n.checked_add(own.end)).ok_or(FAR)?)
-            }
-        });
-        let starts = starts.collect::<Result<Vec<_>>>()?;
         let end = match audio {
             true => length
                 .checked_mul(times)
@@ -791,7 +830,16 @@ impl Session {
                 doc.clear_notes(tracks, after.clone(), Close::Leave)?;
             }
             for (i, new) in &copies {
-                doc.put(*i, None, new, &starts, |_, _| true)?;
+                // Before all of them are laid out.
+                new.copies(times, 1)?;
+                let all = (0..times).map(|n| match audio {
+                    true => {
+                        let at = range.end + n * length;
+                        new.beside_audio(&score, &(at..at + length), true)
+                    }
+                    false => Ok(new.whole(own.end + n * new.ticks)),
+                });
+                doc.put(*i, None, new, &all.collect::<Result<Vec<_>>>()?)?;
             }
             Ok(())
         })?;
