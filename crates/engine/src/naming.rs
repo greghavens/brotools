@@ -270,18 +270,21 @@ impl Session {
         for (&i, name) in names {
             let track = self.tracks.get(i).ok_or("unknown track")?;
             let name = name.trim();
-            let twin = self.twin(i).filter(|t| !names.contains_key(&t.0));
-            if let Some((other, stem)) = twin {
-                let own = &track.name[stem.len()..];
-                let stem = name.strip_suffix(own).unwrap_or(name).trim_end();
-                if stem.is_empty() {
-                    return Err("type a track name".into());
-                }
-                new.insert(i, format!("{stem}{own}"));
-                let side = &self.tracks[other].name[self.tracks[i].name.len() - own.len()..];
-                new.insert(other, format!("{stem}{side}"));
-            } else {
+            let Some((other, stem)) = self.twin(i) else {
                 new.insert(i, name.to_owned());
+                continue;
+            };
+            let own = &track.name[stem.len()..];
+            let side = &self.tracks[other].name[stem.len()..];
+            let stem = name.strip_suffix(own).unwrap_or(name).trim_end();
+            if stem.is_empty() {
+                return Err("type a track name".into());
+            }
+            for (n, side) in [(i, own), (other, side)] {
+                let name = format!("{stem}{side}");
+                if new.insert(n, name.clone()).is_some_and(|old| old != name) {
+                    return Err("both sides of a pair take the same name".into());
+                }
             }
         }
         new.retain(|&i, name| self.tracks[i].name != *name);
