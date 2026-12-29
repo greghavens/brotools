@@ -17,6 +17,7 @@ struct Desk {
     constant: Option<f32>,
     /// Of the tracks that hear the inputs.
     mixer: Mixer,
+    gates: Gates,
     tracks: Vec<Track>,
     dir: tempfile::TempDir,
 }
@@ -53,8 +54,9 @@ impl Desk {
             Inputs::Stereo(l, r) => [l.into(), r.into()],
         };
         let routes = inputs.iter().map(sides).enumerate().collect::<Vec<_>>();
-        let gates = routes.iter().map(|_| AtomicBool::new(true)).collect();
-        out.tune(strips, routes, gates, ear.way)?;
+        let gates = routes.iter().map(|_| AtomicBool::new(true));
+        let gates = gates.collect::<Gates>();
+        out.tune(strips, routes, gates.clone(), ear.way)?;
         Ok(Self {
             rig,
             out,
@@ -63,6 +65,7 @@ impl Desk {
             intake,
             constant: None,
             mixer,
+            gates,
             tracks,
             dir,
         })
@@ -151,6 +154,81 @@ fn a_heard_input_never_stops_for_playback_or_a_take() -> Result<()> {
         assert!(late.is_some(), "blocks of {block}");
     }
     Ok(())
+}
+#[test]
+fn a_change_reaches_playback_and_inputs_with_one_block() -> Result<()> {
+    for punched in [true, false] {
+        // The second one is never changed.
+        let mut desks = Vec::new();
+        for _ in 0..2 {
+            let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+            desk.constant = Some(0.25);
+            let (_, player) = backing(desk.dir.path(), 48000, 40000)?;
+            let playing = desk.out.play(player, None)?;
+            let doc = Session::stems(
+                &desk.dir.path().join("Backing.brotools"),
+                &[desk.dir.path().join("Backing.wav")],
+            )?;
+            let mut track = doc.tracks[0].clone();
+            let mut set =
+                move |desk: &Desk, mixer: &Mixer, on: Option<bool>, gate: Option<bool>| {
+                    if let Some(on) = on {
+                        track.mute = !on;
+                        assert!(mixer.set(0, &track));
+                    }
+                    if let Some(open) = gate {
+                        desk.gates[0].store(open, Relaxed);
+                    }
+                };
+            set(&desk, &playing.mixer, Some(punched), Some(!punched));
+            desk.steps(20);
+            desks.push((desk, playing, set));
+        }
+        let [(desk, playing, set), (twin, ..)] = &mut desks[..] else {
+            unreachable!()
+        };
+        let mixer = playing.mixer.clone();
+        assert_eq!(desk.steps(4), twin.steps(4));
+        let change = desk.out.change();
+        set(desk, &mixer, Some(!punched), None);
+        assert_eq!(desk.steps(4), twin.steps(4), "after the mute");
+        set(desk, &mixer, None, Some(punched));
+        assert_eq!(desk.steps(4), twin.steps(4), "after the gate");
+        drop(change);
+        let traded = desk.steps(1);
+        assert_ne!(traded, twin.steps(1));
+        // Both are on their way from this very block on.
+        let (from, to) = (desk.steps(8), twin.steps(8));
+        let input = |x: &f32| (*x - 0.25).abs() < 1e-6;
+        let tail = &from[from.len() - 4 * 64..];
+        let heard = tail
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|f| f[..2].iter().all(input));
+        assert_eq!(heard, punched);
+        assert_ne!(from, to);
+    }
+    Ok(())
+}
+#[test]
+fn a_change_waits_for_the_block_that_reads() {
+    let line = Arc::<Line>::default();
+    assert!(!line.enter());
+    let own = line.clone();
+    let change = std::thread::spawn(move || Change::new(own));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(line.changing.load(SeqCst) && !change.is_finished());
+    line.leave();
+    let change = change.join().unwrap();
+    // Blocks go on without it, and hold nobody up.
+    assert!(line.enter() && !line.reading.load(SeqCst));
+    drop(change);
+    assert!(!line.enter());
+    // A driver that hangs cannot hang the window.
+    let since = Instant::now();
+    drop(Change::new(line));
+    assert!(since.elapsed() < Duration::from_secs(5));
 }
 #[test]
 fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
