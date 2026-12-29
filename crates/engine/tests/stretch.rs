@@ -92,7 +92,7 @@ fn copied_automation_moves_another_track_the_same_way() -> Result<()> {
         let before = doc.clone();
         let all = doc.copy_automation(0, 3_000..11_000, Moves::All)?;
         assert!(!all.is_empty() && all.frames == 8_000);
-        assert!(doc.paste_automation(1, 3_000..11_000, &all)?);
+        assert!(doc.paste_automation(&[(1, &all)], 3_000..11_000)?);
         history.record(before.clone());
         let text = serde_json::to_vec(&doc)?;
         assert_eq!(serde_json::from_slice::<Session>(&text)?, doc);
@@ -139,7 +139,7 @@ fn only_the_chosen_kind_is_touched() -> Result<()> {
     assert!(!next.clear_automation(&BTreeSet::from([1]), 0..LENGTH, Moves::All)?);
     assert_eq!(next, doc);
     let none = doc.copy_automation(1, 0..LENGTH, Moves::All)?;
-    assert!(none.is_empty() && !next.paste_automation(0, 0..LENGTH, &none)?);
+    assert!(none.is_empty() && !next.paste_automation(&[(0, &none)], 0..LENGTH)?);
     assert_eq!(next, doc);
     Ok(())
 }
@@ -148,14 +148,14 @@ fn copies_fill_a_range_and_the_last_is_cut() -> Result<()> {
     let (_dir, project, mut doc) = session(48_000)?;
     doc.tracks[1].clips = doc.tracks[0].clips.clone();
     let part = doc.copy_automation(0, 8_000..11_000, Moves::Volume)?;
-    assert!(doc.paste_automation(1, 1_000..8_500, &part)?);
+    assert!(doc.paste_automation(&[(1, &part)], 1_000..8_500)?);
     let points = &doc.tracks[1].gain_points;
     let at = |frame: u64| points.iter().find(|p| p.frame == frame).unwrap().gain;
     assert!((at(1_000) - at(4_000)).abs() < 1e-6 && (at(4_000) - at(7_000)).abs() < 1e-6);
     assert_eq!((at(999), at(8_500)), (1., 1.));
     assert!(points.iter().all(|p| p.frame <= 8_500));
     play(&doc, &project)?;
-    assert!(doc.paste_automation(1, 0..u64::MAX, &part).is_err());
+    assert!(doc.paste_automation(&[(1, &part)], 0..u64::MAX).is_err());
     Ok(())
 }
 #[test]
@@ -182,16 +182,16 @@ fn refusals_change_nothing() -> Result<()> {
         center: 0.,
     });
     let before = wide.clone();
-    let error = wide.paste_automation(1, 0..9_000, &all).unwrap_err();
+    let error = wide.paste_automation(&[(1, &all)], 0..9_000).unwrap_err();
     assert!(error.to_string().contains("does not fit B"), "{error}");
     assert_eq!(wide, before);
     // Sends to places the track does not know are left out.
     let mut bare = doc.clone();
     bare.tracks[1].routing.sends.clear();
-    assert!(bare.paste_automation(1, 0..9_000, &all)?);
+    assert!(bare.paste_automation(&[(1, &all)], 0..9_000)?);
     assert!(bare.tracks[1].routing.sends.is_empty());
     let empty = Automation::default();
-    assert!(bare.paste_automation(1, 0..9_000, &empty).is_err());
+    assert!(bare.paste_automation(&[(1, &empty)], 0..9_000).is_err());
     assert!(bare.copy_automation(0, 5..5, Moves::All).is_err());
     Ok(())
 }
@@ -210,7 +210,7 @@ fn both_sides_of_a_pair_move_together() -> Result<()> {
         });
     }
     let same = |d: &Session| d.tracks[0].gain_points == d.tracks[1].gain_points;
-    assert!(doc.paste_automation(1, 500..9_500, &new)?);
+    assert!(doc.paste_automation(&[(1, &new)], 500..9_500)?);
     assert!(same(&doc) && !doc.tracks[0].gain_points.is_empty());
     let left = BTreeSet::from([0]);
     assert!(doc.clear_automation(&left, 600..700, Moves::All)? && same(&doc));
@@ -227,5 +227,85 @@ fn frozen_tracks_keep_their_automation_in_use() -> Result<()> {
     }));
     let one = BTreeSet::from([0]);
     assert!(doc.clear_automation(&one, 1_000..11_000, Moves::All)?);
+    // Time cannot move, as the recording under it stays.
+    let before = doc.clone();
+    assert!(doc.open_automation(&one, 500, 100).is_err());
+    assert!(doc.close_automation(&one, 500..600).is_err());
+    assert_eq!(doc, before);
+    Ok(())
+}
+#[test]
+fn each_side_and_each_send_keeps_its_own_curve() -> Result<()> {
+    let (_dir, _, mut doc) = session(48_000)?;
+    for (i, side) in [(0, 1), (1, 2)] {
+        doc.tracks[i].take = Some(Take {
+            group: 1,
+            lane: 0,
+            side,
+        });
+        let mut send = doc.tracks[i].routing.sends[0].clone();
+        send.pre_fader = true;
+        send.gain_points = gains(&[(0, 0.3), (9_000, 0.6 + i as f32 * 0.1)]);
+        doc.tracks[i].routing.sends.push(send);
+    }
+    doc.tracks[0].pan_points = pans(&[(0, -1.), (9_000, -0.5)]);
+    doc.tracks[1].pan_points = pans(&[(0, 1.), (9_000, 0.5)]);
+    let range = 0..10_000;
+    let rows = [0, 1].map(|i| doc.copy_automation(i, range.clone(), Moves::All));
+    let [left, right] = rows.map(|r| r.unwrap());
+    let before = doc.clone();
+    doc.clear_automation(&BTreeSet::from([0]), range.clone(), Moves::All)?;
+    assert_ne!(doc, before);
+    doc.paste_automation(&[(0, &left), (1, &right)], range.clone())?;
+    for (now, was) in doc.tracks[..2].iter().zip(&before.tracks) {
+        assert!(was.pan_points.iter().all(|p| now.pan_points.contains(p)));
+        for (now, was) in now.routing.sends.iter().zip(&was.routing.sends) {
+            assert!(was.gain_points.iter().all(|p| now.gain_points.contains(p)));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_paste_that_could_not_play_is_refused() -> Result<()> {
+    let (_dir, _, mut doc) = session(48_000)?;
+    let dense = (0..1_000).map(|n| (n, (n % 2) as f32)).collect::<Vec<_>>();
+    doc.tracks[0].gain_points = Default::default();
+    doc.tracks[0].routing.sends[0].gain_points = gains(&dense);
+    // Many points on a send alone.
+    let sends = doc.copy_automation(0, 0..1_000, Moves::All)?;
+    let before = doc.clone();
+    assert!(
+        doc.paste_automation(&[(1, &sends)], 0..1_000_000_000)
+            .is_err()
+    );
+    // Few points that make many steps as the session plays.
+    doc.minimum_frames = Some(48_000 * 3_600);
+    doc.tracks[0].pan_points = pans(&[(0, -1.), (1_000, 1.)]);
+    let sweep = doc.copy_automation(0, 0..1_001, Moves::Pan)?;
+    let full = doc.clone();
+    assert!(
+        doc.paste_automation(&[(1, &sweep)], 0..1_001 * 80_000)
+            .is_err()
+    );
+    assert_eq!(doc, full);
+    // No time put in is no edit.
+    let mut doc = before.clone();
+    assert!(!doc.open_automation(&BTreeSet::from([0]), 500, 0)?);
+    assert_eq!(doc, before);
+    Ok(())
+}
+#[test]
+fn a_cut_in_a_moving_pan_is_not_heard_around_it() -> Result<()> {
+    let (_dir, project, mut doc) = session(48_000)?;
+    doc.tracks[0].pan.as_mut().unwrap().center = -3.0103;
+    let old = play(&doc, &project)?;
+    let still = doc.copy_automation(0, 6_351..6_352, Moves::Pan)?;
+    doc.paste_automation(&[(0, &still)], 6_351..6_452)?;
+    let new = play(&doc, &project)?;
+    let far = |(a, b): (&[f32; 2], &[f32; 2])| (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+    let ahead = old[..6_350].iter().zip(&new);
+    let after = old[6_453..].iter().zip(&new[6_453..]);
+    let most = ahead.chain(after).map(far).fold(0f32, f32::max);
+    assert!(most < 3e-5, "{most}");
     Ok(())
 }
