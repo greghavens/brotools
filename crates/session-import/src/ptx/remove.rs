@@ -372,7 +372,10 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     let strips = &mixer.ok_or_else(unknown)?.strips;
     let count = strips.len();
     let groups = order::linked_groups(c, doc)?;
-    let ports = with_ports(c);
+    // A list that cannot be read could name any track.
+    let ports = with_ports(c)?;
+    // No track ahead of such a row can go without another one in it.
+    let held = order::held_rows(c, count)?.last().copied();
     let mut whole = vec![false; count];
     missing.iter().for_each(|&n| whole[n] = true);
     // Lists that only some tracks are in hold no others back.
@@ -389,11 +392,8 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
             Kind::Instrument => midi && Some(n) != first,
             _ => true,
         };
-        whole[n] &= !several.contains(&n);
-        whole[n] &= match &ports {
-            Ok(ports) => !ports.contains(&n),
-            Err(_) => strip.kind != Kind::Instrument,
-        };
+        whole[n] &= !several.contains(&n) && !ports.contains(&n);
+        whole[n] &= held.is_none_or(|last| n > last);
     }
     let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
     let folders = order::folders(c, &ids)?;
