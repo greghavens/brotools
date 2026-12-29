@@ -120,6 +120,15 @@ impl Desk {
             thread::sleep(Duration::from_millis(1));
         }
     }
+    /// The same, without any callback.
+    fn wait(&mut self) {
+        let since = Instant::now();
+        while self.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            self.poll();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn clips(&self, track: usize) -> &[Clip] {
         &self.studio.doc.as_ref().unwrap().tracks[track].clips
     }
@@ -401,18 +410,73 @@ fn a_lost_device_keeps_what_was_recorded() -> Result<()> {
     desk.step(50);
     // The driver goes away with both of its callbacks.
     desk.studio.ears.unplug();
-    let since = Instant::now();
-    while desk.studio.tape.live.is_some() {
-        assert!(since.elapsed() < Duration::from_secs(20));
-        desk.poll();
-        thread::sleep(Duration::from_millis(1));
-    }
+    desk.wait();
     let status = &desk.studio.status;
     assert!(
-        status.starts_with("Recorded 2 tracks · the take was cut short"),
+        status.starts_with("Recorded 2 tracks · Kick, Keys: L/R cut short, 00:00:00.")
+            && status.ends_with(" kept: the input device stopped"),
         "{status}"
     );
     assert!(desk.clips(1)[0].frames > 5000 && desk.clips(3).len() == 1);
+    Ok(())
+}
+#[test]
+fn a_disk_that_cannot_keep_up_is_told_with_tracks_and_length() -> Result<()> {
+    // One track, several, and a planned range of twenty seconds.
+    for (tracks, names, planned) in [
+        (vec![2], "Snare", false),
+        (vec![1, 2, 3], "Kick, Snare, Keys: L/R", false),
+        (vec![2], "Snare", true),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&tracks);
+        if planned {
+            let mut span = tools::Span::new(1, 0);
+            span.extend(1, 960_000);
+            desk.studio.span = Some(span);
+        }
+        desk.record()?;
+        desk.step(20);
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        let shared = live.take.as_ref().unwrap().shared();
+        shared.hold(true);
+        let since = Instant::now();
+        while desk.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            desk.step(1);
+        }
+        let count = tracks.len();
+        let what = format!(
+            "Recorded {count} track{}",
+            if count == 1 { "" } else { "s" }
+        );
+        let frames = desk.clips(tracks[0])[0].frames;
+        assert!(tracks.iter().all(|t| desk.clips(*t)[0].frames == frames));
+        let kept = clock(frames, RATE);
+        let of = if planned { " of 00:00:20.000" } else { "" };
+        assert_eq!(
+            desk.studio.status,
+            format!(
+                "{what} · {names} cut short, {kept}{of} kept: the disk was too slow to keep up"
+            )
+        );
+        assert!(frames > 470_000);
+    }
+    Ok(())
+}
+#[test]
+fn a_split_pair_cut_short_is_named_once() -> Result<()> {
+    let mut desk = Desk::new()?;
+    split_pair(&mut desk)?;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(20);
+    desk.studio.ears.unplug();
+    desk.wait();
+    let name = desk.studio.doc.as_ref().unwrap().tracks[1].name.clone();
+    let status = &desk.studio.status;
+    let told = format!("Recorded 2 tracks · {name} cut short, 00:00:00.");
+    assert!(status.starts_with(&told), "{status}");
     Ok(())
 }
 #[test]
@@ -1201,7 +1265,7 @@ fn an_input_lost_before_any_punch_is_told() -> Result<()> {
     desk.step(20);
     desk.studio.ears.unplug();
     desk.land();
-    assert!(desk.studio.status.starts_with("Error · "));
+    assert_eq!(desk.studio.status, "Error · the input device stopped");
     Ok(())
 }
 /// A TrackPunch pass that records these tracks and has punched none.
@@ -1763,6 +1827,8 @@ fn punches_follow_the_corrected_recording() -> Result<()> {
         rate: RATE,
         passes: None,
         partial: false,
+        cause: "",
+        kept: 0,
         notices: String::new(),
     };
     // Ten minutes and a minute more, on an input off by 100 ppm.
