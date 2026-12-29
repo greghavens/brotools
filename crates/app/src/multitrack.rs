@@ -61,6 +61,19 @@ pub struct Armed {
     pub depth: Depth,
     /// A new WAV file. A free name beside it is used if it appears meanwhile.
     pub path: PathBuf,
+    /// Another one for the right input of a stereo track. Otherwise the first
+    /// holds both.
+    pub right: Option<PathBuf>,
+}
+impl Armed {
+    /// Every file of the track and how many channels it holds.
+    fn files(&self) -> Vec<(&PathBuf, u16)> {
+        let channels = self.inputs.list().len() as u16;
+        match &self.right {
+            Some(right) => vec![(&self.path, 1), (right, 1)],
+            None => vec![(&self.path, channels)],
+        }
+    }
 }
 
 /// What one take shares between its callback, its writer and the desktop.
@@ -543,6 +556,8 @@ pub struct Placement {
 pub struct TrackTake {
     pub track: usize,
     pub path: PathBuf,
+    /// The right side, if it has a file of its own.
+    pub right: Option<PathBuf>,
     /// The recording as captured, if `path` holds a copy with drift removed.
     #[allow(dead_code)] // The editor records on one device.
     pub original: Option<PathBuf>,
@@ -593,6 +608,19 @@ impl TrackTake {
     /// A session holding only this take, its clips in place and media bound.
     pub fn session(&self, project: &Path) -> Result<Session> {
         let mut doc = Session::stems(project, std::slice::from_ref(&self.path))?;
+        if let Some(right) = &self.right {
+            let mut other = Session::stems(project, std::slice::from_ref(right))?;
+            let track = &mut doc.tracks[0];
+            let clip = other.tracks.remove(0).clips.remove(0);
+            if other.sample_rate != doc.sample_rate || clip.frames != track.clips[0].frames {
+                return Err("the sides of the recording do not fit together".into());
+            }
+            track.name = both_sides(&track.name);
+            track.clips[0].right = Some(brotools_engine::Side {
+                media: clip.media,
+                sha256: None,
+            });
+        }
         if doc.sample_rate != self.rate {
             return Err("recorded sample rate changed".into());
         }
@@ -663,7 +691,8 @@ pub struct Multitrack {
     stream: Option<cpal::Stream>,
     writer: Option<thread::JoinHandle<(u64, Written)>>,
     shared: Arc<Shared>,
-    tracks: Vec<usize>,
+    /// Each track and how many files it has, one after the other.
+    tracks: Vec<(usize, usize)>,
     /// Where each file is written until it gets its name.
     spools: Vec<PathBuf>,
     playback: Option<Arc<Control>>,
@@ -742,7 +771,9 @@ impl Multitrack {
         let done = self.finish();
         let mut parts = vec![format!("recording could not start: {cause}")];
         for take in done.takes {
-            parts.push(format!("Partial audio kept at {}", take.path.display()));
+            for path in std::iter::once(&take.path).chain(&take.right) {
+                parts.push(format!("Partial audio kept at {}", path.display()));
+            }
         }
         parts.extend(done.errors.into_iter().map(|e| e.1));
         parts.join(". ").into()
@@ -791,8 +822,15 @@ impl Multitrack {
         if mapped.into_iter().any(|c| usize::from(c) >= channels) {
             return Err("that input is not on this device".into());
         }
-        for (i, a) in armed.iter().enumerate() {
-            if a.path.try_exists()? || armed[..i].iter().any(|b| b.path == a.path) {
+        if armed
+            .iter()
+            .any(|a| a.right.is_some() && a.inputs.list().len() != 2)
+        {
+            return Err("only a stereo track has a file for its right side".into());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for (path, _) in armed.iter().flat_map(Armed::files) {
+            if path.try_exists()? || !names.insert(path) {
                 return Err("choose a new take filename".into());
             }
         }
@@ -807,18 +845,17 @@ impl Multitrack {
         }
         let files = armed
             .iter()
-            .zip(widths)
-            .map(|(a, channels)| {
+            .flat_map(|a| a.files().into_iter().map(|f| (f, a.depth)))
+            .map(|((path, channels), depth)| {
                 let temp = tempfile::Builder::new()
                     .prefix(&format!(".brotools-take-{rate}Hz-start-{start}-"))
                     .suffix(".wav")
-                    .tempfile_in(a.path.parent().ok_or("no take directory")?)?;
-                let path = a.path.clone();
+                    .tempfile_in(path.parent().ok_or("no take directory")?)?;
                 Ok(File {
                     temp,
-                    path,
+                    path: path.clone(),
                     channels,
-                    depth: a.depth,
+                    depth,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -842,7 +879,7 @@ impl Multitrack {
             stream: None,
             writer: Some(writer),
             shared,
-            tracks: armed.iter().map(|a| a.track).collect(),
+            tracks: armed.iter().map(|a| (a.track, a.files().len())).collect(),
             spools,
             playback: None,
             source: None,
@@ -959,15 +996,17 @@ impl Multitrack {
             errors: vec![],
         };
         let Some((frames, written)) = self.close() else {
-            let lost = |(track, spool): (&usize, &PathBuf)| {
+            let owners = self.tracks.iter();
+            let owners = owners.flat_map(|&(track, files)| std::iter::repeat_n(track, files));
+            let lost = |(track, spool): (usize, &PathBuf)| {
                 let kept = spool.display();
                 let cause = "the driver or writer stopped mid-block";
                 (
-                    *track,
+                    track,
                     format!("{cause}. Unfinished take retained at {kept}"),
                 )
             };
-            done.errors = self.tracks.iter().zip(&self.spools).map(lost).collect();
+            done.errors = owners.zip(&self.spools).map(lost).collect();
             return done;
         };
         self.shared.bound();
@@ -997,11 +1036,19 @@ impl Multitrack {
         // Clocks that disagree this much tell no time.
         let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
-        for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
-            let take = result.and_then(|(raw, raw_file)| {
+        let mut written = written.into_iter().zip(fixed);
+        for &(track, files) in &self.tracks {
+            let (raws, fixes) = written.by_ref().take(files).unzip::<_, _, Vec<_>, Vec<_>>();
+            let take = together(raws).and_then(|raws| {
+                let (paths, open) = raws.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+                let kept = paths.iter().map(|p| p.display().to_string());
+                let kept = kept.collect::<Vec<_>>().join(" and ");
+                let mut paths = paths.into_iter();
+
                 let mut take = TrackTake {
-                    track: *track,
-                    path: raw,
+                    track,
+                    path: paths.next().ok_or("no recording")?,
+                    right: paths.next(),
                     original: None,
                     warp: None,
                     start: self.start,
@@ -1014,16 +1061,22 @@ impl Multitrack {
                 };
                 // Once measured, drift tells better when capture began.
                 let begun = fit.map_or(take.lead, |w| w.begun());
-                let mut times = vec![(raw_file, begun)];
+                let mut times = open.into_iter().map(|f| (f, begun)).collect::<Vec<_>>();
                 let mut total = frames;
                 if let Some(warp) = warp {
                     // Two devices always drift a little. Once corrected, that
                     // is no news.
-                    if let Some(((path, file), length)) = fixed {
-                        take.original = Some(std::mem::replace(&mut take.path, path));
-                        (take.lead, total) = (warp.lead, length);
+                    if let Some(fixes) = fixes.into_iter().collect::<Option<Vec<_>>>() {
                         take.warp = Some(warp);
-                        times.push((file, take.lead));
+                        for (side, ((path, file), length)) in fixes.into_iter().enumerate() {
+                            if side == 0 {
+                                take.original = Some(std::mem::replace(&mut take.path, path));
+                            } else {
+                                take.right = Some(path);
+                            }
+                            (take.lead, total) = (warp.lead, length);
+                            times.push((file, take.lead));
+                        }
                     } else if warp.plausible() {
                         let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
                         let note = format!("{slip:.1} ms of clock drift not corrected");
@@ -1046,7 +1099,6 @@ impl Multitrack {
                     take.partial = true;
                 }
                 if take.placements(total).is_empty() {
-                    let kept = take.original.as_ref().unwrap_or(&take.path).display();
                     return Err(format!(
                         "recording ended before playback was heard. Audio kept at {kept}"
                     ));
@@ -1066,11 +1118,37 @@ impl Multitrack {
             });
             match take {
                 Ok(take) => done.takes.push(take),
-                Err(e) => done.errors.push((*track, e)),
+                Err(e) => done.errors.push((track, e)),
             }
         }
         done
     }
+}
+/// The name of a recording without the mark of its left side.
+pub fn both_sides(name: &str) -> String {
+    match name.rsplit_once(".L") {
+        // What follows tells one copy from another.
+        Some((name, rest)) if rest.is_empty() || rest.starts_with(' ') => format!("{name}{rest}"),
+        _ => name.into(),
+    }
+}
+/// The files of a track, or why it has no take. One side alone is none.
+fn together(files: Written) -> std::result::Result<Vec<Kept>, String> {
+    let count = files.len();
+    let mut good = Vec::new();
+    let mut bad = Vec::new();
+    for file in files {
+        match file {
+            Ok(file) => good.push(file),
+            Err(e) => bad.push(e),
+        }
+    }
+    if good.len() == count {
+        return Ok(good);
+    }
+    let rest = good.iter();
+    bad.extend(rest.map(|(path, _)| format!("Its other side is kept at {}", path.display())));
+    Err(bad.join(". "))
 }
 /// Timeline frame of a file's first sample, `lead` frames ahead of the start.
 /// One before the timeline is not told.
