@@ -180,6 +180,26 @@ impl Session {
         search: Option<&Path>,
         pool: Option<&super::MediaPool>,
     ) -> Result<PathBuf> {
+        self.collect_as(project, destination, "Session.brotools", search, pool)
+    }
+
+    /// The same with another name for the session file. Nothing appears at the
+    /// destination before every file has its final name.
+    pub fn collect_as(
+        &self,
+        project: &Path,
+        destination: &Path,
+        name: &str,
+        search: Option<&Path>,
+        pool: Option<&super::MediaPool>,
+    ) -> Result<PathBuf> {
+        if Path::new(name).file_name() != Some(name.as_ref())
+            || ["Audio", "Media.json"]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Err("this name cannot be used for the session file".into());
+        }
         if destination.try_exists()? {
             return Err("choose a new project folder".into());
         }
@@ -260,7 +280,7 @@ impl Session {
             }
             track.clips.clear();
         }
-        let native = root.join("Session.brotools");
+        let native = root.join(name);
         control.prepare(&native)?;
         let mut sizes = BTreeMap::new();
         for (hash, target) in unique {
@@ -294,9 +314,9 @@ impl Session {
         serde_json::to_writer_pretty(&mut report, &records)?;
         report.sync_all()?;
         fs::create_dir(destination)?;
-        for name in ["Audio", "Media.json", "Session.brotools"] {
-            fs::rename(root.join(name), destination.join(name))?;
+        for part in ["Audio", "Media.json", name] {
+            fs::rename(root.join(part), destination.join(part))?;
         }
-        Ok(destination.join("Session.brotools"))
+        Ok(destination.join(name))
     }
 }
