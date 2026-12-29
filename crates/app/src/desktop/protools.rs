@@ -6,7 +6,7 @@ const WRONG: &str = "Mixer strips: track numbers are wrong and were not repaired
     A copy from before the first moved or deleted track can have the right ones: \
     a brotools-backup-….ptx next to the file, or the original after Save As";
 
-const SHARE: &str = "two different values were found and not repaired. An earlier edit can have \
+const SHARE: &str = "two different values, not repaired. An earlier edit can have \
     left the second one behind, but a VCA master can be part of it too. A copy from before the \
     fader was moved can have the right one: a brotools-backup-….ptx next to the file, or the \
     original after Save As";
@@ -176,8 +176,12 @@ fn numbers_text(file: &str, tracks: bool) -> [String; 2] {
 }
 fn wrong(out: &Rewritten) -> Vec<String> {
     let numbers = (out.strips == Strips::Wrong).then(|| WRONG.to_owned());
-    let stuck = &out.seconds.stuck;
-    let shares = (!stuck.is_empty()).then(|| format!("{}: {SHARE}", listed(stuck)));
+    // Names can be long, and the window has them in its list.
+    let shares = match out.seconds.stuck.len() {
+        0 => None,
+        1 => Some(format!("1 volume has {SHARE}")),
+        n => Some(format!("{n} volumes have {SHARE}")),
+    };
     numbers.into_iter().chain(shares).collect()
 }
 /// The answer, once one is clicked. None in it is to cancel. Enter clicks the button
@@ -197,16 +201,6 @@ fn repair_buttons(ui: &mut egui::Ui) -> Option<Option<bool>> {
         }
     });
     answer
-}
-/// The first few of them. The window has all.
-fn listed(all: &[Second]) -> String {
-    let names = all.iter().take(3).map(|s| &*s.name).collect::<Vec<_>>();
-    let more = all.len() - names.len();
-    let names = names.join(", ");
-    match more {
-        0 => names,
-        n => format!("{names} and {n} more"),
-    }
 }
 /// What looks wrong in the controls of a strip, and what the answers do.
 fn seconds_text(file: &str) -> [String; 2] {
@@ -1686,7 +1680,7 @@ mod tests {
         let names = |second: &Second| -> Vec<Second> {
             let long = |n| {
                 let mut second = second.clone();
-                second.name = format!("{} {n}: volume", "Long ".repeat(12));
+                second.name = format!("{} {n}: volume", "Long ".repeat(800));
                 second
             };
             (0..60).map(long).collect()
@@ -1732,7 +1726,7 @@ mod tests {
         }
         let asked = studio.unwritten.as_ref().unwrap();
         assert_eq!(asked.rows().len(), 61);
-        assert!(asked.wrong()[1].contains("and 57 more"));
+        assert!(asked.wrong()[1].starts_with("60 volumes have"));
         Ok(())
     }
 
@@ -1813,13 +1807,15 @@ mod tests {
         assert!(asked_seconds(studio));
         studio.answer_seconds(Some(true))?;
         for name in ["Mono", "New"] {
-            let told = format!("{name}: volume: {SHARE}");
+            let told = format!("1 volume has {SHARE}");
+            let row = format!("{name}: volume keeps two different values");
             assert!(!asked_seconds(studio));
             assert_eq!(studio.unwritten.as_ref().unwrap().wrong(), [&*told]);
             assert!(studio.status.contains("two different values"));
             let shown = shown(studio);
             assert!(shown.contains(&"Some volumes have two different values".into()));
             assert!(shown.contains(&format!("{told}.")), "{shown:?}");
+            assert!(shown.contains(&row), "{shown:?}");
             studio.save_without()?;
             assert!(studio.unwritten.is_none() && studio.status.contains(&told));
             assert_eq!(old_values(&song.path)?, [0, 1]);
