@@ -23,6 +23,16 @@ pub(super) struct View {
     visible: f64,
     tall: f32,
 }
+impl View {
+    /// The same part of the session, apart from rounding.
+    fn beside(&self, other: &Self) -> bool {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-4 * self.visible;
+        near(self.first, other.first) && near(self.visible, other.visible)
+    }
+    fn alike(&self, other: &Self) -> bool {
+        self.beside(other) && (self.tall / other.tall - 1.).abs() < 1e-4
+    }
+}
 
 pub(super) struct Zooming {
     /// Frames to a point.
@@ -31,8 +41,8 @@ pub(super) struct Zooming {
     pub tall: f32,
     /// The view ahead of the last change.
     before: Option<View>,
-    /// The view when the drag of a button began.
-    dragged: Option<View>,
+    /// The view when the drag of a button began, and how far it has come.
+    dragged: Option<(View, egui::Vec2)>,
     /// Points that the tracks had when they were last drawn.
     pub width: f32,
 }
@@ -74,7 +84,7 @@ pub(super) enum Look {
 
 /// What was held when the mouse button came up, even if it was let go of
 /// before the window was drawn.
-fn clicked_with(ctx: &egui::Context) -> Modifiers {
+pub(super) fn clicked_with(ctx: &egui::Context) -> Modifiers {
     ctx.input(|i| {
         let up = i.events.iter().rev().find_map(|e| match e {
             egui::Event::PointerButton {
@@ -96,19 +106,22 @@ impl Studio {
     }
     /// What the window shows now.
     pub(super) fn sight(&self) -> View {
-        let visible = self.end.max(1) as f64 / f64::from(self.zoom);
+        // An empty session shows no part of itself.
+        let visible = self.end as f64 / f64::from(self.zoom);
         View {
             first: self.scroll * (self.end as f64 - visible).max(0.),
             visible,
             tall: self.zooming.tall,
         }
     }
+    /// A single frame can fill the window, however long the session is.
+    fn closest(&self) -> f32 {
+        CLOSEST.max(self.end as f32)
+    }
     /// Show this much from here on, as far as the session allows.
     fn show_from(&mut self, first: f64, visible: f64) {
         let end = self.end.max(1) as f64;
-        // A single frame can fill the window, however long the session is.
-        let closest = CLOSEST.max(end as f32);
-        self.zoom = ((end / visible) as f32).clamp(1., closest);
+        self.zoom = ((end / visible) as f32).clamp(1., self.closest());
         let hidden = self.end as f64 - end / f64::from(self.zoom);
         self.scroll = match hidden > 0. {
             true => (first / hidden).clamp(0., 1.),
@@ -117,7 +130,7 @@ impl Studio {
     }
     /// Keep this earlier view to go back to, unless nothing has changed since.
     pub(super) fn keep_view(&mut self, was: View) {
-        if was != self.sight() {
+        if !was.alike(&self.sight()) {
             self.zooming.before = Some(was);
         }
     }
@@ -150,9 +163,12 @@ impl Studio {
                 let Some(before) = self.zooming.before else {
                     return;
                 };
-                self.show_from(before.first, before.visible);
                 self.zooming.tall = before.tall;
-                self.scrolling.hold();
+                // Playback goes on scrolling if only the height has changed.
+                if before.visible > 0. && !before.beside(&was) {
+                    self.show_from(before.first, before.visible);
+                    self.scrolling.hold();
+                }
             }
         }
         self.keep_view(was);
@@ -166,8 +182,7 @@ impl Studio {
     }
     /// Zooms and keeps this moment in the middle of the window.
     pub(super) fn magnify(&mut self, center: u64, factor: f32) {
-        // Steps end where they always did, unless the view is closer already.
-        let zoom = (self.zoom * factor).clamp(1., CLOSEST.max(self.zoom));
+        let zoom = (self.zoom * factor).clamp(1., self.closest());
         let visible = self.end.max(1) as f64 / f64::from(zoom);
         self.show_from(center as f64 - visible / 2., visible);
     }
@@ -285,17 +300,31 @@ impl Studio {
         }
         // Dragged, a button goes on without steps.
         if press.drag_started() {
-            self.zooming.dragged = Some(self.sight());
+            self.zooming.dragged = Some((self.sight(), egui::Vec2::ZERO));
         }
-        let by = press.drag_delta();
-        if press.dragged() && by != egui::Vec2::ZERO {
+        if press.dragged()
+            && let Some((from, way)) = &mut self.zooming.dragged
+        {
+            // Always from where it began, so the way back leads there again.
+            *way += press.drag_delta();
+            let (from, way) = (*from, *way);
             match how {
-                Look::Taller(_) => self.heighten(2_f32.powf(-by.y / 30.)),
-                _ => self.magnify(self.cursor, 2_f32.powf((by.x - by.y) / 30.)),
+                Look::Taller(_) => {
+                    self.zooming.tall = from.tall;
+                    self.heighten(2_f32.powf(-way.y / 30.));
+                }
+                _ if from.visible > 0. => {
+                    self.show_from(from.first, from.visible);
+                    let factor = 2_f32.powf((way.x - way.y) / 30.);
+                    if factor != 1. {
+                        self.magnify(self.cursor, factor);
+                    }
+                }
+                _ => {}
             }
         }
         if press.drag_stopped()
-            && let Some(was) = self.zooming.dragged.take()
+            && let Some((was, _)) = self.zooming.dragged.take()
         {
             self.keep_view(was);
         }
