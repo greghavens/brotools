@@ -544,7 +544,6 @@ impl Studio {
         // Solos follow every edit on the way, as single steps would have them.
         let mut solo = self.solo.clone();
         let ids = self.surfaces.ids.clone();
-        let hidden = self.board.hidden.clone();
         let mut places: Vec<_> = (0..doc.tracks.len()).map(Some).collect();
         let mut trail = plugins::Trail::new(&doc);
         while self.history.done() != done {
@@ -575,13 +574,11 @@ impl Studio {
         self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
-        self.board.hidden = hidden;
-        self.board.follow(&places);
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
     }
-    fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+    fn refresh(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         let steady = std::mem::take(&mut self.editing.steady);
         self.commit_pending_mix();
         let plan = doc.audition(&path, &mut pool)?;
@@ -630,7 +627,12 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.rack.follow(&places, old, &doc);
-                self.board.follow(&places);
+                // A session that was read again still has the same tracks.
+                for (old, place) in old.tracks.iter().zip(places) {
+                    if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
+                        new.props.mark = old.props.mark;
+                    }
+                }
             }
             _ => {
                 self.solo.reset();
@@ -639,6 +641,7 @@ impl Studio {
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
+        doc.mark_tracks();
         self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
@@ -1071,12 +1074,14 @@ impl Studio {
                             self.editing.made = Some(span.clone());
                             self.span = Some(span);
                         }
-                        None => self.selection = pasted.clip,
+                        None => self.pick_made(&pasted.clips),
                     }
                     self.status = "Pasted range".into();
                     return Ok(());
                 }
                 let chosen = if matches!(a, Action::Duplicate) {
+                    // Not on a hidden track.
+                    self.area()?;
                     let (i, j) = self.selection.ok_or("select a clip to duplicate")?;
                     let audio = clipboard::Audio::copy(&before, i, j)?;
                     let source = &before.tracks[i].clips[j];
@@ -1087,6 +1092,9 @@ impl Studio {
                     audio.paste(&mut next, i, at)?
                 } else {
                     let (i, at) = goal.ok_or("click the target lane first")?;
+                    if !before.is_shown(i) {
+                        return Err("this track is hidden. Show it first.".into());
+                    }
                     self.clipboard
                         .as_ref()
                         .ok_or("copy an audio clip first")?
@@ -1108,6 +1116,7 @@ impl Studio {
                     return Ok(());
                 };
                 let (source, j) = self.selection.ok_or("select a clip first")?;
+                self.area()?;
                 let allow = self.allowed();
                 let members = clip_members(&next, source, j)?;
                 let original = next.tracks[source].clips[j].clone();
