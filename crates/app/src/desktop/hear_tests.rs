@@ -1135,3 +1135,63 @@ fn a_nudge_ahead_of_a_loop_does_not_jump_into_it() -> Result<()> {
     assert!((20_000..30_000).contains(&room.studio.cursor));
     Ok(())
 }
+/// An instrument, in a session that counts in this clock.
+fn instrument(room: &mut Room, ppq: u16) -> Result<usize> {
+    let doc = room.studio.doc.as_mut().ok_or("no session")?;
+    let mut track = Track::auxiliary("Synth".into());
+    track.routing.auxiliary = false;
+    track.midi = Some(brotools_engine::midi::MidiTrack::empty(ppq, "Synth"));
+    doc.tracks.push(track);
+    let tempo = brotools_engine::midi::Event {
+        tick: 0,
+        status: 255,
+        meta: Some(0x51),
+        data: vec![7, 161, 32],
+    };
+    let song = brotools_engine::Song {
+        ppq,
+        events: vec![tempo],
+        start: 0,
+        spread: vec![],
+    };
+    doc.song = Some(Box::new(song));
+    Ok(doc.tracks.len() - 1)
+}
+#[test]
+fn a_note_that_is_tried_rings_out_and_then_closes_the_output() -> Result<()> {
+    for ppq in [480, 960] {
+        let mut room = Room::new()?;
+        let synth = instrument(&mut room, ppq)?;
+        room.studio.sound_note(synth, 60, 100);
+        assert_eq!(room.studio.editors.heard, 1, "{}", room.studio.status);
+        // A window without transport, frame after frame.
+        for _ in 0..20 {
+            assert!(room.step(1).iter().any(|x| *x != 0.));
+            room.studio.editors.sweep();
+            assert_eq!(room.open(), [true, false]);
+        }
+        for _ in 0..2_000 {
+            room.step(1);
+            room.studio.editors.sweep();
+        }
+        assert!(room.studio.editors.ringing.is_empty());
+        room.step(1);
+        assert_eq!(room.open(), [false; 2]);
+    }
+    Ok(())
+}
+#[test]
+fn stop_silences_a_note_that_is_tried() -> Result<()> {
+    let mut room = Room::new()?;
+    let synth = instrument(&mut room, 480)?;
+    // The input keeps the output open after the note.
+    room.press(1, arm::Press::Input);
+    room.step(10);
+    room.studio.sound_note(synth, 60, 100);
+    room.step(4);
+    assert!(!every(&room.step(1), [0.1; 2]));
+    room.studio.run(Action::Stop)?;
+    room.step(12);
+    assert!(every(&room.step(1), [0.1; 2]));
+    Ok(())
+}
