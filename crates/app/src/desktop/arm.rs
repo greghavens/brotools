@@ -150,12 +150,12 @@ impl Arm {
         };
         let tracks = match reach {
             Reach::Every => (0..doc.tracks.len()).collect(),
-            Reach::Picked => doc.linked(picked.iter().copied()),
+            Reach::Picked => &doc.linked(picked.iter().copied()) | picked,
             // Mix groups can share these buttons.
             Reach::One => match how {
                 Press::Record(_) => doc.followers(i, Attribute::Record),
                 Press::Input(_) => doc.followers(i, Attribute::Input),
-                Press::Safe(_) | Press::Punch(_) => doc.linked([i]),
+                Press::Safe(_) | Press::Punch(_) => &doc.linked([i]) | &[i].into(),
             },
         };
         let tracks = tracks.into_iter().filter(|&n| able(n));
