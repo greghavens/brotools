@@ -155,6 +155,24 @@ mod tests {
         w.frame(vec![key(false)]);
     }
     #[test]
+    fn ctrl_i_opens_the_dialog() -> Result<()> {
+        let mut w = Window::new()?;
+        let key = |modifiers| egui::Event::Key {
+            key: egui::Key::I,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        // Importing audio has its own key. That one opens a file dialog, so it
+        // is not pressed here.
+        w.frame(vec![key(egui::Modifiers::NONE)]);
+        assert!(w.studio.editing.dialog.is_none());
+        w.frame(vec![key(egui::Modifiers::COMMAND)]);
+        ask(&mut w);
+        Ok(())
+    }
+    #[test]
     fn a_selection_is_identified_in_one_step() -> Result<()> {
         let mut w = Window::new()?;
         let was = w.studio.doc.clone().unwrap();
