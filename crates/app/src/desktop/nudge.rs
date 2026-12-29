@@ -301,7 +301,9 @@ impl Studio {
         if to.start > to.end {
             return Err("the selection ends there".into());
         }
-        self.mark(tools::Span::over(tracks, &to))
+        self.mark(tools::Span::over(tracks, &to))?;
+        self.picked();
+        Ok(())
     }
     /// How far a nudge moves something that starts here.
     pub(super) fn nudge_by(&self, doc: &Session, at: u64, by: Value, later: bool) -> Result<i64> {
