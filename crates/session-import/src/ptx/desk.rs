@@ -102,7 +102,7 @@ pub(super) fn level(tenths: i32) -> f32 {
 }
 /// The level part of the way along a ramp that is straight in decibels.
 fn between(from: i32, to: i32, part: f64) -> f32 {
-    let tenths = f64::from(from) + f64::from(to - from) * part;
+    let tenths = f64::from(from) + (f64::from(to) - f64::from(from)) * part;
     if tenths <= f64::from(SILENT) {
         0.
     } else {
@@ -155,7 +155,7 @@ fn curve(
         }
         // Ramps are straight in decibels and the engine's are straight in level.
         let span = at - before;
-        let pieces = u64::from((v - from).unsigned_abs().div_ceil(RAMP.unsigned_abs())).min(span);
+        let pieces = u64::from(v.abs_diff(from).div_ceil(RAMP.unsigned_abs())).min(span);
         spend(budget, usize::try_from(pieces.max(1))?)?;
         for n in 1..pieces {
             let place = before + (u128::from(span) * u128::from(n) / u128::from(pieces)) as u64;

@@ -437,6 +437,20 @@ pub(super) fn has_master(c: &Container, doc: &Document) -> Result<bool> {
     let groups = group_tracks(c, strips.len())?;
     Ok(groups.iter().any(|g| g.master))
 }
+/// Whether a strip can have the share of a VCA master in its volume. That goes by the
+/// groups, and any strip can if they cannot be read.
+pub(super) fn below_master(raw: &[u8], doc: &Document) -> impl Fn(usize) -> bool {
+    let read = || {
+        let c = Container::parse(raw)?;
+        let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+        group_tracks(&c, mixer.ok_or_else(unknown)?.strips.len())
+    };
+    let groups = read().ok();
+    move |strip| match &groups {
+        Some(all) => all.iter().any(|g| g.master && g.tracks.contains(&strip)),
+        None => true,
+    }
+}
 /// Whether instruments are linked to MIDI inputs. Their strips say which row of this
 /// list is theirs, in any order, and nothing writes that yet. So they stay in place.
 pub(super) fn has_inputs(c: &Container) -> Result<bool> {

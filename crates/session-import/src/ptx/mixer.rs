@@ -56,6 +56,9 @@ pub(super) struct Feed {
     pub post: bool,
     /// Tenths of a decibel, with the offset of any VCA master included.
     pub volume: i32,
+    /// The same without that offset. Each control is stored twice, and only the
+    /// volume can differ. None if the strip ends before it.
+    pub own: Option<i32>,
     pub mute: bool,
     /// The send takes its pan from the strip.
     pub follows: bool,
@@ -260,6 +263,12 @@ fn feed(c: &Container, b: &Block, budget: &mut usize) -> Result<Feed> {
     let right = r.i32()?;
     r.skip(33)?;
     let follows = r.u8()? != 0;
+    // The second copy counts only if all of it is there.
+    let values = b.only(0x1029)?;
+    let own = match values.children.first() {
+        None if values.body.len() >= 172 => r.skip(8).and_then(|()| r.i32()).ok(),
+        _ => None,
+    };
     let mut levels = b.of(0x260a).map(|b| lane(c, b, budget));
     let mut next = || levels.next().transpose().map(Option::unwrap_or_default);
     let (volumes, mutes) = (next()?, next()?);
@@ -279,6 +288,7 @@ fn feed(c: &Container, b: &Block, budget: &mut usize) -> Result<Feed> {
             .collect::<Result<_>>()?,
         post,
         volume,
+        own,
         mute,
         follows,
         left: a.as_ref().map(|_| left),
