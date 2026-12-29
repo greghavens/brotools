@@ -1,7 +1,7 @@
 //! What each track has in every list of the session, by its identifier. A new
 //! order may change where that is, and nothing else.
 use super::source::{Source, Span, blocks};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Id = [u8; 8];
 pub struct Tracks {
@@ -12,6 +12,8 @@ pub struct Tracks {
     pub ports: Vec<Vec<u8>>,
     /// Strips that they name.
     pub ported: Vec<Id>,
+    /// Rows that a block in a strip may name. Their tracks have to stay in them.
+    pub held: BTreeSet<usize>,
     /// The numbers next to the tracks.
     pub numbers: Vec<u32>,
     /// The numbers they have in window layouts.
@@ -124,6 +126,12 @@ fn add_audio(s: &Source, id: Id, (a, z): Span, add: &mut impl FnMut(&'static str
     }
 }
 
+/// Rows that something may name have the same track as before.
+fn stay_in_rows(old: &Tracks, new: &Tracks) {
+    for &row in &old.held {
+        assert_eq!(old.order[row], new.order[row], "row {row}");
+    }
+}
 pub fn tracks(raw: &[u8]) -> Tracks {
     let s = Source::new(raw);
     let d = &s.d;
@@ -285,6 +293,16 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         named.iter().any(|n| bytes.windows(16).any(|w| w == *n))
     });
     let ported = ported.map(|s| *s.0).collect();
+    // The first number behind the first block in it.
+    let mut held = BTreeSet::new();
+    for (_, span) in blocks(d, s.top(0x2624).unwrap()) {
+        for (_, holder) in blocks(d, span) {
+            for own in along(d, holder, &[0x200a, 0x2015, 0x2580]) {
+                held.insert(number(d, blocks(d, own)[0].1.1, 2));
+            }
+        }
+    }
+    held.retain(|n| *n < order.len());
     let ports = lists.iter().map(|&(a, z)| d[a..z].to_vec()).collect();
     Tracks {
         order,
@@ -292,6 +310,7 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         instruments: kinds.remove(&0x2621).unwrap_or_default(),
         ports,
         ported,
+        held,
         numbers,
         layouts,
         spots,
@@ -351,6 +370,7 @@ pub fn shortened(old: &[u8], new: &[u8]) -> Vec<String> {
     assert!(lists == playlists(new), "other playlists");
     assert!(a.facts == b.facts, "a track lost something");
     assert!(a.ports == b.ports, "a MIDI input or output changed");
+    stay_in_rows(&a, &b);
     assert!(!gone.iter().any(|id| a.ported.contains(id)));
     assert_eq!(a.parents, b.parents);
     // They close ranks in window layouts.
@@ -380,6 +400,7 @@ pub fn reordered(old: &[u8], new: &[u8]) -> usize {
     let (a, b) = (tracks(old), tracks(new));
     assert!(a.facts == b.facts, "a track has something of another one");
     assert!(a.ports == b.ports, "a MIDI input or output changed");
+    stay_in_rows(&a, &b);
     assert_eq!(windows(&a), windows(&b));
     assert_eq!(a.parents, b.parents);
     // Those in sight count up, and the others stay out of sight.
