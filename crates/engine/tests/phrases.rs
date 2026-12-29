@@ -443,6 +443,7 @@ fn a_part_put_back_in_its_place_changes_nothing() -> Result<()> {
         event(100, 0x80, &[60, 0]),
         event(100, 0xb0, &[1, 5]),
         event(100, 0x80, &[62, 0]),
+        event(100, 0xc0, &[8]),
         event(100, 0xb0, &[1, 6]),
         event(100, 0x90, &[64, 90]),
         event(150, 0x80, &[64, 0]),
@@ -459,6 +460,9 @@ fn a_part_put_back_in_its_place_changes_nothing() -> Result<()> {
         let own = next.copy_controllers(0, frames(from, to), Moves::All)?;
         next.paste_notes(0, frames(from, to), &own, Paste::Controllers)?;
         assert_eq!(next, doc, "controllers {from} {to}");
+        let all = next.copy_notes(0, frames(from, to))?;
+        next.paste_notes(0, frames(from, to), &all, Paste::Controllers)?;
+        assert_eq!(next, doc, "mixed {from} {to}");
     }
     Ok(())
 }
