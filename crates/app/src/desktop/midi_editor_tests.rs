@@ -1177,6 +1177,29 @@ fn the_pencil_of_the_edit_window_draws_and_erases_a_note() {
     assert_eq!(rig.notes(0), []);
 }
 #[test]
+fn notes_drawn_in_the_edit_window_take_its_own_length_and_velocity() {
+    let mut rig = pencil();
+    let entry = &mut rig.studio.editors.entry;
+    entry.velocity = 33;
+    entry.set(roll::Value::new(8), false);
+    draw(&mut rig, (500., 500.), Modifiers::NONE);
+    let new = rig.notes(0)[0];
+    assert_eq!((new.1, new.2, new.3), (480, 240, 33));
+    // The window next to it draws with its own.
+    rig.ed.kit = Kit::Pencil;
+    rig.frame(vec![]);
+    let place = rig.at(1_930, 45);
+    rig.click(place);
+    let own = rig.notes(0)[1];
+    assert_eq!((own.1, own.2, own.3), (1_920, 480, 80));
+    // A longer grid value fills it when the length follows.
+    rig.studio.grid = brotools_engine::midi::Grid::Quarter;
+    rig.studio.editors.entry.set(roll::Value::new(8), true);
+    draw(&mut rig, (3_000., 3_000.), Modifiers::NONE);
+    let new = rig.notes(0)[2];
+    assert_eq!((new.1, new.2, new.3), (2_880, 480, 33));
+}
+#[test]
 fn a_shape_of_the_pencil_draws_a_row_of_notes_in_the_edit_window() {
     let mut rig = pencil();
     let f10 = |pressed| Event::Key {
