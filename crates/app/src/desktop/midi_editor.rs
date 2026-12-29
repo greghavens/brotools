@@ -19,6 +19,8 @@ pub(super) struct Editors {
     next: u64,
     /// What is chosen on the tracks of the Edit window.
     pub edit: Hand,
+    /// What the Pencil of the Edit window draws.
+    pub shape: Shape,
     pub held: Option<Held>,
     pub spot: Option<Spot>,
     /// The insertion point as a tick, and the cursor that stands for it. The
@@ -536,14 +538,6 @@ impl Studio {
                     }
                 }
             }
-            if !i.modifiers.is_none() {
-                return;
-            }
-            for (mode, .., key) in Mode::ALL {
-                if i.key_pressed(key) {
-                    ed.mode = mode;
-                }
-            }
             for (kit, key) in [
                 (Kit::Zoom, Key::F5),
                 (Kit::Trim, Key::F6),
@@ -552,8 +546,20 @@ impl Studio {
                 (Kit::Smart, Key::F9),
                 (Kit::Pencil, Key::F10),
             ] {
-                if i.key_pressed(key) {
+                // The same key goes through the shapes.
+                for _ in 0..window::presses(i, key) {
+                    if kit == Kit::Pencil && ed.kit == kit {
+                        ed.shape = ed.shape.next();
+                    }
                     ed.kit = kit;
+                }
+            }
+            if !i.modifiers.is_none() {
+                return;
+            }
+            for (mode, .., key) in Mode::ALL {
+                if i.key_pressed(key) {
+                    ed.mode = mode;
                 }
             }
         });
@@ -1019,7 +1025,7 @@ impl Studio {
             kit: ed.kit,
             shape: ed.shape,
             snap: gridded.then_some(&nearest),
-            grid,
+            line: &|t| grid.edges(&(t..=t), &bars).get(1).map_or(u64::MAX, |l| *l),
             length: ed.length,
             velocity: ed.velocity,
         };
@@ -1975,12 +1981,20 @@ fn values(ui: &mut egui::Ui, value: &mut Value) {
     }
 }
 fn shapes(ui: &mut egui::Ui, ed: &mut Editor) {
+    if pencils(ui, &mut ed.shape) {
+        ed.kit = Kit::Pencil;
+    }
+}
+/// The shapes of the Pencil. Returns whether one was chosen.
+pub(super) fn pencils(ui: &mut egui::Ui, now: &mut Shape) -> bool {
+    let mut chosen = false;
     for (shape, name) in Shape::ALL {
-        if ui.selectable_label(ed.shape == shape, name).clicked() {
-            (ed.kit, ed.shape) = (Kit::Pencil, shape);
+        if ui.selectable_label(*now == shape, name).clicked() {
+            (*now, chosen) = (shape, true);
             ui.close();
         }
     }
+    chosen
 }
 fn midi_modes(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
     well(ui, at(o, 4., 6., 31., 103.));

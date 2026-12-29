@@ -43,6 +43,10 @@ impl Shape {
         (Self::Square, "Square"),
         (Self::Random, "Random"),
     ];
+    pub fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|s| s.0 == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()].0
+    }
     /// The value at a tick of a stroke between two points. Patterns change
     /// with every grid step.
     /// The edges are where a pattern turns, from the first tick of the stroke
@@ -293,10 +297,13 @@ pub(super) struct Pane<'a> {
     pub shape: Shape,
     /// The nearest place the edit mode allows, when it asks for one.
     pub snap: Option<&'a dyn Fn(u64) -> u64>,
-    pub grid: Value,
+    /// The first line of the grid behind a place, whatever the mode.
+    pub line: &'a dyn Fn(u64) -> u64,
     pub length: Value,
     pub velocity: u8,
 }
+/// The longest row of notes one stroke may write.
+pub(super) const ROW: usize = 1 << 16;
 impl Pane<'_> {
     fn events(&self, track: usize) -> &[Event] {
         events(self.doc, track)
@@ -390,7 +397,14 @@ impl Pane<'_> {
         }
     }
     /// What an unfinished drag would write.
-    fn proposal(&self, drag: &Drag, chosen: &BTreeSet<Id>, to: Pos2, m: egui::Modifiers) -> Edits {
+    fn proposal(
+        &self,
+        drag: &Drag,
+        chosen: &BTreeSet<Id>,
+        to: Pos2,
+        m: egui::Modifiers,
+        shown: bool,
+    ) -> Edits {
         // The key that starts a velocity drag cannot also let go of the grid.
         let free = m.command;
         let (from_tick, now) = ((self.tick)(drag.from.x), (self.tick)(to.x));
@@ -452,7 +466,12 @@ impl Pane<'_> {
             }
             Aim::Draw => {
                 for &track in self.pencil {
-                    let drawn = self.drawn(track, drag.from, to, free);
+                    // One more than a stroke may write tells that it is too long.
+                    let room = (ROW + 1).saturating_sub(out.len());
+                    if room == 0 {
+                        break;
+                    }
+                    let drawn = self.drawn(track, (drag.from, to), free, shown, room);
                     out.extend(drawn.into_iter().map(|n| (track, (None, Some(n)))));
                 }
             }
@@ -461,10 +480,18 @@ impl Pane<'_> {
         out.retain(|(track, (on, new))| on.is_none_or(|on| self.edit((*track, on)) != *new));
         out
     }
-    /// One note, or a row of them, from a stroke of the pencil.
-    fn drawn(&self, track: usize, from: Pos2, to: Pos2, free: bool) -> Vec<NoteEdit> {
+    /// One note, or a row of them, from a stroke of the pencil. A row that is
+    /// only shown leaves out what would share a pixel. Never more than `room`.
+    fn drawn(
+        &self,
+        track: usize,
+        (from, to): (Pos2, Pos2),
+        free: bool,
+        shown: bool,
+        room: usize,
+    ) -> Vec<NoteEdit> {
         let start = self.near((self.tick)(from.x), free);
-        let grid = self.grid.ticks(self.bars, start);
+        let snapped = self.snap.is_some() && !free;
         let length = self.length.ticks(self.bars, start);
         let mut note = NoteEdit {
             channel: voice(self.doc, self.score, track),
@@ -477,10 +504,9 @@ impl Pane<'_> {
         if self.shape == Shape::Free {
             note.key = self.rows.key(to.y);
             if (to.x - from.x).abs() >= 4. {
-                let least = if self.snap.is_some() && !free {
-                    grid
-                } else {
-                    1
+                let least = match snapped {
+                    true => (self.line)(start) - start,
+                    false => 1,
                 };
                 note.length = self.near(now, free).saturating_sub(start).max(least);
             }
@@ -488,20 +514,30 @@ impl Pane<'_> {
         }
         let mut out = Vec::new();
         let mut tick = start;
-        while (tick <= now || out.is_empty()) && out.len() < 2048 {
+        while (tick <= now || out.is_empty()) && out.len() < room {
             let n = out.len() as u64;
             // Up and down again in eight steps, or one after the other.
             let loud = match self.shape {
                 Shape::Triangle => 1. - ((n % 8) as f32 - 4.).abs() / 4.,
                 Shape::Square => (n % 2) as f32,
-                Shape::Random => noise(start / grid + n),
+                Shape::Random => noise(start / self.bars.ppq() + n),
                 _ => 0.,
             };
-            let room = 127. - f32::from(self.velocity);
-            let next = self.grid.snap(tick + grid, self.bars).max(tick + 1);
+            let louder = 127. - f32::from(self.velocity);
+            let mut next = (self.line)(tick);
+            if n == 0 && !snapped {
+                // A stroke that begins right ahead of a line leaves it out.
+                let then = (self.line)(next);
+                if then - next > (next - tick).saturating_mul(2) {
+                    next = then;
+                }
+            }
+            if shown {
+                next = next.max((self.tick)((self.x)(tick) + 1.));
+            }
             out.push(NoteEdit {
                 tick,
-                velocity: self.velocity + (loud * room).round() as u8,
+                velocity: self.velocity + (loud * louder).round() as u8,
                 length: length.min(next - tick),
                 ..note
             });
@@ -672,6 +708,8 @@ pub(super) enum Did {
     Frame(Range<u64>, Range<f32>),
     /// A note without an end was taken hold of.
     Endless,
+    /// A stroke of the pencil would write more notes than one may.
+    Crowd,
     /// The grabber took a note, or an end of it, while the mode asks for a place.
     Spot(Id, Option<bool>),
 }
@@ -904,10 +942,20 @@ impl Hand {
                 });
             }
         }
+        // What was held as the button came up, and not what is held by now.
+        let m = match press.clicked() || press.drag_stopped() {
+            true => zooming::clicked_with(ui.ctx()),
+            false => m,
+        };
         if press.clicked()
             && let Some(at) = press.interact_pointer_pos()
         {
             self.click(pane, at, m, spot, &mut did);
+        }
+        // egui ends a drag at Escape as if the button had come up. The keys of
+        // the window give it up.
+        if self.dragging() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return did;
         }
         if let Some(drag) = self.drag.clone() {
             let stopped = press.drag_stopped();
@@ -952,7 +1000,7 @@ impl Hand {
             (Aim::Draw, _) => {
                 let mut edits = Vec::new();
                 for &track in pane.pencil {
-                    let drawn = pane.drawn(track, at, at, m.command);
+                    let drawn = pane.drawn(track, (at, at), m.command, false, 1);
                     edits.extend(drawn.into_iter().map(|n| (track, (None, Some(n)))));
                 }
                 did.push(Did::Edit(edits));
@@ -1015,7 +1063,11 @@ impl Hand {
                 }
             }
             _ => {
-                let edits = pane.proposal(drag, &self.chosen, to, m);
+                let edits = pane.proposal(drag, &self.chosen, to, m, !stopped);
+                if stopped && drag.aim == Aim::Draw && edits.len() > ROW {
+                    did.push(Did::Crowd);
+                    return;
+                }
                 let held = drag.held.and_then(|id| {
                     let same = |e: &&(usize, NoteChange)| {
                         e.0 == id.0 && (e.1.0 == Some(id.1) || e.1.0.is_none())

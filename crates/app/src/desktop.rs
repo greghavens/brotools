@@ -1747,7 +1747,11 @@ impl Studio {
                 }
             }
             for (tool, _, _, key) in tools::Tool::ALL {
-                if plain(key) {
+                // The same key goes through the kinds of a tool.
+                for _ in 0..ctx.input(|i| window::presses(i, key)) {
+                    if tool == tools::Tool::Pencil && self.tool == tool {
+                        self.editors.shape = self.editors.shape.next();
+                    }
                     self.tool = tool;
                 }
             }
@@ -2476,8 +2480,9 @@ impl Studio {
                         lane,
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
+                        shape: self.editors.shape,
                         mode: self.mode,
-                        grid: self.grid,
+                        grid: chosen,
                         x: &x,
                         frame: &frame,
                     };
@@ -2526,7 +2531,7 @@ impl Studio {
                 {
                     let hit = find(from);
                     let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
-                    if zone != tools::Zone::Zoom {
+                    if !matches!(zone, tools::Zone::Zoom | tools::Zone::Nothing) {
                         self.paste_target = Some(i);
                         self.board.pick(i);
                         self.editors.edit.let_go();
@@ -2534,7 +2539,7 @@ impl Studio {
                         self.span = None;
                     }
                     self.drag = match (zone, hit) {
-                        (tools::Zone::Zoom, _) => None,
+                        (tools::Zone::Zoom | tools::Zone::Nothing, _) => None,
                         (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
                             track: i,
                             clip: j,
@@ -2562,6 +2567,8 @@ impl Studio {
                         // Looking closer selects nothing.
                         let alt = zooming::clicked_with(ui.ctx()).alt;
                         zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
+                    } else if zone == tools::Zone::Nothing {
+                        // Nothing to draw on, and nothing to choose.
                     } else if zone == tools::Zone::Select && zooming::clicked_with(ui.ctx()).alt {
                         self.rolls.point(&rolled, pointer_frame(at.x));
                     } else {
@@ -2576,7 +2583,8 @@ impl Studio {
                         }
                     }
                 }
-                if touch.double_clicked() && !noted && self.tool != tools::Tool::Zoom {
+                let chooses = !matches!(self.tool, tools::Tool::Zoom | tools::Tool::Pencil);
+                if touch.double_clicked() && !noted && chooses {
                     spot = touch
                         .interact_pointer_pos()
                         .and_then(find)

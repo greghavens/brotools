@@ -57,6 +57,14 @@ pub(super) fn show(
         })
     })
 }
+/// How often a key alone went down in this frame. Holding it adds nothing.
+pub(super) fn presses(i: &egui::InputState, key: egui::Key) -> usize {
+    let down = |e: &&egui::Event| {
+        matches!(e, egui::Event::Key { key: this, pressed: true, repeat: false, modifiers, .. }
+            if *this == key && modifiers.is_none())
+    };
+    i.events.iter().filter(down).count()
+}
 
 /// What was held as this key went down. A quick hand has let go of everything
 /// by the time the frame is drawn, so the frame's own state would mislead.
