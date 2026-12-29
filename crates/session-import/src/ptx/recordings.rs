@@ -21,7 +21,7 @@ const RECORD: u16 = 0x1003;
 const CLIPS: u16 = 0x262a;
 const CLIP: u16 = 0x2629;
 const ALONE: &str = "new recording, the session has none of the same kind to go by";
-const LARGE: &str = "new recording, the session file would get too large";
+pub(super) const LARGE: &str = "new recording, the session file would get too large";
 /// Records and clips that new ones are made from are not larger. The records of
 /// five real sessions take 329 bytes at most.
 const LARGEST: usize = 1 << 14;
