@@ -56,7 +56,10 @@ impl Container {
         if raw[17] != 0 || raw[18] != 5 {
             return Err("unsupported session generation. Only little-endian PTX (version 10 and later) is readable".into());
         }
-        let data = unmask(raw);
+        Self::plain(unmask(raw))
+    }
+    /// A document without its mask. The first page never has one.
+    pub fn plain(data: Vec<u8>) -> Result<Self> {
         let mut blocks = Vec::new();
         let mut at = HEADER;
         let mut budget = MAX_BLOCKS;
@@ -91,6 +94,9 @@ impl Container {
     }
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
     }
     pub fn cursor(&self, range: Range<usize>) -> Cursor<'_> {
         Cursor {
