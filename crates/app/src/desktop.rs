@@ -577,8 +577,14 @@ impl Studio {
         self.write_rides();
         self.settle_mix();
     }
+    /// No control is held any more. A move that waits for the first block may
+    /// still become part of the edit.
+    fn rest_mix(&mut self) {
+        if !self.riding.is_early() {
+            self.settle_mix();
+        }
+    }
     fn settle_mix(&mut self) {
-        self.settle_early();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
@@ -2969,7 +2975,7 @@ impl Studio {
             self.answer(i, ask);
         }
         if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
-            self.settle_mix();
+            self.rest_mix();
         }
         self.release_faders(ui.ctx());
         if let Some(a) = action {
