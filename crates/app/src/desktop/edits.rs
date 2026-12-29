@@ -1,6 +1,7 @@
 //! The commands of the Edit and Clip menus. Each one is a single undo step,
 //! and asks before it changes a clip that is edit locked.
 use super::*;
+use brotools_engine::timecode::Timecode;
 use brotools_engine::{
     Clip, Clips, FadeShape, Locked, LoopTo, Naming, Silence, Snap, Strip, Trim, Unloop,
     midi::{Grid, Score},
@@ -15,6 +16,8 @@ pub(super) enum Command {
     Mute,
     /// A color, or none for the usual one.
     Color(Paint, Option<[u8; 3]>),
+    /// How the session counts frames, and whether clips keep their timecode.
+    Clock(Timecode, bool),
     Delete,
     Split,
     /// Move the clip at this place of a track to a new start.
@@ -71,7 +74,7 @@ impl Command {
     fn steady(&self, old: &Session, new: &Session) -> bool {
         match self {
             Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
-            Self::Color(..) | Self::Special(_) => true,
+            Self::Color(..) | Self::Clock(..) | Self::Special(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
@@ -563,6 +566,18 @@ impl Studio {
         }
         Ok(tracks)
     }
+    /// Frames of the grid are those of the session, also at another rate.
+    pub(super) fn fit_grid(&mut self) {
+        let rate = self.doc.as_ref().map(|d| d.timecode.rate);
+        if let (Grid::Frames(old, step), Some(rate)) = (self.grid, rate) {
+            let step = if step == old.count() {
+                rate.count()
+            } else {
+                step
+            };
+            self.grid = Grid::Frames(rate, step);
+        }
+    }
     /// The grid value in force. Without one the grid shows quarter notes.
     pub(super) fn grid_value(&self) -> Grid {
         match self.grid {
@@ -632,6 +647,7 @@ impl Studio {
             self.status = match command {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
+                Command::Clock(..) => "Nothing to change",
                 Command::Special(_) => "No automation to change in the selection",
                 _ => "Nothing to change in the selection",
             }
@@ -714,6 +730,16 @@ impl Studio {
                 let on = whole.iter().any(|&(t, c)| !doc.tracks[t].clips[c].muted);
                 set_muted(doc, &whole, on, self.editing.allow)?;
                 if on { "Muted" } else { "Unmuted" }.into()
+            }
+            &Command::Clock(to, keep) => {
+                doc.set_timecode(to, keep)?;
+                let (start, rate) = (to.show(0, 1), to.rate.name());
+                Done {
+                    status: format!("Session starts at {start} at {rate} fps"),
+                    range: None,
+                    clip: None,
+                    files: vec![],
+                }
             }
             &Command::Color(Paint::Tracks, color) => {
                 let tracks = self.painted_tracks().ok_or("select a track first")?;
