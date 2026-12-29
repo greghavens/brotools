@@ -711,9 +711,12 @@ impl Player {
     }
     /// Frames after the end in which delays and reverbs still sound.
     pub fn tail(&mut self) -> u64 {
+        self.tail_with(None)
+    }
+    fn tail_with(&mut self, other: Option<(&routing::Graph, &[bool])>) -> u64 {
         let rate = f64::from(self.rate);
         let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail() * rate).ceil() as u64)
+        graph.map_or(0, |g| (g.tail_with(other) * rate).ceil() as u64)
     }
     /// Playback reached the end and every plug-in has finished sounding.
     pub fn finished(&self) -> bool {
@@ -959,10 +962,6 @@ impl Player {
     }
     /// Let latency and tails sound after the last source, then stop.
     fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
-        if self.tap.is_some() && self.drained == 0 {
-            // Its owner goes on for at least as long after its last source.
-            self.rest = if self.fed { self.tail() } else { 0 };
-        }
         // The owner of a player for keys tells when it is over.
         let total = match (&self.tap, self.fed) {
             (Some(_), _) => u64::MAX,
