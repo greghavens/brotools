@@ -312,10 +312,10 @@ impl Studio {
                 o.y + 58.0..=o.y + 74.,
                 Stroke::new(1_f32, C::from_gray(50)),
             );
-            icons::mark(ui, at(o, 60., 150., 12., 12.), "tool-pencil", LABEL);
+            icons::mark(ui, at(o, 60., 148., 12., 12.), "tool-pencil", LABEL);
             let grid = midi_track::note_value(self.grid);
             let entry = &mut self.editors.entry;
-            entry.duration(ui, at(o, 59., 166., 14., 26.), grid);
+            entry.duration(ui, at(o, 59., 162., 14., 32.), grid);
             entry.loudness(ui, at(o, 59., 196., 14., 24.));
             let place = at(o, 59., 226., 14., 16.);
             let name = "Play MIDI Notes When Editing";
