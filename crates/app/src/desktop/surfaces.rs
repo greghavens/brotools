@@ -1223,7 +1223,10 @@ mod tests {
             if let Ok(size) = tablet.recv(&mut buffer) {
                 named |= buffer[..size].windows(3).any(|w| w == b"Vox");
             }
-            tablet.send_to(&osc("/strip/2/fader", 0.25), listen)?;
+            // A finger that is down before there are tracks holds none of them
+            // until it lifts, so only say hello until the names are there.
+            let address = if named { "/strip/2/fader" } else { "/hello" };
+            tablet.send_to(&osc(address, 0.25), listen)?;
         }
         Ok(())
     }
