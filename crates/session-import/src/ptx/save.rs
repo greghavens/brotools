@@ -904,3 +904,37 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         }
     }
 }
+/// The reason why tracks could not move or go, if these lines name such tracks. There
+/// is none if the file is too unfamiliar to tell.
+pub(super) fn why_tracks_stay(
+    raw: &[u8],
+    doc: &super::Document,
+    homes: &Homes,
+    now: &Session,
+    lines: &[String],
+) -> Option<String> {
+    let named = |l: &String| l.starts_with("Track order") || l.contains("removed track");
+    let Ok(Some(mixer)) = &doc.mixer else {
+        return None;
+    };
+    if !lines.iter().any(named) {
+        return None;
+    }
+    let c = super::container::Container::parse(raw).ok()?;
+    // Unknown groups have been refused already, without a reason to give.
+    if order::has_master(&c, doc).unwrap_or(false) {
+        let why = "Tracks cannot be moved or removed yet in a Pro Tools file with a VCA master";
+        return Some(why.into());
+    }
+    let instrument = |h: &&Home| {
+        let strip = mixer.strips.get(h.strip);
+        strip.is_some_and(|s| s.kind == super::mixer::Kind::Instrument)
+    };
+    let old = homes.iter().filter(instrument).map(|h| h.origin);
+    let old = old.collect::<Vec<_>>();
+    let new = now.tracks.iter().filter_map(|t| t.origin);
+    let same = new.filter(|o| old.contains(o)).eq(old.iter().copied());
+    let why = "Instrument tracks cannot be moved or removed yet in a Pro Tools file that links \
+               them to MIDI inputs";
+    (!same && order::has_inputs(&c).unwrap_or(false)).then(|| why.into())
+}
