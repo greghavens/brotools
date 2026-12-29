@@ -68,8 +68,7 @@ struct Sound {
     way: u64,
     /// The part of the session they stand for.
     made: Session,
-    /// None if they could not be made.
-    live: Option<(Mixer, Controls)>,
+    live: (Mixer, Controls),
     stale: bool,
 }
 #[derive(Default)]
@@ -78,6 +77,9 @@ pub(super) struct Ears {
     /// Outlives the players on it while anything is heard.
     out: Option<(Route, Out)>,
     sound: Option<Sound>,
+    /// Tracks and routes for which no strips could be made. They are tried
+    /// again once the session or these change.
+    unmade: Option<(u64, BTreeSet<usize>, Vec<Channels>)>,
     /// Tracks heard now.
     on: BTreeSet<usize>,
     /// Since when nothing was heard.
@@ -99,7 +101,7 @@ impl Ears {
     }
     fn shut(&mut self) {
         self.close();
-        (self.out, self.sound) = (None, None);
+        (self.out, self.sound, self.unmade) = (None, None, None);
     }
     /// Whether the input and then the output has failed.
     fn lost(&self) -> [bool; 2] {
@@ -119,10 +121,11 @@ impl Ears {
     }
     pub fn controls(&self) -> Option<&Controls> {
         let sound = self.sound.as_ref().filter(|s| !s.stale)?;
-        sound.live.as_ref().map(|l| &l.1)
+        Some(&sound.live.1)
     }
     /// The session changed, so its strips may have.
     pub fn stale(&mut self) {
+        self.unmade = None;
         if let Some(sound) = &mut self.sound {
             sound.stale = true;
         }
@@ -133,15 +136,13 @@ impl Ears {
         let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
             return;
         };
-        let Some((mixer, _)) = &sound.live else {
-            return;
-        };
+        let mixer = &sound.live.0;
         for &i in &sound.reached {
             let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) else {
                 continue;
             };
             if !mixer.fits(i, t) {
-                sound.stale = true;
+                (sound.stale, self.unmade) = (true, None);
                 continue;
             }
             (made.gain, made.balance, made.pan, made.mute) = (t.gain, t.balance, t.pan, t.mute);
@@ -155,6 +156,7 @@ impl Ears {
         let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
             return;
         };
+        self.unmade = None;
         for &i in &sound.reached {
             if let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) {
                 made.inserts.clone_from(&t.inserts);
@@ -270,9 +272,14 @@ impl Studio {
             (l.track, sides.map(usize::from))
         };
         let routes = list.iter().filter(there).map(route).collect::<Vec<_>>();
+        let request = (ear.way, ready, routes);
+        if self.ears.unmade.as_ref() == Some(&request) {
+            return Ok(());
+        }
+        let (way, ready, routes) = request;
         let mut made = None;
         if let Some(old) = &mut self.ears.sound
-            && (old.way, &old.tracks, &old.routes) == (ear.way, &ready, &routes)
+            && (old.way, &old.tracks, &old.routes) == (way, &ready, &routes)
         {
             if old.stale {
                 let new = doc.stripped(&ready);
@@ -294,24 +301,41 @@ impl Studio {
             return Ok(());
         }
         let (made, reached) = made.unwrap_or_else(|| doc.stripped(&ready));
-        let strips = made.strips(&self.path, &mut self.pool, &ready);
+        let strips = match made.strips(&self.path, &mut self.pool, &ready, overdub::CHUNK) {
+            Ok(strips) => strips,
+            Err(e) => {
+                // Those in use go on for as much as they are still right for.
+                if let Some(old) = &self.ears.sound {
+                    for (gate, route) in old.gates.iter().zip(&old.routes) {
+                        let right = !old.stale && routes.contains(route) && on.contains(&route.0);
+                        gate.store(right, Relaxed);
+                    }
+                }
+                self.ears.unmade = Some((way, ready, routes));
+                return Err(e);
+            }
+        };
         let gate = |r: &Channels| AtomicBool::new(on.contains(&r.0));
         let gates = routes.iter().map(gate).collect::<Gates>();
-        let way = ear.way;
-        self.ears.sound = Some(Sound {
+        let sound = Sound {
             tracks: ready,
             reached,
             routes: routes.clone(),
             gates: gates.clone(),
             way,
             made,
-            live: strips.as_ref().ok().map(|s| (s.mixer(), s.controls())),
+            live: (strips.mixer(), strips.controls()),
             stale: false,
-        });
+        };
         // Solos are in place before the first block.
+        let last = self.ears.sound.replace(sound);
         self.ears.level(doc, &self.solo);
         let (_, out) = self.ears.out.as_mut().ok_or("no output")?;
-        out.tune(strips?, routes, gates, way)
+        let sent = out.tune(strips, routes, gates, way);
+        if sent.is_err() {
+            self.ears.sound = last;
+        }
+        sent
     }
     /// The output as now set up. One that is open already stays as it is.
     fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
@@ -454,9 +478,8 @@ impl Studio {
         if !lacks.is_empty() {
             self.status = missing(doc, &lacks, &self.io);
         }
-        if let Some(sound) = self.ears.sound.as_ref().filter(|s| !s.stale)
-            && let Some((mixer, _)) = &sound.live
-        {
+        if let Some(sound) = self.ears.sound.as_ref().filter(|s| !s.stale) {
+            let mixer = &sound.live.0;
             for &i in &sound.reached {
                 let levels = mixer.take_peaks(i);
                 // A bus carries playback as well, and shows the louder one.
