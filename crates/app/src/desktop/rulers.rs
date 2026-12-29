@@ -111,8 +111,8 @@ impl<'a> Bars<'a> {
             .checked_mul(whole)?
             .checked_add(since)?;
         let unit = whole * frame;
-        let to = to.checked_mul(2)?.checked_add(unit)?.div_euclid(2 * unit);
-        u64::try_from(to).ok()
+        let (to, rest) = (to.div_euclid(unit), to.rem_euclid(unit));
+        u64::try_from(to + i128::from(rest >= unit - rest)).ok()
     }
     /// Parts of a tick from here to the same place this many bars on or back,
     /// or to the end of a shorter bar. Before the first there are more like it,
