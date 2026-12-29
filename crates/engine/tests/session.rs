@@ -2106,6 +2106,7 @@ fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
     let base = Session {
         grouping: Default::default(),
         timecode: Default::default(),
+        pan_depth: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -2167,6 +2168,7 @@ fn clearing_the_middle_of_a_clip_is_not_called_an_addition() -> Result<()> {
     let mut before = Session {
         grouping: Default::default(),
         timecode: Default::default(),
+        pan_depth: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: None,
