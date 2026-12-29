@@ -20,9 +20,6 @@ const TEMPOS: Range<u32> = 60_000..1 << 24;
 pub struct Song {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub start: u64,
-    /// The number of the first bar.
-    #[serde(default = "one", skip_serializing_if = "is_one")]
-    pub number: i64,
     pub ppq: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Event>,
@@ -34,12 +31,6 @@ pub struct Song {
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
-fn one() -> i64 {
-    1
-}
-fn is_one(n: &i64) -> bool {
-    *n == 1
-}
 impl Song {
     pub(super) fn validate(&self) -> Result<()> {
         let signs = |e: &Event| {
@@ -47,9 +38,6 @@ impl Song {
             e.status == 0xff && known && e.valid()
         };
         let sorted = self.events.windows(2).all(|e| e[0].tick <= e[1].tick);
-        if !start::NUMBERS.contains(&self.number) {
-            return Err("bars are numbered from -999999 to 999999".into());
-        }
         match (1..=32_767).contains(&self.ppq) && sorted && self.events.iter().all(signs) {
             true => Ok(()),
             false => Err("invalid tempo map".into()),
@@ -267,7 +255,6 @@ impl Session {
         let own = self.song.as_ref();
         Song {
             start: own.map_or(0, |s| s.start),
-            number: self.first_bar(),
             ppq: self.ppq().unwrap_or(960),
             events,
             spread: own.map_or(vec![], |s| s.spread.clone()),
@@ -330,7 +317,7 @@ impl Session {
             }
             let first = tick_of(&kept, ppq, from.place)?;
             if first > 0 && range.start <= song.start {
-                return Err("bar 1 would lie before the start of the session".into());
+                return Err("the first bar would lie before the start of the session".into());
             }
             if kept.last_key_value().is_some_and(|m| *m.0 > first) {
                 return Err("an earlier meter lies on a later beat".into());
