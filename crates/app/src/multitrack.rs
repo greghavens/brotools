@@ -11,7 +11,7 @@ use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use stage::Line;
 use std::{
-    io::{BufWriter, Seek, Write},
+    io::{Seek, Write},
     sync::{
         OnceLock,
         atomic::{
@@ -430,8 +430,7 @@ fn fill(
         .iter_mut()
         .zip(&mut faults)
         .map(|(file, fault)| {
-            let out = BufWriter::new(file.temp.as_file_mut());
-            let writer = WavTake::new(out, file.channels, rate);
+            let writer = WavTake::new(file.temp.as_file_mut(), file.channels, rate);
             writer.map_err(|e| *fault = Some(e.to_string())).ok()
         })
         .collect::<Vec<_>>();
@@ -465,10 +464,8 @@ fn fill(
             }
             let (first, second) = chunk.as_slices();
             for (x, i) in first.iter().chain(second).zip(owner.iter().cycle()) {
-                if let Some(Err(e)) = writers[*i].as_mut().map(|w| w.write_sample(*x)) {
+                if !attempt(&mut writers[*i], &mut faults[*i], |w| w.write_sample(*x)) {
                     // The other tracks keep what is already queued.
-                    faults[*i] = Some(e.to_string());
-                    writers[*i] = None;
                     shared.failed.store(true, Release);
                 }
             }
@@ -489,10 +486,8 @@ fn fill(
     if frames != shared.frames.load(Acquire) {
         shared.failed.store(true, Release);
     }
-    for (writer, fault) in writers.into_iter().zip(&mut faults) {
-        if let Some(Err(e)) = writer.map(WavTake::finalize) {
-            fault.get_or_insert(e.to_string());
-        }
+    for (writer, fault) in writers.iter_mut().zip(&mut faults) {
+        attempt(writer, fault, WavTake::finalize);
     }
     for (file, fault) in files.iter().zip(&mut faults) {
         if let Err(e) = file.temp.as_file().sync_all() {
@@ -503,10 +498,25 @@ fn fill(
 }
 fn flush<W: Write + Seek>(writers: &mut [Option<WavTake<W>>], faults: &mut [Option<String>]) {
     for (writer, fault) in writers.iter_mut().zip(faults) {
-        if let Some(Err(e)) = writer.as_mut().map(WavTake::flush) {
-            fault.get_or_insert(e.to_string());
-        }
+        attempt(writer, fault, WavTake::flush);
     }
+}
+/// A writer that fails is done. Anything more could land in the wrong place,
+/// so its file only gets a header for the audio it holds. False if it failed.
+fn attempt<W: Write + Seek>(
+    writer: &mut Option<WavTake<W>>,
+    fault: &mut Option<String>,
+    act: impl FnOnce(&mut WavTake<W>) -> Result<()>,
+) -> bool {
+    let Some(Err(e)) = writer.as_mut().map(act) else {
+        return true;
+    };
+    fault.get_or_insert(e.to_string());
+    if let Some(Err(e)) = writer.take().map(WavTake::mend) {
+        let told = fault.get_or_insert_default();
+        told.push_str(&format!(", and its header was not updated: {e}"));
+    }
+    false
 }
 
 /// Part of a recording and where it belongs on the timeline.
@@ -949,9 +959,9 @@ impl Multitrack {
         if clock.is_some_and(|c| c.lead().is_none()) {
             add(&mut notices, "latency not measured");
         }
-        let warp = clock.and_then(|c| c.warp());
+        let fit = clock.and_then(|c| c.warp());
         // Under half a millisecond may be nothing but timing noise.
-        let warp = warp.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
+        let warp = fit.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
         let mut fixed = None;
         // A gap cannot be stretched away, unless it follows the take.
         let whole = |w: &retime::Warp| {
@@ -968,7 +978,7 @@ impl Multitrack {
         }
         let timed = clock.is_none_or(|c| c.unbroken());
         // Clocks that disagree this much tell no time.
-        let timed = timed && warp.is_none_or(|w| w.plausible());
+        let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
         for ((track, result), fixed) in self.tracks.iter().zip(written).zip(fixed) {
             let take = result.and_then(|raw| {
@@ -986,7 +996,7 @@ impl Multitrack {
                     notices: notices.clone(),
                 };
                 // Once measured, drift tells better when capture began.
-                let begun = warp.map_or(take.lead, |w| w.begun());
+                let begun = fit.map_or(take.lead, |w| w.begun());
                 let mut times = vec![(take.path.clone(), begun)];
                 let mut total = frames;
                 if let Some(warp) = warp {
