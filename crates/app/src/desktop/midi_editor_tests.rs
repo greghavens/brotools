@@ -1584,6 +1584,11 @@ fn escape() -> Event {
 }
 #[test]
 fn escape_on_a_zoom_button_leaves_the_last_choice_alone() {
+    for button in [PointerButton::Primary, PointerButton::Secondary] {
+        escape_while_zooming(button);
+    }
+}
+fn escape_while_zooming(button: PointerButton) {
     let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 7_200, 480)]);
     let mut span = tools::Span::new(0, 0);
     span.extend(0, 2_000);
@@ -1595,7 +1600,7 @@ fn escape_on_a_zoom_button_leaves_the_last_choice_alone() {
     let (from, far) = (pos2(89., 29.), pos2(150., 29.));
     let press = |pressed| Event::PointerButton {
         pos: if pressed { from } else { far },
-        button: PointerButton::Primary,
+        button,
         pressed,
         modifiers: Modifiers::NONE,
     };
@@ -1626,7 +1631,7 @@ fn escape_on_a_zoom_button_leaves_the_last_choice_alone() {
         });
         most = most.max(rig.studio.zoom);
     }
-    assert!(most > zoom);
+    assert!(most > zoom, "{button:?}");
     assert!((rig.studio.zoom - zoom).abs() < 0.001);
     assert!(rig.studio.span.is_some());
     operate(&mut rig, quantize(4));
