@@ -2409,3 +2409,40 @@ fn playback_is_counted_off_each_time_unless_only_recordings_are() -> Result<()> 
     desk.land();
     Ok(())
 }
+#[test]
+fn a_recording_tells_that_it_began_with_the_count_off() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.span = Some(tools::Span::over(1..=1, &(150_000..152_000)));
+    desk.record()?;
+    desk.land();
+    let clip = desk.clips(1)[0].clone();
+    assert_eq!((clip.start, clip.offset > BAR), (150_000, true));
+    let file = desk.dir.path().join(&clip.media);
+    assert_eq!(time(&file), Some(150_000 - clip.offset));
+    Ok(())
+}
+#[test]
+fn a_long_count_off_leaves_room_for_fewer_passes() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.count.bars = 99;
+    desk.studio.tape.mode = Mode::Loop;
+    // Long enough for the file to be the limit, not the number of passes.
+    let length = 1_100_000;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(0..length)));
+    desk.record()?;
+    let live = desk.studio.tape.live.as_ref().unwrap();
+    let (_, pass) = live.take.as_ref().unwrap().pass_position();
+    let count = u64::from(pass.unwrap().1);
+    let fits = |count: u64| {
+        let own = count * length;
+        own + overdub::spare(RATE, 0, true, own, [99 * BAR, 0]) <= record::riff_limit(1)
+    };
+    assert!(fits(count) && !fits(count + 1), "{count}");
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
