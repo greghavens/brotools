@@ -1748,7 +1748,9 @@ impl Studio {
                     self.tool = tool;
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Only a range that is being drawn goes with its drag.
+            let other = !matches!(self.drag, Some(tools::Drag::Select)) && ctx.input(tools::held);
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !other {
                 self.picked();
                 self.span = None;
             }
