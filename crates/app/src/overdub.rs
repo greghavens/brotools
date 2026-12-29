@@ -384,10 +384,16 @@ impl Clock {
     }
     /// Where capture may end once `span` timeline frames were heard, and what
     /// says so, as far as two devices ran against each other.
-    pub fn ending(&self, span: u64) -> Option<(u64, Option<(i64, Warp)>)> {
-        let (lead, warp) = self.view(|v| (v.lead(), v.warp()));
+    pub fn ending(&self, span: u64) -> Option<(u64, Option<Fit>)> {
+        let (lead, warp, runs) = self.view(|v| (v.lead(), v.warp(), v.origins()));
         let (lead, warp) = (lead?, warp.filter(Warp::plausible));
-        Some((self.reach(span, lead, warp), warp.map(|w| (lead, w))))
+        let fit = warp.zip(runs).map(|(warp, runs)| Fit { lead, warp, runs });
+        Some((self.reach(span, lead, warp), fit))
+    }
+    /// The same runs still place the take. A gap close to its start can make
+    /// others do so.
+    pub fn still(&self, fit: &Fit) -> bool {
+        self.view(|v| v.origins()) == Some(fit.runs)
     }
     /// Captured frames that hold `span` timeline frames by these estimates.
     pub fn reach(&self, span: u64, lead: i64, warp: Option<Warp>) -> u64 {
@@ -463,6 +469,14 @@ impl Clock {
     }
 }
 
+/// The lead and drift that set the end of a take, and the frames that the runs
+/// behind them began at.
+pub struct Fit {
+    pub lead: i64,
+    pub warp: Warp,
+    runs: [u64; 2],
+}
+
 /// The clock and all that is known of both streams at one moment.
 struct View<'a> {
     clock: &'a Clock,
@@ -500,6 +514,9 @@ impl<'a> View<'a> {
             [own.start, own.end].map(at).into()
         })?;
         Some((input, output))
+    }
+    fn origins(&self) -> Option<[u64; 2]> {
+        self.runs().map(|(input, output)| [input.from, output.from])
     }
     fn frames(&self, nanos: i64) -> i64 {
         let frames = i128::from(nanos) * i128::from(self.clock.rate);
