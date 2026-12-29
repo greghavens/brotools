@@ -158,11 +158,23 @@ pub(super) struct Area {
     pub range: Range<u64>,
     /// Clips that are selected as a whole.
     pub clips: Clips,
+    /// Their groups go on in hidden tracks.
+    hidden: bool,
 }
+/// Whether clips or the groups they are in lie on hidden tracks.
+fn hidden(doc: &Session, clips: &Clips) -> Result<bool> {
+    if clips.is_empty() {
+        return Ok(false);
+    }
+    let whole = doc.whole_clips(clips)?;
+    Ok(whole.iter().any(|c| !doc.is_shown(c.0)))
+}
+const HIDDEN: &str = "these clips go on in hidden tracks. Show those first.";
 impl Area {
     fn whole(&self) -> Result<&Clips> {
         match self.clips.is_empty() {
             true => Err("select one or more whole clips first".into()),
+            false if self.hidden => Err(HIDDEN.into()),
             false => Ok(&self.clips),
         }
     }
@@ -260,7 +272,11 @@ pub(super) fn mute_group(
     if old.props.groups.is_empty() || old.muted == new.muted || muted != *new {
         return Ok(false);
     }
-    set_muted(doc, &Clips::from([(track, clip)]), new.muted, allow)?;
+    let clips = Clips::from([(track, clip)]);
+    if hidden(doc, &clips)? {
+        return Err(HIDDEN.into());
+    }
+    set_muted(doc, &clips, new.muted, allow)?;
     Ok(true)
 }
 /// Whether two sessions have the same tracks in the same order.
@@ -349,11 +365,14 @@ fn repeat_members(doc: &mut Session, area: &Area, times: u32) -> Result<Range<u6
     if times == 0 || (area.clips.len() as u64).saturating_mul(times.into()) > MOST {
         return Err("too many repeats".into());
     }
+    area.whole()?;
     let audio = clipboard::Audio::members(doc, area)?;
-    let first = *area.tracks.first().ok_or("select clips to repeat")?;
     let mut at = area.range.end;
     for _ in 0..times {
-        at = audio.replace(doc, first, at)?.0.range().end;
+        audio.put(doc, &area.tracks, at)?;
+        at = at
+            .checked_add(area.range.end - area.range.start)
+            .ok_or("the copies exceed the timeline")?;
     }
     Ok(area.range.end..at)
 }
@@ -398,10 +417,14 @@ impl Studio {
                 tracks,
                 own,
                 range: span.range(),
+                hidden: hidden(doc, &clips)?,
                 clips,
             });
         }
         let one = self.selection.ok_or("select a clip or a range first")?;
+        if !doc.is_shown(one.0) {
+            return Err(HIDDEN.into());
+        }
         let mut clips = doc.whole_clips(&Clips::from([one]))?;
         let tracks = clips.iter().map(|c| c.0).collect::<BTreeSet<_>>();
         let own = tracks.first().zip(tracks.last());
@@ -416,6 +439,7 @@ impl Studio {
             tracks: clips.iter().map(|c| c.0).collect(),
             own,
             range: doc.clip_range(&clips)?,
+            hidden: hidden(doc, &clips)?,
             clips,
         })
     }
@@ -518,7 +542,7 @@ impl Studio {
         let first = self.selection.or(first.map(|f| f.0));
         let drawn = self.drawn() && !matches!(command, Command::Snap(_) | Command::Quantize);
         let (span, selection) = (self.span.clone(), self.selection);
-        let target = self.paste_target;
+        let (target, chosen) = (self.paste_target, self.chosen());
         let steady = command.steady(&before, &next);
         self.editing.steady = steady;
         if let Err(e) = self.refresh(next, self.path.clone(), pool) {
@@ -529,6 +553,7 @@ impl Studio {
             return Err(e);
         }
         self.paste_target = target;
+        self.board.chosen = chosen;
         // A range the user drew stays one. Clips can lie among others, which a
         // range around them would take in.
         match (done.range, area) {
@@ -588,14 +613,22 @@ impl Studio {
                 "Cleared".into()
             }
             Command::Split => {
-                let clips = match self.selection {
-                    Some(one) => Clips::from([one]),
-                    None => {
-                        let tracks = self.under_cursor()?.into_iter();
-                        let hit = |t: usize| Some((t, top(&doc.tracks[t].clips, self.cursor)?));
-                        tracks.filter_map(hit).collect()
-                    }
+                // The picked clip on its own track, and on the others of the
+                // edit group what the cursor stands on.
+                let mut clips = Clips::from_iter(self.selection);
+                let own = match clips.is_empty() {
+                    true => Clips::new(),
+                    false => doc.whole_clips(&clips)?,
                 };
+                for t in self.under_cursor()? {
+                    if !own.iter().any(|c| c.0 == t) {
+                        let hit = top(&doc.tracks[t].clips, self.cursor);
+                        clips.extend(hit.map(|c| (t, c)));
+                    }
+                }
+                if hidden(doc, &clips)? {
+                    return Err(HIDDEN.into());
+                }
                 doc.separate_clips(&clips, self.cursor)?;
                 "Separated at the cursor".into()
             }
@@ -606,9 +639,12 @@ impl Studio {
                 let by = i64::try_from(by).map_err(|_| "move exceeds the timeline")?;
                 let one = (*track, *clip);
                 let clips = match self.selection == Some(one) && !self.ranged() {
-                    true => self.area()?.clips,
+                    true => self.area()?.whole()?.clone(),
                     false => Clips::from([one]),
                 };
+                if hidden(doc, &clips)? {
+                    return Err(HIDDEN.into());
+                }
                 doc.nudge_clips(&clips, by)?;
                 "Moved".into()
             }
@@ -1059,7 +1095,9 @@ impl Studio {
     /// Select a range, with the insertion point and the target at its start.
     fn mark(&mut self, span: tools::Span) -> Result<()> {
         self.selection = None;
-        self.paste_target = Some(*span.tracks().start());
+        let first = *span.tracks().start();
+        self.paste_target = Some(first);
+        self.board.pick(first);
         // While the session plays the cursor belongs to the playback.
         if self.playback.is_none() || self.paused {
             self.run(Action::Seek(span.range().start))?;
