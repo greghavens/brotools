@@ -29,7 +29,8 @@ pub struct Rewritten {
     pub(super) parted: Session,
 }
 pub(super) const WRONG: &str = "Mixer strips: track numbers are wrong and were not repaired. \
-    The brotools-backup-….ptx from before the first moved or deleted track has the right ones";
+    A copy from before the first moved or deleted track can have the right ones: \
+    a brotools-backup-….ptx next to the file, or the original after Save As";
 pub(super) const REPAIRED: &str = "Mixer strips: wrong track numbers were repaired";
 /// The recordings that a save to another folder takes along.
 #[derive(Default)]
