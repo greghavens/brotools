@@ -12,6 +12,8 @@ pub struct Tracks {
     pub inputs: (usize, usize),
     /// The numbers next to the tracks.
     pub numbers: Vec<u32>,
+    /// The numbers they have in window layouts.
+    pub layouts: Vec<Vec<usize>>,
     pub facts: BTreeMap<Id, Vec<(&'static str, Vec<u8>)>>,
 }
 
@@ -129,10 +131,20 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         ("other marker", &[0x271a, 0x2030, 0x2077], 0x2506),
         ("layout", &[0x2587, 0x2551, 0x258b, 0x258a], 0x2589),
     ];
+    let mut layouts = Vec::new();
     for (what, path, row) in lists {
         for list in along(d, (20, d.len()), path) {
-            let rows = s.kids(list, row);
+            let mut rows = s.kids(list, row);
             assert!(rows.is_empty() || rows.len() == count);
+            if what == "layout" && !rows.is_empty() {
+                let own = rows.iter().map(|r| number(d, r.0, 2)).collect::<Vec<_>>();
+                // Each number up to that of the tracks is there once.
+                let mut all = own.clone();
+                all.sort_unstable();
+                assert!(all.into_iter().eq(0..count), "{own:?}");
+                layouts.push(own);
+                rows.iter_mut().for_each(|r| r.0 += 2);
+            }
             order.iter().zip(rows).for_each(|(id, r)| add(what, *id, r));
         }
     }
@@ -176,8 +188,15 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         instruments: kinds.remove(&0x2621).unwrap_or_default(),
         inputs: (rows(0x2004, 0x2005), rows(0x1058, 0x1057)),
         numbers,
+        layouts,
         facts,
     }
+}
+/// The numbers in window layouts, by track.
+fn windows(tracks: &Tracks) -> Vec<BTreeMap<Id, usize>> {
+    let ids = tracks.order.iter().copied();
+    let own = |numbers: &Vec<usize>| ids.clone().zip(numbers.iter().copied()).collect();
+    tracks.layouts.iter().map(own).collect()
 }
 /// Every playlist, with the audio tracks that have it.
 fn playlists(raw: &[u8]) -> Vec<(Vec<Id>, Vec<u8>)> {
@@ -226,6 +245,17 @@ pub fn shortened(old: &[u8], new: &[u8]) -> Vec<String> {
     assert!(lists == playlists(new), "other playlists");
     assert!(a.facts == b.facts, "a track lost something");
     assert_eq!(a.parents, b.parents);
+    // They close ranks in window layouts.
+    let mut layouts = windows(&a);
+    for numbers in &mut layouts {
+        numbers.retain(|id, _| stays(id));
+        let mut old = numbers.values().copied().collect::<Vec<_>>();
+        old.sort_unstable();
+        for number in numbers.values_mut() {
+            *number = old.binary_search(number).unwrap();
+        }
+    }
+    assert_eq!(layouts, windows(&b));
     let left = a.order.iter().zip(&a.numbers).filter(|t| stays(t.0));
     let mut last = 0;
     for ((id, number), (other, shown)) in left.zip(b.order.iter().zip(&b.numbers)) {
@@ -241,6 +271,7 @@ pub fn reordered(old: &[u8], new: &[u8]) -> usize {
     super::index::follow(&Source::new(new).d).unwrap();
     let (a, b) = (tracks(old), tracks(new));
     assert!(a.facts == b.facts, "a track has something of another one");
+    assert_eq!(windows(&a), windows(&b));
     assert_eq!(a.parents, b.parents);
     // Those in sight count up, and the others stay out of sight.
     let hidden = |t: &Tracks| {
