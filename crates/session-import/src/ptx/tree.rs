@@ -128,6 +128,7 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Document {
     head: Vec<u8>,
     pub tables: Vec<Node>,
