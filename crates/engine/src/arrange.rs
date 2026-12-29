@@ -39,6 +39,13 @@ impl Session {
     }
     /// Move clips by their own distance each. Expects complete groups.
     pub(super) fn displace(&mut self, moves: &ClipMoves) -> Result<()> {
+        self.displace_as(moves, false)
+    }
+    /// The same for Quantize, which can be taken back later.
+    pub(super) fn displace_noted(&mut self, moves: &ClipMoves) -> Result<()> {
+        self.displace_as(moves, true)
+    }
+    fn displace_as(&mut self, moves: &ClipMoves, noted: bool) -> Result<()> {
         self.staged(|doc| {
             let mut tracks = BTreeSet::new();
             for (&(t, c), &by) in moves.iter().filter(|m| *m.1 != 0) {
@@ -48,6 +55,9 @@ impl Session {
                 clip.start = start.ok_or("clips cannot start before the session")?;
                 let end = clip.start.checked_add(clip.frames);
                 end.ok_or("clips exceed the timeline")?;
+                if noted {
+                    clip.props.moved = clip.props.moved.saturating_add(by);
+                }
                 tracks.insert(t);
             }
             for lane in doc.lanes(&tracks)? {
