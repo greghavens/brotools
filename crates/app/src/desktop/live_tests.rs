@@ -1350,6 +1350,25 @@ fn an_input_lost_before_any_punch_is_told() -> Result<()> {
     assert_eq!(desk.studio.status, "Error · the input device stopped");
     Ok(())
 }
+#[test]
+fn an_output_lost_before_any_punch_is_told_without_the_writer() -> Result<()> {
+    for slow in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        quick(&mut desk)?;
+        desk.step(20);
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        live.take.as_ref().unwrap().shared().hold(slow);
+        desk.studio.ears.unplug_output();
+        desk.wait();
+        let status = &desk.studio.status;
+        assert!(
+            status.starts_with("Error · the playback device failed"),
+            "{slow}: {status}"
+        );
+    }
+    Ok(())
+}
 /// A TrackPunch pass that records these tracks and has punched none.
 fn by_track(desk: &mut Desk, tracks: &[usize]) -> Result<()> {
     desk.studio.tape.mode = Mode::Track;
