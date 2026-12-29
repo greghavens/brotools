@@ -12,6 +12,7 @@ mod names;
 mod order;
 pub(crate) mod original;
 mod recordings;
+mod remove;
 mod save;
 mod settings;
 #[cfg(test)]
