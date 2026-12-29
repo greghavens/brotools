@@ -21,7 +21,11 @@ struct Panel {
     on: BTreeSet<String>,
     asked: Option<Receiver<Names>>,
     looked: Instant,
+    /// Why there is no list, and why the choice did not work.
+    unlisted: String,
     error: String,
+    /// What was on when it opened, for Cancel.
+    before: Vec<String>,
 }
 
 #[derive(Default)]
@@ -65,7 +69,9 @@ impl Inputs {
             on: self.on.iter().cloned().collect(),
             asked,
             looked: Instant::now(),
+            unlisted: String::new(),
             error: String::new(),
+            before: self.on.clone(),
         });
     }
     /// Takes what was played, so the keyboards never wait for a reader.
@@ -76,9 +82,9 @@ impl Inputs {
         match panel.asked.as_ref().map(Receiver::try_recv) {
             Some(Ok(Ok(names))) => {
                 (panel.names, panel.asked) = (names, None);
-                panel.error.clear();
+                panel.unlisted.clear();
             }
-            Some(Ok(Err(e))) => (panel.error, panel.asked) = (e, None),
+            Some(Ok(Err(e))) => (panel.unlisted, panel.asked) = (e, None),
             Some(Err(TryRecvError::Disconnected)) => panel.asked = None,
             Some(Err(TryRecvError::Empty)) => {}
             None if panel.looked.elapsed() >= LOOK => {
@@ -156,8 +162,10 @@ impl Studio {
             if all.is_empty() {
                 ui.label("No MIDI inputs were found.");
             }
-            if !panel.error.is_empty() {
-                ui.colored_label(C::LIGHT_RED, &panel.error);
+            for error in [&panel.unlisted, &panel.error] {
+                if !error.is_empty() {
+                    ui.colored_label(C::LIGHT_RED, error);
+                }
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -166,7 +174,12 @@ impl Studio {
             });
         });
         drop(area);
-        if enter && !close {
+        if close && self.inputs.on != panel.before {
+            // The choice worked, but could not be saved.
+            if let Err(e) = self.inputs.choose(ctx, panel.before.clone()) {
+                self.status = format!("Error · {e}");
+            }
+        } else if enter && !close {
             let on = panel.on.iter().cloned().collect();
             match self.inputs.choose(ctx, on) {
                 Ok(()) => close = true,
@@ -182,15 +195,15 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brotools_surface::keys::{Gate, Line, Source};
+    use brotools_surface::keys::{Gate, Line, Source, Watch};
     use std::sync::Mutex;
 
     type Gates = Arc<Mutex<Vec<(String, Gate)>>>;
     struct Fake(Gates);
     struct Cable;
     impl Line for Cable {
-        fn check(&mut self) -> std::result::Result<(), String> {
-            Ok(())
+        fn watch(&self) -> Watch {
+            Box::new(|| Ok(()))
         }
     }
     impl Source for Fake {
@@ -321,6 +334,31 @@ mod tests {
             next.load(&rig.ctx, |_| used);
             assert_eq!(next.on(), on);
         }
+    }
+    #[test]
+    fn a_choice_that_was_not_saved_says_so_until_it_is_settled() {
+        let mut rig = Rig::new();
+        // A file where the folder should be.
+        let folder = rig.folder.path().join("settings");
+        std::fs::write(&folder, "").unwrap();
+        rig.studio.inputs.file = Some(folder.join(FILE));
+        rig.studio.inputs.open(&rig.ctx.clone());
+        rig.click("Upper");
+        rig.click("OK");
+        assert_eq!(rig.studio.inputs.on(), ["Upper"]);
+        let warned = |rig: &mut Rig| {
+            let shown = rig.frame(vec![]);
+            shown.iter().any(|(t, _)| t.contains("not be remembered"))
+        };
+        assert!(warned(&mut rig));
+        // Lists keep coming.
+        let end = Instant::now() + LOOK * 2;
+        while Instant::now() < end {
+            assert!(warned(&mut rig));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        rig.click("Cancel");
+        assert!(!rig.studio.inputs.is_open() && rig.studio.inputs.on().is_empty());
     }
     #[test]
     fn a_port_of_a_surface_cannot_be_chosen() {

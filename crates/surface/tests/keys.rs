@@ -1,5 +1,5 @@
 //! Keyboards made of memory, and on Linux one made by the system.
-use brotools_surface::keys::{Gate, Keyboards, Line, MOST, Message, Source, Status};
+use brotools_surface::keys::{Gate, Keyboards, Line, MOST, Message, Source, Status, Watch};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -13,6 +13,8 @@ struct Rack {
     open: BTreeMap<String, Gate>,
     stuck: bool,
     broken: bool,
+    /// The list of ports does not come.
+    hangs: bool,
 }
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Rack>>);
@@ -37,10 +39,15 @@ impl Source for Fake {
     }
 }
 impl Line for Cable {
-    fn check(&mut self) -> Result<(), String> {
-        let rack = self.0.0.lock().unwrap();
-        let here = rack.here.contains(&self.1);
-        here.then_some(()).ok_or("disconnected".into())
+    fn watch(&self) -> Watch {
+        let (fake, name) = (self.0.clone(), self.1.clone());
+        Box::new(move || {
+            while fake.0.lock().unwrap().hangs {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let here = fake.0.lock().unwrap().here.contains(&name);
+            here.then_some(()).ok_or("disconnected".into())
+        })
     }
 }
 impl Drop for Cable {
@@ -184,6 +191,57 @@ fn a_flood_leaves_no_note_behind() {
     }
     fake.play("Upper", &[0x90, 60, 100]);
     assert_eq!(heard(&keys, 1)[0].bytes(), [0x90, 60, 100]);
+}
+#[test]
+fn notes_end_although_the_system_hangs() {
+    let fake = Fake::with(&["Upper"]);
+    let mut keys = started(&fake, &["Upper"]);
+    fake.play("Upper", &[0x90, 60, 100]);
+    heard(&keys, 1);
+    fake.0.lock().unwrap().hangs = true;
+    fake.unplug("Upper");
+    assert_eq!(heard(&keys, 1)[0].bytes(), [0x80, 60, 64]);
+    let hangs = |s| matches!(s, Some(Status::Lost(why)) if why.contains("not answer"));
+    until("hangs", || hangs(keys.status("Upper")));
+    fake.0.lock().unwrap().hangs = false;
+    fake.0.lock().unwrap().here.push("Upper".into());
+    until("back", || keys.status("Upper") == Some(Status::Open));
+    // Switching it off does not wait either.
+    fake.play("Upper", &[0x90, 61, 100]);
+    heard(&keys, 1);
+    fake.0.lock().unwrap().hangs = true;
+    std::thread::sleep(Duration::from_millis(400));
+    keys.choose(&[]).unwrap();
+    assert_eq!(heard(&keys, 1)[0].bytes(), [0x80, 61, 64]);
+    until("closed", || fake.0.lock().unwrap().open.is_empty());
+    fake.0.lock().unwrap().hangs = false;
+}
+#[test]
+fn a_full_queue_and_a_stuck_port_leave_no_note() {
+    let fake = Fake::with(&["Upper"]);
+    let keys = started(&fake, &["Upper"]);
+    // More than the application is ever given at once.
+    for _ in 0..10 {
+        for n in 0..1000u32 {
+            fake.play("Upper", &[0x90, (n % 128) as u8, 100]);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    fake.0.lock().unwrap().stuck = true;
+    fake.unplug("Upper");
+    std::thread::sleep(Duration::from_millis(600));
+    let (mut held, mut most) = (0, 0);
+    let mut quiet = Instant::now();
+    until("all ended while it is stuck", || {
+        for m in keys.hear() {
+            held += if m.bytes()[0] == 0x90 { 1 } else { -1 };
+            most = most.max(held);
+            quiet = Instant::now();
+        }
+        quiet.elapsed() > Duration::from_millis(200) && held == 0
+    });
+    assert!(most > 5000, "the queue was full");
+    fake.0.lock().unwrap().stuck = false;
 }
 #[test]
 fn a_failing_system_is_reported() {

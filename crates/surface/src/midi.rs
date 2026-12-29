@@ -1,8 +1,8 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
 use crate::{
     Names, Pair, Port, Ports,
-    identity::Identity,
-    keys::{Gate as Keys, Line, Source},
+    identity::{Identity, Port as Listed},
+    keys::{Gate as Keys, Line, Source, Watch},
     wire::messages,
 };
 use midir::{
@@ -32,19 +32,24 @@ pub struct Midi {
     known: Arc<Mutex<(Identity, Identity)>>,
 }
 
-/// Inputs in use, by name and identifier, and what they serve. Some systems let
+/// Inputs in use, what they serve and what they are called there. Some systems let
 /// a port be opened twice, but notes must not move faders, nor faders play.
-static TAKEN: Mutex<BTreeMap<(String, String), &str>> = Mutex::new(BTreeMap::new());
-struct Claim((String, String));
+static TAKEN: Mutex<BTreeMap<Listed, (&str, String)>> = Mutex::new(BTreeMap::new());
+struct Claim(Listed);
 impl Claim {
-    fn new(port: &(String, String), user: &'static str) -> Result<Self, String> {
+    fn new(port: &Listed, user: &'static str, name: &str) -> Result<Self, String> {
         let mut taken = lock(&TAKEN);
-        if let Some(user) = taken.get(port) {
+        if let Some((user, _)) = taken.get(port) {
             return Err(format!("{} is already used {user}", port.0));
         }
-        taken.insert(port.clone(), user);
+        taken.insert(port.clone(), (user, name.into()));
         Ok(Self(port.clone()))
     }
+}
+fn claimed() -> BTreeMap<Listed, String> {
+    let taken = lock(&TAKEN);
+    let all = taken.iter().map(|(p, (_, name))| (p.clone(), name.clone()));
+    all.collect()
 }
 impl Drop for Claim {
     fn drop(&mut self) {
@@ -101,10 +106,13 @@ impl Ports for Midi {
         );
     }
     fn names(&mut self) -> Result<Names, String> {
-        let known = lock(&self.known);
+        let sources = list(&input()?, MidiInputPort::id).0;
+        let sinks = list(&output()?, MidiOutputPort::id).0;
+        let mut known = lock(&self.known);
+        known.0.claimed = claimed();
         Ok(Names {
-            inputs: known.0.names(&list(&input()?, MidiInputPort::id).0),
-            outputs: known.1.names(&list(&output()?, MidiOutputPort::id).0),
+            inputs: known.0.names(&sources),
+            outputs: known.1.names(&sinks),
         })
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
@@ -114,8 +122,9 @@ impl Ports for Midi {
             list(&to, MidiOutputPort::id),
         );
         let mut known = lock(&self.known);
+        known.0.claimed = claimed();
         let at = known.0.find(&pair.input, &sources.0)?;
-        let claim = Claim::new(&sources.0[at], "by a control surface")?;
+        let claim = Claim::new(&sources.0[at], "by a control surface", &pair.input)?;
         let source = &sources.1[at];
         let sink = &sinks.1[known.1.find(&pair.output, &sinks.0)?];
         let ids = (source.id(), sink.id());
@@ -201,7 +210,9 @@ pub struct MidiKeys {
 impl Source for MidiKeys {
     fn names(&self) -> Result<Vec<String>, String> {
         let listed = list(&input()?, MidiInputPort::id).0;
-        Ok(lock(&self.known).names(&listed))
+        let mut known = lock(&self.known);
+        known.claimed = claimed();
+        Ok(known.names(&listed))
     }
     fn expect(&self, names: &[String]) {
         lock(&self.known).expect(names, REUSED);
@@ -209,8 +220,11 @@ impl Source for MidiKeys {
     fn open(&self, name: &str, gate: Keys) -> Result<Box<dyn Line>, String> {
         let from = input()?;
         let (listed, ports) = list(&from, MidiInputPort::id);
-        let at = lock(&self.known).find(name, &listed)?;
-        let claim = Claim::new(&listed[at], "for notes")?;
+        let mut known = lock(&self.known);
+        known.claimed = claimed();
+        let at = known.find(name, &listed)?;
+        drop(known);
+        let claim = Claim::new(&listed[at], "for notes", name)?;
         let arrive =
             |stamp, bytes: &[u8], gate: &mut Keys| gate.arrive(stamp, Instant::now(), bytes);
         let input = from
@@ -226,17 +240,20 @@ impl Source for MidiKeys {
 }
 struct Played {
     _input: MidiInputConnection<Keys>,
-    port: (String, String),
+    port: Listed,
     known: Arc<Mutex<Identity>>,
     _claim: Claim,
 }
 impl Line for Played {
-    fn check(&mut self) -> Result<(), String> {
-        let listed = list(&input()?, MidiInputPort::id).0;
-        lock(&self.known).observe(&listed);
-        let here = listed.contains(&self.port);
-        here.then_some(())
-            .ok_or_else(|| "the keyboard was disconnected".into())
+    fn watch(&self) -> Watch {
+        let (known, port) = (self.known.clone(), self.port.clone());
+        Box::new(move || {
+            let listed = list(&input()?, MidiInputPort::id).0;
+            lock(&known).observe(&listed);
+            let here = listed.contains(&port);
+            here.then_some(())
+                .ok_or_else(|| "the keyboard was disconnected".into())
+        })
     }
 }
 
@@ -247,13 +264,15 @@ mod tests {
     fn a_port_serves_a_surface_or_a_keyboard() {
         let port = ("Claimed twice".to_owned(), "1:0".to_owned());
         let twin = (port.0.clone(), "2:0".to_owned());
-        let first = Claim::new(&port, "by a control surface").unwrap();
-        let said = Claim::new(&port, "for notes").err().unwrap();
+        let first = Claim::new(&port, "by a control surface", "Claimed twice").unwrap();
+        let said = Claim::new(&port, "for notes", "x").err().unwrap();
         assert_eq!(said, "Claimed twice is already used by a control surface");
-        let other = Claim::new(&twin, "for notes").unwrap();
+        let other = Claim::new(&twin, "for notes", "Its twin").unwrap();
+        assert_eq!(claimed()[&port], "Claimed twice");
+        assert_eq!(claimed()[&twin], "Its twin");
         drop(first);
-        let _again = Claim::new(&port, "for notes").unwrap();
-        assert!(Claim::new(&twin, "by a control surface").is_err());
+        let _again = Claim::new(&port, "for notes", "x").unwrap();
+        assert!(Claim::new(&twin, "by a control surface", "x").is_err());
         drop(other);
     }
     #[test]

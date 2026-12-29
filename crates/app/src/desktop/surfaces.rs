@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::{
     Mutex, MutexGuard, PoisonError,
     atomic::AtomicBool,
-    mpsc::{Receiver, Sender, channel},
+    mpsc::{Receiver, Sender, TryRecvError, channel},
 };
 
 const MOST: usize = 8;
@@ -174,28 +174,57 @@ struct Panel {
     main: u8,
     pairs: Vec<Pair>,
     names: Names,
+    /// The list that was asked for. A system can take its time.
+    asked: Option<Receiver<std::result::Result<Names, String>>>,
     error: String,
 }
 impl Panel {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         let mut panel = Self {
             profiles: built_in(),
             picked: 0,
             main: 0,
             pairs: vec![],
             names: Names::default(),
+            asked: None,
             error: String::new(),
         };
-        panel.look();
+        panel.look(ctx, || Midi::default().names());
         panel.fit();
         panel
     }
-    fn look(&mut self) {
-        self.error.clear();
-        match Midi::default().names() {
-            Ok(names) => self.names = names,
-            Err(e) => self.error = e,
+    /// Asks for the ports, unless an answer is still to come.
+    fn look(
+        &mut self,
+        ctx: &egui::Context,
+        names: impl FnOnce() -> std::result::Result<Names, String> + Send + 'static,
+    ) {
+        if self.asked.is_some() {
+            return;
         }
+        self.error.clear();
+        let (to, from) = std::sync::mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        let thread = std::thread::Builder::new().name("MIDI ports".into());
+        let work = move || {
+            let _ = to.send(names());
+            ctx.request_repaint();
+        };
+        match thread.spawn(work) {
+            Ok(_) => self.asked = Some(from),
+            Err(e) => self.error = e.to_string(),
+        }
+    }
+    fn seen(&mut self) {
+        match self.asked.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(Ok(names))) => self.names = names,
+            Some(Ok(Err(e))) => self.error = e,
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.error = "the MIDI system failed".into();
+            }
+        }
+        self.asked = None;
     }
     fn fit(&mut self) {
         let Some(profile) = self.profiles.get(self.picked) else {
@@ -237,8 +266,8 @@ pub(super) struct Surfaces {
     panel: Option<Panel>,
 }
 impl Surfaces {
-    pub fn open(&mut self) {
-        self.panel = Some(Panel::new());
+    pub fn open(&mut self, ctx: &egui::Context) {
+        self.panel = Some(Panel::new(ctx));
     }
     pub fn is_open(&self) -> bool {
         self.panel.is_some()
@@ -738,6 +767,7 @@ impl Studio {
         let Some(mut panel) = self.surfaces.panel.take() else {
             return;
         };
+        panel.seen();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut remove, mut add) = (None, false);
         egui::Modal::new("peripherals".into()).show(ctx, |ui| {
@@ -831,7 +861,7 @@ impl Studio {
                         .add_enabled(ready, egui::Button::new("Connect"))
                         .clicked();
                     if ui.button("Refresh").clicked() {
-                        panel.look();
+                        panel.look(ctx, || Midi::default().names());
                     }
                 });
             }
@@ -1257,6 +1287,38 @@ mod tests {
         studio.surfaces.turned = Instant::now().checked_sub(REST);
         look(&mut studio);
         assert!(studio.surfaces.turned.is_none());
+    }
+    #[test]
+    fn a_slow_list_of_ports_does_not_hold_the_window() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::new(&ctx);
+        let until = |panel: &mut Panel| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while panel.asked.is_some() {
+                assert!(Instant::now() < end);
+                panel.seen();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        until(&mut panel);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        panel.look(&ctx, move || {
+            let _ = wait.recv();
+            Ok(Names {
+                inputs: vec!["Desk".into()],
+                outputs: vec![],
+            })
+        });
+        panel.seen();
+        // Another click does not start another one.
+        panel.look(&ctx, || panic!("asked twice"));
+        assert!(panel.asked.is_some() && !panel.names.inputs.contains(&"Desk".into()));
+        drop(go);
+        until(&mut panel);
+        assert_eq!(panel.names.inputs, ["Desk"]);
+        panel.look(&ctx, || Err("no ports".into()));
+        until(&mut panel);
+        assert_eq!(panel.error, "no ports");
     }
     #[test]
     fn a_port_belongs_to_one_unit() {
