@@ -182,21 +182,23 @@ impl Studio {
             }
             None => None,
         };
-        let asked = Unwritten {
+        self.offer(Unwritten {
             doc,
             out,
             to,
             lines,
-        };
-        if asked.lines.is_empty() {
+        })
+    }
+    fn offer(&mut self, asked: Unwritten) -> Result<()> {
+        if asked.lines.is_empty() && asked.out.wrong.is_none() {
             return self.finish_pro_tools(asked);
         }
-        let file = asked.to.as_ref().map_or(original.path(), |t| &t.path);
-        self.status = format!(
-            "Not saved yet · {} things cannot go into {}",
-            asked.lines.len(),
-            name(file)
-        );
+        let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
+        let file = name(asked.to.as_ref().map_or(original.path(), |t| &t.path));
+        self.status = match asked.lines.len() {
+            0 => format!("Not saved yet · Track numbers in {file} are wrong"),
+            n => format!("Not saved yet · {n} things cannot go into {file}"),
+        };
         self.unwritten = Some(asked);
         Ok(())
     }
@@ -208,6 +210,9 @@ impl Studio {
             0 => "Saved".to_owned(),
             n => format!("Saved without {n} edits, which are still open here"),
         };
+        for note in [out.wrong, out.repaired].into_iter().flatten() {
+            said += &format!(" · {note}");
+        }
         let (doc, mut reopened) = match to {
             None => {
                 let reopened = out.reopened.clone();
@@ -277,7 +282,7 @@ impl Studio {
 
     pub(super) fn unwritten_window(&mut self, ctx: &egui::Context) {
         let Some(asked) = &self.unwritten else { return };
-        let lines = &asked.lines;
+        let (lines, wrong) = (&asked.lines, asked.out.wrong);
         let open = self.original.as_ref().map(|o| o.path());
         let file = asked
             .to
@@ -290,10 +295,18 @@ impl Studio {
         let (mut save, mut native) = (false, false);
         egui::Modal::new("unwritten".into()).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
-            ui.heading("Not everything can be saved");
-            ui.label(format!(
-                "These will be missing from {file}. Nothing is saved yet."
-            ));
+            let missing = !lines.is_empty();
+            ui.heading(match missing {
+                true => "Not everything can be saved",
+                false => "The file has wrong track numbers",
+            });
+            if let Some(wrong) = wrong {
+                ui.label(format!("{wrong}."));
+            }
+            ui.label(match missing {
+                true => format!("These will be missing from {file}. Nothing is saved yet."),
+                false => format!("Your edits can go into {file}. Nothing is saved yet."),
+            });
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.45)
                 .show_rows(ui, 18., lines.len(), |ui, rows| {
@@ -304,10 +317,15 @@ impl Studio {
             ui.separator();
             ui.horizontal(|ui| {
                 cancel |= ui.button("Cancel").clicked();
-                save = ui.button("Save without these").clicked();
+                let label = match missing {
+                    true => "Save without these",
+                    false => "Save anyway",
+                };
+                save = ui.button(label).clicked();
                 native = ui.button("Save as a Bro Tools session…").clicked();
                 if ui.button("Copy list").clicked() {
-                    ctx.copy_text(lines.join("\n"));
+                    let all = wrong.into_iter().chain(lines.iter().map(|l| &**l));
+                    ctx.copy_text(all.collect::<Vec<_>>().join("\n"));
                 }
             });
         });
@@ -741,6 +759,47 @@ mod tests {
         // What is missing stays open and marked.
         assert!(studio.dirty() && studio.status.contains("without 2 edits"));
         assert_eq!(studio.doc.as_ref().unwrap().tracks[0].name, "Other");
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_track_numbers_are_named_on_every_save() -> Result<()> {
+        let Song {
+            dir: _dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        let offer = |studio: &mut Studio, wrong, repaired| {
+            let doc = studio.doc.clone().unwrap();
+            let mut out = studio.original.as_ref().unwrap().rewrite(&doc)?;
+            assert!(out.missing.is_empty() && out.wrong.is_none() && out.repaired.is_none());
+            (out.wrong, out.repaired) = (wrong, repaired);
+            studio.offer(Unwritten {
+                doc,
+                out,
+                to: None,
+                lines: vec![],
+            })
+        };
+        // Without an edit, then with one, which is saved.
+        for start in [2000, 3000] {
+            if start != 2000 {
+                studio.run(Action::Move(0, 0, start))?;
+            }
+            offer(&mut studio, Some("wrong numbers"), None)?;
+            assert!(studio.unwritten.is_some() && std::fs::read(&path)? == raw);
+            assert!(studio.status.contains("numbers in Song.ptx are wrong"));
+            let ctx = egui::Context::default();
+            let _ = ctx.run(Default::default(), |ctx| studio.unwritten_window(ctx));
+            let asked = studio.unwritten.take().unwrap();
+            studio.finish_pro_tools(asked)?;
+            assert!(!studio.dirty() && studio.status.contains("wrong numbers"));
+            assert_eq!(stored(&path)?, start);
+        }
+        // A repair asks nothing.
+        offer(&mut studio, None, Some("now right"))?;
+        assert!(studio.unwritten.is_none() && studio.status.contains("now right"));
         Ok(())
     }
 
