@@ -334,6 +334,14 @@ impl Studio {
     pub(super) fn music_end(&self) -> u64 {
         self.editing.steps.music.unwrap_or(self.end)
     }
+    /// Forget all about editing the session so far, and with the steps the
+    /// rests that only they put at its end.
+    pub(super) fn start_anew(&mut self) {
+        self.end = self.music_end();
+        self.cursor = self.cursor.min(self.end);
+        self.cycle.resize(self.end);
+        self.editing = Default::default();
+    }
     /// Enters what came from the keyboards, the buttons and the keypad. The
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
