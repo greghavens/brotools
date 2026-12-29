@@ -46,17 +46,19 @@ impl Mixer {
         }
         m
     }
-    /// Returns false and changes nothing when the strip gained or lost a pan of
-    /// its own, or a sleeping take lane is to be heard. The session then has to
-    /// be prepared again.
+    /// Whether the strip was prepared for this. It is not when the track gained
+    /// or lost a pan of its own, or a sleeping take lane is to be heard. The
+    /// session then has to be prepared again.
+    pub fn fits(&self, i: usize, t: &Track) -> bool {
+        let strip = self.0.get(i);
+        strip.is_some_and(|s| s.placed == t.pan.is_some() && (t.mute || !s.asleep))
+    }
+    /// Returns false and changes nothing when the strip does not fit.
     pub fn set(&self, i: usize, t: &Track) -> bool {
-        let Some(strip) = self
-            .0
-            .get(i)
-            .filter(|s| s.placed == t.pan.is_some() && (t.mute || !s.asleep))
-        else {
+        if !self.fits(i, t) {
             return false;
-        };
+        }
+        let strip = &self.0[i];
         let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
         for (place, pair) in strip.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
