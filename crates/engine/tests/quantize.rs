@@ -196,6 +196,39 @@ fn a_protected_end_stays_where_it_is() {
     (to.include, to.ends, to.keep) = (None, false, false);
     assert_eq!(quantized(&[(200, 230, 60)], &to), [(200, 230, 60)]);
 }
+#[test]
+fn a_protected_end_outlasts_what_moves_ahead_of_it() {
+    // Only the start at 110 is far enough from the lines to move. There the
+    // first end would be taken for its own.
+    let mut to = to(8);
+    (to.ends, to.exclude) = (true, Some(10));
+    let notes = [(10, 230, 60), (110, 250, 60)];
+    assert_eq!(quantized(&notes, &to), notes);
+    // Another key is not in the way.
+    let now = quantized(&[(10, 230, 60), (110, 250, 62)], &to);
+    assert_eq!(now, [(0, 250, 62), (10, 230, 60)]);
+    // The end of a note that is not selected holds as well.
+    let notes = [(10, 500, 60), (310, 530, 60)];
+    let mut doc = session(48_000, &[], &notes);
+    let one = doc.notes_in(&BTreeSet::from([1]), 15_000..16_000).unwrap();
+    assert_eq!(one.len(), 1);
+    to.exclude = None;
+    doc.quantize_notes(&one, &to, 1).unwrap();
+    assert_eq!(played(&doc), notes);
+}
+#[test]
+fn chance_does_not_turn_a_note_around() {
+    let mut to = to(8);
+    (to.ends, to.strength, to.random) = (true, 10, 100);
+    for seed in 0..200 {
+        let mut doc = session(48_000, &[], &[(119, 121, 60)]);
+        let all = doc.notes_in(&BTreeSet::from([1]), 0..u64::MAX).unwrap();
+        doc.quantize_notes(&all, &to, seed).unwrap();
+        // Half a step each way at most.
+        let (start, stop, _) = played(&doc)[0];
+        assert!(start < stop && stop <= 133 + 120, "{seed}: {start} {stop}");
+    }
+}
 fn moved(doc: &mut Session, to: &Quantize) -> u64 {
     doc.quantize_audio(&Clips::from([(0, 0)]), to, 1).unwrap();
     doc.tracks[0].clips[0].start
@@ -252,4 +285,51 @@ fn the_grid_goes_on_ahead_of_the_first_bar() {
     .unwrap();
     doc.set_sync_point(&BTreeSet::from([0]), 60_900).unwrap();
     assert_eq!(moved(&mut doc, &to(4)), 72_000 - 900);
+}
+#[test]
+fn a_sync_point_goes_where_its_clip_has_room() {
+    for (strength, start) in [(100, 24_000 - 900), (50, 11_600)] {
+        let mut doc = session(48_000, &[100], &[]);
+        doc.move_song_start(
+            96_000,
+            brotools_engine::Along::Bars { samples: false },
+            None,
+        )
+        .unwrap();
+        doc.set_sync_point(&BTreeSet::from([0]), 1_000).unwrap();
+        let mut to = to(4);
+        to.strength = strength;
+        assert_eq!(moved(&mut doc, &to), start);
+        // Chance leaves room as well.
+        to.random = 100;
+        for seed in 0..50 {
+            let mut doc = doc.clone();
+            doc.quantize_audio(&Clips::from([(0, 0)]), &to, seed)
+                .unwrap();
+        }
+    }
+}
+#[test]
+fn a_clip_just_outside_the_window_is_outside() {
+    // The window of 97 percent ends at frame 10678.9999995.
+    for (at, inside) in [(10_678, true), (10_679, false)] {
+        for include in [true, false] {
+            let mut doc = session(44_100, &[at], &[]);
+            let midi = doc.tracks[1].midi.as_mut().unwrap();
+            let tempo = Event {
+                tick: 0,
+                status: 0xff,
+                meta: Some(0x51),
+                data: 499_287_u32.to_be_bytes()[1..].to_vec(),
+            };
+            Arc::make_mut(&mut midi.events).insert(0, tempo);
+            let mut to = to(4);
+            (to.include, to.exclude) = match include {
+                true => (Some(97), None),
+                false => (None, Some(97)),
+            };
+            let stays = moved(&mut doc, &to) == at;
+            assert_eq!(stays, inside != include, "{at} {include}");
+        }
+    }
 }
