@@ -2561,6 +2561,15 @@ fn imported_audio_never_reaches_past_the_file_size() -> Result<()> {
         bytes[4..8].copy_from_slice(&(head as u32 - 8).to_le_bytes());
         fs::write(&wav, &bytes)?;
         assert_eq!(opens(), fine, "{audio}");
+        // Another program may write a header just like it. Anything in the
+        // room tells that this is no recording cut off.
+        for (tag, at) in [(b"bext", 20), (b"bext", 621), (b"JUNK", 20), (b"JUNK", 358)] {
+            let mut other = bytes.clone();
+            other[12..16].copy_from_slice(tag);
+            other[at] = b'x';
+            fs::write(&wav, &other)?;
+            assert!(!opens(), "{at}");
+        }
     }
     Ok(())
 }
