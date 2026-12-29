@@ -77,10 +77,14 @@ fn tracks(doc: &Document) -> Option<Vec<Known<'_>>> {
     }
     Some(out)
 }
-/// Without identifiers there are only places and names.
-fn plain(doc: &Document) -> impl Iterator<Item = (&str, usize)> {
-    let audio = doc.tracks.iter().map(|t| (&*t.name, t.channels.len()));
-    audio.chain(doc.midi_playlists.iter().map(|p| (&*p.name, 0)))
+/// Without identifiers there are only places and names. MIDI has no channels,
+/// while an audio track can have none.
+fn plain(doc: &Document) -> impl Iterator<Item = (&str, Option<usize>)> {
+    let audio = doc
+        .tracks
+        .iter()
+        .map(|t| (&*t.name, Some(t.channels.len())));
+    audio.chain(doc.midi_playlists.iter().map(|p| (&*p.name, None)))
 }
 
 /// Marks the place of a track that is in no other document. The file has the
