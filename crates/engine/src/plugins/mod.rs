@@ -157,6 +157,32 @@ impl Insert {
     }
 }
 
+/// Fades out what a plug-in makes by itself where playback ends early.
+#[derive(Clone, Copy)]
+pub(super) struct Ending {
+    left: u64,
+    fade: u64,
+}
+impl Default for Ending {
+    fn default() -> Self {
+        Self {
+            left: u64::MAX,
+            fade: 1,
+        }
+    }
+}
+impl Ending {
+    /// Level of the next sample.
+    pub fn step(&mut self) -> f64 {
+        if self.left == u64::MAX {
+            return 1.;
+        }
+        let level = self.left.min(self.fade) as f64 / self.fade as f64;
+        self.left = self.left.saturating_sub(1);
+        level
+    }
+}
+
 /// Audio-thread side of one processor. No allocation, locks or I/O after new.
 pub(super) trait Process: Send {
     /// Values in catalog order.
@@ -182,6 +208,9 @@ pub(super) trait Process: Send {
     fn sustains(&self) -> bool {
         true
     }
+    /// Where the next samples lie before an early end. Only matters to what
+    /// sounds without any input.
+    fn ending(&mut self, _: Ending) {}
     /// Playback jumped. Let go of every note.
     fn hush(&mut self) {}
     /// Take a sound file, ahead of playback.
@@ -363,6 +392,11 @@ struct Slot {
     fade: f32,
     /// Frames until the next control update.
     clock: usize,
+    /// How far its input trails the timeline, and where that ends early.
+    late: u64,
+    until: u64,
+    /// Frames the fade ahead of an early end takes, as in the player.
+    ramp: u64,
 }
 #[derive(Default)]
 pub(super) struct Rack {
@@ -411,6 +445,9 @@ impl Rack {
                 blend: if insert.bypass { 0. } else { 1. },
                 fade: 1. / (rate as f32 * 0.005).max(1.),
                 clock: 0,
+                late: late as u64,
+                until: u64::MAX,
+                ramp: u64::from(rate / 200).max(1),
             });
             late += own;
         }
@@ -446,10 +483,14 @@ impl Rack {
             }
         }
     }
-    /// No note or beat starts from this frame on.
+    /// No note or beat starts from this frame on, and generators are silent.
     pub fn end_at(&mut self, frame: u64) {
-        let feeds = self.slots.iter_mut().filter_map(|s| s.feed.as_mut());
-        feeds.for_each(|f| f.until = frame);
+        for slot in &mut self.slots {
+            slot.until = frame;
+            if let Some(feed) = &mut slot.feed {
+                feed.until = frame;
+            }
+        }
     }
     /// Hand over the sound files, in the order of the inserts using them.
     pub fn load(&mut self, mut files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
@@ -561,6 +602,13 @@ impl Slot {
             if let Some(feed) = &mut self.feed {
                 feed.play(from, &mut *self.process);
                 count = count.min(feed.quiet(from, count));
+            }
+            if self.until != u64::MAX {
+                let time = (frame + from as u64).saturating_sub(self.late);
+                self.process.ending(Ending {
+                    left: self.until.saturating_sub(time),
+                    fade: self.ramp,
+                });
             }
             let (part, rest) = audio.split_at_mut(count);
             let place = self.key;
