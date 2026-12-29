@@ -21,7 +21,7 @@ pub(super) fn valid(points: &[GainPoint], most: f32) -> bool {
         && points.windows(2).all(|w| w[0].frame < w[1].frame)
 }
 
-type Points = Arc<[GainPoint]>;
+pub type Points = Arc<[GainPoint]>;
 /// Multiplies the lanes of one edit or one mix, equal ones once. The limit
 /// counts what lanes hold, so it is the same after a session was reopened.
 #[derive(Default)]
@@ -375,12 +375,66 @@ impl Lane {
 }
 
 /// How a strip sounds right now. In this order: the fader pair with balance,
-/// the mute gate next to the plain fader, the places of the left and the right
-/// input, then what a held fader has in place of its automation, as a pair and
-/// next to whether it is held.
-pub(super) type Levels = [Frame; 6];
+/// the mute gate next to the plain fader, then the places of the left and the
+/// right input.
+pub(super) type Levels = [Frame; 4];
 /// The same on its way.
-pub(super) type Trims = [Trim; 6];
+pub(super) type Trims = [Trim; 4];
+
+/// The volume curves of all strips, for a player that has older ones. Made on
+/// the control thread, and freed there once `Player::spent` gives it back.
+pub struct Curves {
+    pub(super) own: Option<Box<Turn>>,
+    /// The same for what plays into key inputs.
+    pub(super) keys: Option<Box<Turn>>,
+}
+impl Curves {
+    pub fn new(all: Vec<Points>) -> Self {
+        let turn = |curves: Vec<Points>| {
+            Some(Box::new(Turn {
+                was: vec![None; curves.len()],
+                curves,
+                since: 0,
+                length: 1,
+            }))
+        };
+        Self {
+            own: turn(all.clone()),
+            keys: turn(all),
+        }
+    }
+}
+/// The curves of all strips, and while those before them still sound, these with
+/// how far into what is rendered now the frames begin.
+pub(super) type Moving<'a> = (&'a [Points], Option<(&'a Turn, usize)>);
+/// Curves that others take the place of. Until those have come through the
+/// delays, and for a short fade more, they still sound.
+pub(super) struct Turn {
+    pub curves: Vec<Points>,
+    /// The faders that belong to them, as a pair and next to the mute gate, for
+    /// the strips that get another curve.
+    pub was: Vec<Option<[Frame; 2]>>,
+    /// Frames rendered since.
+    pub since: u64,
+    /// Of the fade.
+    pub length: usize,
+}
+impl Turn {
+    /// `self` has the new curves and leaves with the old ones.
+    pub fn take_over(&mut self, now: &mut Vec<Points>, trims: Option<&[Trims]>) {
+        let trims = trims.unwrap_or(&[]);
+        for (i, was) in self.was.iter_mut().enumerate() {
+            let same = match (now.get(i), self.curves.get(i)) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => true,
+            };
+            let trim = trims.get(i).filter(|_| !same);
+            *was = trim.map(|t| [t[0].at(0), t[1].at(0)]);
+        }
+        std::mem::swap(now, &mut self.curves);
+        self.since = 0;
+    }
+}
 
 /// Time is counted in rendered frames, independently of timeline seeks.
 #[derive(Clone, Copy)]
