@@ -303,7 +303,7 @@ mod tests {
         doc.tracks.truncate(1);
         let other = dir.path().join("other.brotools");
         doc.save_new(&other)?;
-        studio.unsaved = false;
+        studio.saved = studio.doc.clone();
         studio.run(Action::Open(other))?;
         assert!(studio.setup.ask.is_none() && studio.setup.typed.is_none());
         // Undo and the like change the clock under a question.
