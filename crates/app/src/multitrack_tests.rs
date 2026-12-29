@@ -17,6 +17,7 @@ fn arm(dir: &Path, inputs: &[Inputs]) -> Vec<Armed> {
     let arm = |(i, inputs): (usize, &Inputs)| Armed {
         track: 100 + i,
         inputs: *inputs,
+        depth: Default::default(),
         path: dir.join(format!("Track {i}.wav")),
     };
     inputs.iter().enumerate().map(arm).collect()
@@ -231,6 +232,36 @@ fn thirty_two_inputs_stay_aligned_at_every_rate() -> Result<()> {
 }
 
 #[test]
+fn takes_play_back_at_each_bit_depth() -> Result<()> {
+    for depth in Depth::ALL {
+        let dir = tempfile::tempdir()?;
+        let mut armed = arm(dir.path(), &[Inputs::Mono(3), Inputs::Stereo(1, 2)]);
+        armed.iter_mut().for_each(|a| a.depth = depth);
+        let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 7000, None, None)?;
+        push(&mut capture, &block(4, 0..5001));
+        for (take, sides) in takes(take.finish()).iter().zip([[3, 3], [1, 2]]) {
+            assert!(!take.partial, "{}", take.notices);
+            assert_eq!(time(&take.path), Some(7000));
+            let bits = hound::WavReader::open(&take.path)?.spec().bits_per_sample;
+            assert_eq!(u32::from(bits), 8 * depth.bytes());
+            // The signal fits 24 bits exactly.
+            let near = if depth == Depth::Int16 {
+                2f32.powi(-16)
+            } else {
+                0.
+            };
+            let heard = replay(take, dir.path(), 7000, 5001)?;
+            for (n, frame) in heard.iter().enumerate() {
+                for (x, c) in frame.iter().zip(sides) {
+                    assert!((x - signal(c, n)).abs() <= near, "{depth:?} {n}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn every_driver_format_becomes_float() -> Result<()> {
     fn one<T: SizedSample + FromSample<f32>>() -> Result<Vec<f32>>
     where
@@ -366,6 +397,7 @@ fn queued(armed: &[Armed], frames: usize) -> (Capture, Consumer<f32>, Arc<Shared
         temp: tempfile::NamedTempFile::new_in(a.path.parent().unwrap()).unwrap(),
         path: a.path.clone(),
         channels: a.inputs.list().len() as u16,
+        depth: a.depth,
     };
     (capture, queue, shared, armed.iter().map(file).collect())
 }
@@ -620,6 +652,7 @@ fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
         temp: tempfile::NamedTempFile::from_parts(std::fs::File::open(&path)?, path),
         path: armed[0].path.clone(),
         channels: 1,
+        depth: armed[0].depth,
     };
     files.insert(0, read_only);
     push(&mut capture, &block(4, 0..9000));
@@ -697,6 +730,7 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
         count: 1,
     });
     let armed = [Armed {
+        depth: Default::default(),
         path: dir.path().join("Long.wav"),
         ..armed[0].clone()
     }];
@@ -943,6 +977,7 @@ fn a_stop_waits_for_the_block_in_flight() -> Result<()> {
 
     // A driver that never returns cannot hang the program or lose the file.
     let armed = [Armed {
+        depth: Default::default(),
         path: dir.path().join("Stuck.wav"),
         ..armed[0].clone()
     }];
@@ -1010,6 +1045,7 @@ fn a_planned_take_that_came_up_short_is_partial() -> Result<()> {
     };
     for limit in [900, 1000] {
         let armed = [Armed {
+            depth: Default::default(),
             path: dir.path().join(format!("{limit}.wav")),
             ..armed[0].clone()
         }];
@@ -1034,6 +1070,7 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
     // takes fewer captured frames than it has.
     for (gap, counts) in [(996, true), (1000, false)] {
         let armed = [Armed {
+            depth: Default::default(),
             path: dir.path().join(format!("{gap}.wav")),
             ..armed[0].clone()
         }];

@@ -347,6 +347,7 @@ pub(super) fn import(
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         version: 1,
         sample_rate: rate,
         locations: vec![],
