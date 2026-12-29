@@ -578,10 +578,7 @@ impl Graph {
         self.racks[strip].load(files);
     }
     /// Seconds of sound after the last source, limited for endless settings.
-    pub fn tail(&mut self) -> f64 {
-        self.tail_with(None)
-    }
-    /// The same with some strips as they are in a graph of the same tracks.
+    /// Some strips can count as they are in another graph of the same tracks.
     pub fn tail_with(&mut self, other: Option<(&Self, &[bool])>) -> f64 {
         let racks = &self.racks;
         let now = |i: usize| match other {
