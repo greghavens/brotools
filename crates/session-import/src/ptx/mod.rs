@@ -9,6 +9,7 @@ mod links;
 mod markers;
 mod mixer;
 mod names;
+mod order;
 pub(crate) mod original;
 mod recordings;
 mod save;
@@ -1025,13 +1026,20 @@ pub(super) fn save(
     earlier: Earlier,
 ) -> Result<original::Rewritten> {
     let Earlier { last, disk, most } = earlier;
-    let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
-        let doc = Document::decode(raw)?;
-        let out = assemble(&doc, folder, chosen, Place::Keep(project))?;
-        Ok((doc, out))
-    };
-    let (doc, mut before) = read(raw)?;
+    let doc = Document::decode(raw)?;
+    let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
+    let mut before = shown(&doc)?;
     before.session.bind_media(project)?;
+    // A file made from this one, with every track known for what it was here.
+    let again = |bytes: &[u8]| -> Result<Session> {
+        let mut written = Document::decode(bytes)?;
+        let links = links::Links::between(&written, &doc);
+        links.conduct(&mut written);
+        let mut session = shown(&written)?.session;
+        links.carry(&mut session);
+        recognize(&mut session, &before.session, project)?;
+        Ok(session)
+    };
     // The document keeps the sides of a stereo track apart.
     let whole = now.whole_tracks(&before.session);
     let mut now = now.part_sides(&before.session);
@@ -1053,10 +1061,7 @@ pub(super) fn save(
     let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
         let (bytes, mut refused) =
             save::rewrite(raw, &doc, &clock, from, &before.session, now, &shelf)?;
-        let (written, reopened) = read(&bytes)?;
-        let mut reopened = reopened.session;
-        links::Links::between(&written, &doc).carry(&mut reopened);
-        recognize(&mut reopened, &before.session, project)?;
+        let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused))
@@ -1070,11 +1075,7 @@ pub(super) fn save(
         Before::Nothing => None,
         Before::Known(last) => Some(last),
         Before::File(bytes) => {
-            let (written, last) = read(bytes)?;
-            let mut last = last.session;
-            links::Links::between(&written, &doc).carry(&mut last);
-            recognize(&mut last, &before.session, project)?;
-            held = last;
+            held = again(bytes)?;
             Some(&held)
         }
     };
@@ -1354,7 +1355,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     }
     let mut score = Vec::new();
     for (i, list) in doc.midi_playlists.iter().enumerate() {
-        let mut track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
+        let mut track = midi(list, doc, i == doc.conductor, &mut warnings, &mut budget)?;
         track.origin = Some(save::origin(Origin::Midi, i));
         score.push(desk::Source::Midi(Box::new(track)));
     }
