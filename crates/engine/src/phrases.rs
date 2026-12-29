@@ -429,6 +429,22 @@ impl Session {
         }
         Ok(all)
     }
+    /// Whether a range is long enough to hold notes.
+    pub fn holds_ticks(&self, range: &Range<u64>) -> Result<bool> {
+        let score = Score::compile(self)?;
+        Ok(first_tick(&score, range.start)? < first_tick(&score, range.end)?)
+    }
+    /// The range that one copy takes up here. It is as long as the one it came
+    /// from, unless the tempo differs.
+    pub fn phrase_range(&self, at: u64, new: &Phrase) -> Result<Range<u64>> {
+        let score = Score::compile(self)?;
+        let stop = first_tick(&score, at)?.checked_add(new.ticks).ok_or(FAR)?;
+        let end = at.checked_add(new.frames).ok_or(FAR)?;
+        Ok(match first_tick(&score, end)? == stop {
+            true => at..end,
+            false => at..score.frame_at_tick(stop)?,
+        })
+    }
     /// The controllers in this range, without notes. Volume and pan stand for
     /// the controllers of that name.
     pub fn copy_controllers(&self, track: usize, range: Range<u64>, what: Moves) -> Result<Phrase> {
