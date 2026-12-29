@@ -310,11 +310,8 @@ impl Studio {
                 self.step_said(wrong, |s| s.step_press(PRESSES[n]));
                 continue;
             }
-            match (status, bytes) {
-                (9, &[_, key, hard @ 1..=127]) => {
-                    self.step_said(wrong, |s| s.step_key(channel, key, hard));
-                }
-                _ => {}
+            if let (9, &[_, key, hard]) = (status, bytes) {
+                self.step_said(wrong, |s| s.step_key(channel, key, hard));
             }
         }
     }
