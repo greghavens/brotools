@@ -498,6 +498,20 @@ impl Session {
 }
 
 impl MidiTrack {
+    /// Keep the clock and drop what plays. Something stays at the place of
+    /// every note, as a file cannot hold a longer gap than it had.
+    pub(super) fn hush(&mut self) {
+        for e in Arc::make_mut(&mut self.events) {
+            if matches!(e.status >> 4, 8 | 9) {
+                *e = Event {
+                    tick: e.tick,
+                    status: 0xff,
+                    meta: Some(1),
+                    data: vec![],
+                };
+            }
+        }
+    }
     pub fn empty(ppq: u16, name: &str) -> Self {
         Self {
             patch: Default::default(),
@@ -637,6 +651,7 @@ impl Session {
                 return Err("edit changes overlapping note pairing".into());
             }
         }
+        self.check_frozen(&next)?;
         *self = next;
         Ok(())
     }
