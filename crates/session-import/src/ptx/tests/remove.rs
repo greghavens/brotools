@@ -247,7 +247,16 @@ fn an_unknown_layout_keeps_its_tracks() {
     let less = wide[9..wide.len() - 9].to_vec();
     let mut other = wide[9..].to_vec();
     *other.last_mut().unwrap() = 1;
-    for (what, end) in [("more", more), ("less", less), ("other", other)] {
+    // One of the flags between the identifier and the second numbers.
+    let mut flags = wide[9..].to_vec();
+    let at = flags.len() - 5 - 8 - 6;
+    flags[at] = 1;
+    for (what, end) in [
+        ("more", more),
+        ("less", less),
+        ("other", other),
+        ("flags", flags),
+    ] {
         let audio = [track("Mono", &[0]), block(0x1014, 6, &end)];
         *find(&mut blocks, 0x1015) = list(0x1015, &audio);
         numbered(&mut blocks, [1, 2, 3, 4, 5, 6]);
@@ -312,18 +321,45 @@ fn a_folder_goes_between_tracks_that_stay() {
 }
 #[test]
 fn folders_in_folders_go_as_far_as_they_can() {
-    // Hall holds Mono and Room, Room holds Keys, and Mono or Keys has to stay.
-    let nested = [folder(1, &[2, 4]), folder(4, &[5])];
-    let bass = |own: &[u16]| [group("One", own), group("All", &[0, 1, 2, 3, 4, 5])];
-    let raw = with_groups(&nested, &bass(&[1]));
+    // Hall holds Mono, Wide and Room, and Room holds Keys, which nobody deletes.
+    let nested = [folder(1, &[2, 3, 4]), folder(4, &[5])];
+    let groups = [group("One", &[1]), group("All", &[0, 1, 2, 3, 4, 5])];
+    let raw = with_groups(&nested, &groups);
     let song = Song::new(&raw);
     let (mut now, original) = song.open();
-    delete(&mut now, &["Hall", "Mono", "Room"]);
+    delete(&mut now, &["Hall", "Mono", "Wide", "Room"]);
     let out = original.rewrite(&now).unwrap();
-    // Keys is still in Room, so Room and Hall stay for it, and Mono for its group.
     let named = ["Hall", "Mono", "Room"].map(|n| format!("{n}: removed track"));
     assert_eq!(out.missing, named);
-    assert!(out.bytes == raw);
+    assert_eq!(check::order::shortened(&raw, &out.bytes), ["Wide"]);
+    assert!(indexed(&out.bytes) == out.bytes);
+}
+#[test]
+fn a_group_keeps_one_of_two() {
+    let groups = [group("Two", &[0, 3]), group("All", &[0, 1, 2, 3, 4, 5])];
+    let raw = with_groups(&[], &groups);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Hall", "Room"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Room: removed track"]);
+    assert_eq!(check::order::shortened(&raw, &out.bytes), ["Hall"]);
+}
+#[test]
+fn odd_audio_and_the_tempo_hold_no_other_track_back() {
+    let mut blocks = tables(&[]);
+    let mut wide = track("Wide", &[1, 2]);
+    *wide.last_mut().unwrap() = 1;
+    *find(&mut blocks, 0x1015) = list(0x1015, &[track("Mono", &[0]), wide]);
+    let raw = document(&blocks, 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Hall", "Mono"]);
+    now.tracks.retain(|t| t.name != "Keys");
+    let out = original.rewrite(&now).unwrap();
+    let named = ["Mono: removed track", "Keys: removed track"];
+    assert_eq!(out.missing, named);
+    assert_eq!(check::order::shortened(&raw, &out.bytes), ["Hall"]);
 }
 #[test]
 fn a_folder_that_stays_keeps_one_track() {
