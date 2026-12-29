@@ -73,8 +73,8 @@ struct Down<T> {
 struct Hands<T> {
     down: BTreeMap<Kind, Vec<Down<T>>>,
     count: u64,
-    /// Keys whose strike the pass has.
-    sounds: BTreeSet<Kind>,
+    /// Keys whose strike the pass has, and which keyboard struck last.
+    sounds: BTreeMap<Kind, Arc<str>>,
     /// Channels and keyboards with notes that only the pedal still holds.
     ring: BTreeSet<(u8, Arc<str>)>,
 }
@@ -83,7 +83,7 @@ impl<T> Default for Hands<T> {
         Self {
             down: BTreeMap::new(),
             count: 0,
-            sounds: BTreeSet::new(),
+            sounds: BTreeMap::new(),
             ring: BTreeSet::new(),
         }
     }
@@ -135,11 +135,16 @@ impl<T: Copy> Hands<T> {
             say(now);
         }
     }
-    /// The note of this key ends, or rings on by the pedal.
-    fn stop(&mut self, key: Kind, port: &Arc<str>) {
+    /// The note of this key ends, or rings on by the pedal. It is that of who
+    /// struck it and of all that hold it.
+    fn stop(&mut self, key: Kind) {
         let channel = key.0 & 15;
-        if self.sounds.remove(&key) && self.sustains(channel) {
-            self.ring.insert((channel, port.clone()));
+        if let Some(port) = self.sounds.remove(&key)
+            && self.sustains(channel)
+        {
+            let held = self.down.get(&key).into_iter().flatten();
+            let ports = held.map(|d| d.port.clone()).chain([port]);
+            self.ring.extend(ports.map(|port| (channel, port)));
         }
     }
     /// A pass begins, with a strike of all that is held or without.
@@ -147,19 +152,22 @@ impl<T: Copy> Hands<T> {
         self.ring.clear();
         self.sounds.clear();
         if struck {
-            let keys = self.down.keys().filter(|k| k.0 >> 4 == 9);
+            let keys = self.down.iter().filter(|x| x.0.0 >> 4 == 9);
+            let keys = keys.filter_map(|(k, all)| Some((*k, all.last()?.port.clone())));
             self.sounds.extend(keys);
         }
     }
     fn release(&mut self, key: Kind, port: &Arc<str>, off: [u8; 3], say: &mut impl FnMut([u8; 3])) {
         let channel = key.0 & 15;
         let pressure = (0xa0 | channel, key.1);
-        self.lift(key, port);
-        if self.down.contains_key(&key) {
+        let mut all = self.down.get(&key).into_iter().flatten();
+        if all.any(|d| *d.port != **port) {
+            self.lift(key, port);
             return self.give_back(pressure, port, say);
         }
+        self.stop(key);
+        self.lift(key, port);
         self.lift(pressure, port);
-        self.stop(key, port);
         say(off);
     }
     /// Follow a message, and say what a track with all keyboards gets of it.
@@ -169,13 +177,10 @@ impl<T: Copy> Hands<T> {
         let (key, pressure) = ((0x90 | channel, first), (0xa0 | channel, first));
         match status >> 4 {
             9 if second > 0 => {
-                // It ends the note of the last one that struck this key.
-                let last = self.down.get(&key).and_then(|all| all.last());
-                if let Some(last) = last.map(|d| d.port.clone()) {
-                    self.stop(key, &last);
-                }
+                // It ends the note that this key has.
+                self.stop(key);
                 self.put(key, port, at, bytes);
-                self.sounds.insert(key);
+                self.sounds.insert(key, port.clone());
                 say(bytes);
                 let was = self.now(pressure);
                 self.lift(pressure, port);
@@ -307,20 +312,23 @@ impl Ears {
 /// it cannot tell.
 ///
 /// A key that is down where a pass starts begins there. Where one pass follows
-/// another without a break, as in a loop, it does not begin once more.
+/// another without a break, as in a loop, it does not begin once more. Nothing
+/// is written ahead of `bar`, where bar 1 is.
 pub fn passes(
     take: &[Played],
     from: &Listen,
     passes: &[Pass],
+    bar: u64,
     clock: impl Fn(Instant) -> Option<i64>,
 ) -> Result<Vec<Round>> {
-    cut(take, from, passes, clock, MOST)
+    cut(take, from, passes, bar, clock, MOST)
 }
 /// `most` limits what is held at the starts of all passes together.
 fn cut(
     take: &[Played],
     from: &Listen,
     passes: &[Pass],
+    bar: u64,
     clock: impl Fn(Instant) -> Option<i64>,
     most: usize,
 ) -> Result<Vec<Round>> {
@@ -358,6 +366,9 @@ fn cut(
             let frame = pass.place(at)?;
             let say = |bytes| played.push(Struck { frame, bytes });
             hands.play(&p.port, at, p.bytes, say);
+            if i128::from(frame) < i128::from(bar) {
+                hands.ring.clear();
+            }
         }
         last = Some(pass.end());
         rounds.push(Round {
@@ -404,7 +415,7 @@ mod tests {
             range: 0..50,
         });
         let all = all.collect::<Vec<_>>();
-        let cut = |most| cut(&take, &Listen::default(), &all, |_| Some(0), most);
+        let cut = |most| cut(&take, &Listen::default(), &all, 0, |_| Some(0), most);
         assert_eq!(cut(100).unwrap().len(), 10);
         assert!(cut(99).is_err());
     }
@@ -425,6 +436,7 @@ mod tests {
                 std::slice::from_ref(&played),
                 &Listen::default(),
                 &[all(start)],
+                0,
                 clock,
             )
         };
