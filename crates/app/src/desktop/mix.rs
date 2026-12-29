@@ -297,7 +297,13 @@ impl Studio {
         }
         if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
             self.settle_mix();
-            self.riding.let_go();
+        }
+        self.release_faders(ui.ctx());
+    }
+    /// The window holds on to faders while a button is down.
+    pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
     /// Carries out what a track's controls asked for, in either window.
@@ -312,7 +318,7 @@ impl Studio {
             }
             Ask::Mix(mut next) => {
                 let rack = next.inserts != doc.tracks[i].inserts;
-                self.mix_before.get_or_insert_with(|| doc.clone());
+                let before = doc.clone();
                 if next.gain != self.riding.fader(doc, i, self.cursor)
                     && let Err(e) = self.turn_volume(i, next.gain)
                 {
@@ -324,7 +330,11 @@ impl Studio {
                 if let Err(e) = groups::set(doc, i, &next) {
                     self.status = format!("Error · {e}");
                 }
-                self.recovery.changed();
+                // What is only written has its own step.
+                if *doc != before {
+                    self.mix_before.get_or_insert(before);
+                    self.recovery.changed();
+                }
                 if rack {
                     self.update_inserts();
                 }
