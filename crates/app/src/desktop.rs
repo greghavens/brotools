@@ -2176,6 +2176,7 @@ impl Studio {
                     plain.1,
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
+                    self.editors.picks += 1;
                     action = Some(Action::Seek(at));
                 }
             }
@@ -2844,6 +2845,11 @@ impl Studio {
                 .and_then(|d| d.tracks.get(i)?.clips.get(j))
         {
             let (fade_in, fade_out) = clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
+            // As a click on the clip does, which can have set a roll instead.
+            self.editors.edit.let_go();
+            self.span = None;
+            self.paste_target = Some(i);
+            self.board.pick(i);
             self.selection = Some((i, j));
             self.inspector = Some(ClipEdit {
                 original_bounds: (clip.offset, clip.frames),
