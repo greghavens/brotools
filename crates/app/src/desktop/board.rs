@@ -20,8 +20,6 @@ pub(super) struct Board {
     pub focus: focus::Focus,
     /// The start of a name or of a group's letters as typed, and when.
     pub typed: (String, f64),
-    /// What they were typed for.
-    pub typing: focus::Focus,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
@@ -34,12 +32,23 @@ impl Board {
     pub fn pick(&mut self, track: usize) {
         self.chosen = BTreeSet::from([track]);
     }
-    /// What was typed ends after a pause, or with another focus.
+    /// What was typed ends after a pause.
     pub fn forget_typed(&mut self, now: f64) {
-        if self.typing != self.focus || now - self.typed.1 > 1. {
+        if now - self.typed.1 > 1. {
             self.typed.0.clear();
         }
-        self.typing = self.focus;
+    }
+    /// Give the letters to this part, which ends what was typed.
+    pub fn focus_on(&mut self, to: focus::Focus) {
+        self.focus = to;
+        self.typed.0.clear();
+    }
+    /// A click on an a–z button.
+    pub fn press_focus(&mut self, own: focus::Focus) {
+        self.focus_on(match self.focus == own {
+            true => focus::Focus::Off,
+            false => own,
+        });
     }
 }
 /// Everything that says what is selected.
