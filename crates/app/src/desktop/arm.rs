@@ -51,6 +51,9 @@ pub(super) struct Lamp {
     /// The buttons are those of TrackPunch.
     pub track: bool,
     pub punch: bool,
+    /// Whether the picked tracks can be punched, and whether only some can.
+    /// None without a track that this could be asked for.
+    pub picked: Option<[bool; 2]>,
     /// It is being recorded.
     pub now: bool,
     /// Channels the chosen device has, once it has been seen.
@@ -184,10 +187,17 @@ impl Arm {
         let track = tape.mode == live::Mode::Track;
         Lamp {
             track,
-            punch: track && self.punch.contains(&i),
+            punch: track
+                && (self.punch.contains(&i) || tape.live.as_ref().is_some_and(|l| l.holds(i))),
             now: tape.live.as_ref().is_some_and(|l| l.takes_over(i)),
             ..self.lamp(i, width)
         }
+    }
+    /// See `Lamp::picked`. The first one decides, as it does for a click.
+    pub fn picked_punch(&self, doc: &Session, picked: &BTreeSet<usize>) -> Option<[bool; 2]> {
+        let mut able = picked.iter().filter(|&&i| able(doc, i));
+        let on = self.punch.contains(able.next()?);
+        Some([on, able.any(|i| self.punch.contains(i) != on)])
     }
     /// Between Auto Input and Input Only for every track that records.
     pub fn turn_input(&mut self) {
@@ -286,8 +296,13 @@ pub(super) fn buttons(
                 ("TrackPunch Enable All", Reach::Every),
                 ("TrackPunch Enable Selected", Reach::Picked),
             ] {
-                let mut on = lamp.punch;
-                if ui.checkbox(&mut on, name).clicked() {
+                let [mut on, mixed] = match reach {
+                    Reach::Picked => lamp.picked.unwrap_or_default(),
+                    _ => [lamp.punch, false],
+                };
+                let own = egui::Checkbox::new(&mut on, name).indeterminate(mixed);
+                let some = reach != Reach::Picked || lamp.picked.is_some();
+                if ui.add_enabled(some, own).clicked() {
                     ask = Some(Press::Punch(reach));
                     ui.close();
                 }
