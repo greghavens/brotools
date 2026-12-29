@@ -2,12 +2,7 @@
 //! it is cut into.
 use super::*;
 use midi_take::{Round, Struck};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    ops::Range,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::BTreeMap, ops::Range, sync::Arc, time::Instant};
 
 /// Messages one take can hold. No hand plays more in a day.
 const MOST: usize = 4_000_000;
@@ -40,30 +35,156 @@ pub struct Pass {
     pub range: Range<u64>,
 }
 impl Pass {
-    fn end(&self) -> i64 {
+    fn end(&self) -> i128 {
         let long = self.range.end.saturating_sub(self.range.start);
-        self.from.saturating_add_unsigned(long)
+        i128::from(self.from) + i128::from(long)
+    }
+    /// Where on the timeline something is that the take has here.
+    fn place(&self, at: i64) -> Result<i64> {
+        let past = i128::from(at) - i128::from(self.from);
+        let place = i64::try_from(past + i128::from(self.range.start));
+        Ok(place.map_err(|_| "The recording lies outside the longest session")?)
     }
 }
 
-/// A key, or something else that stays where it is put.
+/// A key, its pressure, or something else that stays where it is put.
 type Kind = (u8, u8);
-/// What a message sets, and whether it lets go of a key.
-fn holds([status, first, second]: [u8; 3]) -> Option<(Kind, bool)> {
-    let channel = status & 15;
+/// Where it goes when it is let go.
+fn rest((status, number): Kind) -> [u8; 3] {
     match status >> 4 {
-        9 if second > 0 => Some(((0x90 | channel, first), false)),
-        8 | 9 => Some(((0x90 | channel, first), true)),
-        0xb if matches!(first, 1 | 64..=69) => Some(((status, first), false)),
-        0xd | 0xe => Some(((status, 0), false)),
-        _ => None,
+        0xe => [status, 0, 64],
+        _ => [status, number, 0],
+    }
+}
+struct Down<T> {
+    port: Arc<str>,
+    /// Counts up, as two can come at the same time.
+    count: u64,
+    at: T,
+    bytes: [u8; 3],
+}
+/// What is down on every keyboard. A key goes up once no keyboard holds it.
+struct Hands<T> {
+    down: BTreeMap<Kind, Vec<Down<T>>>,
+    count: u64,
+}
+impl<T> Default for Hands<T> {
+    fn default() -> Self {
+        Self {
+            down: BTreeMap::new(),
+            count: 0,
+        }
+    }
+}
+impl<T: Copy> Hands<T> {
+    fn has(&self, kind: Kind, port: &str) -> bool {
+        let all = self.down.get(&kind);
+        all.is_some_and(|all| all.iter().any(|d| *d.port == *port))
+    }
+    fn lift(&mut self, kind: Kind, port: &str) {
+        if let Some(all) = self.down.get_mut(&kind) {
+            all.retain(|d| *d.port != *port);
+            if all.is_empty() {
+                self.down.remove(&kind);
+            }
+        }
+    }
+    fn put(&mut self, kind: Kind, port: &Arc<str>, at: T, bytes: [u8; 3]) {
+        self.lift(kind, port);
+        self.count += 1;
+        self.down.entry(kind).or_default().push(Down {
+            port: port.clone(),
+            count: self.count,
+            at,
+            bytes,
+        });
+    }
+    /// What this keyboard has down of one status.
+    fn own(&self, status: u8, port: &str) -> Vec<(u64, Kind, [u8; 3])> {
+        let all = self.down.range((status, 0)..=(status, 127));
+        let all = all.flat_map(|(kind, all)| all.iter().map(move |d| (kind, d)));
+        let all = all.filter(|(_, d)| *d.port == *port);
+        all.map(|(kind, d)| (d.count, *kind, d.bytes)).collect()
+    }
+    /// Follow a message, and say what a track with all keyboards gets of it.
+    fn play(&mut self, port: &Arc<str>, at: T, bytes: [u8; 3], mut say: impl FnMut([u8; 3])) {
+        let [status, first, second] = bytes;
+        let channel = status & 15;
+        let (key, pressure) = ((0x90 | channel, first), (0xa0 | channel, first));
+        match status >> 4 {
+            9 if second > 0 => {
+                self.lift(pressure, port);
+                self.put(key, port, at, bytes);
+                say(bytes);
+            }
+            8 | 9 => {
+                self.lift(pressure, port);
+                self.lift(key, port);
+                if !self.down.contains_key(&key) {
+                    say(bytes);
+                }
+            }
+            0xa => {
+                if self.has(key, port) {
+                    self.put(pressure, port, at, bytes);
+                }
+                say(bytes);
+            }
+            // All controllers go back.
+            0xb if first == 121 => {
+                for status in [0xa0, 0xb0, 0xd0, 0xe0] {
+                    for (_, kind, bytes) in self.own(status | channel, port) {
+                        let rest = rest(kind);
+                        if bytes != rest {
+                            self.put(kind, port, at, rest);
+                            say(rest);
+                        }
+                    }
+                }
+                say(bytes);
+            }
+            // All keys go up. That alone is written as their ends, because the
+            // message would also cut what others play.
+            0xb if matches!(first, 120 | 123..) => {
+                let mut all = self.own(0x90 | channel, port);
+                all.sort();
+                for (_, kind, _) in all {
+                    self.lift((0xa0 | channel, kind.1), port);
+                    self.lift(kind, port);
+                    if !self.down.contains_key(&kind) {
+                        say([0x80 | channel, kind.1, 64]);
+                    }
+                }
+                if first > 123 {
+                    say(bytes);
+                }
+            }
+            0xb if matches!(first, 1 | 64..=69) => {
+                self.put((status, first), port, at, bytes);
+                say(bytes);
+            }
+            0xd | 0xe => {
+                self.put((status, 0), port, at, bytes);
+                say(bytes);
+            }
+            _ => say(bytes),
+        }
+    }
+    fn len(&self) -> usize {
+        self.down.values().map(Vec::len).sum()
+    }
+    /// In the order it was played.
+    fn all(&self) -> Vec<&Down<T>> {
+        let mut all = self.down.values().flatten().collect::<Vec<_>>();
+        all.sort_by_key(|d| d.count);
+        all
     }
 }
 
 /// Listens all the time, because a key can be down before a take begins.
 #[derive(Default)]
 pub struct Ears {
-    held: BTreeMap<(Arc<str>, Kind), Played>,
+    hands: Hands<Instant>,
     take: Option<Vec<Played>>,
     full: bool,
 }
@@ -71,15 +192,7 @@ impl Ears {
     /// Each keyboard's messages in the order they were played.
     pub fn hear(&mut self, played: impl IntoIterator<Item = Played>) {
         for one in played {
-            match holds(one.bytes) {
-                Some((kind, true)) => {
-                    self.held.remove(&(one.port.clone(), kind));
-                }
-                Some((kind, false)) => {
-                    self.held.insert((one.port.clone(), kind), one.clone());
-                }
-                None => {}
-            }
+            self.hands.play(&one.port, one.at, one.bytes, |_| {});
             if let Some(take) = &mut self.take {
                 self.full |= take.len() >= MOST;
                 if !self.full {
@@ -91,7 +204,12 @@ impl Ears {
     /// A take begins with what is held now.
     pub fn begin(&mut self) {
         self.full = false;
-        self.take = Some(self.held.values().cloned().collect());
+        let held = self.hands.all().into_iter().map(|d| Played {
+            port: d.port.clone(),
+            at: d.at,
+            bytes: d.bytes,
+        });
+        self.take = Some(held.collect());
     }
     /// All that was played since then, in order. Refused if not all of it could
     /// be kept, along with what could.
@@ -116,50 +234,47 @@ pub fn passes(
     from: &Listen,
     passes: &[Pass],
     clock: impl Fn(Instant) -> Option<i64>,
-) -> Option<Vec<Round>> {
+) -> Result<Vec<Round>> {
+    cut(take, from, passes, clock, MOST)
+}
+/// `most` limits what is held at the starts of all passes together.
+fn cut(
+    take: &[Played],
+    from: &Listen,
+    passes: &[Pass],
+    clock: impl Fn(Instant) -> Option<i64>,
+    most: usize,
+) -> Result<Vec<Round>> {
     let all = take.iter().filter(|p| from.takes(p));
-    let all = all.map(|p| Some((clock(p.at)?, p.bytes)));
-    let mut all = all.collect::<Option<VecDeque<_>>>()?;
-    all.make_contiguous().sort_by_key(|p| p.0);
-    let mut held = BTreeMap::new();
-    let mut count = 0;
-    let mut follow = |at, bytes, held: &mut BTreeMap<Kind, (usize, i64, [u8; 3])>| {
-        count += 1;
-        match holds(bytes) {
-            Some((kind, true)) => {
-                held.remove(&kind);
-            }
-            Some((kind, false)) => {
-                held.insert(kind, (count, at, bytes));
-            }
-            None => {}
-        }
-    };
+    let all = all.map(|p| Some((clock(p.at)?, p)));
+    let all = all.collect::<Option<Vec<_>>>();
+    let mut all = all.ok_or("The time of the recorded notes is not known")?;
+    all.sort_by_key(|p| p.0);
+    let mut all = all.into_iter().peekable();
+    let mut hands = Hands::default();
     let mut rounds = Vec::with_capacity(passes.len());
-    let mut last = None;
+    let (mut last, mut held) = (None, 0);
     for pass in passes {
-        let place = |at: i64| {
-            let past = at.saturating_sub(pass.from);
-            past.saturating_add_unsigned(pass.range.start)
-        };
-        while let Some((at, bytes)) = all.pop_front_if(|p| p.0 < pass.from) {
-            follow(at, bytes, &mut held);
+        while let Some((at, p)) = all.next_if(|p| p.0 < pass.from) {
+            hands.play(&p.port, at, p.bytes, |_| {});
         }
         let mut played = Vec::new();
-        if last != Some(pass.from) {
-            let mut early = held.values().copied().collect::<Vec<_>>();
-            early.sort();
-            played.extend(early.into_iter().map(|(_, at, bytes)| Struck {
-                frame: place(at),
-                bytes,
-            }));
+        if last != Some(i128::from(pass.from)) {
+            held += hands.len();
+            if held > most {
+                return Err("Too many keys are held in too many passes".into());
+            }
+            for d in hands.all() {
+                played.push(Struck {
+                    frame: pass.place(d.at)?,
+                    bytes: d.bytes,
+                });
+            }
         }
-        while let Some((at, bytes)) = all.pop_front_if(|p| p.0 < pass.end()) {
-            follow(at, bytes, &mut held);
-            played.push(Struck {
-                frame: place(at),
-                bytes,
-            });
+        while let Some((at, p)) = all.next_if(|p| i128::from(p.0) < pass.end()) {
+            let frame = pass.place(at)?;
+            let say = |bytes| played.push(Struck { frame, bytes });
+            hands.play(&p.port, at, p.bytes, say);
         }
         last = Some(pass.end());
         rounds.push(Round {
@@ -167,7 +282,7 @@ pub fn passes(
             played,
         });
     }
-    Some(rounds)
+    Ok(rounds)
 }
 
 #[cfg(test)]
@@ -190,5 +305,47 @@ mod tests {
         assert_eq!(ears.finish().unwrap_err().len(), MOST);
         ears.begin();
         assert_eq!(ears.finish().unwrap().len(), 1);
+    }
+    #[test]
+    fn keys_held_in_very_many_passes_are_refused() {
+        let at = Instant::now();
+        let port: Arc<str> = "A".into();
+        let take = (0..10).map(|key| Played {
+            port: port.clone(),
+            at,
+            bytes: [0x90, key, 1],
+        });
+        let take = take.collect::<Vec<_>>();
+        let all = (1..=10).map(|n| Pass {
+            from: n * 100,
+            range: 0..50,
+        });
+        let all = all.collect::<Vec<_>>();
+        let cut = |most| cut(&take, &Listen::default(), &all, |_| Some(0), most);
+        assert_eq!(cut(100).unwrap().len(), 10);
+        assert!(cut(99).is_err());
+    }
+    #[test]
+    fn the_last_frame_of_the_clock_counts() {
+        let played = Played {
+            port: "A".into(),
+            at: Instant::now(),
+            bytes: [0x90, 60, 1],
+        };
+        let all = |start| Pass {
+            from: i64::MAX - 1,
+            range: start..start + 2,
+        };
+        let cut = |start| {
+            let clock = |_| Some(i64::MAX);
+            passes(
+                std::slice::from_ref(&played),
+                &Listen::default(),
+                &[all(start)],
+                clock,
+            )
+        };
+        assert_eq!(cut(0).unwrap()[0].played[0].frame, 1);
+        assert!(cut(i64::MAX as u64).is_err());
     }
 }
