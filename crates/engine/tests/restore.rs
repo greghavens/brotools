@@ -386,3 +386,46 @@ fn a_note_without_a_length_is_not_given_one() {
     doc.restore_notes(&own, ALL).unwrap();
     assert_eq!(doc, before);
 }
+#[test]
+fn timing_alone_gives_a_silent_note_no_length() {
+    // Played late and played early, each beside a note that could go back.
+    for tick in [250, 230] {
+        let mut doc = session(&[(1_010, 1_100, 62, 90)]);
+        let midi = doc.tracks[1].midi.as_mut().unwrap();
+        let events = Arc::make_mut(&mut midi.events);
+        events.insert(1, event(tick, 0x90, &[60, 90]));
+        events.insert(2, event(tick, 0x80, &[60, 64]));
+        let played = doc.clone();
+        let own = all(&doc);
+        assert_eq!(own.len(), 2);
+        doc.quantize_notes(&own, &eighths(), 0).unwrap();
+        let ticks = |doc: &Session| {
+            let events = &doc.tracks[1].midi.as_ref().unwrap().events;
+            let own = events.iter().filter(|e| e.data.first() == Some(&60));
+            own.map(|e| e.tick).collect::<Vec<_>>()
+        };
+        assert_eq!(ticks(&doc), [240, 240]);
+        let before = doc.clone();
+        let timing = Performed {
+            timing: true,
+            ..NONE
+        };
+        let own = all(&doc);
+        let said = doc.restore_notes(&own, timing).unwrap_err().to_string();
+        assert!(said.contains("Restore the duration too"), "{said}");
+        assert_eq!(doc, before);
+        // Neither velocity alone nor everything at once is in the way.
+        let loud = Performed {
+            velocity: true,
+            ..NONE
+        };
+        doc.restore_notes(&own, loud).unwrap();
+        assert_eq!(ticks(&doc), [240, 240]);
+        let own = all(&doc);
+        doc.restore_notes(&own, ALL).unwrap();
+        assert_eq!(doc, played);
+        // One that was never moved is not in the way of the others.
+        doc.restore_notes(&all(&doc), timing).unwrap();
+        assert_eq!(doc, played);
+    }
+}
