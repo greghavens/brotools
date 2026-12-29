@@ -92,7 +92,6 @@ impl Studio {
                 "Audio Format:",
                 Some("BWF (.WAV)".into()),
             ),
-            (60., 200., 93., 297., "Interleaved:", None),
             (84., 200., 93., 297., "Ch 1-2 Input:", None),
             (60., 415., 110., 529., "Session Length:", None),
             (84., 415., 110., 529., "Incoming Time:", None),
@@ -121,6 +120,16 @@ impl Studio {
                 }
             }
         });
+        name(ui, 60., 200., 93., true, "Interleaved:");
+        let mut on = !doc.split_stereo;
+        let told = "New stereo recordings hold both sides in one file";
+        let tick = ui.put(
+            at(60., 297., 17., 17.),
+            egui::Checkbox::without_text(&mut on),
+        );
+        if tick.on_hover_text(told).changed() {
+            act = Some(Command::Interleaved(on));
+        }
         name(ui, 132., 0., 87., true, "Pan Depth:");
         let face = Key::new("Pan Depth", "Level of a sound that is panned to the center");
         let show = |depth: PanDepth| format!("{:.1} dB", depth.decibels());
@@ -348,6 +357,17 @@ mod tests {
         assert_eq!(studio.doc.as_ref().unwrap().bit_depth, Depth::Int24);
         studio.run(Action::Undo(false))?;
         assert_eq!(studio.doc.as_ref().unwrap().bit_depth, Depth::Float);
+        Ok(())
+    }
+    #[test]
+    fn interleaving_can_be_turned_off_and_undone() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        for on in [false, true] {
+            studio.run(Action::Command(Command::Interleaved(on)))?;
+            assert_eq!(studio.doc.as_ref().unwrap().split_stereo, !on);
+        }
+        studio.run(Action::Undo(false))?;
+        assert!(studio.doc.as_ref().unwrap().split_stereo);
         Ok(())
     }
     #[test]
