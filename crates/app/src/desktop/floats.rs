@@ -223,8 +223,8 @@ impl Studio {
             let (beats, unit) = bars.signature(self.cursor);
             let micros = self.score.tempo_at_tick(bars.tick(self.cursor));
             let tempo = 60_000_000. / f64::from(micros.max(1));
+            let count = self.count_shown(&bars);
             let rows = [
-                (23., "Count Off", String::new(), NUMBER_DIM),
                 (34., "Meter", format!("{beats}/{unit}"), C::WHITE),
                 (45., "Tempo", format!("{tempo:.4}"), C::WHITE),
             ];
@@ -234,6 +234,7 @@ impl Studio {
                 text(ui, spot, Align2::RIGHT_CENTER, 11., NUMBER, &value);
             }
             icons::mark(ui, at(o, 39., 70., 12., 12.), "note-quarter", NUMBER);
+            self.count_field(ui, at(o, 18., 8., 11., 137.), &count);
         }
         let top = if full { 72. } else { 13. };
         for (left, name, art, on) in [
