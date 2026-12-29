@@ -332,3 +332,13 @@ fn a_cut_in_a_moving_pan_is_not_heard_around_it() -> Result<()> {
     assert!(worst < 5e-4, "{worst}");
     Ok(())
 }
+#[test]
+fn many_short_pans_beside_the_edge_still_play() -> Result<()> {
+    let (_dir, project, mut doc) = session(48_000)?;
+    let place = |n: u64| (n * 1_000, if n.is_multiple_of(2) { 0.9999 } else { 0.9849 });
+    doc.tracks[0].pan.as_mut().unwrap().center = -0.5;
+    doc.tracks[0].pan_points = pans(&(0..140_000).map(place).collect::<Vec<_>>());
+    doc.minimum_frames = Some(140_000_000);
+    doc.prepare(&project)?;
+    Ok(())
+}
