@@ -2298,54 +2298,57 @@ fn passes_are_added_in_one_step_or_not_at_all() -> Result<()> {
 
 #[test]
 fn a_stamped_recording_keeps_its_audio_and_tells_its_time() -> Result<()> {
+    use brotools_engine::{HEAD, WavBatch, WavTake, stamp};
     let dir = tempfile::tempdir()?;
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 48000,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
-    let time = 4_147_199_999u64;
     let wav = dir.path().join("take.wav");
-    let mut writer = hound::WavWriter::create(&wav, spec)?;
-    for n in 0..100 {
-        writer.write_sample(n as f32 / 100.)?;
+    let paths = std::slice::from_ref(&wav);
+    let audio = (0..100).map(|n| n as f32 / 100.).collect::<Vec<_>>();
+    let holds = |frames: usize| {
+        let stems = Session::stems(&dir.path().join("mix.json"), paths).unwrap();
+        assert_eq!(stems.tracks[0].clips[0].frames, frames as u64);
+        let read = hound::WavReader::open(&wav).unwrap();
+        assert_eq!((read.spec().channels, read.spec().sample_rate), (1, 48000));
+        let read = read.into_samples::<f32>().map(|x| x.unwrap());
+        assert!(read.eq(audio[..frames].iter().copied()));
+    };
+    let time = || WavBatch::inspect(paths).files[0].spot_frame;
+    let mut writer = WavTake::new(fs::File::create(&wav)?, 1, 48000)?;
+    for x in &audio[..60] {
+        writer.write_sample(*x)?;
+    }
+    writer.flush()?;
+    holds(60);
+    for x in &audio[60..] {
+        writer.write_sample(*x)?;
     }
     writer.finalize()?;
+    holds(100);
     let plain = fs::read(&wav)?;
-    brotools_engine::stamp(&wav, time)?;
+    assert_eq!((plain.len(), time()), (HEAD as usize + 400, None));
+    stamp(&wav, 4_147_199_999)?;
     let bytes = fs::read(&wav)?;
-    assert_eq!(bytes.len(), plain.len() + brotools_engine::STAMP as usize);
-    assert_eq!(
-        (&bytes[..4], &bytes[8..plain.len()]),
-        (&plain[..4], &plain[8..])
-    );
-    let project = dir.path().join("mix.json");
-    let doc = Session::broadcast_stems(&project, std::slice::from_ref(&wav))?;
-    assert_eq!(
-        (doc.tracks[0].clips[0].start, doc.tracks[0].clips[0].frames),
-        (time, 100)
-    );
-    let read = hound::WavReader::open(&wav)?.into_samples::<f32>();
-    assert!(
-        read.map(|x| x.unwrap())
-            .eq((0..100).map(|n| n as f32 / 100.))
-    );
-    // It is written once, and nothing changes if it cannot be.
-    assert!(brotools_engine::stamp(&wav, 5).is_err());
+    assert_eq!(time(), Some(4_147_199_999));
+    holds(100);
+    // Not one size changed.
+    assert_eq!(bytes.len(), plain.len());
+    assert!(bytes[..12] == plain[..12] && bytes[16..20] == plain[16..20]);
+    assert_eq!(bytes[622..], plain[622..]);
+    // It is written once.
+    assert!(stamp(&wav, 5).is_err());
     assert_eq!(fs::read(&wav)?, bytes);
-    // Cut off before the header is updated, the file is as good as before.
-    let torn = [&plain[..], &bytes[plain.len()..plain.len() + 300]].concat();
-    fs::write(&wav, &torn)?;
-    assert_eq!(
-        Session::stems(&project, std::slice::from_ref(&wav))?.tracks[0].clips[0].frames,
-        100
-    );
-    assert_eq!(
-        hound::WavReader::open(&wav)?.into_samples::<f32>().count(),
-        100
-    );
-    assert!(brotools_engine::stamp(&wav, 5).is_err());
-    assert_eq!(fs::read(&wav)?, torn);
+    // Wherever writing stops, body first and then its name, the audio is safe
+    // and no wrong time shows.
+    for end in (20..=622).chain(13..16) {
+        let mut torn = plain.clone();
+        if end < 20 {
+            torn[20..622].copy_from_slice(&bytes[20..622]);
+            torn[12..end].copy_from_slice(&bytes[12..end]);
+        } else {
+            torn[20..end].copy_from_slice(&bytes[20..end]);
+        }
+        fs::write(&wav, &torn)?;
+        assert_eq!(time(), None);
+        holds(100);
+    }
     Ok(())
 }
