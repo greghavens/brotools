@@ -1,6 +1,6 @@
 //! Plug-ins printed into real files.
 use brotools_engine::{
-    Clip, Clips, Fades, GainPoint, Locked, MediaPool, Result, Session, Take, Track,
+    Clip, Clips, Fades, Frozen, GainPoint, Locked, MediaPool, Result, Session, Take, Track,
     audiosuite::{AudioSuite, Files, Handles, Pass, Progress, Target},
     file_sha256,
 };
@@ -591,7 +591,7 @@ fn a_preview_has_the_gain_of_the_print() {
     }
 }
 #[test]
-fn locked_and_frozen_clips_are_refused_before_any_file() {
+fn locked_clips_are_refused_before_any_file() {
     let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 2_000)]]);
     rig.doc.tracks[0].clips[0].props.lock.edit = true;
     let before = rig.names();
@@ -650,6 +650,112 @@ fn sync_points_and_groups_stay_in_their_place() {
     let left = doc.whole_clips(&Clips::from([(0, 0)])).unwrap();
     for (t, c) in left {
         assert!(doc.tracks[t].clips[c].start < 1_400);
+    }
+}
+#[test]
+fn frozen_tracks_are_refused_before_any_file() {
+    let pair = || clip("mono.wav", 0, 0, 2_000);
+    // The second track is the other side of the first, or on its own.
+    for linked in [false, true] {
+        let mut rig = Rig::new(vec![vec![pair()], vec![pair()]]);
+        if linked {
+            for (side, track) in rig.doc.tracks.iter_mut().enumerate() {
+                track.take = Some(Take {
+                    group: 1,
+                    lane: 0,
+                    side: side as u8 + 1,
+                });
+            }
+        }
+        rig.doc.tracks[1].frozen = Some(Box::new(Frozen {
+            made: 1,
+            inserts: 0,
+            clips: vec![],
+        }));
+        let before = rig.names();
+        let (project, told) = (rig.project(), Progress::default());
+        let target = Target {
+            tracks: BTreeSet::from([usize::from(!linked)]),
+            ..first(0..1_000)
+        };
+        let made = unity().render(&rig.doc, &project, &mut rig.pool, &target, &told);
+        let error = made.unwrap_err().to_string();
+        assert!(error.contains("frozen"), "{linked} {error}");
+        assert_eq!(rig.names(), before);
+    }
+}
+#[test]
+fn one_long_clip_stays_in_the_group_of_its_parts() {
+    let mut rig = Rig::new(vec![
+        vec![
+            clip("mono.wav", 1_000, 2_000, 400),
+            clip("mono.wav", 1_600, 100, 400),
+        ],
+        vec![clip("wide.wav", 1_000, 700, 1_000)],
+    ]);
+    // One around the first of them only, which goes, inside one around all.
+    for (tracks, end) in [(vec![0], 1_400), (vec![0, 1], 2_000)] {
+        rig.doc
+            .group_clips(&tracks.into_iter().collect(), 1_000..end, None)
+            .unwrap();
+    }
+    // A group over several tracks holds one for each of them as well.
+    assert_eq!(rig.doc.tracks[0].clips[0].props.groups.len(), 3);
+    for pass in [Pass::ClipByClip, Pass::Selection] {
+        for handles in [Handles::Frames(0), Handles::Frames(150)] {
+            let mut job = unity();
+            (job.files, job.pass, job.handles) = (Files::Continuous, pass, handles);
+            let (doc, _) = rig.render(&job, 1_000..2_000).unwrap();
+            assert_eq!(doc.tracks[0].clips.len(), 1);
+            let both = doc.whole_clips(&Clips::from([(1, 0)])).unwrap();
+            assert_eq!(both, Clips::from([(0, 0), (1, 0)]), "{pass:?}");
+            assert_eq!(doc.tracks[0].clips[0].props.groups.len(), 2);
+            assert_eq!(doc.tracks[0].clips[0].span(), 1_000..2_000);
+        }
+    }
+}
+#[test]
+fn a_preview_is_as_loud_as_the_print_however_loud_that_is() {
+    let line = |gain| -> std::sync::Arc<[GainPoint]> {
+        [point(0, gain, false), point(1_000, gain / 2., false)].into()
+    };
+    let mut job = AudioSuite::new("comp");
+    job.handles = Handles::Frames(0);
+    // Both sides alike, and then each with a gain of its own.
+    for (left, right) in [((1., 8.), (1., 8.)), ((5., 8.), (0.5, 1.))] {
+        let side = |(gain, high)| {
+            let mut one = clip("mono.wav", 0, 0, 1_000);
+            (one.gain, one.props.line) = (gain, line(high));
+            vec![one]
+        };
+        let mut rig = Rig::new(vec![side(left), side(right)]);
+        for (n, track) in rig.doc.tracks.iter_mut().enumerate() {
+            track.balance = if n == 0 { -1. } else { 1. };
+            track.take = Some(Take {
+                group: 1,
+                lane: 0,
+                side: n as u8 + 1,
+            });
+        }
+        let project = rig.project();
+        for multi in [false, true] {
+            job.multi = multi;
+            let (doc, _) = rig.render(&job, 0..1_000).unwrap();
+            let print = rig.play(&doc);
+            let (pool, told) = (&mut rig.pool, Progress::default());
+            let (all, at) = (first(0..1_000), Path::new(""));
+            let heard = job
+                .preview(&rig.doc, &project, pool, &all, at, &told)
+                .unwrap();
+            let heard = rig.play(&heard);
+            let sides = if multi { 0..2 } else { 0..1 };
+            for n in 0..1_000 {
+                for side in sides.clone() {
+                    let (a, b) = (heard[n][side], print[n][side]);
+                    assert!((a - b).abs() < 1e-3, "{multi} {side} {n}: {a} {b}");
+                }
+            }
+        }
     }
 }
 #[test]
