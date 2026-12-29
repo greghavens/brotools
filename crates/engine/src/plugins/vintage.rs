@@ -282,12 +282,20 @@ impl Process for Modern {
         self.comp.set(&p[3..13]);
     }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        self.run_apart(audio, key, None)
+    }
+    fn run_apart(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        own: Option<&[Frame]>,
+    ) -> f32 {
         let count = audio.len();
         for (held, f) in self.held.iter_mut().zip(audio.iter_mut()) {
             *f = f.map(|x| narrow(f64::from(x) * self.trim));
             *held = *f;
         }
-        let most = self.comp.run(audio, key);
+        let most = self.comp.run_apart(audio, key, own);
         if self.listen {
             // Only the detector is on show, so nothing is blended in.
             return most;

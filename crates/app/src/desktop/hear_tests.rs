@@ -662,3 +662,39 @@ fn an_input_follows_its_vca_and_the_folder_around_it() -> Result<()> {
     ));
     Ok(())
 }
+#[test]
+fn a_track_that_plays_drives_the_plug_ins_of_an_input() -> Result<()> {
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    // Keys are ducked by the music, which nobody hears of itself.
+    let mut comp = brotools_engine::plugins::Insert::new("comp");
+    let spec = brotools_engine::plugins::spec("comp").unwrap();
+    for (id, value) in [("threshold", -60.), ("ratio", 10.)] {
+        let param = spec.params.iter().find(|p| p.id == id).unwrap();
+        comp.set(param, value);
+    }
+    comp.key = Some("Backing".into());
+    doc.tracks[2].inserts = vec![comp];
+    doc.tracks[0].gain = 0.;
+    doc.tracks[1].mute = true;
+    room.press(2, arm::Press::Input);
+    assert!(every(&room.step(12), [0.3, 0.4]));
+    room.play()?;
+    let ducked = room.step(40);
+    let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
+    assert!(left > 0. && left < 0.25, "{left}");
+    // It comes back once the music has stopped, and nothing opened anew.
+    room.studio.run(Action::Stop)?;
+    let out = room.step(400);
+    assert!((out[0] - 0.3).abs() < 0.01, "{}", out[0]);
+    assert_eq!(room.opened(), [1, 1]);
+    // During a take on the track as well.
+    room.press(2, arm::Press::Input);
+    room.press(2, arm::Press::Record);
+    room.step(12);
+    room.studio.record()?;
+    let ducked = room.step(40);
+    let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
+    assert!(left > 0. && left < 0.25, "{left}");
+    Ok(())
+}
