@@ -857,6 +857,7 @@ impl Studio {
         });
         self.playback = Some(playback);
         self.paused = false;
+        self.aside = false;
         // It can be over before the next frame.
         self.scrolling.watch(true);
         self.prepared = self.setup();
