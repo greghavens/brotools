@@ -63,7 +63,8 @@ fn press(w: &mut Shown, page: Page, set: impl FnOnce(&mut Window)) {
     w.studio.open_midi_ops(Some(page));
     set(&mut w.studio.editing.midi_ops);
     w.frame(vec![]);
-    let change = w.studio.editing.midi_ops.change(1).unwrap();
+    let grid = w.studio.grid_value();
+    let change = w.studio.editing.midi_ops.change(page, 1, grid).unwrap();
     w.studio.action(Action::Command(Command::Notes(change)));
     w.frame(vec![]);
 }
@@ -341,4 +342,103 @@ fn a_page_chosen_in_the_window_shows_its_mark_at_once() -> Result<()> {
         }
     }
     panic!("the page was not reached");
+}
+/// Where every note begins and ends.
+fn times(w: &Shown) -> Vec<(u64, u64)> {
+    let doc = w.studio.doc.as_ref().unwrap();
+    let events = &doc.tracks[2].midi.as_ref().unwrap().events;
+    let ons = events.iter().filter(|e| e.status == 0x90);
+    ons.zip(notes(w))
+        .map(|(e, n)| (e.tick, e.tick + n.2))
+        .collect()
+}
+#[test]
+fn quantize_moves_notes_with_a_page_or_a_key() -> Result<()> {
+    let mut w = window()?;
+    let before = w.studio.doc.clone();
+    mark(&mut w, 0..48_000, (2, 2));
+    key(&mut w, Key::Num0, Modifiers::ALT);
+    let ops = &w.studio.editing.midi_ops;
+    assert!(ops.open && ops.page == Page::Quantize);
+    // To quarters: 240 is as near to 480 and goes there, 720 to 960.
+    press(&mut w, Page::Quantize, |o| {
+        o.settings.note = Some((4, Shape::Straight));
+    });
+    assert_eq!(w.studio.status, "Quantized 4 notes");
+    let quarters = [(0, 120), (480, 600), (480, 600), (960, 1_080)];
+    assert_eq!(times(&w), quarters);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.doc, before);
+    // The key does the same with the window closed.
+    w.studio.editing.midi_ops.open = false;
+    key(&mut w, Key::Num0, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(times(&w), quarters, "{}", w.studio.status);
+    assert!(!w.studio.editing.midi_ops.open);
+    assert_eq!(w.studio.history.done(), 1);
+    Ok(())
+}
+#[test]
+fn the_session_grid_has_to_be_in_beats() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 0..48_000, (2, 2));
+    let before = w.studio.doc.clone();
+    w.studio.editing.midi_ops.settings.note = None;
+    w.studio.grid = Grid::Samples(100);
+    key(&mut w, Key::Num0, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(w.studio.status.contains("not in bars and beats"));
+    assert_eq!(w.studio.doc, before);
+    w.studio.grid = Grid::Quarter;
+    key(&mut w, Key::Num0, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(times(&w)[1], (480, 600), "{}", w.studio.status);
+    Ok(())
+}
+#[test]
+fn a_marked_quantize_value_stops_the_key_too() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 0..48_000, (2, 2));
+    let before = w.studio.doc.clone();
+    w.studio.editing.midi_ops.settings.note = Some((4, Shape::Straight));
+    w.studio.open_midi_ops(Some(Page::Quantize));
+    w.frame(vec![]);
+    write(&mut w, 1, "many");
+    key(&mut w, Key::Enter, Modifiers::NONE);
+    assert!(wrong(&w));
+    w.studio.editing.midi_ops.open = false;
+    w.frame(vec![]);
+    w.studio.quantize_now();
+    w.frame(vec![]);
+    assert_eq!(w.studio.doc, before);
+    assert!(w.studio.editing.midi_ops.open);
+    assert!(w.studio.status.contains("marked"), "{}", w.studio.status);
+    Ok(())
+}
+#[test]
+fn quantize_takes_clips_and_notes_together() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let clip = &mut doc.tracks[0].clips[0];
+    (clip.start, clip.offset, clip.frames) = (20_000, 0, 2_000);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)?;
+    mark(&mut w, 0..48_000, (0, 2));
+    let set = |o: &mut Window| {
+        o.settings.note = Some((4, Shape::Straight));
+        o.settings.audio = true;
+    };
+    press(&mut w, Page::Quantize, set);
+    let start = |w: &Shown| w.studio.doc.as_ref().unwrap().tracks[0].clips[0].start;
+    assert_eq!(start(&w), 24_000, "{}", w.studio.status);
+    assert_eq!(times(&w)[1], (480, 600));
+    assert!(
+        w.studio.status.ends_with("and 4 notes"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(w.studio.history.done(), 1);
+    w.studio.action(Action::Undo(false));
+    // Only the clips are in this one.
+    mark(&mut w, 0..48_000, (0, 0));
+    press(&mut w, Page::Quantize, set);
+    assert_eq!((start(&w), times(&w)[1]), (24_000, (240, 360)));
+    Ok(())
 }
