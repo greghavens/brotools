@@ -256,6 +256,10 @@ impl Studio {
                     self.setup.open ^= true;
                 }
                 later(ui, &["MIDI"]);
+                if ui.button("Click/Countoff…").clicked() {
+                    ui.close();
+                    self.open_count();
+                }
                 if ui.button("Peripherals…").clicked() {
                     ui.close();
                     self.surfaces.open();

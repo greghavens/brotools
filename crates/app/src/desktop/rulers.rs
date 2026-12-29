@@ -265,6 +265,34 @@ impl<'a> Bars<'a> {
         let m = self.meter(self.bar(self.tick(frame)));
         (m.beats, m.unit)
     }
+    /// The last tick that falls on a frame or lies before it. The closest one
+    /// can still be ahead, and others can share its frame.
+    fn reached(&self, frame: u64) -> u64 {
+        let near = self.tick(frame);
+        let mut tick = near.saturating_sub(u64::from(self.frame(near) > frame));
+        let more = |tick: u64, step| tick.checked_add(step).filter(|&t| self.frame(t) <= frame);
+        let mut step = 1;
+        while let Some(next) = more(tick, step) {
+            (tick, step) = (next, step.saturating_mul(2));
+        }
+        while step > 1 {
+            step /= 2;
+            tick = more(tick, step).unwrap_or(tick);
+        }
+        tick
+    }
+    /// Beats of so many bars, and the frames they take, by the meter and the
+    /// tempo of this place.
+    pub fn lasting(&self, frame: u64, bars: u32) -> (u64, u64) {
+        let tick = self.reached(frame);
+        let Meter { beats, unit, .. } = *self.meter(self.bar(tick));
+        let micros = self.score.tempo_at_tick(tick);
+        let beats = u64::from(bars) * u64::from(beats);
+        let quarters = u128::from(beats) * 4;
+        let time = quarters * u128::from(micros) * u128::from(self.rate);
+        let whole = u128::from(unit.max(1)) * 1_000_000;
+        (beats, narrow((time + whole / 2) / whole))
+    }
     pub fn written(&self, frame: u64) -> String {
         let (bar, beat, tick) = self.place(frame);
         let bar = self.number(bar);

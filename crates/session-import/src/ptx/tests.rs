@@ -18,6 +18,21 @@ mod recordings;
 mod remove;
 mod save;
 
+thread_local! {
+    /// Rows can move in most tests, unlike in a build.
+    static ROWS_STAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(super) fn rows_stay() -> bool {
+    ROWS_STAY.get()
+}
+/// Runs this the way a build does.
+fn as_built<T>(run: impl FnOnce() -> T) -> T {
+    ROWS_STAY.set(true);
+    let out = run();
+    ROWS_STAY.set(false);
+    out
+}
+
 const ORIGIN: u64 = 1_000_000_000_000;
 const MUSICAL: u64 = 1 << 62;
 
@@ -381,6 +396,7 @@ fn listed_sessions_match_a_separate_reading() {
         markers_survive_saving(Path::new(song), Path::new(audio), &raw);
         names_survive_saving(Path::new(song), Path::new(audio), &raw);
         order::survives_saving(Path::new(song), Path::new(audio), &raw);
+        remove::rows_stay(Path::new(song), Path::new(audio), &raw);
         remove::survives_saving(Path::new(song), Path::new(audio), &raw);
         automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);

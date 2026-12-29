@@ -2234,3 +2234,296 @@ fn a_pass_for_punches_is_led_into_unless_it_records_at_once() -> Result<()> {
     }
     Ok(())
 }
+/// One bar takes two seconds at first.
+const BAR: u64 = 2 * RATE as u64;
+fn count(desk: &mut Desk) {
+    desk.studio.count = count::Count {
+        on: true,
+        bars: 1,
+        recording: false,
+    };
+}
+#[test]
+fn a_take_after_a_count_off_lies_where_it_was_played() -> Result<()> {
+    // Alone, with a pre-roll, and with one that is cut short by the start.
+    for (start, rolls) in [(9000, [0, 0]), (9000, [4000, 6000]), (3000, [4000, 6000])] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        count(&mut desk);
+        rolled(&mut desk, start..start + 8000, rolls)?;
+        desk.studio.rolls.on = rolls.map(|n| n > 0);
+        let first = start.saturating_sub(rolls[0]);
+        assert_eq!(desk.studio.transport_status, "Count Off");
+        assert_eq!(desk.studio.cursor, first);
+        let mut told = vec!["Count Off".to_owned()];
+        let mut waited = 0u64;
+        while desk
+            .studio
+            .tape
+            .live
+            .as_ref()
+            .is_some_and(|l| l.take.is_some())
+        {
+            desk.step(1);
+            let studio = &desk.studio;
+            let Some(live) = &studio.tape.live else { break };
+            if live.counting {
+                waited += 256;
+                assert!(live.at == first && !live.records_now());
+                assert!(live.lanes[0].loud.is_empty());
+            }
+            if told.last() != Some(&studio.transport_status) {
+                told.push(studio.transport_status.clone());
+            }
+        }
+        assert!(waited.abs_diff(BAR) < 5000, "{waited}");
+        told.retain(|t| t != "Finishing the take");
+        let around = |n: usize, name| (rolls[n] > 0).then_some(name);
+        let wanted = [
+            Some("Count Off"),
+            around(0, "Pre-roll"),
+            Some("Recording"),
+            around(1, "Post-roll"),
+        ];
+        assert!(told.iter().eq(wanted.iter().flatten()), "{told:?}");
+        desk.land();
+        let clip = desk.clips(1)[0].clone();
+        assert_eq!((clip.start, clip.frames), (start, 8000));
+        let taken = desk.audio(&clip);
+        let own = taken.iter().zip(&desk.music[start as usize..]);
+        // The input opens over a few milliseconds, but the file is dry.
+        assert!(own.filter(|(x, m)| (*x - m[0]).abs() > 1e-4).count() < 8);
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_in_the_count_off_leaves_nothing() -> Result<()> {
+    for quick in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        count(&mut desk);
+        if quick {
+            desk.studio.tape.mode = Mode::Quick;
+        }
+        let before = desk.studio.doc.clone();
+        desk.studio.cursor = 7000;
+        match quick {
+            true => desk.studio.run(Action::Play)?,
+            false => desk.record()?,
+        }
+        desk.step(30);
+        assert!(desk.studio.tape.live.as_ref().unwrap().counting);
+        desk.studio.run(Action::Play)?;
+        desk.land();
+        assert!(desk.studio.doc == before && desk.studio.cursor == 7000);
+        let folder = desk.dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    }
+    Ok(())
+}
+#[test]
+fn a_loop_is_counted_off_once() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.tape.mode = Mode::Loop;
+    let range = 0..u64::from(RATE);
+    desk.studio.span = Some(tools::Span::over(1..=1, &range));
+    desk.record()?;
+    // The count-off, a whole pass and most of another.
+    desk.step((BAR as usize + 90_000) / 256);
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    let clip = desk.clips(1)[0].clone();
+    assert_eq!(clip.start, 0);
+    assert!((38_000..46_000).contains(&clip.frames), "{}", clip.frames);
+    let taken = desk.audio(&clip);
+    let own = taken.iter().zip(&desk.music[..]);
+    assert!(own.filter(|(x, m)| (*x - m[0]).abs() > 1e-4).count() < 8);
+    Ok(())
+}
+#[test]
+fn a_punch_in_the_count_off_begins_with_the_pass() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.tape.mode = Mode::Quick;
+    desk.studio.cursor = 6000;
+    desk.studio.run(Action::Play)?;
+    desk.step(20);
+    desk.studio.run(Action::Record)?;
+    desk.step((BAR as usize + 12_000) / 256);
+    assert_eq!(desk.studio.transport_status, "Recording");
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    let clip = desk.clips(1)[0].clone();
+    assert_eq!(clip.start, 6000);
+    assert!(clip.frames > 8000, "{}", clip.frames);
+    let taken = desk.audio(&clip);
+    let own = taken.iter().zip(&desk.music[6000..]);
+    assert!(own.filter(|(x, m)| (*x - m[0]).abs() > 1e-4).count() < 8);
+    Ok(())
+}
+#[test]
+fn playback_is_counted_off_each_time_unless_only_recordings_are() -> Result<()> {
+    let mut desk = Desk::new()?;
+    count(&mut desk);
+    desk.studio.cursor = 2000;
+    desk.studio.run(Action::Play)?;
+    let left = |desk: &Desk| {
+        let p = desk.studio.playback.as_ref().unwrap();
+        p.ctrl.waits.load(Relaxed)
+    };
+    assert_eq!(
+        (left(&desk), &*desk.studio.transport_status),
+        (BAR, "Count Off")
+    );
+    desk.step(BAR as usize / 256 - 1);
+    assert_eq!((left(&desk), desk.studio.cursor), (256, 2000));
+    desk.step(9);
+    assert_eq!(
+        (left(&desk), &*desk.studio.transport_status),
+        (0, "Playing")
+    );
+    let at = desk.studio.cursor;
+    assert_eq!(at, 2000 + 8 * 256);
+    // Paused and played again, it is counted off again.
+    desk.studio.run(Action::Play)?;
+    desk.step(8);
+    desk.studio.run(Action::Play)?;
+    assert_eq!(left(&desk), BAR);
+    desk.studio.run(Action::Stop)?;
+    desk.step(8);
+    desk.studio.count.recording = true;
+    desk.studio.run(Action::Play)?;
+    assert_eq!(
+        (left(&desk), &*desk.studio.transport_status),
+        (0, "Playing")
+    );
+    desk.studio.run(Action::Stop)?;
+    desk.step(8);
+    desk.arm(&[1]);
+    desk.record()?;
+    assert_eq!(left(&desk), BAR);
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_recording_tells_that_it_began_with_the_count_off() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.span = Some(tools::Span::over(1..=1, &(150_000..152_000)));
+    desk.record()?;
+    desk.land();
+    let clip = desk.clips(1)[0].clone();
+    assert_eq!((clip.start, clip.offset > BAR), (150_000, true));
+    let file = desk.dir.path().join(&clip.media);
+    assert_eq!(time(&file), Some(150_000 - clip.offset));
+    Ok(())
+}
+#[test]
+fn a_long_count_off_leaves_room_for_fewer_passes() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.count.bars = 99;
+    desk.studio.tape.mode = Mode::Loop;
+    // Long enough for the file to be the limit, not the number of passes.
+    let length = 1_100_000;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(0..length)));
+    desk.record()?;
+    let live = desk.studio.tape.live.as_ref().unwrap();
+    let (_, pass) = live.take.as_ref().unwrap().pass_position();
+    let count = u64::from(pass.unwrap().1);
+    let fits = |count: u64| {
+        let own = count * length;
+        own + overdub::spare(RATE, 0, true, own, [99 * BAR, 0]) <= record::riff_limit(1)
+    };
+    assert!(fits(count) && !fits(count + 1), "{count}");
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
+/// Beats last this many microseconds, first and from the second bar on.
+fn paced(desk: &mut Desk, ppq: u16, [first, then]: [u32; 2]) -> Result<()> {
+    let tempo = |tick, micros: u32| brotools_engine::midi::Event {
+        tick,
+        status: 255,
+        meta: Some(0x51),
+        data: micros.to_be_bytes()[1..].to_vec(),
+    };
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    doc.song = Some(Box::new(brotools_engine::Song {
+        ppq,
+        start: 0,
+        events: vec![tempo(0, first), tempo(4 * u64::from(ppq), then)],
+        spread: vec![],
+    }));
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())
+}
+#[test]
+fn a_count_off_goes_by_the_tempo_that_holds_where_it_begins() -> Result<()> {
+    let mut desk = Desk::new()?;
+    // The second bar begins inside the music, at half the speed.
+    paced(&mut desk, 480, [50_000, 100_000])?;
+    let bar = 9600;
+    let bars = rulers::Bars::new(desk.studio.doc.as_ref().unwrap(), &desk.studio.score);
+    for (at, frames) in [(0, bar), (bar - 1, bar), (bar, 2 * bar), (bar + 1, 2 * bar)] {
+        assert_eq!(bars.lasting(at, 1), (4, frames), "{at}");
+    }
+    // Many ticks share the frame that the change falls on.
+    for ppq in [24_000, 32_767] {
+        let mut fine = Desk::new()?;
+        paced(&mut fine, ppq, [50_002, 100_000])?;
+        let bars = rulers::Bars::new(fine.studio.doc.as_ref().unwrap(), &fine.studio.score);
+        for (at, frames) in [(bar - 1, bar), (bar, 2 * bar)] {
+            assert_eq!(bars.lasting(at, 1), (4, frames), "{ppq} {at}");
+        }
+    }
+    // What is left is told in the beats it began with.
+    count(&mut desk);
+    desk.studio.run(Action::Play)?;
+    desk.step(20);
+    let told = desk.studio.count_shown().text;
+    desk.studio.run(Action::Seek(2 * bar))?;
+    assert_eq!((&*told, &*desk.studio.count_shown().text), ("-2", "-2"));
+    desk.studio.run(Action::Stop)?;
+    desk.step(8);
+    Ok(())
+}
+#[test]
+fn a_paused_session_goes_on_from_there_behind_a_count_off() -> Result<()> {
+    for looped in [false, true] {
+        let mut desk = Desk::new()?;
+        count(&mut desk);
+        if looped {
+            desk.studio.cycle.recall(Some(20_000..30_000));
+        }
+        (desk.studio.rolls.amounts, desk.studio.rolls.on) = ([4000, 0], [true, false]);
+        desk.studio.cursor = 20_000;
+        desk.studio.run(Action::Play)?;
+        let at = |desk: &Desk| desk.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert_eq!(at(&desk), 16_000);
+        // In the count, then in the pre-roll, then behind it.
+        for blocks in [8, BAR as usize / 256 + 4, BAR as usize / 256 + 20] {
+            desk.step(blocks);
+            let there = at(&desk);
+            desk.studio.run(Action::Play)?;
+            desk.step(8);
+            desk.studio.run(Action::Play)?;
+            desk.step(1);
+            assert!(
+                at(&desk).abs_diff(there) <= 256,
+                "{looped} {there} {}",
+                at(&desk)
+            );
+        }
+        assert!(at(&desk) > 20_000);
+        desk.studio.run(Action::Stop)?;
+        desk.step(8);
+    }
+    Ok(())
+}

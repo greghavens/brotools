@@ -183,10 +183,12 @@ pub struct Cue {
     pub tracks: Arc<[AtomicBool]>,
     /// In frames that the player has given out.
     pub open: std::ops::Range<u64>,
-    /// How many of those there were.
+    /// How many of those there were, with the count-off.
     pub gone: u64,
     /// Frames from silence to full level.
     pub fade: u64,
+    /// Frames of a count-off ahead of the player, in which inputs are heard.
+    pub wait: u64,
 }
 impl Cue {
     fn holds(&self, track: usize) -> bool {
@@ -194,7 +196,9 @@ impl Cue {
     }
     /// How far the inputs are open in a frame of the next chunk.
     fn level(&self, n: usize) -> f32 {
-        let at = self.gone + n as u64;
+        let Some(at) = (self.gone + n as u64).checked_sub(self.wait) else {
+            return 1.;
+        };
         let ramp = |since: u64, fade: u64| (since + 1).min(fade) as f32 / fade as f32;
         let (from, end) = (self.open.start, self.open.end);
         let opened = |at: u64| match from {
@@ -403,7 +407,12 @@ impl Stage {
         }
         let mut peak = [0f32; 2];
         let [mix, other, live, buses, one, two] = &mut *self.scratch;
-        for chunk in out.chunks_mut(CHUNK * self.channels) {
+        let mut rest = out;
+        while !rest.is_empty() {
+            let run = self.now.as_ref().map_or(CHUNK, |p| p.run().min(CHUNK));
+            let size = rest.len().min(run * self.channels);
+            let (chunk, others) = rest.split_at_mut(size);
+            rest = others;
             let count = chunk.len() / self.channels;
             let frames = &mut mix[..count];
             let taken = &mut self.taken[..count];
@@ -542,21 +551,23 @@ impl Out {
     /// Starts with the next block, while whatever played until then fades. A
     /// clock ties it to a take.
     pub fn play(&mut self, player: Player, clock: Option<Arc<Clock>>) -> Result<Playback> {
-        self.play_cued(player, clock, None)
+        self.play_cued(player, clock, None, 0)
     }
-    /// The same, with inputs that are only heard for a part of it.
+    /// The same, after a count-off of `wait` frames, and with inputs that are
+    /// only heard for a part of it.
     pub fn play_cued(
         &mut self,
         player: Player,
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
+        wait: u64,
     ) -> Result<Playback> {
-        self.take_on(player, clock, cue, None)
+        self.take_on(player, clock, cue, None, wait)
     }
     /// The same, from exactly where the last one is by then. That one plays
     /// until the new one starts, even if it is dropped before.
     pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
-        let next = self.take_on(player, None, None, Some(last.ctrl.clone()))?;
+        let next = self.take_on(player, None, None, Some(last.ctrl.clone()), 0)?;
         last.followed = true;
         Ok(next)
     }
@@ -566,12 +577,16 @@ impl Out {
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
         follows: Option<Arc<Control>>,
+        wait: u64,
     ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
         }
         let halt = follows.as_ref().map(|last| last.halt.clone());
+        // It goes on with what the last one has left of its count-off.
+        let left = follows.as_ref().map(|last| last.waits.load(Relaxed));
         let ctrl = Control {
+            waits: AtomicU64::new(left.unwrap_or(wait)),
             halt: halt.unwrap_or_default(),
             ..Default::default()
         };
@@ -587,6 +602,7 @@ impl Out {
         program.follows = follows;
         program.player.lead();
         program.cue = cue;
+        program.wait = wait;
         self.programs.send(Box::new(program))?;
         Ok(playback)
     }
