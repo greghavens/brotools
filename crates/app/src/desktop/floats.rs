@@ -12,6 +12,8 @@ pub(super) struct Parts {
     midi: bool,
     meters: bool,
     expanded: bool,
+    /// One of the window's menus is open.
+    menu: bool,
 }
 impl Default for Parts {
     fn default() -> Self {
@@ -20,11 +22,14 @@ impl Default for Parts {
             midi: false,
             meters: false,
             expanded: true,
+            menu: false,
         }
     }
 }
 /// Room for the button of the window's own menu.
 const MENU: f32 = 20.;
+/// Room for the longest menu under its button.
+const MENU_HIGH: f32 = 190.;
 impl Parts {
     fn widths(&self) -> [(bool, f32); 4] {
         [
@@ -38,6 +43,11 @@ impl Parts {
         let shown = self.widths().into_iter().filter(|w| w.0);
         let wide = shown.map(|w| w.1).sum::<f32>() + MENU;
         vec2(wide, if self.expanded { 102. } else { 46. })
+    }
+    /// A menu cannot leave its window, so the window makes room for it.
+    fn window(&self) -> egui::Vec2 {
+        let least = if self.menu { MENU_HIGH } else { 0. };
+        vec2(self.size().x, self.size().y.max(least))
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.counters, "Counters");
@@ -87,9 +97,9 @@ impl Studio {
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
-            let size = self.floats.parts.size();
+            let size = self.floats.parts.window();
             (self.floats.transport, keys[0]) = float(ctx, "Transport", size, size, |ui| {
-                self.transport_face(ui, size, open)
+                self.transport_face(ui, open)
             });
         }
         // The Transport may just have started a take, or opened a dialog.
@@ -140,10 +150,12 @@ impl Studio {
         }
         false
     }
-    fn transport_face(&mut self, ui: &mut egui::Ui, size: egui::Vec2, open: bool) {
+    fn transport_face(&mut self, ui: &mut egui::Ui, open: bool) {
+        let size = self.floats.parts.window();
         let (all, back) = ui.allocate_exact_size(size, egui::Sense::click());
         ui.painter().rect_filled(all, 0., BAR);
-        egui::Popup::context_menu(&back).show(|ui| self.floats.parts.choices(ui));
+        egui::Popup::context_menu(&back)
+            .show(|ui| window::scrolled(ui, |ui| self.floats.parts.choices(ui)));
         let full = self.floats.parts.expanded;
         let form = if full { Form::Full } else { Form::Short };
         let mut o = all.min;
@@ -158,7 +170,11 @@ impl Studio {
                 _ => self.output_meter(ui, o, full),
             }
             o.x += wide;
-            divider(ui, o.x - 2., all.top()..=all.bottom());
+            divider(
+                ui,
+                o.x - 2.,
+                all.top()..=all.top() + self.floats.parts.size().y,
+            );
         }
         let place = at(o, 4., 2., 16., 16.);
         let press = ui.interact(place, ui.id().with("options"), egui::Sense::click());
@@ -167,6 +183,12 @@ impl Studio {
         });
         icons::mark(ui, place, "menu-round", LABEL);
         window::choices(&press, |ui| self.floats.parts.choices(ui));
+        let menu = egui::Popup::is_any_open(ui.ctx());
+        if menu != self.floats.parts.menu {
+            self.floats.parts.menu = menu;
+            // The main window sets the size of this one.
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
     /// The main counter over the second one.
     fn both_counters(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
@@ -233,7 +255,7 @@ impl Studio {
             None => self.meters.output,
         };
         if mix::show_meter(ui, bars, level, clipped) {
-            self.meters.output.1 = false;
+            self.meters.output.1 = [false; 2];
         }
     }
     fn big_counter(&mut self, ui: &mut egui::Ui) {
@@ -538,8 +560,7 @@ mod tests {
         ctx.run(input, |ctx| {
             let frame = egui::Frame::NONE;
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                let size = studio.floats.parts.size();
-                studio.transport_face(ui, size, true);
+                studio.transport_face(ui, true);
             });
         })
     }
@@ -564,6 +585,7 @@ mod tests {
                 midi: on(1),
                 meters: on(2),
                 expanded: on(3),
+                menu: false,
             };
             let ctx = egui::Context::default();
             let _ = face(&ctx, &mut studio, 0., vec![]);
@@ -584,6 +606,75 @@ mod tests {
             assert_eq!(shown("4/4"), on(1) && on(3));
             assert_eq!(shown("120.0000"), on(1) && on(3));
         }
+        Ok(())
+    }
+    #[test]
+    fn the_transport_shows_what_is_selected_and_not_the_loop() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        studio.units = rulers::Units::Samples;
+        let mut span = tools::Span::new(0, 100);
+        span.extend(0, 700);
+        studio.span = Some(span);
+        let ctx = egui::Context::default();
+        for looped in [None, Some(5..9)] {
+            studio.cycle.recall(looped);
+            let out = face(&ctx, &mut studio, 0., vec![]);
+            let words = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            });
+            let words: Vec<_> = words.collect();
+            for value in ["100", "700", "600"] {
+                assert!(words.contains(&value), "{value} in {words:?}");
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn the_small_transport_makes_room_for_its_menu() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        studio.floats.parts.expanded = false;
+        let ctx = egui::Context::default();
+        let least = studio.floats.parts.window();
+        assert_eq!(least.y, 46.);
+        let pos = egui::pos2(least.x - 10., 12.);
+        let run = |studio: &mut Studio, events| {
+            let input = egui::RawInput {
+                // As the window manager follows the size asked for.
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    studio.floats.parts.window(),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let frame = egui::Frame::NONE;
+                egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                    studio.transport_face(ui, true);
+                });
+            })
+        };
+        let events = [vec![], vec![], press(pos, true), press(pos, false)];
+        for events in events {
+            let _ = run(&mut studio, events);
+        }
+        (0..4).for_each(|_| _ = run(&mut studio, vec![]));
+        let out = run(&mut studio, vec![]);
+        let last = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Expanded" => {
+                Some((Rect::from_min_size(t.pos, t.galley.size()), s.clip_rect))
+            }
+            _ => None,
+        });
+        let (place, seen) = last.expect("the last choice");
+        let all = Rect::from_min_size(egui::Pos2::ZERO, studio.floats.parts.window());
+        assert!(seen.contains_rect(place) && all.contains_rect(place));
+        let _ = run(&mut studio, press(place.center(), true));
+        let _ = run(&mut studio, press(place.center(), false));
+        assert!(studio.floats.parts.expanded);
+        (0..3).for_each(|_| _ = run(&mut studio, vec![]));
+        assert_eq!(studio.floats.parts.window().y, 102.);
         Ok(())
     }
     #[test]
@@ -617,6 +708,13 @@ mod tests {
                 run(&mut studio, vec![]);
                 assert_eq!(studio.cursor, want);
             }
+            // A quick hand goes down and up within one frame.
+            let at = studio.cursor;
+            run(&mut studio, vec![egui::Event::PointerMoved(on)]);
+            let both = [press(on, true), press(on, false)].concat();
+            run(&mut studio, both);
+            run(&mut studio, vec![]);
+            assert_eq!(studio.cursor, at + step);
             let before = studio.cursor + step;
             run(&mut studio, press(on, true));
             assert_eq!(studio.cursor, before);
@@ -633,18 +731,18 @@ mod tests {
         let (mut studio, _dir) = studio()?;
         studio.floats.parts.meters = true;
         studio.meters.hear(Some([1., 0.5]));
-        assert_eq!(studio.meters.output, ([1., 0.5], true));
+        assert_eq!(studio.meters.output, ([1., 0.5], [true, false]));
         studio.meters.hear(Some([0.; 2]));
-        assert_eq!(studio.meters.output, ([0.9, 0.45], true));
+        assert_eq!(studio.meters.output, ([0.9, 0.45], [true, false]));
         studio.meters.hear(None);
-        assert_eq!(studio.meters.output, ([0.; 2], true));
+        assert_eq!(studio.meters.output, ([0.; 2], [true, false]));
         let ctx = egui::Context::default();
         let pos = egui::pos2(325. + 20., 40.);
         let events = [vec![], vec![], press(pos, true), press(pos, false)];
         for (n, events) in events.into_iter().enumerate() {
             let _ = face(&ctx, &mut studio, n as f64 * 0.05, events);
         }
-        assert!(!studio.meters.output.1);
+        assert_eq!(studio.meters.output.1, [false; 2]);
         Ok(())
     }
 }
