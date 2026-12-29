@@ -96,6 +96,8 @@ pub(super) struct Wave<'a> {
     pub clip: &'a Clip,
     pub sides: &'a [Sound],
     pub ink: C,
+    /// How much it is drawn out.
+    pub tall: f32,
 }
 impl Wave<'_> {
     /// Draw the part of the clip in `rect`.
@@ -136,7 +138,8 @@ impl Wave<'_> {
                 let source = clip.offset + from as u64;
                 let gain = clip.gain.abs()
                     * clip_view::line(&clip.props.line, source)
-                    * clip.fades.map_or(1., |f| f.level(source));
+                    * clip.fades.map_or(1., |f| f.level(source))
+                    * self.tall;
                 let (lo, hi) = ((lo * gain).max(-1.), (hi * gain).min(1.));
                 let (lo, hi) = match how.rectified {
                     true => (0., hi.max(-lo)),
@@ -208,6 +211,7 @@ mod tests {
                 clip,
                 sides: &studio.peaks[0][0],
                 ink: C::RED,
+                tall: studio.zooming.tall,
             };
             wave.paint(&ctx.debug_painter(), whole, how, &sight);
         });
@@ -227,7 +231,7 @@ mod tests {
     fn every_view_draws_the_clip_its_own_way() -> Result<()> {
         // Every sample of the clip has the same positive value.
         let level = 8_000. / 32_768.;
-        let window = Window::new()?;
+        let mut window = Window::new()?;
         let near = |bars: &[[f32; 2]], top: f32, bottom: f32| {
             assert!(bars.len() >= 100);
             for [a, b] in bars {
@@ -240,6 +244,12 @@ mod tests {
             let (bars, lines) = drawn(&window, how, scale);
             near(&bars, 50. - 48. * level, 50.);
             assert_eq!(lines, 0);
+            // Drawn out, but never past its lane.
+            window.studio.zooming.tall = 2.;
+            near(&drawn(&window, how, scale).0, 50. - 96. * level, 50.);
+            window.studio.zooming.tall = 64.;
+            near(&drawn(&window, how, scale).0, 2., 50.);
+            window.studio.zooming.tall = 1.;
             how.power = true;
             near(
                 &drawn(&window, how, scale).0,
