@@ -14,6 +14,7 @@ fn event(tick: u64, status: u8, data: &[u8]) -> Event {
         status,
         meta: None,
         data: data.to_vec(),
+        was: None,
     }
 }
 fn mark(tick: u64, meta: u8, data: &[u8]) -> Event {
