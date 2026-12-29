@@ -184,19 +184,27 @@ fn the_deleted_inserts_of_a_master_are_missed() {
 /// The mixer of a session with these tracks in this order. The identifier of
 /// each stands behind its name.
 pub(in super::super) fn with(order: &[(&str, u8)]) -> Vec<Vec<u8>> {
-    made(order, PLAIN_FEED)
+    made(order, PLAIN_FEED, &[])
 }
 /// The same with Mono on the bus that every auxiliary listens to.
 pub(in super::super) fn with_bus(order: &[(&str, u8)]) -> Vec<Vec<u8>> {
     let to = ("Hall", 103);
-    made(order, Feed { to, ..PLAIN_FEED })
+    made(order, Feed { to, ..PLAIN_FEED }, &[])
 }
-fn made(order: &[(&str, u8)], mono: Feed) -> Vec<Vec<u8>> {
+/// The same with rows of other playlists for some tracks.
+pub(in super::super) fn with_more(order: &[(&str, u8)], more: &[(&str, u32)]) -> Vec<Vec<u8>> {
+    made(order, PLAIN_FEED, more)
+}
+fn made(order: &[(&str, u8)], mono: Feed, more: &[(&str, u32)]) -> Vec<Vec<u8>> {
     let [mono, wide, keys] = sources(vec![mono], vec![PLAIN_FEED]);
     let strips = order.iter().map(|(name, _)| match *name {
         "Mono" => mono.clone(),
         "Wide" => wide.clone(),
         "Keys" => keys.clone(),
+        "Solo" => Strip {
+            name: "Solo",
+            ..mono.clone()
+        },
         "Bass" => Strip {
             name: "Bass",
             ..keys.clone()
@@ -211,6 +219,11 @@ fn made(order: &[(&str, u8)], mono: Feed) -> Vec<Vec<u8>> {
             master
         }
         name => aux(name, ("Hall", 103), vec![PLAIN_FEED]),
+    });
+    let strips = strips.map(|s| {
+        let own = more.iter().filter(|m| m.0 == s.name);
+        let others = own.map(|m| m.1).collect();
+        Strip { others, ..s }
     });
     let mut all = listed(&strips.collect::<Vec<_>>());
     // They were numbered by their place.

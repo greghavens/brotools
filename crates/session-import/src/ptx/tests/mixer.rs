@@ -167,6 +167,8 @@ struct Strip<'a> {
     input: Option<(&'a str, u8)>,
     inserts: Vec<Vec<u8>>,
     feeds: Vec<Feed<'a>>,
+    /// Rows of its other playlists.
+    others: Vec<u32>,
 }
 fn strip<'a>(kind: u16, name: &'a str, feeds: Vec<Feed<'a>>) -> Strip<'a> {
     Strip {
@@ -177,10 +179,38 @@ fn strip<'a>(kind: u16, name: &'a str, feeds: Vec<Feed<'a>>) -> Strip<'a> {
         input: None,
         inserts: vec![],
         feeds,
+        others: vec![],
     }
 }
+/// Another track, or that a strip has none.
+fn listed_ids(ids: &[u8]) -> Vec<u8> {
+    let own = |n: &u8| [&[0; 4][..], &TAG, &id(*n), &[0; 4]].concat();
+    let ids_of = ids.iter().map(own).collect::<Vec<_>>().concat();
+    [&(ids.len() as u16).to_le_bytes()[..], &ids_of].concat()
+}
 impl Strip<'_> {
-    fn bytes(&self, n: u8) -> Vec<u8> {
+    /// The place of its track, from 1.
+    fn place(&self, n: u8) -> Vec<u8> {
+        let holder = match self.kind {
+            0x261c => 0x200b,
+            0x2621 => 0x2010,
+            0x261d => 0x200c,
+            _ => 0x200d,
+        };
+        let mark = |size: usize| block(0x2434, 1, &vec![7; size]);
+        let place = u32::from(n).to_le_bytes();
+        let last = [block(0x2038, 1, &[6; 5]), block(0x2580, 1, &[0; 4])].concat();
+        let own = [&[5; 6][..], &mark(4), &place, &last, &[0; 8]].concat();
+        block(holder, 1, &block(0x200a, 1, &block(0x2015, 1, &own)))
+    }
+    /// Its row in the list of its kind, and those of all its playlists.
+    fn rows(&self, row: u32) -> Vec<u8> {
+        let all = self.others.iter().chain([&row]);
+        let all = all.flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>();
+        let count = self.others.len() as u16 + 1;
+        [&row.to_le_bytes()[..], &count.to_le_bytes(), &all].concat()
+    }
+    fn bytes(&self, n: u8, row: u32) -> Vec<u8> {
         let mut title = text(self.name);
         title.extend([0; 7]);
         title.extend(TAG);
@@ -207,9 +237,34 @@ impl Strip<'_> {
             body.extend(TAG);
             body.extend(id(n));
         }
+        let own = row.to_le_bytes();
         match self.kind {
-            0x2621 => block(0x2621, 1, &body),
-            kind => block(kind, 1, &block(0x261b, 1, &body)),
+            0x2621 => {
+                body.extend([0, 0, 1, 0, 9, 9, 9, 9]);
+                body.extend([0; 8]);
+                body.extend(self.rows(row));
+                body.push(1);
+                body.extend(self.place(n));
+                body.extend(block(0x2611, 1, &[3; 20]));
+                body.extend([&[4; 199][..], &own, &[1, 0]].concat());
+                block(0x2621, 1, &body)
+            }
+            0x261c => {
+                let value = (-20 - i32::from(n)).to_le_bytes();
+                // Some have identifiers in two lists here.
+                let some: &[u8] = if n.is_multiple_of(2) { &[n, 90] } else { &[] };
+                let mut all = block(0x261b, 1, &body);
+                all.extend(self.rows(row));
+                all.extend([0xff; 2]);
+                all.extend(self.place(n));
+                all.extend([&value[..], &[2, 0], &listed_ids(some)].concat());
+                all.extend([&listed_ids(&[]), &[0; 3][..], &value, &own, &[1]].concat());
+                block(0x261c, 1, &all)
+            }
+            kind => {
+                let own = [block(0x261b, 1, &body), self.place(n)].concat();
+                block(kind, 1, &own)
+            }
         }
     }
 }
@@ -234,7 +289,9 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
         row.extend(TAG);
         row.extend(id(n));
         listed.extend(block(0x251a, 1, &row));
-        rows.push(s.bytes(n));
+        let same = strips[..usize::from(n) - 1].iter();
+        let row = same.filter(|t| t.kind == s.kind).count();
+        rows.push(s.bytes(n, row as u32));
     }
     // All tracks are in there twice.
     names.extend([&listed[..], &listed].concat());
