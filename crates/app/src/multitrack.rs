@@ -249,11 +249,7 @@ impl Shared {
         let spare = if settled { 0 } else { self.rate / 10 };
         let warp = by.map(|f| f.warp);
         let first = clock.reach(span, lead, warp).saturating_add(spare.into());
-        // Whether so many frames hold the take itself, if it is placed by this.
-        let holds = |frames: u64| {
-            let warp = warp.filter(|w| self.corrects(w, frames));
-            clock.least(self.needed(), lead, warp) <= frames
-        };
+        let holds = |frames: u64| self.holds(lead, warp, frames);
         let mut ended = self.ended();
         let mut old = self.limit.load(Acquire);
         // Only the callback interferes, and only within one block.
@@ -289,6 +285,13 @@ impl Shared {
                 Err(now) => old = now,
             }
         }
+    }
+    /// So many captured frames hold all of the take itself, if these place it.
+    fn holds(&self, lead: i64, warp: Option<retime::Warp>, frames: u64) -> bool {
+        let needed = i128::from(self.needed());
+        let reaches = |frames: u64, lead: i64| i128::from(frames) - i128::from(lead) >= needed;
+        let fixed = warp.filter(|w| self.corrects(w, frames));
+        reaches(frames, lead) && fixed.is_none_or(|w| reaches(w.length(frames), w.lead))
     }
     /// A take of so many captured frames is brought onto the playback clock.
     fn corrects(&self, warp: &retime::Warp, frames: u64) -> bool {
