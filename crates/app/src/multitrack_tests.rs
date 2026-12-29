@@ -65,6 +65,10 @@ fn takes(done: Finished) -> Vec<TrackTake> {
     assert_eq!(done.errors, []);
     done.takes
 }
+/// The capture time in a file, if it has one.
+pub(crate) fn time(path: &Path) -> Option<u64> {
+    brotools_engine::WavBatch::inspect(&[path.to_owned()]).files[0].spot_frame
+}
 fn push(capture: &mut Capture, data: &[f32]) {
     capture.push(data, Instant::now(), Duration::ZERO);
 }
@@ -218,6 +222,7 @@ fn thirty_two_inputs_stay_aligned_at_every_rate() -> Result<()> {
         for (i, take) in takes.iter().enumerate() {
             assert_eq!((take.track, take.start, take.lead), (100 + i, 7000, 0));
             assert!(!take.partial);
+            assert_eq!(time(&take.path), Some(7000));
             check(&take.path, inputs[i], 0..total);
         }
         assert_eq!(takes.len(), 34);
@@ -270,6 +275,9 @@ fn an_overdub_of_the_session_itself_lands_on_the_same_samples() -> Result<()> {
         assert_eq!(take.pass_position().0, 5000 + (rig.now - early) as u64);
         let takes = takes(take.finish());
         assert!(takes.iter().all(|t| t.lead == early as i64), "{takes:?}");
+        // From before the start, by all that was captured ahead of it.
+        let first = 5000u64.checked_sub(early as u64);
+        assert!(takes.iter().all(|t| time(&t.path) == first), "{early}");
         let looped = replay(&takes[1], dir.path(), 5000, 35000)?;
         assert!(looped == audio[5000..], "{rate} Hz is not sample exact");
         // The other input was captured at the same instants.
@@ -299,6 +307,8 @@ fn looped_overdub_stops_itself_and_every_pass_lines_up() -> Result<()> {
     }
     assert_eq!(take.pass_position(), (14000, Some((3, 3))));
     let take = takes(take.finish()).remove(0);
+    // One file holds every pass, so its time is that of the first.
+    assert_eq!(time(&take.path), Some(2000 - take.lead as u64));
     let placed = take.placements(take.lead as u64 + 36000);
     assert_eq!(placed.len(), 3);
     for (i, p) in placed.iter().enumerate() {
@@ -335,9 +345,15 @@ fn a_seek_ends_the_take_where_the_timeline_broke() -> Result<()> {
         rig.step(&mut capture, Some(&mut renderer));
         thread::sleep(Duration::from_micros(200));
     }
+    let captured = take.frames();
     let take = takes(take.finish()).remove(0);
     let placed = take.placements(u64::MAX);
     assert_eq!((placed[0].start, placed[0].frames), (0, 81 * 128));
+    // Its first sample lies before the timeline, which no time can tell. All
+    // of the audio stays.
+    assert!(take.lead > 0 && take.notices.is_empty());
+    assert_eq!(time(&take.path), None);
+    assert_eq!(samples(&take.path).len() as u64, captured);
     Ok(())
 }
 
@@ -1079,6 +1095,43 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
         assert_eq!(take.lead, if resumes { 2400 } else { 0 });
         let held = samples(&take.path).len() as u64;
         assert_eq!(take.placements(held)[0].frames, 2400);
+    }
+    Ok(())
+}
+
+#[test]
+fn each_file_of_a_drifting_take_has_its_own_time() -> Result<()> {
+    for gap in [None, Some(5), Some(900)] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let clock = Arc::new(Clock::new(48000, 0, true));
+        let link = Some(clock.clone());
+        let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 90_000, None, link)?;
+        let epoch = Instant::now() + Duration::from_secs(1);
+        // The input runs 1000 ppm fast, from a second before playback.
+        for n in 0..1100u64 {
+            if gap == Some(n) {
+                take.shared.fault(ErrorKind::Xrun);
+            }
+            let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48048.);
+            capture.push(&[0.25; 480], at, Duration::ZERO);
+            if n >= 100 {
+                clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+        let lead = take.shared.lead();
+        let take = takes(take.finish()).remove(0);
+        // What was lost ahead of the take makes its first sample older than
+        // the rest tells. A later loss does not.
+        let known = gap != Some(5);
+        let own = |lead: i64| known.then(|| 90_000 - lead as u64);
+        assert_eq!(time(&take.path), own(take.lead), "{gap:?}");
+        assert_eq!(take.original.is_none(), gap == Some(900));
+        if let Some(raw) = &take.original {
+            assert_ne!(lead, take.lead);
+            assert_eq!(time(raw), own(lead));
+        }
     }
     Ok(())
 }
