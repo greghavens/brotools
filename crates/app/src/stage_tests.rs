@@ -507,3 +507,51 @@ fn new_strips_wait_for_the_first_ones_to_come_in() -> Result<()> {
     assert!((frames.last().unwrap()[0] - 0.5).abs() < 1e-4);
     Ok(())
 }
+#[test]
+fn a_live_bus_keeps_its_level_while_delays_fill() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    // Look-ahead beside the bus, ahead of it, and on a second bus after it.
+    for place in 0..3 {
+        let (mut desk, mut doc) = bused()?;
+        desk.constant = Some(0.5);
+        let ahead = || {
+            let mut gate = Insert::new("gate");
+            // It only waits, and lets everything through.
+            gate.params
+                .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+            vec![gate]
+        };
+        let mut quiet = listen(Inputs::Mono(0), 1.).1;
+        (quiet.name, quiet.inserts) = ("Quiet".into(), ahead());
+        if place > 0 {
+            quiet.routing.output = Some("Group".into());
+        }
+        doc.tracks.push(quiet);
+        if place == 2 {
+            let mut last = Track::auxiliary("Last".into());
+            last.inserts = ahead();
+            doc.tracks[1].routing.output = Some("Last".into());
+            doc.tracks.push(last);
+            desk.steps(20);
+            desk.tune(&doc)?;
+        }
+        doc.tracks[0].mute = true;
+        let project = desk.dir.path().join("Ahead.brotools");
+        let mut pool = MediaPool::default();
+        desk.steps(20);
+        let player = doc.metered(&project, &mut pool)?;
+        assert!(player.latency() > 64, "{place}");
+        let playback = desk.out.play(player, None)?;
+        for (seek, blocks) in [(0, 40), (101, 1), (301, 2), (501, 4), (PAUSE, 3), (PLAY, 9)] {
+            if seek > 0 {
+                playback.ctrl.command.store(seek, SeqCst);
+            }
+            for x in desk.steps(blocks) {
+                assert!((x - 0.5).abs() < 1e-4, "{place} {seek}: {x}");
+            }
+        }
+        drop(playback);
+        assert!(desk.steps(20).iter().all(|x| (x - 0.5).abs() < 1e-4));
+    }
+    Ok(())
+}
