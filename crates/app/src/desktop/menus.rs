@@ -152,7 +152,13 @@ impl Studio {
                 later(ui, &["Destructive Record", "Loop Record", "QuickPunch"]);
                 later(ui, &["Pre/Post-Roll", "Dynamic Transport", "Click"]);
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
-                later(ui, &["Edit Window Scrolling", "Delay Compensation"]);
+                ui.menu_button("Edit Window Scrolling", |ui| {
+                    for (mode, name) in scrolling::Mode::ALL {
+                        ui.radio_value(&mut self.scrolling.mode, mode, name);
+                    }
+                    later(ui, &["Center Playhead"]);
+                });
+                later(ui, &["Delay Compensation"]);
             });
             ui.menu_button("Setup", |ui| {
                 later(ui, &["Hardware…"]);

@@ -28,6 +28,7 @@ mod protools;
 mod recovery;
 mod routes;
 mod rulers;
+mod scrolling;
 mod skin;
 mod solo;
 mod sounds;
@@ -221,11 +222,13 @@ struct Studio {
     solo: solo::Solo,
     floats: floats::Floats,
     palette: palette::Palette,
+    scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
     zoom: f32,
-    scroll: f32,
+    /// Position of the scroll bar, 0 to 1.
+    scroll: f64,
     peak: f32,
     status: String,
     confirm_close: bool,
@@ -923,6 +926,7 @@ impl Studio {
                     if self.prepared == self.setup() {
                         play.ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
+                        self.scrolling.watch(true);
                         self.transport_status = "Playing".into();
                         return Ok(());
                     }
@@ -956,6 +960,8 @@ impl Studio {
                     self.io.output_pick,
                 )?);
                 self.paused = false;
+                // It can be over before the next frame.
+                self.scrolling.watch(true);
                 self.prepared = self.setup();
                 self.transport_status = "Playing".into();
                 self.playback_warning.clear();
@@ -1601,10 +1607,20 @@ impl Studio {
         let hidden = (self.end as f64 - visible).max(0.);
         if hidden > 0. && ui.rect_contains_pointer(ui.max_rect()) {
             let sideways = ui.input(|i| i.smooth_scroll_delta.x);
-            self.scroll -= (f64::from(sideways) / scale / hidden) as f32;
+            self.scroll -= f64::from(sideways) / scale / hidden;
         }
-        self.scroll = self.scroll.clamp(0., 1.);
-        let start = hidden * self.scroll as f64;
+        let mut sight = scrolling::View {
+            zoom: self.zoom,
+            scroll: self.scroll.clamp(0., 1.),
+            visible,
+            hidden,
+            cursor: self.cursor,
+            chosen: (self.selection, self.span.as_ref().map(tools::Span::range)),
+        };
+        sight.chosen.1 = sight.chosen.1.filter(|c| !c.is_empty());
+        sight.scroll = self.scrolling.follow(&sight);
+        self.scroll = sight.scroll;
+        let start = hidden * self.scroll;
         let (r, response) = ui.allocate_exact_size(
             vec2(width + head, self.show.rulers()),
             egui::Sense::click_and_drag(),
@@ -1820,7 +1836,31 @@ impl Studio {
             r.y_range(),
             Stroke::new(1_f32, C::from_rgb(254, 60, 60)),
         );
-        if action.is_none()
+        // Out of sight, the cursor has a marker at the edge of the main ruler.
+        let mut found = false;
+        if let Some(side) = sight.away() {
+            let row = lane(0);
+            let (tip, back) = match side {
+                scrolling::Side::Before => (left + 2., left + 11.),
+                scrolling::Side::After => (r.right() - 2., r.right() - 11.),
+            };
+            let corners = [
+                pos2(tip, row.center().y),
+                pos2(back, row.top() + 3.),
+                pos2(back, row.bottom() - 3.),
+            ];
+            let blue = C::from_rgb(82, 150, 255);
+            p.add(egui::Shape::convex_polygon(
+                corners.to_vec(),
+                blue,
+                Stroke::NONE,
+            ));
+            let mark = Rect::from_points(&corners).expand(3.);
+            found = response.clicked() && pointer_at.is_some_and(|at| mark.contains(at));
+        }
+        if found {
+            action = None;
+        } else if action.is_none()
             && response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
             && pos.x >= left
@@ -2297,6 +2337,10 @@ impl Studio {
             self.board.drag = None;
         }
         self.scrollbar(ui, left, width, visible);
+        if found {
+            self.magnify(self.cursor, 1.);
+            self.scrolling.resume();
+        }
         if open_tempo {
             self.open_tempo();
         }
@@ -2339,16 +2383,18 @@ impl Studio {
         let part = (visible / self.end.max(1) as f64).clamp(0., 1.) as f32;
         let thumb = (width * part).max(24.);
         let room = width - thumb;
-        let from = bar.left() + room.max(0.) * self.scroll;
+        let from = bar.left() + room.max(0.) * self.scroll as f32;
         let knob = Rect::from_min_size(pos2(from, bar.top() + 2.), vec2(thumb, BOTTOM - 4.));
         let touch = ui.interact(bar, ui.id().with("scroll"), egui::Sense::click_and_drag());
         if room > 0. {
             if touch.dragged() {
-                self.scroll = (self.scroll + touch.drag_delta().x / room).clamp(0., 1.);
+                let by = f64::from(touch.drag_delta().x / room);
+                self.scroll = (self.scroll + by).clamp(0., 1.);
             } else if touch.clicked()
                 && let Some(at) = touch.interact_pointer_pos()
             {
-                self.scroll = ((at.x - bar.left() - thumb / 2.) / room).clamp(0., 1.);
+                let to = (at.x - bar.left() - thumb / 2.) / room;
+                self.scroll = f64::from(to).clamp(0., 1.);
             }
         }
         let lit = touch.hovered() || touch.dragged();
@@ -2526,6 +2572,8 @@ impl eframe::App for Studio {
             };
         }
         self.poll_playback(ctx);
+        let playing = self.playback.is_some() && !self.paused;
+        self.scrolling.watch(playing);
         if !self.confirm_close
             && (self.roll.is_some() || self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
