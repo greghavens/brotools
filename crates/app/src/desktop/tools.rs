@@ -327,7 +327,7 @@ pub(super) mod tests {
         _dir: tempfile::TempDir,
     }
     impl Window {
-        const WIDTH: f32 = 1_200.;
+        pub const WIDTH: f32 = 1_200.;
         pub fn new() -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let mut files = Vec::new();
@@ -367,11 +367,20 @@ pub(super) mod tests {
             });
             self.run(events, held.unwrap_or_default());
         }
+        /// What a frame with these events draws.
+        pub fn shapes(&mut self, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+            let all = self.run(events, Default::default()).shapes;
+            all.into_iter().map(|s| s.shape).collect()
+        }
         /// Keys that went up again before the frame began.
         pub fn quick(&mut self, events: Vec<egui::Event>) {
             self.run(events, Default::default());
         }
-        fn run(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+        fn run(
+            &mut self,
+            events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+        ) -> egui::FullOutput {
             self.time += 0.4;
             let input = egui::RawInput {
                 modifiers,
@@ -381,7 +390,7 @@ pub(super) mod tests {
                 ..Default::default()
             };
             let studio = &mut self.studio;
-            let _ = self.ctx.run(input, |ctx| {
+            self.ctx.run(input, |ctx| {
                 // As the window does, with one dialog at a time.
                 if studio.dialog.is_some() {
                     studio.dialog_window(ctx);
@@ -395,7 +404,7 @@ pub(super) mod tests {
                 let frame = egui::Frame::NONE;
                 let panel = egui::CentralPanel::default().frame(frame);
                 panel.show(ctx, |ui| studio.timeline(ui));
-            });
+            })
         }
         /// Where a moment of a track is, `down` being a part of its height.
         pub fn at(&self, second: f32, track: usize, down: f32) -> Pos2 {
