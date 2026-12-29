@@ -732,6 +732,22 @@ impl Hand {
         }
         self.chosen = chosen;
     }
+    /// Choose what was chosen in an earlier state of the session, which has
+    /// come back.
+    pub fn again(&mut self, was: &Self, doc: &Session, shown: impl Fn(usize) -> bool) {
+        let turn = self.turn + 1;
+        *self = Self {
+            turn,
+            span: was.span.clone(),
+            scope: was.scope.clone(),
+            ..Self::default()
+        };
+        let there = |(t, i): &&Id| {
+            let midi = doc.tracks.get(*t).and_then(|t| t.midi.as_ref());
+            shown(*t) && midi.is_some_and(|m| *i < m.events.len())
+        };
+        self.hold(doc, was.chosen.iter().filter(there).copied().collect());
+    }
     /// Choose time by hand, which means every track in view.
     pub fn time(&mut self, range: Option<Range<u64>>) {
         self.turn += 1;
