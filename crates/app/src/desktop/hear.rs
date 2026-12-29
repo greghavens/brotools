@@ -96,6 +96,8 @@ pub(super) struct Ears {
     /// Outlives the players on it while anything is heard.
     out: Option<(Route, Out)>,
     sound: Option<Sound>,
+    /// Strips before those, which the output may still wait for or fade.
+    past: Vec<(Vec<Channels>, Gates)>,
     /// What no strips could be made for.
     unmade: Option<Unmade>,
     /// Tracks heard now.
@@ -120,6 +122,7 @@ impl Ears {
     fn shut(&mut self) {
         self.close();
         (self.out, self.sound, self.unmade) = (None, None, None);
+        self.past.clear();
     }
     /// Whether the input and then the output has failed.
     fn lost(&self) -> [bool; 2] {
@@ -132,6 +135,20 @@ impl Ears {
             [_, true] => self.shut(),
             [true, _] => self.close(),
             _ => {}
+        }
+    }
+    /// Lets out nothing but these tracks, whichever strips are in use.
+    fn hush(&mut self, on: &BTreeSet<usize>) {
+        // The output gives back what it is done with.
+        self.past.retain(|p| Arc::strong_count(&p.1) > 1);
+        let past = self.past.iter().map(|(routes, gates)| (routes, gates));
+        let now = self.sound.iter().map(|s| (&s.routes, &s.gates));
+        for (routes, gates) in past.chain(now) {
+            for (route, gate) in routes.iter().zip(gates.iter()) {
+                if !on.contains(&route.0) {
+                    gate.store(false, Relaxed);
+                }
+            }
         }
     }
     pub fn hears(&self, track: usize) -> bool {
@@ -290,6 +307,7 @@ impl Studio {
         ready: BTreeSet<usize>,
         on: &BTreeSet<usize>,
     ) -> Result<()> {
+        self.ears.hush(on);
         let (Some(doc), Some((_, ear)), Some((_, out))) =
             (&self.doc, &self.ears.ear, &mut self.ears.out)
         else {
@@ -376,6 +394,8 @@ impl Studio {
         let sent = out.tune(strips, routes, gates, way);
         if sent.is_err() {
             self.ears.sound = last;
+        } else if let Some(last) = last {
+            self.ears.past.push((last.routes, last.gates));
         }
         sent
     }
@@ -427,21 +447,26 @@ impl Studio {
     pub(super) fn start(&mut self, player: Player) -> Result<Playback> {
         self.open_out(player.sample_rate())?.play(player, None)
     }
-    /// Records and plays from the next block on.
+    /// Records and plays from the next block on. The armed tracks are `heard`
+    /// from the first one, or once they are punched.
     pub(super) fn start_take(
         &mut self,
         armed: &[Armed],
         player: Player,
         start: u64,
         passes: Option<Passes>,
+        heard: bool,
     ) -> Result<(Multitrack, Playback)> {
         self.open_out(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));
         let mut on = self.arm.only().clone();
-        on.extend(armed.iter().map(|a| a.track));
+        let taken = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
+        if heard {
+            on.extend(&taken);
+        }
         let mut ready = list.iter().map(|l| l.track).collect::<BTreeSet<_>>();
-        ready.retain(|i| on.contains(i) || self.arm.has(*i));
+        ready.retain(|i| on.contains(i) || taken.contains(i) || self.arm.has(*i));
         if !self.hears_all(&want, &list) {
             self.open_ear(&want, &list)?;
         }
@@ -483,7 +508,7 @@ impl Studio {
         let live = self.tape.live.as_ref();
         let (taking, stopped) = (live.is_some(), self.stopped());
         let hears = |l: &&Listen| {
-            let taken = live.is_some_and(|t| t.records(l.track));
+            let taken = live.is_some_and(|t| t.takes_over(l.track));
             self.arm.only().contains(&l.track) || taken || stopped && self.arm.has(l.track)
         };
         let list = all(doc);

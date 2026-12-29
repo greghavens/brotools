@@ -143,6 +143,11 @@ pub type Channels = (usize, [usize; 2]);
 /// Whether each of the routes is heard now.
 pub type Gates = Arc<[AtomicBool]>;
 impl Voice {
+    fn start(&mut self) {
+        let (of, gates) = (&self.routes_of, &self.gates);
+        let open = |i: usize| of[i].is_some_and(|n| gates[n].load(Relaxed));
+        self.strips.start(open);
+    }
     /// Adds its tracks to `mix` and its buses to `buses`, and leaves in its feed
     /// what the buses of a player need. `into` is where the change leads.
     fn add(
@@ -255,8 +260,10 @@ impl Stage {
         let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
         if self.before.is_none()
             && settled
-            && let Some(new) = self.voices.next()
+            && let Some(mut new) = self.voices.next()
         {
+            // The gates may have moved while it waited.
+            new.start();
             self.before = self.voice.replace(new);
             if let Some(old) = &mut self.before {
                 old.fade[1] = old.fade[0];
@@ -427,13 +434,12 @@ impl Out {
     /// Changes over to these strips, for the channels that come by this way.
     pub fn tune(
         &mut self,
-        mut strips: Strips,
+        strips: Strips,
         routes: Vec<Channels>,
         gates: Gates,
         way: u64,
     ) -> Result<()> {
         let of = |i| routes.iter().position(|r| r.0 == i);
-        strips.start(|i| of(i).is_some_and(|n: usize| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
         self.voices.send(Box::new(Voice {
             routes_of: (0..strips.count()).map(of).collect(),

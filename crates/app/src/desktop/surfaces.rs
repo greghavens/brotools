@@ -364,6 +364,14 @@ impl Studio {
                 && taping
                 && matches!(button, Button::Stop | Button::Play | Button::Record)
             {
+                if self.tape.live.is_some() && button == Button::Record {
+                    self.action(Action::Record);
+                    continue;
+                }
+                if let Some(live) = &mut self.tape.live {
+                    // At once, so that no Record after it punches in.
+                    live.stop();
+                }
                 stop = true;
                 continue;
             }
@@ -604,10 +612,12 @@ impl Studio {
         };
         let playing = self.playback.is_some() && !self.paused;
         let recording = self.recording.is_some() || self.tape.live.is_some();
+        let live = self.tape.live.as_ref();
+        let records = recording && live.is_none_or(live::Live::records_now);
         for (light, on) in [
             (Button::Play, playing || recording),
             (Button::Stop, !playing && !recording),
-            (Button::Record, recording || self.tape.ready),
+            (Button::Record, records || self.tape.ready),
             (Button::Loop, self.cycle.enabled),
             (Button::ShowMix, self.view == mix::View::Mix),
             (Button::ShowEdit, self.view == mix::View::Edit),
