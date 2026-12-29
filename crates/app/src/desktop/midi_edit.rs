@@ -182,7 +182,7 @@ impl Studio {
                     self.action(Action::Seek(frame));
                     self.editors.mark = Some((tick, self.cursor));
                 }
-                Did::Sound(track, key, velocity) => self.sound(track, key, velocity),
+                Did::Sound(track, key, velocity) => self.sound_note(track, key, velocity),
                 Did::Endless => {
                     self.status =
                         "Error · This note has no end, so it can only be looked at.".into();
@@ -287,7 +287,7 @@ impl Studio {
                 hand.choose(doc, chosen);
                 hand.time(None);
                 let velocity = roll::read(doc, score, id).map_or(90, |n| n.velocity);
-                self.sound(id.0, key, velocity);
+                self.sound_note(id.0, key, velocity);
                 return Ok(());
             }
             Do::Copy | Do::Cut => {
@@ -422,7 +422,7 @@ impl Studio {
             hand.choose(doc, written);
         }
         if let Some((track, note)) = sound {
-            self.sound(track, note.key, note.velocity);
+            self.sound_note(track, note.key, note.velocity);
         }
         Ok(())
     }
@@ -441,7 +441,7 @@ impl Studio {
             )?;
             for &t in tracks {
                 if let Some(span) = &span {
-                    doc.clear_controllers(t, span.clone())?;
+                    doc.clear_events(t, span.clone())?;
                 }
             }
             Ok(BTreeSet::new())
@@ -481,7 +481,7 @@ impl Studio {
                 }
                 write(doc, old)?;
                 for &t in tracks.iter().filter(|_| held.timed) {
-                    doc.clear_controllers(t, at..end)?;
+                    doc.clear_events(t, at..end)?;
                 }
             }
             for (t, events) in &held.controllers {
@@ -489,7 +489,7 @@ impl Studio {
                     tick: at + e.tick,
                     ..e.clone()
                 });
-                doc.add_controllers(to[t], moved.collect())?;
+                doc.add_events(to[t], moved.collect())?;
             }
             let notes = held.notes.iter().map(|(t, n, ends)| {
                 let tick = at + n.tick;
@@ -507,13 +507,22 @@ impl Studio {
     }
 
     /// Let one note of an instrument be heard, outside of playback.
-    pub(super) fn sound(&mut self, track: usize, key: u8, velocity: u8) {
+    pub(super) fn sound_note(&mut self, track: usize, key: u8, velocity: u8) {
         if self.editors.silent || self.playback.is_some() && !self.paused {
             return;
         }
         if let Err(e) = self.try_sound(track, key, velocity) {
             self.status = format!("Error · This note cannot be heard: {e}");
         }
+    }
+    /// Play this beside the transport, which goes on later from where it was
+    /// paused. The output has room for one of them.
+    pub(super) fn start_audition(&mut self, player: Player) -> Result<Playback> {
+        if let Some(play) = &self.playback {
+            self.cursor = play.ctrl.cursor();
+            self.end_playback(if self.paused { "Paused" } else { "Stopped" });
+        }
+        self.start(player, None)
     }
     fn try_sound(&mut self, track: usize, key: u8, velocity: u8) -> Result<()> {
         let Some(doc) = &self.doc else { return Ok(()) };
@@ -527,10 +536,13 @@ impl Studio {
             pan_points: Default::default(),
             mute: false,
             take: None,
+            frozen: None,
+            props: Default::default(),
             ..own.clone()
         };
-        // Side chains and buses are not there.
-        one.inserts.clear();
+        // Side chains and buses are not there, and no beats are counted.
+        let beats = Some(brotools_engine::plugins::Role::Beats);
+        one.inserts.retain(|i| i.key.is_none() && i.role() != beats);
         let old = own.midi.as_ref().ok_or("missing instrument")?;
         let mut midi = brotools_engine::midi::MidiTrack::empty(480, &one.name);
         midi.patch = old.patch;
@@ -539,6 +551,7 @@ impl Studio {
             tracks: vec![one],
             locations: vec![],
             minimum_frames: None,
+            grouping: Default::default(),
             ..doc.clone()
         };
         let note = NoteEdit {
@@ -549,18 +562,13 @@ impl Studio {
             length: 288,
         };
         small.edit_note(0, None, Some(note))?;
-        let player = small.audition(&self.path, &mut MediaPool::default())?;
+        let player = small.audition(&self.path, &mut self.pool)?;
         self.editors.heard += 1;
         self.editors.hush();
         if cfg!(test) {
             return Ok(());
         }
-        let ring = output(
-            player,
-            self.io.output.as_deref(),
-            self.io.block,
-            self.io.output_pick,
-        )?;
+        let ring = self.start_audition(player)?;
         self.editors.ringing.push((ring, Instant::now()));
         Ok(())
     }
@@ -728,7 +736,7 @@ fn take(
         held.notes.push((*t, NoteEdit { tick, ..*n }, ends));
     }
     for &t in tracks.iter().filter(|_| held.timed) {
-        let mut events = doc.copy_controllers(t, range.clone());
+        let mut events = doc.copy_events(t, range.clone());
         events.iter_mut().for_each(|e| e.tick -= range.start);
         if !events.is_empty() {
             held.controllers.push((t, events));
