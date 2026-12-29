@@ -268,13 +268,27 @@ impl Surfaces {
     fn track(&self, id: u64) -> Option<usize> {
         self.ids.iter().position(|&n| n == id)
     }
-    fn file() -> Result<PathBuf> {
-        let folder = recovery::root()?;
-        Ok(folder.with_file_name("surfaces.json"))
+    #[cfg(test)]
+    pub fn occupy(&mut self, profile: &str, input: &str) {
+        let pair = Pair {
+            input: input.into(),
+            output: "Desk out".into(),
+        };
+        self.desks.push(Desk {
+            profile: profile.into(),
+            main: 0,
+            pairs: vec![pair],
+            worker: Err("not started".into()),
+        });
+    }
+    /// The surface that listens to an input.
+    pub fn user(&self, input: &str) -> Option<&str> {
+        let desk = |d: &&Desk| d.pairs.iter().any(|p| p.input == input);
+        self.desks.iter().find(desk).map(|d| &*d.profile)
     }
     /// Reconnects what was set up before.
     pub fn load(&mut self, ctx: &egui::Context) {
-        let Ok(bytes) = Self::file().and_then(|f| Ok(std::fs::read(f)?)) else {
+        let Ok(bytes) = settings("surfaces.json").and_then(|f| Ok(std::fs::read(f)?)) else {
             return;
         };
         let read = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
@@ -285,14 +299,7 @@ impl Surfaces {
         }
     }
     fn save(&self) -> Result<()> {
-        let file = Self::file()?;
-        let folder = file.parent().ok_or("no settings folder")?;
-        std::fs::create_dir_all(folder)?;
-        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), &self.written())?;
-        temp.as_file().sync_all()?;
-        temp.persist(file)?;
-        Ok(())
+        keep(&settings("surfaces.json")?, &self.written())
     }
     fn written(&self) -> Value {
         let pair = |p: &Pair| json!([p.input, p.output]);
@@ -302,6 +309,19 @@ impl Surfaces {
         };
         self.desks.iter().map(desk).collect()
     }
+}
+/// A file beside the autosaves.
+pub(super) fn settings(name: &str) -> Result<PathBuf> {
+    Ok(recovery::root()?.with_file_name(name))
+}
+pub(super) fn keep(file: &Path, value: &Value) -> Result<()> {
+    let folder = file.parent().ok_or("no settings folder")?;
+    std::fs::create_dir_all(folder)?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), value)?;
+    temp.as_file().sync_all()?;
+    temp.persist(file)?;
+    Ok(())
 }
 fn understood(file: &Value) -> Vec<(String, u8, Vec<Pair>)> {
     let word = |v: &Value| v.as_str().map(str::to_owned);
@@ -799,7 +819,8 @@ impl Studio {
                     ui.label("Bro Tools listens to this device only.");
                 }
                 let ready = |p: &Pair| !p.input.is_empty() && (network || !p.output.is_empty());
-                let clash = clash(&panel.pairs, &self.surfaces.desks, network);
+                let clash = clash(&panel.pairs, &self.surfaces.desks, network)
+                    .or_else(|| played(&panel.pairs, self.inputs.on()));
                 if let Some(e) = &clash {
                     ui.colored_label(C::LIGHT_RED, e);
                 }
@@ -901,6 +922,16 @@ fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
         let (port, user) = here.or_else(|| others.next())?;
         Some(format!("{port} is already used by {user}"))
     })
+}
+/// An input of a setup that already plays notes.
+pub(super) fn played(pairs: &[Pair], keyboards: &[String]) -> Option<String> {
+    let input = pairs
+        .iter()
+        .map(|p| &p.input)
+        .find(|i| keyboards.contains(i))?;
+    Some(format!(
+        "{input} is already used for notes. Switch it off in Setup → MIDI → Input Devices"
+    ))
 }
 fn port(ui: &mut egui::Ui, label: &str, picked: &mut String, all: &[String]) {
     ui.label(label);
@@ -1257,6 +1288,11 @@ mod tests {
         };
         let said = clash(&[pair("C in", "B out")], &[desk], false);
         assert_eq!(said.unwrap(), "B out is already used by HUI");
+        // Nor does it serve a keyboard at the same time.
+        let keyboards = ["B in".to_owned()];
+        let said = played(&one, &keyboards).unwrap();
+        assert!(said.starts_with("B in is already used for notes"), "{said}");
+        assert_eq!(played(&one[..1], &keyboards), None);
     }
     #[test]
     fn setups_survive_a_restart() {
