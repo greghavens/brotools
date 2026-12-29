@@ -369,7 +369,8 @@ fn quantize_moves_notes_with_a_page_or_a_key() -> Result<()> {
     assert_eq!(times(&w), quarters);
     w.studio.action(Action::Undo(false));
     assert_eq!(w.studio.doc, before);
-    // The key does the same with the window closed.
+    // The key does the same with the window closed. Undo drops the selection.
+    mark(&mut w, 0..48_000, (2, 2));
     w.studio.editing.midi_ops.open = false;
     key(&mut w, Key::Num0, Modifiers::COMMAND | Modifiers::ALT);
     assert_eq!(times(&w), quarters, "{}", w.studio.status);

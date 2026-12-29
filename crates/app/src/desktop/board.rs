@@ -572,12 +572,8 @@ impl Studio {
             self.status = "Nothing to change".into();
             return Ok(());
         }
-        let places = solo::Solo::places(&before, &next);
-        let heights = self.heights.clone();
         self.refresh(next, self.path.clone(), pool)?;
         self.history.record(before);
-        let place = |(i, high): (usize, f32)| Some((places.get(i).copied().flatten()?, high));
-        self.heights = heights.into_iter().filter_map(place).collect();
         self.reveal = chosen.first().copied();
         self.choose(chosen);
         self.status = done.into();

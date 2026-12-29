@@ -42,6 +42,8 @@ pub(super) struct Window {
     /// The same in samples, exact however it is written, and None for what
     /// cannot be read.
     frames: Option<std::ops::Range<u64>>,
+    /// Start and end by themselves, unless what was typed there is unreadable.
+    exact: [Option<u64>; 2],
     units: Units,
     shifts: Shifts,
     /// Whether the new time gets the meter.
@@ -94,6 +96,7 @@ impl Default for Window {
             until: String::new(),
             length: String::new(),
             frames: None,
+            exact: [None; 2],
             units: Units::Bars,
             shifts: Shifts {
                 rulers: true,
@@ -138,6 +141,7 @@ impl Window {
             (self.from, self.until) = (show(from), show(to));
             self.length = rulers::show_length(units, from, to, bars);
             self.frames = Some(from..to);
+            self.exact = [Some(from), Some(to)];
             self.seen = Some(seen);
         }
         let scale = *self.scale.get_or_insert(units);
@@ -186,6 +190,12 @@ impl Window {
                 _ => Command::InsertFrames(range, self.shifts),
             });
         }
+        let early = |r: &std::ops::Range<u64>| bars.ahead(r.start) > 0;
+        if self.page != Page::Meter && self.frames.as_ref().is_some_and(early) {
+            // Places in bars begin with the first one.
+            let error = "this starts ahead of the first bar. Use another main counter for it";
+            return Err(error.into());
+        }
         let ends = || {
             Ok::<_, Box<dyn std::error::Error>>((
                 beats::place(&self.from, bars)?,
@@ -222,15 +232,15 @@ impl Window {
     }
     /// Typing the length moves the end, and typing a place changes the length.
     fn typed(&mut self, bars: &Bars, start: bool, length: bool) {
-        let old = self.frames.take();
+        self.frames = None;
         let read = |text: &str| rulers::read(self.units, text, bars);
         // A place that was not typed is as exact as before.
-        let kept = |at: Option<u64>, text: &str| at.or_else(|| read(text));
-        let from = match start {
-            true => read(&self.from),
-            false => kept(old.as_ref().map(|r| r.start), &self.from),
-        };
-        let Some(from) = from else { return };
+        if start {
+            self.exact[0] = read(&self.from);
+        } else if !length {
+            self.exact[1] = read(&self.until);
+        }
+        let Some(from) = self.exact[0] else { return };
         let to = if length {
             let long = match self.units {
                 Units::Bars => {
@@ -240,14 +250,13 @@ impl Window {
                 units => edit_dialogs::read_length(units, &self.length, from, true, bars),
             };
             long.and_then(|l| from.checked_add(l))
-        } else if start {
-            kept(old.map(|r| r.end), &self.until)
         } else {
-            read(&self.until)
+            self.exact[1]
         };
         let Some(to) = to else { return };
         if length {
             self.until = rulers::show(self.units, to, bars);
+            self.exact[1] = Some(to);
         } else {
             self.length = rulers::show_length(self.units, from, to.max(from), bars);
         }
@@ -689,7 +698,8 @@ mod tests {
         for wrong in ["from", "until", "length"] {
             w.frame(vec![]);
             let mut window = w.studio.editing.times.take().unwrap();
-            assert!(window.command(&Bars::new(&was, &w.studio.score)).is_ok());
+            let bars = Bars::new(&was, &w.studio.score);
+            assert!(window.command(&bars).is_ok());
             let text = match wrong {
                 "from" => &mut window.from,
                 "until" => &mut window.until,
@@ -710,6 +720,67 @@ mod tests {
         w.studio.run(Action::Undo(false))?;
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, Some(was));
+        Ok(())
+    }
+    #[test]
+    fn bars_cannot_take_time_from_ahead_of_the_first() -> Result<()> {
+        let mut w = Shown::new()?;
+        let doc = w.studio.doc.as_mut().unwrap();
+        doc.song = Some(Box::new(brotools_engine::Song {
+            ppq: 480,
+            start: 144_000,
+            events: vec![],
+            spread: vec![],
+        }));
+        w.studio.score = brotools_engine::midi::Score::compile(doc)?;
+        let doc = doc.clone();
+        for page in [Page::Insert, Page::Cut] {
+            w.studio.units = Units::Bars;
+            w.studio.span = Some(tools::Span::over(0..=0, &(48_000..240_000)));
+            w.studio.open_times(Some(page));
+            w.frame(vec![]);
+            let bars = Bars::new(&doc, &w.studio.score);
+            let window = w.studio.editing.times.as_mut().unwrap();
+            assert_eq!(window.length, "2|0|000");
+            window.typed(&bars, false, true);
+            assert_eq!(window.frames, Some(48_000..240_000));
+            let error = window.command(&bars).unwrap_err().to_string();
+            assert!(error.contains("ahead of the first bar"), "{error}");
+            // Nothing that cannot be read on the way changes the start.
+            for (length, text) in [(true, "2|0|000"), (false, "2|1|000")] {
+                for text in ["", text] {
+                    let field = match length {
+                        true => &mut window.length,
+                        false => &mut window.until,
+                    };
+                    *field = text.into();
+                    window.typed(&bars, false, length);
+                    assert!(window.command(&bars).is_err(), "{text}");
+                }
+                assert_eq!(window.frames, Some(48_000..240_000));
+            }
+            // An unreadable start is not replaced by what it was.
+            window.from.clear();
+            window.typed(&bars, true, false);
+            window.typed(&bars, false, true);
+            assert_eq!(window.frames, None);
+            // From the first bar on it can.
+            window.from = "1|1|000".into();
+            window.typed(&bars, true, false);
+            assert_eq!(window.frames, Some(144_000..240_000));
+            assert!(window.command(&bars).is_ok());
+            // Samples reach all of it.
+            w.studio.editing.times = None;
+            w.studio.units = Units::Samples;
+            w.studio.open_times(Some(page));
+            w.frame(vec![]);
+            let range = match command(&w)? {
+                Command::InsertFrames(range, _) | Command::CutFrames(range, _) => range,
+                _ => panic!("no samples"),
+            };
+            assert_eq!(range, 48_000..240_000);
+            w.studio.editing.times = None;
+        }
         Ok(())
     }
     #[test]
@@ -738,7 +809,8 @@ mod tests {
             let command = window.command(&Bars::new(&was, &w.studio.score))?;
             window.length = "x".into();
             window.typed(&Bars::new(&was, &w.studio.score), false, true);
-            assert!(window.command(&Bars::new(&was, &w.studio.score)).is_err());
+            let bars = Bars::new(&was, &w.studio.score);
+            assert!(window.command(&bars).is_err());
             w.studio.editing.times = Some(window);
             w.studio.action(Action::Command(command));
             let last = |d: &Session| d.tracks[0].clips.iter().map(|c| c.start).max();
