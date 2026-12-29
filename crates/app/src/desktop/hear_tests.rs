@@ -869,6 +869,8 @@ fn a_generator_that_waits_keeps_its_place_around_a_take() -> Result<()> {
     doc.tracks[0].mute = true;
     let mut tone = Insert::new("signal");
     tone.bypass = true;
+    // Four whole periods a block, so that two generators always add up.
+    tone.params.insert("freq".into(), 750.);
     let mut trim = Insert::new("trim");
     trim.params.insert("gain".into(), -20.);
     doc.tracks[1].inserts = vec![tone, trim];
@@ -893,10 +895,7 @@ fn a_generator_that_waits_keeps_its_place_around_a_take() -> Result<()> {
     set(&mut room, |t| t.inserts[1].params.clear());
     near(&mut room, 1.);
     let loudest = |all: Vec<[f32; 2]>| all.iter().fold(0f32, |most, f| most.max(f[0].abs()));
-    set(&mut room, |t| {
-        t.inserts[0].params.insert("freq".into(), 750.);
-        t.inserts[0].bypass = false;
-    });
+    set(&mut room, |t| t.inserts[0].bypass = false);
     // At -20 dB, once.
     let tone = loudest(heard(&mut room, 5));
     assert!((tone - 0.1).abs() < 1e-3, "{tone}");
