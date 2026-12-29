@@ -928,18 +928,19 @@ impl Session {
             })
         })
     }
-    /// How many notes outside these ticks last no sample at all.
-    pub(super) fn silent(&self, but: &Range<u64>) -> Result<usize> {
+    /// Whether each note that starts outside these ticks lasts any sample.
+    pub(super) fn lasting(&self, but: &Range<u64>) -> Result<Vec<Vec<bool>>> {
         let score = Score::compile(self)?;
-        let mut all = 0;
-        for (track, notes) in self.tracks.iter().zip(&score.notes) {
-            let Some(midi) = &track.midi else { continue };
-            let silent = notes.iter().filter(|n| n.start == n.stop);
-            all += silent
-                .filter(|n| !but.contains(&midi.events[n.on].tick))
-                .count();
-        }
-        Ok(all)
+        let tracks = self.tracks.iter().zip(&score.notes);
+        let tracks = tracks.map(|(track, notes)| {
+            let Some(midi) = &track.midi else {
+                return vec![];
+            };
+            let notes = notes.iter();
+            let notes = notes.filter(|n| !but.contains(&midi.events[n.on].tick));
+            notes.map(|n| n.start < n.stop).collect()
+        });
+        Ok(tracks.collect())
     }
     /// Of the keys in these ticks leave only the one that counts behind them,
     /// whatever track it is on. At one tick the later track counts.
