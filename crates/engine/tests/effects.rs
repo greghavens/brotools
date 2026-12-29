@@ -911,7 +911,12 @@ fn nothing_starts_after_an_early_end_and_held_notes_are_let_go() -> Result<()> {
     ];
     // No multiple of the frames between two looks at the controls.
     const END: usize = 24_050;
-    for wait in [false, true] {
+    // Without the second there is nothing to play right at the end.
+    for (wait, exact) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut all = all.to_vec();
+        if !exact {
+            all.remove(1);
+        }
         let mut chain = vec![Insert::new("layers")];
         if wait {
             // A delay ahead of it brings its notes later.
@@ -928,13 +933,17 @@ fn nothing_starts_after_an_early_end_and_held_notes_are_let_go() -> Result<()> {
         };
         // The same as if the long note had ended there, and no other come.
         let (cut, finished) = play(&all, Some(END as u64))?;
-        let mut short = all[..3].to_vec();
-        short[2].1 = 481;
+        let mut short = all.clone();
+        short.pop();
+        short.last_mut().unwrap().1 = 481;
         let (wanted, _) = play(&short, None)?;
         assert!(finished && wanted[END..30_000].iter().any(|f| f[0] != 0.));
         let same = |(a, b): (&Frame, &Frame)| (a[0] - b[0]).abs() < 1e-6;
         let until = END + 24_000;
-        assert!(std::iter::zip(&cut[..until], &wanted).all(same), "{wait}");
+        assert!(
+            std::iter::zip(&cut[..until], &wanted).all(same),
+            "{wait} {exact}"
+        );
         assert!(cut[400_000..].iter().all(|f| *f == [0.; 2]));
     }
     Ok(())
