@@ -361,7 +361,11 @@ impl Session {
     /// Without a color clips look like their track. Locked ones may have one,
     /// since it changes neither place nor sound.
     pub fn color_clips(&mut self, clips: &Clips, color: Option<[u8; 3]>) -> Result<()> {
-        for (t, c) in self.whole_clips(clips)? {
+        let whole = self.whole_clips(clips)?;
+        for &(t, _) in &whole {
+            self.tracks[t].thawed()?;
+        }
+        for (t, c) in whole {
             self.tracks[t].clips[c].props.color = color;
         }
         Ok(())
