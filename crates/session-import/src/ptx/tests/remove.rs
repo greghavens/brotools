@@ -605,22 +605,35 @@ fn a_kept_track_keeps_its_saved_name() {
     };
     let all = ["Hall", "Mono", "Wide", "Room", "Keys", "Master Fader"];
     let first = |now: &mut Session| name(now, "Hall", "Lead");
-    for (more, named) in [
-        (false, &["Lead: name", "Lead: removed track"][..]),
+    let saved = ["Lead", "Mono", "Wide", "Room", "Keys", "Master Fader"];
+    let kept = ["Lead", "Lead · L", "Wide", "Room", "Keys", "Master Fader"];
+    let both = ["Lead: name", "Lead: removed track"];
+    let sides = [
+        "Lead · L: output and sends",
+        "Lead · R: output and sends",
+        "Lead: name",
+        "Lead: removed track",
+    ];
+    for (wishes, names, named) in [
+        (&[("Mono", "Lead")][..], saved, &both[..]),
         // Room wants the name that Mono gets back.
-        (true, &["Lead: name", "Lead: removed track", "Mono: name"]),
+        (
+            &[("Mono", "Lead"), ("Room", "Mono")],
+            saved,
+            &["Lead: name", "Lead: removed track", "Mono: name"],
+        ),
+        // The sides of a stereo track have no names in the file.
+        (&[("Wide", "Lead"), ("Mono", "Lead · L")], kept, &sides),
     ] {
         let mut left = as_built(|| {
             over_both(&song, &raw, &all, first, |now| {
                 now.tracks.retain(|t| t.name != "Lead");
-                name(now, "Mono", "Lead");
-                if more {
-                    name(now, "Room", "Mono");
+                for (from, to) in wishes {
+                    name(now, from, to);
                 }
             })
         });
-        let saved = ["Lead", "Mono", "Wide", "Room", "Keys", "Master Fader"];
-        assert_eq!(left[..6], saved);
+        assert_eq!(left[..6], names);
         left[6..].sort_unstable();
         assert_eq!(left[6..], *named);
     }
