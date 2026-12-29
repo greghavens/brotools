@@ -109,13 +109,11 @@ pub(super) fn read_length(
                 return None;
             }
             want.resize(3, 0);
-            let reached = |by: u64| {
-                let written = match later {
-                    true => bars.length(from, from + by),
-                    false => bars.length(from - by, from),
-                };
-                parts(&written).is_some_and(|w| w >= want)
+            let written = |by: u64| match later {
+                true => bars.length(from, from + by),
+                false => bars.length(from - by, from),
             };
+            let reached = |by| parts(&written(by)).is_some_and(|w| w >= want);
             // No session is a hundred hours long.
             let most = u64::from(bars.rate()) * 360_000;
             let (mut low, mut high) = (0, if later { most } else { from.min(most) });
@@ -130,11 +128,14 @@ pub(super) fn read_length(
                 }
             }
             // Whole ticks, not the first frame that rounds to them.
-            let exact = |at| bars.frame(bars.tick(at));
-            Some(match later {
-                true => exact(from + low).saturating_sub(exact(from)),
-                false => exact(from).saturating_sub(exact(from - low)),
-            })
+            let whole = match later {
+                true => bars.whole(from + low).saturating_sub(bars.whole(from)),
+                false => bars.whole(from).saturating_sub(bars.whole(from - low)),
+            };
+            // Off the ticks that can end at another one.
+            let fits = later || whole <= from;
+            let same = fits && written(whole) == written(low);
+            Some(if same { whole } else { low })
         }
     }
 }
