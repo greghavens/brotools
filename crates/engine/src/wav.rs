@@ -64,6 +64,10 @@ pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
 struct Chunks {
     pos: u64,
     end: u64,
+    /// Bytes in the file, whatever its header says.
+    held: u64,
+    /// The audio was passed.
+    heard: bool,
 }
 
 impl Chunks {
@@ -74,27 +78,37 @@ impl Chunks {
             return Err("expected RIFF WAVE".into());
         }
         let end = u64::from(u32::from_le_bytes(header[4..8].try_into()?)) + 8;
-        if end > file.seek(SeekFrom::End(0))? {
+        let held = file.seek(SeekFrom::End(0))?;
+        if end > held {
             return Err("truncated RIFF".into());
         }
-        Ok(Self { pos: 12, end })
+        Ok(Self {
+            pos: 12,
+            end,
+            held,
+            heard: false,
+        })
     }
 
     fn next(&mut self, file: &mut (impl Read + Seek)) -> Result<Option<([u8; 4], u64)>> {
-        if self.pos >= self.end {
+        // If a recorder fails amid the size of the file, that is too small for
+        // audio that is all there. Only what follows the audio depends on it.
+        let end = if self.heard { self.end } else { self.held };
+        if self.pos >= end {
             return Ok(None);
         }
-        if self.pos + 8 > self.end {
+        if self.pos + 8 > end {
             return Err("partial WAV chunk header".into());
         }
         file.seek(SeekFrom::Start(self.pos))?;
         let mut chunk = [0; 8];
         file.read_exact(&mut chunk)?;
         let len = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
-        if self.pos + 8 + len > self.end {
+        if self.pos + 8 + len > end {
             return Err("truncated chunk".into());
         }
         self.pos += 8 + len + len % 2;
+        self.heard |= &chunk[..4] == b"data";
         Ok(Some((chunk[..4].try_into()?, len)))
     }
 }
@@ -187,9 +201,9 @@ impl<W: Write + Seek> WavTake<W> {
         Ok(())
     }
     /// Have the header count so much audio.
-    /// Each size exists already and lies within one disk sector, bytes 4 to 8
-    /// and 650 to 654, so files take it whole or not at all. In between, the
-    /// old audio size still fits the new file size.
+    /// Wherever this fails, neither size exceeds the file, so it still opens.
+    /// Failing in the first, it shows the audio counted before. Only a size of
+    /// the audio that is itself cut in two could show less than that.
     fn count(&mut self, bytes: u32) -> Result<()> {
         self.out.seek(SeekFrom::Start(4))?;
         self.out.write_all(&(HEAD - 8 + bytes).to_le_bytes())?;
@@ -222,8 +236,8 @@ impl<W: Write + Seek> WavTake<W> {
 /// Give a file from `WavTake` its time reference, the timeline frame of its
 /// first sample. Only the room kept for it is written, and it counts only once
 /// its name is there, so nothing can harm the audio.
-pub fn stamp(path: &Path, frame: u64) -> Result<()> {
-    let mut file = File::options().read(true).write(true).open(path)?;
+pub fn stamp(mut file: &File, frame: u64) -> Result<()> {
+    file.seek(SeekFrom::Start(0))?;
     let mut head = [0; 20];
     file.read_exact(&mut head)?;
     let mut size = (TIMED as u32).to_le_bytes().to_vec();
