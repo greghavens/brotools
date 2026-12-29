@@ -413,7 +413,7 @@ pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Ve
     let states = states(&plain, &plain).map(|s| s.0);
     let mut out = Vec::<Lost>::new();
     for mut one in lost {
-        if (one.what == "clip colors" || states.contains(&one.what))
+        if (one.what == "clip colors" || one.what == "input" || states.contains(&one.what))
             && let Some((Some(origin), _)) = one.track
             && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
         {
@@ -664,6 +664,25 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     }
 }
 fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
+    // Whatever a track has is compared below. This stops the build when it gets
+    // something new, which would be lost without a word.
+    let Track {
+        origin: _,
+        take: _,
+        routing: _,
+        gain_points: _,
+        inserts: _,
+        midi: _,
+        name: _,
+        gain: _,
+        balance: _,
+        pan: _,
+        pan_points: _,
+        input: _,
+        mute: _,
+        clips: _,
+        props: _,
+    } = a;
     // The format has no place for them.
     let painted = a.clips.iter().any(|c| c.props.color.is_some());
     let (mut plain, mut b) = (a.clone(), b.clone());
@@ -684,6 +703,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("pan automation", a.pan_points == b.pan_points),
         ("clips", (&a.clips, a.take) == (&b.clips, b.take)),
         ("notes", a.midi == b.midi),
+        ("input", a.input == b.input),
         ("output and sends", a.routing == b.routing),
         ("plug-ins", a.inserts == b.inserts),
         ("clip colors", !painted),
