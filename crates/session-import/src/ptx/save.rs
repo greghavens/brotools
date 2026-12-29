@@ -516,14 +516,14 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 9] {
         ("comments", *comments == b.comments),
     ]
 }
-/// The state of a stereo track and its clips is one loss, not one per side.
+/// The name and state of a stereo track and its clips is one loss, not one per side.
 /// `whole` holds the tracks the user sees, with the origins of their sides.
 pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Vec<Lost> {
     let plain = TrackProps::default();
     let states = states(&plain, &plain).map(|s| s.0);
     let mut out = Vec::<Lost>::new();
     for mut one in lost {
-        if (one.what == "clip colors" || one.what == "input" || states.contains(&one.what))
+        if (["clip colors", "input", "name"].contains(&one.what) || states.contains(&one.what))
             && let Some((Some(origin), _)) = one.track
             && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
         {
@@ -578,7 +578,7 @@ pub(super) fn follow(now: &mut Session, before: &Session) {
 
 /// The session with the last saved state wherever an edit cannot be written,
 /// so that a save never undoes the one before it.
-pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session {
+pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Homes) -> Session {
     let mut out = now.clone();
     if lost.contains(&Lost::from("Markers")) {
         out.locations.clone_from(&last.locations);
@@ -625,23 +625,25 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session
             }
         }
     }
-    keep_names(&mut out, last);
+    keep_names(&mut out, last, homes);
     out
 }
 /// Tracks that got their saved name back have it alone. One that wanted the same
-/// gets its own back as well, and so on.
-fn keep_names(session: &mut Session, last: &Session) {
+/// gets its own back as well, and so on. Only names of strips are in the file.
+fn keep_names(session: &mut Session, last: &Session, homes: &Homes) {
+    let strips = homes.iter().map(|h| h.origin).collect::<BTreeSet<_>>();
+    let strip = |t: &&Track| t.origin.is_some_and(|o| strips.contains(&o));
     let saved = Tracks::of(last);
     let saved = |t: &Track| Some(&saved.get(t.origin?)?.name);
     loop {
         let mut uses = BTreeMap::<&str, usize>::new();
-        for track in session.tracks.iter().filter(|t| t.origin.is_some()) {
+        for track in session.tracks.iter().filter(strip) {
             *uses.entry(&track.name).or_default() += 1;
         }
         let mut tracks = session.tracks.iter();
         let place = tracks.position(|t| {
             let own = saved(t).is_some_and(|name| *name != t.name);
-            own && uses[&*t.name] > 1
+            own && strip(&t) && uses[&*t.name] > 1
         });
         let Some(place) = place else { return };
         let track = &mut session.tracks[place];
