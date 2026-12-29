@@ -1,8 +1,8 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
 use crate::{
     Names, Pair, Port, Ports,
-    identity::{Identity, Port as Listed},
-    keys::{Gate as Keys, Line, Source, Watch},
+    identity::{Called, Identity, Port as Listed},
+    keys::{Found, Gate as Keys, Line, Source, Watch},
     wire::messages,
 };
 use midir::{
@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::Instant,
@@ -32,24 +32,25 @@ pub struct Midi {
     known: Arc<Mutex<(Identity, Identity)>>,
 }
 
-/// Inputs in use, what they serve and what they are called there. Some systems let
+/// What the inputs and outputs are called, for surfaces and keyboards alike.
+static CALLED: Mutex<Option<(Called, Called)>> = Mutex::new(None);
+fn called<T>(ask: impl FnOnce(&mut (Called, Called)) -> T) -> T {
+    ask(lock(&CALLED).get_or_insert_default())
+}
+
+/// Inputs in use, and what they serve. Some systems let
 /// a port be opened twice, but notes must not move faders, nor faders play.
-static TAKEN: Mutex<BTreeMap<Listed, (&str, String)>> = Mutex::new(BTreeMap::new());
+static TAKEN: Mutex<BTreeMap<Listed, &str>> = Mutex::new(BTreeMap::new());
 struct Claim(Listed);
 impl Claim {
-    fn new(port: &Listed, user: &'static str, name: &str) -> Result<Self, String> {
+    fn new(port: &Listed, user: &'static str) -> Result<Self, String> {
         let mut taken = lock(&TAKEN);
-        if let Some((user, _)) = taken.get(port) {
+        if let Some(user) = taken.get(port) {
             return Err(format!("{} is already used {user}", port.0));
         }
-        taken.insert(port.clone(), (user, name.into()));
+        taken.insert(port.clone(), user);
         Ok(Self(port.clone()))
     }
-}
-fn claimed() -> BTreeMap<Listed, String> {
-    let taken = lock(&TAKEN);
-    let all = taken.iter().map(|(p, (_, name))| (p.clone(), name.clone()));
-    all.collect()
 }
 impl Drop for Claim {
     fn drop(&mut self) {
@@ -82,8 +83,24 @@ fn stable(name: &str) -> &str {
     }
 }
 /// Ports with their stable names, without our own.
-fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> (Vec<(String, String)>, Vec<T::Port>) {
-    let mut found = (vec![], vec![]);
+struct List<P> {
+    listed: Vec<Listed>,
+    ports: Vec<P>,
+    names: Vec<String>,
+    /// No newer list has come before this one was ready.
+    fresh: bool,
+}
+type Side = fn(&mut (Called, Called)) -> &mut Called;
+fn sources(io: &MidiInput) -> List<MidiInputPort> {
+    list(io, MidiInputPort::id, |c| &mut c.0)
+}
+fn sinks(io: &MidiOutput) -> List<MidiOutputPort> {
+    list(io, MidiOutputPort::id, |c| &mut c.1)
+}
+fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String, side: Side) -> List<T::Port> {
+    static ASKED: AtomicU64 = AtomicU64::new(1);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    let (mut listed, mut ports) = (vec![], vec![]);
     for port in io.ports() {
         // A port that vanishes while being listed has no name any more.
         let Ok(name) = io.port_name(&port) else {
@@ -92,10 +109,16 @@ fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> (Vec<(String, String)>
         if name.starts_with(CLIENT) {
             continue;
         }
-        found.0.push((stable(&name).to_owned(), id(&port)));
-        found.1.push(port);
+        listed.push((stable(&name).to_owned(), id(&port)));
+        ports.push(port);
     }
-    found
+    let (names, fresh) = called(|c| side(c).names(asked, &listed));
+    List {
+        listed,
+        ports,
+        names,
+        fresh,
+    }
 }
 
 impl Ports for Midi {
@@ -106,27 +129,25 @@ impl Ports for Midi {
         );
     }
     fn names(&mut self) -> Result<Names, String> {
-        let sources = list(&input()?, MidiInputPort::id).0;
-        let sinks = list(&output()?, MidiOutputPort::id).0;
-        let mut known = lock(&self.known);
-        known.0.claimed = claimed();
         Ok(Names {
-            inputs: known.0.names(&sources),
-            outputs: known.1.names(&sinks),
+            inputs: sources(&input()?).names,
+            outputs: sinks(&output()?).names,
         })
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
         let (from, to) = (input()?, output()?);
-        let (sources, sinks) = (
-            list(&from, MidiInputPort::id),
-            list(&to, MidiOutputPort::id),
-        );
+        let (sources, sinks) = (sources(&from), sinks(&to));
         let mut known = lock(&self.known);
-        known.0.claimed = claimed();
-        let at = known.0.find(&pair.input, &sources.0)?;
-        let claim = Claim::new(&sources.0[at], "by a control surface", &pair.input)?;
-        let source = &sources.1[at];
-        let sink = &sinks.1[known.1.find(&pair.output, &sinks.0)?];
+        let at = known
+            .0
+            .locate(&pair.input, &sources.listed, &sources.names)?;
+        let claim = Claim::new(&sources.listed[at], "by a control surface")?;
+        let out = known.1.locate(&pair.output, &sinks.listed, &sinks.names)?;
+        called(|c| {
+            c.0.rename(&sources.listed[at], &pair.input);
+            c.1.rename(&sinks.listed[out], &pair.output);
+        });
+        let (source, sink) = (&sources.ports[at], &sinks.ports[out]);
         let ids = (source.id(), sink.id());
         let (sender, received) = sync_channel(WAITING);
         let full = Arc::new(AtomicBool::new(false));
@@ -188,13 +209,16 @@ impl Port for Open {
     }
     fn check(&mut self) -> Result<(), String> {
         // midir reports no removals, so ask for the same port again.
-        let sources = list(&input()?, MidiInputPort::id).0;
-        let sinks = list(&output()?, MidiOutputPort::id).0;
+        let (sources, sinks) = (sources(&input()?), sinks(&output()?));
         let mut known = lock(&self.known);
-        known.0.observe(&sources);
-        known.1.observe(&sinks);
-        let gone = !sources.iter().any(|(_, id)| *id == self.ids.0)
-            || !sinks.iter().any(|(_, id)| *id == self.ids.1);
+        if sources.fresh {
+            known.0.observe(&sources.listed);
+        }
+        if sinks.fresh {
+            known.1.observe(&sinks.listed);
+        }
+        let gone = !sources.listed.iter().any(|(_, id)| *id == self.ids.0)
+            || !sinks.listed.iter().any(|(_, id)| *id == self.ids.1);
         if gone {
             return Err("the unit was disconnected".into());
         }
@@ -208,23 +232,25 @@ pub struct MidiKeys {
     known: Arc<Mutex<Identity>>,
 }
 impl Source for MidiKeys {
-    fn names(&self) -> Result<Vec<String>, String> {
-        let listed = list(&input()?, MidiInputPort::id).0;
-        let mut known = lock(&self.known);
-        known.claimed = claimed();
-        Ok(known.names(&listed))
+    fn names(&self) -> Result<Vec<Found>, String> {
+        let list = sources(&input()?);
+        let all = list.names.into_iter().zip(list.listed);
+        Ok(all.map(|(name, port)| Found { name, port }).collect())
     }
-    fn expect(&self, names: &[String]) {
-        lock(&self.known).expect(names, REUSED);
+    fn expect(&self, names: &[String], seen: &[Found]) {
+        lock(&self.known).expect(names, seen, REUSED);
     }
     fn open(&self, name: &str, gate: Keys) -> Result<Box<dyn Line>, String> {
         let from = input()?;
-        let (listed, ports) = list(&from, MidiInputPort::id);
-        let mut known = lock(&self.known);
-        known.claimed = claimed();
-        let at = known.find(name, &listed)?;
-        drop(known);
-        let claim = Claim::new(&listed[at], "for notes", name)?;
+        let List {
+            listed,
+            ports,
+            names,
+            ..
+        } = sources(&from);
+        let at = lock(&self.known).locate(name, &listed, &names)?;
+        let claim = Claim::new(&listed[at], "for notes")?;
+        called(|c| c.0.rename(&listed[at], name));
         let arrive =
             |stamp, bytes: &[u8], gate: &mut Keys| gate.arrive(stamp, Instant::now(), bytes);
         let input = from
@@ -248,8 +274,10 @@ impl Line for Played {
     fn watch(&self) -> Watch {
         let (known, port) = (self.known.clone(), self.port.clone());
         Box::new(move || {
-            let listed = list(&input()?, MidiInputPort::id).0;
-            lock(&known).observe(&listed);
+            let List { listed, fresh, .. } = sources(&input()?);
+            if fresh {
+                lock(&known).observe(&listed);
+            }
             let here = listed.contains(&port);
             here.then_some(())
                 .ok_or_else(|| "the keyboard was disconnected".into())
@@ -264,15 +292,13 @@ mod tests {
     fn a_port_serves_a_surface_or_a_keyboard() {
         let port = ("Claimed twice".to_owned(), "1:0".to_owned());
         let twin = (port.0.clone(), "2:0".to_owned());
-        let first = Claim::new(&port, "by a control surface", "Claimed twice").unwrap();
-        let said = Claim::new(&port, "for notes", "x").err().unwrap();
+        let first = Claim::new(&port, "by a control surface").unwrap();
+        let said = Claim::new(&port, "for notes").err().unwrap();
         assert_eq!(said, "Claimed twice is already used by a control surface");
-        let other = Claim::new(&twin, "for notes", "Its twin").unwrap();
-        assert_eq!(claimed()[&port], "Claimed twice");
-        assert_eq!(claimed()[&twin], "Its twin");
+        let other = Claim::new(&twin, "for notes").unwrap();
         drop(first);
-        let _again = Claim::new(&port, "for notes", "x").unwrap();
-        assert!(Claim::new(&twin, "by a control surface", "x").is_err());
+        let _again = Claim::new(&port, "for notes").unwrap();
+        assert!(Claim::new(&twin, "by a control surface").is_err());
         drop(other);
     }
     #[test]
