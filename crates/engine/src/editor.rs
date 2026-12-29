@@ -113,7 +113,13 @@ impl Stamp {
 }
 /// Offset, frames and bins, of one side or across both, with the recording
 /// of the right side if that is another one.
-type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>);
+type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>, Measure);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Measure {
+    Peak,
+    /// Root mean square.
+    Power,
+}
 /// A tile, and the right side's samples it was made from.
 type Held = (
     std::sync::Weak<Vec<Frame>>,
@@ -239,7 +245,14 @@ impl MediaPool {
         if let Some(right) = &clip.right {
             let right = parent(path).join(&right.media).canonicalize()?;
             let key = (parent(path).join(&clip.media).canonicalize()?, hz);
-            let range = (clip.offset, clip.frames, bins, None, Some(right));
+            let range = (
+                clip.offset,
+                clip.frames,
+                bins,
+                None,
+                Some(right),
+                Measure::Peak,
+            );
             if let Some(tile) = self.held(&key, &range) {
                 return Ok(tile);
             }
@@ -247,7 +260,7 @@ impl MediaPool {
             return self.hold(key, range, widest(&sides[0], &sides[1]));
         }
         let side = clip.props.channel.map(usize::from);
-        self.tile(path, hz, clip, &clip.media, bins, side)
+        self.tile(path, hz, clip, &clip.media, (bins, side, Measure::Peak))
     }
     /// One tile per side of the clip, so a mono clip has one and stereo two.
     pub fn peak_tiles(
@@ -257,16 +270,40 @@ impl MediaPool {
         clip: &Clip,
         bins: usize,
     ) -> Result<Vec<Arc<Vec<Frame>>>> {
+        self.sides(path, hz, clip, bins, Measure::Peak)
+    }
+    /// The same with the root mean square, as far below zero as above.
+    pub fn power_tiles(
+        &mut self,
+        path: &Path,
+        hz: u32,
+        clip: &Clip,
+        bins: usize,
+    ) -> Result<Vec<Arc<Vec<Frame>>>> {
+        self.sides(path, hz, clip, bins, Measure::Power)
+    }
+    fn sides(
+        &mut self,
+        path: &Path,
+        hz: u32,
+        clip: &Clip,
+        bins: usize,
+        measure: Measure,
+    ) -> Result<Vec<Arc<Vec<Frame>>>> {
         let key = (parent(path).join(&clip.media).canonicalize()?, hz);
         let wide = self.files.get(&key).ok_or("unprepared media")?.wide;
         let right = match &clip.right {
             Some(right) => &right.media,
             None if wide && clip.props.channel.is_none() => &clip.media,
-            None => return Ok(vec![self.peak_tile(path, hz, clip, bins)?]),
+            None => {
+                let side = clip.props.channel.map(usize::from);
+                let one = self.tile(path, hz, clip, &clip.media, (bins, side, measure))?;
+                return Ok(vec![one]);
+            }
         };
         Ok(vec![
-            self.tile(path, hz, clip, &clip.media, bins, Some(0))?,
-            self.tile(path, hz, clip, right, bins, Some(1))?,
+            self.tile(path, hz, clip, &clip.media, (bins, Some(0), measure))?,
+            self.tile(path, hz, clip, right, (bins, Some(1), measure))?,
         ])
     }
     fn tile(
@@ -275,16 +312,15 @@ impl MediaPool {
         hz: u32,
         clip: &Clip,
         media: &Path,
-        bins: usize,
-        side: Option<usize>,
+        (bins, side, measure): (usize, Option<usize>, Measure),
     ) -> Result<Arc<Vec<Frame>>> {
         let key = (parent(path).join(media).canonicalize()?, hz);
-        let range = (clip.offset, clip.frames, bins, side, None);
+        let range = (clip.offset, clip.frames, bins, side, None, measure);
         if let Some(tile) = self.held(&key, &range) {
             return Ok(tile);
         }
         let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        let tile = peaks(audio, clip, bins, side)?;
+        let tile = tile(audio, clip, bins, side, measure)?;
         self.hold(key, range, tile)
     }
     fn held(&self, key: &(PathBuf, u32), range: &Tile) -> Option<Arc<Vec<Frame>>> {
@@ -335,7 +371,7 @@ impl MediaPool {
         let of = |media: &Path, side| {
             let key = (parent(path).join(media).canonicalize()?, hz);
             let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-            peaks(audio, clip, bins, side)
+            tile(audio, clip, bins, side, Measure::Peak)
         };
         match &clip.right {
             Some(right) => Ok(widest(
@@ -351,7 +387,13 @@ fn widest(a: &[Frame], b: &[Frame]) -> Vec<Frame> {
     both.map(|(a, b)| [a[0].min(b[0]), a[1].max(b[1])])
         .collect()
 }
-fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Result<Vec<Frame>> {
+fn tile(
+    audio: &[Frame],
+    clip: &Clip,
+    bins: usize,
+    side: Option<usize>,
+    measure: Measure,
+) -> Result<Vec<Frame>> {
     let end = clip
         .offset
         .checked_add(clip.frames)
@@ -366,11 +408,16 @@ fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Resu
     let mut peaks = Vec::with_capacity(n);
     for i in 0..n {
         let part = &samples[i * samples.len() / n..(i + 1) * samples.len() / n];
-        peaks.push(
-            part.iter()
-                .flat_map(|f| side.map_or(&f[..], |n| &f[n..=n]))
-                .fold([0f32; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]),
-        );
+        let values = part.iter().flat_map(|f| side.map_or(&f[..], |n| &f[n..=n]));
+        peaks.push(match measure {
+            Measure::Peak => values.fold([0f32; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]),
+            Measure::Power => {
+                let count = part.len() * side.map_or(2, |_| 1);
+                let sum = values.map(|&x| f64::from(x) * f64::from(x)).sum::<f64>();
+                let mean = (sum / count as f64).sqrt() as f32;
+                [-mean, mean]
+            }
+        });
     }
     Ok(peaks)
 }
