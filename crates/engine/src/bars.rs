@@ -219,10 +219,10 @@ impl Session {
             doc.put_song(all)?;
             let to = at.checked_add(length).ok_or(FAR)?;
             let from = Score::compile(doc)?.frame_at_tick(at)?;
-            let silent = doc.silent(&(at..at))?;
+            let heard = doc.lasting(&(at..at))?;
             doc.slide_ticks(at..at, by(at, to), true, true)?;
             doc.put_song(song)?;
-            doc.sounds(silent)?;
+            doc.sounds(&heard)?;
             let long = Score::compile(doc)?.frame_at_tick(to)? - from;
             doc.put_frames(from, long, &doc.framed(true, samples), samples)
         })
@@ -240,10 +240,10 @@ impl Session {
             doc.put_song(all)?;
             let score = Score::compile(doc)?;
             let frames = score.frame_at_tick(range.start)?..score.frame_at_tick(range.end)?;
-            let silent = doc.silent(&range)?;
+            let heard = doc.lasting(&range)?;
             doc.slide_ticks(range.clone(), by(range.end, range.start), true, true)?;
             doc.put_song(song)?;
-            doc.sounds(silent)?;
+            doc.sounds(&heard)?;
             doc.take_frames(frames, &doc.framed(true, samples), samples)
         })
     }
@@ -264,7 +264,7 @@ impl Session {
                 let score = Score::compile(doc)?;
                 let rate = doc.sample_rate;
                 let at = score.tick_at_frame(range.start)?;
-                let silent = doc.silent(&(at..at))?;
+                let heard = doc.lasting(&(at..at))?;
                 if !shifts.rulers {
                     // Every note goes to where it is heard that much later,
                     // but never into the time a cut would take out again.
@@ -275,7 +275,7 @@ impl Session {
                         Ok(tick.max(first))
                     };
                     doc.slide_ticks(at..at, place, true, false)?;
-                    doc.sounds(silent)?;
+                    doc.sounds(&heard)?;
                     let tracks = doc.framed(true, shifts.samples);
                     return doc.put_frames(range.start, long, &tracks, shifts.samples);
                 }
@@ -303,9 +303,7 @@ impl Session {
                                 Choose the change itself or a place further from it"
                         .into());
                 }
-                if shifts.notes {
-                    doc.sounds(silent)?;
-                }
+                doc.sounds(&heard)?;
             }
             let tracks = doc.framed(shifts.notes, shifts.samples);
             doc.put_frames(range.start, long, &tracks, shifts.samples)
@@ -331,7 +329,9 @@ impl Session {
                     false => score.tick_at_frame(range.end)?,
                 };
                 let ticks = score.tick_at_frame(range.start)?..end;
-                let silent = doc.silent(&ticks)?;
+                // Notes that stay where they are are not cut.
+                let gone = if shifts.notes { ticks.clone() } else { 0..0 };
+                let heard = doc.lasting(&gone)?;
                 if ticks.is_empty() && lead == 0 {
                     return Err(SHORT.into());
                 }
@@ -351,19 +351,22 @@ impl Session {
                     doc.slide_ticks(ticks, place, true, false)?;
                 }
                 doc.put_song(song)?;
-                if shifts.notes {
-                    doc.sounds(silent)?;
-                }
+                doc.sounds(&heard)?;
             }
             let tracks = doc.framed(shifts.notes, shifts.samples);
             doc.take_frames(range, &tracks, shifts.samples)
         })
     }
-    /// Refuse an edit that leaves more notes than this without a sound.
-    fn sounds(&self, silent: usize) -> Result<()> {
-        match self.silent(&(0..0))? > silent {
-            true => Err("a note would become too short to be heard".into()),
-            false => Ok(()),
+    /// Refuse an edit after which one of the notes heard before is silent.
+    /// Edits keep the order of the notes of a track.
+    fn sounds(&self, before: &[Vec<bool>]) -> Result<()> {
+        let after = self.lasting(&(0..0))?;
+        let kept = |(old, new): (&Vec<bool>, &Vec<bool>)| {
+            old.len() == new.len() && old.iter().zip(new).all(|(old, new)| *new || !old)
+        };
+        match before.iter().zip(&after).all(kept) {
+            true => Ok(()),
+            false => Err("a note would become too short to be heard".into()),
         }
     }
     fn shiftable(&self, range: &Range<u64>, shifts: Shifts) -> Result<()> {
