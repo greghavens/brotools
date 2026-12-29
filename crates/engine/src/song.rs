@@ -50,6 +50,7 @@ pub(super) fn sign(tick: u64, kind: u8, data: Vec<u8>) -> Event {
         status: 0xff,
         meta: Some(kind),
         data,
+        was: None,
     }
 }
 
