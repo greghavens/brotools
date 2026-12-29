@@ -463,10 +463,15 @@ pub(super) fn group_tracks(c: &Container, count: usize) -> Result<Vec<Group>> {
         if !tracks.is_sorted_by(|a, b| a < b) || tracks.last().is_some_and(|n| *n >= count) {
             return Err(unknown());
         }
-        // Behind the tracks are ten bytes, and the row of the master or none.
+        // Behind the tracks are ten bytes, the row of the master or none, and a block.
         r.skip(10)?;
         let master = r.u16()? != u16::MAX;
-        if !r.rest().is_empty() {
+        let last = match group.children.as_slice() {
+            [last] if last.kind == 0x258e && last.body.end == group.body.end => last,
+            _ => return Err(unknown()),
+        };
+        // The kind and the size of that block are nine bytes.
+        if group.body.end - r.rest().len() + 9 != last.body.start {
             return Err(unknown());
         }
         out.push(Group {
