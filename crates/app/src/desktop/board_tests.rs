@@ -1182,3 +1182,27 @@ fn tracks_that_differ_only_in_color_are_told_apart() -> Result<()> {
     assert!(w.studio.solo.has(1) && !w.studio.solo.has(0));
     Ok(())
 }
+#[test]
+fn a_closer_look_leaves_the_chosen_tracks() -> Result<()> {
+    let mut w = Window::new()?;
+    let (from, to) = (w.at(0.3, 1, 0.5), w.at(0.6, 1, 0.5));
+    let click = |w: &mut Window| {
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.frame(vec![button(from, true)]);
+        w.frame(vec![button(from, false)]);
+        w.frame(vec![]);
+    };
+    w.studio.tool = tools::Tool::Zoom;
+    w.studio.choose(set([0]));
+    let zoom = w.studio.zoom;
+    click(&mut w);
+    assert!(w.studio.zoom > zoom);
+    assert_eq!(w.studio.chosen(), set([0]));
+    w.drag(from, to);
+    assert_eq!(w.studio.chosen(), set([0]));
+    // Any other tool chooses the track.
+    w.studio.tool = tools::Tool::Grab;
+    click(&mut w);
+    assert_eq!(w.studio.chosen(), set([1]));
+    Ok(())
+}
