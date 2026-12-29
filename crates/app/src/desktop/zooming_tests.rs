@@ -287,11 +287,18 @@ fn a_drag_and_its_way_back_change_nothing() -> Result<()> {
     ] {
         part(&mut w, vec![Event::PointerMoved(from)]);
         part(&mut w, vec![button(from, true, Modifiers::NONE)]);
-        // Past the limit, and back in uneven steps.
-        for at in [far, from.lerp(far, 0.37), from.lerp(far, 0.011), from] {
+        // It starts slowly, goes past the limit, and back in uneven steps.
+        let slow = from + (far - from).normalized() * 4.;
+        for at in [slow, far, from.lerp(far, 0.37), from.lerp(far, 0.011)] {
             part(&mut w, vec![Event::PointerMoved(at)]);
         }
-        part(&mut w, vec![button(from, false, Modifiers::NONE)]);
+        assert!(!w.studio.sight().alike(&was));
+        // The last step comes together with the release.
+        let last = [
+            Event::PointerMoved(from),
+            button(from, false, Modifiers::NONE),
+        ];
+        part(&mut w, last.into());
         assert!(w.studio.sight().alike(&was), "{:?}", w.studio.sight());
     }
     w.studio.look(Look::Back);
@@ -341,5 +348,19 @@ fn alt_counts_as_it_was_when_a_track_was_clicked() -> Result<()> {
     // The window no longer sees Alt when it is drawn.
     w.quick(vec![button(at, false, Modifiers::ALT)]);
     assert_eq!(w.studio.zoom, 2.);
+    Ok(())
+}
+#[test]
+fn one_frame_further_is_another_view() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.cursor = 0;
+    w.studio.look(Look::Closer(2.));
+    let end = w.studio.end;
+    w.studio.selection = None;
+    w.studio.span = Some(tools::Span::over(0..=0, &(1..end / 2 + 1)));
+    w.studio.look(Look::Selection);
+    assert!((w.studio.sight().first - 1.).abs() < 0.01);
+    w.studio.look(Look::Back);
+    assert_eq!((w.studio.zoom, w.studio.scroll), (2., 0.));
     Ok(())
 }
