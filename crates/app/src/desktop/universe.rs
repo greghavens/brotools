@@ -47,6 +47,11 @@ impl Default for Universe {
     }
 }
 impl Universe {
+    /// How far the tracks were scrolled when they were last drawn.
+    #[cfg(test)]
+    pub fn top(&self) -> f32 {
+        self.pane[0]
+    }
     pub fn jump(&mut self) -> Option<f32> {
         self.jump.take()
     }

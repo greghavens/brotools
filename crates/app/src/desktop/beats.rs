@@ -71,23 +71,39 @@ pub(super) fn meter_fields(ui: &mut egui::Ui, meter: &mut Meter, n: usize) {
             });
     });
 }
+/// Bars, beats and ticks as they were typed. The rest stands for what is left
+/// out.
+pub(super) fn parts(text: &str, rest: [u64; 3]) -> Result<[u64; 3]> {
+    let error = "type bar|beat|tick";
+    let parts = text.split('|').map(|p| p.trim().parse::<u64>());
+    let mut parts = parts
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| error)?;
+    if parts.len() < 3 {
+        parts.extend(&rest[parts.len()..]);
+    }
+    Ok(parts.try_into().map_err(|_| error)?)
+}
+/// A bar, beat and tick, with the bar counted from 1 whatever its number is.
+pub(super) fn spot(text: &str, bars: &Bars) -> Result<[u64; 3]> {
+    let (bar, rest) = text.split_once('|').unwrap_or((text, "1|0"));
+    let number = bar
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| "type bar|beat|tick")?;
+    let bar = bars.numbered(number);
+    let bar = bar.ok_or_else(|| format!("the first bar is number {}", bars.number(1)))?;
+    parts(&format!("{bar}|{rest}"), [1, 1, 0])
+}
+pub(super) fn place(text: &str, bars: &Bars) -> Result<Place> {
+    let [bar, beat, tick] = spot(text, bars)?;
+    let (beat, tick) = (u32::try_from(beat)?, u32::try_from(tick)?);
+    Ok(Place { bar, beat, tick })
+}
 impl End {
-    fn read(&self) -> Result<Beat> {
-        let error = "type the location as bar|beat|tick";
-        let parts = self.place.split('|').map(|p| p.trim().parse::<u64>());
-        let mut parts = parts.collect::<std::result::Result<Vec<_>, _>>();
-        let parts = parts.as_mut().map_err(|_| error)?;
-        if parts.len() < 3 {
-            // What is left out is the start of it.
-            let rest = [1, 1, 0];
-            parts.extend(&rest[parts.len()..]);
-        }
-        let &mut [bar, beat, tick] = parts.as_mut_slice() else {
-            return Err(error.into());
-        };
-        let (beat, tick) = (u32::try_from(beat)?, u32::try_from(tick)?);
+    fn read(&self, bars: &Bars) -> Result<Beat> {
         Ok(Beat {
-            place: Place { bar, beat, tick },
+            place: place(&self.place, bars)?,
             meter: self.meter,
         })
     }
@@ -114,10 +130,12 @@ impl Studio {
         }
     }
     fn identified(&mut self, ask: &Ask) -> Result<()> {
-        let from = ask.ends[0].read()?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let bars = Bars::new(doc, &self.score);
+        let from = ask.ends[0].read(&bars)?;
         let to = match ask.range.is_empty() {
             true => from,
-            false => ask.ends[1].read()?,
+            false => ask.ends[1].read(&bars)?,
         };
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();

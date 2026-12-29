@@ -138,13 +138,18 @@ impl Studio {
                     self.open_tempo();
                 }
                 ui.menu_button("Time Operations", |ui| {
-                    for name in ["Time Operations Window", "Change Meter…"] {
+                    for (name, page) in [
+                        ("Time Operations Window", None),
+                        ("Change Meter…", Some(times::Page::Meter)),
+                        ("Insert Time…", Some(times::Page::Insert)),
+                        ("Cut Time…", Some(times::Page::Cut)),
+                        ("Move Song Start…", Some(times::Page::Start)),
+                    ] {
                         if ui.add_enabled(open, egui::Button::new(name)).clicked() {
                             ui.close();
-                            self.open_times();
+                            self.open_times(page);
                         }
                     }
-                    later(ui, &["Insert Time…", "Cut Time…", "Move Song Start…"]);
                 });
                 later(ui, &["Event Operations"]);
                 later(ui, &["Beat Detective"]);
@@ -153,7 +158,14 @@ impl Studio {
                     ui.close();
                     self.ask_beat();
                 }
-                later(ui, &["Renumber Bars…", "All MIDI Notes Off"]);
+                if ui
+                    .add_enabled(open, egui::Button::new("Renumber Bars…"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.ask_number();
+                }
+                later(ui, &["All MIDI Notes Off"]);
             });
             ui.menu_button("AudioSuite", |ui| {
                 later(ui, &["EQ", "Dynamics", "Pitch Shift", "Reverb", "Delay"]);
@@ -188,7 +200,12 @@ impl Studio {
                         self.tape.mode = if on { mode } else { live::Mode::Normal };
                     }
                 }
-                later(ui, &["Pre/Post-Roll", "Dynamic Transport", "Click"]);
+                let on = self.rolls.on == [true; 2];
+                let both = egui::Button::new("Pre/Post-Roll").selected(on);
+                if ui.add(both.shortcut_text("Ctrl+K")).clicked() {
+                    self.rolls.switch();
+                }
+                later(ui, &["Dynamic Transport", "Click"]);
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
                 ui.menu_button("Edit Window Scrolling", |ui| {
                     for (mode, name) in scrolling::Mode::ALL {
@@ -222,7 +239,11 @@ impl Studio {
                     ui.close();
                     self.surfaces.open();
                 }
-                later(ui, &["Preferences…"]);
+                if ui.button("Preferences…").clicked() {
+                    ui.close();
+                    let toggle = &mut self.zooming.toggle;
+                    toggle.draft = Some(toggle.choices);
+                }
             });
             ui.menu_button("Window", |ui| {
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {

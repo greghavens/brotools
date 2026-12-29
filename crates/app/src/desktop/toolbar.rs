@@ -31,7 +31,7 @@ enum Part {
 }
 const PARTS: [(Part, f32); 6] = [
     (Part::Modes, 130.),
-    (Part::Zoom, 60.),
+    (Part::Zoom, 108.),
     (Part::Tools, 245.),
     (Part::Counters, 334.),
     (Part::Grid, 166.),
@@ -99,36 +99,6 @@ impl Studio {
             }
         }
     }
-    fn zooms(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
-        for (left, name, help, factor) in [
-            (6., "zoom-out-h", "Zoom out", 0.5),
-            (30., "zoom-in-h", "Zoom in", 2.),
-        ] {
-            let place = at(o, 13., left, 33., 22.);
-            let press = key(ui, place, Key::new(help, help));
-            icons::mark(ui, place, name, LABEL);
-            if press.clicked() {
-                self.magnify(self.cursor, factor);
-            }
-        }
-        let place = at(o, 50., 6., 20., 46.);
-        let press = key(ui, place, Key::new("Fit", "Show the whole session · Alt+A"));
-        text(ui, place.center(), Align2::CENTER_CENTER, 10., LABEL, "all");
-        if press.clicked() {
-            (self.zoom, self.scroll) = (1., 0.);
-        }
-    }
-    /// Zooms and keeps this moment in the middle of the window.
-    pub(super) fn magnify(&mut self, center: u64, factor: f32) {
-        self.zoom = (self.zoom * factor).clamp(1., 65_536.);
-        let visible = self.end.max(1) as f64 / f64::from(self.zoom);
-        let hidden = self.end as f64 - visible;
-        let first = center as f64 - visible / 2.;
-        self.scroll = match hidden > 0. {
-            true => (first / hidden).clamp(0., 1.),
-            false => 0.,
-        };
-    }
     fn tools(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         use tools::Tool;
         let help = |t: Tool| Tool::ALL.iter().find(|e| e.0 == t).map_or("", |e| e.2);
@@ -153,6 +123,9 @@ impl Studio {
             let on = self.tool == tool || smart && tool != Tool::Zoom;
             let press = key(ui, place, Key::new(name, help(tool)).lit(on, BLUE));
             icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+            if tool == Tool::Zoom {
+                self.zoomer_pressed(&press);
+            }
             if press.clicked() {
                 self.tool = tool;
             }
@@ -165,7 +138,8 @@ impl Studio {
             key(ui, place, Key::new(name, name).enabled(false));
             icons::mark(ui, place, art, LABEL.gamma_multiply(0.4));
         }
-        let place = at(o, 55., 6., 20., 31.);
+        self.toggle_button(ui, at(o, 55., 6., 20., 31.));
+        let place = at(o, 55., 114., 20., 31.);
         let on = self.view == mix::View::Mix;
         let press = key(
             ui,
@@ -423,7 +397,7 @@ impl Studio {
             .show(|ui| self.nudge_menu(ui));
     }
     /// Pre-roll, the timeline selection and their lengths.
-    fn readouts(&self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
+    fn readouts(&mut self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
         let (area, first, step, columns) = match form {
             Form::Bar => (at(o, 7., 10., 45., 300.), 16., 13., [80., 152., 204., 302.]),
             Form::Full => (
@@ -445,7 +419,7 @@ impl Studio {
             .map_or(self.cursor..self.cursor, tools::Span::range);
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
         let none = rulers::show_length(self.units, 0, 0, &bars);
-        let rolls = ["Pre-roll", "Post-roll", "Fade-in"];
+        let rolls = [rolls::NAMES[0], rolls::NAMES[1], "Fade-in"];
         let selection = [
             ("Start", read(range.start)),
             ("End", read(range.end)),
@@ -459,7 +433,15 @@ impl Studio {
                 (columns[2], 9., C::WHITE, name),
                 (columns[3], 11., NUMBER, &*value),
             ] {
+                if n < 2 && (x == columns[0] || x == columns[1]) {
+                    continue;
+                }
                 text(ui, o + vec2(x, y), Align2::RIGHT_CENTER, size, ink, words);
+            }
+            if n < 2 {
+                let row = |from: f32, to: f32| at(o, y - step / 2., from, step, to - from);
+                let button = row(columns[0] - 38., columns[0] + 2.);
+                self.roll_field(ui, n, button, row(columns[0] + 4., columns[1] + 2.));
             }
         }
     }

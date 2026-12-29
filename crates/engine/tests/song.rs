@@ -20,6 +20,7 @@ fn session(rate: u32) -> Session {
         bit_depth: Default::default(),
         song: None,
         split_stereo: false,
+        bar_offset: 0,
         container: Default::default(),
     }
 }
@@ -463,7 +464,10 @@ fn notes_are_copied_with_the_time_ahead_of_bar_one() -> Result<()> {
     // Nothing begins ahead of bar 1, and nothing there is erased for it.
     let mut next = doc.clone();
     let error = next.paste_phrase(1, 0, &new, Paste::Replace).unwrap_err();
-    assert!(error.to_string().contains("ahead of bar 1"), "{error}");
+    assert!(
+        error.to_string().contains("ahead of the first bar"),
+        "{error}"
+    );
     assert!(
         next.paste_once(&[(1, &new)], 0..144_000, Paste::Replace)
             .is_err()

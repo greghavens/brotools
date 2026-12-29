@@ -21,6 +21,8 @@ pub(super) enum Dialog {
     /// Milliseconds that each cut lies ahead of the grid.
     Grid(u32),
     Beat(beats::Ask),
+    /// The number of a bar and its new one.
+    Number(i64, i64),
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -34,6 +36,7 @@ impl Dialog {
             Self::Rename { .. } => "Name",
             Self::Grid(_) => "Pre-Separate Amount",
             Self::Beat(_) => "Bar|Beat Markers",
+            Self::Number(..) => "Renumber Bars",
         }
     }
 }
@@ -68,7 +71,13 @@ enum How {
 
 /// Reads a length as the counter writes it. Bars are counted from `from` on,
 /// or up to it when the length goes backwards.
-fn read_length(units: Units, text: &str, from: u64, later: bool, bars: &Bars) -> Option<u64> {
+pub(super) fn read_length(
+    units: Units,
+    text: &str,
+    from: u64,
+    later: bool,
+    bars: &Bars,
+) -> Option<u64> {
     let text = text.trim();
     let rate = u128::from(bars.rate());
     let parts = |s: &str| {
@@ -103,13 +112,11 @@ fn read_length(units: Units, text: &str, from: u64, later: bool, bars: &Bars) ->
                 return None;
             }
             want.resize(3, 0);
-            let reached = |by: u64| {
-                let written = match later {
-                    true => bars.length(from, from + by),
-                    false => bars.length(from - by, from),
-                };
-                parts(&written).is_some_and(|w| w >= want)
+            let written = |by: u64| match later {
+                true => bars.length(from, from + by),
+                false => bars.length(from - by, from),
             };
+            let reached = |by| parts(&written(by)).is_some_and(|w| w >= want);
             // No session is a hundred hours long.
             let most = u64::from(bars.rate()) * 360_000;
             let (mut low, mut high) = (0, if later { most } else { from.min(most) });
@@ -124,11 +131,14 @@ fn read_length(units: Units, text: &str, from: u64, later: bool, bars: &Bars) ->
                 }
             }
             // Whole ticks, not the first frame that rounds to them.
-            let exact = |at| bars.frame(bars.tick(at));
-            Some(match later {
-                true => exact(from + low).saturating_sub(exact(from)),
-                false => exact(from).saturating_sub(exact(from - low)),
-            })
+            let whole = match later {
+                true => bars.whole(from + low).saturating_sub(bars.whole(from)),
+                false => bars.whole(from).saturating_sub(bars.whole(from - low)),
+            };
+            // Off the ticks that can end at another one.
+            let fits = later || whole <= from;
+            let same = fits && written(whole) == written(low);
+            Some(if same { whole } else { low })
         }
     }
 }
@@ -307,6 +317,22 @@ impl Studio {
                     done |= press(ui, at(ui, 59., 12., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 59., 97., 17., 78.), "OK", true);
                 }),
+                Dialog::Number(from, to) => sized(ui, 114., 188., |ui| {
+                    let rows = [("Renumber bar:", from), ("To bar:", to)];
+                    for (n, (name, value)) in rows.into_iter().enumerate() {
+                        let y = 17. + 26. * n as f32;
+                        label(ui, at(ui, y, 16., 18., 90.), Align2::LEFT_CENTER, name);
+                        // Unlimited: a number that cannot be is refused, not
+                        // replaced by another.
+                        let value = egui::DragValue::new(value);
+                        let edit = ui.put(at(ui, y, 111., 17., 60.), value);
+                        if n == 0 {
+                            first(ui, &edit);
+                        }
+                    }
+                    done |= press(ui, at(ui, 85., 13., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 85., 97., 17., 78.), "Renumber", true);
+                }),
                 Dialog::Beat(ask) => sized(ui, 124., 300., |ui| {
                     let place = at(ui, 8., 16., 84., 268.);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| ask.show(ui));
@@ -422,6 +448,7 @@ impl Studio {
         let command = match dialog {
             Dialog::Locked(edit) => return self.allow(*edit),
             Dialog::Beat(ask) => return self.identify(ask),
+            Dialog::Number(from, to) => Command::Renumber(from, to),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),

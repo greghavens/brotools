@@ -38,6 +38,8 @@ pub(super) struct Bars<'a> {
     rate: u32,
     ppq: u64,
     pub code: Timecode,
+    /// The number that the first bar has. Everything else counts from 1.
+    first: i64,
     pub meters: Vec<Meter>,
 }
 impl<'a> Bars<'a> {
@@ -71,11 +73,21 @@ impl<'a> Bars<'a> {
             rate: doc.sample_rate,
             ppq,
             code: doc.timecode,
+            first: doc.first_bar(),
             meters,
         }
     }
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+    /// The number that a bar goes by.
+    pub fn number(&self, bar: u64) -> i64 {
+        numbered(self.first, bar)
+    }
+    /// The bar with a number.
+    pub fn numbered(&self, number: i64) -> Option<u64> {
+        let bar = number.checked_sub(self.first)?.checked_add(1)?;
+        u64::try_from(bar).ok().filter(|b| *b > 0)
     }
     pub fn ppq(&self) -> u64 {
         self.ppq
@@ -123,12 +135,9 @@ impl<'a> Bars<'a> {
             Ok(bar @ 1..) => self.edge(bar) as i128,
             _ => i128::from(bar - 1) * first,
         };
-        let ahead = self.score.start().saturating_sub(at);
+        let ahead = self.ahead(at);
         let (bar, place) = if ahead > 0 {
-            // To the nearest tick, as behind the first bar.
-            let tick = u128::from(self.score.tempo_events()[0].2) * u128::from(self.rate);
-            let past = u128::from(ahead) * u128::from(self.ppq) * 1_000_000;
-            let place = -(fine(narrow((past + tick / 2) / tick)) as i128);
+            let place = -(fine(ahead) as i128);
             (place.div_euclid(first) as i64 + 1, place)
         } else {
             let tick = self.tick(at);
@@ -138,6 +147,31 @@ impl<'a> Bars<'a> {
         let to = if later { bar + by } else { bar - by };
         let there = (edge(to) + place - edge(bar)).min(edge(to + 1));
         (narrow((there - place).unsigned_abs()), FINE as u32)
+    }
+    /// Ticks from here to the first bar, to the nearest as behind it. The first
+    /// tempo also holds before it.
+    pub fn ahead(&self, frame: u64) -> u64 {
+        let ahead = self.score.start().saturating_sub(frame);
+        if ahead == 0 {
+            return 0;
+        }
+        let tick = u128::from(self.score.tempo_events()[0].2) * u128::from(self.rate);
+        let past = u128::from(ahead) * u128::from(self.ppq) * 1_000_000;
+        narrow((past + tick / 2) / tick)
+    }
+    /// The frame of the tick closest to this one, also ahead of the first bar.
+    pub fn whole(&self, frame: u64) -> u64 {
+        match self.ahead(frame) {
+            0 => self.frame(self.tick(frame)),
+            ahead => self.before(ahead),
+        }
+    }
+    /// The frame this many ticks ahead of the first bar.
+    fn before(&self, ticks: u64) -> u64 {
+        let own = |t: &(u64, u128, u32)| u128::from(t.2) * u128::from(self.rate);
+        let past = self.score.tempo_events().first().map_or(0, own) * u128::from(ticks);
+        let past = past / (u128::from(self.ppq) * 1_000_000);
+        self.score.start().saturating_sub(narrow(past))
     }
     pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
@@ -208,25 +242,55 @@ impl<'a> Bars<'a> {
     }
     pub fn written(&self, frame: u64) -> String {
         let (bar, beat, tick) = self.place(frame);
+        let bar = self.number(bar);
         format!("{bar}|{beat}|{tick:03}")
     }
     /// Bars that fit into a length, then what is left. It has no first bar.
     pub fn length(&self, from: u64, to: u64) -> String {
-        let (from, to) = (self.tick(from), self.tick(to));
-        let (first, last) = (self.bar(from), self.bar(to.max(from)));
-        let into = fine(from) - self.edge(first);
+        let axis = self.axis(from);
+        let (from, to) = (axis.place(from), axis.place(to.max(from)));
+        let (first, last) = (axis.bar(from), axis.bar(to));
+        let into = from - axis.edge(first);
         // The same place in a later bar, or the end of a shorter one.
-        let along = |bar| (self.edge(bar) + into).min(self.edge(bar + 1));
-        let reached = if last > first && along(last) > fine(to) {
+        let along = |bar| (axis.edge(bar) + into).min(axis.edge(bar + 1));
+        let reached = if last > first && along(last) > to {
             last - 1
         } else {
             last
         };
-        let left = fine(to).saturating_sub(along(reached));
+        let left = to.saturating_sub(along(reached));
         // A shorter bar passes the rest on to the one behind it.
-        let bar = reached + u64::from(along(reached) == self.edge(reached + 1));
-        let (beats, ticks) = self.beats(self.meter(bar), left);
+        let bar = reached + u64::from(along(reached) == axis.edge(reached + 1));
+        let (beats, ticks) = self.beats(axis.meter(bar), left);
         format!("{}|{beats}|{ticks:03}", reached - first)
+    }
+    /// The frame of a place, whatever its bar has room for.
+    pub fn at(&self, [bar, beat, tick]: [u64; 3]) -> u64 {
+        let axis = self.axis(self.score.start());
+        axis.onward(bar, 0, beat.saturating_sub(1), tick)
+    }
+    /// The frame this many bars, beats and ticks on, which `length` tells.
+    pub fn on(&self, from: u64, [bars, beats, ticks]: [u64; 3]) -> u64 {
+        let axis = self.axis(from);
+        let from = axis.place(from);
+        let bar = axis.bar(from);
+        axis.onward(
+            bar.saturating_add(bars),
+            from - axis.edge(bar),
+            beats,
+            ticks,
+        )
+    }
+    /// It begins at this frame or ahead of it.
+    fn axis(&self, from: u64) -> Axis<'_, 'a> {
+        let own = self.meters[0].length(self.ppq);
+        let more = fine(self.ahead(from)).div_ceil(own);
+        Axis {
+            bars: self,
+            own,
+            more: narrow(more),
+            lead: more * own,
+        }
     }
     /// Bars in view, thinned so their numbers never touch.
     pub fn lines(&self, view: std::ops::Range<u64>, most: usize) -> Vec<(u64, u64)> {
@@ -243,6 +307,50 @@ impl<'a> Bars<'a> {
             .collect()
     }
 }
+/// Parts of a tick across all bars. Ahead of the first there are more like it.
+struct Axis<'b, 'a> {
+    bars: &'b Bars<'a>,
+    /// How long those are, how many, and all of them together.
+    own: u128,
+    more: u64,
+    lead: u128,
+}
+impl Axis<'_, '_> {
+    fn place(&self, frame: u64) -> u128 {
+        self.lead + fine(self.bars.tick(frame)) - fine(self.bars.ahead(frame))
+    }
+    fn edge(&self, bar: u64) -> u128 {
+        match bar.checked_sub(self.more) {
+            Some(bar @ 1..) => self.lead + self.bars.edge(bar),
+            _ => u128::from(bar.saturating_sub(1)) * self.own,
+        }
+    }
+    fn bar(&self, place: u128) -> u64 {
+        match place.checked_sub(self.lead) {
+            Some(place) => self.more + self.bars.bar(narrow(place / FINE)),
+            None => narrow(place / self.own) + 1,
+        }
+    }
+    fn meter(&self, bar: u64) -> &Meter {
+        self.bars.meter(bar.saturating_sub(self.more))
+    }
+    fn onward(&self, bar: u64, into: u128, beats: u64, ticks: u64) -> u64 {
+        let (start, end) = (self.edge(bar) + into, self.edge(bar.saturating_add(1)));
+        // A shorter bar passes the rest on to the one behind it.
+        let (start, bar) = match start < end {
+            true => (start, bar),
+            false => (end, bar.saturating_add(1)),
+        };
+        let ppq = self.bars.ppq;
+        let beat = u128::from(beats) * self.meter(bar).beat(ppq);
+        let rest = u128::from(ticks) * u128::from(ppq) * FINE / u128::from(TICKS);
+        let to = start + beat + rest;
+        match to.checked_sub(self.lead) {
+            Some(to) => self.bars.frame(narrow(to.div_ceil(FINE))),
+            None => self.bars.before(narrow((self.lead - to) / FINE)),
+        }
+    }
+}
 impl Meter {
     fn beat(&self, ppq: u64) -> u128 {
         u128::from(ppq.max(1)) * 4 * FINE / u128::from(self.unit)
@@ -250,6 +358,10 @@ impl Meter {
     fn length(&self, ppq: u64) -> u128 {
         self.beat(ppq) * u128::from(self.beats.max(1))
     }
+}
+/// The number of a bar when the first one has this number.
+pub(super) fn numbered(first: i64, bar: u64) -> i64 {
+    first.saturating_add_unsigned(bar.saturating_sub(1))
 }
 fn fine(tick: u64) -> u128 {
     u128::from(tick) * FINE
@@ -279,6 +391,21 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
             bars.code.rate.show(at(to) - at(from))
         }
         other => show(other, to - from, bars),
+    }
+}
+/// The frame of a place that is written like this. A length starts at zero.
+pub(super) fn read(units: Units, text: &str, bars: &Bars) -> Option<u64> {
+    match units {
+        Units::Bars => Some(bars.at(beats::spot(text, bars).ok()?)),
+        Units::Timecode => {
+            let (code, day) = (bars.code, bars.code.rate.day());
+            let frame = code.rate.read(text)?;
+            // Past midnight, unless it is nearer to the time before the start.
+            let next = (frame + day).saturating_sub(code.start) < day / 2;
+            let frame = frame + if frame < code.start && next { day } else { 0 };
+            code.spot(frame, bars.rate)
+        }
+        _ => edit_dialogs::read_length(units, text, 0, true, bars),
     }
 }
 /// Round timecodes in view. Those that drop frame skips give way to the next.
@@ -375,6 +502,94 @@ mod tests {
             );
         }
         doc
+    }
+    #[test]
+    fn a_length_ends_where_it_was_read() {
+        let ppq = u64::from(session(&[]).tracks[0].midi.as_ref().unwrap().ppq);
+        // Bars of four and two quarters, then six eighths.
+        let sixth = [(0, 4, 2), (ppq * 4, 2, 2), (ppq * 6, 6, 3)];
+        let doc = session(&sixth);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let (from, to) = (bars.at([1, 4, 0]), bars.at([3, 2, 0]));
+        assert_eq!(bars.length(from, to), "1|1|000");
+        assert_eq!(bars.on(from, [1, 1, 0]), to);
+        // Here the second bar is cut short.
+        let short = [(0, 4, 2), (ppq * 5, 6, 3), (ppq * 8, 3, 1)];
+        for (signs, finer) in [(sixth, 1), (short, 1), (sixth, 4), (short, 4)] {
+            let mut doc = session(&signs.map(|(tick, b, u)| (tick * finer, b, u)));
+            let ppq = ppq * finer;
+            doc.tracks[0].midi.as_mut().unwrap().ppq = ppq as u16;
+            let score = Score::compile(&doc).unwrap();
+            let bars = Bars::new(&doc, &score);
+            for from in 0..20 {
+                for to in from..60 {
+                    let (from, to) = (bars.frame(from * ppq / 2), bars.frame(to * ppq / 2));
+                    let long = beats::parts(&bars.length(from, to), [0; 3]).unwrap();
+                    assert_eq!(bars.on(from, long), to, "{long:?}");
+                    // The counter has 960 ticks. What lies between them is
+                    // left out, as it is of every place.
+                    if finer == 4 {
+                        let odd = bars.frame(bars.tick(to) + 1);
+                        assert_eq!(bars.length(from, odd), bars.length(from, to));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_length_ends_where_it_was_read_ahead_of_the_first_bar() {
+        let ppq = u64::from(session(&[]).tracks[0].midi.as_ref().unwrap().ppq);
+        for (start, number) in [(144_000, 0), (150_001, 0), (144_000, -8), (150_001, 41)] {
+            // Bars of four, then of three.
+            let mut doc = session(&[(0, 4, 2), (ppq * 4, 3, 2)]);
+            let track = doc.tracks[0].midi.as_ref().unwrap();
+            let events = track.events.iter().filter(|e| e.meta == Some(0x58));
+            doc.song = Some(Box::new(brotools_engine::Song {
+                ppq: track.ppq,
+                start,
+                events: events.cloned().collect(),
+                spread: vec![],
+            }));
+            // What the bars are called changes no length.
+            doc.bar_offset = number;
+            let score = Score::compile(&doc).unwrap();
+            assert_eq!(score.start(), start);
+            let bars = Bars::new(&doc, &score);
+            if start == 144_000 {
+                assert_eq!(bars.length(48_000, 240_000), "2|0|000");
+                assert_eq!(bars.on(48_000, [2, 0, 0]), 240_000);
+                assert_eq!(bars.on(48_000, [0, 1, 0]), 72_000);
+            }
+            let places = (0..60u64).map(|n| (start % 24_000) + n * 12_000);
+            let places = places.collect::<Vec<_>>();
+            for (n, &from) in places.iter().enumerate() {
+                for &to in &places[n..] {
+                    let long = beats::parts(&bars.length(from, to), [0; 3]).unwrap();
+                    assert_eq!(bars.on(from, long), to, "{start} {from} {long:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn typed_timecodes_pass_midnight() {
+        use brotools_engine::timecode::Rate;
+        let mut doc = session(&[]);
+        let second = u64::from(doc.sample_rate);
+        let score = Score::default();
+        let rate = Rate::ALL[0].0;
+        let mut at = |[h, m]: [u32; 2], text| {
+            let start = rate.frame([h, m, 0, 0]).unwrap();
+            doc.timecode = Timecode { rate, start };
+            read(Units::Timecode, text, &Bars::new(&doc, &score))
+        };
+        let late = at([23, 59], "00:00:10:00").unwrap();
+        assert!(late.abs_diff(70 * second) < second / 10, "{late}");
+        assert_eq!(at([23, 59], "23:59:00:00"), Some(0));
+        // These are ahead of the start, not a day behind it.
+        assert_eq!(at([23, 59], "23:58:00:00"), None);
+        assert_eq!(at([1, 0], "00:59:59:00"), None);
+        assert_eq!(at([0, 0], "00:00:00:00"), Some(0));
     }
     #[test]
     fn timecodes_are_round_and_never_crowded() {
