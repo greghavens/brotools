@@ -1239,9 +1239,12 @@ impl Studio {
                         None => self.pick_made(&pasted.clips),
                     }
                     self.status = "Pasted range".into();
+                    if pasted.short {
+                        self.status += follow::SHORT;
+                    }
                     return Ok(());
                 }
-                let (chosen, made) = if matches!(a, Action::Duplicate) {
+                let (chosen, made, short) = if matches!(a, Action::Duplicate) {
                     // Not on a hidden track.
                     self.area()?;
                     let (i, j) = self.selection.ok_or("select a clip to duplicate")?;
@@ -1275,6 +1278,9 @@ impl Studio {
                 // The same clips from the side that was asked for.
                 self.selection = self.selection.map(|_| chosen);
                 self.status = "Inserted audio reference · Overlaps sum".into();
+                if short {
+                    self.status += follow::SHORT;
+                }
             }
             edit => {
                 let Some(mut next) = self.doc.clone() else {
@@ -1327,6 +1333,9 @@ impl Studio {
                 }
                 let previous = self.doc.clone().unwrap();
                 self.editing.steady = matches!(edit, Action::Edit(_));
+                if self.editing.steady && !self.editing.apart {
+                    follow::placed(&previous, &mut next, (source, j))?;
+                }
                 self.refresh(next, self.path.clone(), self.pool.clone())?;
                 self.history.record(previous);
                 self.status = "Timeline edited · Source audio unchanged".into();
