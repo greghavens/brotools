@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     collections::{HashSet, VecDeque},
+    ops::Range,
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
@@ -124,13 +125,7 @@ impl Stamp {
 }
 /// Offset, frames and bins, of one side or across both, with the recording
 /// of the right side if that is another one.
-type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>, Measure);
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Measure {
-    Peak,
-    /// Root mean square.
-    Power,
-}
+type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>);
 /// A tile, and the right side's samples it was made from.
 type Held = (
     std::sync::Weak<Vec<Frame>>,
@@ -144,6 +139,42 @@ struct Cached {
     /// The file has two channels of its own.
     wide: bool,
     audio: Arc<Vec<Frame>>,
+}
+/// One side of a clip as it was when it was loaded, for drawing it.
+pub struct Sound {
+    audio: Arc<Vec<Frame>>,
+    part: Range<usize>,
+    /// Without one, both channels count.
+    side: Option<usize>,
+    pub peaks: Arc<Vec<Frame>>,
+}
+impl Sound {
+    /// Values from one frame of the clip up to another.
+    fn values(&self, frames: Range<usize>) -> impl Iterator<Item = f32> + '_ {
+        let all = &self.audio[self.part.clone()];
+        let end = frames.end.min(all.len());
+        let part = &all[frames.start.min(end)..end];
+        part.iter()
+            .flat_map(|f| self.side.map_or(&f[..], |n| &f[n..=n]))
+            .copied()
+    }
+    pub fn peak(&self, frames: Range<usize>) -> Frame {
+        self.values(frames)
+            .fold([0.; 2], |[lo, hi], x| [lo.min(x), hi.max(x)])
+    }
+    /// The mean of the squares.
+    pub fn power(&self, frames: Range<usize>) -> f64 {
+        let (sum, count) = self.values(frames).fold((0., 0), |(sum, n), x| {
+            (sum + f64::from(x) * f64::from(x), n + 1)
+        });
+        sum / f64::from(count.max(1))
+    }
+    /// The same part of the same recording.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.audio, &other.audio)
+            && Arc::ptr_eq(&self.peaks, &other.peaks)
+            && (&self.part, self.side) == (&other.part, other.side)
+    }
 }
 #[derive(Default, Clone)]
 pub struct MediaPool {
@@ -256,14 +287,7 @@ impl MediaPool {
         if let Some(right) = &clip.right {
             let right = parent(path).join(&right.media).canonicalize()?;
             let key = (parent(path).join(&clip.media).canonicalize()?, hz);
-            let range = (
-                clip.offset,
-                clip.frames,
-                bins,
-                None,
-                Some(right),
-                Measure::Peak,
-            );
+            let range = (clip.offset, clip.frames, bins, None, Some(right));
             if let Some(tile) = self.held(&key, &range) {
                 return Ok(tile);
             }
@@ -271,7 +295,7 @@ impl MediaPool {
             return self.hold(key, range, widest(&sides[0], &sides[1]));
         }
         let side = clip.props.channel.map(usize::from);
-        self.tile(path, hz, clip, &clip.media, (bins, side, Measure::Peak))
+        self.tile(path, hz, clip, &clip.media, bins, side)
     }
     /// One tile per side of the clip, so a mono clip has one and stereo two.
     pub fn peak_tiles(
@@ -281,41 +305,37 @@ impl MediaPool {
         clip: &Clip,
         bins: usize,
     ) -> Result<Vec<Arc<Vec<Frame>>>> {
-        self.sides(path, hz, clip, bins, Measure::Peak)
+        let all = self.sounds(path, hz, clip, bins)?;
+        Ok(all.into_iter().map(|s| s.peaks).collect())
     }
-    /// The same with the root mean square, as far below zero as above.
-    pub fn power_tiles(
-        &mut self,
-        path: &Path,
-        hz: u32,
-        clip: &Clip,
-        bins: usize,
-    ) -> Result<Vec<Arc<Vec<Frame>>>> {
-        self.sides(path, hz, clip, bins, Measure::Power)
-    }
-    fn sides(
-        &mut self,
-        path: &Path,
-        hz: u32,
-        clip: &Clip,
-        bins: usize,
-        measure: Measure,
-    ) -> Result<Vec<Arc<Vec<Frame>>>> {
+    /// The recording and its peaks for every side of the clip.
+    pub fn sounds(&mut self, path: &Path, hz: u32, clip: &Clip, bins: usize) -> Result<Vec<Sound>> {
         let key = (parent(path).join(&clip.media).canonicalize()?, hz);
         let wide = self.files.get(&key).ok_or("unprepared media")?.wide;
-        let right = match &clip.right {
-            Some(right) => &right.media,
-            None if wide && clip.props.channel.is_none() => &clip.media,
-            None => {
-                let side = clip.props.channel.map(usize::from);
-                let one = self.tile(path, hz, clip, &clip.media, (bins, side, measure))?;
-                return Ok(vec![one]);
+        let sides = match &clip.right {
+            Some(right) => vec![(&clip.media, Some(0)), (&right.media, Some(1))],
+            None if wide && clip.props.channel.is_none() => {
+                vec![(&clip.media, Some(0)), (&clip.media, Some(1))]
             }
+            None => vec![(&clip.media, clip.props.channel.map(usize::from))],
         };
-        Ok(vec![
-            self.tile(path, hz, clip, &clip.media, (bins, Some(0), measure))?,
-            self.tile(path, hz, clip, right, (bins, Some(1), measure))?,
-        ])
+        let mut out = Vec::new();
+        for (media, side) in sides {
+            let peaks = self.tile(path, hz, clip, media, bins, side)?;
+            let key = (parent(path).join(media).canonicalize()?, hz);
+            out.push(Sound {
+                audio: self
+                    .files
+                    .get(&key)
+                    .ok_or("unprepared media")?
+                    .audio
+                    .clone(),
+                part: clip.offset as usize..(clip.offset + clip.frames) as usize,
+                side,
+                peaks,
+            });
+        }
+        Ok(out)
     }
     fn tile(
         &mut self,
@@ -323,15 +343,16 @@ impl MediaPool {
         hz: u32,
         clip: &Clip,
         media: &Path,
-        (bins, side, measure): (usize, Option<usize>, Measure),
+        bins: usize,
+        side: Option<usize>,
     ) -> Result<Arc<Vec<Frame>>> {
         let key = (parent(path).join(media).canonicalize()?, hz);
-        let range = (clip.offset, clip.frames, bins, side, None, measure);
+        let range = (clip.offset, clip.frames, bins, side, None);
         if let Some(tile) = self.held(&key, &range) {
             return Ok(tile);
         }
         let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        let tile = tile(audio, clip, bins, side, measure)?;
+        let tile = peaks(audio, clip, bins, side)?;
         self.hold(key, range, tile)
     }
     fn held(&self, key: &(PathBuf, u32), range: &Tile) -> Option<Arc<Vec<Frame>>> {
@@ -382,7 +403,7 @@ impl MediaPool {
         let of = |media: &Path, side| {
             let key = (parent(path).join(media).canonicalize()?, hz);
             let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-            tile(audio, clip, bins, side, Measure::Peak)
+            peaks(audio, clip, bins, side)
         };
         match &clip.right {
             Some(right) => Ok(widest(
@@ -398,13 +419,7 @@ fn widest(a: &[Frame], b: &[Frame]) -> Vec<Frame> {
     both.map(|(a, b)| [a[0].min(b[0]), a[1].max(b[1])])
         .collect()
 }
-fn tile(
-    audio: &[Frame],
-    clip: &Clip,
-    bins: usize,
-    side: Option<usize>,
-    measure: Measure,
-) -> Result<Vec<Frame>> {
+fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Result<Vec<Frame>> {
     let end = clip
         .offset
         .checked_add(clip.frames)
@@ -419,16 +434,11 @@ fn tile(
     let mut peaks = Vec::with_capacity(n);
     for i in 0..n {
         let part = &samples[i * samples.len() / n..(i + 1) * samples.len() / n];
-        let values = part.iter().flat_map(|f| side.map_or(&f[..], |n| &f[n..=n]));
-        peaks.push(match measure {
-            Measure::Peak => values.fold([0f32; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]),
-            Measure::Power => {
-                let count = part.len() * side.map_or(2, |_| 1);
-                let sum = values.map(|&x| f64::from(x) * f64::from(x)).sum::<f64>();
-                let mean = (sum / count as f64).sqrt() as f32;
-                [-mean, mean]
-            }
-        });
+        peaks.push(
+            part.iter()
+                .flat_map(|f| side.map_or(&f[..], |n| &f[n..=n]))
+                .fold([0f32; 2], |[lo, hi], &x| [lo.min(x), hi.max(x)]),
+        );
     }
     Ok(peaks)
 }
