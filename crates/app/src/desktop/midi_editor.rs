@@ -19,6 +19,8 @@ pub(super) struct Editors {
     next: u64,
     /// What is chosen on the tracks of the Edit window.
     pub edit: Hand,
+    /// What the Pencil of the Edit window draws.
+    pub shape: Shape,
     pub held: Option<Held>,
     pub spot: Option<Spot>,
     /// The insertion point as a tick, and the cursor that stands for it. The
@@ -494,6 +496,10 @@ impl Studio {
                 (Kit::Pencil, Key::F10),
             ] {
                 if i.key_pressed(key) {
+                    // The same key goes through the shapes.
+                    if kit == Kit::Pencil && ed.kit == kit && !window::repeats(i) {
+                        ed.shape = ed.shape.next();
+                    }
                     ed.kit = kit;
                 }
             }
@@ -1916,12 +1922,20 @@ fn values(ui: &mut egui::Ui, value: &mut Value) {
     }
 }
 fn shapes(ui: &mut egui::Ui, ed: &mut Editor) {
+    if pencils(ui, &mut ed.shape) {
+        ed.kit = Kit::Pencil;
+    }
+}
+/// The shapes of the Pencil. Returns whether one was chosen.
+pub(super) fn pencils(ui: &mut egui::Ui, now: &mut Shape) -> bool {
+    let mut chosen = false;
     for (shape, name) in Shape::ALL {
-        if ui.selectable_label(ed.shape == shape, name).clicked() {
-            (ed.kit, ed.shape) = (Kit::Pencil, shape);
+        if ui.selectable_label(*now == shape, name).clicked() {
+            (*now, chosen) = (shape, true);
             ui.close();
         }
     }
+    chosen
 }
 fn midi_modes(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
     well(ui, at(o, 4., 6., 31., 103.));
