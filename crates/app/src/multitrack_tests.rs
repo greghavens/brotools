@@ -1030,8 +1030,13 @@ fn an_output_gap_counts_when_capture_began_late() -> Result<()> {
                 let late = Duration::from_secs_f64(0.1 + (n * 480) as f64 / 48048.);
                 capture.push(&[0.25; 480], epoch + late, Duration::ZERO);
             }
-            // Leave the writer real time to end the take.
-            thread::sleep(Duration::from_micros(if n < 990 { 100 } else { 10_000 }));
+            // In real time the writer sets the end long before capture gets
+            // there. It may have hardly run yet here.
+            let since = Instant::now();
+            while n >= 999 && take.shared.limit.load(Acquire) == take.shared.ceiling {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(1));
+            }
         }
         assert!(take.reached_out() && take.frames() < 478_080);
         let take = takes(take.finish()).remove(0);
