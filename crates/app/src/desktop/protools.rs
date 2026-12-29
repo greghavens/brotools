@@ -360,6 +360,9 @@ mod tests {
     }
     /// A generated document with one clip on one track.
     fn document() -> Vec<u8> {
+        document_with(None)
+    }
+    fn document_with(more: Option<Vec<u8>>) -> Vec<u8> {
         let one = 1u32.to_le_bytes();
         let names = [&one[..], &[2, 0, 0, 0, 0], &text("Tone.wav"), &[0; 4]].concat();
         let mut info = 48_000u32.to_le_bytes().to_vec();
@@ -382,15 +385,30 @@ mod tests {
         format.extend(48_000u32.to_le_bytes());
         format.extend([0; 20]);
         let row = |kind, body: &[u8]| [&one[..], &block(kind, body)].concat();
-        let tables = [
+        let mut tables = vec![
             block(0x1028, &format),
             block(0x1004, &media),
             block(0x262a, &row(0x2629, &clip)),
             block(0x1054, &row(0x1052, &list)),
             block(0x1015, &row(0x1014, &track)),
         ];
+        tables.extend(more);
         let mut raw = b"\x030010111100101011\0\x05\0".to_vec();
+        // The first block says where the last one starts, and that one where the
+        // others do.
+        let mut index = (tables.len() as u32).to_le_bytes().to_vec();
+        let mut start = raw.len() as u32 + 11;
+        for table in &tables {
+            index.extend([&one[..], &table[7..9], &[255; 4], &[0; 5], &one].concat());
+            index.extend([1, 4, 0, 1, 0]);
+            index.extend(start.to_le_bytes());
+            index.extend([0; 6]);
+            start += table.len() as u32;
+        }
+        raw.extend([0x5a, 1, 0, 4, 0, 0, 0]);
+        raw.extend(start.to_le_bytes());
         raw.extend(tables.concat());
+        raw.extend(block(2, &index));
         assert!(raw.len() < 4096, "one page needs no mask");
         raw
     }
@@ -545,7 +563,7 @@ mod tests {
         beat.extend([0; 2]);
         beat.extend(90f64.to_le_bytes());
         beat.extend([0; 8]);
-        let raw = [document(), block(0x2028, &beat)].concat();
+        let raw = document_with(Some(block(0x2028, &beat)));
         let Song {
             dir: _dir,
             path: _,
