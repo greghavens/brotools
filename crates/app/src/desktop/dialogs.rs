@@ -14,6 +14,7 @@ pub(super) enum Dialog {
     Revert,
     Tracks(Vec<Row>),
     Scroll { typed: String, at: usize },
+    Count(count::Count),
 }
 pub(super) struct Fresh {
     name: String,
@@ -400,6 +401,10 @@ impl Studio {
                 saving.show(ui);
                 buttons(ui, "OK", &mut ok, &mut done);
             }
+            Dialog::Count(count) => {
+                count.form(ui);
+                buttons(ui, "OK", &mut ok, &mut done);
+            }
             Dialog::Revert => {
                 ui.heading("Revert to Saved");
                 ui.label("Discard every change since this session was last saved?");
@@ -471,6 +476,10 @@ impl Studio {
                         self.dialog = Some(dialog);
                     }
                 }
+                Ok(())
+            }
+            Dialog::Count(count) => {
+                self.count = count.clone();
                 Ok(())
             }
             Dialog::Revert => self.revert(),
