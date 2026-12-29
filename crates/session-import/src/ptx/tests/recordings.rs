@@ -1,6 +1,6 @@
 //! New recordings that go into the list of a session.
 use super::super::{
-    local_audio, recordings as writer,
+    Before, Earlier, local_audio, recordings as writer,
     tree::{self, Node, Part},
 };
 use super::*;
@@ -751,6 +751,7 @@ fn oversized_models_and_sessions_take_no_recording() {
         home: &song.dir.path().join("Song"),
         local: local_audio(&song.file("")).unwrap(),
         times: Default::default(),
+        most: usize::MAX,
     };
     let doc = Document::decode(&song.raw).unwrap();
     let fresh = || tree::Document::read(&song.raw).unwrap();
@@ -767,7 +768,7 @@ fn oversized_models_and_sessions_take_no_recording() {
     assert_eq!(
         refused[0],
         (
-            "Two.wav".into(),
+            "Audio Files/Two.wav".into(),
             "new recording, the session file would get too large"
         )
     );
@@ -809,6 +810,7 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             home: &song.dir.path().join("Song"),
             local: local_audio(&song.file("")).unwrap(),
             times: Default::default(),
+            most: usize::MAX,
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
@@ -901,4 +903,172 @@ fn a_save_elsewhere_lists_the_dates_of_the_copies() {
         assert_eq!(said(record).dates, [stored_date(&copy); 2]);
     }
     assert!(records(&raw)[..2] == records(&song.raw)[..]);
+}
+
+#[test]
+fn trimmed_clips_share_the_room_as_well() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox.wav"), MONO, 48_000, 9_000);
+    let cuts = 50;
+    for n in 0..cuts {
+        let vox = clip("Vox.wav", 900_000 + n * 1_000, n * 10, 100 + n);
+        song.track("Mono").clips.push(vox);
+    }
+    let folder = song.file("");
+    let project = song.original.project();
+    let save = |most| {
+        let earlier = Earlier {
+            most,
+            ..Before::Nothing.into()
+        };
+        super::super::save(&song.raw, &folder, false, project, &song.now, earlier).unwrap()
+    };
+    let all = save(1 << 20);
+    assert!(all.missing.is_empty());
+    let rows = |raw: &[u8]| Document::decode(raw).unwrap().clips.len();
+    assert_eq!(rows(&all.bytes), 4 + 1 + cuts as usize);
+    // Room for the take and a few of its cuts, but not for all. The track stays
+    // as it was then, and the take has no place in the list.
+    let none = save(song.raw.len() + 5_000);
+    assert_eq!(none.missing, ["Mono: clips"]);
+    assert!(none.bytes == song.raw);
+}
+/// A clip that brings far more than it needs.
+fn heavy(mut row: Vec<u8>) -> Vec<u8> {
+    row.extend([0; 15_000]);
+    let size = row.len() as u32 - 7;
+    row[3..7].copy_from_slice(&size.to_le_bytes());
+    row
+}
+/// Every new row is paid for before it is made.
+#[test]
+fn padded_clips_run_out_of_room_before_they_are_made() {
+    let mut raw = blocks(0);
+    let heavy = heavy(part("b", 40_000, 10_000, 0, 0));
+    raw[1] = list(
+        0x262a,
+        &[
+            part("a", 1000, 24_000, 0, 0),
+            heavy,
+            part("w.L", 0, 48_000, 1, 0),
+            part("w.R", 0, 48_000, 1, 1),
+        ],
+    );
+    let mut song = Song::new(&raw);
+    let old = song.track("Mono").clips.last().unwrap().clone();
+    assert_eq!((old.offset, old.frames), (40_000, 10_000));
+    for n in 1..=100 {
+        let mut cut = old.clone();
+        cut.start += n * 20_000;
+        cut.frames -= n;
+        song.track("Mono").clips.push(cut);
+    }
+    let folder = song.file("");
+    let project = song.original.project();
+    let save = |most| {
+        let earlier = Earlier {
+            most,
+            ..Before::Nothing.into()
+        };
+        super::super::save(&song.raw, &folder, false, project, &song.now, earlier).unwrap()
+    };
+    assert!(save(4 << 20).missing.is_empty());
+    let none = save(1 << 20);
+    assert_eq!(none.missing, ["Mono: clips"]);
+    assert!(none.bytes == song.raw);
+}
+
+#[test]
+fn a_take_that_the_earlier_save_brings_back_is_not_named() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("vox.wav"), MONO, 48_000, 900);
+    if song.file("Vox.wav").exists() {
+        // The disk does not tell the names apart.
+        return;
+    }
+    song.track("Mono")
+        .clips
+        .push(clip("vox.wav", 900_000, 0, 900));
+    let out = song.original.rewrite(&song.now).unwrap();
+    assert!(out.missing.is_empty());
+    song.original.replace(out).unwrap();
+    take(&song.file("Vox.wav"), (1, 32, Float), 48_000, 900);
+    song.track("Mono")
+        .clips
+        .push(clip("Vox.wav", 950_000, 0, 900));
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["Mono: clips".into(), format!("Vox.wav: {ALONE}")]);
+    assert_eq!(listed(&saved), ["Mono.wav", "Wide.wav", "vox.wav"]);
+}
+
+#[test]
+fn a_date_that_changes_during_a_save_elsewhere_stops_it() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox.wav"), MONO, 48_000, 900);
+    song.track("Mono")
+        .clips
+        .push(clip("Vox.wav", 900_000, 0, 900));
+    let away = song.dir.path().join("Away");
+    fs::create_dir(&away).unwrap();
+    let far = away.join("Far.ptx");
+    let save = |meanwhile: &dyn Fn()| {
+        let out = song.original.rewrite(&song.now).unwrap();
+        let plan = song.original.plan_copies(&far, &out).unwrap();
+        let original = &song.original;
+        original.save_as_while(&far, out, &plan, &song.now, meanwhile)
+    };
+    let touch = || {
+        let copy = away.join("Audio Files/Vox.wav");
+        let copy = fs::File::options().write(true).open(copy).unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        copy.set_modified(old).unwrap();
+    };
+    assert!(save(&touch).is_err());
+    assert!(!far.exists());
+    save(&|| ()).unwrap();
+    let raw = fs::read(&far).unwrap();
+    let copy = away.join("Audio Files/Vox.wav");
+    assert_eq!(said(&records(&raw)[2]).dates, [stored_date(&copy); 2]);
+}
+
+#[test]
+fn a_track_that_is_not_written_gives_its_room_back() {
+    let mut raw = blocks(0);
+    raw[1] = list(
+        0x262a,
+        &[
+            part("a", 1000, 24_000, 0, 0),
+            part("b", 40_000, 10_000, 0, 0),
+            heavy(part("w.L", 0, 48_000, 1, 0)),
+            part("w.R", 0, 48_000, 1, 1),
+        ],
+    );
+    let mut song = Song::new(&raw);
+    // Stereo tracks are written first.
+    let old = song.track("Wide").clips[0].clone();
+    for n in 1..=100 {
+        let mut cut = old.clone();
+        cut.start += n * 100_000;
+        cut.frames -= n;
+        song.track("Wide").clips.push(cut);
+    }
+    song.track("Mono").clips.last_mut().unwrap().frames -= 1_000;
+    let folder = song.file("");
+    // It runs out with a different rest every time.
+    for n in 0..64 {
+        let earlier = Earlier {
+            most: (1 << 20) + n * 250,
+            ..Before::Nothing.into()
+        };
+        let project = song.original.project();
+        let now = &song.now;
+        let out = super::super::save(&song.raw, &folder, false, project, now, earlier).unwrap();
+        assert!(
+            !out.missing.iter().any(|l| l.starts_with("Mono")),
+            "{n}: {:?}",
+            out.missing
+        );
+        assert!(out.missing.iter().any(|l| l.ends_with(": clips")), "{n}");
+        assert_eq!(Document::decode(&out.bytes).unwrap().clips.len(), 4 + 1);
+    }
 }
