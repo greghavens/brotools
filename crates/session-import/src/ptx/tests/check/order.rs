@@ -14,6 +14,9 @@ pub struct Tracks {
     pub numbers: Vec<u32>,
     /// The numbers they have in window layouts.
     pub layouts: Vec<Vec<usize>>,
+    /// Where the numbers in strips are: the place, the row, the row at the end, and
+    /// the rows of the playlists with its own first.
+    pub spots: BTreeMap<Id, Vec<usize>>,
     pub facts: BTreeMap<Id, Vec<(&'static str, Vec<u8>)>>,
 }
 
@@ -35,6 +38,62 @@ fn along(d: &[u8], inside: Span, path: &[u16]) -> Vec<Span> {
         [] => own.collect(),
         rest => own.flat_map(|span| along(d, span, rest)).collect(),
     }
+}
+
+/// A strip without its numbers, which have to be those of its place and row, and
+/// the rows of the other playlists that it has.
+fn unnumbered(
+    d: &[u8],
+    (kind, span): (u16, Span),
+    place: usize,
+    row: usize,
+) -> (Vec<u8>, Vec<usize>, Vec<usize>) {
+    let mut spots = Vec::new();
+    let mut out = d[span.0..span.1].to_vec();
+    let mut blank = |at: usize, want: usize| {
+        assert_eq!(number(d, at, 4), want, "strip {place}");
+        out[at - span.0..at - span.0 + 4].fill(0xee);
+        spots.push(at);
+    };
+    let kids = blocks(d, span);
+    let last = |kind| kids.iter().rfind(|b| b.0 == kind).unwrap().1;
+    let mut places = kids
+        .iter()
+        .flat_map(|b| along(d, b.1, &[0x200a, 0x2015, 0x2434]));
+    blank(places.next().unwrap().1, place + 1);
+    assert_eq!(places.next(), None);
+    // Where the row is, and where the numbers of the playlists are.
+    let (own, count, again) = match kind {
+        0x261c => {
+            let at = last(0x261b).1;
+            let mut end = last(0x200b).1 + 6;
+            for _ in 0..2 {
+                end += 2 + 20 * number(d, end, 2);
+            }
+            (at, number(d, at + 4, 2), end + 7)
+        }
+        0x2621 => {
+            // From the back, where the next block starts.
+            let end = last(0x2010).0 - 10;
+            let fits = |n: &usize| number(d, end - 4 * n - 2, 2) == *n;
+            let count = (1..60).find(fits).unwrap();
+            (end - 4 * count - 6, count, last(0x2611).1 + 199)
+        }
+        _ => return (out, vec![], spots),
+    };
+    blank(own, row);
+    blank(again, row);
+    let all = (0..count).map(|n| own + 6 + 4 * n);
+    let (mine, others) = all.partition::<Vec<_>, _>(|at| number(d, *at, 4) == row);
+    assert_eq!(mine.len(), 1);
+    blank(mine[0], row);
+    let others = others.into_iter().map(|at| {
+        let other = number(d, at, 4);
+        blank(at, other);
+        other
+    });
+    let others = others.collect();
+    (out, others, spots)
 }
 
 /// The row of an audio track, and its playlists in place of their numbers.
@@ -101,10 +160,34 @@ pub fn tracks(raw: &[u8]) -> Tracks {
     let strips = blocks(d, s.top(0x2624).unwrap());
     assert_eq!(strips.len(), count);
     let mut kinds = BTreeMap::<u16, Vec<Id>>::new();
-    for ((kind, strip), id) in strips.into_iter().zip(&order) {
+    let all = strips.iter().map(|s| s.0).collect::<Vec<_>>();
+    let total = |kind| all.iter().filter(|k| **k == kind).count();
+    let mut taken = std::collections::BTreeSet::new();
+    let mut strip_facts = Vec::new();
+    let mut spots = BTreeMap::new();
+    for (place, ((kind, strip), id)) in strips.into_iter().zip(&order).enumerate() {
         assert_eq!(first_id(d, strip).0, *id);
-        add("strip", *id, strip);
-        kinds.entry(kind).or_default().push(*id);
+        let own = kinds.entry(kind).or_default();
+        let (bytes, others, own_spots) = unnumbered(d, (kind, strip), place, own.len());
+        spots.insert(*id, own_spots);
+        strip_facts.push((*id, ("strip", bytes)));
+        let (table, row) = match kind {
+            0x261c => (0x1015, 0x1014),
+            _ => (0x1058, 0x1057),
+        };
+        let rows = s.top(table).map_or(vec![], |t| s.kids(t, row));
+        for other in others {
+            // Rows behind those of the tracks, each of one track.
+            assert!(other >= total(kind) && taken.insert((kind, other)));
+            let (a, z) = rows[other];
+            let end = if kind == 0x261c {
+                a + 4 + number(d, a, 4)
+            } else {
+                z
+            };
+            strip_facts.push((*id, ("other playlist", d[a..end].to_vec())));
+        }
+        own.push(*id);
     }
     // Rows that belong to nobody for certain are not held against a track.
     let clear = s.top(0x2004).map_or(0, |t| s.kids(t, 0x2005).len())
@@ -148,6 +231,9 @@ pub fn tracks(raw: &[u8]) -> Tracks {
             order.iter().zip(rows).for_each(|(id, r)| add(what, *id, r));
         }
     }
+    for (id, fact) in strip_facts {
+        facts.get_mut(&id).unwrap().push(fact);
+    }
     let groups = along(d, (20, d.len()), &[0x202b, 0x202a]);
     for (n, (a, _)) in groups.into_iter().enumerate() {
         let name = number(d, a, 4);
@@ -189,6 +275,7 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         inputs: (rows(0x2004, 0x2005), rows(0x1058, 0x1057)),
         numbers,
         layouts,
+        spots,
         facts,
     }
 }
