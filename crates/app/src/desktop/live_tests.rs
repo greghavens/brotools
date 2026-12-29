@@ -465,6 +465,52 @@ fn a_disk_that_cannot_keep_up_is_told_with_tracks_and_length() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_that_falls_silent_during_a_stop_is_told() -> Result<()> {
+    for silent in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[2]);
+        desk.record()?;
+        desk.step(40);
+        // No error, but no block either.
+        let intake = match silent {
+            true => desk.ends.borrow_mut().1.take(),
+            false => None,
+        };
+        desk.step(40);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        drop(intake);
+        let status = &desk.studio.status;
+        let kept = clock(desk.clips(2)[0].frames, RATE);
+        let told = format!(
+            "Recorded 1 track · Snare cut short, {kept} kept: the last of the input never came in"
+        );
+        assert_eq!(status, if silent { &told } else { "Recorded 1 track" });
+    }
+    Ok(())
+}
+#[test]
+fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
+    let mut desk = Desk::new()?;
+    split_pair(&mut desk)?;
+    desk.arm(&[1]);
+    desk.record()?;
+    let name = desk.studio.doc.as_ref().unwrap().tracks[1].name.clone();
+    // The first side has no file at all.
+    let mut takes = finished(&mut desk);
+    takes.retain(|t| t.track == 2);
+    let [take] = &mut takes[..] else { panic!() };
+    (take.partial, take.cause, take.kept) = (true, "", 24_000);
+    take.notices = "playback device failed".into();
+    let takes = takes.into_iter().map(|t| (t, Err("unreadable".into())));
+    let told = desk.studio.place_live((takes.collect(), vec![]), None);
+    let wanted = format!(
+        "Error · Recorded 0 tracks · {name} cut short, 00:00:00.500 kept · playback device failed · "
+    );
+    assert!(told.starts_with(&wanted), "{told}");
+    Ok(())
+}
+#[test]
 fn a_split_pair_cut_short_is_named_once() -> Result<()> {
     let mut desk = Desk::new()?;
     split_pair(&mut desk)?;
