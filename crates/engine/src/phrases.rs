@@ -215,10 +215,11 @@ fn kind(e: &Event) -> (u8, Option<u8>) {
 }
 /// Whether an event means something only along with others of another kind:
 /// banks and programs, numbered parameters, modes of a channel and system data.
+/// Each time a pedal goes up it ends notes, whatever comes after.
 fn chained(e: &Event) -> bool {
     let number = e.data.first().copied().unwrap_or(0);
     match e.status >> 4 {
-        0xb => matches!(number, 0 | 6 | 32 | 38 | 96..=101 | 120..),
+        0xb => matches!(number, 0 | 6 | 32 | 38 | 64 | 66 | 69 | 96..=101 | 120..),
         high => matches!(high, 0xc | 0xf),
     }
 }
