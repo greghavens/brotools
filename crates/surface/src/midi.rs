@@ -13,11 +13,11 @@ use midir::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Messages held between two polls. A unit cannot send this many in a second.
@@ -105,9 +105,46 @@ fn list<T: MidiIO>(io: &T, id: fn(&T::Port) -> String) -> List<T::Port> {
 }
 /// Held from asking for a list until the register knows it, so none can
 /// overtake another. The window never waits for this, only for the register.
+/// Nor does a port that is open: the system may never answer the one before.
+static TURN: Mutex<()> = Mutex::new(());
 fn turn() -> MutexGuard<'static, ()> {
-    static TURN: Mutex<()> = Mutex::new(());
     lock(&TURN)
+}
+fn free_turn() -> Option<MutexGuard<'static, ()>> {
+    match TURN.try_lock() {
+        Ok(turn) => Some(turn),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+/// For the thread that also serves the surfaces that are open.
+fn turn_soon() -> Result<MutexGuard<'static, ()>, String> {
+    let begun = Instant::now();
+    loop {
+        if let Some(turn) = free_turn() {
+            return Ok(turn);
+        }
+        if begun.elapsed() >= SOON {
+            return Err("the MIDI system is busy".into());
+        }
+        std::thread::sleep(SOON / 20);
+    }
+}
+const SOON: Duration = Duration::from_millis(100);
+/// Lists the inputs and tells the register at once, before anything else can
+/// fail: it has to know what was missing. Only with the turn.
+fn inputs<T>(
+    from: &MidiInput,
+    look: impl FnOnce(&mut Inputs, &[Listed]) -> T,
+) -> (List<MidiInputPort>, T) {
+    let list = list(from, MidiInputPort::id);
+    let seen = called(|c| look(&mut c.0, &list.listed));
+    (list, seen)
+}
+fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
+    let list = list(to, MidiOutputPort::id);
+    let names = called(|c| c.1.names(&list.listed));
+    (list, names)
 }
 
 impl Ports for Midi {
@@ -119,21 +156,17 @@ impl Ports for Midi {
     }
     fn names(&mut self) -> Result<Names, String> {
         let _turn = turn();
-        let sources = list(&input()?, MidiInputPort::id);
-        let sinks = list(&output()?, MidiOutputPort::id);
-        Ok(called(|c| Names {
-            inputs: c.0.look(&sources.listed),
-            outputs: c.1.names(&sinks.listed),
-        }))
+        Ok(Names {
+            inputs: inputs(&input()?, Inputs::look).1,
+            outputs: outputs(&output()?).1,
+        })
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
-        let turn = turn();
+        let turn = turn_soon()?;
         let (from, to) = (input()?, output()?);
-        let sources = list(&from, MidiInputPort::id);
-        let sinks = list(&to, MidiOutputPort::id);
+        let (sources, inputs) = inputs(&from, Inputs::look);
+        let (sinks, outputs) = outputs(&to);
         let (at, out, claim) = called(|c| {
-            let inputs = c.0.look(&sources.listed);
-            let outputs = c.1.names(&sinks.listed);
             let mut known = lock(&self.known);
             let at = known.0.locate(&pair.input, &sources.listed, &inputs)?;
             let claim = Claim::new(&sources.listed[at], "by a control surface")?;
@@ -205,13 +238,11 @@ impl Port for Open {
     }
     fn check(&mut self) -> Result<(), String> {
         // midir reports no removals, so ask for the same port again.
-        let turn = turn();
-        let sources = list(&input()?, MidiInputPort::id);
-        let sinks = list(&output()?, MidiOutputPort::id);
-        called(|c| {
-            c.0.look(&sources.listed);
-            c.1.names(&sinks.listed);
-        });
+        let Some(turn) = free_turn() else {
+            return Ok(());
+        };
+        let sources = inputs(&input()?, Inputs::look).0;
+        let sinks = outputs(&output()?).0;
         drop(turn);
         // Only this unit looks at these, one list after the other.
         let mut known = lock(&self.known);
@@ -232,8 +263,7 @@ pub struct MidiKeys;
 impl Source for MidiKeys {
     fn names(&self) -> Result<Vec<Found>, String> {
         let _turn = turn();
-        let list = list(&input()?, MidiInputPort::id);
-        Ok(called(|c| c.0.found(&list.listed)))
+        Ok(inputs(&input()?, Inputs::found).1)
     }
     fn expect(&self, names: &[String], seen: &[Found]) {
         called(|c| c.0.play(names, seen, REUSED));
@@ -241,11 +271,11 @@ impl Source for MidiKeys {
     fn open(&self, name: &str, gate: Keys) -> Result<Box<dyn Line>, String> {
         let turn = turn();
         let from = input()?;
-        let List { listed, ports } = list(&from, MidiInputPort::id);
-        let (at, since) = called(|c| {
-            let at = c.0.open(name, &listed)?;
-            Ok::<_, String>((at, c.0.since(&listed[at])))
-        })?;
+        let (List { listed, ports }, found) = inputs(&from, |all, listed| {
+            let at = all.open(name, listed)?;
+            Ok::<_, String>((at, all.since(&listed[at])))
+        });
+        let (at, since) = found?;
         drop(turn);
         let claim = Claim::new(&listed[at], "for notes")?;
         let arrive =
@@ -272,16 +302,17 @@ struct Played {
 impl Line for Played {
     fn watch(&self) -> Watch {
         let (port, since) = (self.port.clone(), self.since);
-        Box::new(move || {
-            let _turn = turn();
-            let listed = list(&input()?, MidiInputPort::id).listed;
-            let here = called(|c| {
-                c.0.look(&listed);
-                c.0.since(&port) == since
-            });
-            here.then_some(())
-                .ok_or_else(|| "the keyboard was disconnected".into())
-        })
+        Box::new(move || still(&port, since))
+    }
+}
+fn still(port: &Listed, since: Option<u64>) -> Result<(), String> {
+    // Whoever has the turn brings the next list.
+    if let Some(_turn) = free_turn() {
+        inputs(&input()?, Inputs::look);
+    }
+    match called(|c| c.0.since(port)) == since {
+        true => Ok(()),
+        false => Err("the keyboard was disconnected".into()),
     }
 }
 
@@ -300,6 +331,32 @@ mod tests {
         let _again = Claim::new(&port, "for notes").unwrap();
         assert!(Claim::new(&twin, "by a control surface").is_err());
         drop(other);
+    }
+    /// A scan that never comes back has the turn. Nothing that is open waits
+    /// for it, but what other lists have shown still counts.
+    #[test]
+    fn a_system_that_does_not_answer_stops_no_open_port() {
+        let port = ("Still there".to_owned(), "7:0".to_owned());
+        let since = called(|c| {
+            c.0.look(std::slice::from_ref(&port));
+            c.0.since(&port)
+        });
+        assert!(since.is_some());
+        let stalled = turn();
+        let (to, done) = sync_channel(1);
+        let watched = port.clone();
+        std::thread::spawn(move || to.send((still(&watched, since), turn_soon().err())));
+        let (watch, open) = done.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(watch, Ok(()));
+        assert_eq!(open.unwrap(), "the MIDI system is busy");
+        // It was away for one list and came back.
+        called(|c| {
+            c.0.look(&[]);
+            c.0.look(std::slice::from_ref(&port));
+        });
+        assert!(still(&port, since).is_err());
+        drop(stalled);
+        assert!(turn_soon().is_ok());
     }
     #[test]
     fn port_names_do_not_depend_on_the_order_of_plugging_in() {
