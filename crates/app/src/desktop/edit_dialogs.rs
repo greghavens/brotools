@@ -20,6 +20,7 @@ pub(super) enum Dialog {
     },
     /// Milliseconds that each cut lies ahead of the grid.
     Grid(u32),
+    Beat(beats::Ask),
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -32,6 +33,7 @@ impl Dialog {
             Self::Unloop => "Remove or Flatten Clip Loops",
             Self::Rename { .. } => "Name",
             Self::Grid(_) => "Pre-Separate Amount",
+            Self::Beat(_) => "Bar|Beat Markers",
         }
     }
 }
@@ -305,6 +307,12 @@ impl Studio {
                     done |= press(ui, at(ui, 59., 12., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 59., 97., 17., 78.), "OK", true);
                 }),
+                Dialog::Beat(ask) => sized(ui, 124., 300., |ui| {
+                    let place = at(ui, 8., 16., 84., 268.);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| ask.show(ui));
+                    done |= press(ui, at(ui, 96., 124., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 96., 209., 17., 78.), "OK", true);
+                }),
                 Dialog::Shift(shift) => sized(ui, 261., 245., |ui| {
                     shift_fields(ui, shift, &bars);
                     done |= press(ui, at(ui, 232., 70., 17., 78.), "Cancel", false);
@@ -413,6 +421,7 @@ impl Studio {
         }
         let command = match dialog {
             Dialog::Locked(edit) => return self.allow(*edit),
+            Dialog::Beat(ask) => return self.identify(ask),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),

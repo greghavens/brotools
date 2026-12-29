@@ -95,6 +95,8 @@ pub struct Score {
 
 #[derive(Clone)]
 struct Clock {
+    /// The frame of the first tick.
+    start: u64,
     rate: u32,
     ppq: u16,
     // Tick, accumulated microseconds times PPQ, microseconds per quarter.
@@ -106,6 +108,13 @@ impl Clock {
         let mut division = None;
         let mut count = 0;
         let mut changes = BTreeMap::from([(0, 500_000)]);
+        if let Some(song) = &doc.song {
+            song.validate()?;
+            division = Some((1, song.ppq));
+            for event in song.events.iter().filter(|e| e.meta == Some(0x51)) {
+                changes.insert(event.tick, event.tempo());
+            }
+        }
         for track in &doc.tracks {
             let Some(m) = &track.midi else { continue };
             m.patch.validate()?;
@@ -150,6 +159,7 @@ impl Clock {
             previous = tick;
         }
         Ok(Some(Self {
+            start: doc.song.as_ref().map_or(0, |s| s.start),
             rate: doc.sample_rate,
             ppq,
             segments,
@@ -160,7 +170,11 @@ impl Clock {
         let (at, base, tempo) = self.segments[index];
         let numerator = (base + u128::from(tick - at) * u128::from(tempo)) * u128::from(self.rate);
         let denominator = u128::from(self.ppq) * 1_000_000;
-        Ok(u64::try_from((numerator + denominator / 2) / denominator)?)
+        let past = u64::try_from((numerator + denominator / 2) / denominator)?;
+        Ok(self
+            .start
+            .checked_add(past)
+            .ok_or("a tick beyond the timeline")?)
     }
 }
 
@@ -221,6 +235,15 @@ impl Score {
         if rate == 0 {
             return frame;
         }
+        let start = self.start();
+        let Some(frame) = frame.checked_sub(start) else {
+            // Ahead of the first bar the grid goes on at its tempo.
+            let step = u128::from(self.tempo_at_tick(0)) * u128::from(rate);
+            let whole = 1_000_000 * parts;
+            let n = (u128::from(start - frame) * whole * 2 + step - 1) / (step * 2);
+            let back = u64::try_from((n * step + whole / 2) / whole);
+            return back.map_or(0, |b| start.saturating_sub(b));
+        };
         let rate = u128::from(rate);
         let mut tempo = 500000u128;
         let mut ppq = 1u128;
@@ -260,7 +283,8 @@ impl Score {
             let numerator = (origin * parts + (t - at * parts) * speed) * rate;
             u64::try_from((numerator + denominator / 2) / denominator).ok()
         };
-        nearest(frame, boundary(prior).unwrap_or(frame), boundary(prior + 1))
+        let near = nearest(frame, boundary(prior).unwrap_or(frame), boundary(prior + 1));
+        start.saturating_add(near)
     }
 }
 
@@ -364,7 +388,8 @@ impl Score {
         if rate == 0 {
             return Err("invalid project rate".into());
         }
-        let elapsed = u128::from(frame) * u128::from(clock.ppq) * 1_000_000;
+        let past = u128::from(frame.saturating_sub(clock.start));
+        let elapsed = past * u128::from(clock.ppq) * 1_000_000;
         let i = clock
             .segments
             .partition_point(|s| s.1 * rate <= elapsed)
@@ -384,6 +409,24 @@ impl Score {
         let all = clock.segments.iter();
         all.filter_map(|s| Some((clock.frame(s.0).ok()?, s.2)))
             .collect()
+    }
+
+    /// The same by tick, with the microseconds up to there times the ticks in
+    /// a quarter note.
+    pub(super) fn tempo_events(&self) -> Vec<(u64, u128, u32)> {
+        let all = self.clock.as_ref().map(|c| c.segments.clone());
+        all.unwrap_or_else(|| vec![(0, 0, 500_000)])
+    }
+    /// Ticks in a frame at the first tempo.
+    pub(super) fn first_pace(&self) -> f64 {
+        self.clock.as_ref().map_or(0., |c| {
+            let quarter = f64::from(c.segments[0].2) * f64::from(c.rate) / 1e6;
+            f64::from(c.ppq) / quarter
+        })
+    }
+    /// The frame that the first bar begins at.
+    pub fn start(&self) -> u64 {
+        self.clock.as_ref().map_or(0, |c| c.start)
     }
 
     pub fn tempo_at_tick(&self, tick: u64) -> u32 {
@@ -412,6 +455,7 @@ impl Score {
             meters.insert(event.tick, (event.data[0], event.data[1]));
         }
         let idle = Clock {
+            start: 0,
             rate: doc.sample_rate,
             ppq: 960,
             segments: vec![(0, 0, 500_000)],
@@ -467,51 +511,62 @@ impl Score {
 }
 fn events(doc: &Session) -> impl Iterator<Item = &Event> {
     let sequences = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
-    sequences.flat_map(|m| m.events.iter())
+    let own = doc.song.iter().flat_map(|s| &s.events);
+    own.chain(sequences.flat_map(|m| m.events.iter()))
 }
 
 impl Session {
     /// Replace simultaneous tempo changes with one conductor event or delete
     /// the changes at this tick. The original opaque payload order is stable.
     pub fn set_tempo(&mut self, tick: u64, micros: Option<u32>) -> Result<()> {
-        let conductor = self
-            .tracks
-            .iter()
-            .position(|t| t.midi.is_some())
-            .ok_or("insert an instrument track before editing tempo")?;
+        let conductor = self.tracks.iter().position(|t| t.midi.is_some());
+        let conductor = conductor.filter(|_| self.song.is_none());
+        if conductor.is_none() && self.song.is_none() {
+            return Err("insert an instrument track before editing tempo".into());
+        }
         if micros.is_some_and(|m| !(1..=0x00ff_ffff).contains(&m)) {
             return Err("tempo must fit a positive 24-bit microsecond count".into());
         }
         let mut next = self.clone();
+        if let Some(song) = &mut next.song {
+            song.spread.retain(|t| *t != tick);
+            let events = &mut song.events;
+            events.retain(|e| !(e.tick == tick && e.meta == Some(0x51)));
+            if let Some(value) = micros {
+                let pos = events.partition_point(|e| e.tick < tick);
+                events.insert(pos, tempo_event(tick, value));
+            }
+        }
         for (i, t) in next.tracks.iter_mut().enumerate() {
             let Some(seq) = &mut t.midi else { continue };
             let is_tempo = |e: &Event| e.tick == tick && e.meta == Some(0x51);
-            if !(seq.events.iter().any(is_tempo) || i == conductor && micros.is_some()) {
+            if !(seq.events.iter().any(is_tempo) || Some(i) == conductor && micros.is_some()) {
                 continue;
             }
             let events = Arc::make_mut(&mut seq.events);
             events.retain(|e| !is_tempo(e));
-            if i == conductor
+            if Some(i) == conductor
                 && let Some(value) = micros
             {
                 let end = events.last_mut().ok_or("MIDI end event missing")?;
                 end.tick = end.tick.max(tick);
                 let pos = events.partition_point(|e| e.tick < tick);
-                events.insert(
-                    pos,
-                    Event {
-                        tick,
-                        status: 0xff,
-                        meta: Some(0x51),
-                        data: value.to_be_bytes()[1..].to_vec(),
-                    },
-                );
+                events.insert(pos, tempo_event(tick, value));
             }
         }
         Score::compile(&next)?;
         self.check_frozen(&next)?;
         *self = next;
         Ok(())
+    }
+}
+
+fn tempo_event(tick: u64, micros: u32) -> Event {
+    Event {
+        tick,
+        status: 0xff,
+        meta: Some(0x51),
+        data: micros.to_be_bytes()[1..].to_vec(),
     }
 }
 

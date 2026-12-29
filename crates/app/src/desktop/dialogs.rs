@@ -108,7 +108,7 @@ impl Row {
 /// The tracks these rows ask for, named apart from each other and from `doc`.
 fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
     let mut used: BTreeSet<_> = doc.tracks.iter().map(|t| t.name.clone()).collect();
-    let ppq = doc.tracks.iter().find_map(|t| Some(t.midi.as_ref()?.ppq));
+    let ppq = doc.ppq();
     let mut made = Vec::new();
     for row in rows {
         let typed = row.name.as_deref().map(str::trim);
@@ -228,6 +228,7 @@ impl Studio {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: fresh.depth,
+            song: None,
             split_stereo: !fresh.interleaved,
             version: 1,
             locations: vec![],

@@ -125,6 +125,9 @@ impl Session {
         if kept && midi::Score::compile(self)?.tempos() != midi::Score::compile(next)?.tempos() {
             return Err("the tempo cannot change while tracks are frozen".into());
         }
+        if kept && (self.has_clicks() || next.has_clicks()) && self.accents() != next.accents() {
+            return Err("the meter cannot change while a click may be frozen".into());
+        }
         Ok(())
     }
     /// A number no frozen track has.

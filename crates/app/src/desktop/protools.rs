@@ -628,6 +628,7 @@ mod tests {
                 timecode: Default::default(),
                 pan_depth: Default::default(),
                 bit_depth: Default::default(),
+                song: None,
                 split_stereo: false,
                 version: 1,
                 locations: vec![],

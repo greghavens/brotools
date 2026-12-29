@@ -281,6 +281,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        song: None,
         split_stereo: false,
         version: 1,
         sample_rate: rate.ok_or("no audio rate")?,

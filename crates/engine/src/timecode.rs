@@ -314,10 +314,11 @@ impl Session {
     /// Move all there is on the timeline later. Nothing changes its place among
     /// the rest, so locked clips and frozen audio come along.
     fn delay_all(&mut self, by: u64) -> Result<()> {
-        // Notes follow the bars, which keep counting from the start.
+        // Notes follow the bars. Those of a session with a tempo map of its own
+        // move with its first bar, and others count from the start.
         let own = |e: &crate::midi::Event| e.meta.is_none() || e.tick > 0 && e.meta != Some(0x2f);
         let mut all = self.tracks.iter().filter_map(|t| t.midi.as_ref());
-        if by > 0 && all.any(|m| m.events.iter().any(own)) {
+        if by > 0 && self.song.is_none() && all.any(|m| m.events.iter().any(own)) {
             return Err(
                 "notes and tempo changes follow the bars and cannot keep their \
                         timecode. Maintain the relative position instead."
@@ -359,6 +360,9 @@ impl Session {
                 let end = clip.start.checked_add(clip.frames);
                 end.ok_or("the session would be too long")?;
             }
+        }
+        if let Some(song) = &mut next.song {
+            late(&mut song.start)?;
         }
         for spot in &mut next.locations {
             late(&mut spot.start)?;

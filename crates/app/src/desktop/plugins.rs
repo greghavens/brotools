@@ -1467,6 +1467,7 @@ mod tests {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             split_stereo: false,
             version: 1,
             sample_rate: 48_000,
@@ -1523,6 +1524,7 @@ mod tests {
                 timecode: Default::default(),
                 pan_depth: Default::default(),
                 bit_depth: Default::default(),
+                song: None,
                 split_stereo: false,
             };
             let path = dir.path().join("Song").join("Song.brotools");

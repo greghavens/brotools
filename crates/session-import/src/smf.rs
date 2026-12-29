@@ -104,6 +104,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: brotools_engine::Depth::Int24,
+        song: None,
         split_stereo: false,
         version: 1,
         locations: vec![],
@@ -203,24 +204,38 @@ pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
         .filter_map(|t| t.midi.as_ref())
         .collect::<Vec<_>>();
     let first = tracks.first().ok_or("session has no MIDI tracks")?;
+    // A tempo map of its own goes first. The file begins at bar 1.
+    let song = doc.song.as_ref().map(|s| {
+        let mut events = s.events.clone();
+        events.push(Event {
+            tick: events.last().map_or(0, |e| e.tick),
+            status: 0xff,
+            meta: Some(0x2f),
+            data: vec![],
+        });
+        events
+    });
+    let count = tracks.len() + usize::from(song.is_some());
     let parent = to
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(b"MThd\0\0\0\x06")?;
-    for n in [first.format, u16::try_from(tracks.len())?, first.ppq] {
+    for n in [first.format, u16::try_from(count)?, first.ppq] {
         temp.write_all(&n.to_be_bytes())?
     }
     let mut remaining = MAX_EVENTS;
-    for m in tracks {
+    for events in song.iter().chain(tracks.iter().map(|m| &*m.events)) {
         remaining = remaining
-            .checked_sub(m.events.len())
+            .checked_sub(events.len())
             .ok_or("export exceeds MIDI event limit")?;
         let mut body = vec![];
         let mut last = 0;
-        for e in m.events.iter() {
-            var(&mut body, (e.tick - last) as u32);
+        for e in events {
+            let delta = u32::try_from(e.tick - last).ok().filter(|d| *d < 1 << 28);
+            let delta = delta.ok_or("a gap between tempo changes is too long for a MIDI file")?;
+            var(&mut body, delta);
             last = e.tick;
             body.push(e.status);
             if let Some(meta) = e.meta {

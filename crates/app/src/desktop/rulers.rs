@@ -44,9 +44,11 @@ impl<'a> Bars<'a> {
     pub fn new(doc: &Session, score: &'a Score) -> Self {
         let mut ppq = TICKS;
         let mut found = std::collections::BTreeMap::from([(0, (4u8, 4u32))]);
-        for m in doc.tracks.iter().filter_map(|t| t.midi.as_ref()) {
-            ppq = u64::from(m.ppq);
-            for e in m.events.iter().filter(|e| e.meta == Some(0x58)) {
+        let song = doc.song.iter().map(|s| (s.ppq, &s.events));
+        let tracks = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
+        for (own, events) in song.chain(tracks.map(|m| (m.ppq, &*m.events))) {
+            ppq = u64::from(own);
+            for e in events.iter().filter(|e| e.meta == Some(0x58)) {
                 // Beyond this no such note exists.
                 found.insert(e.tick, (e.data[0], 1 << e.data[1].min(7)));
             }
