@@ -463,10 +463,12 @@ impl Session {
         let times = new.copies(range.end - range.start, new.frames)?;
         let mut placed = Vec::new();
         for n in 0..times {
+            let at = range.start + n * new.frames;
+            let first = first_tick(&score, at)?;
             for (i, spot) in new.spots.iter().enumerate() {
-                let at = range.start + n * new.frames;
                 if *spot < range.end - at {
-                    placed.push((near_tick(&score, at + spot, &ticks)?, i));
+                    let same = first.checked_add(new.events[i].0.tick);
+                    placed.push((near_tick(&score, at + spot, &ticks, same)?, i));
                 }
             }
         }
@@ -670,13 +672,20 @@ fn sounding(notes: &[midi::Note]) -> usize {
     });
     count.max().unwrap_or(0) as usize
 }
-/// The tick of these that is played closest to a frame.
-fn near_tick(score: &Score, frame: u64, ticks: &Range<u64>) -> Result<u64> {
+/// The tick of these that is played closest to a frame. Several can play at
+/// once, and then it is this one if it is among them.
+fn near_tick(score: &Score, frame: u64, ticks: &Range<u64>, same: Option<u64>) -> Result<u64> {
     let next = first_tick(score, frame)?.clamp(ticks.start, ticks.end - 1);
     let last = next.saturating_sub(1).max(ticks.start);
-    let far =
-        |tick| Ok::<_, Box<dyn std::error::Error>>(score.frame_at_tick(tick)?.abs_diff(frame));
-    Ok(if far(last)? < far(next)? { last } else { next })
+    let same = same.filter(|tick| ticks.contains(tick));
+    let mut best = (u64::MAX, next);
+    for tick in same.into_iter().chain([next, last]) {
+        let far = score.frame_at_tick(tick)?.abs_diff(frame);
+        if far < best.0 {
+            best = (far, tick);
+        }
+    }
+    Ok(best.1)
 }
 /// How far into a range a tick is played.
 fn first_frame(score: &Score, tick: u64, range: &Range<u64>) -> Result<u64> {
