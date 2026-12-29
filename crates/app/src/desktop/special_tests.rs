@@ -719,11 +719,11 @@ fn a_place_between_ticks_costs_no_note() -> Result<()> {
     w.mark(20_010..20_010, (0, 3));
     w.studio.action(Action::Paste);
     w.fine();
-    let all = [(60, 0), (61, 200), (60, 401), (61, 601)];
+    let all = [(60, 0), (61, 200), (60, 401), (61, 600)];
     assert_eq!(notes(&w.now(), 3), all);
     let events = w.now().tracks[3].midi.clone().unwrap().events;
     let ends = events.iter().filter(|e| e.status == 0x80).map(|e| e.tick);
-    assert_eq!(ends.collect::<Vec<_>>(), [10, 210, 411, 611]);
+    assert_eq!(ends.collect::<Vec<_>>(), [10, 210, 411, 610]);
     Ok(())
 }
 #[test]
@@ -804,7 +804,7 @@ fn closing_an_uneven_gap_moves_notes_as_far_as_audio() -> Result<()> {
     Ok(())
 }
 #[test]
-fn each_note_goes_by_its_own_place_in_time() -> Result<()> {
+fn notes_move_back_together_between_ticks() -> Result<()> {
     let mut w = two_keys()?;
     // Ticks of 50 frames, of 100 from tick 480 on and of 25 from 482 on.
     set(&mut w, |d| {
@@ -817,7 +817,7 @@ fn each_note_goes_by_its_own_place_in_time() -> Result<()> {
     w.mark(24_020..24_020, (0, 3));
     w.studio.action(Action::Paste);
     w.fine();
-    assert_eq!(notes(&w.now(), 3), [(60, 1), (61, 3), (61, 484)]);
+    assert_eq!(notes(&w.now(), 3), [(60, 1), (61, 3), (60, 481), (61, 483)]);
     Ok(())
 }
 
@@ -1002,6 +1002,51 @@ fn shuffle_keeps_notes_and_audio_together_off_the_grid() -> Result<()> {
     let before = w.now();
     w.mark(20_000..20_000, (0, 3));
     w.studio.action(Action::Paste);
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn notes_alone_repeat_from_the_dialog() -> Result<()> {
+    let mut w = shuffled()?;
+    let press = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    w.mark(0..24_000, (3, 3));
+    w.frame(vec![press(Key::R, Modifiers::ALT)]);
+    let open = matches!(
+        w.studio.editing.dialog,
+        Some(edit_dialogs::Dialog::Repeat(1))
+    );
+    assert!(open, "{}", w.studio.status);
+    w.studio.editing.dialog = Some(edit_dialogs::Dialog::Repeat(2));
+    w.frame(vec![press(Key::Enter, Modifiers::NONE)]);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3)[..3], [(60, 0), (60, 480), (60, 960)]);
+    // Without notes or clips there is nothing to ask.
+    w.mark(0..24_000, (2, 2));
+    w.studio.ask_repeat();
+    assert!(w.studio.editing.dialog.is_none());
+    Ok(())
+}
+#[test]
+fn a_duplicate_of_the_same_bar_is_selected() -> Result<()> {
+    let mut w = shuffled()?;
+    w.studio.mode = tools::Mode::Slip;
+    let all = [(60, 0, 100), (60, 480, 580), (62, 960, 1000)];
+    let before = set(&mut w, |d| play(d, 3, &all))?;
+    w.mark(0..24_000, (3, 3));
+    w.studio.action(Action::Duplicate);
+    w.fine();
+    assert_eq!((w.now(), w.studio.history.done()), (before.clone(), 0));
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 24_000..48_000);
+    w.mark(0..24_000, (3, 3));
+    w.studio.action(Action::Extend);
+    w.fine();
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..48_000);
     assert_eq!(w.now(), before);
     Ok(())
 }
