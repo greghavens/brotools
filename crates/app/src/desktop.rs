@@ -2403,7 +2403,7 @@ impl Studio {
                 }
                 // Draw both sides above overlapping waveforms, including
                 // source-anchored ramps inherited by a later split.
-                for clip in &track.clips {
+                for clip in shown {
                     if let Some(fades) = clip.fades {
                         let end = clip.offset + clip.frames;
                         let mut previous = None;

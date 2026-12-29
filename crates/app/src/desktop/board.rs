@@ -258,7 +258,7 @@ pub(super) fn overview(
     for (n, &i) in tracks.iter().enumerate() {
         let top = lane.top() + 2. + n as f32 * tall;
         let ink = tracks::color(doc, i).gamma_multiply(0.7);
-        for clip in &doc.tracks[i].clips {
+        for clip in doc.tracks[i].sounding() {
             let across = x(clip.start)..=x(clip.start + clip.frames);
             let place = Rect::from_x_y_ranges(across, top..=top + (tall - 1.).max(1.));
             if place.intersects(lane) {
