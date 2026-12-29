@@ -290,7 +290,7 @@ fn a_virtual_port_is_heard_and_missed() {
         println!("no MIDI system here");
         return;
     };
-    let mut keys = Keyboards::new(brotools_surface::MidiKeys::default(), || {});
+    let mut keys = Keyboards::new(brotools_surface::MidiKeys, || {});
     let names = keys.names().recv().unwrap().unwrap();
     let own = |n: &&Found| n.name.contains("Keys under test");
     let name = &names.iter().find(own).unwrap().name;

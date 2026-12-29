@@ -16,13 +16,15 @@ pub(crate) struct Called {
 }
 impl Called {
     /// Names for a list, and whether it is the newest. Lists can overtake each
-    /// other, and an old one does not know what has gone.
+    /// other, and an old one does not know what has gone. It changes nothing.
     pub fn names(&mut self, asked: u64, listed: &Listed) -> (Vec<String>, bool) {
         let fresh = asked >= self.newest;
-        if fresh {
-            self.newest = asked;
-            self.names.retain(|port, _| listed.contains(port));
+        if !fresh {
+            let names = self.names.clone();
+            return (Self { names, newest: 0 }.names(0, listed).0, false);
         }
+        self.newest = asked;
+        self.names.retain(|port, _| listed.contains(port));
         let names = listed.iter().map(|port| {
             if let Some(name) = self.names.get(port) {
                 return name.clone();
@@ -35,7 +37,7 @@ impl Called {
             self.names.insert(port.clone(), name.clone());
             name
         });
-        (names.collect(), fresh)
+        (names.collect(), true)
     }
     /// The name under which a port was opened. Who had it takes the other.
     pub fn rename(&mut self, port: &Port, name: &str) {
@@ -47,6 +49,42 @@ impl Called {
         if let (Some((_, other)), Some(before)) = (other, before) {
             *other = before;
         }
+    }
+}
+
+/// The inputs of this computer: what they are called, and which are played.
+/// Every list goes through here, whoever asked for it, so nothing is learned
+/// from one half and not the other.
+#[derive(Default)]
+pub(crate) struct Inputs {
+    pub called: Called,
+    played: Identity,
+}
+impl Inputs {
+    pub fn look(&mut self, asked: u64, listed: &Listed) -> (Vec<String>, bool) {
+        let (names, fresh) = self.called.names(asked, listed);
+        if fresh {
+            self.played.observe(listed);
+        }
+        (names, fresh)
+    }
+    /// The position of an input to play. Nothing if the list is out of date.
+    pub fn open(
+        &mut self,
+        name: &str,
+        asked: u64,
+        listed: &Listed,
+    ) -> Result<Option<usize>, String> {
+        let (names, fresh) = self.look(asked, listed);
+        if !fresh {
+            return Ok(None);
+        }
+        let at = self.played.locate(name, listed, &names)?;
+        self.called.rename(&listed[at], name);
+        Ok(Some(at))
+    }
+    pub fn play(&mut self, names: &[String], seen: &[Found], reused: bool) {
+        self.played.expect(names, seen, reused);
     }
 }
 
@@ -96,6 +134,12 @@ impl Identity {
                 continue;
             };
             if self.owner(&port.1).is_none() {
+                // The first of its model starts afresh.
+                let base = &port.0;
+                if !self.bound.values().any(|b| b.0 == *base) {
+                    self.spare.retain(|s| s.0 != *base);
+                    self.crowd.remove(base);
+                }
                 self.spare.retain(|s| s != port);
                 self.bound.insert(name.clone(), port.clone());
             }
@@ -378,6 +422,41 @@ mod tests {
         assert!(i.find("Desk", &left).is_err());
     }
     #[test]
+    fn a_list_from_before_the_choice_changes_nothing() {
+        let mut i = Inputs::default();
+        let old = listed(&[("Upper", "1")]);
+        let all = listed(&[("Upper", "1"), ("Desk", "2"), ("Desk", "3")]);
+        i.look(2, &all);
+        let names = seen(&[("Desk", "Desk", "2"), ("Desk #2", "Desk", "3")]);
+        i.play(&["Desk".into(), "Desk #2".into()], &names, true);
+        assert_eq!(i.open("Desk", 1, &old), Ok(None));
+        i.look(1, &old);
+        assert_eq!(i.open("Desk", 3, &all), Ok(Some(1)));
+        assert_eq!(i.open("Desk #2", 4, &all), Ok(Some(2)));
+    }
+    #[test]
+    fn a_twin_that_any_window_saw_is_a_spare() {
+        let mut i = Inputs::default();
+        let alone = listed(&[("Desk", "1")]);
+        i.look(1, &alone);
+        i.play(&["Desk".into()], &seen(&[("Desk", "Desk", "1")]), true);
+        assert_eq!(i.open("Desk", 2, &alone), Ok(Some(0)));
+        // Listed by a window between two checks of the keyboard.
+        i.look(3, &listed(&[("Desk", "1"), ("Desk", "2")]));
+        assert!(i.open("Desk", 4, &listed(&[("Desk", "2")])).is_err());
+    }
+    #[test]
+    fn a_choice_of_one_alone_forgets_its_former_twin() {
+        let mut i = Identity::default();
+        let both = seen(&[("Desk", "Desk", "1"), ("Desk #2", "Desk", "2")]);
+        i.expect(&["Desk".into()], &both, true);
+        i.expect(&[], &[], true);
+        i.expect(&["Desk".into()], &both[..1], true);
+        assert_eq!(i.find("Desk", &listed(&[("Desk", "1")])), Ok(0));
+        i.observe(&[]);
+        assert_eq!(i.find("Desk", &listed(&[("Desk", "9")])), Ok(0));
+    }
+    #[test]
     fn a_new_device_does_not_inherit_a_name() {
         let mut i = Identity::new(["Upper"].into_iter(), true);
         assert_eq!(i.find("Upper", &listed(&[("Upper", "20:0")])), Ok(0));
@@ -398,15 +477,18 @@ mod tests {
         let left = listed(&[("Desk", "2")]);
         assert_eq!(c.names(3, &left).0, ["Desk #2"]);
         // A list from before that says nothing about now.
-        let (names, fresh) = c.names(1, &listed(&[("X", "5")]));
-        assert_eq!((names, fresh), (vec!["X".to_owned()], false));
+        assert_eq!(c.names(1, &both).0, ["Desk", "X", "Desk #2"]);
+        assert!(!c.names(1, &both).1);
+        // Not even that the first one is back.
+        let three = listed(&[("Desk", "3"), ("Desk", "1"), ("Desk", "2")]);
+        assert_eq!(c.names(4, &three).0, ["Desk", "Desk #3", "Desk #2"]);
         let back = listed(&[("Desk", "2"), ("Desk", "3")]);
         assert_eq!(
-            c.names(4, &back),
+            c.names(5, &back),
             (vec!["Desk #2".into(), "Desk".into()], true)
         );
         c.rename(&back[0], "Desk");
-        assert_eq!(c.names(5, &back).0, ["Desk", "Desk #2"]);
+        assert_eq!(c.names(6, &back).0, ["Desk", "Desk #2"]);
         // Names mean the same to who opens them.
         let mut i = Identity::new(["Desk"].into_iter(), true);
         let called = ["Desk #2".to_owned(), "Desk".to_owned()];
