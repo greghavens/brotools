@@ -1,0 +1,844 @@
+//! Freeze, Commit and Bounce of tracks: what the buttons and menus ask for,
+//! the two dialogs, and the render that runs beside the window.
+use super::*;
+use brotools_engine::{
+    Bounce, Cancelled, Commit, CommitSource, Committed, Depth, Format, Kind, Track, Watch, discard,
+};
+use egui::{Key as Button, Modifiers};
+use skin::*;
+use std::collections::BTreeSet;
+use {board::Do, tracks::Ask};
+
+/// What a click on a track's freeze controls asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Press {
+    /// Freeze or unfreeze this track.
+    Toggle,
+    /// The same from a menu, which takes the selected tracks along.
+    Menu,
+    /// The same for every selected track, or every track there is.
+    Selected,
+    Every,
+    UpTo(usize),
+    Commit,
+    /// The insert, and whether every track is meant.
+    CommitUpTo(usize, bool),
+    Bounce,
+}
+/// The kinds of tracks the button for the whole session reaches.
+#[derive(Clone, Copy)]
+struct Kinds {
+    audio: bool,
+    aux: bool,
+    instrument: bool,
+}
+impl Kinds {
+    const ALL: Self = Self {
+        audio: true,
+        aux: true,
+        instrument: true,
+    };
+    fn has(self, track: &Track) -> bool {
+        match track.kind() {
+            Kind::Auxiliary | Kind::RoutingFolder => self.aux,
+            Kind::Instrument => self.instrument,
+            Kind::Audio => self.audio,
+            Kind::Folder | Kind::Vca => false,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Place {
+    #[default]
+    Session,
+    Prompt,
+    Folder,
+}
+/// Everything about renders of tracks that outlives one command.
+pub(super) struct Freezer {
+    kinds: Kinds,
+    open: Option<Dialog>,
+    job: Option<Job>,
+    /// The choices of the last dialogs.
+    commit: Commit,
+    bounce: Bounce,
+    /// Commit the selected time instead of whole tracks.
+    edit: bool,
+    place: Place,
+    /// Folder beside the session, and the one chosen last.
+    inside: String,
+    folder: PathBuf,
+}
+impl Default for Freezer {
+    fn default() -> Self {
+        Self {
+            kinds: Kinds::ALL,
+            open: None,
+            job: None,
+            commit: Commit {
+                tracks: BTreeSet::new(),
+                up_to: None,
+                range: None,
+                consolidate: false,
+                volume: false,
+                pan: false,
+                sends: true,
+                groups: true,
+                after_last: false,
+                source: CommitSource::Mute,
+            },
+            bounce: Bounce {
+                tracks: BTreeSet::new(),
+                range: None,
+                volume: false,
+                pan: false,
+                name: String::new(),
+                folder: PathBuf::new(),
+                format: Format::Interleaved,
+                depth: Depth::Int24,
+            },
+            edit: false,
+            place: Place::Session,
+            inside: "Bounced Files".into(),
+            folder: std::env::home_dir().unwrap_or_default(),
+        }
+    }
+}
+impl Freezer {
+    /// A dialog or a render holds the session.
+    pub fn busy(&self) -> bool {
+        self.open.is_some() || self.job.is_some()
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    Commit,
+    Bounce,
+}
+
+struct Rendered {
+    /// The session with the new audio, unless only files were asked for.
+    doc: Option<Session>,
+    /// It holds the new audio already.
+    pool: MediaPool,
+    files: Vec<PathBuf>,
+    /// New tracks.
+    tracks: BTreeSet<usize>,
+}
+type Work = std::result::Result<Rendered, String>;
+struct Job {
+    title: &'static str,
+    watch: Arc<Watch>,
+    /// The session the render began with.
+    before: Session,
+    worker: Option<thread::JoinHandle<Work>>,
+}
+impl Drop for Job {
+    /// Whatever ends the render early waits for it, so that no half-written
+    /// file stays behind.
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.watch.cancel();
+            if let Ok(Ok(made)) = worker.join() {
+                discard(&made.files);
+            }
+        }
+    }
+}
+
+const BLUE: C = C::from_rgb(92, 168, 214);
+const SOURCES: [(CommitSource, &str); 5] = [
+    (CommitSource::HideInactive, "Hide and Make Inactive"),
+    (CommitSource::Inactive, "Make Inactive"),
+    (CommitSource::Mute, "Mute"),
+    (CommitSource::Delete, "Delete"),
+    (CommitSource::Keep, "Do Nothing"),
+];
+const FORMATS: [(Format, &str); 3] = [
+    (Format::Mono, "Mono (Summed)"),
+    (Format::MultipleMono, "Multiple Mono"),
+    (Format::Interleaved, "Interleaved"),
+];
+const DEPTHS: [(Depth, &str); 3] = [
+    (Depth::Int16, "16-Bit"),
+    (Depth::Int24, "24-Bit"),
+    (Depth::Float, "32-Bit Float"),
+];
+fn named<T: PartialEq + Copy>(all: &[(T, &'static str)], now: T) -> &'static str {
+    all.iter().find(|a| a.0 == now).map_or("", |a| a.1)
+}
+
+/// Hidden and inactive tracks stay as they are.
+fn able(doc: &Session, i: usize) -> bool {
+    Kinds::ALL.has(&doc.tracks[i]) && doc.is_active(i) && doc.is_shown(i)
+}
+/// The snowflake of a track.
+pub(super) fn button(ui: &mut egui::Ui, place: Rect, doc: &Session, i: usize) -> Option<Ask> {
+    let on = doc.tracks[i].frozen.is_some();
+    let able = able(doc, i);
+    let all = ui.ctx().format_modifiers(Modifiers::ALT);
+    let chosen = ui.ctx().format_modifiers(Modifiers::ALT | Modifiers::SHIFT);
+    let help = format!("Freeze · {chosen}-click for selected tracks, {all}-click for all tracks");
+    let press = key(
+        ui,
+        place,
+        Key::new("Freeze", &help).lit(on, BLUE).enabled(able),
+    );
+    let ink = match (on, able) {
+        (true, _) => C::BLACK,
+        (_, true) => LABEL,
+        _ => LABEL.gamma_multiply(0.45),
+    };
+    icons::mark(ui, place, "freeze", ink);
+    let held = ui.input(|i| i.modifiers);
+    press
+        .clicked()
+        .then_some(Ask::Track(Do::Render(match (held.alt, held.shift) {
+            (true, true) => Press::Selected,
+            (true, false) => Press::Every,
+            _ => Press::Toggle,
+        })))
+}
+/// The commands of this file in the menu behind a track's name.
+pub(super) fn track_menu(ui: &mut egui::Ui, track: &Track) -> Option<Do> {
+    let freeze = match track.frozen {
+        Some(_) => "Unfreeze",
+        None => "Freeze",
+    };
+    let on = Kinds::ALL.has(track) && !track.props.inactive;
+    let mut ask = None;
+    for (name, press) in [
+        (freeze, Press::Menu),
+        ("Commit…", Press::Commit),
+        ("Bounce…", Press::Bounce),
+    ] {
+        if ui.add_enabled(on, egui::Button::new(name)).clicked() {
+            ask = Some(Do::Render(press));
+            ui.close();
+        }
+    }
+    ask
+}
+/// The menu behind an insert.
+pub(super) fn insert_menu(press: &egui::Response, track: &Track, n: usize) -> Option<Ask> {
+    let mut ask = None;
+    egui::Popup::context_menu(press).show(|ui| {
+        let commit = ui.button("Commit Up To This Insert…");
+        if commit
+            .on_hover_text("Hold Alt to commit all tracks up to this insert")
+            .clicked()
+        {
+            let all = ui.input(|i| i.modifiers.alt);
+            ask = Some(Ask::Track(Do::Render(Press::CommitUpTo(n, all))));
+            ui.close();
+        }
+        let freeze = egui::Button::new("Freeze Up To This Insert");
+        if ui.add_enabled(track.frozen.is_none(), freeze).clicked() {
+            ask = Some(Ask::Track(Do::Render(Press::UpTo(n))));
+            ui.close();
+        }
+    });
+    ask
+}
+/// The name of an insert that is part of the frozen audio.
+pub(super) fn held(ui: &egui::Ui, place: Rect, title: &str) {
+    let icon = Rect::from_min_size(place.min, vec2(13., place.height()));
+    icons::mark(ui, icon, "freeze", BLUE.gamma_multiply(0.8));
+    let ink = LABEL.gamma_multiply(0.55);
+    let text = RichText::new(title).italics().size(10.).color(ink);
+    let room = place.width() - 16.;
+    let wrap = Some(egui::TextWrapMode::Truncate);
+    let galley = egui::WidgetText::from(text).into_galley(ui, wrap, room, egui::TextStyle::Body);
+    let at = pos2(place.left() + 14., place.center().y - galley.size().y / 2.);
+    ui.painter().galley(at, galley, ink);
+}
+
+impl Studio {
+    fn chosen_tracks(&self) -> BTreeSet<usize> {
+        self.with_sides(self.chosen())
+    }
+    fn with_sides(&self, tracks: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+        let Some(doc) = &self.doc else {
+            return BTreeSet::new();
+        };
+        let mut all = tracks.into_iter().collect::<BTreeSet<_>>();
+        all.retain(|&i| i < doc.tracks.len());
+        all.extend(doc.linked(all.iter().copied()));
+        all
+    }
+    /// Tracks of these kinds. Alternate takes are not heard, so they stay out.
+    fn every_track(&self, kinds: Kinds) -> BTreeSet<usize> {
+        let Some(doc) = &self.doc else {
+            return BTreeSet::new();
+        };
+        let main = |t: &Track| t.take.is_none_or(|t| t.lane == 0);
+        let all = doc.tracks.iter().enumerate();
+        let all = all.filter(|(i, t)| kinds.has(t) && main(t) && able(doc, *i));
+        all.map(|(i, _)| i).collect()
+    }
+    fn any_frozen(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| {
+            let mut tracks = d.tracks.iter().enumerate();
+            tracks.any(|(i, t)| t.frozen.is_some() && able(d, i))
+        })
+    }
+    pub(super) fn press_render(&mut self, i: usize, press: Press) {
+        let own = self.with_sides([i]);
+        let on = |app: &Self| {
+            let track = app.doc.as_ref().and_then(|d| d.tracks.get(i));
+            track.is_some_and(|t| t.frozen.is_none())
+        };
+        let on = on(self);
+        let done = match press {
+            Press::Toggle => self.freeze(&own, on),
+            Press::Menu => self.freeze(&self.chosen_or(own), on),
+            Press::Selected => {
+                let mut all = self.chosen_tracks();
+                all.extend(own);
+                self.freeze(&all, on)
+            }
+            Press::Every => self.freeze(&self.every_track(Kinds::ALL), on),
+            Press::UpTo(n) => self.begin_freeze(own.into_iter().map(|i| (i, Some(n))).collect()),
+            Press::Commit => {
+                self.ask_commit(self.chosen_or(own), None);
+                Ok(())
+            }
+            Press::CommitUpTo(n, false) => {
+                self.ask_commit(own, Some(n));
+                Ok(())
+            }
+            Press::CommitUpTo(n, true) => {
+                let mut all = self.every_track(Kinds::ALL);
+                let doc = self.doc.as_ref();
+                all.retain(|&i| doc.is_some_and(|d| d.tracks[i].inserts.len() > n));
+                self.ask_commit(all, Some(n));
+                Ok(())
+            }
+            Press::Bounce => {
+                self.ask_bounce(self.chosen_or(own));
+                Ok(())
+            }
+        };
+        if let Err(e) = done {
+            self.status = format!("Error · {e}");
+        }
+    }
+    /// The selected tracks if the clicked one is among them.
+    fn chosen_or(&self, own: BTreeSet<usize>) -> BTreeSet<usize> {
+        let all = self.chosen_tracks();
+        match own.is_subset(&all) {
+            true => all,
+            false => own,
+        }
+    }
+    /// Freeze or unfreeze those of these tracks that are not yet.
+    fn freeze(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("open a session")?;
+        let mut tracks = tracks.clone();
+        tracks.retain(|&i| before.tracks[i].frozen.is_none() == on);
+        if tracks.is_empty() {
+            return Err("select a track first".into());
+        }
+        if on {
+            return self.begin_freeze(tracks.into_iter().map(|i| (i, None)).collect());
+        }
+        let mut next = before.clone();
+        next.unfreeze_tracks(&tracks);
+        self.rendered(before, next, self.pool.clone(), BTreeSet::new())?;
+        self.status = "Unfrozen".into();
+        Ok(())
+    }
+    /// Every render has ended, one way or the other.
+    pub(super) fn rendering(&self) -> bool {
+        self.freezer.job.is_some()
+    }
+    fn begin_freeze(&mut self, tracks: Vec<(usize, Option<usize>)>) -> Result<()> {
+        self.render("Freeze", move |doc, path, pool, watch| {
+            let files = doc.freeze_tracks(path, pool, &tracks, watch)?;
+            Ok(Committed {
+                files,
+                ..Default::default()
+            })
+        })
+    }
+    /// Run a render beside the window. It works on copies of the session.
+    fn render(
+        &mut self,
+        title: &'static str,
+        work: impl FnOnce(&mut Session, &std::path::Path, &mut MediaPool, &Watch) -> Result<Committed>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        if self.freezer.job.is_some() || self.recording.is_some() || self.collection.is_some() {
+            return Err("wait for the running render or recording".into());
+        }
+        if self.path.as_os_str().is_empty() {
+            return Err("save the session first".into());
+        }
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("open a session")?;
+        let mut doc = before.clone();
+        let (path, mut pool) = (self.path.clone(), self.pool.clone());
+        let watch = Arc::new(Watch::default());
+        let seen = watch.clone();
+        let worker = thread::Builder::new()
+            .name("track-render".into())
+            .spawn(move || {
+                let before = doc.clone();
+                let made = work(&mut doc, &path, &mut pool, &seen).map_err(|e| match e
+                    .is::<Cancelled>()
+                {
+                    true => String::new(),
+                    false => e.to_string(),
+                })?;
+                let new = doc != before;
+                // Decode the new audio here and not in the window.
+                if new && let Err(e) = doc.audition(&path, &mut pool) {
+                    discard(&made.files);
+                    return Err(e.to_string());
+                }
+                Ok(Rendered {
+                    doc: new.then_some(doc),
+                    pool,
+                    files: made.files,
+                    tracks: made.tracks,
+                })
+            })?;
+        self.freezer.job = Some(Job {
+            title,
+            watch,
+            before,
+            worker: Some(worker),
+        });
+        Ok(())
+    }
+    /// Take over what a finished render made.
+    fn finish_render(&mut self) -> Result<()> {
+        let Some(mut job) = self.freezer.job.take() else {
+            return Ok(());
+        };
+        let Some(worker) = job.worker.take() else {
+            return Ok(());
+        };
+        let made = worker.join().map_err(|_| "the render stopped")?;
+        let made = match made {
+            Ok(made) => made,
+            Err(e) if e.is_empty() => {
+                self.status = format!("{} cancelled", job.title);
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Some(doc) = made.doc else {
+            let first = made.files.first().map(|f| f.display().to_string());
+            let first = first.unwrap_or_default();
+            self.status = match made.files.len() {
+                1 => format!("Bounced · {first}"),
+                n => format!("Bounced {n} files · {first}"),
+            };
+            return Ok(());
+        };
+        self.commit_pending_mix();
+        let result = match self.doc.as_ref() == Some(&job.before) {
+            true => self.rendered(job.before.clone(), doc, made.pool, made.tracks),
+            false => Err("the session changed during the render".into()),
+        };
+        if result.is_err() {
+            discard(&made.files);
+        }
+        result
+    }
+    /// Take the session over, with the new tracks chosen if there are any.
+    fn rendered(
+        &mut self,
+        before: Session,
+        next: Session,
+        pool: MediaPool,
+        new: BTreeSet<usize>,
+    ) -> Result<()> {
+        if !new.is_empty() {
+            return self.adopt(before, next, pool, new, "Committed");
+        }
+        let (span, chosen) = (self.span.clone(), self.chosen());
+        self.adopt(before, next, pool, chosen, "Frozen")?;
+        self.span = span;
+        self.reveal = None;
+        Ok(())
+    }
+
+    fn ask_commit(&mut self, tracks: BTreeSet<usize>, up_to: Option<usize>) {
+        if tracks.is_empty() {
+            self.status = "Error · select a track first".into();
+            return;
+        }
+        let commit = &mut self.freezer.commit;
+        (commit.tracks, commit.up_to) = (tracks, up_to);
+        self.freezer.edit &= self.span.as_ref().is_some_and(|s| !s.range().is_empty());
+        self.freezer.open = Some(Dialog::Commit);
+    }
+    fn ask_bounce(&mut self, tracks: BTreeSet<usize>) {
+        let Some(doc) = self.doc.as_ref().filter(|_| !tracks.is_empty()) else {
+            self.status = "Error · select a track first".into();
+            return;
+        };
+        let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+        let name = match tracks.iter().collect::<Vec<_>>()[..] {
+            [&one] => doc.tracks[one].name.replace(odd, "_"),
+            _ => {
+                let name = self.path.file_stem().unwrap_or_default();
+                name.to_string_lossy().into_owned()
+            }
+        };
+        (self.freezer.bounce.tracks, self.freezer.bounce.name) = (tracks, name);
+        self.freezer.open = Some(Dialog::Bounce);
+    }
+    /// The entries of the Track menu.
+    pub(super) fn render_menu(&mut self, ui: &mut egui::Ui) {
+        let all = self.chosen_tracks();
+        let doc = self.doc.as_ref();
+        let frozen = |i: &usize| doc.is_some_and(|d| d.tracks[*i].frozen.is_some());
+        let off = !all.is_empty() && all.iter().all(frozen);
+        let mut item = |name: &str, held: Modifiers, key: Option<Button>| {
+            let keys = key.map(|k| {
+                ui.ctx()
+                    .format_shortcut(&egui::KeyboardShortcut::new(held, k))
+            });
+            let entry = egui::Button::new(name).shortcut_text(keys.unwrap_or_default());
+            let hit = ui.add_enabled(!all.is_empty(), entry).clicked();
+            if hit {
+                ui.close();
+            }
+            hit
+        };
+        let name = if off { "Unfreeze" } else { "Freeze" };
+        if item(name, Modifiers::NONE, None)
+            && let Err(e) = self.freeze(&self.chosen_tracks(), !off)
+        {
+            self.status = format!("Error · {e}");
+        }
+        if item("Commit…", COMMIT.0, Some(COMMIT.1)) {
+            self.ask_commit(self.chosen_tracks(), None);
+        }
+        if item("Bounce…", BOUNCE.0, Some(BOUNCE.1)) {
+            self.ask_bounce(self.chosen_tracks());
+        }
+    }
+    /// Returns whether a key was one of these commands.
+    pub(super) fn render_keys(&mut self, ctx: &egui::Context) -> bool {
+        let pressed = |(held, key)| {
+            ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(held, key)))
+        };
+        if pressed(BOUNCE) {
+            self.ask_bounce(self.chosen_tracks());
+        } else if pressed(COMMIT) {
+            self.ask_commit(self.chosen_tracks(), None);
+        } else {
+            return false;
+        }
+        true
+    }
+    /// The light in the toolbar for the whole session.
+    pub(super) fn global_freeze(&mut self, ui: &mut egui::Ui, place: Rect) {
+        let on = self.any_frozen();
+        let ink = if on { BLUE } else { C::from_gray(60) };
+        icons::mark(ui, place, "status-freeze", ink);
+        let press = ui.interact(place, ui.id().with(GLOBAL), egui::Sense::click());
+        press
+            .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, GLOBAL));
+        let mut want = None;
+        if press.clicked() {
+            let held = ui.input(|i| i.modifiers);
+            want = match (held.alt, held.command) {
+                (true, _) => Some((!on, Kinds::ALL)),
+                (_, true) => Some((!on, self.freezer.kinds)),
+                _ => None,
+            };
+        }
+        egui::Popup::context_menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                for (name, freeze) in [("Freeze All", true), ("Unfreeze All", false)] {
+                    if ui.button(name).clicked() {
+                        want = Some((freeze, self.freezer.kinds));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                let kinds = &mut self.freezer.kinds;
+                ui.checkbox(&mut kinds.audio, "Include all Audio Tracks");
+                ui.checkbox(&mut kinds.aux, "Include all Aux Tracks");
+                ui.checkbox(&mut kinds.instrument, "Include all Instrument Tracks");
+            });
+        let all = ui.ctx().format_modifiers(Modifiers::ALT);
+        let some = ui.ctx().format_modifiers(Modifiers::COMMAND);
+        press.on_hover_text(format!(
+            "{all}-click to freeze or unfreeze all tracks, {some}-click only the kinds chosen with a right-click"
+        ));
+        if let Some((freeze, kinds)) = want
+            && let Err(e) = self.freeze(&self.every_track(kinds), freeze)
+        {
+            self.status = match freeze {
+                true => format!("Error · {e}"),
+                false => "Nothing to unfreeze".into(),
+            };
+        }
+    }
+
+    /// The dialog or the progress of a render.
+    pub(super) fn freezer_window(&mut self, ctx: &egui::Context) {
+        if self.freezer.job.is_some() {
+            return self.progress(ctx);
+        }
+        let Some(dialog) = self.freezer.open else {
+            return;
+        };
+        let mut cancel = ctx.input(|i| i.key_pressed(Button::Escape));
+        let mut ok = ctx.input(|i| i.key_pressed(Button::Enter));
+        let range = self.span.as_ref().map(tools::Span::range);
+        let range = range.filter(|r| !r.is_empty());
+        let rate = self.doc.as_ref().map_or(0, |d| d.sample_rate);
+        egui::Modal::new("track render".into()).show(ctx, |ui| match dialog {
+            Dialog::Commit => self
+                .freezer
+                .commit_form(ui, range.is_some(), &mut ok, &mut cancel),
+            Dialog::Bounce => self.freezer.bounce_form(ui, rate, &mut ok, &mut cancel),
+        });
+        if cancel {
+            self.freezer.open = None;
+            return;
+        }
+        if !ok {
+            return;
+        }
+        let done = match dialog {
+            Dialog::Commit => {
+                let mut options = self.freezer.commit.clone();
+                options.range = range.filter(|_| self.freezer.edit);
+                self.render("Commit", move |doc, path, pool, watch| {
+                    doc.commit_tracks(path, pool, &options, watch)
+                })
+            }
+            Dialog::Bounce => {
+                let mut options = self.freezer.bounce.clone();
+                options.range = range;
+                match self.destination() {
+                    Ok(Some(folder)) => options.folder = folder,
+                    Ok(None) => return,
+                    Err(e) => {
+                        self.status = format!("Error · {e}");
+                        return;
+                    }
+                }
+                self.render("Bounce", move |doc, path, pool, watch| {
+                    let files = doc.bounce_tracks(path, pool, &options, watch)?;
+                    Ok(Committed {
+                        files,
+                        ..Default::default()
+                    })
+                })
+            }
+        };
+        self.freezer.open = None;
+        if let Err(e) = done {
+            self.status = format!("Error · {e}");
+        }
+    }
+    /// None if the user did not choose one after all.
+    fn destination(&self) -> Result<Option<PathBuf>> {
+        Ok(match self.freezer.place {
+            Place::Folder => Some(self.freezer.folder.clone()),
+            Place::Prompt => FileDialog::new().pick_folder(),
+            Place::Session => {
+                let inside = PathBuf::from(self.freezer.inside.trim());
+                let plain = |c| matches!(c, std::path::Component::Normal(_));
+                if !inside.components().all(plain) {
+                    return Err("choose a folder inside the session folder".into());
+                }
+                let root = self.path.parent().unwrap_or(std::path::Path::new(""));
+                Some(root.join(inside))
+            }
+        })
+    }
+    fn progress(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.freezer.job else { return };
+        if job.worker.as_ref().is_none_or(|w| w.is_finished()) {
+            if let Err(e) = self.finish_render() {
+                self.status = format!("Error · {e}");
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let mut stop = ctx.input(|i| i.key_pressed(Button::Escape));
+        egui::Modal::new("track render progress".into()).show(ctx, |ui| {
+            ui.set_width(320.);
+            ui.heading(job.title);
+            ui.label("Rendering audio…");
+            let bar = egui::ProgressBar::new(job.watch.share()).show_percentage();
+            ui.add(bar.fill(PICKED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let size = vec2(78., 17.);
+                stop |= ui.add(egui::Button::new("Cancel").min_size(size)).clicked();
+            });
+        });
+        if stop {
+            job.watch.cancel();
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+const GLOBAL: &str = "Global Freeze Tracks";
+const COMMIT: (Modifiers, Button) = (Modifiers::ALT.plus(Modifiers::SHIFT), Button::C);
+const BOUNCE: (Modifiers, Button) = (
+    Modifiers::COMMAND
+        .plus(Modifiers::ALT)
+        .plus(Modifiers::SHIFT),
+    Button::B,
+);
+
+fn group(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.);
+    ui.label(RichText::new(name).color(HEAD).strong());
+    ui.indent(name, add);
+}
+fn choice<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    id: &str,
+    now: &mut T,
+    all: &[(T, &'static str)],
+) {
+    let shown = named(all, *now);
+    egui::ComboBox::from_id_salt(id)
+        .width(170.)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for (value, name) in all {
+                ui.selectable_value(now, *value, *name);
+            }
+        });
+}
+/// The next or previous of a list, stopping at its ends.
+fn step<T: PartialEq + Copy>(now: &mut T, all: &[(T, &'static str)], by: isize) {
+    let at = all.iter().position(|a| a.0 == *now).unwrap_or(0);
+    let to = at.saturating_add_signed(by).min(all.len() - 1);
+    *now = all[to].0;
+}
+/// Renders never wait for the clock here, as no hardware takes part in them.
+fn offline(ui: &mut egui::Ui) {
+    let mut on = true;
+    let offline = ui.add_enabled(false, egui::Checkbox::new(&mut on, "Offline"));
+    offline.on_disabled_hover_text("Tracks always render faster than real time");
+}
+fn finish(ui: &mut egui::Ui, name: &str, ok: &mut bool, cancel: &mut bool) {
+    ui.separator();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let size = vec2(78., 17.);
+        let main = egui::Button::new(name).fill(PICKED).min_size(size);
+        *ok |= ui.add(main).clicked();
+        *cancel |= ui.add(egui::Button::new("Cancel").min_size(size)).clicked();
+    });
+}
+impl Freezer {
+    fn commit_form(&mut self, ui: &mut egui::Ui, ranged: bool, ok: &mut bool, cancel: &mut bool) {
+        const WHAT: [(bool, &str); 2] = [(false, "Selected Tracks"), (true, "Edit Selection")];
+        let options = &mut self.commit;
+        let hit = |key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+        if ranged && (hit(Button::ArrowUp) || hit(Button::ArrowDown)) {
+            self.edit = !self.edit;
+        }
+        if hit(Button::ArrowLeft) {
+            step(&mut options.source, &SOURCES, -1);
+        }
+        if hit(Button::ArrowRight) {
+            step(&mut options.source, &SOURCES, 1);
+        }
+        ui.set_width(300.);
+        ui.heading("Commit Tracks");
+        ui.horizontal(|ui| {
+            ui.label("Commit:");
+            choice(
+                ui,
+                "commit",
+                &mut self.edit,
+                &WHAT[..1 + usize::from(ranged)],
+            );
+        });
+        ui.checkbox(&mut options.consolidate, "Consolidate Clips");
+        group(ui, "Render Automation", |ui| {
+            ui.checkbox(&mut options.volume, "Volume and Mute");
+            ui.checkbox(&mut options.pan, "Pan");
+        });
+        group(ui, "Copy", |ui| {
+            ui.checkbox(&mut options.sends, "Sends");
+            ui.checkbox(&mut options.groups, "Group Assignments");
+        });
+        ui.add_space(4.);
+        ui.checkbox(&mut options.after_last, "Insert After Last Selected Track");
+        ui.horizontal(|ui| {
+            ui.label("Source Tracks:");
+            choice(ui, "source tracks", &mut options.source, &SOURCES);
+        });
+        offline(ui);
+        finish(ui, "OK", ok, cancel);
+    }
+    fn bounce_form(&mut self, ui: &mut egui::Ui, rate: u32, ok: &mut bool, cancel: &mut bool) {
+        let options = &mut self.bounce;
+        ui.set_width(400.);
+        ui.heading("Track Bounce");
+        egui::Grid::new("track bounce")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("File Name:");
+                let edit = egui::TextEdit::singleline(&mut options.name).desired_width(270.);
+                let edit = ui.add(edit);
+                if ui.memory(|m| m.focused().is_none()) && !*ok {
+                    edit.request_focus();
+                }
+                ui.end_row();
+                ui.label("File Type:");
+                choice(ui, "file type", &mut (), &[((), "WAV")]);
+                ui.end_row();
+                ui.label("File Format:");
+                choice(ui, "file format", &mut options.format, &FORMATS);
+                ui.end_row();
+                ui.label("Bit Depth:");
+                choice(ui, "bit depth", &mut options.depth, &DEPTHS);
+                ui.end_row();
+                ui.label("Sample Rate:");
+                ui.label(format!("{} kHz", f64::from(rate) / 1000.));
+                ui.end_row();
+            });
+        group(ui, "Render Automation", |ui| {
+            ui.checkbox(&mut options.volume, "Volume");
+            ui.checkbox(&mut options.pan, "Pan");
+        });
+        group(ui, "Location", |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.place, Place::Session, "Session Folder:");
+                let edit = egui::TextEdit::singleline(&mut self.inside).desired_width(190.);
+                if ui.add(edit).changed() {
+                    self.place = Place::Session;
+                }
+            });
+            ui.radio_value(&mut self.place, Place::Prompt, "Prompt for Location");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.place, Place::Folder, "Directory:");
+                let shown = self.folder.display().to_string();
+                ui.add_sized([170., 18.], egui::Label::new(shown).truncate());
+                if ui.button("Choose…").clicked()
+                    && let Some(folder) =
+                        FileDialog::new().set_directory(&self.folder).pick_folder()
+                {
+                    (self.folder, self.place) = (folder, Place::Folder);
+                }
+            });
+        });
+        ui.add_space(4.);
+        offline(ui);
+        finish(ui, "Bounce", ok, cancel);
+    }
+}
+
+#[cfg(test)]
+#[path = "freeze_tests.rs"]
+mod tests;
