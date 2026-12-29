@@ -687,6 +687,11 @@ fn a_save_elsewhere_takes_new_recordings_along() {
     assert!(clips.clone().any(|c| c.media.ends_with("Vox.wav")));
 }
 
+/// Losses that name a recording although it is there.
+fn wrongly_named<'a>(missing: &'a [String], there: &[String]) -> Vec<&'a String> {
+    let named = |l: &&String| there.iter().any(|name| l.starts_with(&format!("{name}: ")));
+    missing.iter().filter(named).collect()
+}
 fn listed(raw: &[u8]) -> Vec<String> {
     let doc = Document::decode(raw).unwrap();
     doc.media.into_iter().map(|m| m.name).collect()
@@ -1109,8 +1114,11 @@ fn a_track_that_cannot_be_written_costs_the_others_nothing() {
             ..Before::Nothing.into()
         };
         let out = super::super::save(&song.raw, &folder, false, project, &song.now, earlier);
-        let there = listed(&out.unwrap().bytes);
+        let out = out.unwrap();
+        let there = listed(&out.bytes);
         assert!(!there.contains(&"A.wav".into()));
+        let wrong = wrongly_named(&out.missing, &there);
+        assert!(wrong.is_empty(), "{more}: {wrong:?}");
         let now = there.contains(&"B.wav".into());
         assert!(now || !fits, "{more}");
         fits = now;
@@ -1156,11 +1164,41 @@ fn a_track_with_two_takes_does_not_push_out_another() {
             other => panic!("{more}: {other:?}"),
         };
         assert!(tracks >= last, "{more}: {there:?}");
-        // What is not there is named.
-        assert_eq!(out.missing.is_empty(), tracks == 2, "{more}");
+        // What is not there is named, and nothing else.
+        let tracks_named = |name: &str| out.missing.iter().any(|l| l.starts_with(name));
+        let has = |name: &str| there.iter().any(|t| t == name);
+        assert_eq!(tracks_named("Mono: clips"), !has("A.wav"), "{more}");
+        assert_eq!(tracks_named("Wide "), !has("Z.wav"), "{more}");
+        let wrong = wrongly_named(&out.missing, &there);
+        assert!(wrong.is_empty(), "{more}: {wrong:?}");
         last = tracks;
     }
     assert_eq!(last, 2);
+}
+
+#[test]
+fn a_take_that_fits_is_not_named_for_one_that_does_not() {
+    let mono = padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, 8_000);
+    let wide = padded(2, [2, 16], 48_000, "Another", 1, 0, 8_000);
+    let mut song = Song::new(&listing([mono, wide]));
+    take(&song.file("A.wav"), MONO, 48_000, 900);
+    take(&song.file("Z.wav"), WIDE, 48_000, 900);
+    song.track("Mono")
+        .clips
+        .push(clip("A.wav", 900_000, 0, 900));
+    song.track("Wide")
+        .clips
+        .push(clip("Z.wav", 900_000, 0, 900));
+    let earlier = Earlier {
+        most: song.raw.len() + 10_000,
+        ..Before::Nothing.into()
+    };
+    let folder = song.file("");
+    let project = song.original.project();
+    let out = super::super::save(&song.raw, &folder, false, project, &song.now, earlier);
+    let out = out.unwrap();
+    assert_eq!(listed(&out.bytes), ["Mono.wav", "Wide.wav", "Z.wav"]);
+    assert_eq!(out.missing, ["Mono: clips"]);
 }
 
 #[test]
