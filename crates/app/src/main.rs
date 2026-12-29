@@ -552,6 +552,7 @@ mod tests {
         let doc = Session {
             grouping: Default::default(),
             timecode: Default::default(),
+            pan_depth: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
@@ -651,6 +652,7 @@ mod tests {
         let doc = Session {
             grouping: Default::default(),
             timecode: Default::default(),
+            pan_depth: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
