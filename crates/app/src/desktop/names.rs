@@ -228,31 +228,63 @@ impl Studio {
             Ok(chosen.iter().map(|&i| places[i]).collect())
         })
     }
-    /// Letters switch groups and do nothing else. Returns whether a key was
-    /// used up.
-    pub(super) fn group_keys(&mut self, ctx: &egui::Context) -> bool {
-        let letters = ctx.input(|i| {
-            let typed = i.events.iter().filter_map(|e| match e {
+    /// Letters switch groups and do nothing else, as they stand in the list:
+    /// the ones past the first 26 have a number ahead.
+    pub(super) fn group_keys(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        self.board.forget_typed(now);
+        let bank = &mut self.board.typed;
+        let mut ids = Vec::new();
+        ctx.input_mut(|i| {
+            let mut held = false;
+            i.events.retain(|e| match e {
                 egui::Event::Key {
                     key,
                     pressed: true,
                     repeat,
                     modifiers,
                     ..
-                } if modifiers.is_none() => Some((letter(*key)?, *repeat)),
-                // The group of all tracks has no letter of its own.
-                egui::Event::Text(text) if text == "!" => Some((0, false)),
-                _ => None,
+                } => {
+                    held = *repeat;
+                    if !modifiers.is_none() {
+                        return true;
+                    }
+                    let number = match key {
+                        Key::Num2 => "2",
+                        Key::Num3 => "3",
+                        Key::Num4 => "4",
+                        _ => "",
+                    };
+                    if !number.is_empty() {
+                        *bank = (number.into(), now);
+                        return false;
+                    }
+                    let Some(letter) = letter(*key) else {
+                        return true;
+                    };
+                    if !held {
+                        let ahead = bank.0.parse::<u8>().map_or(0, |n| (n - 1) * 26);
+                        ids.push(ahead + letter);
+                        bank.0.clear();
+                    }
+                    false
+                }
+                // The group of all tracks has no letter of its own. Its text
+                // follows the key that was pressed for it.
+                egui::Event::Text(text) if text == "!" => {
+                    if !held {
+                        ids.push(0);
+                    }
+                    false
+                }
+                _ => true,
             });
-            typed.collect::<Vec<_>>()
         });
-        for &(id, again) in &letters {
-            let known = self.doc.as_ref().and_then(|d| d.group(id));
-            if known.is_some() && !again {
+        for id in ids {
+            if self.doc.as_ref().is_some_and(|d| d.group(id).is_some()) {
                 self.track_do(board::Do::Group(groups::Act::Toggle(id)));
             }
         }
-        !letters.is_empty()
     }
 }
 /// The number of the group that a key stands for.
