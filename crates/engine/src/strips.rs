@@ -116,6 +116,10 @@ impl Strips {
     pub fn count(&self) -> usize {
         self.player.curves.len()
     }
+    /// Frames between an input and what is heard of it.
+    pub fn latency(&self) -> usize {
+        self.player.latency()
+    }
     pub fn sample_rate(&self) -> u32 {
         self.player.rate
     }
