@@ -1,8 +1,12 @@
 //! The automation of a stretch of time: copied, pasted, cleared, moved along
-//! with an edit, or thinned out. Points made at the edges keep every value
-//! outside the stretch as it was.
+//! with an edit, or thinned out. Points made at the edges keep the values
+//! outside the stretch. A pan that moves there is drawn between other places,
+//! which can change what is heard by about 0.00001.
 use super::*;
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// Which automation an edit is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +34,8 @@ pub struct Automation {
     pub frames: u64,
     volume: Vec<GainPoint>,
     pan: Vec<PanPoint>,
-    /// By the bus they go to.
-    sends: Vec<(String, Vec<GainPoint>, Vec<PanPoint>)>,
+    /// By the bus they go to, and which of the sends there it is.
+    sends: Vec<(String, usize, Vec<GainPoint>, Vec<PanPoint>)>,
 }
 impl Automation {
     pub fn is_empty(&self) -> bool {
@@ -337,35 +341,53 @@ impl Session {
             out.pan = part(&track.pan_points, &range);
         }
         let [gain, pan] = what.sends();
-        for send in &track.routing.sends {
+        for (n, send) in track.routing.sends.iter().enumerate() {
             let gains = if gain { &*send.gain_points } else { &[] };
             let pans = if pan { &*send.pan_points } else { &[] };
             if !(gains.is_empty() && pans.is_empty()) {
                 let parts = (part(gains, &range), part(pans, &range));
-                out.sends.push((send.bus.clone(), parts.0, parts.1));
+                let bus = send.bus.clone();
+                let nth = track.routing.sends[..n].iter().filter(|s| s.bus == bus);
+                out.sends.push((bus.clone(), nth.count(), parts.0, parts.1));
             }
         }
         Ok(out)
     }
-    /// Put automation in this range of a track and the other side of its pair,
-    /// as often as it takes to fill it. What it has none of stays, and sends
-    /// the track does not have are left out. Returns whether anything changed.
+    /// Put automation in this range of each track, as often as it takes to fill
+    /// it. The other side of a pair takes the same, unless it has its own here.
+    /// What there is none of stays, and sends the track does not have are left
+    /// out. Returns whether anything changed.
     pub fn paste_automation(
         &mut self,
-        track: usize,
+        rows: &[(usize, &Automation)],
         range: Range<u64>,
-        new: &Automation,
     ) -> Result<bool> {
-        if range.is_empty() || new.frames == 0 {
+        if range.is_empty() || rows.iter().any(|(_, new)| new.frames == 0) {
             return Err("select a range first".into());
         }
-        self.moved(&BTreeSet::from([track]), |t| {
-            // A bend counts as one point, however often it comes.
-            let times = (range.end - range.start).div_ceil(new.frames);
-            let most = new.volume.len().max(new.pan.len()).max(1) as u64;
-            if times.checked_mul(most).is_none_or(|n| n > MOST) {
-                return Err("the range holds too many copies".into());
+        let mut own = rows.iter().copied().collect::<BTreeMap<_, _>>();
+        for &(i, new) in rows {
+            for side in self.sides(i) {
+                own.entry(side).or_insert(new);
             }
+        }
+        // Each copy can take one point more than it has.
+        let points = |a: &Automation| {
+            let sends = a.sends.iter().map(|s| s.2.len() + s.3.len() + 2);
+            (a.volume.len() + a.pan.len() + 2 + sends.sum::<usize>()) as u64
+        };
+        let mut count = 0u64;
+        for new in own.values() {
+            let times = (range.end - range.start).div_ceil(new.frames);
+            let all = times.checked_mul(points(new));
+            count = count.saturating_add(all.unwrap_or(u64::MAX));
+        }
+        if count > MOST {
+            return Err("the range holds too many copies".into());
+        }
+        let tracks = rows.iter().map(|r| r.0).collect();
+        self.moved(&tracks, |i, t| {
+            let new = own[&i];
             let odd = |pan: Option<Pan>, points: &[PanPoint]| {
                 let side = pan.map(|p| p.right.is_some());
                 !points.is_empty() && side != points.first().map(|p| p.right.is_some())
@@ -386,8 +408,9 @@ impl Session {
             if let Some(pan) = t.pan.filter(|_| !new.pan.is_empty()) {
                 t.pan_points = fill(&t.pan_points, &range, &new.pan, new.frames, still(pan));
             }
-            for (bus, gains, pans) in &new.sends {
-                let Some(send) = t.routing.sends.iter_mut().find(|s| s.bus == *bus) else {
+            for (bus, nth, gains, pans) in &new.sends {
+                let mut there = t.routing.sends.iter_mut().filter(|s| s.bus == *bus);
+                let Some(send) = there.nth(*nth) else {
                     continue;
                 };
                 if odd(send.pan, pans) {
@@ -414,7 +437,7 @@ impl Session {
         if range.is_empty() {
             return Err("select a range first".into());
         }
-        self.moved(tracks, |t| {
+        self.moved(tracks, |_, t| {
             t.lanes(what, &mut |p| Ok(cleared(p, &range)), &mut |p| {
                 Ok(cleared(p, &range))
             })
@@ -429,7 +452,8 @@ impl Session {
         if range.is_empty() {
             return Err("select a range first".into());
         }
-        self.moved(tracks, |t| {
+        self.moved(tracks, |_, t| {
+            t.thawed()?;
             t.lanes(Moves::All, &mut |p| Ok(closed(p, &range)), &mut |p| {
                 Ok(closed(p, &range))
             })
@@ -443,7 +467,11 @@ impl Session {
         frames: u64,
     ) -> Result<bool> {
         at.checked_add(frames).ok_or("no time left to insert")?;
-        self.moved(tracks, |t| {
+        if frames == 0 {
+            return Ok(false);
+        }
+        self.moved(tracks, |_, t| {
+            t.thawed()?;
             t.lanes(Moves::All, &mut |p| opened(p, at, frames), &mut |p| {
                 opened(p, at, frames)
             })
@@ -461,7 +489,7 @@ impl Session {
             return Err("select a range first".into());
         }
         let share = degree.slack();
-        self.moved(tracks, |t| {
+        self.moved(tracks, |_, t| {
             t.lanes(what, &mut |p| Ok(thinned(p, &range, share)), &mut |p| {
                 Ok(thinned(p, &range, share))
             })
@@ -471,7 +499,7 @@ impl Session {
     fn moved(
         &mut self,
         tracks: &BTreeSet<usize>,
-        edit: impl Fn(&mut Track) -> Result<()>,
+        edit: impl Fn(usize, &mut Track) -> Result<()>,
     ) -> Result<bool> {
         self.staged(|doc| {
             let before = doc.clone();
@@ -481,13 +509,17 @@ impl Session {
                 all.extend(doc.sides(i));
             }
             for i in all {
-                edit(&mut doc.tracks[i])?;
+                edit(i, &mut doc.tracks[i])?;
             }
-            Ok(*doc != before)
+            if *doc == before {
+                return Ok(false);
+            }
+            doc.check_less(&before)?;
+            Ok(true)
         })
     }
 }
-/// Points one paste may make.
+/// Points one paste may make on all tracks and sends.
 const MOST: u64 = 1_000_000;
 fn still(pan: Pan) -> PanPoint {
     PanPoint {
