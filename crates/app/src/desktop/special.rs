@@ -1,7 +1,7 @@
 //! Cut, Copy, Paste and Clear Special: automation and controllers without the
 //! clips and notes they belong to.
 use super::*;
-use brotools_engine::{Automation, Kind, Moves, Paste, Phrase, Thin};
+use brotools_engine::{Automation, Kind, Moves, Phrase, Thin};
 use std::{collections::BTreeSet, ops::Range};
 
 /// What an edit of automation alone does.
@@ -41,6 +41,13 @@ pub(super) fn reach(doc: &Session, tracks: impl IntoIterator<Item = usize>) -> B
     all
 }
 
+/// The controllers in a range, if there are any. One too short for a tick has
+/// none.
+fn steering(doc: &Session, i: usize, range: &Range<u64>, what: Moves) -> Option<Phrase> {
+    let all = doc.copy_controllers(i, range.clone(), what).ok()?;
+    (!all.is_empty()).then_some(all)
+}
+
 impl Curves {
     pub fn copy(
         doc: &Session,
@@ -55,15 +62,12 @@ impl Curves {
                 continue;
             }
             let notes = doc.tracks[i].midi.is_some();
-            let controllers = match notes {
-                true => Some(doc.copy_controllers(i, range.clone(), what)?),
-                false => None,
-            };
+            let controllers = notes.then(|| steering(doc, i, range, what)).flatten();
             rows.push(Row {
                 side: side(doc, i),
                 notes,
                 automation: doc.copy_automation(i, range.clone(), what)?,
-                controllers: controllers.filter(|c| !c.is_empty()),
+                controllers,
             });
         }
         if rows
@@ -98,22 +102,13 @@ impl Curves {
         let all = all.collect::<Option<Vec<_>>>().filter(|a| !a.is_empty());
         all.ok_or_else(|| "the tracks here do not match the copied ones".into())
     }
-    fn paste(
-        &self,
-        doc: &mut Session,
-        tracks: &BTreeSet<usize>,
-        range: Range<u64>,
-        fill: bool,
-    ) -> Result<()> {
+    fn paste(&self, doc: &mut Session, tracks: &BTreeSet<usize>, range: Range<u64>) -> Result<()> {
         let all = self.fit(doc, tracks)?;
         let curves = all.iter().map(|(i, r)| (*i, &r.automation));
         doc.paste_automation(&curves.collect::<Vec<_>>(), range.clone())?;
         for (i, row) in all {
             if let Some(new) = &row.controllers {
-                match fill {
-                    true => doc.paste_notes(i, range.clone(), new, Paste::Controllers)?,
-                    false => doc.paste_phrase(i, range.start, new, Paste::Controllers)?,
-                };
+                doc.paste_controllers(i, range.clone(), new)?;
             }
         }
         Ok(())
@@ -127,8 +122,9 @@ impl Studio {
         let (tracks, range) = match self.span.as_ref().filter(|_| self.ranged()) {
             Some(span) => (reach(doc, span.tracks()), span.range()),
             None => {
-                let area = self.area()?;
-                (area.tracks, area.range)
+                // The tracks of the clip, with those that go along with them.
+                let area = self.work()?;
+                (reach(doc, area.tracks), area.range)
             }
         };
         match tracks.is_empty() {
@@ -141,8 +137,13 @@ impl Studio {
         let (tracks, range) = self.stretch()?;
         let made = Curves::copy(doc, &tracks, &range, what)?;
         if cut {
+            let before = self.doc.clone();
             self.command(edits::Command::Special(Special::Clear(what)))?;
+            if self.doc == before {
+                return Ok(());
+            }
         }
+        self.editing.label = true;
         self.clipboard = Some(clipboard::Audio::Curves(made));
         let done = if cut { "Cut" } else { "Copied" };
         self.status = format!("{done} automation");
@@ -158,7 +159,11 @@ impl Studio {
                 let (tracks, range) = self.stretch()?;
                 doc.clear_automation(&tracks, range.clone(), what)?;
                 let mut notes = tracks;
-                notes.retain(|&i| doc.tracks[i].midi.is_some());
+                // What has nothing to clear may be frozen.
+                notes.retain(|&i| {
+                    let own = doc.tracks[i].midi.is_some();
+                    own && steering(doc, i, &range, what).is_some()
+                });
                 if !notes.is_empty() {
                     doc.clear_controllers(&notes, range, what)?;
                 }
@@ -175,7 +180,7 @@ impl Studio {
                 };
                 if fill {
                     let (tracks, range) = self.stretch()?;
-                    held.paste(doc, &tracks, range, true)?;
+                    held.paste(doc, &tracks, range)?;
                 } else {
                     let (tracks, at) = match &self.span {
                         Some(span) => (reach(doc, span.tracks()), span.range().start),
@@ -189,7 +194,7 @@ impl Studio {
                     }
                     let end = at.checked_add(held.frames);
                     let end = end.ok_or("paste exceeds the timeline")?;
-                    held.paste(doc, &tracks, at..end, false)?;
+                    held.paste(doc, &tracks, at..end)?;
                 }
                 "Pasted automation"
             }
