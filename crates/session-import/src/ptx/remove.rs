@@ -114,7 +114,7 @@ impl Cuts {
 
 /// Strips of tracks that the session does not have any more, with nothing left of
 /// them, like one side.
-fn missing(doc: &Document, homes: &Homes, now: &Session) -> Result<Vec<usize>> {
+pub(super) fn missing(doc: &Document, homes: &Homes, now: &Session) -> Result<Vec<usize>> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
     let there = now.tracks.iter().filter_map(|t| t.origin);
@@ -268,9 +268,6 @@ fn midi(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Result
     if stay.first() == Some(&false) || stay.len() != doc.midi_playlists.len() {
         return Err(unknown());
     }
-    if order::has_inputs(c)? {
-        return Err(unknown());
-    }
     let list = c.top(0x1058)?.ok_or_else(unknown)?;
     cuts.rows(list, &c.list(list, 0x1057)?, stay)
 }
@@ -294,9 +291,27 @@ fn layout(c: &Container, rows: &[&Block], stay: &[bool], cuts: &mut Cuts) -> Res
     }
     Ok(())
 }
-/// Groups can lose tracks, but none was ever seen without any.
-fn groups(c: &Container, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
-    for group in order::group_tracks(c, stay.len())? {
+/// Strips that a list of MIDI inputs or outputs names by an identifier. Nothing says
+/// yet what becomes of such a row when its track goes, so these stay.
+pub(super) fn with_ports(c: &Container) -> Result<BTreeSet<usize>> {
+    let ports = order::ports(c)?;
+    let strips = &c.top(0x2624)?.ok_or_else(unknown)?.children;
+    let named = strips.iter().enumerate();
+    let named = named.filter(|(_, strip)| order::has_port(c, strip, &ports));
+    Ok(named.map(|(n, _)| n).collect())
+}
+/// Groups can lose tracks, but none was ever seen without any. Nor was one that had
+/// lost its VCA master.
+fn groups(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
+    for group in order::linked_groups(c, doc)? {
+        if let Some((at, row)) = group.link() {
+            // The master is no track here, so this is a second line of defence.
+            if !stay[row] {
+                return Err(unknown());
+            }
+            let new = stay[..row].iter().filter(|s| **s).count();
+            cuts.put(at, &u16::try_from(new)?.to_le_bytes());
+        }
         let left = group.tracks.iter().filter(|&&n| stay[n]).count();
         if left == group.tracks.len() && stay.iter().all(|s| *s) {
             continue;
@@ -356,9 +371,8 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
     let count = strips.len();
-    if order::has_master(c, doc)? {
-        return Ok(BTreeSet::new());
-    }
+    let groups = order::linked_groups(c, doc)?;
+    let ports = with_ports(c);
     let mut whole = vec![false; count];
     missing.iter().for_each(|&n| whole[n] = true);
     // Lists that only some tracks are in hold no others back.
@@ -376,6 +390,10 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
             _ => true,
         };
         whole[n] &= !several.contains(&n);
+        whole[n] &= match &ports {
+            Ok(ports) => !ports.contains(&n),
+            Err(_) => strip.kind != Kind::Instrument,
+        };
     }
     let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
     let folders = order::folders(c, &ids)?;
@@ -388,7 +406,6 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     for n in (0..count).rev() {
         whole[n] &= inside[n].iter().all(|&t| whole[t]);
     }
-    let groups = order::group_tracks(c, count)?;
     let mut left = groups.iter().map(|g| g.tracks.len()).collect::<Vec<_>>();
     let mut of = vec![vec![]; count];
     for (n, group) in groups.iter().enumerate() {
@@ -483,7 +500,7 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
         }
         cuts.rows(list, &rows, &stay)?;
     }
-    groups(c, &stay, &mut cuts)?;
+    groups(c, doc, &stay, &mut cuts)?;
     folders(c, &ids, &stay, &mut cuts)?;
     let (index, tables) = c.blocks.split_last().ok_or_else(unknown)?;
     let gaps = Gaps::new(&cuts.spans);
