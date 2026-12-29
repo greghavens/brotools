@@ -374,6 +374,81 @@ fn starts_inside_a_row_stand_for_one_block() {
     assert!(error.contains("unknown layout"), "{error}");
 }
 
+/// Changes the first entry whose levels are of these kinds.
+fn with_entry(raw: &[u8], kinds: &[u16], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let is = |e: &Vec<u8>| {
+        let kind = |n: usize| u16::from_le_bytes([e[4 + 11 * n], e[5 + 11 * n]]);
+        usize::from(e[0]) == kinds.len() && (0..kinds.len()).all(|n| kind(n) == kinds[n])
+    };
+    relisted(raw, |e| change(e.iter_mut().find(|e| is(e)).unwrap()))
+}
+
+#[test]
+fn levels_that_are_about_no_row_name_none() {
+    let raw = session();
+    wrong(&with_entry(&raw, &[0x1028], |e| e[11] = 1));
+    wrong(&with_entry(&raw, &[0x1028], |e| e[10] = 2));
+    wrong(&with_entry(&raw, &[0x1015], |e| e[11] = 1));
+    // The first set of tracks is not the rows.
+    wrong(&with_entry(&raw, &[0x2519, 0x251a], |e| e[10] = 1));
+    wrong(&with_entry(&raw, &[0x2519, 0x251a], |e| {
+        (e[10], e[11]) = (1, 1)
+    }));
+}
+
+#[test]
+fn only_rows_are_taken_for_rows() {
+    // Between the number of tracks and the first one, and in lists of other kinds.
+    for kind in [0x1015, 0x1054, 0x2519, 0x2624] {
+        let raw = session();
+        let mut tree = tree::Document::read(&raw).unwrap();
+        let list = tree.table(kind).unwrap();
+        let own = |p: &tree::Part| matches!(p, tree::Part::Node(_));
+        let first = list.parts.iter().position(own).unwrap();
+        let other = tree::Part::Node(tree::Node::new(0x7777, 1, vec![0; 8]));
+        list.parts.insert(first, other);
+        let error = tree.write().err().unwrap().to_string();
+        assert!(error.contains("does not have all"), "{kind:04x}: {error}");
+        // The separate reading alone, with an index that was right before.
+        let plain = unmask(&raw);
+        let start = u32::from_le_bytes(plain[POINTER].try_into().unwrap()) as usize;
+        let c = Container::parse(&raw).unwrap();
+        let at = c.top(kind).unwrap().unwrap().children[0].body.start - 9;
+        let mut odd = plain.clone();
+        odd[at + 7..at + 9].copy_from_slice(&0x7777u16.to_le_bytes());
+        assert!(at < start && check::indexed(&unmask(&odd)).is_err());
+    }
+}
+
+#[test]
+fn a_track_can_end_in_what_looks_like_the_number_of_tracks() {
+    let raw = session();
+    let c = Container::parse(&raw).unwrap();
+    let tracks = c.top(0x2519).unwrap().unwrap();
+    let tracks = tracks.children.iter().filter(|k| k.kind == 0x251a);
+    let ends = tracks.map(|k| k.body.end).collect::<Vec<_>>();
+    let half = ends.len() / 2;
+    let mut plain = unmask(&raw);
+    let end = ends[ends.len() - 2];
+    plain[end - 4..end].copy_from_slice(&1u32.to_le_bytes());
+    // Only the last track, as if there were no more.
+    wrong(&with_entry(&unmask(&plain), &[0x2519], |e| {
+        assert_eq!(usize::from(e[15]), half + 1);
+        e[15] = 2;
+        e.drain(19 + 15..19 + 15 * half);
+    }));
+}
+
+#[test]
+fn a_list_with_another_number_of_rows_stops_the_save() {
+    let raw = session();
+    let c = Container::parse(&raw).unwrap();
+    let mut plain = unmask(&raw);
+    let at = c.top(0x1054).unwrap().unwrap().body.start;
+    plain[at] += 1;
+    wrong(&unmask(&plain));
+}
+
 #[test]
 fn rows_can_end_in_what_looks_like_their_number() {
     let mut blocks = sample();
