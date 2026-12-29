@@ -63,7 +63,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-pub use wav::{WavBatch, WavInspection, inspect as inspect_wav};
+pub use wav::{HEAD, WavBatch, WavInspection, WavTake, day, inspect as inspect_wav, stamp};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Frame = [f32; 2];
@@ -303,8 +303,10 @@ impl Session {
     pub fn save_new_cached(&self, path: &Path, pool: &mut MediaPool) -> Result<()> {
         self.compile(path, pool)?;
         publish(path, |file| {
-            serde_json::to_writer_pretty(file, self)?;
-            Ok(())
+            // Unbuffered, every number and brace is a write of its own.
+            let mut out = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut out, self)?;
+            Ok(out.flush()?)
         })
     }
     pub fn prepare(&self, path: &Path) -> Result<Player> {

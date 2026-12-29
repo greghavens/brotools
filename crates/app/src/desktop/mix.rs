@@ -118,6 +118,8 @@ pub(super) struct Meters {
     pub strips: Vec<Meter>,
     /// Show what arrives at the fader instead of what leaves it.
     pub ahead: bool,
+    /// What is sent to the device, and which sides clipped there.
+    pub output: ([f32; 2], [bool; 2]),
 }
 impl Meters {
     /// The playback of the tracks in `other` is silent and not shown.
@@ -144,6 +146,18 @@ impl Meters {
             meter.peak = fresh[1].into_iter().fold(meter.peak, f32::max);
         }
     }
+    /// The loudest samples sent to the device, or none without an open one.
+    pub fn hear(&mut self, fresh: Option<[f32; 2]>) {
+        let (level, clipped) = &mut self.output;
+        let sides = level.iter_mut().zip(clipped);
+        for ((bar, clipped), peak) in sides.zip(fresh.unwrap_or_default()) {
+            *bar = (*bar * 0.9).max(peak);
+            if *bar < 1e-4 || fresh.is_none() {
+                *bar = 0.;
+            }
+            *clipped |= peak >= 1.;
+        }
+    }
     /// The input of a track that records takes the place of its playback.
     pub fn feed(&mut self, i: usize, levels: [[f32; 2]; 2]) {
         let Some(meter) = self.strips.get_mut(i) else {
@@ -159,6 +173,7 @@ impl Meters {
     /// A new stream starts with the lights off.
     pub fn clear(&mut self) {
         self.strips.clear();
+        self.output = Default::default();
     }
 }
 
@@ -570,7 +585,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         }
         let bars = look.meter.level[usize::from(!look.ahead)];
         let place = at(y + 218., 3. + cap, 234., meter);
-        dark = show_meter(ui, place, bars, look.meter.clipped);
+        dark = show_meter(ui, place, bars, [look.meter.clipped; 2]);
     }
     let row = at(y + foot, 5., 17., slot);
     ui.painter().rect_filled(row, 2., WELL);
@@ -769,7 +784,12 @@ fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) {
     p.hline(cap.x_range(), cap.center().y, Stroke::new(2_f32, C::WHITE));
 }
 /// Returns whether the clip light was clicked.
-fn show_meter(ui: &mut egui::Ui, area: Rect, bars: [f32; 2], clipped: bool) -> bool {
+pub(super) fn show_meter(
+    ui: &mut egui::Ui,
+    area: Rect,
+    bars: [f32; 2],
+    clipped: [bool; 2],
+) -> bool {
     let touch = ui.interact(area, ui.id().with("meter"), egui::Sense::click());
     let p = ui.painter_at(area);
     let scale = |level: f32| (1. + decibels(level) / FLOOR).clamp(0., 1.);
@@ -794,7 +814,7 @@ fn show_meter(ui: &mut egui::Ui, area: Rect, bars: [f32; 2], clipped: bool) -> b
         let left = area.left() + first + side as f32 * step;
         let column = left..=left + step - 2.;
         let light = Rect::from_x_y_ranges(column.clone(), area.top()..=area.top() + 6.);
-        p.rect_filled(light, 1., if clipped { RED } else { WELL });
+        p.rect_filled(light, 1., if clipped[side] { RED } else { WELL });
         p.rect_filled(
             Rect::from_x_y_ranges(column.clone(), top..=bottom),
             0.,
