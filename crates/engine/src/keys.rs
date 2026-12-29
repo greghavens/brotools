@@ -157,12 +157,13 @@ impl Player {
     pub fn render_keys(&mut self, count: usize, live: bool) -> Option<&Feed> {
         self.keys.as_mut()?.player.tap.as_mut()?.clear();
         let mut due = count as u64;
+        let (left, late) = (self.end - self.pos, self.latency() as u64);
         let runs = self.playing || live && self.finished();
         if runs {
             self.aim();
             self.aimed = true;
             if self.repeat.is_none() && !live {
-                due = due.min(self.end - self.pos + self.rest.saturating_sub(self.drained));
+                due = due.min(left + self.rest.saturating_sub(self.drained));
             }
         }
         let keys = self.keys.as_mut()?;
@@ -171,6 +172,10 @@ impl Player {
         keys.player.playing = runs;
         // All of the block, to be in step if its owner goes on after all.
         keys.player.render(&mut keys.spare[..count]);
+        if left > 0 && left <= count as u64 && keys.player.pos == keys.player.end {
+            // Its last frames may have opened up a reverb.
+            due = due.max(left + late + keys.player.rest).min(count as u64);
+        }
         let tap = keys.player.tap.as_mut()?;
         if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
