@@ -470,12 +470,14 @@ fn repeat_members(doc: &mut Session, area: &Area, times: u32, follow: bool) -> R
         return Err("too many repeats".into());
     }
     area.whole()?;
-    let audio = clipboard::Audio::members(doc, area, follow)?;
+    if follow {
+        repeat_pieces(doc, area, times, false)?;
+    }
+    let audio = clipboard::Audio::members(doc, area, false)?;
     let tracks = area.tracks.iter().copied().collect::<Vec<_>>();
     let mut at = area.range.end;
     for _ in 0..times {
         audio.put(doc, &tracks, at)?;
-        audio.lay(doc, &tracks, at)?;
         at = at
             .checked_add(area.range.end - area.range.start)
             .ok_or("the copies exceed the timeline")?;
@@ -493,9 +495,7 @@ fn repeat_pieces(doc: &mut Session, area: &Area, times: u32, shuffle: bool) -> R
     if shuffle {
         doc.open_along(&area.tracks, area.range.end, all)?;
     }
-    for n in 0..u64::from(times) {
-        held.lay(doc, &tracks, area.range.end + n * length)?;
-    }
+    held.lay(doc, &tracks, area.range.end, times)?;
     Ok(())
 }
 /// Grid lines inside a range. A line is found by going forward until the
