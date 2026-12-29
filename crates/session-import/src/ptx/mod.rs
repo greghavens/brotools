@@ -15,6 +15,7 @@ pub(crate) mod original;
 mod recordings;
 mod remove;
 mod save;
+pub(crate) mod seconds;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -1153,6 +1154,7 @@ pub(super) fn save(
         missing,
         edits,
         strips,
+        seconds: Default::default(),
         reopened,
         parted,
     })
