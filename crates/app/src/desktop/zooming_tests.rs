@@ -308,6 +308,38 @@ fn a_drag_and_its_way_back_change_nothing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn escape_gives_up_a_dragged_zoom() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.look(Look::Closer(4.));
+    let was = w.studio.sight();
+    for (from, far) in [
+        (pos2(41., 21.), pos2(41., -100.)),
+        (pos2(89., 29.), pos2(150., 29.)),
+    ] {
+        part(&mut w, vec![Event::PointerMoved(from)]);
+        part(&mut w, vec![button(from, true, Modifiers::NONE)]);
+        part(&mut w, vec![Event::PointerMoved(from.lerp(far, 0.5))]);
+        part(&mut w, vec![Event::PointerMoved(far)]);
+        assert!(!w.studio.sight().alike(&was));
+        let escape = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        part(&mut w, vec![escape]);
+        assert!(w.studio.sight().alike(&was));
+        part(&mut w, vec![Event::PointerMoved(from.lerp(far, 0.7))]);
+        part(&mut w, vec![button(far, false, Modifiers::NONE)]);
+        assert!(w.studio.sight().alike(&was));
+    }
+    // The view before is still the one from ahead of the drags.
+    w.studio.look(Look::Back);
+    assert_eq!(w.studio.zoom, 1.);
+    Ok(())
+}
+#[test]
 fn zooming_out_does_not_lower_the_limit() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.end = 172_800_000;
