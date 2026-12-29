@@ -133,6 +133,29 @@ fn clicks_and_drags_in_the_track_list() -> Result<()> {
     Ok(())
 }
 #[test]
+fn escape_leaves_a_dragged_track_in_its_place() -> Result<()> {
+    let mut w = Window::new()?;
+    let (from, to) = (line(1), line(0) - vec2(0., 6.));
+    let escape = || key(Key::Escape, Modifiers::NONE);
+    // Also when the button comes up in the same frame.
+    for ends in [
+        vec![escape(), vec![button(to, false)]],
+        vec![[escape(), vec![button(to, false)]].concat()],
+    ] {
+        lists(&mut w, vec![]);
+        lists(&mut w, vec![Event::PointerMoved(from)]);
+        lists(&mut w, vec![button(from, true)]);
+        lists(&mut w, vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        lists(&mut w, vec![Event::PointerMoved(to)]);
+        assert!(w.studio.board.drag.is_some());
+        ends.into_iter().for_each(|events| lists(&mut w, events));
+        lists(&mut w, vec![]);
+        assert_eq!(names(&w), ["one", "two"]);
+        assert!(w.studio.board.drag.is_none());
+    }
+    Ok(())
+}
+#[test]
 fn tracks_go_into_folders_and_come_out() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.choose(set([0]));

@@ -442,7 +442,7 @@ impl Studio {
         use egui::Key;
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             let busy = ed.hand.cancel() | ed.lanes.iter_mut().any(Lane::cancel);
-            if !busy {
+            if !busy && !ctx.input(tools::held) {
                 ed.hand.let_go();
             }
             return;
@@ -1145,7 +1145,12 @@ impl Studio {
             ed.from = f64::from(to) * whole;
         }
 
-        if let Some((at, stopped, start)) = ruled {
+        // The toolkit ends a drag on Escape as if the button had been let go.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ed.ruled.take().is_some() {
+                ed.hand.let_go();
+            }
+        } else if let Some((at, stopped, start)) = ruled {
             let first = if start { at } else { ed.ruled.unwrap_or(at) };
             ed.ruled = (!stopped).then_some(first);
             let range = first.min(at)..first.max(at);
