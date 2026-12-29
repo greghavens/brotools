@@ -47,6 +47,69 @@ fn chords_and_rests_follow_each_other() {
     assert_eq!(s.place().unwrap(), 2_920);
 }
 #[test]
+fn a_key_held_twice_has_to_come_up_twice() {
+    let mut s = Stepper::new(960, 0).unwrap();
+    let how = step(4);
+    s.press(0, 60, 90, &how).unwrap();
+    s.press(0, 60, 40, &how).unwrap();
+    assert_eq!(s.release(0, 60).unwrap(), None);
+    assert!(s.holds());
+    s.press(0, 64, 90, &how).unwrap();
+    assert_eq!(s.release(0, 60).unwrap(), None);
+    let Some(Change::Write(notes)) = s.release(0, 64).unwrap() else {
+        panic!("nothing was written");
+    };
+    assert_eq!(places(&notes), [(60, 0, 960), (64, 0, 960)]);
+}
+#[test]
+fn any_move_can_be_cancelled() {
+    let mut state = 77_u64;
+    let mut random = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % n
+    };
+    let mut s = Stepper::new(960, 0).unwrap();
+    let known = |s: &Stepper| {
+        let (mut back, mut on) = (s.clone(), s.clone());
+        let steps = |s: &mut Stepper, undo: bool| {
+            let mut all = vec![];
+            while if undo { s.can_undo() } else { s.can_redo() } {
+                let change = if undo { s.undo() } else { s.redo() };
+                all.push((change, s.place().unwrap()));
+            }
+            all
+        };
+        (
+            s.place().unwrap(),
+            steps(&mut back, true),
+            steps(&mut on, false),
+        )
+    };
+    for _ in 0..3_000 {
+        let before = known(&s);
+        let how = step(1 << random(7));
+        match random(5) {
+            0 | 1 => _ = play(&mut s, &[60 + random(9) as u8], &how),
+            2 => s.next(&how).unwrap(),
+            3 if s.can_undo() => _ = s.undo(),
+            4 if s.can_redo() => _ = s.redo(),
+            _ => continue,
+        }
+        if random(2) == 0 {
+            s.cancel();
+            assert_eq!(known(&s), before);
+            // Only once.
+            s.cancel();
+            assert_eq!(known(&s), before);
+        }
+        if random(40) == 0 {
+            s = Stepper::new(960, random(5_000)).unwrap();
+        }
+    }
+}
+#[test]
 fn a_held_note_grows_and_shrinks() {
     let mut s = Stepper::new(960, 0).unwrap();
     s.press(0, 60, 90, &step(4)).unwrap();
