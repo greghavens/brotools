@@ -1,10 +1,10 @@
 //! Inputs heard through the outputs, during a take or without one.
 use super::*;
 use cpal::Sample;
-use multitrack::{Capture, Inputs, Shared};
+use multitrack::{Capture, Inputs};
 use overdub::MonitorIn;
-use stage::{Feed, Slot};
-use std::sync::Mutex;
+use stage::{Feed, Line, Slot};
+use std::collections::BTreeSet;
 
 /// Everything the input callback owns. Takes come and go without a gap in what
 /// is heard.
@@ -13,20 +13,25 @@ pub struct Intake {
     channels: usize,
     takes: Slot<Box<Capture>>,
     take: Option<Box<Capture>>,
+    line: Arc<Line>,
 }
 impl Intake {
     pub fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
     where
         f32: FromSample<T>,
     {
+        // Whatever happened since the last block, happened to the last take.
+        let last = &self.take;
+        self.line.trouble.take(|kind| {
+            if let Some(take) = last {
+                take.shared.fault(kind);
+            }
+        });
         if let Some(old) = self.take.take_if(|t| t.over()) {
             self.takes.give_back(old);
         }
-        if self.take.is_none()
-            && let Some(new) = self.takes.next()
-        {
-            new.shared.begin();
-            self.take = Some(new);
+        if self.take.is_none() {
+            self.take = self.takes.next();
         }
         // A broken sample must not reach the speakers.
         let whole = |x: f32| if x.is_finite() { x } else { 0. };
@@ -37,28 +42,6 @@ impl Intake {
         }
     }
 }
-/// The error callback's end.
-#[derive(Clone, Default)]
-struct Watch {
-    failed: Arc<AtomicBool>,
-    notices: Arc<Notices>,
-    take: Arc<Mutex<Option<Arc<Shared>>>>,
-}
-impl Watch {
-    fn trouble(&self, kind: cpal::ErrorKind) {
-        // The desktop holds this only to name the next take, which has no
-        // audio yet then. A failure still ends that one through `failed`.
-        if let Ok(take) = self.take.try_lock()
-            && let Some(take) = take.as_ref().filter(|t| t.begun())
-        {
-            take.fault(kind);
-        }
-        if !self.notices.recoverable(kind, 0) {
-            self.failed.store(true, Relaxed);
-        }
-    }
-}
-
 /// An open input. Tracks hear it, and takes are recorded from it.
 pub struct Ear {
     /// None without a device, in tests.
@@ -66,14 +49,14 @@ pub struct Ear {
     stream: Option<cpal::Stream>,
     pub id: String,
     pub channels: usize,
-    /// The highest channel asked for when it was opened.
-    pub wished: Option<u16>,
+    /// The channels asked for when it was opened, whether it has them or not.
+    asked: BTreeSet<u16>,
     /// A real device calls back in its own time.
     pub runs: bool,
     /// The way on which it is heard.
     pub way: u64,
     takes: Feed<Box<Capture>>,
-    watch: Watch,
+    line: Arc<Line>,
 }
 impl Ear {
     /// Opens wide enough for as many of the inputs as the device has.
@@ -92,13 +75,13 @@ impl Ear {
         let (mut ear, intake) = Self::prepare(id, wishes, channels, rate, out)?;
         let format = config.sample_format();
         let config = audio_io::stream_config(config, setup.block);
-        let watch = ear.watch.clone();
+        let line = ear.line.clone();
         let stream = match format {
-            SampleFormat::F32 => input::<f32>(&device, config, intake, watch)?,
-            SampleFormat::F64 => input::<f64>(&device, config, intake, watch)?,
-            SampleFormat::I32 => input::<i32>(&device, config, intake, watch)?,
-            SampleFormat::I24 => input::<cpal::I24>(&device, config, intake, watch)?,
-            SampleFormat::I16 => input::<i16>(&device, config, intake, watch)?,
+            SampleFormat::F32 => input::<f32>(&device, config, intake, line)?,
+            SampleFormat::F64 => input::<f64>(&device, config, intake, line)?,
+            SampleFormat::I32 => input::<i32>(&device, config, intake, line)?,
+            SampleFormat::I24 => input::<cpal::I24>(&device, config, intake, line)?,
+            SampleFormat::I16 => input::<i16>(&device, config, intake, line)?,
             _ => unreachable!(),
         };
         stream.play()?;
@@ -115,21 +98,23 @@ impl Ear {
     ) -> Result<(Self, Intake)> {
         let (heard, way) = out.hear(rate, channels)?;
         let (takes, slot) = stage::slot();
+        let line = Arc::<Line>::default();
         let ear = Self {
             stream: None,
             id,
             channels,
-            wished: wishes.iter().map(|i| i.highest()).max(),
+            asked: wishes.iter().map(|i| i.highest()).collect(),
             runs: false,
             way,
             takes,
-            watch: Watch::default(),
+            line: line.clone(),
         };
         let intake = Intake {
             heard,
             channels,
             takes: slot,
             take: None,
+            line,
         };
         Ok((ear, intake))
     }
@@ -139,20 +124,17 @@ impl Ear {
     }
     /// Whether opening it again could not reach more of these inputs.
     pub fn covers(&self, inputs: &[Inputs]) -> bool {
-        let asked = |i: &Inputs| self.wished.is_some_and(|w| i.highest() <= w);
+        let asked = |i: &Inputs| self.asked.contains(&i.highest());
         inputs.iter().all(|i| self.reaches(*i) || asked(i))
     }
     /// Records from the next block on. Returns what tells that the device has
     /// failed.
-    pub fn attach(&mut self, take: Capture) -> Result<Arc<AtomicBool>> {
-        if let Ok(mut seen) = self.watch.take.lock() {
-            *seen = Some(take.shared.clone());
-        }
+    pub fn attach(&mut self, take: Capture) -> Result<Arc<Line>> {
         self.takes.send(Box::new(take))?;
-        Ok(self.watch.failed.clone())
+        Ok(self.line.clone())
     }
     pub fn failed(&self) -> bool {
-        self.watch.failed.load(Relaxed)
+        self.line.failed.load(Relaxed)
     }
     /// Frees takes that have ended. Call it now and then.
     pub fn sweep(&mut self) {
@@ -160,12 +142,7 @@ impl Ear {
     }
     #[cfg(test)]
     pub fn unplug(&self) {
-        self.watch.trouble(cpal::ErrorKind::DeviceNotAvailable);
-    }
-    /// The same with the take out of reach just then.
-    #[cfg(test)]
-    pub fn fail_unseen(&self) {
-        self.watch.failed.store(true, Relaxed);
+        self.line.report(cpal::ErrorKind::DeviceNotAvailable);
     }
 }
 #[cfg_attr(test, allow(dead_code))]
@@ -173,7 +150,7 @@ fn input<T: SizedSample>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut intake: Intake,
-    watch: Watch,
+    line: Arc<Line>,
 ) -> Result<cpal::Stream>
 where
     f32: FromSample<T>,
@@ -185,7 +162,7 @@ where
             let time = info.timestamp();
             intake.push(data, now, time.callback.duration_since(time.capture));
         },
-        move |error| watch.trouble(error.kind()),
+        move |error| line.report(error.kind()),
         None,
     )?)
 }
