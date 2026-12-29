@@ -2292,6 +2292,7 @@ impl Studio {
                 let look = clip_view::Look {
                     show: self.clip_show,
                     sight: &drawing,
+                    lane,
                     time: &|at| rulers::show(self.units, at, &bars),
                 };
                 for &j in &order {
@@ -2344,7 +2345,7 @@ impl Studio {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }
-                    look.paint(ui, &cp, clip, rect, (ink, own.sides.len()));
+                    look.paint(ui, &cp, clip, rect, (ink, face), own.sides.len());
                     // Clips above this one cover the rest of the shadow.
                     if let Some(above) = shadows.get(&j) {
                         clip_view::shadows(&cp, above.iter().map(|&k| place(&shown[k])), rect);
