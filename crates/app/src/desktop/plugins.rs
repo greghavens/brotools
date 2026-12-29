@@ -346,6 +346,23 @@ impl Studio {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        let turned = match &change {
+            Change::Structural(i, p, value) => {
+                let mut insert = next.tracks[track].inserts[*i].clone();
+                insert.set(p, *value);
+                Some((*i, insert))
+            }
+            Change::Settings(i, params) => {
+                let insert = next.tracks[track].inserts[*i].clone();
+                let params = params.clone();
+                Some((*i, Insert { params, ..insert }))
+            }
+            _ => None,
+        };
+        // Controls move their group.
+        if let Some((slot, insert)) = turned {
+            groups::set_insert(&mut next, track, slot, insert);
+        }
         let list = &mut next.tracks[track].inserts;
         let idle = match &change {
             Change::Swap(a, b) => list[*a] == list[*b],
@@ -376,8 +393,7 @@ impl Studio {
             }
             Change::Key(i, key) => list[i].key = key,
             Change::Sound(i, sound) => list[i].impulse = sound,
-            Change::Structural(i, p, value) => list[i].set(p, value),
-            Change::Settings(i, params) => list[i].params = params,
+            Change::Structural(..) | Change::Settings(..) => {}
         }
         self.rack.plan = Some(trail);
         let done = self.refresh(next, self.path.clone(), self.pool.clone());
@@ -408,7 +424,7 @@ impl Studio {
         if step && self.mix_before.is_none() {
             self.mix_before = Some(doc.clone());
         }
-        doc.tracks[track].inserts[slot] = next;
+        groups::set_insert(doc, track, slot, next);
         self.recovery.changed();
         self.update_inserts();
     }
@@ -1599,6 +1615,37 @@ mod tests {
             desk.studio.run(Action::Undo(false))?;
         }
         assert_eq!(*desk.insert(), Insert::new("comp"));
+        Ok(())
+    }
+    #[test]
+    fn controls_that_change_the_latency_move_their_group_too() -> Result<()> {
+        use brotools_engine::{Attribute, Group};
+        let mut desk = Desk::new(&["gate"])?;
+        desk.studio.rework("", |d, _, _| {
+            let other = d.duplicate_tracks(&[0].into(), &Default::default())?;
+            let mut group = Group::new(1, "G");
+            group.attributes = Some([Attribute::Plugin(0)].into());
+            let members = other.iter().copied().chain([0]).collect();
+            d.put_group(group, &members, None, true)?;
+            Ok(other)
+        })?;
+        let ahead = spec("gate").unwrap().params.iter();
+        let ahead = ahead.clone().find(|p| p.id == "look_ahead").unwrap();
+        let steps = desk.studio.history.done();
+        let both = |desk: &Desk| {
+            let doc = desk.studio.doc.as_ref().unwrap();
+            let own = doc.tracks.iter().filter(|t| !t.inserts.is_empty());
+            own.map(|t| t.inserts[0].params.clone()).collect::<Vec<_>>()
+        };
+        desk.studio
+            .change_chain(0, Change::Structural(0, ahead, 1.))?;
+        assert_eq!(both(&desk).len(), 2);
+        assert!(both(&desk).iter().all(|p| p["look_ahead"] == 1.));
+        let params = Params::from([("threshold".into(), -30.)]);
+        desk.studio
+            .change_chain(0, Change::Settings(0, params.clone()))?;
+        assert_eq!(both(&desk), [params.clone(), params]);
+        assert_eq!(desk.studio.history.done(), steps + 2);
         Ok(())
     }
     #[test]

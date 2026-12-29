@@ -2,7 +2,7 @@
 //! Scroll To Track.
 use super::*;
 use brotools_engine::midi::MidiTrack;
-use brotools_engine::{Pan, Track};
+use brotools_engine::{Folder, Pan, Track, Vca};
 use egui::Key;
 use std::collections::BTreeSet;
 
@@ -37,12 +37,18 @@ pub(super) enum Kind {
     Audio,
     Aux,
     Instrument,
+    Vca,
+    Routing,
+    Folder,
 }
 impl Kind {
-    const ALL: [(Self, &str, &str); 3] = [
+    const ALL: [(Self, &str, &str); 6] = [
         (Self::Audio, "Audio Track", "Audio"),
         (Self::Aux, "Aux Input", "Aux"),
         (Self::Instrument, "Instrument Track", "Inst"),
+        (Self::Vca, "VCA Master", "VCA"),
+        (Self::Routing, "Routing Folder", "Folder"),
+        (Self::Folder, "Basic Folder", "Folder"),
     ];
     fn words(self) -> (&'static str, &'static str) {
         let (_, long, short) = Self::ALL[self as usize];
@@ -71,11 +77,23 @@ impl Default for Row {
 impl Row {
     fn make(&self, name: String, ppq: u16) -> Track {
         let mut track = Track::auxiliary(name);
-        track.routing.auxiliary = self.kind == Kind::Aux;
+        track.routing.auxiliary = matches!(self.kind, Kind::Aux | Kind::Routing);
+        match self.kind {
+            Kind::Vca => track.props.vca = Some(Vca::default()),
+            // The number is given when it joins the session.
+            Kind::Routing | Kind::Folder => {
+                track.props.folder = Some(Folder {
+                    id: 0,
+                    closed: false,
+                });
+            }
+            _ => {}
+        }
         if self.kind == Kind::Instrument {
             track.midi = Some(MidiTrack::empty(ppq, &track.name));
         }
-        track.pan = Some(Pan {
+        let sounds = !matches!(self.kind, Kind::Vca | Kind::Folder);
+        track.pan = sounds.then_some(Pan {
             left: if self.stereo { -1. } else { 0. },
             right: self.stereo.then_some(1.),
             center: -3.,
@@ -211,11 +229,21 @@ impl Studio {
     }
     pub(super) fn revert(&mut self) -> Result<()> {
         self.commit_pending_mix();
-        if self.original.is_some() {
-            self.reopen_pro_tools()?;
+        let known = if self.original.is_some() {
+            self.reopen_pro_tools()?
         } else {
-            let doc = Session::load(&self.path)?;
+            let mut doc = Session::load(&self.path)?;
+            // The tracks are the saved ones, whatever they are called now. If
+            // another program wrote the file since, all of them are new.
+            let saved = self.saved.clone().filter(|s| *s == doc);
+            let known = saved.is_some();
+            doc = saved.unwrap_or(doc);
+            doc.mark_tracks();
             self.refresh(doc, self.path.clone(), MediaPool::default())?;
+            known
+        };
+        if !known {
+            self.board.hidden = None;
         }
         self.saved = self.doc.clone();
         self.history = History::default();
@@ -228,7 +256,7 @@ impl Studio {
     /// New tracks follow the picked one, or come last.
     fn add_tracks(&mut self, rows: &[Row]) -> Result<()> {
         let before = self.doc.clone().ok_or("open a session")?;
-        let made = tracks(&before, rows);
+        let mut made = tracks(&before, rows);
         let count = made.len();
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         // Both sides of a linked pair stay together.
@@ -240,6 +268,20 @@ impl Studio {
         if made.iter().any(|t| t.midi.is_some()) {
             for midi in next.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
                 midi.format = 1;
+            }
+        }
+        // Behind the tracks of an open folder, and in the same one.
+        let picked = picked.filter(|&i| i < before.tracks.len());
+        let within = picked.and_then(|i| before.tracks[i].props.within);
+        let last = picked.and_then(|i| before.members(i).last().copied());
+        let at = last.map_or(at, |i| at.max(i + 1));
+        let used = before.tracks.iter().filter_map(|t| t.props.folder);
+        let mut top = used.map(|f| f.id).max().unwrap_or(0);
+        for track in &mut made {
+            track.props.within = within;
+            if let Some(folder) = &mut track.props.folder {
+                top = top.checked_add(1).ok_or("folder limit")?;
+                folder.id = top;
             }
         }
         next.tracks.splice(at..at, made);
@@ -359,6 +401,7 @@ impl Studio {
             }
         });
         if done {
+            self.choose_again();
             return;
         }
         if !ok {
@@ -396,7 +439,11 @@ impl Studio {
             }
         };
         if let Err(e) = result {
+            self.choose_again();
             self.status = format!("Error · {e}");
+        }
+        if self.dialog.is_none() {
+            self.board.before = None;
         }
     }
 }
@@ -474,13 +521,16 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                 ui.add(egui::DragValue::new(&mut row.count).range(1..=128));
                 ui.label("new");
                 let shown = if row.stereo { "Stereo" } else { "Mono" };
-                egui::ComboBox::from_id_salt("format")
-                    .width(80.)
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut row.stereo, false, "Mono");
-                        ui.selectable_value(&mut row.stereo, true, "Stereo");
-                    });
+                let sounds = !matches!(row.kind, Kind::Vca | Kind::Folder);
+                ui.add_enabled_ui(sounds, |ui| {
+                    egui::ComboBox::from_id_salt("format")
+                        .width(80.)
+                        .selected_text(if sounds { shown } else { "" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut row.stereo, false, "Mono");
+                            ui.selectable_value(&mut row.stereo, true, "Stereo");
+                        });
+                });
                 egui::ComboBox::from_id_salt("type")
                     .width(120.)
                     .selected_text(row.kind.words().0)
@@ -488,10 +538,7 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                         for (kind, name, _) in Kind::ALL {
                             ui.selectable_value(&mut row.kind, kind, name);
                         }
-                        for name in ["Master Fader", "MIDI Track", "VCA Master"] {
-                            ui.add_enabled(false, egui::Button::selectable(false, name));
-                        }
-                        for name in ["Routing Folder", "Basic Folder", "Video Track"] {
+                        for name in ["Master Fader", "MIDI Track", "Video Track"] {
                             ui.add_enabled(false, egui::Button::selectable(false, name));
                         }
                     });

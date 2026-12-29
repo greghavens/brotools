@@ -1,6 +1,6 @@
 //! Which tracks are heard while others are soloed. Never saved or undone.
 use super::*;
-use brotools_engine::Track;
+use brotools_engine::{Attribute, Kind, Track};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,6 +13,8 @@ pub(super) enum Press {
 #[derive(Clone, Default)]
 pub(super) struct Solo {
     on: BTreeSet<usize>,
+    /// Those, and what is in soloed folders or follows a soloed VCA master.
+    reach: BTreeSet<usize>,
     /// Tracks set apart from the way their kind starts out.
     safe: BTreeMap<usize, bool>,
     /// A new solo cancels the ones before it.
@@ -32,15 +34,19 @@ impl Solo {
     }
     /// Another track's solo keeps this one quiet.
     pub fn hides(&self, i: usize, track: &Track) -> bool {
-        self.any() && !self.has(i) && !self.safe(i, track)
+        // Folders and masters have no sound that could be kept quiet.
+        let silent = matches!(track.kind(), Kind::Folder | Kind::Vca);
+        self.any() && !silent && !self.reach.contains(&i) && !self.safe(i, track)
     }
     pub fn press(&mut self, doc: &Session, i: usize, how: Press) {
         let Some(track) = doc.tracks.get(i) else {
             return;
         };
-        // Both sides of a linked pair are one track to the ear.
+        // Both sides of a linked pair are one track to the ear, and mix groups
+        // can share their solos.
         let mut both = doc.linked([i]);
         both.insert(i);
+        let all = doc.followers(i, Attribute::Solo);
         let on = self.has(i);
         match how {
             Press::Safe => {
@@ -49,21 +55,27 @@ impl Solo {
             }
             Press::Every if on => self.on.clear(),
             Press::Every => self.on = (0..doc.tracks.len()).collect(),
-            Press::Toggle if on => self.on.retain(|n| !both.contains(n)),
+            Press::Toggle if on => self.on.retain(|n| !all.contains(n)),
             Press::Toggle => {
                 if self.alone {
                     self.on.clear();
                 }
-                self.on.extend(both);
+                self.on.extend(all);
             }
         }
+        self.update(doc);
+    }
+    /// Folders or groups have changed.
+    pub fn update(&mut self, doc: &Session) {
+        self.reach = self.on.iter().flat_map(|&i| doc.solo_reach(i)).collect();
     }
     pub fn clear(&mut self) {
         self.on.clear();
+        self.reach.clear();
     }
     /// Another session starts afresh, with solos adding up the same way.
     pub fn reset(&mut self) {
-        self.on.clear();
+        self.clear();
         self.safe.clear();
     }
     /// Follow the tracks of one session to their new places.
@@ -73,11 +85,15 @@ impl Solo {
         self.on = self.on.iter().filter_map(|&i| place(i)).collect();
         let safe = std::mem::take(&mut self.safe).into_iter();
         self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
+        self.update(after);
     }
-    /// Where each track of one session went in the next. One block of tracks
-    /// added or taken off anywhere is found by its unchanged neighbours.
-    /// Otherwise names have to tell.
+    /// Where each track of one session went in the next. Their marks tell. In
+    /// a session from elsewhere one block of tracks added or taken off is
+    /// found by its unchanged neighbours, and otherwise names have to do.
     pub fn places(before: &Session, after: &Session) -> Vec<Option<usize>> {
+        if let Some(places) = after.places_since(before) {
+            return places;
+        }
         // Adding an instrument changes the MIDI format, never the events.
         let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
         let alike = |(a, b): (&Track, &Track)| {
@@ -132,6 +148,7 @@ mod tests {
             });
         }
         doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc.mark_tracks();
         doc
     }
     fn heard(solo: &Solo, doc: &Session) -> Vec<usize> {

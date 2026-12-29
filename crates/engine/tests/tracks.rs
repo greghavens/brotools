@@ -293,7 +293,11 @@ fn mono_halves_add_up_to_the_stereo_track() -> Result<()> {
             });
             doc.tracks = vec![doc.tracks[source].clone(), doc.tracks[4].clone()];
             let whole = render(&doc, &b.path, &mut b.pool)?;
+            doc.mark_tracks();
+            let source = doc.clone();
             let new = doc.split_to_mono(&b.path, &mut b.pool, &set([0]))?;
+            let marked = |i: &usize| doc.tracks[*i].props.mark.id().is_some();
+            assert!(!new.iter().any(marked) && source.tracks[0].props.mark.id().is_some());
             assert_eq!(new, set([1, 2]));
             let name = doc.tracks[0].name.clone();
             assert_eq!(doc.tracks[1].name, format!("{name}.L"));
@@ -1606,5 +1610,114 @@ fn colors_stay_with_their_tracks_and_change_no_sound() -> Result<()> {
     doc.set_color(&set([1]), None)?;
     assert_eq!(doc, plain);
     assert!(doc.set_color(&set([99]), None).is_err());
+    Ok(())
+}
+fn typed<const N: usize>(all: [(usize, &str); N]) -> BTreeMap<usize, String> {
+    all.into_iter().map(|(i, n)| (i, n.to_owned())).collect()
+}
+#[test]
+fn renamed_tracks_are_still_found_and_sound_the_same() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.tracks[0].routing.output = Some("Bus".into());
+    b.doc.tracks[1].routing.sends.push(Send {
+        bus: "Bus".into(),
+        gain: 0.5,
+        ..Default::default()
+    });
+    let mut gate = insert("gate");
+    gate.key = Some("Kick".into());
+    b.doc.tracks[2].inserts.push(gate);
+    b.doc.tracks[0].props.comments = "D112".into();
+    let (before, sound) = (b.doc.clone(), b.render()?);
+    // Names can trade places.
+    b.doc
+        .rename_tracks(&typed([(0, "Bus"), (4, " Kick "), (1, "Clap")]))?;
+    assert_eq!(names(&b.doc), ["Bus", "Clap", "Wide", "Two", "Kick"]);
+    assert_eq!(b.doc.tracks[0].routing.output.as_deref(), Some("Kick"));
+    assert_eq!(b.doc.tracks[1].routing.sends[0].bus, "Kick");
+    assert_eq!(b.doc.tracks[2].inserts[0].key.as_deref(), Some("Bus"));
+    assert_eq!(b.render()?, sound);
+    assert_eq!(again(&b.doc), b.doc);
+    b.doc
+        .rename_tracks(&typed([(0, "Kick"), (4, "Bus"), (1, "Snare")]))?;
+    assert_eq!(b.doc, before);
+    for wrong in [
+        typed([(0, "Snare")]),
+        typed([(0, " ")]),
+        typed([(4, "master")]),
+        typed([(0, "X"), (1, "X")]),
+        typed([(9, "X")]),
+    ] {
+        assert!(b.doc.rename_tracks(&wrong).is_err(), "{wrong:?}");
+        assert_eq!(b.doc, before);
+    }
+    Ok(())
+}
+#[test]
+fn the_sides_of_a_pair_are_renamed_together() -> Result<()> {
+    let mut b = bench(48_000)?;
+    for (i, side, name) in [(0, 1, "Room · L"), (1, 2, "Room · R")] {
+        b.doc.tracks[i].take = Some(Take {
+            group: 1,
+            lane: 0,
+            side,
+        });
+        b.doc.tracks[i].name = name.into();
+    }
+    b.doc.rename_tracks(&typed([(1, "Hall")]))?;
+    assert_eq!(names(&b.doc)[..2], ["Hall · L", "Hall · R"]);
+    b.doc.rename_tracks(&typed([(0, "Äther · L")]))?;
+    assert_eq!(names(&b.doc)[..2], ["Äther · L", "Äther · R"]);
+    // Typed for both sides, it has to be the same name.
+    b.doc.rename_tracks(&typed([(0, "Den"), (1, "Den · R")]))?;
+    assert_eq!(names(&b.doc)[..2], ["Den · L", "Den · R"]);
+    let two = typed([(0, "Den"), (1, "Attic")]);
+    assert!(b.doc.rename_tracks(&two).is_err());
+    b.doc.rename_tracks(&typed([(0, "Äther")]))?;
+    // In a batch they take one number.
+    let mut how = brotools_engine::BatchRename::default();
+    how.numbers.on = true;
+    how.numbers.between = Some(' ');
+    b.doc.batch_rename_tracks(&set([0, 1, 2]), &how)?;
+    assert_eq!(names(&b.doc)[..3], ["Äther 1 · L", "Äther 1 · R", "Wide 2"]);
+    Ok(())
+}
+#[test]
+fn sorting_keeps_folders_takes_and_the_sound() -> Result<()> {
+    use brotools_engine::SortBy;
+    let mut b = bench(48_000)?;
+    b.doc.duplicate_take(1)?;
+    let folder = b
+        .doc
+        .move_to_new_folder(&set([0, 1]), "Zoo", false, false)?;
+    let lane = b
+        .doc
+        .tracks
+        .iter()
+        .position(|t| t.take.is_some_and(|t| t.lane == 1));
+    assert!(lane.is_some() && folder == 0);
+    let (before, sound) = (b.doc.clone(), b.render()?);
+    let places = b.doc.sort_tracks(SortBy::Name)?;
+    assert_eq!(names(&b.doc)[..3], ["Bus", "Two", "Wide"]);
+    let zoo = named(&b.doc, "Zoo");
+    assert_eq!((zoo, b.doc.members(zoo).len()), (3, 3));
+    assert_eq!(named(&b.doc, "Kick"), 4);
+    assert_eq!(named(&b.doc, "Snare"), 5);
+    for (was, &now) in places.iter().enumerate() {
+        assert_eq!(before.tracks[was], b.doc.tracks[now]);
+    }
+    close(&b.render()?, &sound, 1e-6);
+    b.doc.sort_tracks(SortBy::Type)?;
+    assert_eq!(b.doc.tracks[0].kind(), Kind::Folder);
+    assert_eq!(b.doc.tracks.last().unwrap().kind(), Kind::Auxiliary);
+    let wide = named(&b.doc, "Wide");
+    let mut group = Group::new(1, "G");
+    (group.edit, group.edit_on) = (false, false);
+    b.doc.put_group(group, &set([wide]), None, true)?;
+    let was = b.doc.clone();
+    b.doc.sort_tracks(SortBy::EditGroup)?;
+    assert_eq!(b.doc, was);
+    b.doc.sort_tracks(SortBy::MixGroup)?;
+    assert_eq!(b.doc.tracks[0].name, "Wide");
     Ok(())
 }
