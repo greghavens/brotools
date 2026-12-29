@@ -424,6 +424,17 @@ fn fast_typing_goes_to_the_amount_it_is_meant_for() -> Result<()> {
     bar.frame(vec![]);
     bar.key(Key::Enter);
     assert_eq!(bar.studio.rolls.amounts, [9, 8]);
+    // The clipboard belongs to the amount behind the slash as well.
+    for (first, wanted) in [("Pre-roll amount", [9, 2]), ("Post-roll amount", [2, 8])] {
+        bar.studio.rolls.amounts = [9, 8];
+        bar.press(first);
+        bar.frame(vec![text("/"), Event::Cut, text("2"), key(Key::Enter)]);
+        bar.frame(vec![]);
+        bar.frame(vec![]);
+        assert_eq!(bar.studio.rolls.amounts, wanted, "{first}");
+        assert!(!bar.studio.status.starts_with("Error"));
+    }
+    bar.studio.rolls.amounts = [9, 8];
     // The keys of the last digits are no commands.
     bar.studio.board.focus = focus::Focus::Commands;
     let zoom = bar.studio.zoom;
