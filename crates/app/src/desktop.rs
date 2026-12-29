@@ -695,6 +695,8 @@ impl Studio {
             return Err(live::BUSY.into());
         }
         let steady = std::mem::take(&mut self.editing.steady);
+        let carry = std::mem::take(&mut self.editing.carry);
+        self.editing.trims = None;
         self.commit_pending_mix();
         // Two tracks that differ only in color can have changed places.
         let still = |old: &Session| {
@@ -765,16 +767,23 @@ impl Studio {
             }
         }
         doc.mark_tracks();
-        self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
         self.pool = pool;
         self.path = path;
-        self.doc = Some(doc);
-        self.ears.stale();
-        self.recovery.changed();
         self.end = end;
         self.cycle.resize(end);
+        // The old stream plays until the new one is ready to take over.
+        let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Relaxed);
+        let carry = carry && !self.paused && self.playback.as_ref().is_some_and(rolling);
+        self.doc = Some(doc.clone());
+        let next = carry.then(|| self.player(&doc));
+        if let Some(p) = self.playback.as_ref().filter(|_| carry) {
+            self.cursor = p.ctrl.cursor();
+        }
+        self.end_playback("Stopped");
+        self.ears.stale();
+        self.recovery.changed();
         self.cursor = self.cursor.min(end);
         self.selection = None;
         self.paste_target = None;
@@ -783,6 +792,24 @@ impl Studio {
         self.span = None;
         self.inspector = None;
         self.mix_before = None;
+        // At the end there is nothing left to play.
+        if let Some(next) = next.filter(|_| self.cursor < end)
+            && let Err(e) = next.and_then(|p| self.roll(p))
+        {
+            // The edit itself is done.
+            self.playback_warning = format!("Playback stopped: {e}");
+        }
+        Ok(())
+    }
+    /// Play this from the cursor. It neither records nor punches.
+    fn roll(&mut self, mut p: Player) -> Result<()> {
+        p.set_loop(self.cycle.active())?;
+        p.seek(self.cursor);
+        self.playback = Some(self.start(p)?);
+        self.paused = false;
+        self.prepared = self.setup();
+        self.transport_status = "Playing".into();
+        self.playback_warning.clear();
         Ok(())
     }
     fn run(&mut self, a: Action) -> Result<()> {
@@ -1048,6 +1075,7 @@ impl Studio {
                     if !self.paused {
                         play.ctrl.command.store(PAUSE, SeqCst);
                         self.paused = true;
+                        self.settle_point();
                         self.transport_status = "Paused".into();
                         return Ok(());
                     }
@@ -1068,21 +1096,16 @@ impl Studio {
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
-                let mut p = self.player(&doc.clone())?;
-                p.set_loop(self.cycle.active())?;
-                p.seek(self.cursor);
-                self.playback = Some(self.start(p)?);
-                self.paused = false;
+                let p = self.player(&doc.clone())?;
+                self.roll(p)?;
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
-                self.prepared = self.setup();
-                self.transport_status = "Playing".into();
-                self.playback_warning.clear();
             }
             Action::Stop => {
                 self.tape.ready = false;
                 self.end_playback("Stopped");
                 self.cursor = 0;
+                self.settle_point();
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
@@ -1396,6 +1419,7 @@ impl Studio {
                 self.retiring = Some((p, Instant::now()));
             }
             self.transport_status = reason.into();
+            self.settle_point();
         }
     }
     fn poll_playback(&mut self, ctx: &egui::Context) {
