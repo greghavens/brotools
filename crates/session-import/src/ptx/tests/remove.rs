@@ -2,7 +2,8 @@
 use super::super::mixer::Kind;
 use super::index::{Song, tables_with};
 use super::order::{
-    folder, group, indexed, instruments, layout_with, names, numbered, odd_layouts, put, tables,
+    bused, folder, group, indexed, instruments, layout_with, names, numbered, odd_layouts, put,
+    tables,
 };
 use super::*;
 
@@ -423,6 +424,30 @@ fn many_tracks_go_beside_one_that_stays() {
     let gone = check::order::shortened(&raw, &out.bytes);
     assert!(gone.len() == 49 && !gone.contains(&"Bus 50".to_owned()));
     assert!(indexed(&out.bytes) == out.bytes);
+}
+#[test]
+fn a_bus_made_up_on_opening_is_no_removed_track() {
+    let raw = document(&bused(), 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, mut original) = song.open();
+    assert!(!names(&now).contains(&"No output"));
+    delete(&mut now, &["Hall", "Room"]);
+    // Mono still plays into their bus in the file, and nobody hears it.
+    for _ in 0..2 {
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Mono: output and sends"]);
+        assert_eq!(check::order::shortened(&raw, &out.bytes), ["Hall", "Room"]);
+        assert!(names(&out.reopened).contains(&"No output"));
+        original.replace(out).unwrap();
+    }
+    // Opened with that bus, the session has it to lose.
+    let bytes = original.rewrite(&now).unwrap().bytes;
+    let song = Song::new(&bytes);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["No output"]);
+    let mut lost = original.rewrite(&now).unwrap().missing;
+    lost.sort();
+    assert_eq!(lost, ["Mono: output and sends", "No output: removed track"]);
 }
 #[test]
 fn saving_again_keeps_what_went_and_what_stayed() {
