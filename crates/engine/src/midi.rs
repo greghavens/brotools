@@ -655,6 +655,7 @@ fn tempo_event(tick: u64, micros: u32) -> Event {
         status: 0xff,
         meta: Some(0x51),
         data: micros.to_be_bytes()[1..].to_vec(),
+        was: None,
     }
 }
 
@@ -669,6 +670,7 @@ impl MidiTrack {
                     status: 0xff,
                     meta: Some(1),
                     data: vec![],
+                    was: None,
                 };
             }
         }
@@ -684,12 +686,14 @@ impl MidiTrack {
                     status: 255,
                     meta: Some(3),
                     data: name.as_bytes().to_vec(),
+                    was: None,
                 },
                 Event {
                     tick: 0,
                     status: 255,
                     meta: Some(47),
                     data: vec![],
+                    was: None,
                 },
             ]),
         }
@@ -772,6 +776,7 @@ impl Session {
                     status: off_status | edit.channel,
                     data: vec![edit.key, off_velocity],
                     meta: None,
+                    was: None,
                 },
             ));
             expected.insert(a, Some(b));
