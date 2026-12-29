@@ -33,8 +33,6 @@ impl Count {
     }
     /// The settings in their dialog.
     pub fn form(&mut self, ui: &mut egui::Ui) {
-        ui.set_width(270.);
-        ui.heading("Click/Countoff Options");
         ui.label("Countoff");
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.recording, "Only During Record");
@@ -46,15 +44,13 @@ impl Count {
 }
 
 impl Studio {
-    /// Frames to wait before the session plays from `at`.
-    pub(super) fn count_off(&mut self, doc: &Session, at: u64, records: bool) -> u64 {
-        self.counted = self.count.beats(at, records, &Bars::new(doc, &self.score));
-        self.counted.1
-    }
     pub(super) fn open_count(&mut self) {
         // It would be in the way of a take, which has begun with these already.
         if !self.taken() {
-            self.dialog = Some(dialogs::Dialog::Count(self.count.clone()));
+            self.dialog = Some(dialogs::Dialog::Count(
+                self.count.clone(),
+                self.click.clone(),
+            ));
         }
     }
     /// Tells once the bars of a count-off have passed.
