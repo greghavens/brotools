@@ -27,7 +27,7 @@ impl Desk {
     fn new(channels: usize, first: usize, block: usize, list: &[(Inputs, Track)]) -> Result<Self> {
         let mut rig = Rig::new(channels, 48000, block);
         rig.first = first;
-        let (mut out, stage) = Out::prepare("one".into(), channels, first);
+        let (mut out, stage) = Out::prepare("one".into(), channels, first, 48000);
         let inputs = list.iter().map(|l| l.0).collect::<Vec<_>>();
         let (ear, intake) = Ear::prepare("one".into(), &inputs, channels, 48000, &mut out)?;
         let dir = tempfile::tempdir()?;
@@ -41,7 +41,7 @@ impl Desk {
         };
         let all = (0..list.len()).collect();
         let strips = doc.stripped(&all).0;
-        let strips = strips.strips(dir.path(), &mut MediaPool::default(), &all)?;
+        let strips = strips.strips(dir.path(), &mut MediaPool::default(), &all, CHUNK)?;
         let mixer = strips.mixer();
         let sides = |i: &Inputs| match *i {
             Inputs::Mono(n) => [n.into(); 2],
@@ -220,11 +220,7 @@ fn a_callback_keeps_what_it_could_not_give_back() -> Result<()> {
         let ctrl = Arc::default();
         players.push(Arc::downgrade(&ctrl));
         let program = Box::new(Renderer::new(player, ctrl, None));
-        let _ = desk
-            .out
-            .programs
-            .fresh
-            .push(Program(program, Arc::default()));
+        let _ = desk.out.programs.fresh.push(program);
         desk.steps(20);
     }
     let kept = |players: &[std::sync::Weak<Control>]| {
@@ -272,16 +268,15 @@ fn a_failed_device_ends_what_runs_on_it() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_failure_ahead_of_the_player_or_take_still_reaches_it() -> Result<()> {
+fn a_failure_reaches_the_player_and_the_take() -> Result<()> {
     let mut desk = Desk::new(2, 0, 128, &[])?;
     let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
     let player = desk.silence(48000)?;
     let (ear, out) = (&mut desk.ear, &mut desk.out);
     let (take, playback) = Multitrack::overdub(&armed, ear, out, player, 0, None)?;
     desk.steps(4);
-    // Reported while the desktop held the name of the next one.
-    desk.ear.fail_unseen();
-    desk.out.watch.line.failed.store(true, Relaxed);
+    desk.ear.unplug();
+    desk.out.unplug();
     assert!(take.failed() && playback.failed());
     assert!(take.notices().contains("playback device failed"));
     // Nothing starts on it any more.
@@ -366,7 +361,7 @@ fn inputs_are_heard_as_they_are_panned_on_the_picked_pair_alone() -> Result<()> 
 #[test]
 fn trouble_belongs_to_the_player_that_was_taken_on() -> Result<()> {
     let mut desk = Desk::new(2, 0, 64, &[])?;
-    let xrun = |desk: &Desk| desk.out.watch.trouble(cpal::ErrorKind::Xrun);
+    let xrun = |desk: &Desk| desk.out.line.report(cpal::ErrorKind::Xrun);
     let count = |p: &Playback| p.ctrl.notices.xruns();
     let quiet = desk.silence(48000)?;
     let old = desk.out.play(quiet, None)?;
@@ -378,13 +373,16 @@ fn trouble_belongs_to_the_player_that_was_taken_on() -> Result<()> {
     let last = desk.out.play(quiet, None)?;
     let quiet = desk.silence(48000)?;
     assert!(desk.out.play(quiet, None).is_err());
+    // It is passed on with the next block, even as that one takes over.
     xrun(&desk);
-    assert_eq!([&old, &next, &last].map(count), [1, 0, 0]);
     desk.steps(1);
+    assert_eq!([&old, &next, &last].map(count), [1, 0, 0]);
     xrun(&desk);
+    desk.steps(1);
     assert_eq!([&old, &next, &last].map(count), [1, 1, 0]);
     desk.steps(20);
     xrun(&desk);
+    desk.steps(1);
     assert_eq!([&old, &next, &last].map(count), [1, 1, 1]);
     Ok(())
 }
@@ -397,7 +395,7 @@ fn nothing_plays_for_a_take_that_hears_nothing() -> Result<()> {
         // As a real device, which now fails or goes quiet.
         desk.ear.runs = true;
         if failed {
-            desk.ear.fail_unseen();
+            desk.ear.unplug();
         }
         let (ear, out) = (&mut desk.ear, &mut desk.out);
         let Err(e) = Multitrack::overdub(&armed, ear, out, player, 0, None) else {
