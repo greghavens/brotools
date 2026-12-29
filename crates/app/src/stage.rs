@@ -195,14 +195,18 @@ impl Cue {
     /// How far the inputs are open in a frame of the next chunk.
     fn level(&self, n: usize) -> f32 {
         let at = self.gone + n as u64;
-        let ramp = |since: u64| (since + 1).min(self.fade) as f32 / self.fade as f32;
+        let ramp = |since: u64, fade: u64| (since + 1).min(fade) as f32 / fade as f32;
         let (from, end) = (self.open.start, self.open.end);
+        let opened = |at: u64| match from {
+            0 => 1.,
+            _ => ramp(at - from, self.fade),
+        };
         match at {
-            _ if at >= end => 1. - ramp(at - end),
-            _ if from == 0 => 1.,
-            _ if at >= from => ramp(at - from),
+            // A short take may not have opened them all the way.
+            _ if at >= end => opened(end.max(from + 1) - 1) * (1. - ramp(at - end, self.fade)),
+            _ if at >= from => opened(at),
             // They were heard until playback began.
-            _ => 1. - ramp(at),
+            _ => 1. - ramp(at, self.fade.min(from)),
         }
     }
 }
