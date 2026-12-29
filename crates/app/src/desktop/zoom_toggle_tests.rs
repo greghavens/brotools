@@ -320,3 +320,39 @@ fn the_stored_state_can_be_cleared_from_outside() -> Result<()> {
     assert_eq!(height(&w, 0), tracks::MEDIUM);
     Ok(())
 }
+#[test]
+fn tracks_without_audio_and_those_between_count_as_well() -> Result<()> {
+    let mut w = Window::new()?;
+    // A track without audio between the two others.
+    w.studio.rework("", |d, _, _| {
+        let at = d.add_vca("VCA 1", 9)?;
+        d.move_tracks(&BTreeSet::from([at]), 1, None)?;
+        Ok(BTreeSet::new())
+    })?;
+    let vca = |w: &Window, t: usize| {
+        w.studio.doc.as_ref().unwrap().tracks[t].kind() == brotools_engine::Kind::Vca
+    };
+    assert!(vca(&w, 1) && !vca(&w, 2));
+    let deep = w.studio.zooming.deep;
+    select(&mut w, 0..=1);
+    w.studio.toggle_zoom();
+    assert_eq!((height(&w, 0), height(&w, 1)), (deep / 2., deep / 2.));
+    assert_eq!(height(&w, 2), tracks::MEDIUM);
+    w.studio.toggle_zoom();
+    select(&mut w, 1..=1);
+    w.studio.toggle_zoom();
+    assert_eq!(height(&w, 1), deep);
+    w.studio.toggle_zoom();
+    // One between two of a group keeps its height and its room.
+    let mut group = brotools_engine::Group::new(1, "Both");
+    (group.edit, group.edit_on) = (true, true);
+    w.studio.arrange("", |d| {
+        d.put_group(group, &BTreeSet::from([0, 2]), None, true)
+    })?;
+    select(&mut w, 0..=0);
+    w.studio.toggle_zoom();
+    let high = (deep - tracks::MEDIUM) / 2.;
+    let all = [0, 1, 2].map(|t| height(&w, t));
+    assert_eq!(all, [high, tracks::MEDIUM, high]);
+    Ok(())
+}
