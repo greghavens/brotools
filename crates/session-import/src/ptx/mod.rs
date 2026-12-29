@@ -1033,6 +1033,17 @@ pub(super) fn save(
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
     let mut before = shown(&doc)?;
     before.session.bind_media(project)?;
+    let state = numbers::state(raw, &doc);
+    let base = match &state {
+        numbers::State::Mended(right) => right,
+        _ => raw,
+    };
+    // An earlier save can have put the file right already.
+    let mended = |bytes| -> Result<bool> {
+        let state = numbers::state(bytes, &Document::decode(bytes)?);
+        Ok(matches!(state, numbers::State::Mended(_)))
+    };
+    let repaired = base != raw && disk.map_or(Ok(true), mended)?;
     // A file made from this one, with every track known for what it was here.
     let again = |bytes: &[u8]| -> Result<Session> {
         let mut written = Document::decode(bytes)?;
@@ -1064,7 +1075,7 @@ pub(super) fn save(
     type Written = (Vec<u8>, Session, Vec<save::Lost>, bool);
     let write = |now: &Session, order: &Order| -> Result<Written> {
         let (bytes, mut refused, stuck) = save::rewrite(
-            raw,
+            base,
             &doc,
             &clock,
             from,
@@ -1124,6 +1135,8 @@ pub(super) fn save(
     Ok(original::Rewritten {
         bytes,
         missing: save::lines(&save::unite(lost, &whole), &undone),
+        wrong: matches!(state, numbers::State::Wrong).then_some(original::WRONG),
+        repaired: repaired.then_some(original::REPAIRED),
         reopened,
         parted,
     })
