@@ -224,3 +224,151 @@ fn a_step_that_cannot_be_written_is_not_taken() -> Result<()> {
     assert_eq!(notes(&w, 2)[1], (240, 61, 100, 240));
     Ok(())
 }
+fn draw(w: &mut Shown, track: usize, tick: u64, key: u8) {
+    let new = NoteEdit {
+        channel: 0,
+        key,
+        velocity: 100,
+        tick,
+        length: 240,
+    };
+    let edits = vec![(track, (None, Some(new)))];
+    let done = w.studio.edit_midi(|doc| midi_edit::write(doc, edits));
+    done.unwrap();
+}
+fn undo_step(w: &mut Shown) {
+    w.studio.step_press(Press::Undo).unwrap();
+    w.frame(vec![]);
+}
+
+#[test]
+fn undo_step_leaves_notes_of_others_alone() -> Result<()> {
+    let mut w = window()?;
+    strike(&mut w, 60);
+    w.studio.action(Action::Undo(false));
+    // The same in every respect, but drawn.
+    draw(&mut w, 2, 0, 60);
+    undo_step(&mut w);
+    assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, 0));
+    // Other edits do not take away what is ours.
+    let mut w = window()?;
+    strike(&mut w, 60);
+    draw(&mut w, 2, 960, 72);
+    draw(&mut w, 3, 0, 60);
+    undo_step(&mut w);
+    assert_eq!(notes(&w, 2), [(960, 72, 100, 240)]);
+    assert_eq!(notes(&w, 3).len(), 1);
+    Ok(())
+}
+#[test]
+fn nothing_is_entered_during_playback() -> Result<()> {
+    let mut w = window()?;
+    w.studio.ears.ports = Some(hear::Ports {
+        output: Box::new(|_| Ok(Out::prepare("one".into(), 2, 0).0)),
+        input: Box::new(|_, _, _| Err("no input".into())),
+    });
+    strike(&mut w, 60);
+    w.studio.action(Action::Seek(0));
+    play(&mut w, &[&[0x90, 64, 100]]);
+    w.studio.run(Action::Play)?;
+    assert!(!w.studio.stopped());
+    play(&mut w, &[&[0x80, 64, 0]]);
+    strike(&mut w, 65);
+    assert!(w.studio.status.contains("stop playback"));
+    w.studio.editing.steps.keypad = true;
+    hit(&mut w, Key::Num0);
+    assert!(!w.studio.stopped(), "it plays on");
+    w.studio.end_playback("Stopped");
+    w.frame(vec![]);
+    assert_eq!(notes(&w, 2).len(), 1);
+    strike(&mut w, 65);
+    assert_eq!(notes(&w, 2).len(), 2);
+    Ok(())
+}
+#[test]
+fn a_value_that_cannot_be_read_ends_the_chord() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    let new = Message::new("Keys", Instant::now(), &[0x80, 60, 0]).unwrap();
+    w.studio.editing.steps.hear(vec![new]);
+    let ctx = w.ctx.clone();
+    w.studio.step_input(&ctx, None, true);
+    assert!(!w.studio.editing.steps.holds());
+    w.frame(vec![]);
+    assert!(notes(&w, 2).is_empty() && w.studio.cursor == 0);
+    Ok(())
+}
+#[test]
+fn a_step_can_go_past_the_end() -> Result<()> {
+    let mut w = window()?;
+    // The music ends at one second, in the middle of the last step.
+    w.studio.action(Action::Seek(36_000));
+    w.studio.editing.steps.note = 2;
+    w.studio.editing.steps.length = 50;
+    for (key, tick) in [(60, 720), (62, 1_680)] {
+        strike(&mut w, key);
+        assert_eq!(notes(&w, 2).last(), Some(&(tick, key, 100, 480)));
+    }
+    assert_eq!(w.studio.cursor, 36_000 + 96_000);
+    w.studio.step_press(Press::Next)?;
+    w.frame(vec![]);
+    assert_eq!(w.studio.cursor, 36_000 + 144_000);
+    strike(&mut w, 64);
+    assert_eq!(notes(&w, 2)[2].0, 720 + 3 * 960);
+    Ok(())
+}
+#[test]
+fn another_place_begins_a_new_history() -> Result<()> {
+    for track in [false, true] {
+        let mut w = window()?;
+        strike(&mut w, 60);
+        match track {
+            true => w.studio.editing.steps.to = Some(w.studio.surfaces.ids[3]),
+            false => w.studio.action(Action::Seek(24_000)),
+        }
+        let at = w.studio.cursor;
+        w.frame(vec![]);
+        w.studio.editing.steps.keypad = true;
+        hit(&mut w, Key::Num0);
+        assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, at));
+    }
+    Ok(())
+}
+#[test]
+fn pressure_on_a_key_is_a_trigger() -> Result<()> {
+    let mut w = window()?;
+    for pressure in [&[0xa0, 60, 64][..], &[0xd0, 64]] {
+        w.studio.editing.steps.learning = Some((1, None));
+        play(&mut w, &[pressure]);
+        hit(&mut w, Key::Enter);
+        let learned = w.studio.editing.steps.triggers[1].clone().unwrap();
+        assert_eq!(learned, pressure);
+        assert!(told(&learned).to_lowercase().contains("pressure 64"));
+        let at = w.studio.cursor;
+        play(&mut w, &[pressure]);
+        assert_eq!(w.studio.cursor, at + 12_000);
+    }
+    Ok(())
+}
+#[test]
+fn closing_the_window_enters_nothing() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    let id = egui::Id::new("MIDI Operations");
+    let area = w.ctx.memory(|m| m.area_rect(id)).unwrap();
+    let cross = area.right_top() + vec2(-15., 16.);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: cross,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![egui::Event::PointerMoved(cross)]);
+    let new = Message::new("Keys", Instant::now(), &[0x80, 60, 0]).unwrap();
+    // The note is still held when the frame begins that closes the window.
+    w.studio.editing.steps.hear(vec![new]);
+    w.frame(vec![button(true), button(false)]);
+    assert!(!w.studio.editing.midi_ops.open, "missed the button");
+    assert!(notes(&w, 2).is_empty() && w.studio.cursor == 0);
+    Ok(())
+}
