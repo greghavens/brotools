@@ -379,3 +379,85 @@ fn the_same_notes_are_kept_once() -> Result<()> {
     assert!(Arc::ptr_eq(&first.windows[1].1, &now.windows[1].1));
     Ok(())
 }
+#[test]
+fn keys_beside_the_mixer_need_no_midi_editor() -> Result<()> {
+    let mut w = window()?;
+    let doc = w.studio.doc.clone().unwrap();
+    let first = BTreeSet::from([(2, 0)]);
+    w.studio.editors.edit.choose(&doc, first.clone());
+    w.frame(vec![]);
+    w.studio.view = mix::View::Mix;
+    let mut key = |w: &mut Window, key| {
+        let ctx = w.ctx.clone();
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let input = egui::RawInput {
+            events: vec![event],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            w.studio.shortcuts(ctx);
+            w.studio.midi_editors(ctx, true);
+        });
+    };
+    key(&mut w, egui::Key::ArrowUp);
+    key(&mut w, egui::Key::ArrowRight);
+    let second = w.studio.editors.edit.chosen.clone();
+    assert_ne!(second, first);
+    key(&mut w, egui::Key::ArrowUp);
+    assert_eq!(keys(&w), [61, 63, 64, 65]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.editors.edit.chosen, second);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.editors.edit.chosen, first);
+    Ok(())
+}
+#[test]
+fn chosen_time_on_hidden_tracks_stays_behind() -> Result<()> {
+    // Time on every track in view, on that one, and on one that stays in view.
+    for scope in [
+        None,
+        Some(BTreeSet::from([2])),
+        Some(BTreeSet::from([2, 3])),
+    ] {
+        let mut w = window()?;
+        // Taking up a session tells a copied track from the first.
+        let mut d = w.studio.doc.clone().unwrap();
+        d.tracks.push(d.tracks[2].clone());
+        d.tracks[3].name = "More".into();
+        d.tracks[2].props.hidden = true;
+        let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+        w.studio.refresh(d, path, pool)?;
+        w.frame(vec![]);
+        w.studio.arrange("Show", |d| {
+            d.tracks[2].props.hidden = false;
+            Ok(())
+        })?;
+        w.frame(vec![]);
+        let hand = &mut w.studio.editors.edit;
+        hand.time(Some(0..300));
+        hand.scope = scope.clone();
+        w.frame(vec![]);
+        act(&mut w, Action::Undo(false));
+        assert!(!w.studio.doc.as_ref().unwrap().is_shown(2));
+        let left = w.studio.editors.edit.covered(&w.studio.instruments());
+        let any = scope != Some(BTreeSet::from([2]));
+        assert_eq!(w.studio.editors.edit.span.is_some(), any);
+        if any {
+            assert_eq!(left, [3]);
+        }
+        let old = keys(&w);
+        act(&mut w, transpose(1));
+        assert_eq!(keys(&w), old);
+        let doc = w.studio.doc.as_ref().unwrap();
+        let events = &doc.tracks[3].midi.as_ref().unwrap().events;
+        let first = events.iter().find(|e| e.status == 0x90).unwrap();
+        assert_eq!(first.data[0], 60 + u8::from(any), "{}", w.studio.status);
+    }
+    Ok(())
+}
