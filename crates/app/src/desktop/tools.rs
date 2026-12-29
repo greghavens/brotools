@@ -245,9 +245,10 @@ impl Span {
     }
 }
 /// Whether the mouse holds something, or let go of it just now. Escape gives
-/// that up then, and leaves alone what is chosen.
+/// that up then, and leaves alone what is chosen. Some controls can be dragged
+/// with any button.
 pub(super) fn held(i: &egui::InputState) -> bool {
-    i.pointer.primary_down() || i.pointer.primary_released()
+    i.pointer.any_down() || i.pointer.any_released()
 }
 
 /// A drag in progress.
