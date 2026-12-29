@@ -817,7 +817,13 @@ impl Studio {
     }
     /// Every recording the session uses. Click one to go to it.
     pub(super) fn clip_list(&mut self, ui: &mut egui::Ui) {
-        list_head(ui, "CLIPS");
+        let head = list_head(ui, "CLIPS");
+        let place = head.right_center() - vec2(26., 0.);
+        let place = Rect::from_center_size(place, vec2(32., 12.));
+        let on = self.board.focus == focus::Focus::Clips;
+        if field(ui, place, "Clip List Keyboard Focus", "a–z", on).clicked() {
+            self.board.press_focus(focus::Focus::Clips);
+        }
         let Some(doc) = &self.doc else { return };
         let mut go = None;
         let mut names = std::collections::BTreeMap::new();

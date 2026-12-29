@@ -35,6 +35,10 @@ pub(super) enum Command {
     Heal,
     Consolidate,
     Trim(Cut),
+    /// Fade each clip from its start to the cursor, or from there to its end.
+    Fade(bool),
+    /// Fade the clips that overlap at the cursor into each other.
+    Crossfade,
     Snap(Snap),
     /// Frames, later or earlier.
     Shift(i64),
@@ -77,6 +81,11 @@ pub(super) enum Cut {
     /// The same as far as the recording reaches.
     File(bool, bool),
 }
+impl From<Command> for Action {
+    fn from(command: Command) -> Self {
+        Self::Command(command)
+    }
+}
 impl Command {
     /// Whether it adds, removes and reorders no clip.
     fn steady(&self, old: &Session, new: &Session) -> bool {
@@ -84,6 +93,7 @@ impl Command {
             Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
             Self::Color(..) | Self::Clock(..) | Self::Depth(_) | Self::Special(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
+            Self::Fade(_) | Self::Crossfade => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
             Self::Trim(_) => {
@@ -217,7 +227,7 @@ impl Area {
             false => Ok(&self.clips),
         }
     }
-    fn span(&self) -> tools::Span {
+    pub(super) fn span(&self) -> tools::Span {
         let mut span = tools::Span::new(self.own.0, self.range.start);
         span.extend(self.own.1, self.range.end);
         span
@@ -582,7 +592,7 @@ impl Studio {
         (!tracks.is_empty()).then_some(tracks)
     }
     /// Audio tracks that the cursor stands on.
-    fn under_cursor(&self) -> Result<BTreeSet<usize>> {
+    pub(super) fn under_cursor(&self) -> Result<BTreeSet<usize>> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let tracks = match (&self.span, self.selection) {
             (Some(span), _) => board::reach(doc, span.tracks()),
@@ -954,6 +964,47 @@ impl Studio {
                     }
                 }
                 "Trimmed".into()
+            }
+            &Command::Fade(ahead) => {
+                let tracks = self.under_cursor()?;
+                let hit = |&t: &usize| Some((t, doc.top_clip(t, self.cursor)?));
+                let clips = tracks.iter().filter_map(hit).collect::<Clips>();
+                if clips.is_empty() {
+                    return Err("place the cursor inside a clip".into());
+                }
+                if hidden(doc, &clips)? {
+                    return Err(HIDDEN.into());
+                }
+                let zone = match ahead {
+                    true => tools::Zone::FadeIn,
+                    false => tools::Zone::FadeOut,
+                };
+                for (t, c) in clips {
+                    clip_members(doc, t, c)?;
+                    if doc.tracks[t].frozen.is_some() {
+                        let name = &doc.tracks[t].name;
+                        return Err(format!("{name} is frozen. Unfreeze it to edit it.").into());
+                    }
+                    let old = &mut doc.tracks[t].clips[c];
+                    let new = tools::fade_to(old, zone, self.cursor)?;
+                    may_change(old, &new, self.editing.allow)?;
+                    *old = new;
+                }
+                "Faded".into()
+            }
+            Command::Crossfade => {
+                let at = Some(self.cursor);
+                let tracks = self.under_cursor()?;
+                // Both sides of every pair, before either changes.
+                for &t in &tracks {
+                    if !doc.tracks[t].clips.is_empty() {
+                        clip_members(doc, t, 0)?;
+                    }
+                }
+                for t in tracks {
+                    doc.tracks[t].crossfade(at, FadeShape::EqualPower)?;
+                }
+                "Crossfaded".into()
             }
             Command::Snap(to) => {
                 let clips = self.work()?.whole()?.clone();
@@ -1394,7 +1445,7 @@ impl Studio {
         self.mark(span)
     }
     /// Select a range, with the insertion point and the target at its start.
-    fn mark(&mut self, span: tools::Span) -> Result<()> {
+    pub(super) fn mark(&mut self, span: tools::Span) -> Result<()> {
         self.selection = None;
         let first = *span.tracks().start();
         self.paste_target = Some(first);
