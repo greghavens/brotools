@@ -81,19 +81,35 @@ pub(super) fn groups(
         }
         let edge = Stroke::new(1_f32, C::from_gray(230));
         p.rect_stroke(place, 1., edge, egui::StrokeKind::Inside);
-        if names && group.pass.is_none() && seen.width() > 14. && seen.height() > 20. {
-            let name = match group.name.is_empty() {
-                true => format!("Group · {}", name(clip)),
-                false => name(clip),
-            };
-            let label = p.layout_no_wrap(name, FontId::proportional(10.), C::WHITE);
-            let size = label.size() + vec2(6., 0.);
-            let at = pos2(seen.left() + 1., seen.bottom() - size.y - 1.);
+        if let Some((plate, label)) = caption(p, clip, lane, &x).filter(|_| names) {
             let p = p.with_clip_rect(seen.shrink(1.));
-            p.rect_filled(Rect::from_min_size(at, size), 1., C::from_black_alpha(190));
-            p.galley(at + vec2(3., 0.), label, C::WHITE);
+            p.rect_filled(plate, 1., C::from_black_alpha(190));
+            p.galley(plate.min + vec2(3., 0.), label, C::WHITE);
         }
     }
+}
+/// Where the name of the clip group around a clip stands, at its lower left.
+fn caption(
+    p: &egui::Painter,
+    clip: &Clip,
+    lane: Rect,
+    x: &dyn Fn(u64) -> f32,
+) -> Option<(Rect, Arc<egui::Galley>)> {
+    let group = clip.props.groups.first().filter(|g| g.pass.is_none())?;
+    let span = clip.span();
+    let place = Rect::from_x_y_ranges(x(span.start)..=x(span.end), lane.y_range());
+    let seen = place.shrink2(vec2(0., 1.)).intersect(lane);
+    if seen.width() <= 14. || seen.height() <= 20. {
+        return None;
+    }
+    let name = match group.name.is_empty() {
+        true => format!("Group · {}", name(clip)),
+        false => name(clip),
+    };
+    let label = p.layout_no_wrap(name, FontId::proportional(10.), C::WHITE);
+    let size = label.size() + vec2(6., 0.);
+    let at = pos2(seen.left() + 1., seen.bottom() - size.y - 1.);
+    Some((Rect::from_min_size(at, size), label))
 }
 /// Marks along the right end of the lower edge, the outermost first.
 fn marks(clip: &Clip) -> Vec<(&'static str, bool)> {
@@ -165,6 +181,7 @@ const SMALL: f32 = 43.;
 pub(super) struct Look<'a> {
     pub show: Shows,
     pub sight: &'a waves::Sight,
+    pub lane: Rect,
     /// A place on the timeline in the units of the main counter.
     pub time: &'a dyn Fn(u64) -> String,
 }
@@ -177,7 +194,8 @@ impl Look<'_> {
         p: &egui::Painter,
         clip: &Clip,
         rect: Rect,
-        (ink, sides): (C, usize),
+        colors: (C, C),
+        sides: usize,
     ) {
         if let Some(at) = clip.sync_point().filter(|_| self.show.sync) {
             let line = Stroke::new(1_f32, C::from_gray(190));
@@ -194,7 +212,7 @@ impl Look<'_> {
             let part = Rect::from_x_y_ranges(rect.x_range(), top..=top + tall);
             // The row stands out a point above and below its clips.
             if self.show.gain_line && rect.height() + 2. >= SMALL {
-                self.gain_line(p, clip, part, ink);
+                self.gain_line(p, clip, part, colors);
             }
             if part.width() > 14. && part.height() > 20. {
                 self.labels(
@@ -206,33 +224,36 @@ impl Look<'_> {
             }
         }
     }
-    fn gain_line(&self, p: &egui::Painter, clip: &Clip, part: Rect, ink: C) {
-        let stroke = Stroke::new(1.5_f32, ink);
+    /// Over the waveform the line stands out by an edge in the clip's color.
+    fn gain_line(&self, p: &egui::Painter, clip: &Clip, part: Rect, (ink, face): (C, C)) {
         let y = |gain: f32| part.bottom() - 2. - height(gain * clip.gain) * (part.height() - 4.);
-        let points = &clip.props.line;
-        if points.is_empty() {
-            p.hline(part.x_range(), y(1.), stroke);
-            let start = self.sight.x(clip.start);
-            if start >= part.left() {
-                p.circle_filled(pos2(start, y(1.)), 2., ink);
-            }
-            return;
-        }
         let end = clip.offset + clip.frames - 1;
-        let gain = |x: f32| {
-            let into = self.sight.frame(x) - clip.start as f64;
-            let at = clip.offset + into.max(0.) as u64;
-            y(line(points, at.min(end)))
-        };
-        let steps = part.width().ceil() as usize;
-        let across = (0..=steps).map(|n| (part.left() + n as f32).min(part.right()));
-        p.line(across.map(|x| pos2(x, gain(x))).collect(), stroke);
-        let own = points.partition_point(|p| p.frame < clip.offset);
-        let own = points[own..].iter().take_while(|p| p.frame <= end);
-        for point in own {
-            let x = self.sight.x(clip.start + (point.frame - clip.offset));
-            if part.x_range().contains(x) {
-                p.circle_filled(pos2(x, y(point.gain)), 2., ink);
+        let points = &clip.props.line;
+        let (mut path, mut handles) = (Vec::new(), Vec::new());
+        if points.is_empty() {
+            path.extend([part.left(), part.right()].map(|x| pos2(x, y(1.))));
+            handles.push(pos2(self.sight.x(clip.start), y(1.)));
+        } else {
+            let gain = |x: f32| {
+                let into = self.sight.frame(x) - clip.start as f64;
+                let at = clip.offset + into.max(0.) as u64;
+                y(line(points, at.min(end)))
+            };
+            let across = (0..=part.width().ceil() as usize).map(|n| part.left() + n as f32);
+            let across = across.map(|x| x.min(part.right()));
+            path.extend(across.map(|x| pos2(x, gain(x))));
+            let own = points.partition_point(|p| p.frame < clip.offset);
+            let own = points[own..].iter().take_while(|p| p.frame <= end);
+            handles.extend(own.map(|point| {
+                let x = self.sight.x(clip.start + (point.frame - clip.offset));
+                pos2(x, y(point.gain))
+            }));
+        }
+        handles.retain(|at| part.x_range().contains(at.x));
+        for (wide, round, color) in [(4.5_f32, 3.5, face), (1.5, 2., ink)] {
+            p.line(path.clone(), Stroke::new(wide, color));
+            for &at in &handles {
+                p.circle_filled(at, round, color);
             }
         }
     }
@@ -243,7 +264,14 @@ impl Look<'_> {
         let single = part.height() < 28.;
         let lower = part.bottom() - 1.;
         let marks = marks(clip);
-        let below = self.show.gain_info || !marks.is_empty();
+        // The name of a clip group comes first there.
+        let group = caption(p, clip, self.lane, &|frame| self.sight.x(frame));
+        let group = group.filter(|g| self.show.name && g.0.intersects(part));
+        let corner = group
+            .as_ref()
+            .map_or(part.left() + 1., |g| g.0.right() + 2.);
+        let corner = corner.max(part.left() + 1.);
+        let below = self.show.gain_info || !marks.is_empty() || group.is_some();
         let floor = if below && !single { lower - 13. } else { lower };
         // A clip group carries one name for all of its clips.
         let alone = clip.props.groups.iter().all(|g| g.pass.is_some());
@@ -252,8 +280,9 @@ impl Look<'_> {
             let end = clip.start.saturating_add(clip.frames);
             [(self.time)(clip.start), (self.time)(end)]
         });
-        let mut at = part.left_top() + vec2(1., 1.);
-        let (first, mut left, mut wide) = (at, at.x, 0_f32);
+        let start = if single { corner } else { part.left() + 1. };
+        let mut at = pos2(start, part.top() + 1.);
+        let (first, mut left, mut wide) = (at, corner, 0_f32);
         for text in named.into_iter().chain(times.into_iter().flatten()) {
             let label = write(text);
             let size = label.size() + vec2(6., 0.);
@@ -271,7 +300,7 @@ impl Look<'_> {
                 left = place.right() + 2.;
             }
         }
-        if self.show.gain_info {
+        if self.show.gain_info && left + 13. <= part.right() {
             let label = decibels(clip).map(write);
             let wide = label.as_ref().map_or(0., |l| l.size().x + 4.);
             let place = Rect::from_min_size(pos2(left, lower - 12.), vec2(13. + wide, 12.));
@@ -435,10 +464,13 @@ mod tests {
                 let look = Look {
                     show,
                     sight: &sight,
+                    lane: Rect::from_min_size(pos2(0., 0.), vec2(100., tall)),
                     time: &|at| at.to_string(),
                 };
-                let rect = Rect::from_min_size(pos2(0., 0.), vec2(100., tall));
-                look.paint(ui, &ctx.debug_painter(), clip, rect, (C::RED, sides));
+                let (rect, p) = (look.lane, ctx.debug_painter());
+                look.paint(ui, &p, clip, rect, (C::RED, C::BLUE), sides);
+                let clips = std::slice::from_ref(clip);
+                groups(&p, clips, show.name, rect, |frame| sight.x(frame));
             });
         });
         out.shapes.into_iter().map(|s| s.shape).collect()
@@ -453,7 +485,7 @@ mod tests {
         };
         let lines = |shapes: &[egui::Shape]| {
             let level = |s: &egui::Shape| match s {
-                egui::Shape::LineSegment { points: [a, b], .. } if a.y == b.y => Some(a.y),
+                egui::Shape::Path(p) if p.stroke.width < 2. => Some(p.points[0].y),
                 _ => None,
             };
             shapes.iter().filter_map(level).collect::<Vec<_>>()
@@ -497,7 +529,7 @@ mod tests {
         assert_eq!((path[70].y, path[100].y), (y(4.), y(4.)));
         // Only points inside the clip have a handle.
         let handles = shapes.iter().filter_map(|s| match s {
-            egui::Shape::Circle(c) => Some(c.center),
+            egui::Shape::Circle(c) if c.fill == C::RED => Some(c.center),
             _ => None,
         });
         let handles = handles.collect::<Vec<_>>();
@@ -610,5 +642,42 @@ mod tests {
         });
         let shade = |s: &&egui::epaint::ClippedShape| matches!(s.shape, egui::Shape::Mesh(_));
         assert_eq!(out.shapes.iter().filter(shade).count(), 1);
+    }
+    #[test]
+    fn labels_make_room_for_the_name_of_a_group() {
+        let mut clip = clip();
+        let group = serde_json::json!({"id": 1, "name": "Ab", "start": 0, "frames": 100});
+        clip.props.groups = vec![serde_json::from_value(group).unwrap()];
+        let show = Shows {
+            times: true,
+            all_channels: true,
+            ..Default::default()
+        };
+        for (tall, sides) in [(23., 1), (41., 2), (41., 1), (95., 1)] {
+            let shapes = drawn(&clip, show, tall, sides);
+            let places = shapes.iter().filter_map(|s| match s {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    Rect::from_min_size(t.pos, t.galley.size()).shrink(1.),
+                )),
+                _ => None,
+            });
+            let places = places.collect::<Vec<_>>();
+            let own = places.iter().find(|p| p.0 == "Ab").unwrap().1;
+            assert!(places.iter().any(|p| p.0 == "100"));
+            for (text, place) in &places {
+                assert!(
+                    text == "Ab" || !place.intersects(own),
+                    "{tall} {sides} {places:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn nothing_sticks_out_of_a_narrow_clip() {
+        let mut clip = clip();
+        clip.props.name = Some("A name that takes all the room".into());
+        let shapes = drawn(&clip, Shows::default(), 21., 1);
+        assert_eq!(texts(&shapes), ["A name that takes all the room"]);
     }
 }
