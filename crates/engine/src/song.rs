@@ -86,7 +86,8 @@ impl Meter {
     fn read(data: &[u8]) -> Self {
         Self {
             beats: data[0],
-            unit: 1 << data[1].min(6),
+            // Beyond this no such note exists.
+            unit: 1 << data[1].min(7),
         }
     }
 }
