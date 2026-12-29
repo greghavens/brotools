@@ -56,6 +56,7 @@ mod universe;
 mod usage;
 mod waves;
 mod window;
+mod zoom_toggle;
 mod zooming;
 use super::*;
 use brotools_engine::{Depth, History, MediaPool};
@@ -737,9 +738,22 @@ impl Studio {
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
         if !same {
-            // Lights and heights belong to tracks that may have moved.
+            // Lights belong to tracks that may have moved.
             self.meters.clear();
-            self.heights.clear();
+        }
+        // Heights go along with their tracks.
+        match self.doc.as_ref().filter(|_| self.path == path) {
+            Some(old) => {
+                let places = solo::Solo::places(old, &doc);
+                let place = |(i, high)| Some((places.get(i).copied().flatten()?, high));
+                let heights = std::mem::take(&mut self.heights).into_iter();
+                self.heights = heights.filter_map(place).collect();
+                self.zooming.toggle.move_rows(&places);
+            }
+            None => {
+                self.heights.clear();
+                self.zooming.toggle.forget_rows();
+            }
         }
         let kept = |d: &Session| edits::same_tracks(d, &doc);
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
@@ -969,7 +983,7 @@ impl Studio {
                 self.cursor = 0;
                 self.zoom = 1.;
                 self.scroll = 0.;
-                self.zooming.reset();
+                self.forget_zoom();
                 self.status = if snapshot {
                     note
                 } else if foreign {
@@ -1878,6 +1892,9 @@ impl Studio {
             Some(_) if !self.ranged() => self.area().map(|a| a.clips).unwrap_or_default(),
             one => one.into_iter().collect(),
         };
+        self.follow_zoom();
+        let rolled = self.rolled();
+        let still = !rolled.is_empty() || self.stopped();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -2104,6 +2121,32 @@ impl Studio {
                 }
             }
         }
+        // Without a selection they stand at the cursor, unless that moves.
+        let row = lane(0);
+        let flags = self.rolls.flags(&rolled).map(x);
+        let flags = [(flags[0], -7.), (flags[1], 7.)].map(|(at, wide): (f32, f32)| {
+            let view = left - 0.5..=r.right() + 0.5;
+            // At the edge of the view a flag turns inwards.
+            let turned = view.contains(&at) && !view.contains(&(at + wide));
+            let tip = if turned { at - wide } else { at + wide };
+            let place = Rect::from_two_pos(pos2(at, row.top() + 1.), pos2(tip, row.top() + 9.));
+            (at, tip, place)
+        });
+        for (n, &(pole, tip, flag)) in flags.iter().enumerate().filter(|_| still) {
+            let ink = match self.rolls.on[n] {
+                true => arm::GREEN,
+                false => C::from_gray(130),
+            };
+            let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
+            p.vline(pole, row.y_range(), Stroke::new(1_f32, ink));
+            let corners = [
+                pos2(pole, flag.top()),
+                pos2(tip, flag.center().y),
+                pos2(pole, flag.bottom()),
+            ];
+            let shape = egui::Shape::convex_polygon(corners.to_vec(), ink, Stroke::NONE);
+            p.add(shape);
+        }
         // The columns are named beside the lowest ruler.
         let base = lane(n.max(1) - 1);
         let mut column = base.left() + head;
@@ -2201,6 +2244,16 @@ impl Studio {
             if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
+                // The later one is drawn above the other.
+                && let Some(n) = [0., 2.].into_iter().find_map(|more| {
+                    let hit = |f: &(f32, f32, Rect)| f.2.expand(more).contains(from);
+                    flags.iter().rposition(hit).filter(|_| still)
+                })
+            {
+                self.drag = Some(tools::Drag::Roll(n));
+            } else if response.drag_started()
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && from.x >= left
             {
                 self.selection = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
@@ -2257,7 +2310,10 @@ impl Studio {
                     ui.allocate_exact_size(vec2(width + head, high), egui::Sense::hover());
                 if self.reveal == Some(i) {
                     self.reveal = None;
-                    ui.scroll_to_rect(row, None);
+                    // One that fills the window shows nothing of the others.
+                    let top = std::mem::take(&mut self.zooming.toggle.top);
+                    let full = top || high >= self.zooming.deep - 1.;
+                    ui.scroll_to_rect(row, full.then_some(egui::Align::Min));
                 }
                 if !ui.is_rect_visible(row) {
                     continue;
@@ -2459,6 +2515,8 @@ impl Studio {
                         // Looking closer selects nothing.
                         let alt = zooming::clicked_with(ui.ctx()).alt;
                         zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
+                    } else if zone == tools::Zone::Select && zooming::clicked_with(ui.ctx()).alt {
+                        self.rolls.point(&rolled, pointer_frame(at.x));
                     } else {
                         self.paste_target = Some(i);
                         self.board.pick(i);
@@ -2693,8 +2751,19 @@ impl Studio {
         });
         let all = self.end.max(1) as f64;
         let part = start / all..(start + visible) / all;
+        self.zooming.deep = pane.inner_rect.height();
         self.universe
             .seen(pane.state.offset.y, pane.inner_rect.height(), part);
+        if let Some(tools::Drag::Roll(n)) = self.drag {
+            if let Some(at) = pointer {
+                let to = pointer_frame(at.x.clamp(left, r.right()));
+                let both = ui.input(|i| i.modifiers.alt);
+                self.rolls.drag(n, &rolled, to, both);
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.drag = None;
+            }
+        }
         if matches!(self.drag, Some(tools::Drag::Select)) {
             let at = pointer.map_or(left, |p| p.x.clamp(left, r.right()));
             let over_ruler = pointer.is_some_and(|p| r.y_range().contains(p.y));

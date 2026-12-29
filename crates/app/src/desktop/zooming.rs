@@ -24,6 +24,9 @@ pub(super) struct View {
     tall: f32,
 }
 impl View {
+    pub(super) fn visible(&self) -> f64 {
+        self.visible
+    }
     /// The same part of the session, apart from rounding.
     fn beside(&self, other: &Self) -> bool {
         // A step of one frame counts, unless it is less than the zoom can tell.
@@ -46,6 +49,9 @@ pub(super) struct Zooming {
     dragged: Option<(View, egui::Pos2)>,
     /// Points that the tracks had when they were last drawn.
     pub width: f32,
+    /// The height that all the tracks share.
+    pub deep: f32,
+    pub toggle: zoom_toggle::Toggle,
 }
 impl Default for Zooming {
     fn default() -> Self {
@@ -55,6 +61,8 @@ impl Default for Zooming {
             before: None,
             dragged: None,
             width: 1000.,
+            deep: 400.,
+            toggle: Default::default(),
         }
     }
 }
@@ -62,6 +70,7 @@ impl Zooming {
     /// Another session has no earlier view.
     pub fn reset(&mut self) {
         (self.tall, self.before, self.dragged) = (1., None, None);
+        self.toggle.reset();
     }
 }
 
@@ -81,6 +90,10 @@ pub(super) enum Look {
     /// As it was before the last change.
     Back,
     Preset(usize),
+    /// To the view of Zoom Toggle, or back.
+    Toggle,
+    /// Stay in it for good.
+    Settle,
 }
 
 /// Where the mouse button came up in this frame, and what was held then.
@@ -120,7 +133,7 @@ impl Studio {
         CLOSEST.max(self.end as f32)
     }
     /// Show this much from here on, as far as the session allows.
-    fn show_from(&mut self, first: f64, visible: f64) {
+    pub(super) fn show_from(&mut self, first: f64, visible: f64) {
         let end = self.end.max(1) as f64;
         self.zoom = ((end / visible) as f32).clamp(1., self.closest());
         let hidden = self.end as f64 - end / f64::from(self.zoom);
@@ -160,6 +173,8 @@ impl Studio {
             }
             Look::Overview => self.set_density(OVERVIEW),
             Look::Preset(n) => self.set_density(self.zooming.presets[n]),
+            Look::Toggle => self.toggle_zoom(),
+            Look::Settle => self.settle_zoom(),
             Look::Back => {
                 let Some(before) = self.zooming.before else {
                     return;
@@ -173,6 +188,14 @@ impl Studio {
             }
         }
         self.keep_view(was);
+    }
+    /// A view from before, as far as the session still has it.
+    pub(super) fn show_view(&mut self, view: View) {
+        self.zooming.tall = view.tall;
+        if view.visible > 0. && !view.beside(&self.sight()) {
+            self.show_from(view.first, view.visible);
+            self.scrolling.hold();
+        }
     }
     fn set_density(&mut self, frames: f64) {
         let visible = frames * f64::from(self.zooming.width);
@@ -202,7 +225,12 @@ impl Studio {
             (all | alt, Key::E, Look::Back),
             (alt, Key::A, Look::Whole(true)),
             (alt, Key::F, Look::Selection),
+            (alt | Modifiers::SHIFT, Key::E, Look::Settle),
         ];
+        // There is one view of each track, so this leaves nothing out yet.
+        if self.board.focus == focus::Focus::Commands {
+            keys.push((alt, Key::E, Look::Toggle));
+        }
         // Only a Mac reports the key that these need.
         if let Some(start) = edit_menus::START {
             keys.extend([
@@ -211,6 +239,7 @@ impl Studio {
                 (all | alt | start, wider, Look::Plain),
                 (alt | start, Key::A, Look::Whole(false)),
                 (alt | start, Key::F, Look::Selection),
+                (alt | start, Key::E, Look::Toggle),
             ]);
         }
         let find = |e: &egui::Event| {

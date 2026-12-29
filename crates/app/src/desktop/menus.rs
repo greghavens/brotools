@@ -220,7 +220,12 @@ impl Studio {
                         self.tape.mode = if on { mode } else { live::Mode::Normal };
                     }
                 }
-                later(ui, &["Pre/Post-Roll", "Dynamic Transport", "Click"]);
+                let on = self.rolls.on == [true; 2];
+                let both = egui::Button::new("Pre/Post-Roll").selected(on);
+                if ui.add(both.shortcut_text("Ctrl+K")).clicked() {
+                    self.rolls.switch();
+                }
+                later(ui, &["Dynamic Transport", "Click"]);
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
                 ui.menu_button("Edit Window Scrolling", |ui| {
                     for (mode, name) in scrolling::Mode::ALL {
@@ -254,7 +259,11 @@ impl Studio {
                     ui.close();
                     self.surfaces.open();
                 }
-                later(ui, &["Preferences…"]);
+                if ui.button("Preferences…").clicked() {
+                    ui.close();
+                    let toggle = &mut self.zooming.toggle;
+                    toggle.draft = Some(toggle.choices);
+                }
             });
             ui.menu_button("Window", |ui| {
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {
