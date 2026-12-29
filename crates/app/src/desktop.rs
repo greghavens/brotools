@@ -2321,8 +2321,10 @@ impl Studio {
                 }
             }
         });
+        let all = self.end.max(1) as f64;
+        let part = start / all..(start + visible) / all;
         self.universe
-            .seen(pane.state.offset.y, pane.inner_rect.height());
+            .seen(pane.state.offset.y, pane.inner_rect.height(), part);
         if matches!(self.drag, Some(tools::Drag::Select)) {
             let at = pointer.map_or(left, |p| p.x.clamp(left, r.right()));
             let over_ruler = pointer.is_some_and(|p| r.y_range().contains(p.y));
