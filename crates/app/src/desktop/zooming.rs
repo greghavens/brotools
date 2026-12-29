@@ -26,11 +26,12 @@ pub(super) struct View {
 impl View {
     /// The same part of the session, apart from rounding.
     fn beside(&self, other: &Self) -> bool {
-        let near = |a: f64, b: f64| (a - b).abs() <= 1e-4 * self.visible;
+        // A step of one frame counts, unless it is less than the zoom can tell.
+        let near = |a: f64, b: f64| (a - b).abs() <= 2e-7 * self.visible + 1e-6;
         near(self.first, other.first) && near(self.visible, other.visible)
     }
     fn alike(&self, other: &Self) -> bool {
-        self.beside(other) && (self.tall / other.tall - 1.).abs() < 1e-4
+        self.beside(other) && (self.tall / other.tall - 1.).abs() < 1e-5
     }
 }
 
@@ -41,8 +42,8 @@ pub(super) struct Zooming {
     pub tall: f32,
     /// The view ahead of the last change.
     before: Option<View>,
-    /// The view when the drag of a button began, and how far it has come.
-    dragged: Option<(View, egui::Vec2)>,
+    /// The view when the drag of a button began, and where it was pressed.
+    dragged: Option<(View, egui::Pos2)>,
     /// Points that the tracks had when they were last drawn.
     pub width: f32,
 }
@@ -299,15 +300,18 @@ impl Studio {
             self.look(if back { Look::Back } else { how });
         }
         // Dragged, a button goes on without steps.
+        let (origin, now) = press
+            .ctx
+            .input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
         if press.drag_started() {
-            self.zooming.dragged = Some((self.sight(), egui::Vec2::ZERO));
+            self.zooming.dragged = origin.map(|at| (self.sight(), at));
         }
-        if press.dragged()
-            && let Some((from, way)) = &mut self.zooming.dragged
+        // The last movement can come in the frame that ends the drag.
+        if (press.dragged() || press.drag_stopped())
+            && let (Some((from, origin)), Some(now)) = (self.zooming.dragged, now)
         {
             // Always from where it began, so the way back leads there again.
-            *way += press.drag_delta();
-            let (from, way) = (*from, *way);
+            let way = now - origin;
             match how {
                 Look::Taller(_) => {
                     self.zooming.tall = from.tall;
