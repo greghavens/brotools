@@ -137,7 +137,18 @@ impl Studio {
                     ui.close();
                     self.open_tempo();
                 }
-                later(ui, &["Time Operations", "Event Operations"]);
+                ui.menu_button("Time Operations", |ui| {
+                    for (name, keys) in [("Time Operations Window", "Alt+1"), ("Change Meter…", "")]
+                    {
+                        let button = egui::Button::new(name).shortcut_text(keys);
+                        if ui.add_enabled(open, button).clicked() {
+                            ui.close();
+                            self.open_times();
+                        }
+                    }
+                    later(ui, &["Insert Time…", "Cut Time…", "Move Song Start…"]);
+                });
+                later(ui, &["Event Operations"]);
                 later(ui, &["Beat Detective"]);
                 let identify = egui::Button::new("Identify Beat…");
                 if ui.add_enabled(open, identify).clicked() {
