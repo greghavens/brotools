@@ -422,13 +422,12 @@ impl Sources<'_> {
         }
         let target = match self.place {
             Place::Copy(root) => {
-                let ending = brotools_engine::audio_ending(&from)?;
-                let target = PathBuf::from(format!("Audio/{:06}.{ending}", self.mapped.len() + 1));
-                let file = root.join(&target);
-                let mut out = File::create_new(&file)?;
+                let copy = PathBuf::from(format!("Audio/{:06}.copy", self.mapped.len() + 1));
+                let mut out = File::create_new(root.join(&copy))?;
                 super::copy_recording(&from, &mut out)?;
                 out.sync_all()?;
-                target
+                drop(out);
+                brotools_engine::name_audio_copy(root, &copy)?
             }
             Place::Keep(project) => {
                 kept(project, &from).map_err(|e| super::source_error(&from, e))?
