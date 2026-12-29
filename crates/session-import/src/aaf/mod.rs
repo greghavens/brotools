@@ -280,6 +280,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         version: 1,
         sample_rate: rate.ok_or("no audio rate")?,
         locations: vec![],
