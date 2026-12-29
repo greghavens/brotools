@@ -1351,9 +1351,20 @@ fn a_long_row_is_whole_or_not_drawn_at_all() {
         .unwrap();
     rig.studio.grid = brotools_engine::midi::Grid::Samples(1);
     rig.studio.editors.shape = Shape::Square;
+    // Refused, it leaves what was chosen elsewhere alone.
+    rig.studio.span = Some(tools::Span::over(1..=1, &(100..900)));
+    rig.studio.paste_target = Some(1);
+    rig.studio.picked();
+    edit_window(&mut rig, vec![]);
+    let state = |rig: &Rig| {
+        let s = &rig.studio;
+        (s.span.clone(), s.paste_target, s.editors.edit.turn)
+    };
+    let chosen = state(&rig);
     let (before, steps) = (rig.notes(0), rig.steps());
     draw(&mut rig, (0., 150_000.), Modifiers::NONE);
     assert_eq!((rig.notes(0), rig.steps()), (before, steps));
+    assert_eq!(state(&rig), chosen);
     assert!(rig.studio.status.contains("wider grid"));
 }
 #[test]
