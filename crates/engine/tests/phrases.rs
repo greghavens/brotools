@@ -778,14 +778,19 @@ fn room_for_notes_is_refused_where_the_tempo_parts_them_from_audio() -> Result<(
     let tune = [(0, 10, 60), (960, 10, 62)];
     let mut doc = session(vec![track(&tune, &[pace(960, 100)])])?;
     let before = doc.clone();
+    // From the change on, a tick lasts 100 frames for all that moves.
+    doc.slide_notes(&one(0), 48_000..48_000, 24_000, Close::WithAudio)?;
+    assert_eq!(notes(&doc, 0)[1].0, 960 + 240);
+    // Ahead of it the note would travel further than the audio.
+    let mut doc = before.clone();
     let late = 40_000..40_000;
     let made = doc.slide_notes(&one(0), late.clone(), 24_000, Close::WithAudio);
-    // Behind the change the note still starts as much later.
-    assert!(made.is_ok_and(|changed| changed));
-    assert_eq!(notes(&doc, 0)[1].0, 960 + 240);
-    let mut doc = before.clone();
-    let made = doc.repeat_notes(&one(0), 0..24_000, 1, true, true)?;
-    assert_eq!(made, 24_000..48_000);
+    assert!(made.is_err());
+    assert!(doc.repeat_notes(&one(0), 0..24_000, 1, true, true).is_err());
+    assert_eq!(doc, before);
+    // Without anything to move it does no harm.
+    doc.repeat_notes(&one(0), 0..24_000, 1, false, true)?;
+    assert_eq!(notes(&doc, 0).len(), 3);
     let mut doc = before.clone();
     doc.tracks[0] = track(
         &[(0, 10, 60), (700, 10, 62), (1_200, 10, 64)],
