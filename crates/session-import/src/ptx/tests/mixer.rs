@@ -79,6 +79,8 @@ struct Feed<'a> {
     to: (&'a str, u8),
     post: bool,
     volume: i32,
+    /// What VCA masters add to that volume.
+    vca: i32,
     mute: bool,
     pans: &'a [i32],
     follows: bool,
@@ -101,6 +103,7 @@ const PLAIN_FEED: Feed = Feed {
     to: MAIN,
     post: true,
     volume: 0,
+    vca: 0,
     mute: false,
     pans: &[-100, 100],
     follows: false,
@@ -120,9 +123,19 @@ impl Feed<'_> {
         values.extend(self.pans.get(1).unwrap_or(&0).to_le_bytes());
         values.resize(78, 0);
         values.push(u8::from(self.follows));
+        values.resize(86, 0);
+        let again = values[..79].to_vec();
+        values.extend(again);
+        let own = self.volume - self.vca;
+        values[87..91].copy_from_slice(&own.to_le_bytes());
+        values.resize(172, 0);
         let mut body = block(0x1029, 1, &values);
         if self.base != Base::Missing {
-            let mut volumes = lane(0x260a, self.volumes, true);
+            let mut volumes = match self.volumes {
+                // A lane that rests holds the volume without the masters.
+                [(0, _)] => lane(0x260a, &[(0, own)], true),
+                moves => lane(0x260a, moves, true),
+            };
             // Behind the block's own nine bytes and the size of the lane.
             volumes[17] = u8::from(self.base == Base::Musical);
             body.extend(volumes);
