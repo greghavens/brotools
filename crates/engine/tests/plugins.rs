@@ -1312,7 +1312,7 @@ fn live_mix(
         let input = |_, from, x: &mut [Frame]| {
             x.copy_from_slice(&voice[n * 500 + from..][..x.len()]);
         };
-        let keys = player.render_keys(count, true);
+        let keys = player.render_keys(count);
         strips.render(&mut own[..count], &mut buses[..count], keys, open, input);
         player.render_with(out, &[&strips.feed]);
         for (x, own) in out.iter_mut().zip(own) {
@@ -1531,7 +1531,7 @@ fn follows(processed: bool) -> Result<()> {
         let count = [64, 500, 7, 1024, 128][n % 5];
         let (mut own, mut buses) = ([[0.; 2]; 1024], [[0.; 2]; 1024]);
         let mut out = [[0.; 2]; 1024];
-        let keys = player.render_keys(count, false);
+        let keys = player.render_keys(count);
         strips.render(
             &mut own[..count],
             &mut buses[..count],
@@ -1591,11 +1591,11 @@ impl Both {
 }
 /// Blocks of a session whose tracks in `heard` are live and get `input`. Each
 /// gives what the live tracks and what the player let out. The player gets what
-/// they send to its buses if it is `sent`. `act` comes before
-/// the keys of a block are played, and again before the rest of it.
+/// they send to its buses. `act` comes before the keys of a block are played,
+/// and again before the rest of it.
 fn beside(
     (project, doc): (&std::path::Path, &Session),
-    (heard, sent): (&[usize], bool),
+    heard: &[usize],
     input: impl Fn(usize) -> f32,
     blocks: usize,
     mut act: impl FnMut(usize, bool, &mut Both),
@@ -1626,7 +1626,7 @@ fn beside(
     for n in 0..blocks {
         act(n, false, &mut both);
         let [mut own, mut buses, mut out] = [(); 3].map(|()| vec![[0.; 2]; MOST]);
-        let keys = player.render_keys(MOST, sent);
+        let keys = player.render_keys(MOST);
         strips.render(
             &mut own,
             &mut buses,
@@ -1638,7 +1638,7 @@ fn beside(
         );
         act(n, true, &mut both);
         let feeds = [&strips.feed];
-        player.render_with(&mut out, if sent { &feeds } else { &[] });
+        player.render_with(&mut out, &feeds);
         all.push([own, out]);
     }
     Ok(all)
@@ -1664,7 +1664,7 @@ fn a_bus_that_passes_a_key_on_counts_it_once() -> Result<()> {
     doc.tracks[0].routing.output = Some("Bus".into());
     let mut loudest = |key: &str| -> Result<f32> {
         doc.tracks[1].inserts = keyed("comp", key, &[("key_listen", 1.)]);
-        let all = beside((&project, &doc), (&[0, 1], true), |_| 0., 90, |_, _, _| ())?;
+        let all = beside((&project, &doc), &[0, 1], |_| 0., 90, |_, _, _| ())?;
         let own = all.iter().skip(20).flat_map(|b| &b[0]).flatten();
         Ok(own.fold(0., |a: f32, x| a.max(x.abs())))
     };
@@ -1709,7 +1709,7 @@ fn passes(waits: bool) -> Result<()> {
         }
         player.turn((3, at), &insert);
     };
-    let all = beside((&project, &doc), (&[0, 1], true), |_| 0., 80, act)?;
+    let all = beside((&project, &doc), &[0, 1], |_| 0., 80, act)?;
     for (n, [own, out]) in all.iter().enumerate() {
         let off = furthest(own, out);
         assert!(off < 1e-4, "block {n}: {off}");
@@ -1758,7 +1758,7 @@ fn a_switch_read_at_two_moments_counts_a_key_once() -> Result<()> {
                 insert.set(listen, (n / 10 % 2) as f32);
                 both.turn_one(side, (3, 0), &insert);
             };
-            let all = beside((&project, &doc), (&[0, 1], true), |_| 0., 80, act)?;
+            let all = beside((&project, &doc), &[0, 1], |_| 0., 80, act)?;
             for (n, [own, out]) in all.iter().enumerate() {
                 let off = furthest(own, out);
                 assert!(off < 1e-4, "{id} {first} block {n}: {off}");
@@ -1797,7 +1797,7 @@ fn an_old_key_does_not_wait_for_the_next_player() -> Result<()> {
             player.play();
         }
         let plays = !(2..5).contains(&n);
-        let keys = plays.then(|| player.render_keys(MOST, true)).flatten();
+        let keys = plays.then(|| player.render_keys(MOST)).flatten();
         assert_eq!(keys.is_some(), plays);
         strips.render(
             &mut own,
@@ -1831,25 +1831,21 @@ fn a_key_lasts_as_long_as_its_track_is_heard() -> Result<()> {
     // or amid it.
     let turns = [None, Some((9, false)), Some((9, true)), Some((10, false))];
     for (turn, starts) in turns.into_iter().flat_map(|t| [(t, true), (t, false)]) {
-        for sent in [true, false] {
-            doc.tracks[2].inserts[0].bypass = !starts;
-            let mut insert = doc.tracks[2].inserts[0].clone();
-            let act = |n: usize, amid: bool, player: &mut Both| {
-                if turn == Some((n, amid)) {
-                    insert.bypass ^= true;
-                    player.turn((2, 0), &insert);
-                }
-            };
-            let all = beside((&project, &doc), (&[0], sent), |_| 0., 60, act)?;
-            for (n, [own, out]) in all.iter().enumerate() {
-                let off = furthest(own, out);
-                assert!(off < 1e-4, "{turn:?} {starts} {sent} block {n}: {off}");
+        doc.tracks[2].inserts[0].bypass = !starts;
+        let mut insert = doc.tracks[2].inserts[0].clone();
+        let act = |n: usize, amid: bool, player: &mut Both| {
+            if turn == Some((n, amid)) {
+                insert.bypass ^= true;
+                player.turn((2, 0), &insert);
             }
-            let late = all.iter().skip(13).filter(|b| b[1][0][0].abs() > 0.);
-            // Live inputs keep it going. Otherwise the hall does.
-            let rings = starts && turn.is_none() || !starts && turn == Some((9, false));
-            assert_eq!(late.count() > 20, sent || rings, "{turn:?} {starts} {sent}");
+        };
+        let all = beside((&project, &doc), &[0], |_| 0., 60, act)?;
+        for (n, [own, out]) in all.iter().enumerate() {
+            let off = furthest(own, out);
+            assert!(off < 1e-4, "{turn:?} {starts} block {n}: {off}");
         }
+        // The live inputs keep it going, whether or not the hall rings.
+        assert!(all[59][1].iter().any(|x| x[0].abs() > 0.05));
     }
     Ok(())
 }
@@ -1865,7 +1861,7 @@ fn a_change_amid_a_block_reaches_a_key_when_it_is_heard() -> Result<()> {
     let gain = spec.params.iter().find(|p| p.id == "output").unwrap();
     let all = beside(
         (&project, &doc),
-        (&[0], true),
+        &[0],
         |_| 0.,
         80,
         |n, amid, player| {
@@ -1914,7 +1910,7 @@ fn only_what_is_heard_moves_a_reduction_meter() -> Result<()> {
         let mut most = 0f32;
         beside(
             (&project, &doc),
-            (&[0, 1], true),
+            &[0, 1],
             |i| if i == 0 { level } else { 0. },
             60,
             |n, _, player| {
@@ -1953,7 +1949,7 @@ fn a_sleeping_lane_or_a_stale_track_leaves_the_keys_alone() -> Result<()> {
     doc.tracks[2].mute = true;
     doc.tracks[2].routing.output = Some("Bus".into());
     doc.tracks[2].inserts = keyed("comp", "Bus", &[]);
-    let all = beside((&project, &doc), (&[0], true), |_| 0., 40, |_, _, _| ())?;
+    let all = beside((&project, &doc), &[0], |_| 0., 40, |_, _, _| ())?;
     assert!(all.iter().flat_map(|b| &b[0]).any(|x| x[0].abs() > 0.1));
     let mut pool = brotools_engine::MediaPool::default();
     let mut player = doc.metered(&project, &mut pool)?;
@@ -1986,7 +1982,7 @@ fn a_reverb_opened_by_the_last_frames_still_rings() -> Result<()> {
             player.turn((1, 0), &insert);
         }
     };
-    let all = beside((&project, &doc), (&[0], false), |_| 0., 40, act)?;
+    let all = beside((&project, &doc), &[0], |_| 0., 40, act)?;
     let loud = |block: &[Frame]| block.iter().any(|x| x[0].abs() > 1e-4);
     assert!(loud(&all[20][1]) && loud(&all[30][1]));
     assert!(loud(&all[9][1][5000 - 9 * 512..]));
@@ -1994,48 +1990,18 @@ fn a_reverb_opened_by_the_last_frames_still_rings() -> Result<()> {
         let off = furthest(own, out);
         assert!(off < 1e-4, "block {n}: {off}");
     }
-    Ok(())
-}
-/// The plug-ins of a key can ring on where nobody hears it.
-#[test]
-fn a_reverb_that_leads_nowhere_keeps_no_key_going() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let quiet = || vec![0f32; 5000];
-    let files = vec![("Voice", quiet()), ("Band", quiet()), ("Tone", quiet())];
-    let (project, mut doc) = session(dir.path(), files)?;
-    doc.tracks[0].inserts = keyed("comp", "Band", &[]);
-    doc.tracks[0]
-        .inserts
-        .extend(keyed("comp", "Tone", &[("key_listen", 1.)]));
-    doc.tracks[1].inserts = vec![with("hall", &[("mix", 0.)])];
-    doc.tracks[1].routing.output = Some("Bus".into());
-    doc.tracks[2].inserts = vec![with("signal", &[])];
-    doc.tracks
-        .push(brotools_engine::Track::auxiliary("Bus".into()));
-    // Frozen, it takes in nothing more.
-    doc.freeze_tracks(
-        &project,
-        &mut brotools_engine::MediaPool::default(),
-        &[(3, None)],
-        &Default::default(),
-        &Default::default(),
-    )?;
-    let mut insert = doc.tracks[1].inserts[0].clone();
-    let hall = spec("hall").unwrap();
-    let mix = hall.params.iter().find(|p| p.id == "mix").unwrap();
-    let act = |n: usize, amid: bool, player: &mut Both| {
-        if (n, amid) == (9, false) {
-            insert.set(mix, 100.);
-            player.turn((1, 0), &insert);
+    // By itself the player goes on for the hall alone.
+    let mut player = doc.prepare(&project)?;
+    let controls = player.controls();
+    player.play();
+    let mut out = [[0.; 2]; 512];
+    for n in 0..31 {
+        if n == 9 {
+            controls[1][0].as_ref().unwrap().update(&insert);
         }
-    };
-    let all = beside((&project, &doc), (&[0], false), |_| 0., 20, act)?;
-    let loud = |block: &[Frame]| block.iter().any(|x| x[0].abs() > 0.05);
-    assert!(loud(&all[9][1][..300]) && !loud(&all[9][1][5000 - 9 * 512..]));
-    for (n, [own, out]) in all.iter().enumerate() {
-        let off = furthest(own, out);
-        assert!(off < 1e-4, "block {n}: {off}");
+        player.render(&mut out);
     }
+    assert!(loud(&out));
     Ok(())
 }
 #[test]
@@ -2054,13 +2020,13 @@ fn a_mute_before_the_first_block_leaks_nothing() -> Result<()> {
     player.mixer().set(1, &band);
     player.play();
     let mut out = [[0.; 2]; 512];
-    player.render_keys(512, false);
+    player.render_keys(512);
     player.render(&mut out);
     assert_eq!(out, [[0.; 2]; 512]);
     // From then on it fades.
     band.mute = false;
     player.mixer().set(1, &band);
-    player.render_keys(512, false);
+    player.render_keys(512);
     player.render(&mut out);
     assert!(out[0][0].abs() < 0.01 && out[511][0].abs() > 0.3);
     Ok(())
