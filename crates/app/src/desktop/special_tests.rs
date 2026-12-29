@@ -562,12 +562,12 @@ fn a_closed_folder_never_passes_a_paste_on_to_the_tracks_below() -> Result<()> {
         w.mark(0..20_000, (audio, pad));
         let held = w.studio.span.clone().unwrap();
         // One audio track and one instrument.
-        w.studio.clipboard = Some(clipboard::Audio::range(&before, &held)?);
+        w.studio.clipboard = Some(clipboard::Audio::range(&before, &held, true)?);
         if !both {
             // Of two instruments only one is wanted.
             let mut one = tools::Span::new(audio, 0);
             one.extend(keys.min(pad), 20_000);
-            w.studio.clipboard = Some(clipboard::Audio::range(&before, &one)?);
+            w.studio.clipboard = Some(clipboard::Audio::range(&before, &one, true)?);
         }
         w.mark(30_000..30_000, (folder, folder));
         w.studio.action(Action::Paste);

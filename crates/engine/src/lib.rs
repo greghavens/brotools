@@ -1,6 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
 mod arrange;
-pub use arrange::Snap;
+pub use arrange::{ClipMoves, Snap};
 mod assets;
 pub use assets::{file_sha256, sha256};
 mod automation;
@@ -14,6 +14,8 @@ mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
 mod folders;
+mod follow;
+pub use follow::Moved;
 mod freeze;
 pub use freeze::Frozen;
 mod grouping;
@@ -46,7 +48,7 @@ mod stretch;
 mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
-pub use stretch::{Automation, Moves, Thin};
+pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;
 mod takes;
 pub use takes::Take;
@@ -94,6 +96,9 @@ pub struct Session {
     /// was made when all of them were in float.
     #[serde(default, skip_serializing_if = "Depth::is_plain")]
     pub bit_depth: Depth,
+    /// New stereo recordings get a mono file for each side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_stereo: bool,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -295,6 +300,7 @@ impl Session {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            split_stereo: false,
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
