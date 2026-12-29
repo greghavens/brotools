@@ -8,6 +8,7 @@ mod markers;
 mod mixer;
 mod names;
 pub(crate) mod original;
+mod recordings;
 mod save;
 mod settings;
 #[cfg(test)]
@@ -999,8 +1000,13 @@ pub(super) fn save(
     let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
+    let shelf = recordings::Shelf {
+        home: project.parent().unwrap_or(Path::new("")),
+        local: local_audio(folder)?,
+    };
     let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
-        let (bytes, refused) = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
+        let (bytes, refused) =
+            save::rewrite(raw, &doc, &clock, from, &before.session, now, &shelf)?;
         let mut reopened = read(&bytes)?.1.session;
         recognize(&mut reopened, &before.session, project)?;
         save::settle(&mut reopened, now, &before.session, &refused);
