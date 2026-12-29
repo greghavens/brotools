@@ -2,7 +2,7 @@
 use super::*;
 
 /// A command that is listed in its place and not built yet.
-fn later(ui: &mut egui::Ui, names: &[&str]) {
+pub(super) fn later(ui: &mut egui::Ui, names: &[&str]) {
     for name in names {
         ui.add_enabled(false, egui::Button::new(*name));
     }
@@ -122,7 +122,7 @@ impl Studio {
                     }
                     later(ui, &["MIDI Editor", "Clip Effects"]);
                 });
-                later(ui, &["Clip"]);
+                ui.menu_button("Clip", |ui| self.clip_shows(ui));
                 ui.menu_button("Waveforms", |ui| self.waves_menu(ui));
                 later(ui, &["Transport"]);
             });
