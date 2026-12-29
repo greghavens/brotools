@@ -878,6 +878,7 @@ impl Studio {
             });
         if let Some((i, j, start)) = go {
             if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
+                self.picked();
                 self.pick_clip(i, j);
                 self.reveal = Some(i);
             } else {

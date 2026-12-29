@@ -160,7 +160,9 @@ impl Studio {
                         }
                     };
                     item(ui, "MIDI Operations Window", "", None);
-                    later(ui, &["Quantize…", "Restore Performance…"]);
+                    let quantize = Some(midi_ops::Page::Quantize);
+                    item(ui, "Quantize…", "Alt+0", quantize);
+                    later(ui, &["Restore Performance…"]);
                     later(ui, &["Flatten Performance…"]);
                     for (name, keys, page) in [
                         ("Change Velocity…", "", midi_ops::Page::Velocity),
@@ -188,8 +190,6 @@ impl Studio {
                 later(ui, &["All MIDI Notes Off"]);
             });
             ui.menu_button("AudioSuite", |ui| {
-                // Its renders are not ready for sessions yet.
-                ui.disable();
                 if let Some(plugin) = audiosuite::choose(ui) {
                     self.open_audiosuite(plugin);
                 }
@@ -258,6 +258,10 @@ impl Studio {
                     self.setup.open ^= true;
                 }
                 later(ui, &["MIDI"]);
+                if ui.button("Click/Countoff…").clicked() {
+                    ui.close();
+                    self.open_count();
+                }
                 if ui.button("Peripherals…").clicked() {
                     ui.close();
                     self.surfaces.open();

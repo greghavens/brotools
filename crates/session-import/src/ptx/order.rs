@@ -519,6 +519,15 @@ fn put_folders(
     Ok(())
 }
 
+/// Strips of the mixer hold the rows of their tracks and playlists as numbers, and
+/// nothing writes those yet. So no row can move or go. Tests can lift this.
+pub(super) fn rows_stay() -> bool {
+    #[cfg(test)]
+    return super::tests::rows_stay();
+    #[cfg(not(test))]
+    true
+}
+
 /// The document with its tracks in this order. None if they are, and an error if
 /// they cannot be put there.
 pub(super) fn arrange(
@@ -541,6 +550,9 @@ pub(super) fn arrange(
     let order = wanted(mixer, &folders, homes, wish).ok_or_else(unknown)?;
     if order.is_sorted() {
         return Ok(None);
+    }
+    if rows_stay() {
+        return Err(unknown());
     }
     let mut out = Moves {
         data: c.data().to_vec(),

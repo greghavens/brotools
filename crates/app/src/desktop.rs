@@ -6,6 +6,7 @@ mod beats;
 mod board;
 mod clip_view;
 mod clipboard;
+mod count;
 mod curves;
 mod cycle;
 mod devices;
@@ -241,6 +242,9 @@ struct Studio {
     /// The open stream waits with its echoes intact.
     paused: bool,
     rolls: rolls::Rolls,
+    count: count::Count,
+    /// Beats and frames of the last count-off.
+    counted: (u64, u64),
     /// The selection that plays by itself, with its post-roll.
     part: Option<std::ops::Range<u64>>,
     /// Loop and device the open stream was prepared for.
@@ -487,6 +491,8 @@ enum Action {
     Select(edits::Select),
     /// Duplicate the selection and select both.
     Extend,
+    /// Render from the AudioSuite window with this number.
+    AudioSuite(u64),
 }
 fn clock(frame: u64, hz: u32) -> String {
     let ms = u128::from(frame) * 1000 / u128::from(hz);
@@ -572,7 +578,10 @@ impl Studio {
     fn pick(&mut self, track: usize) {
         self.span = None;
         self.selection = self.selection.filter(|s| s.0 == track);
+        // Whether this is a choice of the user is up to the caller.
+        let turn = self.editors.edit.turn;
         self.editors.edit.let_go();
+        self.editors.edit.turn = turn;
         self.paste_target = Some(track);
         self.board.pick(track);
     }
@@ -837,7 +846,7 @@ impl Studio {
         if let Some(next) = next.filter(|_| rolls && self.cursor < end)
             && let Some(mut old) = self.playback.take()
         {
-            match next.and_then(|p| self.roll(p, Some(&mut old))) {
+            match next.and_then(|p| self.roll(p, Some(&mut old), 0)) {
                 // It fades as soon as the new one plays.
                 Ok(()) => self.retiring = Some((old, Instant::now())),
                 Err(e) => {
@@ -865,13 +874,19 @@ impl Studio {
         p.go_on(self.cursor);
         Ok(p)
     }
-    /// Play this, or have it go on from the last one. It neither records nor
-    /// punches.
-    fn roll(&mut self, p: Player, last: Option<&mut Playback>) -> Result<()> {
-        self.playback = Some(self.start(p, last)?);
+    /// Play this after a count-off of `count` frames, or have it go on from the
+    /// last one. It neither records nor punches.
+    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: u64) -> Result<()> {
+        let playback = match last {
+            None => self.start_after(p, count)?,
+            last => self.start(p, last)?,
+        };
+        let counting = playback.ctrl.waits.load(Relaxed) > 0;
+        self.playback = Some(playback);
         self.paused = false;
         self.prepared = self.setup();
-        self.transport_status = "Playing".into();
+        let told = if counting { count::TOLD } else { "Playing" };
+        self.transport_status = told.into();
         self.playback_warning.clear();
         Ok(())
     }
@@ -1135,6 +1150,7 @@ impl Studio {
                 }
             }
             Action::Play => {
+                let mut resumed = false;
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
                     if self.part.is_some() {
@@ -1148,7 +1164,10 @@ impl Studio {
                         self.transport_status = "Paused".into();
                         return Ok(());
                     }
-                    if self.prepared == self.setup() {
+                    // A count-off comes before every start.
+                    let counts = self.count.on && !self.count.recording;
+                    resumed = self.prepared == self.setup();
+                    if !counts && resumed {
                         // Auditions end where the transport begins.
                         let ctrl = play.ctrl.clone();
                         self.quiet_auditions();
@@ -1161,14 +1180,16 @@ impl Studio {
                     // The loop or device changed, so prepare a new stream.
                     self.end_playback("Paused");
                 }
-                let Some(doc) = &self.doc else { return Ok(()) };
+                let Some(doc) = self.doc.clone() else {
+                    return Ok(());
+                };
                 if self.end == 0 {
                     return Ok(());
                 }
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
-                let mut p = self.player(&doc.clone())?;
+                let mut p = self.player(&doc)?;
                 let looped = self.cycle.active();
                 p.set_loop(looped.clone())?;
                 let [before, after] = self.rolls.active();
@@ -1178,15 +1199,20 @@ impl Studio {
                 if let Some(part) = &part {
                     p.end_at(part.end.saturating_add(after));
                 }
+                // What was paused goes on from there, only counted off again.
+                let resumed = resumed && part.is_none();
+                let before = if resumed { 0 } else { before };
                 match looped {
                     Some(range) if range.start < self.cursor && self.cursor < range.end => {
                         p.seek(self.cursor);
                     }
+                    Some(range) if resumed => p.approach(range.start.min(self.cursor)),
                     Some(range) => p.approach(range.start.saturating_sub(before)),
                     None => p.seek(self.cursor.saturating_sub(before)),
                 }
                 self.quiet_auditions();
-                self.roll(p, None)?;
+                let count = self.count_off(&doc, p.position(), false);
+                self.roll(p, None, count)?;
                 self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
@@ -1272,6 +1298,7 @@ impl Studio {
             }
             Action::Select(how) => self.reselect(how)?,
             Action::Extend => self.duplicate_and_extend()?,
+            Action::AudioSuite(id) => self.render_audiosuite(id)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
@@ -1581,6 +1608,7 @@ impl Studio {
             }
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+        self.follow_count();
         self.poll_live(ctx);
         self.poll_ears(ctx);
         let fresh = self.ears.peak();
@@ -1721,6 +1749,7 @@ impl Studio {
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.picked();
                 self.span = None;
             }
             // egui-winit translates system clipboard shortcuts to semantic
@@ -2151,6 +2180,7 @@ impl Studio {
                     plain.1,
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
+                    self.editors.picks += 1;
                     action = Some(Action::Seek(at));
                 }
             }
@@ -2266,6 +2296,7 @@ impl Studio {
             && let Some(pos) = response.interact_pointer_pos()
             && pos.x >= left
         {
+            self.editors.picks += 1;
             self.span = None;
             action = Some(Action::Seek(pointer_frame(pos.x)));
         }
@@ -2289,6 +2320,7 @@ impl Studio {
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
             {
+                self.editors.picks += 1;
                 self.selection = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
                 self.drag = Some(tools::Drag::Select);
@@ -2821,6 +2853,11 @@ impl Studio {
                 .and_then(|d| d.tracks.get(i)?.clips.get(j))
         {
             let (fade_in, fade_out) = clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
+            // As a click on the clip does, which can have set a roll instead.
+            self.editors.edit.let_go();
+            self.span = None;
+            self.paste_target = Some(i);
+            self.board.pick(i);
             self.selection = Some((i, j));
             self.inspector = Some(ClipEdit {
                 original_bounds: (clip.offset, clip.frames),
