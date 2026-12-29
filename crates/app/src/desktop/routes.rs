@@ -1,13 +1,15 @@
 //! Staged stereo routing edits commit as a single undo step.
 use super::*;
-use brotools_engine::{Pan, Send as BusSend, Track};
+use brotools_engine::{Pan, PanDepth, Send as BusSend, Track};
 
 /// Both sides where they came from.
-const WIDE: Pan = Pan {
-    left: -1.,
-    right: Some(1.),
-    center: -3.,
-};
+fn wide(depth: PanDepth) -> Pan {
+    Pan {
+        left: -1.,
+        right: Some(1.),
+        center: depth.decibels(),
+    }
+}
 
 pub(super) struct Editor {
     draft: Session,
@@ -113,6 +115,7 @@ impl Editor {
             .map(|t| t.name.clone())
             .collect();
         let (mut remove, mut turned) = (None, None);
+        let depth = self.draft.pan_depth;
         for (i, t) in self.draft.tracks.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 let possible = || {
@@ -158,7 +161,7 @@ impl Editor {
                         .changed()
                     {
                         t.balance = 0.;
-                        t.pan = own.then_some(WIDE);
+                        t.pan = own.then(|| wide(depth));
                         t.pan_points = Default::default();
                     }
                     if let Some(name) = possible().next()
@@ -175,7 +178,7 @@ impl Editor {
                 });
                 let mut drop_send = None;
                 // A send starts where its track sits.
-                let place = t.pan.unwrap_or(WIDE);
+                let place = t.pan.unwrap_or(wide(depth));
                 for (index, send) in t.routing.sends.iter_mut().enumerate() {
                     let mut next = send.clone();
                     ui.horizontal(|ui| {
