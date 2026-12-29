@@ -700,6 +700,8 @@ struct Drag {
 #[derive(Debug)]
 pub(super) enum Did {
     Edit(Edits),
+    /// Notes of the pencil. Nothing of the stroke is chosen until they are there.
+    Draw(Edits),
     Seek(u64),
     Sound(usize, u8, u8),
     /// Hear what the pencil is about to draw. Nothing is chosen yet.
@@ -1009,7 +1011,7 @@ impl Hand {
                     let drawn = pane.drawn(track, (at, at), m.command, false, 1);
                     edits.extend(drawn.into_iter().map(|n| (track, (None, Some(n)))));
                 }
-                did.push(Did::Edit(edits));
+                did.push(Did::Draw(edits));
             }
             (Aim::Marquee | Aim::Span | Aim::Notes, _) => {
                 self.let_go();
@@ -1086,7 +1088,11 @@ impl Hand {
                     && self.rang != Some(note.key)
                 {
                     self.rang = Some(note.key);
-                    did.push(Did::Sound(*track, note.key, note.velocity));
+                    let (track, key, velocity) = (*track, note.key, note.velocity);
+                    did.push(match drag.aim {
+                        Aim::Draw => Did::Preview(track, key, velocity),
+                        _ => Did::Sound(track, key, velocity),
+                    });
                 }
                 for (_, (_, new)) in &edits {
                     let Some(r) = new.as_ref().and_then(|n| pane.ghost(n)) else {
@@ -1108,7 +1114,10 @@ impl Hand {
                     p.galley(at, galley, C::WHITE);
                 }
                 if stopped && !edits.is_empty() {
-                    did.push(Did::Edit(edits));
+                    did.push(match drag.aim {
+                        Aim::Draw => Did::Draw(edits),
+                        _ => Did::Edit(edits),
+                    });
                 }
             }
         }
