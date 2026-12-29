@@ -1,6 +1,7 @@
 //! Back to how notes and clips were played, or make what they are now count as that.
 use super::*;
 use midi::Played;
+use std::collections::BTreeSet;
 
 /// What to bring back, or to keep for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
