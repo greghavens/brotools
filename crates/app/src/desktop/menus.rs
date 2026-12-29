@@ -115,7 +115,12 @@ impl Studio {
                 ui.menu_button("Other Displays", |ui| {
                     ui.checkbox(&mut self.show.tracks, "Track List");
                     ui.checkbox(&mut self.show.clips, "Clip List");
-                    later(ui, &["Universe", "MIDI Editor", "Clip Effects"]);
+                    let universe = egui::Button::new("Universe").selected(self.universe.open);
+                    if ui.add(universe.shortcut_text("Alt+7")).clicked() {
+                        ui.close();
+                        self.universe.open ^= true;
+                    }
+                    later(ui, &["MIDI Editor", "Clip Effects"]);
                 });
                 later(ui, &["Clip", "Waveforms", "Transport"]);
             });
