@@ -94,7 +94,7 @@ pub struct Score {
 }
 
 #[derive(Clone)]
-struct Clock {
+pub(super) struct Clock {
     /// The frame of the first tick.
     start: u64,
     rate: u32,
@@ -165,6 +165,73 @@ impl Clock {
             segments,
         }))
     }
+    /// A place in the audio, in this many parts of a tick, an even number of
+    /// them. An odd place lies somewhere between its neighbours. Time ahead of
+    /// the first bar counts back at its tempo.
+    pub(super) fn place(&self, frame: u64, parts: u128) -> Result<i128> {
+        let rate = u128::from(self.rate.max(1));
+        let elapsed = u128::from(frame.abs_diff(self.start)) * u128::from(self.ppq) * 1_000_000;
+        let early = frame < self.start;
+        let i = match early {
+            true => 0,
+            false => self.segments.partition_point(|s| s.1 * rate <= elapsed) - 1,
+        };
+        let (tick, base, tempo) = self.segments[i];
+        let (past, step) = (elapsed - base * rate, u128::from(tempo) * rate);
+        let whole = (u128::from(tick) + past / step).checked_mul(parts);
+        let halves = past % step * (parts / 2);
+        let part = halves / step * 2 + u128::from(!halves.is_multiple_of(step));
+        let place = whole.and_then(|w| w.checked_add(part));
+        let place = i128::try_from(place.ok_or(FAR)?)?;
+        Ok(if early { -place } else { place })
+    }
+    /// The frame nearest to such a place, unless it is ahead of the session.
+    pub(super) fn frame_at(&self, place: i128, parts: u128) -> Result<Option<u64>> {
+        let far = place.unsigned_abs();
+        let i = match place < 0 {
+            true => 0,
+            false => {
+                self.segments
+                    .partition_point(|s| u128::from(s.0) * parts <= far)
+                    - 1
+            }
+        };
+        let (tick, base, tempo) = self.segments[i];
+        let past = (far - u128::from(tick) * parts).checked_mul(tempo.into());
+        let time = base.checked_mul(parts).zip(past);
+        let time = time.and_then(|(b, p)| b.checked_add(p)?.checked_mul(self.rate.into()));
+        let whole = u128::from(self.ppq) * 1_000_000 * parts;
+        let past = u64::try_from(time.and_then(|t| t.checked_add(whole / 2)).ok_or(FAR)? / whole)?;
+        match place < 0 {
+            true => Ok(self.start.checked_sub(past)),
+            false => Ok(Some(self.start.checked_add(past).ok_or(FAR)?)),
+        }
+    }
+    /// The first place that comes to this frame or a later one.
+    pub(super) fn first_at(&self, frame: u64, parts: u128) -> Result<i128> {
+        let fits = |place| -> Result<bool> {
+            Ok(self.frame_at(place, parts)?.is_some_and(|f| f >= frame))
+        };
+        let (mut late, mut far) = (self.place(frame, parts)?, 1);
+        // Rounded towards the first bar, which can be later.
+        while !fits(late)? {
+            late += far;
+            far *= 2;
+        }
+        far = 1;
+        while fits(late - far)? {
+            far *= 2;
+        }
+        let mut early = late - far;
+        while late - early > 1 {
+            let middle = early + (late - early) / 2;
+            match fits(middle)? {
+                true => late = middle,
+                false => early = middle,
+            }
+        }
+        Ok(late)
+    }
     fn frame(&self, tick: u64) -> Result<u64> {
         let index = self.segments.partition_point(|s| s.0 <= tick) - 1;
         let (at, base, tempo) = self.segments[index];
@@ -177,6 +244,8 @@ impl Clock {
             .ok_or("a tick beyond the timeline")?)
     }
 }
+
+const FAR: &str = "a place beyond the timeline";
 
 /// A fixed musical subdivision of the session quarter note or an integer
 /// number of frames. These are control-side, sample-addressed operations.
@@ -424,6 +493,15 @@ impl Score {
             f64::from(c.ppq) / quarter
         })
     }
+    /// The clock, or 120 BPM without one.
+    pub(super) fn timing(&self, rate: u32) -> Clock {
+        self.clock.clone().unwrap_or_else(|| Clock {
+            start: 0,
+            rate,
+            ppq: 960,
+            segments: vec![(0, 0, 500_000)],
+        })
+    }
     /// The frame that the first bar begins at.
     pub fn start(&self) -> u64 {
         self.clock.as_ref().map_or(0, |c| c.start)
@@ -454,13 +532,7 @@ impl Score {
         for event in events(doc).filter(|e| e.meta == Some(0x58)) {
             meters.insert(event.tick, (event.data[0], event.data[1]));
         }
-        let idle = Clock {
-            start: 0,
-            rate: doc.sample_rate,
-            ppq: 960,
-            segments: vec![(0, 0, 500_000)],
-        };
-        let clock = self.clock.as_ref().unwrap_or(&idle);
+        let clock = self.timing(doc.sample_rate);
         let mut out = Vec::new();
         let mut meters = meters.into_iter().peekable();
         while let Some((from, (count, unit))) = meters.next() {

@@ -666,7 +666,7 @@ impl Studio {
             return Ok(());
         };
         self.note_choice();
-        let (from, old) = (self.history.done(), doc.clone());
+        let (from, mut choice) = (self.history.done(), None);
         // Solos follow every edit on the way, as single steps would have them.
         let (mut solo, mut arm) = (self.solo.clone(), self.arm.clone());
         let ids = self.surfaces.ids.clone();
@@ -678,6 +678,7 @@ impl Studio {
             if !self.history.go(&mut doc, next) {
                 break;
             }
+            choice = self.step_choice(done < from, &before, &doc).or(choice);
             solo.follow(&before, &doc);
             let step = solo::Solo::places(&before, &doc);
             arm.follow(&step, &doc);
@@ -702,7 +703,7 @@ impl Studio {
         self.surfaces.wide.clear();
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
-        self.recall_choice(from, &old);
+        self.recall_choice(choice);
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
@@ -2313,6 +2314,7 @@ impl Studio {
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
             {
+                self.editors.edit.turn += 1;
                 self.selection = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
                 self.drag = Some(tools::Drag::Select);

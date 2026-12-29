@@ -235,7 +235,7 @@ impl Studio {
             // The cursor goes there too, unless the session plays.
             if let Some(span) = span
                 && self
-                    .mark(tools::Span::over(span.tracks(), &(at..at)))
+                    .aside(|s| s.mark(tools::Span::over(span.tracks(), &(at..at))))
                     .is_ok()
                 && let Some(point) = self.span.clone()
             {
@@ -273,7 +273,7 @@ impl Studio {
         if let Some((span, point)) = inside.span
             && self.selection.is_none()
             && self.span.as_ref() == Some(&point)
-            && let Err(e) = self.mark(span)
+            && let Err(e) = self.aside(|s| s.mark(span))
         {
             self.status = format!("Error · {e}");
         }

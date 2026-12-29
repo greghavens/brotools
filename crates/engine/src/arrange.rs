@@ -38,7 +38,7 @@ impl Session {
         Ok(last.max(least).max(Score::compile(self)?.end))
     }
     /// Move clips by their own distance each. Expects complete groups.
-    fn displace(&mut self, moves: &ClipMoves) -> Result<()> {
+    pub(super) fn displace(&mut self, moves: &ClipMoves) -> Result<()> {
         self.staged(|doc| {
             let mut tracks = BTreeSet::new();
             for (&(t, c), &by) in moves.iter().filter(|m| *m.1 != 0) {
@@ -171,15 +171,25 @@ impl Session {
             return Err("choose a grid value first".into());
         }
         let score = Score::compile(self)?;
+        self.moves_to(clips, |at, _| Ok(score.snap(at, self.sample_rate, grid)))
+    }
+    /// How far each clip goes if this says where its start or sync point goes,
+    /// which has so many frames ahead of it.
+    pub(super) fn moves_to(
+        &self,
+        clips: &Clips,
+        mut to: impl FnMut(u64, u64) -> Result<u64>,
+    ) -> Result<ClipMoves> {
         let mut moves = BTreeMap::new();
         for (object, members) in self.objects(clips)? {
-            let mut at = self.clip_range(&members)?.start;
+            let start = self.clip_range(&members)?.start;
+            let mut at = start;
             if matches!(object, Object::Clip(..)) {
                 for &c in &members {
                     at = self.clip(c)?.sync_point().unwrap_or(at);
                 }
             }
-            let by = between(at, score.snap(at, self.sample_rate, grid))?;
+            let by = between(at, to(at, at - start)?)?;
             moves.extend(members.into_iter().map(|c| (c, by)));
         }
         Ok(moves)

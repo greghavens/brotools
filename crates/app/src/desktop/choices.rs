@@ -1,10 +1,7 @@
 //! Undo and Redo bring back what was selected around each edit.
 use super::*;
 use roll::Hand;
-use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::Arc,
-};
+use std::collections::{BTreeSet, VecDeque};
 
 /// What was selected at one moment.
 #[derive(Default)]
@@ -28,6 +25,7 @@ struct Key {
     /// The MIDI Editor whose notes were chosen last of all.
     last: Option<u64>,
 }
+pub(super) struct Recalled(Arc<Choice>);
 #[derive(Default)]
 pub(super) struct Choices {
     now: Arc<Choice>,
@@ -69,7 +67,7 @@ impl Studio {
         }
         let (done, revision) = (self.history.done(), self.history.revision());
         let all = &mut self.choices;
-        if revision < all.revision || done == 0 {
+        if revision < all.revision || revision > all.revision && done == 0 {
             all.steps.clear();
         } else if revision > all.revision {
             all.steps.truncate(all.done);
@@ -81,27 +79,27 @@ impl Studio {
         }
         (all.done, all.revision) = (done, revision);
     }
-    /// The history went from one step to another, away from this session.
-    pub(super) fn recall_choice(&mut self, from: usize, old: &Session) {
-        let done = self.history.done();
-        let all = &mut self.choices;
-        (all.done, all.revision) = (done, self.history.revision());
-        let Some(doc) = self.doc.clone() else {
-            return;
-        };
-        // An edit of levels or names has nothing to do with the selection.
+    /// The selection to come back to when the history goes one step on, or back.
+    /// An edit of levels or names has nothing to do with it.
+    pub(super) fn step_choice(&self, back: bool, old: &Session, new: &Session) -> Option<Recalled> {
         let events = |t: &brotools_engine::Track| t.midi.as_ref().map(|m| m.events.clone());
-        let mut pairs = old.tracks.iter().zip(&doc.tracks);
-        let apart = !edits::same_tracks(old, &doc)
+        let mut pairs = old.tracks.iter().zip(&new.tracks);
+        let apart = !edits::same_tracks(old, new)
             || pairs.any(|(a, b)| a.clips != b.clips || events(a) != events(b));
-        let step = if done < from {
-            all.steps.get(done).map(|s| &s[0])
-        } else {
-            done.checked_sub(1)
-                .and_then(|i| all.steps.get(i))
-                .map(|s| &s[1])
-        };
-        let Some(to) = (if apart { step } else { Some(&all.now) }).cloned() else {
+        let done = self.history.done();
+        let step = done.checked_sub(usize::from(!back));
+        let step = step
+            .filter(|_| apart)
+            .and_then(|i| self.choices.steps.get(i));
+        step.map(|s| Recalled(s[usize::from(!back)].clone()))
+    }
+    /// The history went to another step. Without a selection of its own, the
+    /// one from before stays.
+    pub(super) fn recall_choice(&mut self, to: Option<Recalled>) {
+        let all = &mut self.choices;
+        (all.done, all.revision) = (self.history.done(), self.history.revision());
+        let to = to.map_or_else(|| all.now.clone(), |r| r.0);
+        let Some(doc) = self.doc.clone() else {
             return;
         };
         let key = &to.key;
@@ -114,10 +112,9 @@ impl Studio {
         self.selection = key.selection.filter(there);
         self.span = key.span.clone().filter(inside);
         self.editing.made = key.made.clone().filter(inside);
-        self.paste_target = key.target.filter(|t| *t < tracks);
-        if let Some(first) = self.span.as_ref().map(|s| *s.tracks().start()) {
-            self.board.pick(first);
-        }
+        // A track alone is let go, as by any other edit.
+        let any = self.selection.is_some() || self.span.is_some();
+        self.paste_target = key.target.filter(|t| any && *t < tracks);
         let still = self.playback.is_none() || self.paused;
         if let Some(cursor) = key.cursor.filter(|_| still) {
             self.cursor = cursor.min(self.end);
