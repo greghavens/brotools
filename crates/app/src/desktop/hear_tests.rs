@@ -1182,6 +1182,12 @@ fn a_note_that_is_tried_rings_out_and_then_closes_the_output() -> Result<()> {
 }
 #[test]
 fn stop_silences_a_note_that_is_tried() -> Result<()> {
+    for surface in [false, true] {
+        silenced(surface)?;
+    }
+    Ok(())
+}
+fn silenced(surface: bool) -> Result<()> {
     let mut room = Room::new()?;
     let synth = instrument(&mut room, 480)?;
     // The input keeps the output open after the note.
@@ -1190,7 +1196,10 @@ fn stop_silences_a_note_that_is_tried() -> Result<()> {
     room.studio.sound_note(synth, 60, 100);
     room.step(4);
     assert!(!every(&room.step(1), [0.1; 2]));
-    room.studio.run(Action::Stop)?;
+    match surface {
+        true => room.studio.button(brotools_surface::Button::Stop),
+        false => room.studio.run(Action::Stop)?,
+    }
     room.step(12);
     assert!(every(&room.step(1), [0.1; 2]));
     Ok(())
