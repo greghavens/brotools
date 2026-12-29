@@ -77,6 +77,20 @@ impl<'a> Bars<'a> {
     pub fn rate(&self) -> u32 {
         self.rate
     }
+    pub fn ppq(&self) -> u64 {
+        self.ppq
+    }
+    /// The same place this many bars on or back, or the end of a shorter bar.
+    /// There is nothing ahead of the first bar.
+    pub fn bars_from(&self, tick: u64, by: u64, later: bool) -> Option<u64> {
+        let bar = self.bar(tick);
+        let to = match later {
+            true => bar.checked_add(by)?,
+            false => bar.checked_sub(by).filter(|b| *b >= 1)?,
+        };
+        let place = self.edge(to) + (fine(tick) - self.edge(bar));
+        Some(narrow(place.min(self.edge(to + 1)).div_ceil(FINE)))
+    }
     pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
             let second = u128::from(self.rate.max(1));
