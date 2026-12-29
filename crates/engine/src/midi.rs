@@ -171,6 +171,8 @@ pub enum Grid {
     #[default]
     Slip,
     Samples(u32),
+    /// Frames of timecode.
+    Frames(crate::timecode::Rate, u32),
     Quarter,
     Eighth,
     EighthTriplet,
@@ -193,6 +195,12 @@ impl Score {
                 let step = u64::from(step.max(1));
                 let before = frame / step * step;
                 return nearest(frame, before, before.checked_add(step));
+            }
+            Grid::Frames(count, step) => {
+                let step = u64::from(step.max(1));
+                let at = |n: u64| count.sample_of(n, rate);
+                let n = count.frame_at(frame, rate) / step * step;
+                return nearest(frame, at(n), n.checked_add(step).map(at));
             }
             Grid::Quarter => 1u128,
             Grid::Eighth => 2,
