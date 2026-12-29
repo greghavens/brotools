@@ -121,37 +121,18 @@ impl Phrase {
     /// Where the events go in a range that audio takes up. What starts past its
     /// end only because that lies between ticks moves back by a tick, with all
     /// the rest or, without room for that, alone. What a slower tempo puts
-    /// there stays there if `all` is wanted, and is left out if not.
+    /// there stays there: no note is left out.
     fn beside_audio(
         &self,
         score: &Score,
         range: &Range<u64>,
         together: Option<u64>,
-        all: bool,
     ) -> Result<Vec<Place>> {
-        let (at, end) = (
-            first_tick(score, range.start)?,
-            first_tick(score, range.end)?,
-        );
-        let late = score.frame_at_tick(at)? - range.start;
-        let own = self.events.iter().map(|x| self.begins(x));
-        let own = own.collect::<Vec<_>>();
-        let moves = self.early(score, range)?;
-        let mut out = Vec::with_capacity(own.len());
-        let mut starts = vec![None; self.notes.len()];
-        for (i, (_, note)) in self.events.iter().enumerate() {
-            let tick = at.checked_add(own[i]).ok_or(FAR)?;
-            let back = together.unwrap_or(moves[i]);
-            // The start of a note, which comes first, stands for all of it.
-            let spot = match note {
-                Some(n) => *starts[*n].get_or_insert(self.spots[i]),
-                None => self.spots[i],
-            };
-            let fits = all || tick < end || moves[i] > 0;
-            let fits = fits || score.frame_at_tick(tick)? - range.start <= spot + late + 1;
-            out.push(fits.then_some((at, back)));
-        }
-        Ok(out)
+        let at = first_tick(score, range.start)?;
+        let moves = self.early(score, range)?.into_iter();
+        Ok(moves
+            .map(|own| Some((at, together.unwrap_or(own))))
+            .collect())
     }
     /// How often this goes into a length, unless that makes too much.
     fn copies(&self, length: u64, own: u64) -> Result<u64> {
@@ -664,8 +645,9 @@ impl Session {
         let gone = (how == Paste::Replace).then_some(&ticks);
         self.put(track, gone, new, &copies)
     }
-    /// Put one copy on each of these tracks along with audio, however long the
-    /// range is.
+    /// Put one copy on each of these tracks along with audio, in place of what
+    /// is in this range. Every note is kept, also those that a slower tempo puts
+    /// past its end, among what plays there.
     pub fn paste_once(
         &mut self,
         rows: &[(usize, &Phrase)],
@@ -673,14 +655,15 @@ impl Session {
         how: Paste,
     ) -> Result<bool> {
         let score = Score::compile(self)?;
-        let ticks = ticks(&score, &range)?;
+        // At a slower tempo it can lie inside a single tick.
+        let ticks = first_tick(&score, range.start)?..first_tick(&score, range.end)?;
         let gone = (how == Paste::Replace).then_some(&ticks);
         let all = rows.iter().map(|r| r.1).collect::<Vec<_>>();
         let back = Phrase::together(&all, &score, &range)?;
         self.staged(|doc| {
             let mut changed = false;
             for (track, new) in rows {
-                let copy = new.beside_audio(&score, &range, back, false)?;
+                let copy = new.beside_audio(&score, &range, back)?;
                 changed |= doc.put(*track, gone, new, &[copy])?;
             }
             Ok(changed)
@@ -879,7 +862,7 @@ impl Session {
             for (i, new) in &copies {
                 let beside = places
                     .iter()
-                    .map(|(back, own)| new.beside_audio(&score, own, *back, true));
+                    .map(|(back, own)| new.beside_audio(&score, own, *back));
                 let whole = (0..times).filter(|_| !audio);
                 let whole = whole.map(|n| Ok(new.whole(own.end + n * new.ticks)));
                 let all = beside.chain(whole).collect::<Result<Vec<_>>>()?;
