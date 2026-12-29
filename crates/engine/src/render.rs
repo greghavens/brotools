@@ -859,6 +859,7 @@ mod tests {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
         };
         // One by itself, the other through its folder.
         doc.set_active(&BTreeSet::from([1]), false)?;
