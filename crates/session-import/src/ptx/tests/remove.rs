@@ -297,6 +297,59 @@ fn a_folder_goes_beside_a_track_that_stays() {
     assert_eq!(gone, ["Hall", "Mono", "Wide"]);
 }
 #[test]
+fn a_folder_goes_between_tracks_that_stay() {
+    // Hall and Room are all of a group each, and Mono holds Wide.
+    let groups = [group("One", &[0]), group("Two", &[3])];
+    let raw = with_groups(&[folder(2, &[3])], &groups);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Hall", "Mono", "Wide", "Room"]);
+    let out = original.rewrite(&now).unwrap();
+    let named = ["Hall: removed track", "Room: removed track"];
+    assert_eq!(out.missing, named);
+    let gone = check::order::shortened(&raw, &out.bytes);
+    assert_eq!(gone, ["Mono", "Wide"]);
+}
+#[test]
+fn folders_in_folders_go_as_far_as_they_can() {
+    // Hall holds Mono and Room, Room holds Keys, and Mono or Keys has to stay.
+    let nested = [folder(1, &[2, 4]), folder(4, &[5])];
+    let bass = |own: &[u16]| [group("One", own), group("All", &[0, 1, 2, 3, 4, 5])];
+    let raw = with_groups(&nested, &bass(&[1]));
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Hall", "Mono", "Room"]);
+    let out = original.rewrite(&now).unwrap();
+    // Keys is still in Room, so Room and Hall stay for it, and Mono for its group.
+    let named = ["Hall", "Mono", "Room"].map(|n| format!("{n}: removed track"));
+    assert_eq!(out.missing, named);
+    assert!(out.bytes == raw);
+}
+#[test]
+fn a_folder_that_stays_keeps_one_track() {
+    let groups = [group("One", &[0]), group("All", &[0, 1, 2, 3, 4, 5])];
+    let raw = with_groups(&[folder(1, &[2, 3])], &groups);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Hall", "Mono", "Wide"]);
+    let out = original.rewrite(&now).unwrap();
+    // A stereo track that stays is named with its sides.
+    let named = ["Hall", "Wide", "Wide · L", "Wide · R"].map(|n| format!("{n}: removed track"));
+    assert_eq!(out.missing, named);
+    assert_eq!(check::order::shortened(&raw, &out.bytes), ["Mono"]);
+}
+#[test]
+fn unclear_inputs_hold_only_instruments_back() {
+    // One row of inputs is one too many.
+    let raw = document(&instruments(3), 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    delete(&mut now, &["Bass", "Mono"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Bass: removed track"]);
+    assert_eq!(check::order::shortened(&raw, &out.bytes), ["Mono"]);
+}
+#[test]
 fn many_tracks_go_beside_one_that_stays() {
     let buses = (0..100).map(|n| format!("Bus {n:02}")).collect::<Vec<_>>();
     let all = ["Mono", "Wide", "Keys"].into_iter();
