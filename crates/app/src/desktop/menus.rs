@@ -124,7 +124,7 @@ impl Studio {
                 });
                 ui.menu_button("Clip", |ui| self.clip_shows(ui));
                 ui.menu_button("Waveforms", |ui| self.waves_menu(ui));
-                later(ui, &["Transport"]);
+                ui.menu_button("Transport", |ui| self.floats.parts.choices(ui));
             });
             ui.menu_button("Track", |ui| self.track_menu(ui));
             ui.menu_button("Clip", |ui| self.clip_menu(ui));
