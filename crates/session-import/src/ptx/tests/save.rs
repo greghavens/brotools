@@ -573,6 +573,24 @@ fn colors_are_reported_and_hold_nothing_else_back() {
     assert_eq!(desk.save(), (colored, vec![]));
 }
 
+#[test]
+fn what_restore_performance_needs_is_reported_and_holds_nothing_back() {
+    let mut desk = Desk::new(&sample());
+    let plain = desk.now.clone();
+    let shift = |track: &mut Track| track.clips.iter_mut().for_each(|c| c.start += 10);
+    shift(desk.track("Mono"));
+    let moved = desk.save();
+    assert_eq!(moved.1, Vec::<String>::new());
+    for clip in &mut desk.track("Mono").clips {
+        clip.props.moved = 10;
+    }
+    let lost = vec!["Mono: performance to restore".to_string()];
+    assert_eq!(desk.save(), (moved.0, lost.clone()));
+    desk.now = plain;
+    desk.track("Mono").clips[0].props.moved = 10;
+    assert_eq!(desk.save(), (desk.raw.clone(), lost));
+}
+
 /// A marker with all that real sessions have ahead of the unknown part.
 fn full_marker(number: u16, name: &str, position: u64, last: &[u8]) -> Vec<u8> {
     let mut body = number.to_le_bytes().to_vec();
