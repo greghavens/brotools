@@ -36,6 +36,7 @@ mod scrolling;
 mod skin;
 mod solo;
 mod sounds;
+mod special;
 mod strip;
 mod surfaces;
 mod templates;
@@ -1141,6 +1142,7 @@ impl Studio {
                     self.paste_target = upper;
                 }
                 self.clipboard = Some(audio);
+                self.editing.label = true;
                 self.status = if cut { "Cut range" } else { "Copied range" }.into();
             }
             Action::Copy(cut) => {
@@ -1164,11 +1166,17 @@ impl Studio {
                     self.paste_target = Some(i);
                 }
                 self.clipboard = Some(audio);
+                self.editing.label = true;
                 self.status = if cut { "Cut clip" } else { "Copied clip" }.into();
             }
             Action::Duplicate if self.repeats() => {
                 self.command(edits::Command::Repeat(1))?;
                 self.cursor = self.area()?.range.start.min(self.end);
+            }
+            Action::Paste if self.holds_curves() => {
+                self.command(edits::Command::Special(special::Special::Paste {
+                    fill: false,
+                }))?;
             }
             Action::Paste | Action::Duplicate => {
                 let before = self.doc.clone().ok_or("open a project")?;
@@ -1393,7 +1401,14 @@ impl Studio {
     fn ranged(&self) -> bool {
         self.span.as_ref().is_some_and(|s| !s.range().is_empty())
     }
+    /// Let the system know that there is something to paste.
+    fn show_copied(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.editing.label) {
+            ctx.copy_text("Bro Tools timeline clip".to_owned());
+        }
+    }
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.show_copied(ctx);
         if !ctx.wants_keyboard_input() {
             if self.render_keys(ctx)
                 || self.group_keys(ctx)
@@ -1504,12 +1519,10 @@ impl Studio {
                 })
             });
             if let Some(cmd) = transfer {
-                let copies = matches!(cmd, Action::Copy(_));
-                match self.run(cmd.clone()) {
-                    Ok(()) if copies => ctx.copy_text("Bro Tools timeline clip".to_owned()),
-                    Ok(()) => {}
-                    Err(e) => self.refused(cmd, e),
+                if let Err(e) = self.run(cmd.clone()) {
+                    self.refused(cmd, e);
                 }
+                self.show_copied(ctx);
                 return;
             }
             let action = ctx.input(|i| {
