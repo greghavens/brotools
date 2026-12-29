@@ -44,6 +44,7 @@ mod strip;
 mod surfaces;
 mod templates;
 mod tempo;
+mod times;
 mod toolbar;
 mod tools;
 mod tracks;
@@ -2960,6 +2961,7 @@ impl eframe::App for Studio {
                 self.action(Action::Import(files, false));
             }
             free = true;
+            self.times_window(ctx);
             if !self.strip_window(ctx) {
                 self.shortcuts(ctx);
             }
