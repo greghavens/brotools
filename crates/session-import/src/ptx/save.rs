@@ -254,13 +254,14 @@ pub(super) fn rewrite(
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
     let mut new = clips::unknown(lanes, before, &tracks);
-    let mut first = true;
+    let mut files;
     loop {
         let mut trial = tree.clone();
-        let (added, not) = recordings::add(&mut trial, doc, &new, shelf);
-        if std::mem::take(&mut first) {
-            refused.extend(not.into_iter().map(|(name, what)| Lost::file(name, what)));
-        }
+        let added;
+        let room = trial.room().unwrap_or(0);
+        // Only the last round counts. One that had to go can make room for
+        // another of the same name.
+        (added, files) = recordings::add(&mut trial, doc, &new, shelf, room);
         // The new rows count like those that were there.
         let longer = match added.is_empty() {
             true => None,
@@ -275,6 +276,7 @@ pub(super) fn rewrite(
         // Their track could not be written, so they have no place in the list.
         new.retain(|media, _| !unused.contains(media));
     }
+    refused.extend(files.into_iter().map(|(name, what)| Lost::file(name, what)));
     markers::write(&mut tree, clock, before, now);
     Ok((tree.write()?, refused))
 }
@@ -386,6 +388,10 @@ impl Lost {
             track: Some((None, name)),
             what,
         }
+    }
+    /// Whether this is about a recording rather than a track.
+    pub fn is_file(&self) -> bool {
+        matches!(self.track, Some((None, _))) && self.what.starts_with("new recording")
     }
     /// The same thing on the same track, whatever that is called by now.
     fn meets(&self, other: &Self) -> bool {
