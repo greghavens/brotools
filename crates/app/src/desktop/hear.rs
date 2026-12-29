@@ -296,6 +296,8 @@ impl Studio {
         };
         let routes = list.iter().filter(there).map(route).collect::<Vec<_>>();
         let request = (ear.way, ready, routes);
+        // Once anything else was asked for, this is worth another try.
+        self.ears.unmade.take_if(|u| u.request != request);
         if let Some(unmade) = &self.ears.unmade
             && unmade.request == request
             && !(unmade.changed && unmade.when.elapsed() > AGAIN)
