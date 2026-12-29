@@ -1000,11 +1000,11 @@ pub(super) fn save(
         let (bytes, refused) = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
         let mut reopened = read(&bytes)?.1.session;
         recognize(&mut reopened, &before.session, project)?;
-        save::settle(&mut reopened, now, &refused);
+        save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused))
     };
     let (mut bytes, mut parted, refused) = write(now)?;
-    let mut lost = save::with_refused(save::unwritten(now, &parted), &refused);
+    let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
     let last = match last {
@@ -1021,8 +1021,8 @@ pub(super) fn save(
     if let Some(last) = last {
         let again;
         (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
-        lost = save::with_refused(save::unwritten(now, &parted), &refused);
-        undone = save::with_refused(save::unwritten(last, &parted), &again);
+        lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+        undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
     }
     let mut reopened = parted.clone();
     reopened.join_sides();
