@@ -902,7 +902,9 @@ fn a_chosen_impulse_file_is_checked() -> Result<()> {
 #[test]
 fn nothing_starts_after_an_early_end_and_held_notes_are_let_go() -> Result<()> {
     // One note ends in time, one goes on past the end, one starts just behind.
-    let all = [(0, 100, 60, 100), (300, 2000, 64, 100), (481, 900, 72, 127)];
+    let all = [(0, 100, 60, 100), (300, 2000, 64, 100), (482, 900, 72, 127)];
+    // No multiple of the frames between two looks at the controls.
+    const END: usize = 24_050;
     for wait in [false, true] {
         let mut chain = vec![Insert::new("layers")];
         if wait {
@@ -919,13 +921,13 @@ fn nothing_starts_after_an_early_end_and_held_notes_are_let_go() -> Result<()> {
             Ok((out, p.finished()))
         };
         // The same as if the second note had ended there, and no third come.
-        let (cut, finished) = play(&all, Some(24_000))?;
+        let (cut, finished) = play(&all, Some(END as u64))?;
         let mut short = all[..2].to_vec();
-        short[1].1 = 480;
+        short[1].1 = 481;
         let (wanted, _) = play(&short, None)?;
-        assert!(finished && wanted[24_000..30_000].iter().any(|f| f[0] != 0.));
+        assert!(finished && wanted[END..30_000].iter().any(|f| f[0] != 0.));
         let same = |(a, b): (&Frame, &Frame)| (a[0] - b[0]).abs() < 1e-6;
-        let until = 24_000 + 24_000;
+        let until = END + 24_000;
         assert!(std::iter::zip(&cut[..until], &wanted).all(same), "{wait}");
         assert!(cut[400_000..].iter().all(|f| *f == [0.; 2]));
     }
