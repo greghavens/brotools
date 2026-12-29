@@ -67,20 +67,52 @@ fn name(path: &Path) -> String {
         .into()
 }
 /// Tells the tracks of a session that was read again which ones they are. Their
-/// place in the file says so, and the name of a track that was made up when the
-/// file was opened. What several tracks share says nothing.
+/// place in the file says so. A track that was made up when the file was opened
+/// has none, and there its role and the track it plays into have to agree. What
+/// several tracks share says nothing.
 fn keep_marks(read: &mut Session, known: &Session) {
-    type Key<'a> = (Option<u64>, Option<&'a str>);
-    fn key(t: &brotools_engine::Track) -> Key<'_> {
-        (t.origin, t.origin.is_none().then_some(&*t.name))
+    fn only<T>(mut all: impl Iterator<Item = T>) -> Option<T> {
+        all.next().filter(|_| all.next().is_none())
     }
-    let find = |k: Key| {
-        let mut same = known.tracks.iter().filter(|t| key(t) == k);
-        same.next().filter(|_| same.next().is_none())
-    };
-    for track in &mut read.tracks {
-        if let Some(same) = find(key(track)) {
+    /// Buses are named after the track they play into, and that name can go to
+    /// another track. None while nobody knows which track that is.
+    fn role(doc: &Session, i: usize) -> Option<(&str, Option<u64>)> {
+        let track = doc.tracks.get(i).filter(|t| t.origin.is_none())?;
+        let output = track.routing.output.as_ref();
+        let Some(to) = output.and_then(|o| doc.tracks.iter().find(|t| t.name == *o)) else {
+            return Some((&track.name, None));
+        };
+        let own = track.name.strip_prefix(&to.name).unwrap_or(&track.name);
+        Some((own, Some(to.props.mark.id()?)))
+    }
+    for track in read.tracks.iter_mut().filter(|t| t.origin.is_some()) {
+        let same = known.tracks.iter().filter(|t| t.origin == track.origin);
+        if let Some(same) = only(same) {
             track.props.mark = same.props.mark;
+        }
+    }
+    // Such buses can play into each other. Each round reaches one further.
+    loop {
+        let roles = |doc: &Session| {
+            (0..doc.tracks.len())
+                .map(|i| role(doc, i))
+                .collect::<Vec<_>>()
+        };
+        let (here, there) = (roles(read), roles(known));
+        let open = |i: &usize| read.tracks[*i].props.mark.id().is_none();
+        let found = (0..here.len()).filter(open).filter_map(|i| {
+            let own = here[i]?;
+            only(here.iter().filter(|r| **r == Some(own)))?;
+            let same = (0..there.len()).filter(|&n| there[n] == Some(own));
+            let mark = known.tracks[only(same)?].props.mark;
+            mark.id().map(|_| (i, mark))
+        });
+        let found = found.collect::<Vec<_>>();
+        if found.is_empty() {
+            return;
+        }
+        for (i, mark) in found {
+            read.tracks[i].props.mark = mark;
         }
     }
 }
@@ -550,6 +582,57 @@ mod tests {
         assert!(marks(&studio) == first && at(&studio) == 2000);
         assert!(studio.solo.has(0) && studio.solo.has(1));
         Ok(())
+    }
+
+    #[test]
+    fn made_up_buses_are_known_by_what_they_play_into() {
+        // The buses that opening makes for auxiliaries which take one channel.
+        let opened = |names: [&str; 2]| {
+            let mut doc = Session {
+                grouping: Default::default(),
+                version: 1,
+                locations: vec![],
+                minimum_frames: None,
+                sample_rate: 48_000,
+                tracks: vec![],
+            };
+            let mut add = |name: String, origin, to: Option<String>| {
+                let mut track = brotools_engine::Track::auxiliary(name);
+                (track.origin, track.routing.output) = (origin, to);
+                doc.tracks.push(track);
+            };
+            for (n, name) in (1..).zip(names) {
+                add(name.into(), Some(n), None);
+                let right = format!("{name} right in");
+                add(format!("{right} right only"), None, Some(right.clone()));
+                add(right, None, Some(name.into()));
+                add(format!("{name} left in"), None, Some(name.into()));
+            }
+            add("Output left only".into(), None, None);
+            doc
+        };
+        let marks = |d: &Session| {
+            let all = d.tracks.iter().map(|t| t.props.mark.id());
+            all.collect::<Vec<_>>()
+        };
+        let mut known = opened(["A", "B"]);
+        known.mark_tracks();
+        for names in [["A", "B"], ["B", "A"], ["C", "A"]] {
+            let mut read = opened(names);
+            keep_marks(&mut read, &known);
+            assert_eq!(marks(&read), marks(&known), "{names:?}");
+        }
+        // Whatever plays into another track is another bus.
+        let mut read = opened(["A", "B"]);
+        read.tracks[0].origin = Some(9);
+        keep_marks(&mut read, &known);
+        assert_eq!(marks(&read)[..4], [None; 4]);
+        assert_eq!(marks(&read)[4..], marks(&known)[4..]);
+        // Two that look the same are not told apart.
+        let mut read = opened(["A", "B"]);
+        read.tracks.push(read.tracks[8].clone());
+        keep_marks(&mut read, &known);
+        assert_eq!(marks(&read)[8..], [None; 2]);
     }
 
     #[test]
