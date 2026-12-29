@@ -340,7 +340,8 @@ impl Studio {
         }
         if let Some((_, count)) = self.playback.as_ref().and_then(|p| p.count.as_ref()) {
             for (track, live) in doc.tracks.iter().zip(count.iter()) {
-                for (insert, live) in track.inserts.iter().zip(live) {
+                let inserts = track.inserts.iter().skip(click::held(track));
+                for (insert, live) in inserts.zip(live) {
                     if let Some(live) = live {
                         live.update(&self.click.counted(insert));
                     }
