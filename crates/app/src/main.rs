@@ -346,6 +346,8 @@ struct Renderer {
     fed: bool,
     /// How much of them its output holds, now and when it last changed over.
     share: [f32; 2],
+    /// When its take lets the inputs in, if not all the time.
+    cue: Option<stage::Cue>,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
@@ -364,6 +366,7 @@ impl Renderer {
             carries: false,
             fed: false,
             share: [0.; 2],
+            cue: None,
         }
     }
     /// Asked to end, and silent by now.
@@ -426,9 +429,14 @@ impl Renderer {
         self.transition.restart(self.player.sample_rate());
         self.share[1] = self.share[0];
     }
-    /// What the next `count` frames hold for the key inputs of live strips.
-    fn keys(&mut self, count: usize) -> Option<&brotools_engine::Feed> {
-        self.carries.then(|| self.player.render_keys(count))?
+    /// What the next `count` frames hold for the key inputs of live strips, and
+    /// when those strips hear their inputs.
+    fn beside(&mut self, count: usize) -> (Option<&brotools_engine::Feed>, Option<&stage::Cue>) {
+        let keys = match self.carries {
+            true => self.player.render_keys(count),
+            false => None,
+        };
+        (keys, self.cue.as_ref())
     }
     /// Notes in `taken` how much of the live inputs each frame holds, so that
     /// their own buses can make up for the rest.
@@ -443,6 +451,9 @@ impl Renderer {
         // Plug-ins may hold them back for a while after a seek.
         let level = self.player.live_level();
         self.player.render_with(frames, live);
+        if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
+            cue.gone += frames.len() as u64;
+        }
         for (n, taken) in taken.iter_mut().enumerate() {
             let level = if self.carries { level(n) } else { 0. };
             let old = self.transition.left(n);

@@ -143,6 +143,12 @@ impl Keys {
         self.player.seek(frame);
         self.pads.iter_mut().for_each(|p| p.1.reset());
     }
+    pub fn approach(&mut self, frame: u64) {
+        self.player.approach(frame);
+    }
+    pub fn end_at(&mut self, frame: u64) {
+        self.player.end_at(frame);
+    }
     pub fn turn(&mut self, playing: bool) {
         self.player.playing = playing;
     }

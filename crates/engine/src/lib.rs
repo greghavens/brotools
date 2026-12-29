@@ -522,6 +522,8 @@ impl Session {
             rest: 0,
             fresh: false,
             seen: None,
+            ahead: false,
+            until: None,
         })
     }
 
@@ -749,6 +751,10 @@ pub struct Player {
     fresh: bool,
     /// The faders, if its owner tells when to read them.
     seen: Option<Box<Seen>>,
+    /// It runs into the loop from before it.
+    ahead: bool,
+    /// The end was moved here, away from that of the session.
+    until: Option<u64>,
 }
 /// All faders as they were at one moment, and as they are being read.
 struct Seen {
@@ -861,6 +867,7 @@ impl Player {
     }
     fn locate(&self, frame: u64) -> u64 {
         match &self.repeat {
+            Some(range) if self.ahead && frame < range.start => frame,
             Some(range) if !range.contains(&frame) => range.start,
             _ => frame.min(self.end),
         }
@@ -931,8 +938,32 @@ impl Player {
         self.silence();
     }
     pub fn seek(&mut self, frame: u64) {
+        self.ahead = false;
         self.pos = self.locate(frame);
         self.silence();
+    }
+    /// The same, but a loop only begins once it is reached.
+    pub fn approach(&mut self, frame: u64) {
+        self.seek(frame);
+        self.ahead = true;
+        self.pos = self.locate(frame);
+        if let Some(keys) = &mut self.keys {
+            keys.approach(frame);
+        }
+    }
+    /// Ends here instead of at the end of the session. What sounds then fades
+    /// quickly, and only plug-ins ring on. Call before it plays.
+    pub fn end_at(&mut self, frame: u64) {
+        if frame < self.end {
+            (self.end, self.until) = (frame, Some(frame));
+            self.pos = self.pos.min(frame);
+            if let Some(graph) = &mut self.graph {
+                graph.end_at(frame);
+            }
+            if let Some(keys) = &mut self.keys {
+                keys.end_at(frame);
+            }
+        }
     }
     /// Render into caller storage. Trailing frames and paused blocks are silent.
     pub fn render(&mut self, out: &mut [Frame]) {
@@ -1164,6 +1195,25 @@ impl Player {
                 let gains = trim.at(index + 1);
                 o[0] += left[from_left] * (r.gain * gains[0]) * level;
                 o[1] += right[from_right] * (r.gain * gains[1]) * level;
+            }
+        }
+        let fade = u64::from(self.rate / 200).max(1);
+        if let Some(until) = self.until
+            && next + fade > until
+        {
+            let first = self.pos;
+            let level = |n: usize| until.saturating_sub(first + n as u64).min(fade) as f32;
+            let close = |all: &mut [Frame]| {
+                for (n, x) in all.iter_mut().enumerate() {
+                    *x = x.map(|x| x * (level(n) / fade as f32));
+                }
+            };
+            match &mut self.graph {
+                Some(graph) => {
+                    let all = graph.buffers.iter_mut();
+                    all.for_each(|b| close(&mut b[..master.len()]));
+                }
+                None => close(master),
             }
         }
         let entry = self.entry();

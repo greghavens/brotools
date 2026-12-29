@@ -33,6 +33,7 @@ mod preflight;
 mod presets;
 mod protools;
 mod recovery;
+mod rolls;
 mod routes;
 mod rulers;
 mod scrolling;
@@ -227,6 +228,9 @@ struct Studio {
     playback: Option<Playback>,
     /// The open stream waits with its echoes intact.
     paused: bool,
+    rolls: rolls::Rolls,
+    /// Where the selection starts that plays by itself.
+    part: Option<u64>,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
@@ -1044,6 +1048,10 @@ impl Studio {
             Action::Play => {
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
+                    if self.part.is_some() {
+                        self.end_playback("Stopped");
+                        return Ok(());
+                    }
                     if !self.paused {
                         play.ctrl.command.store(PAUSE, SeqCst);
                         self.paused = true;
@@ -1068,9 +1076,24 @@ impl Studio {
                     self.cursor = 0;
                 }
                 let mut p = self.player(&doc.clone())?;
-                p.set_loop(self.cycle.active())?;
-                p.seek(self.cursor);
+                let looped = self.cycle.active();
+                p.set_loop(looped.clone())?;
+                let [before, after] = self.rolls.active();
+                // A selection plays alone, unless the cursor was moved away.
+                let part = self.loopable().filter(|_| looped.is_none());
+                let part = part.filter(|r| r.start == self.cursor);
+                if let Some(part) = &part {
+                    p.end_at(part.end.saturating_add(after));
+                }
+                match looped {
+                    Some(range) if range.start < self.cursor && self.cursor < range.end => {
+                        p.seek(self.cursor);
+                    }
+                    Some(range) => p.approach(range.start.saturating_sub(before)),
+                    None => p.seek(self.cursor.saturating_sub(before)),
+                }
                 self.playback = Some(self.start(p)?);
+                self.part = part.map(|r| r.start);
                 self.paused = false;
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
@@ -1086,6 +1109,13 @@ impl Studio {
             }
             Action::Seek(frame) => {
                 self.cursor = frame.min(self.end);
+                if self.part.is_some() {
+                    // Its playback ends with the selection, but this goes on.
+                    let to = self.cursor;
+                    self.end_playback("Stopped");
+                    self.cursor = to;
+                    return self.play_on();
+                }
                 if self.paused && self.prepared != self.setup() {
                     // This stream still folds positions into its old loop.
                     self.end_playback("Paused");
@@ -1390,12 +1420,29 @@ impl Studio {
         }
         Ok(player)
     }
+    /// Play from the cursor to the end of the session, whatever else the Play
+    /// button would do now.
+    fn play_on(&mut self) -> Result<()> {
+        let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
+            return Ok(());
+        };
+        let mut player = self.player(&doc)?;
+        player.seek(self.cursor);
+        self.playback = Some(self.start(player)?);
+        self.scrolling.watch(true);
+        self.transport_status = "Playing".into();
+        self.playback_warning.clear();
+        Ok(())
+    }
     fn end_playback(&mut self, reason: &str) {
         if let Some(live) = &mut self.tape.live {
             // The stream has to stay until the take is finished.
             return live.stop();
         }
         self.paused = false;
+        if let Some(start) = self.part.take() {
+            self.cursor = start;
+        }
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
             if !p.failed() && !p.ctrl.done.load(Relaxed) {
@@ -1420,6 +1467,8 @@ impl Studio {
             } else if p.ctrl.done.load(Relaxed) {
                 let reason = if p.ctrl.requested_seek().is_some() {
                     "Stopped at seek target"
+                } else if self.part.is_some() {
+                    "End of selection"
                 } else {
                     "End of session"
                 };
