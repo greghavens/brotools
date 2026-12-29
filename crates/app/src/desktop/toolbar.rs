@@ -7,7 +7,7 @@ use skin::*;
 
 pub(super) const HIGH: f32 = 84.;
 const SOLOS: &str = "Clear Solos";
-const BLUE: C = C::from_rgb(47, 121, 163);
+pub(super) const BLUE: C = C::from_rgb(47, 121, 163);
 const GREEN: C = C::from_rgb(63, 150, 82);
 const AMBER: C = C::from_rgb(196, 128, 40);
 
@@ -31,15 +31,24 @@ enum Part {
 }
 const PARTS: [(Part, f32); 6] = [
     (Part::Modes, 130.),
-    (Part::Zoom, 60.),
+    (Part::Zoom, 108.),
     (Part::Tools, 245.),
     (Part::Counters, 334.),
     (Part::Grid, 166.),
     (Part::Transport, 326.),
 ];
 
+/// How the transport is laid out: in the toolbar, or in its own window with or
+/// without the readouts.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Form {
+    Bar,
+    Full,
+    Short,
+}
+
 /// A place inside a group: top, left, height, width.
-fn at(o: egui::Pos2, top: f32, left: f32, high: f32, wide: f32) -> Rect {
+pub(super) fn at(o: egui::Pos2, top: f32, left: f32, high: f32, wide: f32) -> Rect {
     Rect::from_min_size(o + vec2(left, top), vec2(wide, high))
 }
 
@@ -65,7 +74,7 @@ impl Studio {
                 Part::Tools => self.tools(ui, o),
                 Part::Counters => self.counters(ui, o),
                 Part::Grid => self.grids(ui, o),
-                Part::Transport => self.transport(ui, o),
+                Part::Transport => self.transport(ui, o, Form::Bar),
             }
             divider(ui, o.x + w - 2., o.y + 4.0..=o.y + HIGH - 4.);
         }
@@ -89,36 +98,6 @@ impl Studio {
                 self.mode = mode;
             }
         }
-    }
-    fn zooms(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
-        for (left, name, help, factor) in [
-            (6., "zoom-out-h", "Zoom out", 0.5),
-            (30., "zoom-in-h", "Zoom in", 2.),
-        ] {
-            let place = at(o, 13., left, 33., 22.);
-            let press = key(ui, place, Key::new(help, help));
-            icons::mark(ui, place, name, LABEL);
-            if press.clicked() {
-                self.magnify(self.cursor, factor);
-            }
-        }
-        let place = at(o, 50., 6., 20., 46.);
-        let press = key(ui, place, Key::new("Fit", "Show the whole session · Alt+A"));
-        text(ui, place.center(), Align2::CENTER_CENTER, 10., LABEL, "all");
-        if press.clicked() {
-            (self.zoom, self.scroll) = (1., 0.);
-        }
-    }
-    /// Zooms and keeps this moment in the middle of the window.
-    pub(super) fn magnify(&mut self, center: u64, factor: f32) {
-        self.zoom = (self.zoom * factor).clamp(1., 65_536.);
-        let visible = self.end.max(1) as f64 / f64::from(self.zoom);
-        let hidden = self.end as f64 - visible;
-        let first = center as f64 - visible / 2.;
-        self.scroll = match hidden > 0. {
-            true => (first / hidden).clamp(0., 1.) as f32,
-            false => 0.,
-        };
     }
     fn tools(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         use tools::Tool;
@@ -144,6 +123,9 @@ impl Studio {
             let on = self.tool == tool || smart && tool != Tool::Zoom;
             let press = key(ui, place, Key::new(name, help(tool)).lit(on, BLUE));
             icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+            if tool == Tool::Zoom {
+                self.zoomer_pressed(&press);
+            }
             if press.clicked() {
                 self.tool = tool;
             }
@@ -156,7 +138,8 @@ impl Studio {
             key(ui, place, Key::new(name, name).enabled(false));
             icons::mark(ui, place, art, LABEL.gamma_multiply(0.4));
         }
-        let place = at(o, 55., 6., 20., 31.);
+        self.toggle_button(ui, at(o, 55., 6., 20., 31.));
+        let place = at(o, 55., 114., 20., 31.);
         let on = self.view == mix::View::Mix;
         let press = key(
             ui,
@@ -182,14 +165,22 @@ impl Studio {
         if press.clicked() {
             self.cycle.recall(range.filter(|_| !on));
         }
+        // Lit in either state, in a color of its own.
+        let place = at(o, 55., 78., 20., 31.);
+        let on = !self.editing.apart;
+        let color = if on { BLUE } else { AMBER };
+        let help = "Edits of clips and notes take automation along";
+        let press = key(ui, place, Key::new(follow::NAME, help).lit(true, color));
+        icons::mark(ui, place, "automation-follows-edit", C::WHITE);
+        if press.clicked() {
+            self.editing.apart = on;
+        }
     }
-    pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, units: &mut Units) {
-        let press = ui.interact(place, ui.id().with("counter units"), egui::Sense::click());
-        press.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Counter units")
-        });
+    pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, name: &str, units: &mut Units) {
+        let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
+        press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
         icons::mark(ui, place, "dropdown", LABEL);
-        egui::Popup::menu(&press).show(|ui| {
+        window::choices(&press, |ui| {
             for (value, name) in Units::ALL {
                 if ui.selectable_label(*units == value, name).clicked() {
                     *units = value;
@@ -199,7 +190,12 @@ impl Studio {
     }
     fn counters(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         well(ui, at(o, 7., 8., 72., 316.));
-        Self::unit_menu(ui, at(o, 13., 166., 24., 13.), &mut self.units);
+        Self::unit_menu(
+            ui,
+            at(o, 13., 166., 24., 13.),
+            "Counter units",
+            &mut self.units,
+        );
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let bars = Bars::new(doc, &self.score);
@@ -277,6 +273,7 @@ impl Studio {
             let ink = if on { color } else { C::from_gray(60) };
             icons::mark(ui, at(o, 60., left, 12., 12.), art, ink);
         }
+        self.global_freeze(ui, at(o, 60., 264., 12., 12.));
         let place = at(o, 60., 282., 12., 12.);
         let press = ui.interact(place, ui.id().with(SOLOS), egui::Sense::click());
         press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, SOLOS));
@@ -304,6 +301,8 @@ impl Studio {
         let (name, art) = match (known, self.grid) {
             (Some(g), _) => (g.1.to_owned(), g.2),
             (None, Grid::Samples(n)) => (format!("{n} samples"), "timebase-samples"),
+            (None, Grid::Frame(_)) => ("1 frame".into(), "timebase-samples"),
+            (None, Grid::Second(_)) => ("1 second".into(), "timebase-samples"),
             _ => (GRIDS[0].1.to_owned(), GRIDS[0].2),
         };
         let place = at(o, 26., 54., 14., 98.);
@@ -331,6 +330,17 @@ impl Studio {
                         ui.close();
                     }
                 }
+                let code = self.doc.as_ref().map(|d| d.timecode);
+                let code = code.unwrap_or_default();
+                for (value, name) in [
+                    (Grid::Frame(code), "1 frame"),
+                    (Grid::Second(code), "1 second of timecode"),
+                ] {
+                    if ui.selectable_label(self.grid == value, name).clicked() {
+                        self.grid = value;
+                        ui.close();
+                    }
+                }
                 let mut step = match self.grid {
                     Grid::Samples(n) => n,
                     _ => 100,
@@ -344,120 +354,187 @@ impl Studio {
                     }
                 });
             });
+        // The Nudge value below it.
+        let row = 45.;
+        let left = at(o, row, 14., 14., 36.);
+        text(
+            ui,
+            left.center(),
+            Align2::CENTER_CENTER,
+            9.,
+            C::WHITE,
+            "Nudge",
+        );
+        let value = self.nudge_value();
+        let art = match value {
+            nudge::Value::Note(4, nudge::Feel::Straight) => Some("note-quarter"),
+            nudge::Value::Note(8, nudge::Feel::Straight) => Some("note-eighth"),
+            nudge::Value::Note(8, nudge::Feel::Triplet) => Some("note-eighth-triplet"),
+            nudge::Value::Note(16, nudge::Feel::Straight) => Some("note-sixteenth"),
+            nudge::Value::Note(32, nudge::Feel::Straight) => Some("note-thirtysecond"),
+            _ => None,
+        };
+        let place = at(o, row, 54., 14., 98.);
+        let press = ui.interact(place, ui.id().with("nudge value"), egui::Sense::click());
+        press.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Nudge value")
+        });
+        if let Some(art) = art {
+            icons::mark(ui, at(o, row, 54., 14., 14.), art, NUMBER);
+        }
+        text(
+            ui,
+            pos2(place.right() - 13., place.center().y),
+            Align2::RIGHT_CENTER,
+            11.,
+            NUMBER,
+            &value.name(),
+        );
+        icons::mark(ui, at(o, row, 142., 14., 9.), "dropdown", LABEL);
+        let press = press.on_hover_text("Nudge value · Ctrl+Alt with Plus or Minus changes it");
+        egui::Popup::menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.nudge_menu(ui));
     }
-    pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
-        well(ui, at(o, 7., 10., 45., 300.));
+    /// Pre-roll, the timeline selection and their lengths.
+    fn readouts(&self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
+        let (area, first, step, columns) = match form {
+            Form::Bar => (at(o, 7., 10., 45., 300.), 16., 13., [80., 152., 204., 302.]),
+            Form::Full => (
+                at(o, 48., 10., 48., 290.),
+                59.,
+                12.,
+                [81., 152., 199., 290.],
+            ),
+            Form::Short => return,
+        };
+        well(ui, area);
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let bars = Bars::new(doc, &self.score);
         let read = |frame| rulers::show(self.units, frame, &bars);
-        for (n, name) in ["Pre-roll", "Post-roll", "Fade-in"].into_iter().enumerate() {
-            let y = 16. + 13. * n as f32;
-            text(
-                ui,
-                o + vec2(80., y),
-                Align2::RIGHT_CENTER,
-                9.,
-                NUMBER_DIM,
-                name,
-            );
-            text(
-                ui,
-                o + vec2(152., y),
-                Align2::RIGHT_CENTER,
-                11.,
-                NUMBER_DIM,
-                &read(0),
-            );
-        }
-        let range = self.cycle.active().unwrap_or(self.cursor..self.cursor);
+        let range = self
+            .span
+            .as_ref()
+            .map_or(self.cursor..self.cursor, tools::Span::range);
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
-        for (n, (name, value)) in [
+        let none = rulers::show_length(self.units, 0, 0, &bars);
+        let rolls = ["Pre-roll", "Post-roll", "Fade-in"];
+        let selection = [
             ("Start", read(range.start)),
             ("End", read(range.end)),
             ("Length", length),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 16. + 13. * n as f32;
-            text(
-                ui,
-                o + vec2(204., y),
-                Align2::RIGHT_CENTER,
-                9.,
-                C::WHITE,
-                name,
-            );
-            text(
-                ui,
-                o + vec2(302., y),
-                Align2::RIGHT_CENTER,
-                11.,
-                NUMBER,
-                &value,
-            );
+        ];
+        for (n, (roll, (name, value))) in rolls.into_iter().zip(selection).enumerate() {
+            let y = first + step * n as f32;
+            for (x, size, ink, words) in [
+                (columns[0], 9., NUMBER_DIM, roll),
+                (columns[1], 11., NUMBER_DIM, &*none),
+                (columns[2], 9., C::WHITE, name),
+                (columns[3], 11., NUMBER, &*value),
+            ] {
+                text(ui, o + vec2(x, y), Align2::RIGHT_CENTER, size, ink, words);
+            }
         }
+    }
+    pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
+        self.readouts(ui, o, form);
+        let (top, start, high, wide) = match form {
+            Form::Bar => (58., 10., 20., 31.),
+            Form::Full => (10., 9., 33., 33.),
+            Form::Short => (8., 9., 33., 33.),
+        };
+        let spot = |left: f32| at(o, top, start + left, high, wide);
         let open = self.doc.is_some();
-        let playing = self.playback.is_some() && !self.paused;
-        let second = u64::from(doc.sample_rate.max(1));
+        let rolling = self.tape.live.is_some();
+        let playing = rolling || (self.playback.is_some() && !self.paused);
+        let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
         let mut act = None;
         for (left, name, art, help, action) in [
             (
-                51.,
+                41.,
                 "Return to Zero",
                 "return-to-zero",
                 "Return to zero · Enter",
                 Some(Action::Seek(0)),
             ),
-            (86., "Rewind", "rewind", "Rewind · hold to keep going", None),
+            (76., "Rewind", "rewind", "Rewind · hold to keep going", None),
             (
-                121.,
+                111.,
                 "Fast Forward",
                 "fast-forward",
                 "Fast forward · hold to keep going",
                 None,
             ),
             (
-                156.,
+                146.,
                 "Go to End",
                 "go-to-end",
                 "Go to end · Ctrl+Enter",
                 Some(Action::Seek(self.end)),
             ),
         ] {
-            let place = at(o, 58., left, 20., 31.);
+            let place = spot(left);
             let press = key(ui, place, Key::new(name, help).enabled(open));
             icons::mark(ui, place, art, LABEL);
             match action {
                 Some(action) if press.clicked() => act = Some(action),
-                None if press.is_pointer_button_down_on() => {
-                    // Ten times the normal speed for as long as it is held.
-                    let step = ui.input(|i| f64::from(i.stable_dt.min(0.1))) * 10.;
-                    let step = (step * second as f64) as u64;
-                    act = Some(Action::Seek(match name {
-                        "Rewind" => self.cursor.saturating_sub(step),
-                        _ => self.cursor + step,
-                    }));
-                    ui.ctx().request_repaint();
+                None => {
+                    let forward = name == "Fast Forward";
+                    let held = press.is_pointer_button_down_on();
+                    let clicked = press.clicked();
+                    let (presses, long, spent) = ui.input(|i| {
+                        let since = i.pointer.press_start_time().unwrap_or(i.time);
+                        let spent = f64::from(i.stable_dt.min(0.1));
+                        // Every press counts, also several within one frame.
+                        let presses = i.events.iter().filter(|e| {
+                            matches!(e, egui::Event::PointerButton {
+                                pos, button: egui::PointerButton::Primary, pressed: true, ..
+                            } if place.contains(*pos))
+                        });
+                        let presses = match (held || clicked, i.pointer.primary_released()) {
+                            (false, _) => 0,
+                            // A key pressed the button.
+                            (true, false) if !held => 1,
+                            _ => presses.count(),
+                        };
+                        (presses, held && i.time - since > 0.4, spent)
+                    });
+                    if presses > 0 {
+                        let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
+                        act = Some(Action::Seek(to));
+                    } else if long {
+                        // Ten times the normal speed for as long as it is held.
+                        let step = (spent * 10. * f64::from(rate)) as u64;
+                        act = Some(Action::Seek(match forward {
+                            true => self.cursor + step,
+                            false => self.cursor.saturating_sub(step),
+                        }));
+                    }
+                    if held {
+                        ui.ctx().request_repaint();
+                    }
                 }
-                _ => {}
+                Some(_) => {}
             }
         }
-        let place = at(o, 58., 10., 20., 31.);
+        let place = spot(0.);
         key(
             ui,
             place,
             Key::new("Online", "Follow external timecode").enabled(false),
         );
         icons::mark(ui, place, "online", LABEL.gamma_multiply(0.4));
-        let place = at(o, 58., 197., 20., 31.);
+        let place = spot(187.);
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
-        if press.clicked() && playing {
-            act = Some(Action::Play);
+        if press.clicked() {
+            self.tape.ready = false;
+            if playing {
+                act = Some(Action::Play);
+            }
         }
-        let place = at(o, 58., 232., 20., 31.);
+        let place = spot(222.);
         let art = match self.cycle.enabled {
             true => "play-loop",
             false => "play",
@@ -470,23 +547,117 @@ impl Studio {
                 .enabled(open),
         );
         icons::mark(ui, place, art, if playing { C::WHITE } else { NUMBER });
-        if press.clicked() && !playing {
+        // Play also ends a running take.
+        if press.clicked() && (!playing || self.tape.live.is_some()) {
             act = Some(Action::Play);
         }
-        let place = at(o, 58., 267., 20., 31.);
+        let place = spot(257.);
+        // Flashes until it records.
+        let live = self.tape.live.as_ref();
+        let records = live.is_some_and(live::Live::records_now);
+        let track = self.tape.mode == live::Mode::Track;
+        let waits = match (live, track) {
+            (Some(live), true) => live.button(),
+            (Some(_), false) => true,
+            _ => self.tape.ready,
+        };
+        let blue = track && !self.arm.punchable().is_empty();
+        let color = match (records, waits) {
+            (true, _) => RED,
+            (_, true) if blue => arm::flash(ui, BLUE),
+            (_, true) if track => arm::flash(ui, C::from_gray(110)),
+            (_, true) => arm::flash(ui, arm::DARK),
+            _ => BLUE,
+        };
+        let lit = records || waits || blue;
         let press = key(
             ui,
             place,
-            Key::new("Record", "Record a new take at the cursor"),
+            Key::new(
+                "Record",
+                "Record · Play then starts it · F12 or Ctrl+Space at once",
+            )
+            .lit(lit, color),
         );
-        icons::mark(ui, place, "record", RED);
+        icons::mark(ui, place, "record", if lit { C::WHITE } else { RED });
+        let letter = self.tape.mode.letter();
+        if !letter.is_empty() {
+            let spot = place.right_top() + vec2(-3., 2.);
+            let ink = if lit { C::WHITE } else { LABEL };
+            let font = FontId::proportional(8.);
+            ui.painter()
+                .text(spot, Align2::RIGHT_TOP, letter, font, ink);
+        }
+        if !rolling {
+            press.context_menu(|ui| {
+                for (mode, name) in live::Mode::ALL {
+                    if ui.radio(self.tape.mode == mode, name).clicked() {
+                        self.tape.mode = mode;
+                        ui.close();
+                    }
+                }
+            });
+        }
         if press.clicked()
-            && let Err(e) = self.begin_take(None)
+            && let Err(e) = self.press_record()
         {
             self.status = format!("Error · {e}");
         }
+        let any = self.arm.any();
+        for (n, (name, art, help, color)) in [
+            (
+                "Track Record Enabled",
+                "status-record-enabled",
+                "Lit while a track is record-enabled",
+                RED,
+            ),
+            (
+                "Input Monitor On",
+                "status-input-monitor",
+                "Lit while a track is in Input Only",
+                arm::GREEN,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let place = match form {
+                Form::Bar => at(o, 58. + 10. * n as f32, 300., 10., 14.),
+                _ => at(o, top + 3. + 15. * n as f32, 304., 14., 14.),
+            };
+            let ink = if any[n] {
+                color
+            } else {
+                LABEL.gamma_multiply(0.4)
+            };
+            icons::mark(ui, place, art, ink);
+            let touch = ui.interact(place, ui.id().with(name), egui::Sense::hover());
+            touch.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Label, true, any[n], name)
+            });
+            touch.on_hover_text(help);
+        }
         if let Some(action) = act {
             self.action(action);
+        }
+    }
+    /// One step of the main time scale away: a bar, a frame or else a second.
+    pub(super) fn nudged(&self, at: u64, forward: bool) -> u64 {
+        let empty = blank();
+        let doc = self.doc.as_ref().unwrap_or(&empty);
+        if self.units == Units::Bars {
+            return Bars::new(doc, &self.score).turned(at, forward);
+        }
+        let hz = doc.sample_rate.max(1);
+        if self.units == Units::Timecode {
+            let n = doc.timecode.at(at, hz);
+            let to = if forward { n + 1 } else { n.saturating_sub(1) };
+            return doc.timecode.spot(to, hz).unwrap_or(0);
+        }
+        let second = u64::from(hz);
+        match forward {
+            true => at + second,
+            false => at.saturating_sub(second),
         }
     }
 }

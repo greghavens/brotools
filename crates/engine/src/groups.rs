@@ -49,6 +49,8 @@ pub enum LoopTo {
     Count(u32),
     /// Frames from the start of the first pass. The last one can be cut short.
     Length(u64),
+    /// Timecode frames from there, wherever each loop starts.
+    Timecode(u64),
     /// Up to the next clip on the track or the end of the session.
     Next,
 }
@@ -641,6 +643,11 @@ impl Session {
         let total = match to {
             LoopTo::Count(n) => length.checked_mul(n.into()).ok_or(far)?,
             LoopTo::Length(frames) => frames,
+            LoopTo::Timecode(n) => {
+                let by = i64::try_from(n).map_err(|_| far)?;
+                let end = self.timecode.step(span.start, by, self.sample_rate);
+                end.ok_or(far)? - span.start
+            }
             LoopTo::Next => {
                 let tracks = members.iter().map(|c| c.0).collect::<BTreeSet<_>>();
                 let rest = tracks.iter().flat_map(|&t| {

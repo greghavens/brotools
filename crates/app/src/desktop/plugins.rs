@@ -1,18 +1,146 @@
-//! Track inserts. Knob moves reach a running player directly. Changes to the
+//! Plug-in windows. Knob moves reach a running player directly. Changes to the
 //! chain itself prepare the session again, which stops playback.
 use super::*;
-use brotools_engine::plugins::{CATALOG, Insert, MAX_INSERTS, Param, Spec, spec};
+use brotools_engine::plugins::{CATALOG, Impulse, Insert, MAX_INSERTS, Param, Spec, spec};
+use faces::{Face, TALLEST};
+use presets::{Origin, Params, Preset, Shelf};
+use skin::*;
+use window::plate;
 
+/// The strip with the track, the settings and the switches.
+const HEADER: egui::Vec2 = vec2(453., 84.);
+
+/// The open plug-in windows. One of them is the target, whose place the next
+/// plug-in takes.
 #[derive(Default)]
-pub(super) struct Rack {
+pub(super) struct Racks {
+    open: Vec<Rack>,
+    target: Option<u64>,
+    next: u64,
+    /// The pointer holds a control in one of them.
+    held: bool,
+    /// Where the next change puts things, when that is known.
+    pub plan: Option<Trail>,
+    /// The operations counted when a held control and when timed listening
+    /// in one window began. Each stays one step to undo.
+    gesture: Option<u64>,
+    audition: Option<(u64, u64)>,
+    pub shelf: Shelf,
+}
+/// Where every insert went, by its old track and place. An insert that is
+/// still the one it was, with the settings it had, keeps its file.
+pub(super) struct Trail(Vec<Option<(usize, Chain)>>);
+type Chain = Vec<Option<(usize, bool)>>;
+impl Trail {
+    pub fn new(doc: &Session) -> Self {
+        let chain =
+            |t: &brotools_engine::Track| (0..t.inserts.len()).map(|i| Some((i, true))).collect();
+        let all = doc.tracks.iter().enumerate();
+        Self(all.map(|(n, t)| Some((n, chain(t)))).collect())
+    }
+    /// Go on by one operation, which changes no more than one place of a chain.
+    pub fn step(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
+        for track in &mut self.0 {
+            let Some((at, chain)) = track else { continue };
+            let Some(to) = places.get(*at).copied().flatten() else {
+                *track = None;
+                continue;
+            };
+            let next = moved(&old.tracks[*at].inserts, &new.tracks[to].inserts);
+            for slot in chain {
+                *slot = slot.and_then(|(i, same)| {
+                    let (i, still) = next.get(i).copied().flatten()?;
+                    Some((i, same && still))
+                });
+            }
+            *at = to;
+        }
+    }
+}
+/// Whether the last operation is the one that began at this count.
+fn goes_on(began: Option<u64>, now: u64) -> bool {
+    began.is_some_and(|n| now == n + 1)
+}
+/// Where one operation took the inserts of a chain, and which are surely the
+/// same with everything they had.
+fn moved(old: &[Insert], new: &[Insert]) -> Chain {
+    let grows = new.len() > old.len();
+    let (few, many) = if grows { (old, new) } else { (new, old) };
+    if few.len() + 1 == many.len() {
+        let pairs = few.iter().zip(many);
+        let head = pairs.take_while(|(a, b)| a == b).count();
+        let pairs = few.iter().rev().zip(many.iter().rev());
+        let first = few.len() - pairs.take_while(|(a, b)| a == b).count();
+        // One of these came or went. If they are several, they are all equal.
+        if first <= head {
+            let place = |i: usize| match grows {
+                true if i < first => Some((i, true)),
+                true => Some((i + usize::from(i >= head), i >= head)),
+                false if i < first => Some((i, true)),
+                false if i > head => Some((i - 1, true)),
+                false => (i < head).then_some((i, false)),
+            };
+            return (0..old.len()).map(place).collect();
+        }
+    }
+    let mut free = vec![true; new.len()];
+    let mut map = vec![None; old.len()];
+    let rules: [&dyn Fn(usize, usize) -> bool; 3] = [
+        &|i, n| i == n && old[i] == new[n],
+        &|i, n| old[i] == new[n],
+        // Another setting, or a fresh one of the same kind.
+        &|i, n| i == n && !old[i].plugin.is_empty() && old[i].plugin == new[n].plugin,
+    ];
+    for rule in rules {
+        for (i, to) in map.iter_mut().enumerate().filter(|m| m.1.is_none()) {
+            if let Some(n) = (0..new.len()).find(|&n| free[n] && rule(i, n)) {
+                *to = Some((n, old[i] == new[n]));
+                free[n] = false;
+            }
+        }
+    }
+    map
+}
+#[derive(Clone, Default)]
+struct Rack {
+    id: u64,
     track: usize,
     slot: usize,
     /// Deepest recent gain reduction, falling back between updates.
     meter: f32,
     /// The running processor the meter belongs to.
     source: usize,
+    question: Option<Question>,
+    browser: Option<Browser>,
+    sound: sounds::Sound,
+}
+#[derive(Clone)]
+enum Question {
+    Name {
+        typed: String,
+        error: String,
+    },
+    /// The file as it was when the question came up.
+    Delete {
+        preset: Preset,
+        error: String,
+    },
+}
+/// The list of settings, for listening through them.
+#[derive(Clone)]
+struct Browser {
+    /// None shows every folder.
+    folder: Option<String>,
+    step: bool,
+    seconds: f32,
+    since: f64,
 }
 impl Rack {
+    /// What was going on here concerned another insert or other settings.
+    fn rest(&mut self) {
+        (self.question, self.browser) = (None, None);
+        self.sound = Default::default();
+    }
     fn listen(&mut self, live: Option<&brotools_engine::plugins::Live>) {
         let fresh = live.map_or(0., |l| l.take_reduction());
         let source = live.map_or(0, |l| std::ptr::from_ref(l) as usize);
@@ -24,336 +152,1270 @@ impl Rack {
             self.meter = 0.;
         }
     }
-    pub(super) fn track(&self) -> usize {
-        self.track
-    }
 }
-/// A change to the chain, as opposed to a change of one control.
-pub(super) enum Change {
-    Add(&'static str),
-    Remove(usize),
-    Swap(usize, usize),
-    Key(usize, Option<String>),
-    Structural(usize, &'static Param, f32),
-    Reset(usize),
-}
-
-impl Studio {
-    pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
-        self.rack = Some(Rack {
+impl Racks {
+    fn show(&mut self, track: usize, slot: usize) {
+        let old = self.open.iter().position(|r| Some(r.id) == self.target);
+        let id = match old {
+            Some(at) => self.open.remove(at).id,
+            None => {
+                self.next += 1;
+                self.next
+            }
+        };
+        // One window for each insert.
+        self.open.retain(|r| (r.track, r.slot) != (track, slot));
+        self.target = Some(id);
+        self.open.push(Rack {
+            id,
             track,
             slot,
             ..Rack::default()
         });
     }
-    pub(super) fn update_inserts(&self) {
-        if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
-            for (track, live) in doc.tracks.iter().zip(play.inserts.iter()) {
+    /// One more window, which is not the target.
+    pub fn beside(&mut self, track: usize, slot: usize) {
+        if !self.open.iter().any(|r| (r.track, r.slot) == (track, slot)) {
+            self.next += 1;
+            self.open.push(Rack {
+                id: self.next,
+                track,
+                slot,
+                ..Rack::default()
+            });
+        }
+    }
+    fn close(&mut self, id: u64) {
+        self.open.retain(|r| r.id != id);
+        if self.target == Some(id) {
+            self.target = None;
+        }
+    }
+    /// Another session begins.
+    pub fn clear(&mut self) {
+        self.open.clear();
+        self.target = None;
+        (self.gesture, self.audition) = (None, None);
+        self.shelf.clear();
+    }
+    /// Windows and settings follow their inserts.
+    pub fn follow(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
+        (self.gesture, self.audition) = (None, None);
+        let trail = self.plan.take().unwrap_or_else(|| {
+            let mut trail = Trail::new(old);
+            trail.step(places, old, new);
+            trail
+        });
+        self.open.retain_mut(|rack| {
+            let Some(Some((track, chain))) = trail.0.get(rack.track) else {
+                return false;
+            };
+            rack.track = *track;
+            match chain.get(rack.slot) {
+                Some(Some((slot, same))) => {
+                    rack.slot = *slot;
+                    if !same {
+                        // The list stays open and no longer goes on by itself.
+                        rack.question = None;
+                        rack.sound = Default::default();
+                        rack.browser.iter_mut().for_each(|b| b.step = false);
+                    }
+                }
+                // Another plug-in took its place.
+                Some(None) if chain.len() == new.tracks[*track].inserts.len() => rack.rest(),
+                Some(None) => return false,
+                // The place after the last one.
+                None => {}
+            }
+            true
+        });
+        self.shelf.follow(|t, i| {
+            let (track, chain) = trail.0.get(t)?.as_ref()?;
+            let (slot, same) = chain.get(i).copied().flatten()?;
+            same.then_some((*track, slot))
+        });
+        let target = |id: &u64| self.open.iter().any(|r| r.id == *id);
+        self.target = self.target.filter(target);
+    }
+    /// One window for each insert. The target stays, or else the newest.
+    fn part(&mut self, doc: &Session) {
+        for rack in &mut self.open {
+            let count = doc.tracks.get(rack.track).map_or(0, |t| t.inserts.len());
+            // The place after the last plug-in takes a new one.
+            rack.slot = rack.slot.min(count.min(MAX_INSERTS - 1));
+        }
+        let mut taken = Vec::new();
+        let mut order = self.open.iter().collect::<Vec<_>>();
+        order.sort_by_key(|r| (Some(r.id) != self.target, std::cmp::Reverse(r.id)));
+        let mut keep = Vec::new();
+        for rack in order {
+            if !taken.contains(&(rack.track, rack.slot)) {
+                taken.push((rack.track, rack.slot));
+                keep.push(rack.id);
+            }
+        }
+        self.open.retain(|r| keep.contains(&r.id));
+    }
+    /// This window turns to another place, which is its own from now on.
+    fn turn(&mut self, rack: &mut Rack, track: usize, slot: usize) {
+        (rack.track, rack.slot) = (track, slot);
+        rack.rest();
+        let there = |r: &Rack| r.id != rack.id && (r.track, r.slot) == (track, slot);
+        if let Some(other) = self.open.iter().find(|r| there(r)).map(|r| r.id) {
+            if self.target == Some(other) {
+                self.target = Some(rack.id);
+            }
+            self.open.retain(|r| r.id != other);
+        }
+    }
+    /// One move of a control is one step to undo, however long it takes.
+    pub fn holding(&self) -> bool {
+        self.held
+    }
+}
+/// A change to the chain, as opposed to a change of one control.
+enum Change {
+    /// A plug-in for the place after the last one.
+    Add(&'static str),
+    Replace(usize, &'static str),
+    Remove(usize),
+    Swap(usize, usize),
+    Key(usize, Option<String>),
+    Sound(usize, Option<Impulse>),
+    Structural(usize, &'static Param, f32),
+    Settings(usize, Params),
+}
+/// What was asked for in a plug-in window, besides moving its controls.
+enum Wish {
+    Track(usize),
+    Slot(usize),
+    Chain(Change),
+    Target,
+    Compare,
+    Take(Preset),
+    /// The next one while listening through the list by itself.
+    Hear(Preset),
+    Step(isize),
+    Browse,
+    Save,
+    SaveAs,
+    Copy,
+    Paste,
+    Import,
+    Delete,
+    Lock(bool),
+    SetDefault,
+    UseDefault(bool),
+    InSession(bool),
+    Root,
+    Sound(sounds::Ask),
+}
+
+impl Studio {
+    pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
+        self.rack.show(track, slot);
+    }
+    /// Something outside the main window holds a control.
+    pub(super) fn holding(&self) -> bool {
+        self.surfaces.holding() || self.rack.holding()
+    }
+    pub(super) fn update_inserts(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let playing = self.playback.as_ref().map(|p| (&p.inserts, true));
+        let ears = self.ears.controls().into_iter().map(|all| (all, false));
+        let take = self.tape.live.as_ref();
+        for (all, plays) in playing.into_iter().chain(ears) {
+            for (i, (track, live)) in doc.tracks.iter().zip(all.iter()).enumerate() {
                 for (insert, live) in track.inserts.iter().zip(live) {
-                    if let Some(live) = live {
-                        live.update(insert);
+                    match (live, take.filter(|_| plays)) {
+                        (Some(live), Some(take)) => live.update(&take.heard(i, insert)),
+                        (Some(live), None) => live.update(insert),
+                        _ => {}
                     }
                 }
             }
         }
+        self.ears.rewired(doc);
+        self.ears.retry();
     }
-    fn change_chain(&mut self, track: usize, change: Change) -> Result<()> {
+    /// Change the chain as one operation. Returns whether there was a change.
+    fn change_chain(&mut self, track: usize, change: Change) -> Result<bool> {
+        let before = self.reshape(track, change)?;
+        let changed = before.is_some();
+        if let Some(before) = before {
+            self.history.record(before);
+        }
+        Ok(changed)
+    }
+    /// Change the chain and return the session before, which is not recorded.
+    /// Two equal inserts that trade places change nothing, and neither does a
+    /// fresh one in place of another.
+    fn reshape(&mut self, track: usize, change: Change) -> Result<Option<Session>> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        let turned = match &change {
+            Change::Structural(i, p, value) => {
+                let mut insert = next.tracks[track].inserts[*i].clone();
+                insert.set(p, *value);
+                Some((*i, insert))
+            }
+            Change::Settings(i, params) => {
+                let insert = next.tracks[track].inserts[*i].clone();
+                let params = params.clone();
+                Some((*i, Insert { params, ..insert }))
+            }
+            _ => None,
+        };
+        // Controls move their group.
+        if let Some((slot, insert)) = turned {
+            groups::set_insert(&mut next, track, slot, insert);
+        }
         let list = &mut next.tracks[track].inserts;
+        let idle = match &change {
+            Change::Swap(a, b) => list[*a] == list[*b],
+            Change::Replace(i, id) => list[*i] == self.rack.shelf.fresh(id),
+            Change::Sound(i, sound) => list[*i].impulse == *sound,
+            _ => false,
+        };
+        if idle {
+            return Ok(None);
+        }
+        let mut trail = Trail::new(&before);
+        let map = trail.0[track].as_mut().map(|t| &mut t.1);
+        let map = map.ok_or("this track is gone")?;
         match change {
-            Change::Add(id) => list.push(Insert::new(id)),
+            Change::Add(id) => list.push(self.rack.shelf.fresh(id)),
+            Change::Replace(i, id) => {
+                list[i] = self.rack.shelf.fresh(id);
+                map[i] = None;
+            }
             Change::Remove(i) => {
                 list.remove(i);
+                map.insert(i, None);
+                map.pop();
             }
-            Change::Swap(a, b) => list.swap(a, b),
+            Change::Swap(a, b) => {
+                list.swap(a, b);
+                map.swap(a, b);
+            }
             Change::Key(i, key) => list[i].key = key,
-            Change::Structural(i, p, value) => list[i].set(p, value),
-            Change::Reset(i) => list[i].params.clear(),
+            Change::Sound(i, sound) => list[i].impulse = sound,
+            Change::Structural(..) | Change::Settings(..) => {}
         }
-        self.refresh(next, self.path.clone(), self.pool.clone())?;
-        self.history.record(before);
+        self.rack.plan = Some(trail);
+        let done = self.refresh(next, self.path.clone(), self.pool.clone());
+        self.rack.plan = None;
+        done.map(|()| Some(before))
+    }
+    /// The folder of the session, once it has one of its own.
+    fn session_folder(&self) -> Option<PathBuf> {
+        let own = !self.unsaved && !self.path.as_os_str().is_empty();
+        own.then(|| self.path.parent().map(Path::to_owned))?
+    }
+    /// Change controls without preparing the session again. The undo step
+    /// closes when the pointer is released.
+    fn edit_insert(&mut self, track: usize, slot: usize, next: Insert) {
+        if self.rack.gesture.is_none() {
+            self.commit_pending_mix();
+        }
+        let now = self.history.revision();
+        // A control surface may have closed the step while the pointer is down.
+        let goes_on = self.mix_before.is_none() && goes_on(self.rack.gesture, now);
+        if !goes_on {
+            self.rack.gesture = Some(now);
+        }
+        self.put_insert(track, slot, next, !goes_on);
+    }
+    fn put_insert(&mut self, track: usize, slot: usize, next: Insert, step: bool) {
+        let Some(doc) = &mut self.doc else { return };
+        if doc.tracks[track].holds_insert(slot) {
+            self.status = format!(
+                "Error · {} is frozen. Unfreeze it to edit it.",
+                doc.tracks[track].name
+            );
+            return;
+        }
+        if step && self.mix_before.is_none() {
+            self.mix_before = Some(doc.clone());
+        }
+        groups::set_insert(doc, track, slot, next);
+        self.recovery.changed();
+        self.update_inserts();
+    }
+    /// Take up other settings. Those heard one after the other in timed
+    /// listening are one step to undo.
+    fn settle(&mut self, rack: &Rack, params: Params, timed: bool) -> Result<()> {
+        self.commit_pending_mix();
+        let now = self.history.revision();
+        let began = self.rack.audition.filter(|a| timed && a.0 == rack.id);
+        let goes_on = goes_on(began.map(|a| a.1), now);
+        let began = began.filter(|_| goes_on).unwrap_or((rack.id, now));
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let insert = &doc.tracks[rack.track].inserts[rack.slot];
+        let reshapes = spec(&insert.plugin).is_some_and(|s| presets::reshapes(s, insert, &params));
+        if reshapes {
+            let before = self.reshape(rack.track, Change::Settings(rack.slot, params))?;
+            if let Some(before) = before.filter(|_| !goes_on) {
+                self.history.record(before);
+            }
+        } else {
+            let next = Insert {
+                params,
+                ..insert.clone()
+            };
+            self.put_insert(rack.track, rack.slot, next, !goes_on);
+            self.commit_pending_mix();
+        }
+        // Without a change there is no step to go on with.
+        let recorded = self.history.revision() == began.1 + 1;
+        self.rack.audition = (timed && recorded).then_some(began);
         Ok(())
     }
-    pub(super) fn plugins_window(&mut self, ctx: &egui::Context) {
-        let Some(mut rack) = self.rack.take() else {
-            return;
-        };
-        let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(rack.track)) else {
-            return;
-        };
-        let names = self
-            .doc
-            .iter()
-            .flat_map(|d| &d.tracks)
-            .filter(|t| t.name != track.name)
-            .map(|t| t.name.clone())
-            .collect::<Vec<_>>();
-        let title = format!("Inserts · {}", track.name);
-        let mut inserts = track.inserts.clone();
-        rack.slot = rack.slot.min(inserts.len().saturating_sub(1));
-        let playback = self.playback.as_ref();
-        let mut open = true;
-        let mut change = None;
-        egui::Window::new(title)
-            .id("plug-in rack".into())
-            .open(&mut open)
-            .default_pos([300., 170.])
-            .default_width(700.)
-            .resizable([true, true])
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(190.);
-                        chain(ui, &mut inserts, &mut rack.slot, &mut change);
-                    });
-                    // Selecting an insert above already decides whose meter shows.
-                    let lane = playback.and_then(|p| p.inserts.get(rack.track));
-                    rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        let slot = rack.slot;
-                        match inserts.get_mut(slot) {
-                            Some(insert) => {
-                                editor(ui, insert, slot, rack.meter, &names, &mut change)
-                            }
-                            None => {
-                                ui.label("Add a plug-in to start shaping this track.");
-                            }
-                        }
-                    });
-                });
-            });
-        if let Some(change) = change {
-            let track = rack.track;
-            if let Change::Add(_) = change {
-                rack.slot = inserts.len();
-            } else if let Change::Swap(_, to) = change {
-                rack.slot = to;
-            }
-            self.status = match self.change_chain(track, change) {
-                Ok(()) => "Inserts updated".into(),
-                Err(e) => format!("Error · {e}"),
+    /// Play through this file, or through none. Trouble is told in the window.
+    fn load_sound(&mut self, rack: &mut Rack, file: Option<&Path>) {
+        rack.sound = Default::default();
+        let doc = self.doc.as_ref();
+        let now = doc.and_then(|d| d.tracks[rack.track].inserts.get(rack.slot));
+        let now = now.and_then(|i| i.impulse.as_ref());
+        let sound = file.map(|f| self.sound(now, f)).transpose();
+        let done = sound.and_then(|s| self.change_chain(rack.track, Change::Sound(rack.slot, s)));
+        if let Err(e) = done {
+            rack.sound.refused = Some(format!("Not loaded: {e}"));
+        }
+    }
+    /// Every open plug-in window. Returns a key pressed in one of them.
+    pub(super) fn plugin_windows(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
+        let busy = std::mem::take(&mut self.rack.held)
+            || self.surfaces.holding()
+            || self.mix_before.is_some()
+            || ctx.input(|i| i.pointer.primary_down());
+        if let Some(doc) = &self.doc {
+            self.rack.part(doc);
+        }
+        let ids = self.rack.open.iter().map(|r| r.id).collect::<Vec<_>>();
+        let mut pressed = None;
+        for id in ids {
+            let mut open = self.rack.open.iter();
+            let Some(mut rack) = open.find(|r| r.id == id).cloned() else {
+                continue;
             };
-        } else if let Some(doc) = &mut self.doc
-            && doc.tracks[rack.track].inserts != inserts
-        {
-            // The undo step closes when the pointer is released.
-            if self.mix_before.is_none() {
-                self.mix_before = Some(doc.clone());
+            let (stays, key) = self.plugin_window(ctx, free, busy, &mut rack);
+            pressed = pressed.or(key);
+            if !stays {
+                self.rack.close(id);
+            } else if let Some(old) = self.rack.open.iter_mut().find(|r| r.id == id) {
+                *old = rack;
             }
-            doc.tracks[rack.track].inserts = inserts;
-            self.recovery.changed();
-            self.update_inserts();
         }
-        if open {
-            self.rack = Some(rack);
+        if !self.rack.held {
+            self.rack.gesture = None;
         }
+        pressed
+    }
+    fn plugin_window(
+        &mut self,
+        ctx: &egui::Context,
+        free: bool,
+        busy: bool,
+        rack: &mut Rack,
+    ) -> (bool, Option<Action>) {
+        let Some(doc) = &self.doc else {
+            return (false, None);
+        };
+        let Some(track) = doc.tracks.get(rack.track) else {
+            return (false, None);
+        };
+        let insert = track.inserts.get(rack.slot).cloned();
+        let session = self.session_folder();
+        if let Some(Question::Delete { preset, .. }) = &rack.question
+            && preset.foreign(session.as_deref())
+        {
+            // The session went elsewhere, and the file did not.
+            rack.question = None;
+        }
+        let mut shelf = std::mem::take(&mut self.rack.shelf);
+        let origin = insert
+            .as_ref()
+            .map(|i| shelf.origin((rack.track, rack.slot), i, session.as_deref()));
+        let playing = self.playback.as_ref().map(|p| &p.inserts);
+        let all = match self.ears.hears(rack.track) {
+            true => self.ears.controls(),
+            false => playing,
+        };
+        let lane = all.and_then(|all| all.get(rack.track));
+        rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
+        let s = insert.as_ref().and_then(|i| spec(&i.plugin));
+        let face = s.map(Face::new);
+        let inside = face.as_ref().map_or(vec2(HEADER.x, 96.), |f| f.size);
+        let files = s.is_some_and(|s| s.impulse);
+        let row = if files { sounds::HIGH } else { 0. };
+        let size = vec2(
+            inside.x.max(HEADER.x),
+            HEADER.y + row + inside.y.min(TALLEST),
+        );
+        let title = match &insert {
+            Some(i) => format!("{} · {}", track.name, i.title()),
+            None => format!("{} · Insert {}", track.name, tracks::letter(rack.slot)),
+        };
+        let shell = window::Shell {
+            id: egui::Id::new("plug-in").with(rack.id),
+            title: &title,
+            size,
+            least: vec2(size.x, size.y.min(HEADER.y + 150.)),
+        };
+        let mut look = Look {
+            doc,
+            rack,
+            s,
+            origin: origin.as_ref(),
+            shelf: &mut shelf,
+            session: session.as_deref(),
+            target: self.rack.target,
+        };
+        let mut next = insert.clone();
+        let (mut wish, mut held, mut alt) = (None, false, false);
+        let (mut stays, key) = window::show(ctx, &shell, |ui| {
+            alt = ui.input(|i| i.modifiers.alt);
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            let width = ui.available_width().max(size.x);
+            let (top, _) = ui.allocate_exact_size(vec2(width, HEADER.y), egui::Sense::hover());
+            ui.add_enabled_ui(free, |ui| {
+                wish = look.header(ui, top, next.as_mut()).or(wish.take());
+                if files {
+                    let sound = next.as_ref().and_then(|i| i.impulse.as_ref());
+                    let known = &mut look.rack.sound;
+                    let ask = sounds::row(ui, sound, known, &self.path, doc.sample_rate);
+                    wish = ask.map(Wish::Sound).or(wish.take());
+                }
+                let rest = egui::ScrollArea::vertical().auto_shrink(false);
+                let high = ui.available_height().min(inside.y);
+                rest.max_height(high).show(ui, |ui| {
+                    wish = match (&face, s, next.as_mut()) {
+                        (Some(face), Some(s), Some(insert)) => {
+                            let depth = look.rack.meter;
+                            let settled = face.show(ui, s, insert, depth, doc.sample_rate);
+                            let slot = look.rack.slot;
+                            settled.map(|(p, v)| Wish::Chain(Change::Structural(slot, p, v)))
+                        }
+                        (_, _, insert) => {
+                            words(ui, insert.as_deref());
+                            None
+                        }
+                    }
+                    .or(wish.take());
+                });
+                wish = look.question(ui, wish.take());
+                wish = look.keys(ui).or(wish.take());
+            });
+            held = free && ui.input(|i| i.pointer.primary_down());
+        });
+        let every = !stays && alt;
+        // The list rests while a question is open or a control is held.
+        let calm = free && look.rack.question.is_none();
+        let (browsing, other) = look.browse(ctx, calm, busy || held);
+        let key = key.or(other);
+        self.rack.shelf = shelf;
+        let timed = rack.browser.as_ref().is_some_and(|b| b.step);
+        if !timed && self.rack.audition.is_some_and(|a| a.0 == rack.id) {
+            self.rack.audition = None;
+        }
+        if every {
+            // Alt-click on the close box closes them all.
+            self.rack.open.clear();
+        }
+        self.rack.held |= held;
+        if !free {
+            // What was held when a take or a dialog began is let go unheard.
+            return (stays, key);
+        }
+        let wish = wish.or(browsing);
+        if let (Some(old), Some(next)) = (&insert, next)
+            && *old != next
+        {
+            self.edit_insert(rack.track, rack.slot, next);
+        }
+        if let Some(wish) = wish {
+            match self.grant(rack, wish, origin, session.as_deref()) {
+                Ok(open) => stays &= open,
+                Err(e) => match &mut rack.question {
+                    Some(Question::Name { error, .. } | Question::Delete { error, .. }) => {
+                        *error = e.to_string();
+                    }
+                    None => self.status = format!("Error · {e}"),
+                },
+            }
+        }
+        (stays, key)
+    }
+    /// Do what was asked. Returns whether the window stays open.
+    fn grant(
+        &mut self,
+        rack: &mut Rack,
+        wish: Wish,
+        origin: Option<Origin>,
+        session: Option<&Path>,
+    ) -> Result<bool> {
+        let (at, slot) = (rack.track, rack.slot);
+        match wish {
+            Wish::Track(track) => {
+                self.rack.turn(rack, track, 0);
+                return Ok(true);
+            }
+            Wish::Slot(slot) => {
+                self.rack.turn(rack, at, slot);
+                return Ok(true);
+            }
+            Wish::Target => {
+                let target = &mut self.rack.target;
+                *target = (*target != Some(rack.id)).then_some(rack.id);
+                return Ok(true);
+            }
+            Wish::Chain(change) => {
+                let removed = matches!(change, Change::Remove(_));
+                let replaced = matches!(change, Change::Replace(..));
+                let list = self.doc.as_ref().map(|d| &d.tracks[at].inserts);
+                if let Change::Swap(from, to) = change
+                    && list.is_some_and(|l| l[from] != l[to])
+                {
+                    rack.slot = to;
+                }
+                let changed = match self.change_chain(at, change) {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        rack.slot = slot;
+                        return Err(e);
+                    }
+                };
+                if !changed {
+                    return Ok(true);
+                }
+                if replaced {
+                    rack.rest();
+                }
+                self.status = "Inserts updated".into();
+                return Ok(!removed);
+            }
+            Wish::InSession(on) => {
+                self.rack.shelf.save_in_session(on)?;
+                return Ok(true);
+            }
+            Wish::Sound(ask) => {
+                let sound = match ask {
+                    sounds::Ask::Clear => None,
+                    sounds::Ask::Choose => {
+                        let dialog = FileDialog::new().add_filter("Audio files", &AUDIO);
+                        let Some(file) = dialog.set_title("Sound File").pick_file() else {
+                            return Ok(true);
+                        };
+                        Some(file)
+                    }
+                };
+                self.load_sound(rack, sound.as_deref());
+                return Ok(true);
+            }
+            Wish::Root => {
+                let dialog = FileDialog::new().set_directory(self.rack.shelf.root());
+                if let Some(root) = dialog.set_title("Root Settings Folder").pick_folder() {
+                    self.rack.shelf.set_root(root)?;
+                }
+                return Ok(true);
+            }
+            _ => {}
+        }
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let track = doc.tracks.get(at).ok_or("this track is gone")?;
+        let insert = track.inserts.get(slot).ok_or("choose a plug-in first")?;
+        let s = spec(&insert.plugin).ok_or("this plug-in is not available here")?;
+        let now = insert.params.clone();
+        let mut origin = origin.ok_or("choose a plug-in first")?;
+        let shelf = &mut self.rack.shelf;
+        let (mut taken, mut timed) = (None, false);
+        match wish {
+            Wish::Compare => {
+                let params = origin.compare(&now);
+                self.settle(rack, params, false)?;
+            }
+            Wish::Take(preset) => taken = Some(preset),
+            Wish::Hear(preset) => {
+                timed = true;
+                taken = Some(preset);
+            }
+            Wish::Step(by) => {
+                let list = shelf.list(s, session);
+                let old = list.iter().position(|p| p.same(&origin.preset));
+                let count = list.len() as isize;
+                let next = match (old, by > 0) {
+                    (Some(n), _) => (n as isize + by).rem_euclid(count),
+                    (None, true) => 0,
+                    (None, false) => count - 1,
+                };
+                taken = list.get(next as usize).cloned();
+            }
+            Wish::Browse => {
+                shelf.look_again();
+                rack.browser = match rack.browser {
+                    Some(_) => None,
+                    None => Some(Browser {
+                        folder: None,
+                        step: false,
+                        seconds: 5.,
+                        since: 0.,
+                    }),
+                };
+                return Ok(true);
+            }
+            Wish::Save if origin.file().is_some() => {
+                match shelf.save(s, &origin.preset, &now) {
+                    Ok(saved) => origin = Shelf::start(s.id, saved),
+                    // Another name keeps both.
+                    Err(e) => {
+                        rack.question = Some(Question::Name {
+                            typed: String::new(),
+                            error: e.to_string(),
+                        });
+                        return Ok(true);
+                    }
+                }
+                self.status = format!("Saved {}", origin.preset.name);
+            }
+            Wish::Save | Wish::SaveAs => match &rack.question {
+                Some(Question::Name { typed, .. }) => {
+                    origin = Shelf::start(s.id, shelf.save_as(s, typed, &now, session)?);
+                    rack.question = None;
+                    self.status = format!("Saved {}", origin.preset.name);
+                }
+                _ => {
+                    rack.question = Some(Question::Name {
+                        typed: String::new(),
+                        error: String::new(),
+                    });
+                    return Ok(true);
+                }
+            },
+            Wish::Copy => {
+                shelf.copy(s, &now);
+                self.status = format!("Copied the settings of {}", s.name);
+                return Ok(true);
+            }
+            Wish::Paste => {
+                let params = shelf.copied(s).cloned();
+                let params = params.ok_or("copy settings of this plug-in first")?;
+                self.settle(rack, params, false)?;
+                return Ok(true);
+            }
+            Wish::Import => {
+                let dialog = FileDialog::new().add_filter("Bro Tools settings", &["bropreset"]);
+                let Some(file) = dialog.set_title("Import Settings").pick_file() else {
+                    return Ok(true);
+                };
+                taken = Some(shelf.import(s, &file, session)?);
+            }
+            Wish::Delete => {
+                let Some(Question::Delete { preset, .. }) = &rack.question else {
+                    let preset = origin.file().ok_or("load these settings first")?;
+                    rack.question = Some(Question::Delete {
+                        preset: preset.clone(),
+                        error: String::new(),
+                    });
+                    return Ok(true);
+                };
+                shelf.delete(s, preset)?;
+                self.status = format!("Deleted {}", preset.name);
+                // The sound stays, without a file to its name.
+                if origin.preset.same(preset) {
+                    origin.preset.detach();
+                }
+                rack.question = None;
+            }
+            Wish::Lock(locked) => {
+                let preset = origin.file().ok_or("load these settings first")?;
+                origin.preset = shelf.lock(s, preset, locked)?;
+            }
+            Wish::SetDefault => {
+                shelf.set_own(s.id, &now)?;
+                shelf.look_again();
+                self.status = format!("Set the user default of {}", s.name);
+                return Ok(true);
+            }
+            Wish::UseDefault(own) => {
+                shelf.use_own(s.id, own)?;
+                return Ok(true);
+            }
+            _ => return Ok(true),
+        }
+        if let Some(preset) = taken {
+            self.settle(rack, preset.params.clone(), timed)?;
+            origin = Shelf::start(s.id, preset);
+        }
+        self.rack.shelf.came_from((at, slot), origin);
+        Ok(true)
     }
 }
 
-fn chain(
-    ui: &mut egui::Ui,
-    inserts: &mut [Insert],
-    selected: &mut usize,
-    change: &mut Option<Change>,
-) {
-    let count = inserts.len();
-    for (i, insert) in inserts.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            let mut on = !insert.bypass;
-            if ui
-                .checkbox(&mut on, "")
-                .on_hover_text("Active or bypassed")
-                .changed()
-            {
-                insert.bypass = !on;
+/// What a face says when there are no controls to show.
+fn words(ui: &mut egui::Ui, insert: Option<&Insert>) {
+    egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.;
+        match insert {
+            Some(insert) => {
+                ui.heading(insert.title());
+                ui.label("This plug-in is not available here. Audio passes through unchanged, and its settings stay with the session.");
             }
-            let missing = spec(&insert.plugin).is_none();
-            let text = RichText::new(format!("{}  {}", i + 1, insert.title()));
-            let text = if missing { text.color(DIM) } else { text };
-            if ui.selectable_label(*selected == i, text).clicked() {
-                *selected = i;
+            None => {
+                ui.label("Choose a plug-in in the header above.");
             }
-        });
+        }
+    });
+}
+/// Everything the header shows.
+struct Look<'a> {
+    doc: &'a Session,
+    rack: &'a mut Rack,
+    s: Option<&'static Spec>,
+    origin: Option<&'a Origin>,
+    shelf: &'a mut Shelf,
+    session: Option<&'a Path>,
+    target: Option<u64>,
+}
+/// Plug-ins by what they do, as the families come in the catalog.
+fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
+    let mut kinds: Vec<&str> = Vec::new();
+    for s in CATALOG {
+        if !kinds.contains(&s.family) {
+            kinds.push(s.family);
+        }
     }
-    ui.add_space(6.);
-    ui.add_enabled_ui(count < MAX_INSERTS, |ui| {
-        ui.menu_button("+ Plug-in", |ui| {
-            for s in CATALOG {
-                if ui.button(s.name).clicked() {
-                    *change = Some(Change::Add(s.id));
+    let mut chosen = None;
+    for kind in kinds {
+        let name = match kind {
+            "eq" => "EQ".to_owned(),
+            _ => {
+                let (first, rest) = kind.split_at(1);
+                first.to_uppercase() + rest
+            }
+        };
+        ui.menu_button(name, |ui| {
+            for s in CATALOG.iter().filter(|s| s.family == kind) {
+                let now = picked == Some(s.id);
+                if ui.selectable_label(now, s.name).clicked() {
+                    chosen = Some(s.id);
                     ui.close();
                 }
             }
         });
-    });
-    if count > 0 {
-        let at = *selected;
-        ui.horizontal(|ui| {
-            if ui.add_enabled(at > 0, egui::Button::new("Up")).clicked() {
-                *change = Some(Change::Swap(at, at - 1));
-            }
-            if ui
-                .add_enabled(at + 1 < count, egui::Button::new("Down"))
-                .clicked()
-            {
-                *change = Some(Change::Swap(at, at + 1));
-            }
-            if ui.button("Remove").clicked() {
-                *change = Some(Change::Remove(at));
-            }
-        });
     }
+    chosen
 }
-
-fn editor(
-    ui: &mut egui::Ui,
-    insert: &mut Insert,
-    slot: usize,
-    meter: f32,
-    names: &[String],
-    change: &mut Option<Change>,
-) {
-    let Some(s) = spec(&insert.plugin) else {
-        ui.heading(insert.title());
-        ui.label("This plug-in is not available here. Audio passes through unchanged, and its settings stay with the session.");
-        return;
-    };
-    if let Some(art) = icons::panel(ui.ctx(), s.family) {
-        // A band from the middle leaves the room to the controls.
-        let band = Rect::from_min_max(pos2(0., 0.3), pos2(1., 0.78));
-        ui.add(
-            egui::Image::new(art)
-                .uv(band)
-                .maintain_aspect_ratio(false)
-                .fit_to_exact_size(vec2(480., 72.)),
-        );
-    }
-    ui.horizontal(|ui| {
-        ui.heading(s.name);
-        if let Some(c) = &insert.compatibility {
-            ui.colored_label(DIM, format!("in place of {}", c.name));
-        }
-        if ui.button("Reset").clicked() {
-            if s.params
-                .iter()
-                .any(|p| p.structural && insert.value(p) != p.default)
-            {
-                *change = Some(Change::Reset(slot));
-            } else {
-                insert.params.clear();
-            }
-        }
-    });
-    if s.family == "dynamics" {
-        let depth = meter.abs();
-        let fill = if depth < 0.05 {
-            C::TRANSPARENT
-        } else {
-            C::from_rgb(250, 188, 109)
+impl Look<'_> {
+    fn header(
+        &mut self,
+        ui: &mut egui::Ui,
+        all: Rect,
+        insert: Option<&mut Insert>,
+    ) -> Option<Wish> {
+        let at = |top: f32, left: f32, high: f32, wide: f32| {
+            Rect::from_min_size(all.min + vec2(left, top), vec2(wide, high))
         };
-        ui.horizontal(|ui| {
-            ui.label("Gain reduction");
-            ui.add(
-                egui::ProgressBar::new((depth / 30.).min(1.))
-                    .desired_width(260.)
-                    .fill(fill),
-            );
-            ui.monospace(format!("{depth:.1} dB"));
+        let mut wish = None;
+        ui.painter().rect_filled(all, 0., BAR);
+        let band = Rect::from_min_size(all.min, vec2(all.width(), 17.));
+        ui.painter().rect_filled(band, 0., SHADE);
+        for x in [134., 256., 298., 361.] {
+            divider(ui, all.left() + x, all.top() + 1.0..=all.top() + 59.);
+        }
+        for (x, name) in [(8., "Track"), (141., "Preset"), (262., "Auto")] {
+            let place = all.min + vec2(x, 9.);
+            text(ui, place, Align2::LEFT_CENTER, 10., LABEL, name);
+        }
+        let track = &self.doc.tracks[self.rack.track];
+        let press = tracks::field(ui, at(20., 7., 17., 98.), "Track", &track.name, true);
+        window::choices(&press, |ui| {
+            for (n, t) in self.doc.tracks.iter().enumerate() {
+                if ui.selectable_label(n == self.rack.track, &t.name).clicked() {
+                    wish = Some(Wish::Track(n));
+                }
+            }
         });
-    }
-    if s.keyed {
-        key_input(ui, insert, slot, names, change);
-    }
-    egui::ScrollArea::vertical()
-        .max_height(330.)
-        .show(ui, |ui| controls(ui, s, insert, slot, change));
-}
-
-fn key_input(
-    ui: &mut egui::Ui,
-    insert: &Insert,
-    slot: usize,
-    names: &[String],
-    change: &mut Option<Change>,
-) {
-    ui.horizontal(|ui| {
-        ui.label("Key input");
-        let mut key = insert.key.clone();
-        egui::ComboBox::from_id_salt("key input")
-            .selected_text(key.as_deref().unwrap_or("This track"))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut key, None, "This track");
-                for name in names {
-                    ui.selectable_value(&mut key, Some(name.clone()), name);
+        let slot = self.rack.slot;
+        let letter = tracks::letter(slot);
+        let press = tracks::field(
+            ui,
+            at(20., 106., 17., 24.),
+            "Insert Position",
+            &letter,
+            true,
+        );
+        window::choices(&press, |ui| {
+            for n in 0..(track.inserts.len() + 1).min(MAX_INSERTS) {
+                let name = track.inserts.get(n).map_or("no insert", Insert::title);
+                let line = format!("{}   {name}", tracks::letter(n));
+                if ui.selectable_label(n == slot, line).clicked() {
+                    wish = Some(Wish::Slot(n));
+                }
+            }
+            let (here, count) = (slot < track.inserts.len(), track.inserts.len());
+            ui.separator();
+            for (name, on, to) in [
+                ("Move Earlier", here && slot > 0, slot.wrapping_sub(1)),
+                ("Move Later", slot + 1 < count, slot + 1),
+            ] {
+                if ui.add_enabled(on, egui::Button::new(name)).clicked() {
+                    wish = Some(Wish::Chain(Change::Swap(slot, to)));
+                    ui.close();
+                }
+            }
+        });
+        let title = insert.as_deref().map_or("no insert", |i| i.title());
+        let press = tracks::field(
+            ui,
+            at(38., 7., 17., 123.),
+            "Plug-In",
+            title,
+            self.s.is_some(),
+        );
+        window::choices(&press, |ui| {
+            let empty = insert.is_none();
+            if ui.selectable_label(empty, "no insert").clicked() && !empty {
+                wish = Some(Wish::Chain(Change::Remove(slot)));
+            }
+            ui.separator();
+            if let Some(id) = families(ui, self.s.map(|s| s.id)) {
+                wish = Some(Wish::Chain(match empty {
+                    true => Change::Add(id),
+                    false => Change::Replace(slot, id),
+                }));
+            }
+        });
+        let Some(insert) = insert else { return wish };
+        if let Some(asked) = self.settings(ui, all, insert) {
+            wish = Some(asked);
+        }
+        // The engine has no automation of plug-in controls yet.
+        for (top, name, word, help) in [
+            (
+                20.,
+                "Automation",
+                "Auto",
+                "Plug-in controls cannot be automated yet",
+            ),
+            (
+                38.,
+                "Automation Safe",
+                "Safe",
+                "Plug-in controls cannot be automated yet",
+            ),
+        ] {
+            let face = Key::new(name, help).enabled(false);
+            plate(ui, at(top, 262., 17., 32.), face, word);
+        }
+        let face = Key::new("Effect Bypass", "Effect Bypass").lit(insert.bypass, ORANGE);
+        if plate(ui, at(20., 305., 17., 50.), face, "Bypass").clicked() {
+            insert.bypass ^= true;
+        }
+        let native = at(38., 305., 17., 50.);
+        ui.painter().rect_filled(native, 2., EDGE);
+        let ink = if self.s.is_some() { HEAD } else { DIM };
+        let word = if self.s.is_some() {
+            "Native"
+        } else {
+            "Offline"
+        };
+        text(ui, native.center(), Align2::CENTER_CENTER, 10., ink, word);
+        let lit = self.target == Some(self.rack.id);
+        let place = Rect::from_min_size(pos2(all.right() - 21., all.top() + 20.), vec2(17., 17.));
+        let help = "Target: the next plug-in opens in this window";
+        let press = key(ui, place, Key::new("Target", help).lit(lit, PICKED));
+        icons::mark(
+            ui,
+            place,
+            "plugin-target",
+            if lit { C::WHITE } else { LABEL },
+        );
+        if press.clicked() {
+            wish = Some(Wish::Target);
+        }
+        if self.s.is_some_and(|s| s.keyed) {
+            text(
+                ui,
+                all.min + vec2(9., 71.),
+                Align2::LEFT_CENTER,
+                10.,
+                LABEL,
+                "Key",
+            );
+            let key = insert.key.as_deref().unwrap_or("no key input");
+            let lit = insert.key.is_some();
+            let press = tracks::field(ui, at(63., 35., 17., 95.), "Key Input", key, lit);
+            window::choices(&press, |ui| {
+                if ui.selectable_label(!lit, "no key input").clicked() {
+                    wish = Some(Wish::Chain(Change::Key(slot, None)));
+                }
+                for t in self.doc.tracks.iter().filter(|t| t.name != track.name) {
+                    let now = insert.key.as_ref() == Some(&t.name);
+                    if ui.selectable_label(now, &t.name).clicked() {
+                        wish = Some(Wish::Chain(Change::Key(slot, Some(t.name.clone()))));
+                    }
                 }
             });
-        if key != insert.key {
-            *change = Some(Change::Key(slot, key));
         }
-    });
-}
-
-pub(super) fn controls(
-    ui: &mut egui::Ui,
-    s: &'static Spec,
-    insert: &mut Insert,
-    slot: usize,
-    change: &mut Option<Change>,
-) {
-    egui::Grid::new(("controls", s.id))
-        .num_columns(2)
-        .show(ui, |ui| {
-            for p in s.params {
-                ui.label(p.name);
-                let old = insert.value(p);
-                let mut value = old;
-                match p.choices {
-                    ["Off", "On"] => {
-                        let mut on = value > 0.5;
-                        if ui.checkbox(&mut on, "").changed() {
-                            value = f32::from(on);
+        if let Some(c) = &insert.compatibility
+            && self.s.is_some()
+        {
+            let place = Rect::from_min_max(all.min + vec2(141., 63.), all.max - vec2(8., 4.));
+            tracks::fitted(ui, place, 10., LABEL, &format!("in place of {}", c.name));
+        }
+        wish
+    }
+    /// The settings menu, the librarian and the buttons below it.
+    fn settings(&mut self, ui: &mut egui::Ui, all: Rect, insert: &Insert) -> Option<Wish> {
+        let at = |top: f32, left: f32, high: f32, wide: f32| {
+            Rect::from_min_size(all.min + vec2(left, top), vec2(wide, high))
+        };
+        let (s, origin) = (self.s?, self.origin?);
+        let mut wish = None;
+        let preset = &origin.preset;
+        let press = key(
+            ui,
+            at(3., 240., 12., 12.),
+            Key::new("Settings Menu", "Plug-In Settings menu"),
+        );
+        icons::mark(ui, at(3., 240., 12., 12.), "dropdown-small", C::WHITE);
+        window::choices(&press, |ui| {
+            let filed = origin.file().is_some();
+            let mut item = |ui: &mut egui::Ui, on: bool, name: &str, keys: &str, asked: Wish| {
+                let button = egui::Button::new(name).shortcut_text(keys);
+                if ui.add_enabled(on, button).clicked() {
+                    wish = Some(asked);
+                    ui.close();
+                }
+            };
+            item(ui, true, "Save Settings", "Ctrl+Shift+S", Wish::Save);
+            item(ui, true, "Save Settings As…", "", Wish::SaveAs);
+            item(ui, true, "Copy Settings", "Ctrl+Shift+C", Wish::Copy);
+            let copied = self.shelf.copied(s).is_some();
+            item(ui, copied, "Paste Settings", "Ctrl+Shift+V", Wish::Paste);
+            item(ui, true, "Import Settings…", "", Wish::Import);
+            let free = filed && !preset.locked;
+            item(ui, free, "Delete Current Settings File…", "", Wish::Delete);
+            let name = match preset.locked {
+                true => "Unlock Settings File",
+                false => "Lock Settings File",
+            };
+            item(ui, filed, name, "", Wish::Lock(!preset.locked));
+            ui.separator();
+            item(ui, true, "Set As User Default", "", Wish::SetDefault);
+            ui.menu_button("Settings Preferences", |ui| {
+                ui.menu_button("Set Plug-In Default To", |ui| {
+                    let own = self.shelf.uses_own(s.id);
+                    let mut now = own == Some(true);
+                    if ui.radio_value(&mut now, false, "Factory Default").clicked() {
+                        wish = Some(Wish::UseDefault(false));
+                    }
+                    let user = egui::RadioButton::new(now, "User Default");
+                    if ui.add_enabled(own.is_some(), user).clicked() {
+                        wish = Some(Wish::UseDefault(true));
+                    }
+                });
+                ui.menu_button("Save Plug-In Settings To", |ui| {
+                    for (name, there) in [("Session Folder", true), ("Root Settings Folder", false)]
+                    {
+                        if ui.radio(self.shelf.in_session == there, name).clicked() {
+                            wish = Some(Wish::InSession(there));
                         }
                     }
-                    [] => {
-                        ui.add(
-                            egui::Slider::new(&mut value, p.min..=p.max)
-                                .logarithmic(p.log)
-                                .clamping(egui::SliderClamping::Edits)
-                                .suffix(if p.unit.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" {}", p.unit)
-                                }),
-                        );
-                    }
-                    names => {
-                        egui::ComboBox::from_id_salt(p.id)
-                            .selected_text(names[(value as usize).min(names.len() - 1)])
-                            .show_ui(ui, |ui| {
-                                for (n, name) in names.iter().enumerate() {
-                                    ui.selectable_value(&mut value, n as f32, *name);
-                                }
-                            });
-                    }
+                });
+                if ui.button("Set Root Settings Folder…").clicked() {
+                    wish = Some(Wish::Root);
+                    ui.close();
                 }
-                if value != old {
-                    if p.structural {
-                        *change = Some(Change::Structural(slot, p, value));
-                    } else {
-                        insert.set(p, value);
-                    }
+            });
+        });
+        let edited = origin.edited(&insert.params);
+        // An asterisk, since the interface font has no italics to show an edit.
+        let shown = match edited {
+            true => format!("{} *", preset.name),
+            false => preset.name.clone(),
+        };
+        let press = tracks::field(ui, at(20., 140., 17., 112.), "Librarian", &shown, true);
+        if press.clicked() {
+            self.shelf.look_again();
+        }
+        window::choices(&press, |ui| {
+            let list = self.shelf.list(s, self.session);
+            let mut folder = "";
+            for (n, p) in list.iter().enumerate() {
+                if p.folder != folder {
+                    folder = &p.folder;
+                    ui.separator();
+                    ui.label(RichText::new(folder).size(10.).color(LABEL));
                 }
-                ui.end_row();
+                let row = ui.push_id(n, |ui| ui.selectable_label(p.same(preset), &p.name));
+                if row.inner.clicked() {
+                    wish = Some(Wish::Take(p.clone()));
+                }
             }
         });
+        for (x, name, word, by) in [
+            (140., "Previous Setting", "−", -1),
+            (156., "Next Setting", "+", 1),
+        ] {
+            if plate(ui, at(38., x, 17., 16.), Key::new(name, name), word).clicked() {
+                self.shelf.look_again();
+                wish = Some(Wish::Step(by));
+            }
+        }
+        let lit = self.rack.browser.is_some();
+        let face = Key::new("Settings Select", "List the settings").lit(lit, PICKED);
+        if plate(ui, at(38., 172., 17., 17.), face, "…").clicked() {
+            wish = Some(Wish::Browse);
+        }
+        let face = Key::new(
+            "Compare",
+            "Switch between the saved and the edited settings",
+        );
+        let face = face.lit(edited, PICKED);
+        let face = face.enabled(origin.comparable(&insert.params));
+        if plate(ui, at(38., 191., 17., 60.), face, "Compare").clicked() {
+            wish = Some(Wish::Compare);
+        }
+        wish
+    }
+    /// A question over the window. It holds back everything below.
+    fn question(&mut self, ui: &mut egui::Ui, wish: Option<Wish>) -> Option<Wish> {
+        let Some(asked) = &mut self.rack.question else {
+            return wish;
+        };
+        let (mut ok, mut done) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let id = ui.id().with("question");
+        let shown = egui::Modal::new(id).show(ui.ctx(), |ui| {
+            ui.set_width(300.);
+            ui.spacing_mut().item_spacing.y = 6.;
+            let (name, error) = match asked {
+                Question::Name { typed, error } => {
+                    ui.label("Name of the settings:");
+                    let edit = egui::TextEdit::singleline(typed).desired_width(290.);
+                    let edit = ui.add(edit);
+                    if ui.memory(|m| m.focused().is_none()) && !ok {
+                        edit.request_focus();
+                    }
+                    ("Save", error)
+                }
+                Question::Delete { preset, error } => {
+                    let name = &preset.name;
+                    ui.label(format!("Delete the file “{name}” for good?"));
+                    ("Delete", error)
+                }
+            };
+            if !error.is_empty() {
+                ui.colored_label(RED, &**error);
+            }
+            dialogs::buttons(ui, name, &mut ok, &mut done);
+            matches!(asked, Question::Name { .. })
+        });
+        if done {
+            self.rack.question = None;
+            return None;
+        }
+        let naming = shown.inner;
+        ok.then_some(if naming { Wish::SaveAs } else { Wish::Delete })
+    }
+    /// Settings keys go to the plug-in in the window that has the keyboard.
+    fn keys(&self, ui: &egui::Ui) -> Option<Wish> {
+        self.s?;
+        // Windows inside the main one share its keys, which are for the session.
+        if ui.ctx().embed_viewports()
+            || !ui.is_enabled()
+            || self.rack.question.is_some()
+            || ui.ctx().wants_keyboard_input()
+        {
+            return None;
+        }
+        // The system turns these into requests for the clipboard.
+        let (copy, paste, save) = ui.input(|i| {
+            let held = i.modifiers.command && i.modifiers.shift;
+            let any = |f: fn(&egui::Event) -> bool| held && i.events.iter().any(f);
+            (
+                any(|e| matches!(e, egui::Event::Copy)),
+                any(|e| matches!(e, egui::Event::Paste(_))),
+                window::struck(i, egui::Key::S).is_some_and(|m| m.command && m.shift),
+            )
+        });
+        if copy {
+            // A paste only arrives while the clipboard holds something.
+            ui.ctx().copy_text("Bro Tools plug-in settings".to_owned());
+        }
+        match (copy, paste, save) {
+            (true, ..) => Some(Wish::Copy),
+            (_, true, _) => Some(Wish::Paste),
+            (.., true) => Some(Wish::Save),
+            _ => None,
+        }
+    }
+    /// The Plug-In Settings window, which can walk through the list by itself.
+    fn browse(
+        &mut self,
+        ctx: &egui::Context,
+        free: bool,
+        busy: bool,
+    ) -> (Option<Wish>, Option<Action>) {
+        let (Some(s), Some(origin), Some(mut browser)) =
+            (self.s, self.origin, self.rack.browser.clone())
+        else {
+            return (None, None);
+        };
+        let preset = &origin.preset;
+        let mut timed = false;
+        let title = format!("Plug-In Settings · {}", s.name);
+        let shell = window::Shell {
+            id: egui::Id::new("plug-in settings").with(self.rack.id),
+            title: &title,
+            size: vec2(300., 330.),
+            least: vec2(300., 220.),
+        };
+        let mut folders = Vec::new();
+        for p in self.shelf.list(s, self.session) {
+            if !p.folder.is_empty() && !folders.contains(&p.folder) {
+                folders.push(p.folder.clone());
+            }
+        }
+        // A folder can disappear with its last file.
+        browser.folder = browser.folder.filter(|f| folders.contains(f));
+        let mut list = self.shelf.list(s, self.session).to_vec();
+        if let Some(folder) = &browser.folder {
+            list.retain(|p| p.folder == *folder);
+        }
+        let now = list.iter().position(|p| p.same(preset));
+        let mut chosen = None;
+        let mut done = false;
+        let (stays, key) = window::show(ctx, &shell, |ui| {
+            let turn = ui.input(|i| {
+                let hit = |key| window::struck(i, key).is_some_and(|m| m.command);
+                i32::from(hit(egui::Key::ArrowDown)) - i32::from(hit(egui::Key::ArrowUp))
+            });
+            // Windows inside the main one all see the same keys.
+            let alone = free && !ui.ctx().embed_viewports();
+            if alone && turn != 0 {
+                // All folders together come first.
+                let at = browser.folder.as_ref();
+                let at = at.and_then(|f| folders.iter().position(|o| o == f));
+                let at = at.map_or(0, |n| n as i32 + 1) + turn;
+                let at = at.clamp(0, folders.len() as i32) as usize;
+                browser.folder = at.checked_sub(1).map(|n| folders[n].clone());
+            }
+            let frame = egui::Frame::NONE.inner_margin(8);
+            frame.show(ui, |ui| {
+                ui.add_enabled_ui(free, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Folder:");
+                        let shown = browser.folder.as_deref().unwrap_or("All");
+                        egui::ComboBox::from_id_salt("folder")
+                            .width(220.)
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut browser.folder, None, "All");
+                                for f in &folders {
+                                    ui.selectable_value(&mut browser.folder, Some(f.clone()), f);
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Patch:");
+                        ui.add(egui::Label::new(&preset.name).truncate());
+                    });
+                    ui.separator();
+                    let (up, down) = ui.input(|i| {
+                        let hit = |key| window::struck(i, key).is_some_and(|m| m.is_none());
+                        (hit(egui::Key::ArrowUp), hit(egui::Key::ArrowDown))
+                    });
+                    let moved = alone && (up || down) && !ui.ctx().wants_keyboard_input();
+                    if moved && !list.is_empty() {
+                        let last = list.len() - 1;
+                        chosen = Some(match now {
+                            Some(n) if up => n.saturating_sub(1),
+                            Some(n) => (n + 1).min(last),
+                            None => 0,
+                        });
+                    }
+                    let room = (ui.available_height() - 62.).max(60.);
+                    egui::ScrollArea::vertical()
+                        .max_height(room)
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            for (n, p) in list.iter().enumerate() {
+                                let row = egui::Button::selectable(now == Some(n), &p.name);
+                                let row = row.truncate();
+                                let row = ui.push_id(n, |ui| {
+                                    ui.add_sized([ui.available_width(), 18.], row)
+                                });
+                                if row.inner.clicked() {
+                                    chosen = Some(n);
+                                }
+                                if chosen == Some(n) {
+                                    row.inner.scroll_to_me(None);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let time = ui.input(|i| i.time);
+                        if ui
+                            .checkbox(&mut browser.step, "Increment Setting Every")
+                            .changed()
+                        {
+                            browser.since = time;
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut browser.seconds)
+                                .range(1.0..=60.)
+                                .speed(0.1)
+                                .fixed_decimals(0),
+                        );
+                        ui.label("Sec");
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.with_layout(right, |ui| done |= ui.button("Done").clicked());
+                    });
+                });
+                let time = ui.input(|i| i.time);
+                if chosen.is_some() || !free {
+                    browser.since = time;
+                } else if browser.step && !list.is_empty() {
+                    let left = f64::from(browser.seconds) - (time - browser.since);
+                    if left <= 0. && busy {
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    } else if left <= 0. {
+                        timed = true;
+                        browser.since = time;
+                        chosen = Some(now.map_or(0, |n| (n + 1) % list.len()));
+                    } else {
+                        let wait = Duration::from_secs_f64(left.min(1.));
+                        ui.ctx().request_repaint_after(wait);
+                    }
+                }
+            });
+        });
+        self.rack.browser = (stays && !done).then_some(browser);
+        if !stays || done {
+            chosen = None;
+        }
+        let preset = chosen.and_then(|n| list.get(n).cloned());
+        let wish = match timed {
+            true => preset.map(Wish::Hear),
+            false => preset.map(Wish::Take),
+        };
+        (wish, key)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn every_processor_has_artwork() {
         for s in CATALOG {
@@ -401,10 +1463,17 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn the_window_closes_when_its_track_goes_away() -> Result<()> {
+    fn windows_follow_their_tracks_and_close_with_them() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let track = |name: &str| brotools_engine::Track::auxiliary(name.into());
         let session = |names: &[&str]| Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -413,19 +1482,685 @@ mod tests {
         };
         let mut app = Studio::default();
         let path = dir.path().join("a.brotools");
-        app.refresh(
-            session(&["A", "B", "C"]),
-            path.clone(),
-            MediaPool::default(),
-        )?;
-        let mut check = |names: &[&str], path: PathBuf, stays: bool| -> Result<()> {
-            app.open_rack_at(1, 0);
-            app.refresh(session(names), path, MediaPool::default())?;
-            assert_eq!(app.rack.is_some(), stays, "{names:?}");
-            Ok(())
+        let load = |app: &mut Studio, names: &[&str], path: &Path| {
+            app.refresh(session(names), path.into(), MediaPool::default())
         };
-        check(&["A", "B", "C"], path.clone(), true)?;
-        check(&["B", "C"], path.clone(), false)?;
-        check(&["B", "C"], dir.path().join("b.brotools"), false)
+        let open = |app: &Studio| app.rack.open.iter().map(|r| r.track).collect::<Vec<_>>();
+        load(&mut app, &["A", "B", "C"], &path)?;
+        app.open_rack_at(1, 0);
+        load(&mut app, &["A", "New", "B", "C"], &path)?;
+        assert_eq!(open(&app), [2]);
+        load(&mut app, &["B", "C"], &path)?;
+        assert_eq!(open(&app), [0]);
+        load(&mut app, &["C"], &path)?;
+        assert!(open(&app).is_empty() && app.rack.target.is_none());
+        app.open_rack_at(0, 0);
+        load(&mut app, &["C"], &dir.path().join("b.brotools"))?;
+        assert!(open(&app).is_empty());
+        Ok(())
+    }
+
+    struct Desk {
+        ctx: egui::Context,
+        studio: Studio,
+        time: f64,
+        /// Nothing else holds the session.
+        free: bool,
+        dir: tempfile::TempDir,
+    }
+    impl Desk {
+        fn new(plugins: &[&str]) -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let mut studio = Studio::default();
+            studio.rack.shelf = Shelf::at(dir.path());
+            let mut tracks = ["Vox", "Drums"].map(|n| {
+                let mut t = brotools_engine::Track::auxiliary(n.into());
+                t.routing.auxiliary = false;
+                t
+            });
+            tracks[0].inserts = plugins.iter().map(|id| Insert::new(id)).collect();
+            let doc = Session {
+                version: 1,
+                sample_rate: 48_000,
+                locations: vec![],
+                minimum_frames: Some(100),
+                tracks: tracks.into(),
+                grouping: Default::default(),
+                timecode: Default::default(),
+                pan_depth: Default::default(),
+                bit_depth: Default::default(),
+                song: None,
+                split_stereo: false,
+                container: Default::default(),
+            };
+            let path = dir.path().join("Song").join("Song.brotools");
+            studio.refresh(doc, path, MediaPool::default())?;
+            studio.open_rack_at(0, 0);
+            Ok(Self {
+                ctx: egui::Context::default(),
+                studio,
+                time: 0.,
+                free: true,
+                dir,
+            })
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.1;
+            let modifiers = events.iter().rev().find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1300., 1000.))),
+                time: Some(self.time),
+                modifiers: modifiers.unwrap_or_default(),
+                events,
+                ..Default::default()
+            };
+            let (studio, free) = (&mut self.studio, self.free);
+            self.ctx.run(input, |ctx| {
+                studio.plugin_windows(ctx, free);
+                if !studio.holding() {
+                    studio.commit_pending_mix();
+                }
+            })
+        }
+        /// Every line of text on screen and its place, from bottom to top.
+        fn texts(&mut self) -> Vec<(String, Rect, Rect)> {
+            self.frame(vec![]);
+            let out = self.frame(vec![]);
+            let all = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect(),
+                    s.clip_rect,
+                )),
+                _ => None,
+            });
+            all.collect()
+        }
+        fn find(&mut self, words: &str) -> egui::Pos2 {
+            let texts = self.texts();
+            let last = texts.iter().rev().find(|t| t.0 == words);
+            let shown = || texts.iter().map(|t| &t.0).collect::<Vec<_>>();
+            last.unwrap_or_else(|| panic!("no {words} in {:?}", shown()))
+                .1
+                .center()
+        }
+        fn press(&mut self, pos: egui::Pos2, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        fn click(&mut self, words: &str) {
+            let pos = self.find(words);
+            self.click_at(pos);
+        }
+        fn click_at(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.press(pos, true);
+            self.press(pos, false);
+        }
+        /// Rest on an entry until its submenu opens.
+        fn hover(&mut self, words: &str) {
+            let pos = self.find(words);
+            self.click_at(pos);
+        }
+        fn drag(&mut self, from: egui::Pos2, by: egui::Vec2) {
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.press(from, true);
+            for n in 1..=4 {
+                self.frame(vec![egui::Event::PointerMoved(from + by * n as f32 / 4.)]);
+            }
+            self.press(from + by, false);
+            self.frame(vec![]);
+        }
+        fn key(&mut self, key: egui::Key) {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+        }
+        fn insert(&self) -> &Insert {
+            &self.studio.doc.as_ref().unwrap().tracks[0].inserts[0]
+        }
+    }
+
+    #[test]
+    fn a_knob_is_one_undo_step_and_compare_brings_it_back() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let label = desk.find("Threshold");
+        desk.drag(label + vec2(0., 28.), vec2(0., -40.));
+        let moved = desk.insert().params["threshold"];
+        assert!(moved > -20., "{moved}");
+        assert_eq!(desk.studio.history.done(), 1);
+        desk.click("Compare");
+        assert!(desk.insert().params.is_empty());
+        desk.click("Compare");
+        assert_eq!(desk.insert().params["threshold"], moved);
+        desk.click("Bypass");
+        assert!(desk.insert().bypass);
+        // Compare twice and the bypass are steps of their own.
+        for _ in 0..4 {
+            desk.studio.run(Action::Undo(false))?;
+        }
+        assert_eq!(*desk.insert(), Insert::new("comp"));
+        Ok(())
+    }
+    #[test]
+    fn controls_that_change_the_latency_move_their_group_too() -> Result<()> {
+        use brotools_engine::{Attribute, Group};
+        let mut desk = Desk::new(&["gate"])?;
+        desk.studio.rework("", |d, _, _| {
+            let other = d.duplicate_tracks(&[0].into(), &Default::default())?;
+            let mut group = Group::new(1, "G");
+            group.attributes = Some([Attribute::Plugin(0)].into());
+            let members = other.iter().copied().chain([0]).collect();
+            d.put_group(group, &members, None, true)?;
+            Ok(other)
+        })?;
+        let ahead = spec("gate").unwrap().params.iter();
+        let ahead = ahead.clone().find(|p| p.id == "look_ahead").unwrap();
+        let steps = desk.studio.history.done();
+        let both = |desk: &Desk| {
+            let doc = desk.studio.doc.as_ref().unwrap();
+            let own = doc.tracks.iter().filter(|t| !t.inserts.is_empty());
+            own.map(|t| t.inserts[0].params.clone()).collect::<Vec<_>>()
+        };
+        desk.studio
+            .change_chain(0, Change::Structural(0, ahead, 1.))?;
+        assert_eq!(both(&desk).len(), 2);
+        assert!(both(&desk).iter().all(|p| p["look_ahead"] == 1.));
+        let params = Params::from([("threshold".into(), -30.)]);
+        desk.studio
+            .change_chain(0, Change::Settings(0, params.clone()))?;
+        assert_eq!(both(&desk), [params.clone(), params]);
+        assert_eq!(desk.studio.history.done(), steps + 2);
+        Ok(())
+    }
+    #[test]
+    fn figures_can_be_typed() -> Result<()> {
+        let mut desk = Desk::new(&["eq1"])?;
+        desk.click("1 kHz");
+        desk.frame(vec![egui::Event::Text("8k".into())]);
+        desk.key(egui::Key::Enter);
+        desk.frame(vec![]);
+        assert_eq!(desk.insert().params["freq"], 8_000.);
+        Ok(())
+    }
+    #[test]
+    fn settings_are_saved_listed_and_taken_up() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let ratio = desk.find("Ratio") + vec2(0., 28.);
+        desk.drag(ratio, vec2(30., 0.));
+        let mine = desk.insert().params.clone();
+        let menu = desk.find("Compare") + vec2(25., -40.);
+        desk.click_at(menu);
+        desk.click("Save Settings As…");
+        desk.frame(vec![]);
+        desk.frame(vec![egui::Event::Text("Mine".into())]);
+        desk.click("Save");
+        let file = desk.dir.path().join("Settings/comp/Mine.bropreset");
+        assert!(file.is_file());
+        // The buttons go round: the factory default, then the file.
+        desk.click("+");
+        assert!(desk.insert().params.is_empty());
+        desk.click("−");
+        assert_eq!(desk.insert().params, mine);
+        desk.click("…");
+        desk.click(presets::FACTORY);
+        assert!(desk.insert().params.is_empty());
+        desk.click("Done");
+        desk.click("−");
+        desk.click_at(menu);
+        desk.click("Delete Current Settings File…");
+        assert!(file.is_file());
+        desk.click("Delete");
+        assert!(!file.exists());
+        assert_eq!(desk.insert().params, mine);
+        Ok(())
+    }
+    #[test]
+    fn the_header_changes_track_place_plug_in_and_key() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "eq7"])?;
+        desk.click("no key input");
+        desk.click("Drums");
+        assert_eq!(desk.insert().key.as_deref(), Some("Drums"));
+        desk.click("A");
+        desk.click("B   Bro EQ 7");
+        desk.find("LOW MID");
+        desk.click("Bro EQ 7");
+        desk.hover("Dynamics");
+        desk.click("Bro Gate");
+        let ids = |desk: &Desk| {
+            let list = desk.studio.doc.as_ref().unwrap().tracks[0].inserts.iter();
+            list.map(|i| i.plugin.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&desk), ["comp", "gate"]);
+        // This control changes the latency, so the session is prepared again.
+        let look = desk.find("Look ahead") + vec2(0., 28.);
+        desk.click_at(look);
+        let doc = desk.studio.doc.as_ref().unwrap();
+        assert_eq!(doc.tracks[0].inserts[1].params["look_ahead"], 1.);
+        desk.click("Vox");
+        desk.click("Drums");
+        desk.find("Choose a plug-in in the header above.");
+        desk.click("no insert");
+        desk.hover("Reverb");
+        desk.click("Bro Verb");
+        let doc = desk.studio.doc.as_ref().unwrap();
+        assert_eq!(doc.tracks[1].inserts[0].plugin, "verb");
+        desk.click("Bro Verb");
+        desk.click("no insert");
+        assert!(desk.studio.rack.open.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn an_untargeted_window_stays_when_another_opens() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "eq7"])?;
+        desk.studio.open_rack_at(0, 1);
+        assert_eq!(desk.studio.rack.open.len(), 1);
+        // It has a picture and no words, and is the last button of its size.
+        desk.find("Bypass");
+        let target = desk.ctx.viewport(|v| {
+            let rects = v.prev_pass.widgets.layers().flat_map(|(_, all)| all);
+            let same = rects.filter(|r| (r.rect.size() - vec2(17., 17.)).length() < 0.1);
+            let places = same.map(|r| r.rect.center());
+            places.max_by(|a, b| a.x.total_cmp(&b.x)).expect("Target")
+        });
+        desk.click_at(target);
+        desk.studio.open_rack_at(0, 0);
+        assert_eq!(desk.studio.rack.open.len(), 2);
+        desk.frame(vec![]);
+        assert_eq!(desk.studio.rack.open.len(), 2);
+        // Shift-click adds a window and leaves the target alone.
+        let target = desk.studio.rack.target;
+        desk.studio.answer(1, tracks::Ask::Another(0));
+        desk.studio.answer(1, tracks::Ask::Another(0));
+        assert_eq!(desk.studio.rack.open.len(), 3);
+        assert_eq!(desk.studio.rack.target, target);
+        Ok(())
+    }
+    #[test]
+    fn windows_still_follow_after_the_undo_of_a_color() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let app = &mut desk.studio;
+        let color = edits::Command::Color(edits::Paint::Tracks, Some([1, 2, 3]));
+        app.pick(0);
+        app.run(Action::Command(color))?;
+        app.run(Action::Undo(false))?;
+        assert!(app.rack.plan.is_none());
+        let mut next = app.doc.clone().unwrap();
+        let first = brotools_engine::Track::auxiliary("First".into());
+        next.tracks.insert(0, first);
+        let (path, pool) = (app.path.clone(), app.pool.clone());
+        app.refresh(next, path, pool)?;
+        assert_eq!(app.rack.open[0].track, 1);
+        Ok(())
+    }
+    #[test]
+    fn windows_and_settings_follow_their_inserts() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "comp"])?;
+        let ratio = |r: f32| Params::from([("ratio".into(), r)]);
+        let s = spec("comp").unwrap();
+        let app = &mut desk.studio;
+        let kept = app.rack.shelf.save_as(s, "Mine", &ratio(5.), None)?;
+        let file = kept.path.clone().unwrap();
+        app.rack.beside(0, 1);
+        desk.frame(vec![]);
+        let app = &mut desk.studio;
+        let mut rack = app.rack.open[1].clone();
+        let origin = Shelf::start("comp", kept.clone());
+        app.grant(&mut rack, Wish::Take(kept), Some(origin), None)?;
+        app.rack.open[1].browser = Some(Browser {
+            folder: None,
+            step: false,
+            seconds: 5.,
+            since: 0.,
+        });
+        // The first one moves later, and the second makes room.
+        app.change_chain(0, Change::Swap(0, 1))?;
+        let places = |app: &Studio| app.rack.open.iter().map(|r| r.slot).collect::<Vec<_>>();
+        assert_eq!(places(app), [1, 0]);
+        let origin = |app: &mut Studio, slot: usize| {
+            let insert = app.doc.as_ref().unwrap().tracks[0].inserts[slot].clone();
+            app.rack.shelf.origin((0, slot), &insert, None).preset
+        };
+        assert_eq!(origin(app, 0).path.as_ref(), Some(&file));
+        app.run(Action::Undo(false))?;
+        assert_eq!(places(app), [0, 1]);
+        assert_eq!(origin(app, 1).path.as_ref(), Some(&file));
+        // Another plug-in and a fresh one do not inherit the file.
+        app.change_chain(0, Change::Replace(1, "eq7"))?;
+        assert!(app.rack.open[1].browser.is_none());
+        app.change_chain(0, Change::Replace(1, "comp"))?;
+        assert!(origin(app, 1).path.is_none());
+        // Nor do the settings from before the file was loaded.
+        for _ in 0..3 {
+            app.run(Action::Undo(false))?;
+        }
+        assert!(origin(app, 1).path.is_none());
+        app.change_chain(0, Change::Remove(0))?;
+        assert_eq!(places(app), [0]);
+        // Turning to a place that has a window takes that window's place.
+        app.change_chain(0, Change::Add("gate"))?;
+        app.open_rack_at(0, 1);
+        desk.frame(vec![]);
+        desk.click("B");
+        desk.click("A   Bro Comp");
+        desk.frame(vec![]);
+        assert_eq!(places(&desk.studio), [0]);
+        Ok(())
+    }
+    #[test]
+    fn one_more_or_less_keeps_the_others() {
+        let make = |ids: &str| {
+            let all = ids.chars().map(|c| Insert::new(&c.to_string()));
+            all.collect::<Vec<_>>()
+        };
+        let went = |a: &str, b: &str| {
+            let all = moved(&make(a), &make(b)).into_iter();
+            all.map(|m| match m {
+                Some((n, true)) => n.to_string(),
+                Some((n, false)) => format!("{n}?"),
+                None => "-".into(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        assert_eq!(went("aab", "aa"), "0 1 -");
+        assert_eq!(went("aa", "aab"), "0 1");
+        assert_eq!(went("aab", "ab"), "0? - 1");
+        assert_eq!(went("ab", "aab"), "0? 2");
+        assert_eq!(went("abc", "bc"), "- 0 1");
+        assert_eq!(went("bc", "abc"), "1 2");
+        assert_eq!(went("abca", "baca"), "1 0 2 3");
+        assert_eq!(went("", "a"), "");
+        assert_eq!(went("a", ""), "-");
+        assert_eq!(went("ab", "ac"), "0 -");
+    }
+    #[test]
+    fn a_fresh_one_of_the_same_kind_leaves_nothing_to_the_old_one() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let app = &mut desk.studio;
+        app.change_chain(0, Change::Key(0, Some("Drums".into())))?;
+        app.change_chain(0, Change::Replace(0, "comp"))?;
+        let s = spec("comp").unwrap();
+        let kept = app.rack.shelf.save_as(s, "Plain", &Params::new(), None)?;
+        app.rack.shelf.came_from((0, 0), Shelf::start("comp", kept));
+        app.rack.open[0].browser = Some(Browser {
+            folder: None,
+            step: true,
+            seconds: 5.,
+            since: 0.,
+        });
+        // Choosing it once more is no replacement.
+        let mut rack = app.rack.open[0].clone();
+        app.grant(
+            &mut rack,
+            Wish::Chain(Change::Replace(0, "comp")),
+            None,
+            None,
+        )?;
+        assert!(rack.browser.as_ref().is_some_and(|b| b.step));
+        app.run(Action::Undo(false))?;
+        assert_eq!(desk.insert().key.as_deref(), Some("Drums"));
+        let insert = desk.insert().clone();
+        let app = &mut desk.studio;
+        assert!(
+            app.rack
+                .shelf
+                .origin((0, 0), &insert, None)
+                .file()
+                .is_none()
+        );
+        assert!(!app.rack.open[0].browser.as_ref().unwrap().step);
+        Ok(())
+    }
+    #[test]
+    fn undo_tells_equal_processors_apart() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "comp", "gate"])?;
+        let app = &mut desk.studio;
+        app.change_chain(0, Change::Key(0, Some("Drums".into())))?;
+        app.rack.beside(0, 1);
+        app.rack.open[1].browser = Some(Browser {
+            folder: None,
+            step: true,
+            seconds: 5.,
+            since: 0.,
+        });
+        app.change_chain(0, Change::Swap(0, 1))?;
+        app.run(Action::Undo(false))?;
+        // The key tells which one is which.
+        let places = |app: &Studio| app.rack.open.iter().map(|r| r.slot).collect::<Vec<_>>();
+        assert_eq!(places(app), [0, 1]);
+        assert!(app.rack.open[1].browser.is_some());
+        // A jump over a swap and other keys follows every step.
+        let key = |name: &str| Some(name.to_owned());
+        app.change_chain(0, Change::Swap(0, 1))?;
+        app.change_chain(0, Change::Key(0, key("Drums")))?;
+        app.change_chain(0, Change::Key(1, None))?;
+        let done = app.history.done();
+        app.run(Action::Recall(done - 3))?;
+        assert_eq!(places(app), [0, 1]);
+        // Equal ones that trade places change nothing.
+        app.change_chain(0, Change::Key(0, None))?;
+        let done = app.history.done();
+        app.change_chain(0, Change::Swap(0, 1))?;
+        assert_eq!((places(app), app.history.done()), (vec![0, 1], done));
+        // Undo elsewhere leaves them alone, and undo here stops the timer.
+        app.rack.open[1].browser.as_mut().unwrap().step = true;
+        app.change_chain(1, Change::Add("gate"))?;
+        app.run(Action::Undo(false))?;
+        let steps = |app: &Studio| app.rack.open[1].browser.as_ref().map(|b| b.step);
+        assert_eq!(steps(app), Some(true));
+        let insert = Insert {
+            bypass: false,
+            params: Params::from([("ratio".into(), 9.)]),
+            ..Insert::new("comp")
+        };
+        app.edit_insert(0, 1, insert);
+        app.commit_pending_mix();
+        app.run(Action::Undo(false))?;
+        assert_eq!(steps(app), Some(false));
+        Ok(())
+    }
+    #[test]
+    fn a_question_names_the_file_it_deletes() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let ratio = |r: f32| Params::from([("ratio".into(), r)]);
+        let s = spec("comp").unwrap();
+        let app = &mut desk.studio;
+        let first = app.rack.shelf.save_as(s, "A", &ratio(2.), None)?;
+        let second = app.rack.shelf.save_as(s, "B", &ratio(4.), None)?;
+        let mut rack = app.rack.open[0].clone();
+        let origin = |p: &Preset| Some(Shelf::start("comp", p.clone()));
+        app.grant(&mut rack, Wish::Delete, origin(&first), None)?;
+        app.grant(&mut rack, Wish::Delete, origin(&second), None)?;
+        assert!(!first.path.unwrap().exists() && second.path.unwrap().exists());
+        Ok(())
+    }
+    #[test]
+    fn listening_through_the_list_is_one_step_beside_other_moves() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "gate"])?;
+        let s = spec("comp").unwrap();
+        for (name, r) in [("A", 2.), ("B", 4.), ("C", 6.)] {
+            let params = Params::from([("ratio".into(), r)]);
+            desk.studio.rack.shelf.save_as(s, name, &params, None)?;
+        }
+        desk.studio.rack.open[0].browser = Some(Browser {
+            folder: None,
+            step: true,
+            seconds: 1.,
+            since: 0.,
+        });
+        for _ in 0..25 {
+            desk.frame(vec![]);
+        }
+        assert_eq!(desk.insert().params["ratio"], 4.);
+        assert_eq!(desk.studio.history.done(), 1);
+        // It waits for a fader that is held in the mixer.
+        let before = desk.insert().clone();
+        for _ in 0..12 {
+            desk.studio.rack.held = true;
+            desk.studio.mix_before = desk.studio.doc.clone();
+            desk.frame(vec![]);
+        }
+        assert_eq!(*desk.insert(), before);
+        desk.studio.commit_pending_mix();
+        // Another change in between ends the step.
+        desk.studio.change_chain(0, Change::Swap(0, 1))?;
+        desk.studio.change_chain(0, Change::Swap(0, 1))?;
+        for _ in 0..5 {
+            desk.frame(vec![]);
+        }
+        assert_eq!(desk.insert().params["ratio"], 6.);
+        assert_eq!(desk.studio.history.done(), 4);
+        desk.studio.run(Action::Undo(false))?;
+        assert_eq!(desk.insert().params["ratio"], 4.);
+        Ok(())
+    }
+    #[test]
+    fn a_drag_is_one_step_beside_an_idle_control_surface() -> Result<()> {
+        let mut desk = Desk::new(&["comp"])?;
+        let from = desk.find("Threshold") + vec2(0., 28.);
+        desk.frame(vec![egui::Event::PointerMoved(from)]);
+        desk.press(from, true);
+        for n in 1..=4 {
+            let to = from - vec2(0., 10. * n as f32);
+            desk.frame(vec![egui::Event::PointerMoved(to)]);
+            // The main window sees no pointer and closes the step.
+            desk.studio.commit_pending_mix();
+        }
+        desk.press(from - vec2(0., 40.), false);
+        desk.frame(vec![]);
+        assert_eq!(desk.studio.history.done(), 1);
+        desk.drag(from, vec2(0., 20.));
+        assert_eq!(desk.studio.history.done(), 2);
+        desk.studio.run(Action::Undo(false))?;
+        desk.studio.run(Action::Undo(false))?;
+        assert!(desk.insert().params.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn a_control_held_while_a_take_starts_changes_nothing() -> Result<()> {
+        let mut desk = Desk::new(&["pitch"])?;
+        let from = desk.find("Grain") + vec2(0., 28.);
+        let up = from - vec2(0., 40.);
+        for held in [true, false] {
+            desk.free = true;
+            desk.frame(vec![egui::Event::PointerMoved(from)]);
+            desk.press(from, true);
+            desk.frame(vec![egui::Event::PointerMoved(up)]);
+            desk.frame(vec![]);
+            desk.free = !held;
+            desk.press(up, false);
+            desk.frame(vec![]);
+            // Without a take the same movement counts.
+            let changed = !desk.insert().params.is_empty();
+            assert_eq!(changed, !held);
+            assert_eq!(desk.studio.history.done(), usize::from(!held));
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_sound_file_is_chosen_checked_and_cleared() -> Result<()> {
+        let mut desk = Desk::new(&["space"])?;
+        desk.find("no file");
+        let folder = desk.dir.path().join("Song");
+        fs::create_dir_all(&folder)?;
+        let wav = |name: &str, rate: u32| -> Result<PathBuf> {
+            let path = folder.join(name);
+            let form = hound::WavSpec {
+                channels: 1,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut file = hound::WavWriter::create(&path, form)?;
+            file.write_sample(9000i16)?;
+            file.finalize()?;
+            Ok(path)
+        };
+        let (hall, slow) = (wav("Hall.wav", 48_000)?, wav("Slow.wav", 44_100)?);
+        let broken = folder.join("Broken.wav");
+        fs::write(&broken, "not a sound")?;
+        let load = |desk: &mut Desk, file: &Path| {
+            let mut rack = desk.studio.rack.open[0].clone();
+            desk.studio.load_sound(&mut rack, Some(file));
+            desk.studio.rack.open[0] = rack;
+        };
+        let says = |desk: &mut Desk, words: &str| {
+            let all = desk.texts();
+            let all = all.iter().map(|t| t.0.as_str()).collect::<Vec<_>>();
+            assert!(all.iter().any(|t| t.contains(words)), "{words}: {all:?}");
+        };
+        load(&mut desk, &hall);
+        desk.find("Hall.wav");
+        let media = |desk: &Desk| desk.insert().impulse.as_ref().map(|i| i.media.clone());
+        assert_eq!(media(&desk), Some("Hall.wav".into()));
+        // Files that cannot be used leave the old one.
+        load(&mut desk, &slow);
+        says(&mut desk, "44100 Hz");
+        load(&mut desk, &broken);
+        says(&mut desk, "Not loaded: this file cannot be read");
+        assert_eq!(media(&desk), Some("Hall.wav".into()));
+        // Choosing the one in use again is no step.
+        let sum = brotools_engine::file_sha256(&hall)?;
+        let kept = |desk: &Desk| desk.insert().impulse.as_ref().unwrap().sha256.clone();
+        assert_eq!(kept(&desk), Some(sum.clone()));
+        let done = desk.studio.history.revision();
+        load(&mut desk, &hall);
+        assert_eq!(desk.studio.history.revision(), done);
+        // Unless it holds something else, which is told and not taken.
+        let first = fs::read(&hall)?;
+        let mut other = first.clone();
+        *other.last_mut().unwrap() ^= 1;
+        fs::write(&hall, &other)?;
+        load(&mut desk, &hall);
+        says(&mut desk, "Not loaded: media changed on disk");
+        assert_eq!(kept(&desk), Some(sum));
+        fs::write(&hall, &first)?;
+        load(&mut desk, &slow);
+        fs::remove_file(&hall)?;
+        // A refused choice does not hide what becomes of the file in use.
+        desk.studio.rack.open[0].sound.look_again();
+        says(
+            &mut desk,
+            "This file is missing. Choose another or clear it.",
+        );
+        desk.click("Clear");
+        assert_eq!(media(&desk), None);
+        // One step back, once the file is there again.
+        assert!(desk.studio.run(Action::Undo(false)).is_err());
+        wav("Hall.wav", 48_000)?;
+        desk.studio.run(Action::Undo(false))?;
+        assert_eq!(media(&desk), Some("Hall.wav".into()));
+        desk.studio.run(Action::Undo(true))?;
+        desk.find("no file");
+        Ok(())
+    }
+    #[test]
+    fn nothing_in_a_plug_in_window_is_cut_off() -> Result<()> {
+        for s in CATALOG {
+            let high = Face::new(s).size.y;
+            assert!(high <= TALLEST, "{} is {high} high", s.id);
+            let mut desk = Desk::new(&[s.id])?;
+            for (words, place, clip) in desk.texts() {
+                let place = place.shrink(1.5);
+                assert!(
+                    clip.contains_rect(place) || words.is_empty(),
+                    "{}: {words} at {place:?} in {clip:?}",
+                    s.id
+                );
+            }
+        }
+        Ok(())
     }
 }

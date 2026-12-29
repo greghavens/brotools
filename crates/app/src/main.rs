@@ -1,14 +1,20 @@
 mod audio_io;
 mod desktop;
+mod listen;
 mod monitor;
+mod multitrack;
 mod notices;
+mod overdub;
 mod record;
+mod retime;
+mod stage;
 use brotools_engine::{Mixer, Player, Result, Session};
 use cpal::{
     FromSample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use notices::Notices;
+use stage::{Out, Playback};
 use std::{
     io::BufRead,
     path::{Path, PathBuf},
@@ -16,7 +22,7 @@ use std::{
         Arc,
         atomic::{
             AtomicBool, AtomicU64,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
     thread,
@@ -152,20 +158,15 @@ fn main() -> Result<()> {
 fn devices() -> Result<()> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
-    let host = cpal::default_host();
-    for dev in host.devices()? {
-        let Ok(id) = dev.id() else { continue };
-        let description = dev
-            .description()
-            .map(|d| d.name().to_owned())
-            .unwrap_or_else(|_| "(unnamed)".into());
-        if let Err(e) = writeln!(out, "{id}  {description}") {
+    for dev in audio_io::enumerate()?.endpoints {
+        if let Err(e) = writeln!(out, "{}  {}", dev.id, dev.name) {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 return Ok(());
             }
             return Err(e.into());
         }
     }
+    let host = cpal::default_host();
     let defaults = [
         ("input", host.default_input_device()),
         ("output", host.default_output_device()),
@@ -178,32 +179,6 @@ fn devices() -> Result<()> {
     Ok(())
 }
 
-fn output(
-    player: Player,
-    id: Option<&str>,
-    block: Option<u32>,
-    pick: Option<audio_io::Pick>,
-) -> Result<Playback> {
-    let device = audio_io::resolve(id, false)?;
-    let configs = device.supported_output_configs()?;
-    let config = audio_io::choose_output(configs, player.sample_rate(), block, pick);
-    let config = config.ok_or_else(|| {
-        let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
-        format!("device cannot play at the session rate and requested buffer size{pair}")
-    })?;
-    let first = pick.map_or(0, |p| usize::from(p.first));
-    let format = config.sample_format();
-    let config = audio_io::stream_config(config, block);
-    println!("{} {format:?} {config:?}", device.id()?);
-    match format {
-        SampleFormat::F32 => stream::<f32>(player, device, config, first),
-        SampleFormat::I32 => stream::<i32>(player, device, config, first),
-        SampleFormat::I24 => stream::<cpal::I24>(player, device, config, first),
-        SampleFormat::I16 => stream::<i16>(player, device, config, first),
-        _ => unreachable!(),
-    }
-}
-
 /// The desktop is in the middle of publishing a seek.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Contested;
@@ -211,17 +186,24 @@ struct Contested;
 struct Control {
     notices: Notices,
     position: AtomicU64,
-    peak: AtomicU64,
     command: AtomicU64,
     seek_generation: AtomicU64,
     seek_target: AtomicU64,
     seek_applied: AtomicU64,
     retire: AtomicBool,
-    failed: AtomicBool,
+    /// One more than the frame it was told to retire at, once it has seen that.
+    left: AtomicU64,
+    /// Ends this one, those it follows and those that follow it.
+    halt: Arc<AtomicBool>,
     done: AtomicBool,
     heartbeat: AtomicU64,
 }
 impl Control {
+    /// Ends the playback, whichever of its players is heard by now.
+    fn end(&self) {
+        self.retire.store(true, Relaxed);
+        self.halt.store(true, Relaxed);
+    }
     // The desktop is the sole producer. Odd generations mean an update is
     // in flight. The callback defers a contested read instead of spinning.
     fn seek(&self, frame: u64) {
@@ -278,6 +260,15 @@ impl Control {
         self.requested_seek()
             .map_or_else(|| self.position.load(Relaxed), |(_, frame)| frame)
     }
+    /// How far it has played, or is to go on from. Between two blocks this is
+    /// exact, for a player that takes its place.
+    fn reached(&self) -> u64 {
+        let played = || match self.left.load(Relaxed) {
+            0 => self.position.load(Relaxed),
+            left => left - 1,
+        };
+        self.requested_seek().map_or_else(played, |s| s.1)
+    }
     fn publish_position(&self, frame: u64, applied: Option<u64>) {
         self.position.store(frame, Relaxed);
         if let Some(generation) = applied {
@@ -288,12 +279,6 @@ impl Control {
 const PLAY: u64 = u64::MAX;
 const PAUSE: u64 = PLAY - 1;
 const STOP: u64 = PLAY - 2;
-struct Playback {
-    _stream: cpal::Stream,
-    ctrl: Arc<Control>,
-    mixer: Mixer,
-    inserts: brotools_engine::plugins::Controls,
-}
 // A natural end pauses the renderer, while play intent survives until
 // the device drains. A seek can arrive during the transition itself.
 fn transport_command(p: &mut Player, playing: &mut bool, cmd: u64) {
@@ -319,90 +304,215 @@ fn transport_command(p: &mut Player, playing: &mut bool, cmd: u64) {
         }
     }
 }
-fn stream<T: SizedSample + FromSample<f32>>(
-    mut p: Player,
-    device: cpal::Device,
-    config: cpal::StreamConfig,
-    first: usize,
-) -> Result<Playback> {
-    let channels = usize::from(config.channels);
-    p.enable_monitoring();
-    let mixer = p.mixer();
-    let inserts = p.controls();
-    let ctrl = Arc::new(Control::default());
-    ctrl.position.store(p.position(), Relaxed);
-    let rt = ctrl.clone();
-    let errors = ctrl.clone();
-    p.play();
-    let mut scratch = [[0.; 2]; 1024];
-    let mut drain_until = None;
-    let mut transition = monitor::Transition::default();
-    let mut retiring = false;
-    let mut playing = true;
-    let stream = device.build_output_stream(
-        config,
-        move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
-            rt.heartbeat.fetch_add(1, Relaxed);
-            let mut applied = None;
-            let commands = if !retiring && rt.retire.load(Relaxed) {
-                retiring = true;
-                [STOP, 0]
-            } else if retiring || rt.done.load(Relaxed) {
-                [0; 2]
-            } else {
-                let (command, seek) = rt.take();
-                applied = seek.map(|s| s.0);
-                [command, seek.map_or(0, |s| s.1 + 1)]
-            };
-            if commands != [0; 2] {
-                transition.restart(p.sample_rate());
-                drain_until = None;
+/// How much of the time that the audio lasts is spent on it. Callbacks can be
+/// as short as one frame, where any interruption would look like an overload,
+/// so they are taken together until they last long enough.
+#[derive(Default)]
+struct Gauge {
+    spent: Duration,
+    samples: u64,
+}
+impl Gauge {
+    const SPAN: u64 = 100;
+    /// Thousandths, each time a hundredth of a second is complete. A stream
+    /// has `second` samples in a second.
+    fn add(&mut self, spent: Duration, samples: usize, second: u64) -> Option<u64> {
+        self.spent = self.spent.saturating_add(spent);
+        self.samples = self.samples.saturating_add(samples as u64);
+        if self.samples.saturating_mul(Self::SPAN) < second {
+            return None;
+        }
+        let done = std::mem::take(self);
+        let spent = done.spent.as_micros().saturating_mul(second.into());
+        let load = spent / u128::from(done.samples).saturating_mul(1000).max(1);
+        Some(u64::try_from(load).unwrap_or(u64::MAX))
+    }
+}
+#[test]
+fn callbacks_are_measured_against_the_time_they_have() {
+    let mut gauge = Gauge::default();
+    let ms = Duration::from_millis;
+    // 480 stereo frames at 48 kHz last 10 ms.
+    assert_eq!(gauge.add(ms(5), 960, 96_000), Some(500));
+    assert_eq!(gauge.add(ms(20), 960, 96_000), Some(2000));
+    // Rates that are no whole thousands count in full.
+    let spent = Duration::from_micros(9010);
+    assert_eq!(gauge.add(spent, 882, 88_200), Some(901));
+    // One slow frame among many quick ones is no overload.
+    let mut heard = vec![];
+    for n in 0..480 {
+        let spent = Duration::from_micros(if n == 7 { 1000 } else { 2 });
+        heard.extend(gauge.add(spent, 2, 96_000));
+    }
+    assert_eq!(heard, [195]);
+    assert!(gauge.add(Duration::MAX, 0, 0).is_some());
+}
+/// One player on the output stage.
+struct Renderer {
+    player: Player,
+    ctrl: Arc<Control>,
+    /// Ties a take to what is heard.
+    clock: Option<Arc<overdub::Clock>>,
+    /// It goes on from where this one is when it starts.
+    follows: Option<Arc<Control>>,
+    drain_until: Option<cpal::StreamInstant>,
+    transition: monitor::Transition,
+    retiring: bool,
+    playing: bool,
+    applied: Option<u64>,
+    /// Live inputs sound through its buses in this block.
+    carries: bool,
+    /// They did in the last one.
+    fed: bool,
+    /// How much of them its output holds, now and when it last changed over.
+    share: [f32; 2],
+    /// When its take lets the inputs in, if not all the time.
+    cue: Option<stage::Cue>,
+}
+impl Renderer {
+    fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
+        player.enable_monitoring();
+        ctrl.position.store(player.position(), Relaxed);
+        player.play();
+        Self {
+            player,
+            ctrl,
+            clock,
+            follows: None,
+            drain_until: None,
+            transition: monitor::Transition::default(),
+            retiring: false,
+            playing: true,
+            applied: None,
+            carries: false,
+            fed: false,
+            share: [0.; 2],
+            cue: None,
+        }
+    }
+    /// Between two blocks, before its first one.
+    fn catch_up(&mut self) {
+        if let Some(old) = &self.follows {
+            self.player.go_on(old.reached());
+            self.player.play();
+            self.ctrl.position.store(self.player.position(), Relaxed);
+        }
+    }
+    /// Asked to end, and silent by now.
+    fn faded(&self) -> bool {
+        self.retiring && self.transition.finished()
+    }
+    /// The device skipped or changed since the last block.
+    fn trouble(&self, kind: cpal::ErrorKind, count: u64) {
+        if kind == cpal::ErrorKind::Xrun
+            && let Some(clock) = &self.clock
+        {
+            clock.missed_output();
+        }
+        let at = self.ctrl.position.load(Relaxed);
+        self.ctrl.notices.add(kind, count, at);
+    }
+    /// Before the first sample of a block of `count` frames.
+    fn begin(&mut self, count: usize, time: cpal::OutputStreamTimestamp, now: Instant) {
+        let rt = &self.ctrl;
+        rt.heartbeat.fetch_add(1, Relaxed);
+        self.applied = None;
+        let commands = if !self.retiring && (rt.retire.load(Relaxed) || rt.halt.load(Relaxed)) {
+            self.retiring = true;
+            // Stopping goes back to the start.
+            rt.left.store(self.player.position() + 1, Relaxed);
+            [STOP, 0]
+        } else if self.retiring || rt.done.load(Relaxed) {
+            [0; 2]
+        } else {
+            let (command, seek) = rt.take();
+            self.applied = seek.map(|s| s.0);
+            [command, seek.map_or(0, |s| s.1 + 1)]
+        };
+        if let Some(clock) = &self.clock {
+            // Playing on is the only command that leaves a take in place.
+            if commands != [0; 2] && !(commands == [PLAY, 0] && self.playing) {
+                clock.moved();
             }
-            for command in commands {
-                transport_command(&mut p, &mut playing, command);
+            clock.playing(count, now, time.playback.duration_since(time.callback));
+        }
+        if commands != [0; 2] {
+            self.change();
+            self.drain_until = None;
+        }
+        for command in commands {
+            transport_command(&mut self.player, &mut self.playing, command);
+        }
+        if self.drain_until.is_some_and(|end| time.callback >= end) {
+            // Whoever sees this also sees how far it got.
+            self.ctrl.done.store(true, Release)
+        }
+        // Past the end the inputs go back to their own buses.
+        let goes_on = self.playing && !self.retiring && !self.player.finished();
+        if self.fed && !goes_on {
+            if commands == [0; 2] {
+                self.change();
             }
-            let time = info.timestamp();
-            if drain_until.is_some_and(|end| time.callback >= end) {
-                rt.done.store(true, Relaxed)
-            }
-            let mut peak = 0f32;
-            for chunk in out.chunks_mut(scratch.len() * channels) {
-                let frames = &mut scratch[..chunk.len() / channels];
-                p.render(frames);
-                transition.apply(frames);
-                peak = peak.max(audio_io::place(chunk, channels, first, frames));
-            }
-            rt.publish_position(p.position(), applied);
-            rt.peak.fetch_max(u64::from(peak.to_bits()), Relaxed);
-            if (retiring || (playing && p.finished()))
-                && transition.finished()
-                && drain_until.is_none()
-            {
-                drain_until = time.playback.checked_add(Duration::from_secs_f64(
-                    out.len() as f64 / (channels as f64 * p.sample_rate() as f64),
-                ));
-            }
-        },
-        move |error| {
-            if !errors
-                .notices
-                .recoverable(error.kind(), errors.position.load(Relaxed))
-            {
-                errors.failed.store(true, Relaxed);
-            }
-        },
-        None,
-    )?;
-    stream.play()?;
-    Ok(Playback {
-        _stream: stream,
-        ctrl,
-        mixer,
-        inserts,
-    })
+            self.fed = false;
+        }
+        self.carries = goes_on && self.player.takes_live();
+    }
+    fn change(&mut self) {
+        self.transition.restart(self.player.sample_rate());
+        self.share[1] = self.share[0];
+    }
+    /// What the next `count` frames hold for the key inputs of live strips, and
+    /// when those strips hear their inputs.
+    fn beside(&mut self, count: usize) -> (Option<&brotools_engine::Feed>, Option<&stage::Cue>) {
+        let keys = match self.carries {
+            true => self.player.render_keys(count),
+            false => None,
+        };
+        (keys, self.cue.as_ref())
+    }
+    /// Notes in `taken` how much of the live inputs each frame holds, so that
+    /// their own buses can make up for the rest.
+    fn fill(
+        &mut self,
+        frames: &mut [[f32; 2]],
+        live: &[&brotools_engine::Feed],
+        taken: &mut [f32],
+    ) {
+        let live = if self.carries { live } else { &[] };
+        self.fed |= !live.is_empty();
+        // Plug-ins may hold them back for a while after a seek.
+        let level = self.player.live_level();
+        self.player.render_with(frames, live);
+        if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
+            cue.gone += frames.len() as u64;
+        }
+        for (n, taken) in taken.iter_mut().enumerate() {
+            let level = if self.carries { level(n) } else { 0. };
+            let old = self.transition.left(n);
+            self.share[0] = self.share[1] * old + level * (1. - old);
+            *taken += self.share[0];
+        }
+        self.transition.apply(frames);
+    }
+    /// After the last sample of the block.
+    fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {
+        self.ctrl
+            .publish_position(self.player.position(), self.applied);
+        // An overdub may run past the last clip, so only retiring ends it.
+        let ended = self.clock.is_none() && self.playing && self.player.finished();
+        if (self.retiring || ended && !self.fed)
+            && self.transition.finished()
+            && self.drain_until.is_none()
+        {
+            self.drain_until = time.playback.checked_add(Duration::from_secs_f64(
+                count as f64 / f64::from(self.player.sample_rate()),
+            ));
+        }
+    }
 }
 fn play(player: Player, id: Option<&String>) -> Result<()> {
-    let playback = output(player, id.map(String::as_str), None, None)?;
+    let mut out = Out::open(id.map(String::as_str), player.sample_rate(), None, None)?;
+    let playback = out.play(player, None)?;
     let ctrl = &playback.ctrl;
     println!("Commands are pause, play, seek FRAME, stop (rewind), quit");
     let input = ctrl.clone();
@@ -449,7 +559,7 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
             eprintln!("{summary}");
             previous = summary;
         }
-        if ctrl.failed.load(Relaxed) {
+        if playback.failed() {
             return Err("output stream error".into());
         }
         if ctrl.heartbeat.swap(0, Relaxed) > 0 {
@@ -487,6 +597,13 @@ mod tests {
     fn pause_and_seek_apply_before_the_next_sample() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
@@ -584,6 +701,13 @@ mod tests {
     fn seek_after_last_sample_resumes_until_explicit_pause() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             sample_rate: 48000,
             version: 1,
             tracks: vec![],

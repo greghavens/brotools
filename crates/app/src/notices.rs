@@ -12,16 +12,21 @@ pub(super) struct Notices {
 }
 
 impl Notices {
-    pub fn recoverable(&self, kind: ErrorKind, frame: u64) -> bool {
+    #[cfg(test)]
+    pub fn xruns(&self) -> u64 {
+        self.xruns.load(Relaxed)
+    }
+    /// So many of one kind at once.
+    pub fn add(&self, kind: ErrorKind, count: u64, frame: u64) -> bool {
         match kind {
             ErrorKind::Xrun => {
                 let _ = self
                     .first
                     .compare_exchange(0, frame.saturating_add(1), Relaxed, Relaxed);
-                self.xruns.fetch_add(1, Release);
+                self.xruns.fetch_add(count, Release);
             }
             ErrorKind::DeviceChanged => {
-                self.changes.fetch_add(1, Relaxed);
+                self.changes.fetch_add(count, Relaxed);
             }
             ErrorKind::RealtimeDenied => self.denied.store(true, Relaxed),
             _ => return false,
@@ -53,12 +58,12 @@ mod tests {
     #[test]
     fn notices_keep_first_position_and_distinguish_disconnects() {
         let n = Notices::default();
-        assert!(n.recoverable(ErrorKind::RealtimeDenied, 0));
-        assert!(n.recoverable(ErrorKind::DeviceChanged, 4));
-        assert!(n.recoverable(ErrorKind::Xrun, 64));
-        assert!(n.recoverable(ErrorKind::Xrun, 128));
-        assert!(!n.recoverable(ErrorKind::DeviceNotAvailable, 256));
-        assert!(!n.recoverable(ErrorKind::StreamInvalidated, 256));
+        assert!(n.add(ErrorKind::RealtimeDenied, 1, 0));
+        assert!(n.add(ErrorKind::DeviceChanged, 1, 4));
+        assert!(n.add(ErrorKind::Xrun, 1, 64));
+        assert!(n.add(ErrorKind::Xrun, 1, 128));
+        assert!(!n.add(ErrorKind::DeviceNotAvailable, 1, 256));
+        assert!(!n.add(ErrorKind::StreamInvalidated, 1, 256));
         let s = n.summary();
         assert!(
             s.contains("2 xrun")

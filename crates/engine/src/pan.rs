@@ -1,5 +1,5 @@
 //! Independent placement of both sides of a strip in the stereo field.
-use super::Frame;
+use super::{Frame, Session};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -21,7 +21,7 @@ impl Pan {
             && (-6.1..=0.0).contains(&self.center)
     }
     /// Output of the left input, then of the right.
-    pub(super) fn spread(self) -> [Frame; 2] {
+    pub fn spread(self) -> [Frame; 2] {
         if !self.valid() {
             return [[0.; 2]; 2];
         }
@@ -44,6 +44,49 @@ impl Pan {
         };
         let spot = |at: f32| zero(at, place(at));
         [spot(self.left), self.right.map_or([0.; 2], spot)]
+    }
+}
+/// How much quieter each side is at the center than fully left or right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanDepth {
+    #[serde(rename = "-2.5")]
+    Early,
+    #[default]
+    #[serde(rename = "-3")]
+    Power,
+    #[serde(rename = "-4.5")]
+    British,
+    #[serde(rename = "-6")]
+    Mono,
+}
+impl PanDepth {
+    pub const ALL: [Self; 4] = [Self::Early, Self::Power, Self::British, Self::Mono];
+
+    pub fn decibels(self) -> f32 {
+        match self {
+            Self::Early => -2.5,
+            Self::Power => -3.,
+            Self::British => -4.5,
+            Self::Mono => -6.,
+        }
+    }
+    pub(super) fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+}
+impl Session {
+    /// Give all pans another center. One that does not follow the session, such
+    /// as a mono signal held on both sides, keeps its own.
+    pub fn set_pan_depth(&mut self, to: PanDepth) {
+        let from = std::mem::replace(&mut self.pan_depth, to).decibels();
+        for track in &mut self.tracks {
+            let sends = track.routing.sends.iter_mut().map(|s| &mut s.pan);
+            for pan in sends.chain([&mut track.pan]).flatten() {
+                if pan.center == from {
+                    pan.center = to.decibels();
+                }
+            }
+        }
     }
 }
 /// Both inputs unchanged.
@@ -82,5 +125,41 @@ mod tests {
             center: -3.,
         };
         assert_eq!(both.spread(), THROUGH);
+    }
+    #[test]
+    fn the_depth_moves_every_pan_that_follows_the_session() {
+        let read = |text: &str| serde_json::from_str::<Session>(text).unwrap();
+        let mut doc = read(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#);
+        let pan = |center| {
+            Some(Pan {
+                left: 0.,
+                right: None,
+                center,
+            })
+        };
+        for center in [-3., 0.] {
+            let mut track = crate::Track::auxiliary(format!("{center}"));
+            track.pan = pan(center);
+            track.routing.sends.push(crate::Send {
+                pan: pan(center),
+                ..Default::default()
+            });
+            doc.tracks.push(track);
+        }
+        doc.tracks.push(crate::Track::auxiliary("Plain".into()));
+        let first = doc.clone();
+        assert!(!serde_json::to_string(&doc).unwrap().contains("pan_depth"));
+        for depth in PanDepth::ALL {
+            doc.set_pan_depth(depth);
+            let level = depth.decibels();
+            for (track, center) in doc.tracks.iter().zip([pan(level), pan(0.), None]) {
+                assert_eq!(track.pan, center);
+                assert!(track.routing.sends.iter().all(|s| s.pan == center));
+            }
+            let text = serde_json::to_string(&doc).unwrap();
+            assert_eq!(read(&text), doc);
+        }
+        doc.set_pan_depth(PanDepth::default());
+        assert_eq!(doc, first);
     }
 }

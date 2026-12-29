@@ -307,6 +307,13 @@ impl AudioSuite {
         bus.inserts = vec![insert];
         list.push(bus);
         Ok(Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: doc.version,
             locations: vec![],
             minimum_frames: Some(span.end - span.start),
@@ -854,6 +861,13 @@ impl<'a> Work<'a> {
         let mut track = lone("AudioSuite".into());
         track.clips = clips;
         let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: self.doc.version,
             locations: vec![],
             minimum_frames: Some(total),

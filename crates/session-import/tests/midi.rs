@@ -398,3 +398,69 @@ fn native_patch_is_seek_stable_bounded_and_independent_of_smf_events() -> Result
     assert!(doc.prepare(&input).is_err());
     Ok(())
 }
+
+#[test]
+fn a_tempo_map_of_its_own_is_exported() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut doc = brotools_engine::Session {
+        version: 1,
+        sample_rate: 48_000,
+        locations: vec![],
+        minimum_frames: None,
+        tracks: vec![],
+        grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
+        bit_depth: Default::default(),
+        song: None,
+        split_stereo: false,
+        container: Default::default(),
+    };
+    let mut keys = brotools_engine::Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(brotools_engine::midi::MidiTrack::empty(480, "Keys"));
+    doc.tracks.push(keys);
+    let at = |bar| brotools_engine::Beat {
+        place: brotools_engine::Place {
+            bar,
+            beat: 1,
+            tick: 0,
+        },
+        meter: Default::default(),
+    };
+    doc.identify_beat(700..80_700, at(1), at(2))?;
+    let path = dir.path().join("map.mid");
+    export_midi(&doc, &path)?;
+    let back = read_midi(&path, 48_000)?;
+    let score = brotools_engine::midi::Score::compile(&back)?;
+    // The file begins at bar 1.
+    assert_eq!(score.frame_at_tick(1_920)?, 80_000);
+    Ok(())
+}
+#[test]
+fn a_gap_no_midi_file_can_hold_is_not_exported() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("map.mid");
+    std::fs::write(
+        &source,
+        file(&[0, 0x90, 60, 100, 96, 0x80, 60, 0, 0, 0xff, 0x2f, 0]),
+    )?;
+    let mut doc = read_midi(&source, 48_000)?;
+    let place = brotools_engine::Place {
+        bar: 1,
+        beat: 1,
+        tick: 0,
+    };
+    let beat = brotools_engine::Beat {
+        place,
+        meter: Default::default(),
+    };
+    doc.identify_beat(0..0, beat, beat)?;
+    for tick in [1 << 28, 1 << 32] {
+        let mut doc = doc.clone();
+        doc.set_tempo(tick, Some(400_000))?;
+        let path = dir.path().join("far.mid");
+        assert!(export_midi(&doc, &path).is_err() && !path.exists());
+    }
+    Ok(())
+}

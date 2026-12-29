@@ -21,21 +21,24 @@ pub enum Snap {
     End(u64),
 }
 
+/// How far each clip moves.
+pub type ClipMoves = BTreeMap<(usize, usize), i64>;
+
 fn between(from: u64, to: u64) -> Result<i64> {
     let by = i128::from(to) - i128::from(from);
     i64::try_from(by).map_err(|_| "move exceeds the timeline".into())
 }
 
 impl Session {
-    /// Where the session ends.
+    /// Where the session ends. What frozen tracks hold counts as well.
     pub(super) fn end(&self) -> Result<u64> {
-        let clips = self.tracks.iter().flat_map(|t| &t.clips);
+        let clips = self.tracks.iter().flat_map(Track::recordings);
         let last = clips.map(|c| c.span().end).max().unwrap_or(0);
         let least = self.minimum_frames.unwrap_or(0);
         Ok(last.max(least).max(Score::compile(self)?.end))
     }
     /// Move clips by their own distance each. Expects complete groups.
-    fn displace(&mut self, moves: &BTreeMap<(usize, usize), i64>) -> Result<()> {
+    fn displace(&mut self, moves: &ClipMoves) -> Result<()> {
         self.staged(|doc| {
             let mut tracks = BTreeSet::new();
             for (&(t, c), &by) in moves.iter().filter(|m| *m.1 != 0) {
@@ -98,6 +101,10 @@ impl Session {
     }
     /// Move a selection as a block, up against a neighbour or a position.
     pub fn snap_clips(&mut self, clips: &Clips, to: Snap) -> Result<()> {
+        self.displace(&self.snap_moves(clips, to)?)
+    }
+    /// How far that moves each clip.
+    pub fn snap_moves(&self, clips: &Clips, to: Snap) -> Result<ClipMoves> {
         let whole = self.whole_clips(clips)?;
         let span = self.clip_range(&whole)?;
         let all = match to {
@@ -151,11 +158,15 @@ impl Session {
                 }
             }
         }
-        self.displace(&moves)
+        Ok(moves)
     }
     /// Move each clip to the nearest line of the grid, by its sync point if it
     /// has one.
     pub fn quantize_clips(&mut self, clips: &Clips, grid: Grid) -> Result<()> {
+        self.displace(&self.grid_moves(clips, grid)?)
+    }
+    /// How far that moves each clip.
+    pub fn grid_moves(&self, clips: &Clips, grid: Grid) -> Result<ClipMoves> {
         if grid == Grid::Slip {
             return Err("choose a grid value first".into());
         }
@@ -171,7 +182,7 @@ impl Session {
             let by = between(at, score.snap(at, self.sample_rate, grid))?;
             moves.extend(members.into_iter().map(|c| (c, by)));
         }
-        self.displace(&moves)
+        Ok(moves)
     }
 
     /// Lay copies of a range behind it, in place of what plays there. With

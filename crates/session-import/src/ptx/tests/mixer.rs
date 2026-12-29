@@ -3,9 +3,12 @@ use super::*;
 use brotools_engine::{Pan, Track};
 use serde_json::json;
 
+mod drawn;
+pub(super) mod names;
+
 const TAG: [u8; 4] = [0x2a, 0, 0, 0];
 
-fn id(n: u8) -> [u8; 8] {
+pub(super) fn id(n: u8) -> [u8; 8] {
     [n, 1, 2, 3, 4, 5, 6, 7]
 }
 /// Each point starts a segment of its own, or all share the first one.
@@ -83,6 +86,15 @@ struct Feed<'a> {
     mutes: &'a [(u64, i32)],
     /// Moves of the left panner.
     drift: &'a [(u64, i32)],
+    base: Base,
+}
+/// How the lanes of a feed count time.
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    Samples,
+    Musical,
+    /// There are no lanes for volume and mutes.
+    Missing,
 }
 const MAIN: (&str, u8) = ("Main", 100);
 const PLAIN_FEED: Feed = Feed {
@@ -95,6 +107,7 @@ const PLAIN_FEED: Feed = Feed {
     volumes: &[(0, 0)],
     mutes: &[(0, 0)],
     drift: &[],
+    base: Base::Samples,
 };
 impl Feed<'_> {
     fn bytes(&self) -> Vec<u8> {
@@ -108,8 +121,13 @@ impl Feed<'_> {
         values.resize(78, 0);
         values.push(u8::from(self.follows));
         let mut body = block(0x1029, 1, &values);
-        body.extend(lane(0x260a, self.volumes, true));
-        body.extend(lane(0x260a, self.mutes, false));
+        if self.base != Base::Missing {
+            let mut volumes = lane(0x260a, self.volumes, true);
+            // Behind the block's own nine bytes and the size of the lane.
+            volumes[17] = u8::from(self.base == Base::Musical);
+            body.extend(volumes);
+            body.extend(lane(0x260a, self.mutes, false));
+        }
         for n in 0..2 {
             let at = self.pans.get(n).map(|p| match self.drift {
                 [_, ..] if n == 0 => lane(0x260a, self.drift, false),
@@ -207,7 +225,7 @@ fn plugin(name: &str, codes: &[u8; 12]) -> Vec<u8> {
 }
 fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
     let mut names = vec![0; 16];
-    names.extend((strips.len() as u32).to_le_bytes());
+    let mut listed = (strips.len() as u32).to_le_bytes().to_vec();
     let mut rows = Vec::new();
     for (n, s) in (1..).zip(strips) {
         let mut row = vec![0, 0];
@@ -215,9 +233,11 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
         row.extend([0; 6]);
         row.extend(TAG);
         row.extend(id(n));
-        names.extend(block(0x251a, 1, &row));
+        listed.extend(block(0x251a, 1, &row));
         rows.push(s.bytes(n));
     }
+    // All tracks are in there twice.
+    names.extend([&listed[..], &listed].concat());
     vec![
         list(
             0x2603,
@@ -648,9 +668,8 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     let strips = sources(vec![feed], vec![PLAIN_FEED]);
     let (raw, dir) = converted(tables(&strips), check::matches);
     let project = dir.path().join("Song.brotools");
-    let save = |now: &Session| super::super::save(&raw, dir.path(), true, &project, now).unwrap();
-    let song = dir.path().join("Song.ptx");
-    let (mut now, _) = super::super::open(&song, dir.path(), true, &project).unwrap();
+    let save = |now: &Session| saved(&raw, dir.path(), &project, now);
+    let (mut now, _) = super::super::open(&raw, dir.path(), true, &project).unwrap();
     // Without edits not a byte changes.
     assert_eq!(save(&now), (raw.clone(), vec![]));
 
@@ -672,6 +691,7 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     assert_eq!(lost, Vec::<String>::new());
     assert_eq!(saved.len(), raw.len(), "only values changed");
     // The separate reading agrees with what a fresh conversion makes of it.
+    let song = dir.path().join("Song.ptx");
     fs::write(&song, &saved).unwrap();
     let out = dir.path().join("Again");
     convert(&song, dir.path(), &out).unwrap();
@@ -682,6 +702,15 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     near(again.tracks[mono].pan.unwrap().left, -0.3);
     assert!(again.tracks[wide].mute);
     assert_eq!(again.tracks[keys].gain, 0.);
+
+    // The document has no place for the clock and the depth of the pans. That
+    // is said once, and the pans go in by their positions as before.
+    let mut deep = now.clone();
+    deep.set_pan_depth(brotools_engine::PanDepth::Mono);
+    deep.timecode.start = 108_000;
+    assert_ne!(deep.tracks[mono].pan, now.tracks[mono].pan);
+    let told = ["Timecode rate and session start", "Pan depth"];
+    assert_eq!(save(&deep), (saved, told.map(String::from).into()));
 
     // Levels just past either end of the fader are not rounded onto it.
     let top = 10f64.powf(0.6) as f32;

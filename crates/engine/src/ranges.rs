@@ -12,7 +12,7 @@ impl Session {
             let Some(track) = self.tracks.get(i) else {
                 continue;
             };
-            if track.routing.auxiliary || track.midi.is_some() {
+            if track.kind() != Kind::Audio {
                 continue;
             }
             out.insert(i);
@@ -122,8 +122,15 @@ impl Session {
                 staged.push((i, clips));
             }
         }
-        let changed = !staged.is_empty();
-        for (i, clips) in staged {
+        self.put_clips(staged)
+    }
+    /// Give tracks other clips, all of them or none. Returns whether any did.
+    pub(super) fn put_clips(&mut self, edits: Vec<(usize, Vec<Clip>)>) -> Result<bool> {
+        for (i, _) in &edits {
+            self.tracks[*i].thawed()?;
+        }
+        let changed = !edits.is_empty();
+        for (i, clips) in edits {
             self.tracks[i].clips = clips;
         }
         Ok(changed)
@@ -206,6 +213,13 @@ mod tests {
         other.name = "R".into();
         other.take.as_mut().unwrap().side = 2;
         Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

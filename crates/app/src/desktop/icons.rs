@@ -11,6 +11,7 @@ macro_rules! marks {
 }
 marks![
     "automation-follows-edit",
+    "clip-gain",
     "clock-small",
     "conductor",
     "count-off",
@@ -47,6 +48,7 @@ marks![
     "play",
     "play-loop",
     "playlists-follow-edit",
+    "plugin-target",
     "record",
     "record-destructive",
     "record-enable",

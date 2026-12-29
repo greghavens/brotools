@@ -201,6 +201,7 @@ impl Session {
             }
         }
         let places: BTreeMap<_, _> = ids.iter().enumerate().map(|(at, id)| (*id, at)).collect();
+        self.check_frozen(&next)?;
         *self = next;
         Ok(written.iter().map(|id| places[id]).collect())
     }
@@ -266,6 +267,7 @@ impl Session {
             }
         }
         Score::compile(&next)?;
+        self.check_frozen(&next)?;
         *self = next;
         Ok(())
     }
@@ -312,6 +314,7 @@ impl Session {
         end.tick = end.tick.max(events.last().map_or(0, |e| e.tick));
         events.push(end);
         Score::compile(&next)?;
+        self.check_frozen(&next)?;
         *self = next;
         Ok(())
     }
@@ -377,6 +380,13 @@ mod tests {
         track.routing.auxiliary = false;
         track.midi = Some(MidiTrack::empty(480, "Keys"));
         Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

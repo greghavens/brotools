@@ -50,12 +50,13 @@ impl Studio {
             ui.separator();
             ui.label("Select a tempo event to edit");
             egui::ScrollArea::vertical().max_height(218.).show(ui, |ui|{
-                for track in &doc.tracks {
-                    let Some(seq)=&track.midi else {continue};
-                    for event in seq.events.iter().filter(|e|e.meta==Some(0x51)) {
+                let song = doc.song.iter().map(|s| ("Session", &s.events));
+                let tracks = doc.tracks.iter().filter_map(|t| Some((t.name.as_str(), &*t.midi.as_ref()?.events)));
+                for (name, events) in song.chain(tracks) {
+                    for event in events.iter().filter(|e|e.meta==Some(0x51)) {
                         let micro=u32::from_be_bytes([0,event.data[0],event.data[1],event.data[2]]);
                         let bpm=60_000_000./f64::from(micro);
-                        if ui.selectable_label(event.tick==edit.tick,format!("{}   ·   {:.4} BPM   ·   {}",event.tick,bpm,track.name)).clicked(){
+                        if ui.selectable_label(event.tick==edit.tick,format!("{}   ·   {:.4} BPM   ·   {}",event.tick,bpm,name)).clicked(){
                             edit.tick=event.tick;
                             edit.bpm=bpm;
                         }

@@ -4,6 +4,7 @@ use cpal::{
     BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
     SupportedStreamConfigRange,
 };
+use std::{collections::BTreeSet, sync::Mutex};
 
 type ScanResult = std::result::Result<Found, String>;
 
@@ -93,56 +94,131 @@ pub struct Setup {
     pub block: Option<u32>,
     pub defaults: Width,
     pub endpoints: Vec<Endpoint>,
+    /// A scan has finished, so `defaults` and `endpoints` say what there is.
+    pub scanned: bool,
+    /// Counts the finished scans.
+    pub scans: u64,
     pub status: String,
     pub pending: Option<thread::JoinHandle<ScanResult>>,
 }
 
-fn enumerate() -> ScanResult {
-    let mut entries = vec![];
-    let mut skipped = 0;
-    let host = cpal::default_host();
-    for d in host.devices().map_err(|e| e.to_string())? {
-        let Ok(id) = d.id() else {
-            skipped += 1;
-            continue;
-        };
-        let name = d
+/// ASIO loads one driver at a time, so an open stream hides the other drivers
+/// from every scan. Keep the ones already seen. They hold no driver open.
+static ASIO: Mutex<Known<cpal::Device>> = Mutex::new(Known(Vec::new()));
+
+struct Known<D>(Vec<(String, D)>);
+impl<D: Clone> Known<D> {
+    fn remember(&mut self, id: &str, device: &D) {
+        if is_asio(id) {
+            self.0.retain(|(known, _)| known != id);
+            self.0.push((id.to_owned(), device.clone()));
+        }
+    }
+    fn recall(&self, id: &str) -> Option<D> {
+        let mut seen = self.0.iter().filter(|(known, _)| known == id);
+        seen.next().map(|(_, device)| device.clone())
+    }
+}
+fn known() -> std::sync::MutexGuard<'static, Known<cpal::Device>> {
+    ASIO.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn is_asio(id: &str) -> bool {
+    id.split_once(':')
+        .is_some_and(|(host, _)| host.eq_ignore_ascii_case("asio"))
+}
+
+fn endpoint(id: String, d: &cpal::Device) -> Endpoint {
+    Endpoint {
+        name: d
             .description()
             .map(|v| v.name().to_owned())
-            .unwrap_or_else(|_| id.to_string());
-        entries.push(Endpoint {
-            id: id.to_string(),
-            name,
-            input: d.supports_input(),
-            output: d.supports_output(),
-            width: Width::of(&d),
-        });
+            .unwrap_or_else(|_| id.clone()),
+        id,
+        input: d.supports_input(),
+        output: d.supports_output(),
+        width: Width::of(d),
     }
-    let width = |d: Option<cpal::Device>| d.map_or(Width::default(), |d| Width::of(&d));
-    Ok(Found {
-        endpoints: entries,
-        defaults: Width {
-            input: width(host.default_input_device()).input,
-            output: width(host.default_output_device()).output,
-        },
-        skipped,
-    })
+}
+
+/// Devices of every host this build and computer offer. IDs start with the
+/// host, so one interface reached two ways stays two choices.
+pub fn enumerate() -> ScanResult {
+    let mut entries = vec![];
+    let mut skipped = 0;
+    let mut failure = None;
+    for host in cpal::available_hosts() {
+        let devices = cpal::host_from_id(host).and_then(|h| h.devices());
+        let devices = match devices {
+            Ok(devices) => devices,
+            Err(e) => {
+                failure = Some(format!("{}: {e}", host.name()));
+                continue;
+            }
+        };
+        for d in devices {
+            let Ok(id) = d.id() else {
+                skipped += 1;
+                continue;
+            };
+            let id = id.to_string();
+            known().remember(&id, &d);
+            entries.push(endpoint(id, &d));
+        }
+    }
+    for (id, d) in &known().0 {
+        if !entries.iter().any(|e| e.id == *id) {
+            entries.push(endpoint(id.clone(), d));
+        }
+    }
+    match failure {
+        Some(e) if entries.is_empty() => Err(e),
+        _ => {
+            let host = cpal::default_host();
+            let width = |d: Option<cpal::Device>| d.map_or(Width::default(), |d| Width::of(&d));
+            Ok(Found {
+                endpoints: entries,
+                defaults: Width {
+                    input: width(host.default_input_device()).input,
+                    output: width(host.default_output_device()).output,
+                },
+                skipped,
+            })
+        }
+    }
 }
 impl Setup {
     /// Channels of the selected device, zero until a scan has seen it.
     pub fn channels(&self, input: bool) -> u16 {
+        self.width(input).unwrap_or(0)
+    }
+    /// The same, or None if no scan has seen the device.
+    pub fn width(&self, input: bool) -> Option<u16> {
         let id = if input { &self.input } else { &self.output };
         let width = match id {
-            None => Some(self.defaults),
+            None => self.scanned.then_some(self.defaults),
             Some(id) => {
                 let mut all = self.endpoints.iter();
                 all.find(|e| e.id == *id).map(|e| e.width)
             }
         };
-        width.map_or(0, |w| if input { w.input } else { w.output })
+        width.map(|w| if input { w.input } else { w.output })
+    }
+    /// What to call the selected device in a message.
+    pub fn called(&self, input: bool) -> String {
+        let id = if input { &self.input } else { &self.output };
+        self.label(id.as_deref(), input)
+    }
+    pub fn label(&self, id: Option<&str>, input: bool) -> String {
+        let way = if input { "input" } else { "output" };
+        let Some(id) = id else {
+            return format!("the default {way}");
+        };
+        let known = self.endpoints.iter().find(|e| e.id == id);
+        format!("{way} {}", known.map_or(id, |e| &e.name))
     }
     pub fn scan(&mut self) {
-        if self.pending.is_some() {
+        // Listing devices can open them, which no test may do.
+        if self.pending.is_some() || cfg!(test) {
             return;
         }
         match thread::Builder::new()
@@ -166,6 +242,8 @@ impl Setup {
                     self.status = format!("{count} endpoints · {skipped} IDs unavailable");
                     self.endpoints = found.endpoints;
                     self.defaults = found.defaults;
+                    self.scanned = true;
+                    self.scans += 1;
                 }
                 Ok(Err(e)) => self.status = e,
                 Err(_) => self.status = "Device scan failed".into(),
@@ -175,13 +253,17 @@ impl Setup {
 }
 
 pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
-    let host = cpal::default_host();
     if let Some(id) = id {
-        let device = host
-            .device_by_id(&id.parse()?)
-            .ok_or_else(|| format!("Selected device unavailable · {id}"))?;
-        return Ok(device);
+        let parsed = id.parse::<cpal::DeviceId>()?;
+        if let Some(device) = cpal::host_from_id(parsed.host())?.device_by_id(&parsed) {
+            known().remember(id, &device);
+            return Ok(device);
+        }
+        return known()
+            .recall(id)
+            .ok_or_else(|| format!("Selected device unavailable · {id}").into());
     }
+    let host = cpal::default_host();
     if input {
         host.default_input_device()
             .ok_or_else(|| "no default input".into())
@@ -191,17 +273,39 @@ pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
     }
 }
 
+/// Both directions of one piece of hardware share its converter clock. Other
+/// names, such as ALSA's default, can hide two devices behind one.
+pub fn one_clock(input: &str, output: &str) -> bool {
+    input == output && (!input.starts_with("alsa:") || input.contains("hw:"))
+}
+
+/// Input and output for one overdub, both found before either opens.
+pub fn pair(setup: &Setup) -> Result<(cpal::Device, cpal::Device)> {
+    if let (Some(input), Some(output)) = (&setup.input, &setup.output) {
+        if input == output {
+            let device = resolve(Some(input), true)?;
+            return Ok((device.clone(), device));
+        }
+        if is_asio(input) && is_asio(output) {
+            return Err("ASIO runs one driver at a time. Choose the same input and output".into());
+        }
+    }
+    let output = resolve(setup.output.as_deref(), false)?;
+    Ok((resolve(setup.input.as_deref(), true)?, output))
+}
+
 pub fn precision(format: SampleFormat) -> u8 {
     match format {
-        SampleFormat::F32 => 3,
+        SampleFormat::F32 => 4,
+        SampleFormat::F64 => 3,
         SampleFormat::I32 => 2,
         SampleFormat::I24 => 1,
         _ => 0,
     }
 }
 fn readable(format: SampleFormat) -> bool {
-    use SampleFormat::{F32, I16, I24, I32};
-    matches!(format, F32 | I32 | I24 | I16)
+    use SampleFormat::{F32, F64, I16, I24, I32};
+    matches!(format, F32 | F64 | I32 | I24 | I16)
 }
 fn usable(
     configs: impl Iterator<Item = SupportedStreamConfigRange>,
@@ -254,19 +358,40 @@ pub fn choose_input(
     });
     Some((config, pick))
 }
+/// The layout that reaches the highest of these channels it can. It has `must`
+/// in any case.
+pub fn choose_reach(
+    configs: &[SupportedStreamConfigRange],
+    rate: u32,
+    block: Option<u32>,
+    natural: u16,
+    must: Option<u16>,
+    wishes: impl IntoIterator<Item = u16>,
+) -> Option<SupportedStreamConfig> {
+    let wishes = wishes.into_iter().filter(|w| must.is_none_or(|m| *w > m));
+    let all = wishes.chain(must).collect::<BTreeSet<_>>();
+    all.into_iter().rev().find_map(|first| {
+        let pick = Pick {
+            first,
+            stereo: false,
+        };
+        let configs = configs.iter().copied();
+        choose_input(configs, rate, block, Some(pick), natural).map(|c| c.0)
+    })
+}
 /// Puts a stereo mix onto the picked channels and silences all others.
-/// Returns the loudest sample.
+/// Returns the loudest sample of each side.
 pub fn place<T: SizedSample + FromSample<f32>>(
     out: &mut [T],
     channels: usize,
     first: usize,
     mix: &[[f32; 2]],
-) -> f32 {
-    let mut peak = 0f32;
+) -> [f32; 2] {
+    let mut peak = [0f32; 2];
     out.fill(T::EQUILIBRIUM);
     let clean = |x: f32| if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
     for (frame, pair) in out.chunks_exact_mut(channels).zip(mix) {
-        peak = peak.max(pair[0].abs()).max(pair[1].abs());
+        peak = [0, 1].map(|side| peak[side].max(pair[side].abs()));
         if let [only] = frame {
             *only = T::from_sample(clean((pair[0] + pair[1]) / 2.));
             continue;
@@ -358,10 +483,27 @@ mod tests {
         assert_eq!(open(&[(1, F32), (2, F32)], None, 2), Some((2, Pick::MAIN)));
     }
     #[test]
+    fn an_input_opens_as_wide_as_the_wishes_it_can_meet() {
+        use SampleFormat::F32;
+        let open = |list: &[_], must, wishes: &[u16]| {
+            let configs = offers(list).collect::<Vec<_>>();
+            let wishes = wishes.iter().copied();
+            choose_reach(&configs, 48000, None, 2, must, wishes).map(|c| c.channels())
+        };
+        let both = [(2, F32), (4, F32)];
+        assert_eq!(open(&both, Some(0), &[]), Some(2));
+        assert_eq!(open(&both, Some(0), &[3]), Some(4));
+        // A channel that is nowhere costs none of the others.
+        assert_eq!(open(&both, Some(0), &[7, 3, 1]), Some(4));
+        assert_eq!(open(&both, None, &[7, 1]), Some(2));
+        assert_eq!(open(&both, None, &[7]), None);
+        assert_eq!(open(&both, Some(7), &[1]), None);
+    }
+    #[test]
     fn a_mix_lands_on_its_pair_and_nowhere_else() {
         let mix = [[0.5, -0.25], [f32::NAN, 2.]];
         let mut out = [9f32; 8];
-        assert_eq!(place(&mut out, 4, 2, &mix), 2.);
+        assert_eq!(place(&mut out, 4, 2, &mix), [0.5, 2.]);
         assert_eq!(out, [0., 0., 0.5, -0.25, 0., 0., 0., 1.]);
         let mut out = [1u16; 4];
         place(&mut out, 2, 0, &[[0.; 2]; 2]);
@@ -402,5 +544,29 @@ mod tests {
             }
         );
         assert_eq!(stream_config(config, None).buffer_size, BufferSize::Default);
+    }
+    #[test]
+    fn asio_drivers_stay_known_and_cannot_be_mixed() {
+        assert!(is_asio("asio:Fireface USB") && !is_asio("alsa:asio"));
+        let mut seen = Known(vec![]);
+        for (id, device) in [("asio:A", 1), ("wasapi:B", 2), ("asio:A", 3)] {
+            seen.remember(id, &device);
+        }
+        assert_eq!((seen.0.len(), seen.recall("asio:A")), (1, Some(3)));
+        assert_eq!(seen.recall("wasapi:B"), None);
+        assert!(one_clock("asio:A", "asio:A") && one_clock("alsa:hw:CARD=1", "alsa:hw:CARD=1"));
+        assert!(!one_clock("asio:A", "wasapi:A") && !one_clock("alsa:default", "alsa:default"));
+        let setup = Setup {
+            input: Some("asio:One".into()),
+            output: Some("asio:Two".into()),
+            ..Default::default()
+        };
+        assert!(
+            pair(&setup)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("one driver")
+        );
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
@@ -10,6 +10,8 @@ pub struct Mixer(Arc<[Strip]>);
 struct Strip {
     /// Prepared with a pan of its own. The graph is built for one or the other.
     placed: bool,
+    /// Prepared without its inserts, as a take lane nobody hears.
+    asleep: bool,
     /// Fader and balance in one word, so a mute reaches every output at once.
     level: AtomicU64,
     /// Where the left and right inputs go.
@@ -30,24 +32,33 @@ fn unpack(pair: u64) -> Frame {
 }
 impl Mixer {
     pub(super) fn new(tracks: &[Track]) -> Self {
-        let strip = |t: &Track| Strip {
+        let asleep = crate::takes::asleep(tracks);
+        let strip = |(t, asleep): (&Track, bool)| Strip {
             placed: t.pan.is_some(),
+            asleep,
             level: Default::default(),
             places: Default::default(),
             peaks: Default::default(),
         };
-        let m = Self(tracks.iter().map(strip).collect());
+        let m = Self(tracks.iter().zip(asleep).map(strip).collect());
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
         }
         m
     }
-    /// Returns false and changes nothing when the strip gained or lost a pan of
-    /// its own. The session then has to be prepared again.
+    /// Whether the strip was prepared for this. It is not when the track gained
+    /// or lost a pan of its own, or a sleeping take lane is to be heard. The
+    /// session then has to be prepared again.
+    pub fn fits(&self, i: usize, t: &Track) -> bool {
+        let strip = self.0.get(i);
+        strip.is_some_and(|s| s.placed == t.pan.is_some() && (t.mute || !s.asleep))
+    }
+    /// Returns false and changes nothing when the strip does not fit.
     pub fn set(&self, i: usize, t: &Track) -> bool {
-        let Some(strip) = self.0.get(i).filter(|s| s.placed == t.pan.is_some()) else {
+        if !self.fits(i, t) {
             return false;
-        };
+        }
+        let strip = &self.0[i];
         let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
         for (place, pair) in strip.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
@@ -127,6 +138,7 @@ struct Cached {
     /// The file has two channels of its own.
     wide: bool,
     audio: Arc<Vec<Frame>>,
+    summary: std::sync::OnceLock<Arc<sound::Summary>>,
 }
 #[derive(Default, Clone)]
 pub struct MediaPool {
@@ -136,10 +148,8 @@ impl MediaPool {
     /// Evict obsolete media before an import. Undoable edits keep their original
     /// cache entries so a later undo cannot silently substitute a replacement.
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
-        let unique = history
-            .media(current)
-            .collect::<std::collections::HashSet<_>>();
-        let mut keep = std::collections::HashSet::new();
+        let unique = history.media(current).map(|f| f.0).collect::<HashSet<_>>();
+        let mut keep = HashSet::new();
         for path in unique {
             // If an offline volume hides the canonical path, keep all snapshots.
             let Ok(full) = parent(project).join(path).canonicalize() else {
@@ -209,11 +219,16 @@ impl MediaPool {
                     stamp,
                     wide,
                     audio: Arc::new(data),
+                    summary: Default::default(),
                 })
                 .audio
                 .clone())
             }
         }
+    }
+    pub(super) fn is_wide(&self, path: PathBuf, rate: u32) -> Result<bool> {
+        let held = self.files.get(&(path, rate));
+        Ok(held.ok_or("source not present in open project cache")?.wide)
     }
     pub(super) fn matches_source(&self, path: &Path, rate: u32, frames: &[Frame]) -> Result<()> {
         let cached = self
@@ -224,6 +239,26 @@ impl MediaPool {
             return Err(format!("media changed since opening: {}", path.display()).into());
         }
         Ok(())
+    }
+    /// What to draw for every side of the clip, so a mono clip has one and
+    /// stereo two.
+    pub fn sounds(&self, path: &Path, hz: u32, clip: &Clip) -> Result<Vec<Sound>> {
+        let entry = |media: &Path| -> Result<&Cached> {
+            let key = (parent(path).join(media).canonicalize()?, hz);
+            Ok(self.files.get(&key).ok_or("unprepared media")?)
+        };
+        let of = |from: &Cached, side| {
+            let summary = || Arc::new(sound::Summary::new(&from.audio));
+            Sound::new(&from.audio, from.summary.get_or_init(summary), clip, side)
+        };
+        let left = entry(&clip.media)?;
+        match &clip.right {
+            Some(right) => Ok(vec![of(left, Some(0))?, of(entry(&right.media)?, Some(1))?]),
+            None if left.wide && clip.props.channel.is_none() => {
+                Ok(vec![of(left, Some(0))?, of(left, Some(1))?])
+            }
+            None => Ok(vec![of(left, clip.props.channel.map(usize::from))?]),
+        }
     }
     /// The visible document owns the tiles. Weak references allow every
     /// unchanged interval to be reused without retaining old waveform data.
@@ -244,7 +279,8 @@ impl MediaPool {
             let sides = self.peak_tiles(path, hz, clip, bins)?;
             return self.hold(key, range, widest(&sides[0], &sides[1]));
         }
-        self.tile(path, hz, clip, &clip.media, bins, None)
+        let side = clip.props.channel.map(usize::from);
+        self.tile(path, hz, clip, &clip.media, bins, side)
     }
     /// One tile per side of the clip, so a mono clip has one and stereo two.
     pub fn peak_tiles(
@@ -258,7 +294,7 @@ impl MediaPool {
         let wide = self.files.get(&key).ok_or("unprepared media")?.wide;
         let right = match &clip.right {
             Some(right) => &right.media,
-            None if wide => &clip.media,
+            None if wide && clip.props.channel.is_none() => &clip.media,
             None => return Ok(vec![self.peak_tile(path, hz, clip, bins)?]),
         };
         Ok(vec![
@@ -345,7 +381,7 @@ impl MediaPool {
                 &of(&clip.media, Some(0))?,
                 &of(&right.media, Some(1))?,
             )),
-            None => of(&clip.media, None),
+            None => of(&clip.media, clip.props.channel.map(usize::from)),
         }
     }
 }
@@ -362,6 +398,9 @@ fn peaks(audio: &[Frame], clip: &Clip, bins: usize, side: Option<usize>) -> Resu
     let samples = audio
         .get(clip.offset as usize..end as usize)
         .ok_or("invalid source range")?;
+    if side.is_some_and(|n| n > 1) {
+        return Err("invalid source channel".into());
+    }
     let n = bins.min(samples.len());
     let mut peaks = Vec::with_capacity(n);
     for i in 0..n {
@@ -427,7 +466,7 @@ impl Session {
         if let Some(other) = other {
             groups::match_groups(&mut clips, &self.tracks[other].clips);
         }
-        self.tracks[track].clips = clips;
+        self.put_clips(vec![(track, clips)])?;
         Ok(())
     }
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
@@ -484,29 +523,154 @@ impl Session {
         if &serde_json::from_slice::<Session>(&bytes)? != previous {
             return Err("project changed on disk, use Save As".into());
         }
-        let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), self)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
-            temp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        temp.as_file().sync_all()?;
-        let mut backup = tempfile::Builder::new()
-            .prefix("brotools-backup-")
-            .suffix(".json")
-            .tempfile_in(parent(path))?;
-        backup.write_all(&bytes)?;
-        backup.as_file().sync_all()?;
-        let (_, saved) = backup.keep()?;
-        if std::fs::read(path)? != bytes {
-            return Err("project changed during save".into());
-        }
-        temp.persist(path)?;
-        Ok(saved)
+        replace_file(path, &bytes, &serde_json::to_vec_pretty(self)?, ".json")
     }
+}
+
+/// The same path for the same file, there or not, even if its folders are gone.
+/// A link at its very end is kept as it is.
+pub(super) fn whole(path: &Path) -> PathBuf {
+    let path = &std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut base = parent(path);
+    let real = loop {
+        if let Ok(real) = base.canonicalize() {
+            break real;
+        }
+        match base.parent() {
+            Some(up) => base = up,
+            None => break base.to_owned(),
+        }
+    };
+    let rest = path.strip_prefix(base).unwrap_or(path);
+    let mut out = real;
+    for part in rest.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// Held while a file is replaced. Every window of this computer that saves to
+/// the same file waits for the same lock, which lies outside the user's folder.
+fn turn(path: &Path) -> Result<std::fs::File> {
+    let place = parent(path).canonicalize()?;
+    let place = place.join(path.file_name().ok_or("missing file name")?);
+    let name = assets::sha256(place.as_os_str().as_encoded_bytes());
+    let lock = std::env::temp_dir().join(format!("brotools-{name}.lock"));
+    let mut options = std::fs::OpenOptions::new();
+    let file = options.create(true).truncate(false).write(true).open(&lock);
+    // Another user of this computer may have made it.
+    let file = file.or_else(|_| std::fs::File::open(&lock))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Puts new contents in place of the known ones. The previous file becomes a
+/// backup next to it, which is returned.
+pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Result<PathBuf> {
+    if path.symlink_metadata()?.is_symlink() {
+        return Err("use Save As for symbolic links".into());
+    }
+    // Trading places with the file turns this one into the backup.
+    let mut temp = tempfile::Builder::new()
+        .prefix("brotools-backup-")
+        .suffix(suffix)
+        .tempfile_in(parent(path))?;
+    temp.write_all(next)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    temp.as_file().sync_all()?;
+    let temp = temp.into_temp_path();
+    let _turn = turn(path)?;
+    if std::fs::read(path)? != known {
+        return Err("the file changed on disk, use Save As".into());
+    }
+    match trade(&temp, path) {
+        Ok(()) => settle(temp, path, known, next),
+        // Not every system and disk can do that.
+        Err(_) => step_aside(temp, path, known, suffix),
+    }
+}
+/// Exchanges two files in one step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn trade(a: &Path, b: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn trade(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+const MEANWHILE: &str = "another program saved the file at the same time";
+/// `displaced` was the file until a moment ago. If that was not the known one,
+/// it goes back.
+fn settle(
+    displaced: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    next: &[u8],
+) -> Result<PathBuf> {
+    // From here on it is the only copy, so nothing may clean it up.
+    let displaced = displaced.keep()?;
+    let refused = match std::fs::read(&displaced) {
+        Ok(was) if was == known => return Ok(displaced),
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => format!("the previous version cannot be read ({e})"),
+    };
+    let place = displaced.display();
+    if let Err(e) = trade(&displaced, path) {
+        return Err(format!("{refused} and is now in {place} ({e})").into());
+    }
+    // Only our own version may go.
+    if !std::fs::read(&displaced).is_ok_and(|now| now == next) {
+        return Err(format!("{refused}, another version is in {place}").into());
+    }
+    std::fs::remove_file(&displaced)?;
+    Err(format!("{refused}, use Save As").into())
+}
+/// Moves the file out of the way, then puts the new one there. Nothing is ever
+/// overwritten, but for a moment there is no file.
+fn step_aside(
+    next: tempfile::TempPath,
+    path: &Path,
+    known: &[u8],
+    suffix: &str,
+) -> Result<PathBuf> {
+    let mut backup = tempfile::Builder::new();
+    let backup = backup.prefix("brotools-backup-").suffix(suffix);
+    let backup = backup.make_in(parent(path), |to| match to.symlink_metadata() {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(_) => std::fs::rename(path, to),
+    })?;
+    let backup = backup.into_temp_path().keep()?;
+    let refused = match std::fs::read(&backup) {
+        Ok(was) if was == known => match next.persist_noclobber(path) {
+            Ok(()) => return Ok(backup),
+            Err(e) => e.error.to_string(),
+        },
+        Ok(_) => MEANWHILE.into(),
+        Err(e) => e.to_string(),
+    };
+    // Back to its place, unless there is a newer file by now.
+    let back = tempfile::TempPath::try_from_path(&backup)?.persist_noclobber(path);
+    Err(match back {
+        Ok(()) => format!("{refused}, use Save As"),
+        Err(e) => {
+            let place = e.path.keep()?;
+            format!("{refused}, the previous version is in {}", place.display())
+        }
+    }
+    .into())
 }
 
 /// One operation in the undo history.
@@ -520,6 +684,24 @@ struct Past {
     state: Session,
     at: std::time::SystemTime,
 }
+/// File names that must not be given to new files. Spellings that differ only in
+/// capitals count as one, since many disks keep them as one file.
+#[derive(Default)]
+pub struct Reserved(HashSet<String>);
+impl Reserved {
+    fn plain(path: &Path) -> String {
+        // Both ways, since some capitals only meet in the small letter.
+        path.to_string_lossy().to_lowercase().to_uppercase()
+    }
+    pub fn contains(&self, path: &Path) -> bool {
+        self.0.contains(&Self::plain(path))
+    }
+}
+impl FromIterator<PathBuf> for Reserved {
+    fn from_iter<T: IntoIterator<Item = PathBuf>>(paths: T) -> Self {
+        Self(paths.into_iter().map(|path| Self::plain(&path)).collect())
+    }
+}
 #[derive(Default)]
 pub struct History {
     undo: VecDeque<Past>,
@@ -527,10 +709,21 @@ pub struct History {
     revision: u64,
 }
 impl History {
-    fn media<'a>(&'a self, current: &'a Session) -> impl Iterator<Item = &'a Path> {
+    /// Every file the session or a step of its history plays.
+    pub fn media<'a>(
+        &'a self,
+        current: &'a Session,
+    ) -> impl Iterator<Item = (&'a Path, Option<&'a str>)> {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
-            .flat_map(|session| assets::sources(session).map(|f| f.0))
+            .flat_map(assets::sources)
+    }
+
+    /// Files the document or an undo step still refers to, present or not.
+    pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
+        let paths = self.media(current).map(|f| f.0).collect::<HashSet<_>>();
+        let paths = paths.into_iter().map(|p| parent(project).join(p));
+        paths.map(|p| whole(&p)).collect()
     }
 
     /// A missing take may still be required by the document or an undo step.
@@ -538,18 +731,11 @@ impl History {
         let candidate = parent(take)
             .canonicalize()?
             .join(take.file_name().ok_or("missing take name")?);
-        for path in self
-            .media(current)
-            .collect::<std::collections::HashSet<_>>()
-        {
-            let source = parent(project).join(path);
-            if source.file_name() == candidate.file_name()
-                && parent(&source)
-                    .canonicalize()
-                    .is_ok_and(|folder| folder == parent(&candidate))
-            {
-                return Err("take name still referenced by this project or its history, choose another name".into());
-            }
+        if self.reserved(project, current).contains(&candidate) {
+            return Err(
+                "take name still referenced by this project or its history, choose another name"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -640,6 +826,7 @@ impl Track {
     /// Refuse overlaps because removing shared time would cut a second region.
     /// Locked clips and what follows them stay where they are.
     pub fn shuffle_delete(&mut self, index: usize) -> Result<()> {
+        self.thawed()?;
         let clip = self.clips.get(index).ok_or("choose an audio clip")?;
         clip.editable()?;
         let start = clip.start;
@@ -668,5 +855,82 @@ impl Track {
         ranges::shove(&mut clips, end, stop, |start| Some(start - length))?;
         self.clips = clips;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replacing {
+    use super::*;
+
+    #[test]
+    fn a_relative_path_is_the_same_file_even_if_it_is_missing() {
+        let here = std::env::current_dir().unwrap();
+        let full = here.canonicalize().unwrap().join("No Folder/Sub/Mix.wav");
+        for path in [
+            "No Folder/Sub/Mix.wav",
+            "./No Folder/./Sub/Mix.wav",
+            "No Folder/Other/../Sub/Mix.wav",
+        ] {
+            assert_eq!(whole(Path::new(path)), full);
+            assert_eq!(whole(&here.join(path)), full);
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<Vec<u8>> {
+        let all = std::fs::read_dir(dir).unwrap();
+        let mut all = all
+            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        all.sort();
+        all
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn something_unreadable_goes_back_to_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.ptx");
+        // Reading a folder fails for everyone.
+        std::fs::create_dir(&path).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        temp.write_all(b"next").unwrap();
+        let temp = temp.into_temp_path();
+        if trade(&temp, &path).is_err() {
+            return;
+        }
+        let error = settle(temp, &path, b"known", b"next").unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    /// Both ways, with another program saving after the last look at the file.
+    #[test]
+    fn a_version_saved_in_the_last_moment_survives() {
+        for traded in [true, false] {
+            for (there, kept) in [(&b"known"[..], true), (b"theirs", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("Song.ptx");
+                std::fs::write(&path, there).unwrap();
+                let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                temp.write_all(b"next").unwrap();
+                let temp = temp.into_temp_path();
+                let done = if traded {
+                    if trade(&temp, &path).is_err() {
+                        continue;
+                    }
+                    settle(temp, &path, b"known", b"next")
+                } else {
+                    step_aside(temp, &path, b"known", ".ptx")
+                };
+                assert_eq!(done.is_ok(), kept);
+                let now = std::fs::read(&path).unwrap();
+                if kept {
+                    assert_eq!(now, b"next");
+                    assert_eq!(std::fs::read(done.unwrap()).unwrap(), b"known");
+                } else {
+                    assert_eq!(now, b"theirs");
+                    assert_eq!(files(dir.path()), [b"theirs"]);
+                }
+            }
+        }
     }
 }

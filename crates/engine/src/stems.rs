@@ -16,6 +16,9 @@ impl Session {
             return Err("choose a new stem directory".into());
         }
         let mut player = self.compile(project, pool)?;
+        // What plays, not what the document says.
+        let heard = self.heard()?;
+        let doc = heard.played()?;
         // Whole sessions include plug-in tails. A chosen range stays exact.
         let limit = player.end() + if range.is_none() { player.tail() } else { 0 };
         let range = range.unwrap_or(0..limit);
@@ -27,13 +30,14 @@ impl Session {
         }
         let direct = player.graph.is_none();
         if direct {
-            (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
+            (player.graph, _) = routing::Graph::compile(&doc.tracks, true, self.sample_rate)?;
         }
         let inputs = player
             .graph
             .as_ref()
             .ok_or("missing routing graph")?
             .master_inputs()
+            .filter(|&i| self.is_active(i) && !self.tracks[i].is_control())
             .collect::<Vec<_>>();
         if inputs.is_empty() {
             return Err("no master inputs".into());
@@ -61,7 +65,7 @@ impl Session {
         let mut scratch = [[0.; 2]; routing::TILE];
         let mut made = automation::Lanes::default();
         let lanes = inputs.iter().map(|&i| {
-            let t = &self.tracks[i];
+            let t = &doc.tracks[i];
             made.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))
         });
         let mut paths = lanes.collect::<Result<Vec<_>>>()?;
@@ -97,7 +101,7 @@ impl Session {
                     continue;
                 }
                 let [gain, _, left, right] = player.mixer.read(index);
-                let placed = self.tracks[index].pan.is_some();
+                let placed = doc.tracks[index].pan.is_some();
                 let mut curve = automation::Curve::new(&player.curves[index], from - late);
                 let path = &mut paths[slot];
                 path.seek(from - late);

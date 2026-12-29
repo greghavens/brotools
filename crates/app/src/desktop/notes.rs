@@ -4,16 +4,20 @@ use brotools_engine::{Track, midi::MidiTrack};
 impl Studio {
     pub(super) fn add_midi(&mut self, path: Option<PathBuf>) -> Result<()> {
         let mut next = self.doc.clone().unwrap_or(Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: brotools_engine::Depth::Int24,
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
             sample_rate: 48000,
             tracks: vec![],
         });
-        let current = next
-            .tracks
-            .iter()
-            .find_map(|t| t.midi.as_ref().map(|m| m.ppq));
+        let current = next.ppq();
         let first = next.tracks.len();
         if let Some(input) = path {
             if current.is_some() {
@@ -31,9 +35,12 @@ impl Studio {
             }
             let name = format!("Instrument {}", first + 1);
             next.tracks.push(Track {
+                props: Default::default(),
+                frozen: None,
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                input: None,
                 origin: None,
                 pan_points: Default::default(),
                 inserts: vec![],
@@ -205,5 +212,31 @@ impl Studio {
                 .and_then(|t| t.midi.as_ref())
                 .is_none_or(|m| m.patch != edit.patch)
         })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn midi_begins_a_24_bit_session_and_leaves_others_alone() -> Result<()> {
+        use brotools_engine::Depth;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("one.mid");
+        let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0c".to_vec();
+        bytes.extend(b"\0\x90\x3c\x40\x60\x80\x3c\0\0\xff\x2f\0");
+        std::fs::write(&path, bytes)?;
+        let depth = |studio: &Studio| studio.doc.as_ref().unwrap().bit_depth;
+        for input in [Some(path.clone()), None] {
+            let mut studio = Studio::default();
+            studio.add_midi(input)?;
+            assert_eq!(depth(&studio), Depth::Int24);
+        }
+        let mut studio = Studio {
+            doc: Some(blank()),
+            ..Default::default()
+        };
+        studio.add_midi(Some(path))?;
+        assert_eq!(depth(&studio), Depth::Float);
+        Ok(())
     }
 }

@@ -1,4 +1,5 @@
 //! Clip commands, checked against samples that carry their own position.
+use brotools_engine::timecode::Rate;
 use brotools_engine::{
     Clip, Clips, FadeShape, Fades, GainPoint, History, Locked, LoopTo, MediaPool, Naming, Quiet,
     Result, Session, Side, Snap, Strip, Take, Track, Trim, Unloop, midi::Grid,
@@ -73,6 +74,13 @@ fn bench(rate: u32, spans: &[(u64, u64, u64)]) -> Result<Bench> {
     let mut mono = track("M", 0, 0);
     mono.clips = vec![clip("M.wav", 0, 0, LONG)];
     let doc = Session {
+        grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
+        bit_depth: Default::default(),
+        song: None,
+        split_stereo: false,
+        container: Default::default(),
         version: 1,
         locations: vec![],
         minimum_frames: Some(2 * LONG),
@@ -513,6 +521,29 @@ fn clip_gain_and_its_line_are_exact() -> Result<()> {
     Ok(())
 }
 #[test]
+fn timecode_loops_last_as_many_frames_wherever_they_start() -> Result<()> {
+    let mut b = bench(48_000, &[(3_204, 0, 1_000), (4_805, 0, 1_000)])?;
+    let find = Rate::ALL.into_iter().find(|r| r.1 == "29.97");
+    b.doc.timecode.rate = find.unwrap().0;
+    // These frames last 1601 and 1602 samples.
+    for (n, start, end) in [(0, 3_204, 4_805), (1, 4_805, 6_407)] {
+        let mut doc = b.doc.clone();
+        doc.loop_clips(&at(&[n]), LoopTo::Timecode(1), None)?;
+        let last = sorted(&doc).into_iter().filter(|c| c.0 == start + 1_000);
+        assert_eq!(last.map(|c| c.0 + c.2).collect::<Vec<_>>(), [end]);
+    }
+    let kept = b.doc.clone();
+    for n in [0, u64::MAX] {
+        assert!(
+            b.doc
+                .loop_clips(&at(&[0]), LoopTo::Timecode(n), None)
+                .is_err()
+        );
+    }
+    assert_eq!(b.doc, kept);
+    Ok(())
+}
+#[test]
 fn loops_repeat_and_come_apart() -> Result<()> {
     let mut b = bench(48_000, &[(100, 20, 50), (400, 1_000, 50)])?;
     let one = at(&[0]);
@@ -710,9 +741,9 @@ fn consolidating_prints_clips_only() -> Result<()> {
         let sources = ["L.wav", "R.wav", "M.wav"].map(|n| b.dir.path().join(n));
         let bytes = sources.each_ref().map(|p| std::fs::read(p).unwrap());
         let pair = b.pair();
-        let files = b
-            .doc
-            .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350)?;
+        let files =
+            b.doc
+                .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350, &Default::default())?;
         assert_eq!(files.len(), 2);
         assert!(
             files
@@ -733,12 +764,33 @@ fn consolidating_prints_clips_only() -> Result<()> {
         assert_eq!(bytes, sources.each_ref().map(|p| std::fs::read(p).unwrap()));
         // Another print takes another name, and undo needs nothing but the session.
         b.doc = first;
-        let again = b
-            .doc
-            .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350)?;
+        let again =
+            b.doc
+                .consolidate_clips(&b.path, &mut b.pool, &pair, 50..350, &Default::default())?;
         assert!(again[0].ends_with("L-02.wav"));
         b.doc.save_new(&b.path)?;
         assert_eq!(Session::load(&b.path)?, b.doc);
+    }
+    // A name that undo still needs stays free, although its file is away.
+    let mut b = bench(48_000, &[(0, 0, 100)])?;
+    let pair = b.pair();
+    // Other capitals are the same file on many disks.
+    let away = b.dir.path().canonicalize()?.join("l-01.WAV");
+    let reserved = [away.clone()].into_iter().collect();
+    let files = b
+        .doc
+        .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50, &reserved)?;
+    assert!(files[0].ends_with("L-02.wav") && !away.exists());
+    let folder = b.dir.path().canonicalize()?;
+    let names = ["Straße-01.WAV", "ΟΔΟΣ.wav"].map(|name| folder.join(name));
+    let reserved = names.into_iter().collect::<brotools_engine::Reserved>();
+    for (name, taken) in [
+        ("STRAẞE-01.wav", true),
+        ("οδος.wav", true),
+        ("οδοσ.wav", true),
+        ("Strase-01.wav", false),
+    ] {
+        assert_eq!(reserved.contains(&folder.join(name)), taken, "{name}");
     }
     let mut b = bench(48_000, &[(0, 0, 100)])?;
     b.doc.toggle_edit_lock(&at(&[0]))?;
@@ -746,7 +798,7 @@ fn consolidating_prints_clips_only() -> Result<()> {
     let pair = b.pair();
     assert!(
         b.doc
-            .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50)
+            .consolidate_clips(&b.path, &mut b.pool, &pair, 0..50, &Default::default())
             .is_err()
     );
     assert_eq!(b.doc, first);
@@ -890,8 +942,13 @@ fn healing_compares_the_right_recording() -> Result<()> {
     b.doc.heal_separation(&mono, 1_000..2_000)?;
     assert_eq!(b.doc, first);
     // Both recordings go into the consolidated file.
-    b.doc
-        .consolidate_clips(&b.path, &mut b.pool, &mono, 1_000..2_000)?;
+    b.doc.consolidate_clips(
+        &b.path,
+        &mut b.pool,
+        &mono,
+        1_000..2_000,
+        &Default::default(),
+    )?;
     assert_eq!(b.doc.tracks[2].clips[0].right, None);
     assert_eq!(b.render(&[2])?, heard);
     Ok(())
@@ -1639,5 +1696,36 @@ fn copied_takes_have_names_of_their_own() -> Result<()> {
     let all = names.clone().collect::<BTreeSet<_>>();
     assert_eq!(all.len(), 3);
     assert_eq!(names.next(), Some("Kick · Take 1"));
+    Ok(())
+}
+#[test]
+fn colors_go_to_whole_groups_and_locked_clips_and_change_no_sound() -> Result<()> {
+    let mut b = bench(48_000, &[(100, 0, 100), (200, 100, 100), (400, 500, 100)])?;
+    let plain = b.doc.clone();
+    assert!(!serde_json::to_string(&plain)?.contains("color"));
+    b.doc.toggle_edit_lock(&at(&[0]))?;
+    let locked = b.doc.clone();
+    b.doc.color_clips(&at(&[0, 2]), Some([9, 80, 200]))?;
+    let colors = |d: &Session| {
+        let clips = d.tracks[0].clips.iter();
+        clips.map(|c| c.props.color.is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!(colors(&b.doc), [true, false, true]);
+    assert!(locked.recolored(&b.doc) && b.doc.recolored(&locked));
+    assert!(!locked.recolored(&locked));
+    let mut moved = b.doc.clone();
+    moved.tracks[0].clips[1].muted = true;
+    assert!(!locked.recolored(&moved));
+    let read: Session = serde_json::from_str(&serde_json::to_string(&b.doc)?)?;
+    assert_eq!(read, b.doc);
+    b.doc.color_clips(&at(&[0, 2]), None)?;
+    assert_eq!(b.doc, locked);
+    // Both halves of a split clip keep the color, and can be healed.
+    let mut doc = plain.clone();
+    doc.color_clips(&at(&[2]), Some([1; 3]))?;
+    let pair = b.pair();
+    doc.clear_range(&pair, 440..460, false)?;
+    assert_eq!(colors(&doc), [false, false, true, true]);
+    assert!(doc.color_clips(&at(&[99]), None).is_err());
     Ok(())
 }

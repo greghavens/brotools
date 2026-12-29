@@ -68,6 +68,13 @@ impl Rig {
             t
         };
         let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,

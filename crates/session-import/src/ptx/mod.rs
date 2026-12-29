@@ -3,7 +3,15 @@ mod clips;
 mod container;
 mod desk;
 mod document;
+mod index;
+mod lanes;
+mod links;
+mod markers;
 mod mixer;
+mod names;
+mod order;
+pub(crate) mod original;
+mod recordings;
 mod save;
 mod settings;
 #[cfg(test)]
@@ -236,7 +244,7 @@ pub(super) fn is_document(path: &Path) -> bool {
     })
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -367,10 +375,7 @@ impl Sources<'_> {
             .local
             .get(&name.to_lowercase())
             .map_or(&[][..], Vec::as_slice);
-        let exact = all
-            .iter()
-            .filter(|p| p.file_name().is_some_and(|n| n == name.as_str()))
-            .collect::<Vec<_>>();
+        let exact = exactly(all, name);
         // Copies between volumes can change letter case. Accept a single variant
         // only from a folder the user picked for this session.
         match (exact.as_slice(), all) {
@@ -418,25 +423,44 @@ impl Sources<'_> {
         }
         let target = match self.place {
             Place::Copy(root) => {
-                let target = PathBuf::from(format!("Audio/{:06}.wav", self.mapped.len() + 1));
-                let file = root.join(&target);
-                let mut out = File::create_new(&file)?;
+                let copy = PathBuf::from(format!("Audio/{:06}.copy", self.mapped.len() + 1));
+                let mut out = File::create_new(root.join(&copy))?;
                 super::copy_recording(&from, &mut out)?;
                 out.sync_all()?;
-                target
+                drop(out);
+                brotools_engine::name_audio_copy(root, &copy)?
             }
             Place::Keep(project) => {
-                let file = from
-                    .canonicalize()
-                    .map_err(|e| super::source_error(&from, e))?;
-                let home = project.parent().unwrap_or(Path::new("")).canonicalize();
-                home.ok()
-                    .and_then(|home| file.strip_prefix(home).ok().map(Path::to_owned))
-                    .unwrap_or(file)
+                kept(project, &from).map_err(|e| super::source_error(&from, e))?
             }
         };
         self.mapped.insert(index, target.clone());
         Ok(target)
+    }
+}
+
+/// How a session names a recording that stays where it is.
+fn kept(project: &Path, file: &Path) -> std::io::Result<PathBuf> {
+    let file = file.canonicalize()?;
+    let home = project.parent().unwrap_or(Path::new("")).canonicalize();
+    let inside = home.ok().and_then(|home| {
+        let inside = file.strip_prefix(home).ok()?;
+        Some(inside.to_owned())
+    });
+    Ok(inside.unwrap_or(file))
+}
+/// Gives recordings the paths that opening the session again will. Those that
+/// are not there keep theirs.
+fn settle_paths(session: &mut Session, project: &Path) {
+    let home = project.parent().unwrap_or(Path::new(""));
+    let mut known = HashMap::new();
+    let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    for (media, _) in clips.flat_map(|c| c.files_mut()) {
+        let path = known.entry(media.clone()).or_insert_with(|| {
+            let found = kept(project, &home.join(&*media));
+            found.unwrap_or_else(|_| media.clone())
+        });
+        media.clone_from(path);
     }
 }
 
@@ -461,6 +485,11 @@ fn needs_audio(why: String) -> Box<dyn std::error::Error> {
     super::Trouble::Audio(why).into()
 }
 
+/// The files that are spelled like this, capitals included.
+fn exactly<'a>(all: &'a [PathBuf], name: &str) -> Vec<&'a PathBuf> {
+    let same = |p: &&PathBuf| p.file_name().is_some_and(|n| n == name);
+    all.iter().filter(same).collect()
+}
 fn local_audio(folder: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
     let mut found = BTreeMap::<String, Vec<PathBuf>>::new();
     let nested = folder.join("Audio Files");
@@ -750,9 +779,12 @@ fn ramp(clip: &mut Clip, length: u64, incoming: bool) -> bool {
 
 fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
     Track {
+        props: Default::default(),
+        frozen: None,
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        input: None,
         origin: None,
         pan_points: Default::default(),
         inserts: vec![],
@@ -940,16 +972,17 @@ fn locations(doc: &Document, clock: &Clock, warnings: &mut Warnings) -> Vec<Loca
     out
 }
 
+use order::Order;
 use save::{Homes, Origin};
 
 /// Read a session against its original recordings without writing anything.
 pub(super) fn open(
-    input: &Path,
+    raw: &[u8],
     folder: &Path,
     chosen: bool,
     project: &Path,
 ) -> Result<(Session, Vec<String>)> {
-    let doc = Document::decode(&read(input)?)?;
+    let doc = Document::decode(raw)?;
     let Assembled {
         mut session,
         warnings,
@@ -962,6 +995,28 @@ pub(super) fn open(
     Ok((session, warnings.iter().map(describe).collect()))
 }
 
+/// What an earlier save put into the file.
+pub(super) enum Before<'a> {
+    Nothing,
+    Known(&'a Session),
+    File(&'a [u8]),
+}
+pub(super) struct Earlier<'a> {
+    pub last: Before<'a>,
+    /// The file as that save left it.
+    pub disk: Option<&'a [u8]>,
+    /// Bytes the document may take.
+    pub most: usize,
+}
+impl<'a> From<Before<'a>> for Earlier<'a> {
+    fn from(last: Before<'a>) -> Self {
+        Self {
+            last,
+            disk: None,
+            most: container::MAX_BYTES as usize,
+        }
+    }
+}
 /// The document `raw` with the edits in `now`, and any it could not take.
 pub(super) fn save(
     raw: &[u8],
@@ -969,21 +1024,135 @@ pub(super) fn save(
     chosen: bool,
     project: &Path,
     now: &Session,
-) -> Result<(Vec<u8>, Vec<String>)> {
-    let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
-        let doc = Document::decode(raw)?;
-        let mut out = assemble(&doc, folder, chosen, Place::Keep(project))?;
-        out.session.bind_media(project)?;
-        Ok((doc, out))
+    earlier: Earlier,
+) -> Result<original::Rewritten> {
+    let Earlier { last, disk, most } = earlier;
+    let doc = Document::decode(raw)?;
+    let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
+    let mut before = shown(&doc)?;
+    before.session.bind_media(project)?;
+    // A file made from this one, with every track known for what it was here.
+    let again = |bytes: &[u8]| -> Result<Session> {
+        let mut written = Document::decode(bytes)?;
+        let links = links::Links::between(&written, &doc);
+        links.conduct(&mut written);
+        let mut session = shown(&written)?.session;
+        links.carry(&mut session);
+        recognize(&mut session, &before.session, project)?;
+        Ok(session)
     };
-    let (doc, before) = read(raw)?;
     // The document keeps the sides of a stereo track apart.
-    let now = &now.part_sides(&before.session);
+    let whole = now.whole_tracks(&before.session);
+    let mut now = now.part_sides(&before.session);
+    save::follow(&mut now, &before.session);
+    settle_paths(&mut now, project);
+    // The document cannot take another depth. Its pans go by their positions.
+    let depth = now.pan_depth;
+    now.set_pan_depth(before.session.pan_depth);
+    now.pan_depth = depth;
+    let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
-    let bytes = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
-    let (_, after) = read(&bytes)?;
-    Ok((bytes, save::unwritten(now, &after.session)))
+    let shelf = recordings::Shelf {
+        home: project.parent().unwrap_or(Path::new("")),
+        local: local_audio(folder)?,
+        times: disk.map_or(Ok(Default::default()), recordings::times)?,
+        most,
+    };
+    type Written = (Vec<u8>, Session, Vec<save::Lost>, bool);
+    let write = |now: &Session, order: &Order| -> Result<Written> {
+        let (bytes, mut refused, stuck) = save::rewrite(
+            raw,
+            &doc,
+            &clock,
+            from,
+            &before.session,
+            (now, order),
+            &shelf,
+        )?;
+        let mut reopened = again(&bytes)?;
+        unnamed(&mut refused, &reopened);
+        save::settle(&mut reopened, now, &before.session, &refused);
+        Ok((bytes, reopened, refused, stuck))
+    };
+    let (mut bytes, mut parted, mut refused, _) = write(now, &Order::of(now))?;
+    let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+    let mut undone = vec![];
+    let held;
+    let last = match last {
+        _ if lost.is_empty() => None,
+        Before::Nothing => None,
+        Before::Known(last) => Some(last),
+        Before::File(bytes) => {
+            held = again(bytes)?;
+            Some(&held)
+        }
+    };
+    if let Some(last) = last {
+        let held = save::fall_back(now, last, &lost);
+        let order = save::Lost::from("Track order");
+        // An order that cannot be written must not undo the one before it. With
+        // the tracks that stay, that can show only now.
+        let round = match lost.contains(&order) {
+            true => None,
+            false => Some(write(&held, &Order::after(now, last))?),
+        };
+        let round = round.filter(|(_, _, _, stuck)| !stuck);
+        let (again, stuck);
+        (bytes, parted, again, stuck) = match round {
+            Some(round) => round,
+            None => write(&held, &Order::of(last))?,
+        };
+        // Recordings of the earlier save can be gone by now.
+        let files = again
+            .iter()
+            .filter(|l| l.file.is_some() && !refused.contains(l));
+        refused.extend(files.cloned().collect::<Vec<_>>());
+        unnamed(&mut refused, &parted);
+        lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+        undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
+        // Not even the last order can be written any more. The tracks that are
+        // left need not show that.
+        if stuck && undone.contains(&order) && !lost.contains(&order) {
+            lost.push(order);
+        }
+    }
+    let mut reopened = parted.clone();
+    reopened.join_sides();
+    Ok(original::Rewritten {
+        bytes,
+        missing: save::lines(&save::unite(lost, &whole), &undone),
+        reopened,
+        parted,
+    })
+}
+/// Some recordings were only refused next to others that are not written now.
+/// Those that are in the session are not named as lost.
+fn unnamed(refused: &mut Vec<save::Lost>, session: &Session) {
+    let clips = session.tracks.iter().flat_map(|t| &t.clips);
+    let there = clips.flat_map(|c| c.files()).map(|f| f.0);
+    let there = there.collect::<BTreeSet<_>>();
+    refused.retain(|l| l.file.as_deref().is_none_or(|f| !there.contains(f)));
+}
+/// Gives recordings the identities that were just found for the same files.
+fn recognize(session: &mut Session, known: &Session, project: &Path) -> Result<()> {
+    let clips = known.tracks.iter().flat_map(|t| &t.clips);
+    let files = clips.flat_map(|c| c.files());
+    let files = files.collect::<HashMap<_, _>>();
+    let mut all = true;
+    let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    for (media, sha256) in clips.flat_map(|c| c.files_mut()) {
+        *sha256 = files
+            .get(media.as_path())
+            .copied()
+            .flatten()
+            .map(Into::into);
+        all &= sha256.is_some();
+    }
+    if !all {
+        session.bind_media(project)?;
+    }
+    Ok(())
 }
 
 pub(super) fn import(input: &Path, folder: &Path, root: &Path) -> Result<Session> {
@@ -1133,6 +1302,13 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         )));
     }
     let mut session = Session {
+        grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
+        bit_depth: Default::default(),
+        song: None,
+        split_stereo: false,
+        container: Default::default(),
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,
@@ -1208,7 +1384,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     }
     let mut score = Vec::new();
     for (i, list) in doc.midi_playlists.iter().enumerate() {
-        let mut track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
+        let mut track = midi(list, doc, i == doc.conductor, &mut warnings, &mut budget)?;
         track.origin = Some(save::origin(Origin::Midi, i));
         score.push(desk::Source::Midi(Box::new(track)));
     }

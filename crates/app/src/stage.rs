@@ -1,0 +1,714 @@
+//! One open output. Players come and go on it, and the inputs heard beside
+//! them never stop for that.
+use super::*;
+use brotools_engine::Strips;
+use overdub::{CHUNK, Clock, MonitorIn, MonitorOut};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, Release},
+    fence,
+};
+
+/// Hands things to a callback, and frees what the callback is done with.
+pub struct Feed<T> {
+    fresh: Producer<T>,
+    spent: Consumer<T>,
+}
+/// The callback's end. It neither waits nor frees memory.
+pub struct Slot<T> {
+    fresh: Consumer<T>,
+    spent: Producer<T>,
+}
+/// Most things one callback holds at a time, with the next one.
+const HELD: usize = 3;
+pub fn slot<T>() -> (Feed<T>, Slot<T>) {
+    let (sender, fresh) = RingBuffer::new(2);
+    let (spent, old) = RingBuffer::new(8);
+    let feed = Feed {
+        fresh: sender,
+        spent: old,
+    };
+    (feed, Slot { fresh, spent })
+}
+impl<T> Feed<T> {
+    pub fn sweep(&mut self) {
+        while self.spent.pop().is_ok() {}
+    }
+    fn room(&self) -> bool {
+        self.fresh.slots() > 0
+    }
+    pub fn send(&mut self, new: T) -> Result<()> {
+        self.sweep();
+        let sent = self.fresh.push(new);
+        sent.map_err(|_| "the device has stopped answering".into())
+    }
+}
+impl<T> Slot<T> {
+    /// Nothing new is taken before all that is held could be given back.
+    pub fn next(&mut self) -> Option<T> {
+        (self.spent.slots() >= HELD)
+            .then(|| self.fresh.pop().ok())
+            .flatten()
+    }
+    pub fn give_back(&mut self, old: T) {
+        let _ = self.spent.push(old);
+    }
+}
+
+/// What everyone knows about an open output.
+pub struct Line {
+    pub failed: AtomicBool,
+    /// Loudest sample of each side.
+    peak: [AtomicU32; 2],
+    /// Highest part of the available time the audio took, in thousandths.
+    load: AtomicU64,
+    began: Instant,
+    /// When it failed, in nanoseconds since then.
+    lost: AtomicU64,
+    pub trouble: Trouble,
+    /// Counts the beginning and the end of each `Change`, so it is odd during
+    /// one.
+    changes: AtomicU64,
+}
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            peak: Default::default(),
+            load: AtomicU64::new(0),
+            began: Instant::now(),
+            lost: AtomicU64::new(0),
+            trouble: Trouble::default(),
+            changes: AtomicU64::new(0),
+        }
+    }
+}
+/// While this lives, blocks keep to the faders and gates they had before. What
+/// is set meanwhile reaches playback and inputs with one block. Only one at a
+/// time, on the control thread.
+pub struct Change(Arc<Line>);
+impl Change {
+    fn new(line: Arc<Line>) -> Self {
+        // Whoever sees anything that is set from here on sees this as well.
+        line.changes.fetch_add(1, Relaxed);
+        fence(Release);
+        Self(line)
+    }
+}
+impl Drop for Change {
+    fn drop(&mut self) {
+        self.0.changes.fetch_add(1, Release);
+    }
+}
+impl Line {
+    /// The callback's end, which never waits. Returns whether no change ran
+    /// into what `read` did, so that all of it belongs together.
+    fn whole(&self, read: impl FnOnce()) -> bool {
+        let before = self.changes.load(Acquire);
+        read();
+        fence(Acquire);
+        before.is_multiple_of(2) && self.changes.load(Relaxed) == before
+    }
+    /// When the device failed, if it has.
+    pub fn lost(&self) -> Option<Instant> {
+        let since = || Duration::from_nanos(self.lost.load(Relaxed));
+        self.failed.load(Acquire).then(|| self.began + since())
+    }
+    /// The error callback's end. The first failure counts.
+    pub fn report(&self, kind: cpal::ErrorKind) {
+        if !self.trouble.report(kind) && !self.failed.load(Relaxed) {
+            let now = self.began.elapsed().as_nanos() as u64;
+            self.lost.store(now, Relaxed);
+            self.failed.store(true, Release);
+        }
+    }
+}
+/// Trouble that a stream survives, on its way from the error callback to the
+/// audio callback. That one knows whom it concerns.
+#[derive(Default)]
+pub struct Trouble {
+    gaps: AtomicU64,
+    changes: AtomicU64,
+    denied: AtomicBool,
+}
+impl Trouble {
+    /// Returns whether the stream survives it.
+    pub fn report(&self, kind: cpal::ErrorKind) -> bool {
+        match kind {
+            cpal::ErrorKind::Xrun => _ = self.gaps.fetch_add(1, Release),
+            cpal::ErrorKind::DeviceChanged => _ = self.changes.fetch_add(1, Release),
+            cpal::ErrorKind::RealtimeDenied => self.denied.store(true, Release),
+            _ => return false,
+        }
+        true
+    }
+    /// Passes on what came since the last block, and how often.
+    pub fn take(&self, mut tell: impl FnMut(cpal::ErrorKind, u64)) {
+        for (count, kind) in [
+            (&self.gaps, cpal::ErrorKind::Xrun),
+            (&self.changes, cpal::ErrorKind::DeviceChanged),
+        ] {
+            let count = count.swap(0, Acquire);
+            if count > 0 {
+                tell(kind, count);
+            }
+        }
+        // This stays true for whoever comes next.
+        if self.denied.load(Acquire) {
+            tell(cpal::ErrorKind::RealtimeDenied, 1);
+        }
+    }
+}
+
+/// The tracks that inputs are heard through.
+struct Voice {
+    strips: Strips,
+    /// Which of `routes` leads to each track.
+    routes_of: Vec<Option<usize>>,
+    routes: Vec<Channels>,
+    gates: Gates,
+    way: u64,
+    /// Frames of a change to or from it, and how many are left.
+    fade: [usize; 2],
+}
+/// A track, and the input channels of its left and right side.
+pub type Channels = (usize, [usize; 2]);
+/// Whether each of the routes is heard now.
+pub type Gates = Arc<[AtomicBool]>;
+/// When a take lets its inputs in, exact to the sample. Before and after, the
+/// recordings of its tracks are heard, which its player holds only there.
+pub struct Cue {
+    /// The tracks this goes for, which may change their mind.
+    pub tracks: Arc<[AtomicBool]>,
+    /// In frames that the player has given out.
+    pub open: std::ops::Range<u64>,
+    /// How many of those there were.
+    pub gone: u64,
+    /// Frames from silence to full level.
+    pub fade: u64,
+}
+impl Cue {
+    fn holds(&self, track: usize) -> bool {
+        self.tracks.get(track).is_some_and(|t| t.load(Relaxed))
+    }
+    /// How far the inputs are open in a frame of the next chunk.
+    fn level(&self, n: usize) -> f32 {
+        let at = self.gone + n as u64;
+        let ramp = |since: u64, fade: u64| (since + 1).min(fade) as f32 / fade as f32;
+        let (from, end) = (self.open.start, self.open.end);
+        let opened = |at: u64| match from {
+            0 => 1.,
+            _ => ramp(at - from, self.fade),
+        };
+        match at {
+            // A short take may not have opened them all the way.
+            _ if at >= end => opened(end.max(from + 1) - 1) * (1. - ramp(at - end, self.fade)),
+            _ if at >= from => opened(at),
+            // They were heard until playback began.
+            _ => 1. - ramp(at, self.fade.min(from)),
+        }
+    }
+}
+impl Voice {
+    fn start(&mut self) {
+        let (of, gates) = (&self.routes_of, &self.gates);
+        let open = |i: usize| of[i].is_some_and(|n| gates[n].load(Relaxed));
+        self.strips.start(open);
+    }
+    fn look(&mut self) {
+        let (of, gates) = (&self.routes_of, &self.gates);
+        let open = |i: usize| of[i].is_some_and(|n| gates[n].load(Relaxed));
+        self.strips.look(open);
+    }
+    /// Adds its tracks to `mix` and its buses to `buses`, and leaves in its feed
+    /// what the buses of a player need. `into` is where the change leads.
+    fn add(
+        &mut self,
+        [mix, buses]: [&mut [[f32; 2]]; 2],
+        [own, bus]: [&mut [[f32; 2]]; 2],
+        heard: Heard,
+        keys: Option<&brotools_engine::Feed>,
+        cue: Option<&Cue>,
+        into: bool,
+    ) {
+        let (of, routes, gates) = (&self.routes_of, &self.routes, &self.gates);
+        // Channels that came another way may be those of another device.
+        let heard = heard.filter(|h| h.2 == self.way);
+        let open = |track: usize| of[track].is_some_and(|n| gates[n].load(Relaxed));
+        // What is let in now is heard this much later.
+        let late = self.strips.latency();
+        self.strips
+            .render(own, bus, keys, open, |track, from, out| {
+                let (Some((all, width, _)), Some(n)) = (heard, of[track]) else {
+                    return;
+                };
+                let pair = routes[n].1;
+                for (x, own) in out.iter_mut().zip(all[from * width..].chunks_exact(width)) {
+                    *x = pair.map(|c| own[c]);
+                }
+                if let Some(cue) = cue.filter(|c| c.holds(track)) {
+                    for (n, x) in out.iter_mut().enumerate() {
+                        let level = cue.level(from + n + late);
+                        *x = x.map(|x| x * level);
+                    }
+                }
+            });
+        let [length, left] = self.fade;
+        let gain = |n: usize| {
+            let gone = left.saturating_sub(n + 1) as f32 / length as f32;
+            if into { 1. - gone } else { gone }
+        };
+        for (to, from) in [(&mut *mix, own), (buses, bus)] {
+            for (n, (x, own)) in to.iter_mut().zip(from).enumerate() {
+                x[0] += own[0] * gain(n);
+                x[1] += own[1] * gain(n);
+            }
+        }
+        if left > 0 || !into {
+            self.strips.feed.scale(gain);
+        }
+        self.fade[1] = left.saturating_sub(mix.len());
+    }
+}
+/// What has arrived of all channels, how many there are, and by which way.
+type Heard<'a> = Option<(&'a [f32], usize, u64)>;
+
+/// Everything the output callback owns.
+pub struct Stage {
+    programs: Slot<Box<Renderer>>,
+    now: Option<Box<Renderer>>,
+    /// Fades while the next one starts.
+    leaving: Option<Box<Renderer>>,
+    /// Starts once its faders were read together with all others.
+    coming: Option<Box<Renderer>>,
+    inputs: Slot<MonitorOut>,
+    heard: Option<MonitorOut>,
+    voices: Slot<Box<Voice>>,
+    voice: Option<Box<Voice>>,
+    /// Fades while the new one starts, on the same inputs.
+    before: Option<Box<Voice>>,
+    /// Starts like `coming`.
+    fresh: Option<Box<Voice>>,
+    line: Arc<Line>,
+    channels: usize,
+    /// First of the picked outputs.
+    first: usize,
+    /// How much of the live inputs the players hold in each frame. Their own
+    /// buses give the rest, as each bus should process all it gets at once.
+    taken: [f32; CHUNK],
+    scratch: Box<[[[f32; 2]; CHUNK]; 6]>,
+    /// Runs in the middle of the next look.
+    #[cfg(test)]
+    meddle: Option<Box<dyn FnOnce() + Send>>,
+}
+impl Stage {
+    /// Between two blocks. What is new is taken in, but does not start yet.
+    fn turn(&mut self) {
+        for place in [&mut self.now, &mut self.leaving] {
+            let done = |p: &mut Box<Renderer>| p.ctrl.done.load(Relaxed);
+            if let Some(old) = place.take_if(done) {
+                self.programs.give_back(old);
+            }
+        }
+        let room = self.leaving.as_ref().is_none_or(|p| p.faded());
+        if room && self.coming.is_none() {
+            self.coming = self.programs.next();
+        }
+        if let Some(old) = self.before.take_if(|v| v.fade[1] == 0) {
+            self.voices.give_back(old);
+        }
+        // One that still comes in is not told to leave.
+        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
+        if self.before.is_none() && settled && self.fresh.is_none() {
+            self.fresh = self.voices.next();
+        }
+    }
+    /// Changes over to what is new.
+    fn start(&mut self) {
+        if let Some(mut new) = self.coming.take() {
+            new.catch_up();
+            if let Some(old) = self.leaving.take() {
+                old.ctrl.done.store(true, Relaxed);
+                self.programs.give_back(old);
+            }
+            self.leaving = self.now.replace(new);
+            if let Some(old) = &self.leaving {
+                old.ctrl.retire.store(true, Relaxed);
+            }
+        }
+        if let Some(mut new) = self.fresh.take() {
+            // The gates may have moved while it waited.
+            new.start();
+            self.before = self.voice.replace(new);
+            if let Some(old) = &mut self.before {
+                old.fade[1] = old.fade[0];
+            }
+        }
+    }
+    /// Reads all faders and gates for the block. If a change runs into that,
+    /// the block keeps those of the last one, for playback and inputs alike, and
+    /// nothing new starts.
+    fn look(&mut self) {
+        let mut players = [&mut self.now, &mut self.leaving, &mut self.coming];
+        let mut voices = [&mut self.voice, &mut self.before, &mut self.fresh];
+        let whole = self.line.whole(|| {
+            for p in players.iter_mut().filter_map(|p| p.as_mut()) {
+                p.player.look();
+            }
+            #[cfg(test)]
+            if let Some(meddle) = self.meddle.take() {
+                meddle();
+            }
+            for voice in voices.iter_mut().filter_map(|v| v.as_mut()) {
+                voice.look();
+            }
+        });
+        if whole {
+            for p in players.into_iter().flatten() {
+                p.player.accept();
+            }
+            for voice in voices.into_iter().flatten() {
+                voice.strips.accept();
+            }
+            self.start();
+        }
+    }
+    pub fn render<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        out: &mut [T],
+        time: cpal::OutputStreamTimestamp,
+        now: Instant,
+    ) {
+        // Whatever happened since the last block, happened to the last player.
+        let now_playing = &self.now;
+        self.line.trouble.take(|kind, count| {
+            if let Some(p) = now_playing {
+                p.trouble(kind, count);
+            }
+        });
+        self.turn();
+        if let Some(new) = self.inputs.next()
+            && let Some(old) = self.heard.replace(new)
+        {
+            self.inputs.give_back(old);
+        }
+        self.look();
+        let count = out.len() / self.channels;
+        for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
+            p.begin(count, time, now);
+        }
+        if let Some(heard) = &mut self.heard {
+            heard.begin(count);
+        }
+        let mut peak = [0f32; 2];
+        let [mix, other, live, buses, one, two] = &mut *self.scratch;
+        for chunk in out.chunks_mut(CHUNK * self.channels) {
+            let count = chunk.len() / self.channels;
+            let frames = &mut mix[..count];
+            let taken = &mut self.taken[..count];
+            taken.fill(0.);
+            let (live, buses) = (&mut live[..count], &mut buses[..count]);
+            live.fill([0.; 2]);
+            buses.fill([0.; 2]);
+            let heard = self.heard.as_mut().and_then(|h| {
+                let (width, way) = (h.channels, h.way);
+                h.read(count).map(|all| (all, width, way))
+            });
+            let (keys, cue) = match &mut self.now {
+                Some(p) => p.beside(count),
+                None => (None, None),
+            };
+            let mut feeds = [None; 2];
+            let voices = [(&mut self.voice, true), (&mut self.before, false)];
+            for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
+                if let Some(voice) = voice {
+                    let spare = [&mut one[..count], &mut two[..count]];
+                    voice.add([live, buses], spare, heard, keys, cue, into);
+                    *feed = Some(&voice.strips.feed);
+                }
+            }
+            let feeds = match feeds {
+                [Some(a), Some(b)] => &[a, b][..],
+                [Some(a), None] | [None, Some(a)] => &[a],
+                _ => &[],
+            };
+            match &mut self.now {
+                Some(p) => p.fill(frames, feeds, taken),
+                None => frames.fill([0.; 2]),
+            }
+            if let Some(p) = &mut self.leaving {
+                let old = &mut other[..count];
+                p.fill(old, &[], taken);
+                for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
+                    *x += old;
+                }
+            }
+            let both = live.iter().zip(buses.iter()).zip(taken.iter());
+            for (x, ((live, bus), taken)) in frames.iter_mut().zip(both) {
+                let own = (1. - taken).clamp(0., 1.);
+                x[0] += live[0] + bus[0] * own;
+                x[1] += live[1] + bus[1] * own;
+            }
+            let fresh = audio_io::place(chunk, self.channels, self.first, frames);
+            peak = [0, 1].map(|side| peak[side].max(fresh[side]));
+        }
+        for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
+            p.end(count, time);
+        }
+        for (shared, peak) in self.line.peak.iter().zip(peak) {
+            shared.fetch_max(peak.to_bits(), Relaxed);
+        }
+    }
+}
+
+pub struct Out {
+    /// None without a device, in tests.
+    _stream: Option<cpal::Stream>,
+    pub id: String,
+    line: Arc<Line>,
+    programs: Feed<Box<Renderer>>,
+    inputs: Feed<MonitorOut>,
+    voices: Feed<Box<Voice>>,
+}
+impl Out {
+    /// Opens and starts the device, silent until something plays.
+    pub fn open(
+        id: Option<&str>,
+        rate: u32,
+        block: Option<u32>,
+        pick: Option<audio_io::Pick>,
+    ) -> Result<Self> {
+        let device = audio_io::resolve(id, false)?;
+        let configs = device.supported_output_configs()?;
+        let config = audio_io::choose_output(configs, rate, block, pick).ok_or_else(|| {
+            let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
+            format!("device cannot play at the session rate and requested buffer size{pair}")
+        })?;
+        let first = pick.map_or(0, |p| usize::from(p.first));
+        let format = config.sample_format();
+        let config = audio_io::stream_config(config, block);
+        let id = device.id()?.to_string();
+        println!("{id} {format:?} {config:?}");
+        let (mut out, stage) = Self::prepare(id, usize::from(config.channels), first);
+        let watch = out.line.clone();
+        let stream = match format {
+            SampleFormat::F32 => stream::<f32>(&device, config, stage, watch)?,
+            SampleFormat::F64 => stream::<f64>(&device, config, stage, watch)?,
+            SampleFormat::I32 => stream::<i32>(&device, config, stage, watch)?,
+            SampleFormat::I24 => stream::<cpal::I24>(&device, config, stage, watch)?,
+            SampleFormat::I16 => stream::<i16>(&device, config, stage, watch)?,
+            _ => unreachable!(),
+        };
+        stream.play()?;
+        out._stream = Some(stream);
+        Ok(out)
+    }
+    /// Everything but the device.
+    pub fn prepare(id: String, channels: usize, first: usize) -> (Self, Stage) {
+        let line = Arc::<Line>::default();
+        let (programs, next) = slot();
+        let (inputs, heard) = slot();
+        let (voices, voice) = slot();
+        let stage = Stage {
+            programs: next,
+            now: None,
+            leaving: None,
+            coming: None,
+            inputs: heard,
+            heard: None,
+            voices: voice,
+            voice: None,
+            before: None,
+            fresh: None,
+            line: line.clone(),
+            channels,
+            first,
+            taken: [0.; CHUNK],
+            scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
+            #[cfg(test)]
+            meddle: None,
+        };
+        let out = Self {
+            _stream: None,
+            id,
+            line,
+            programs,
+            inputs,
+            voices,
+        };
+        (out, stage)
+    }
+    /// Starts with the next block, while whatever played until then fades. A
+    /// clock ties it to a take.
+    pub fn play(&mut self, player: Player, clock: Option<Arc<Clock>>) -> Result<Playback> {
+        self.play_cued(player, clock, None)
+    }
+    /// The same, with inputs that are only heard for a part of it.
+    pub fn play_cued(
+        &mut self,
+        player: Player,
+        clock: Option<Arc<Clock>>,
+        cue: Option<Cue>,
+    ) -> Result<Playback> {
+        self.take_on(player, clock, cue, None)
+    }
+    /// The same, from exactly where the last one is by then. That one plays
+    /// until the new one starts, even if it is dropped before.
+    pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
+        let next = self.take_on(player, None, None, Some(last.ctrl.clone()))?;
+        last.followed = true;
+        Ok(next)
+    }
+    fn take_on(
+        &mut self,
+        player: Player,
+        clock: Option<Arc<Clock>>,
+        cue: Option<Cue>,
+        follows: Option<Arc<Control>>,
+    ) -> Result<Playback> {
+        if self.failed() {
+            return Err("the output device has stopped".into());
+        }
+        let halt = follows.as_ref().map(|last| last.halt.clone());
+        let ctrl = Control {
+            halt: halt.unwrap_or_default(),
+            ..Default::default()
+        };
+        let playback = Playback {
+            ctrl: Arc::new(ctrl),
+            mixer: player.mixer(),
+            inserts: player.controls(),
+            line: self.line.clone(),
+            clock: clock.clone(),
+            followed: false,
+        };
+        let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
+        program.follows = follows;
+        program.player.lead();
+        program.cue = cue;
+        self.programs.send(Box::new(program))?;
+        Ok(playback)
+    }
+    /// A way for the channels of an input, in place of the last one, and what
+    /// tells it from others. It is heard once there are strips for it.
+    pub fn hear(&mut self, rate: u32, channels: usize) -> Result<(MonitorIn, u64)> {
+        // A quarter of a second, up to 16 MB, but always a few large blocks.
+        let most = (4_000_000 / channels.max(1)).max(8192);
+        let frames = (rate as usize / 4).clamp(8192, most);
+        let (sender, heard) = overdub::monitor(frames, channels);
+        let way = heard.way;
+        self.inputs.send(heard)?;
+        Ok((sender, way))
+    }
+    /// Changes over to these strips, for the channels that come by this way.
+    pub fn tune(
+        &mut self,
+        mut strips: Strips,
+        routes: Vec<Channels>,
+        gates: Gates,
+        way: u64,
+    ) -> Result<()> {
+        let of = |i| routes.iter().position(|r| r.0 == i);
+        strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
+        let fade = (strips.sample_rate() as usize / 200).max(1);
+        self.voices.send(Box::new(Voice {
+            routes_of: (0..strips.count()).map(of).collect(),
+            strips,
+            routes,
+            gates,
+            way,
+            fade: [fade; 2],
+        }))
+    }
+    /// Whether the device has taken on enough of the last inputs and strips for
+    /// more to be sent.
+    pub fn keeps_up(&self) -> [bool; 2] {
+        [self.inputs.room(), self.voices.room()]
+    }
+    /// Call this before setting faders and gates that have to change together.
+    pub fn change(&self) -> Change {
+        Change::new(self.line.clone())
+    }
+    pub fn failed(&self) -> bool {
+        self.line.failed.load(Relaxed)
+    }
+    /// Loudest sample of each side sent to the device since the last call.
+    pub fn take_peak(&self) -> [f32; 2] {
+        [0, 1].map(|side| f32::from_bits(self.line.peak[side].swap(0, Relaxed)))
+    }
+    /// The highest load since the last call, in thousandths.
+    pub fn take_load(&self) -> u64 {
+        self.line.load.swap(0, Relaxed)
+    }
+    /// Frees players that have ended. Call it now and then.
+    pub fn sweep(&mut self) {
+        self.programs.sweep();
+        self.inputs.sweep();
+        self.voices.sweep();
+    }
+    #[cfg(test)]
+    pub fn changes(&self) -> u64 {
+        self.line.changes.load(Relaxed)
+    }
+    #[cfg(test)]
+    pub fn unplug(&self) {
+        self.line.report(cpal::ErrorKind::DeviceNotAvailable);
+    }
+}
+fn stream<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut stage: Stage,
+    line: Arc<Line>,
+) -> Result<cpal::Stream> {
+    let second = u64::from(config.channels) * u64::from(config.sample_rate);
+    let mut gauge = Gauge::default();
+    Ok(device.build_output_stream(
+        config,
+        move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let begun = Instant::now();
+            stage.render(out, info.timestamp(), begun);
+            if let Some(load) = gauge.add(begun.elapsed(), out.len(), second) {
+                stage.line.load.fetch_max(load, Relaxed);
+            }
+        },
+        move |error| line.report(error.kind()),
+        None,
+    )?)
+}
+
+/// One player on an open output. It fades out when this is dropped.
+pub struct Playback {
+    pub ctrl: Arc<Control>,
+    pub mixer: Mixer,
+    pub inserts: brotools_engine::plugins::Controls,
+    line: Arc<Line>,
+    clock: Option<Arc<Clock>>,
+    /// The stage ends it when the next one starts.
+    followed: bool,
+}
+impl Playback {
+    pub fn failed(&self) -> bool {
+        let lost = self.line.lost();
+        if let (Some(at), Some(clock)) = (lost, &self.clock) {
+            clock.lose(at);
+        }
+        lost.is_some()
+    }
+    /// The output it plays on.
+    pub fn line(&self) -> Arc<Line> {
+        self.line.clone()
+    }
+}
+impl Drop for Playback {
+    fn drop(&mut self) {
+        if !self.followed {
+            self.ctrl.end();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "stage_tests.rs"]
+mod tests;

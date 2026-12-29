@@ -1,16 +1,19 @@
 //! The mixer. Strips show the same tracks as the timeline, from the inserts at
 //! the top to the fader and its meter at the bottom.
 use super::*;
-use brotools_engine::{Send as BusSend, Track, plugins::MAX_INSERTS};
+use brotools_engine::{Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
 use skin::*;
 use tracks::Ask;
 
 const STRIP: f32 = 79.;
+const NARROW: f32 = 49.;
 /// Slots stand in groups of five, A-E and F-J.
 const BANK: usize = 5;
 const RACK: f32 = 107.;
 const PATHS: f32 = 51.;
 const MAIN: f32 = 519.;
+/// What the fader and its meter take of that.
+const THROW: f32 = 250.;
 /// The colour along the top.
 const COLOR: f32 = 11.;
 /// The engine takes gains up to 4, a hair above 12 dB.
@@ -23,6 +26,42 @@ pub(super) enum View {
     #[default]
     Edit,
     Mix,
+}
+
+/// Which parts of the strips are open.
+pub(super) struct Show {
+    pub inserts: bool,
+    /// Every bank after the first.
+    pub more_inserts: bool,
+    pub sends: bool,
+    pub more_sends: bool,
+    pub io: bool,
+    pub faders: bool,
+    pub narrow: bool,
+}
+impl Default for Show {
+    fn default() -> Self {
+        Self {
+            inserts: true,
+            more_inserts: false,
+            sends: true,
+            more_sends: false,
+            io: true,
+            faders: true,
+            narrow: false,
+        }
+    }
+}
+impl Show {
+    fn wide(&self) -> f32 {
+        if self.narrow { NARROW } else { STRIP }
+    }
+    /// The banks to show of so many, which are at least one.
+    fn banks(first: bool, more: bool, count: usize) -> std::ops::Range<usize> {
+        let from = usize::from(!first);
+        let to = if more { count.max(2) } else { 1 };
+        from..to.max(from)
+    }
 }
 
 /// Where a gain sits along the fader, from 0 to 1. The throw widens towards the
@@ -79,12 +118,23 @@ pub(super) struct Meters {
     pub strips: Vec<Meter>,
     /// Show what arrives at the fader instead of what leaves it.
     pub ahead: bool,
+    /// What is sent to the device, and which sides clipped there.
+    pub output: ([f32; 2], [bool; 2]),
 }
 impl Meters {
-    pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>, count: usize) {
+    /// The playback of the tracks in `other` is silent and not shown.
+    pub fn listen(
+        &mut self,
+        mixer: Option<&brotools_engine::Mixer>,
+        count: usize,
+        other: &std::collections::BTreeSet<usize>,
+    ) {
         self.strips.resize(count, Meter::default());
         for (i, meter) in self.strips.iter_mut().enumerate() {
-            let fresh = mixer.map(|m| m.take_peaks(i)).unwrap_or_default();
+            let mut fresh = mixer.map(|m| m.take_peaks(i)).unwrap_or_default();
+            if other.contains(&i) {
+                fresh = Default::default();
+            }
             let bars = meter.level.iter_mut().flatten();
             for (bar, peak) in bars.zip(fresh.into_iter().flatten()) {
                 *bar = (*bar * 0.9).max(peak);
@@ -96,9 +146,34 @@ impl Meters {
             meter.peak = fresh[1].into_iter().fold(meter.peak, f32::max);
         }
     }
+    /// The loudest samples sent to the device, or none without an open one.
+    pub fn hear(&mut self, fresh: Option<[f32; 2]>) {
+        let (level, clipped) = &mut self.output;
+        let sides = level.iter_mut().zip(clipped);
+        for ((bar, clipped), peak) in sides.zip(fresh.unwrap_or_default()) {
+            *bar = (*bar * 0.9).max(peak);
+            if *bar < 1e-4 || fresh.is_none() {
+                *bar = 0.;
+            }
+            *clipped |= peak >= 1.;
+        }
+    }
+    /// The input of a track that records takes the place of its playback.
+    pub fn feed(&mut self, i: usize, levels: [[f32; 2]; 2]) {
+        let Some(meter) = self.strips.get_mut(i) else {
+            return;
+        };
+        let bars = meter.level.iter_mut().flatten();
+        for (bar, peak) in bars.zip(levels.into_iter().flatten()) {
+            *bar = bar.max(peak);
+            meter.clipped |= peak >= 1.;
+        }
+        meter.peak = levels[1].into_iter().fold(meter.peak, f32::max);
+    }
     /// A new stream starts with the lights off.
     pub fn clear(&mut self) {
         self.strips.clear();
+        self.output = Default::default();
     }
 }
 
@@ -137,43 +212,66 @@ impl Studio {
             // A free slot stays in reach for as long as one is allowed.
             (used + 1).min(most).div_ceil(BANK).max(1)
         };
+        let show = &self.mixer_show;
+        let wide = show.wide();
         let inserts = banks(|t| t.inserts.len(), MAX_INSERTS);
+        let inserts = Show::banks(show.inserts, show.more_inserts, inserts);
         let sends = banks(|t| t.routing.sends.len(), usize::MAX);
+        let sends = Show::banks(show.sends, show.more_sends, sends);
         let buses = doc
             .tracks
             .iter()
             .filter(|t| t.routing.auxiliary)
             .map(|t| t.name.clone())
             .collect::<Vec<_>>();
-        let high = COLOR + (inserts + sends) as f32 * RACK + PATHS + MAIN;
+        let high = COLOR
+            + (inserts.len() + sends.len()) as f32 * RACK
+            + if show.io { PATHS } else { 0. }
+            + if show.faders { MAIN } else { MAIN - THROW };
         let mut asked = None;
         let mut dark = None;
+        let (chosen, folders) = (self.chosen(), board::Folders::new(doc));
+        let picked = self.arm.picked_punch(doc, &chosen);
+        let mut rows = Vec::new();
+        let view = ui.max_rect();
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let size = vec2(STRIP * doc.tracks.len() as f32, high);
+                let shown = (0..doc.tracks.len()).filter(|&i| board::seen(doc, i));
+                let shown = shown.collect::<Vec<_>>();
+                let size = vec2(wide * shown.len() as f32, high);
                 let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                for (i, track) in doc.tracks.iter().enumerate() {
-                    let left = area.left() + i as f32 * STRIP;
-                    let place = Rect::from_min_size(pos2(left, area.top()), vec2(STRIP, high));
+                for (n, i) in shown.into_iter().enumerate() {
+                    let track = &*groups::shown(doc, i);
+                    let left = area.left() + n as f32 * wide;
+                    let place = Rect::from_min_size(pos2(left, area.top()), vec2(wide, high));
                     if self.reveal == Some(i) {
                         self.reveal = None;
                         // Across only, or the strip's foot would come along.
                         let view = ui.clip_rect().y_range();
                         ui.scroll_to_rect(Rect::from_x_y_ranges(place.x_range(), view), None);
                     }
+                    rows.push((i, place));
                     if !ui.is_rect_visible(place) {
                         continue;
                     }
                     let look = Strip {
+                        doc,
+                        track: i,
+                        folders: &folders,
                         color: tracks::color(doc, i),
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, track),
-                        picked: self.paste_target == Some(i),
+                        arm: arm::Lamp {
+                            picked,
+                            ..self.arm.lamp_now(i, self.io.width(true), &self.tape)
+                        },
+                        picked: chosen.contains(&i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,
-                        inserts,
-                        sends,
+                        show,
+                        inserts: inserts.clone(),
+                        sends: sends.clone(),
                         buses: &buses,
                     };
                     let (ask, clear) = ui
@@ -187,13 +285,17 @@ impl Studio {
                     }
                 }
             });
+        self.drop_tracks(ui, view, &rows, true);
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.board.drag = None;
+        }
         if let Some(meter) = dark.and_then(|i| self.meters.strips.get_mut(i)) {
             (meter.clipped, meter.peak) = (false, 0.);
         }
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.surfaces.holding() {
+        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
             self.commit_pending_mix();
         }
     }
@@ -204,7 +306,9 @@ impl Studio {
             Ask::Mix(next) => {
                 let rack = next.inserts != doc.tracks[i].inserts;
                 self.mix_before.get_or_insert_with(|| doc.clone());
-                doc.tracks[i] = *next;
+                if let Err(e) = groups::set(doc, i, &next) {
+                    self.status = format!("Error · {e}");
+                }
                 self.recovery.changed();
                 if rack {
                     self.update_inserts();
@@ -215,6 +319,8 @@ impl Studio {
                 self.solo.press(doc, i, how);
                 self.mix();
             }
+            Ask::Arm(how) => self.arm(i, how),
+            Ask::Source(choice) => self.choose_source(i, choice),
             Ask::MuteAll(mute) => {
                 self.mix_before.get_or_insert_with(|| doc.clone());
                 doc.tracks.iter_mut().for_each(|t| t.mute = mute);
@@ -227,9 +333,13 @@ impl Studio {
             Ask::Every(size) => {
                 self.heights = (0..doc.tracks.len()).map(|n| (n, size)).collect();
             }
-            Ask::Pick => self.pick(i),
+            Ask::Pick(held) => self.click_name(i, held),
+            Ask::Drag => self.board.drag = Some(i),
+            Ask::Track(board::Do::Render(press)) => self.press_render(i, press),
+            Ask::Track(what) => self.track_do_on(i, what),
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
+            Ask::Another(slot) => self.rack.beside(i, slot),
             Ask::Routes => self.open_routes(),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {
@@ -248,10 +358,15 @@ impl Studio {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        // The slot that is filled, which is the next free one.
+        let filled = match &wire {
+            Wire::Insert(i, _) => Some((true, next.tracks[*i].inserts.len())),
+            Wire::Send(i, _) | Wire::Bus(i) => Some((false, next.tracks[*i].routing.sends.len())),
+            _ => None,
+        };
         match wire {
             Wire::Insert(i, id) => {
-                let list = &mut next.tracks[i].inserts;
-                list.push(brotools_engine::plugins::Insert::new(id));
+                next.tracks[i].inserts.push(self.rack.shelf.fresh(id));
             }
             Wire::Output(i, bus) => next.tracks[i].routing.output = bus,
             Wire::Send(i, bus) => next.tracks[i].routing.sends.push(BusSend {
@@ -268,13 +383,28 @@ impl Studio {
                     ..Default::default()
                 });
             }
-            Wire::Change(i, n, send) => next.tracks[i].routing.sends[n] = send,
+            Wire::Change(i, n, send) => groups::set_send(&mut next, i, n, send)?,
             Wire::Unsend(i, n) => {
                 next.tracks[i].routing.sends.remove(n);
             }
         }
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
+        if let Some((insert, slot)) = filled {
+            // It may be in a bank that is closed, and would seem to be lost.
+            let (edit, mix) = (&mut self.show, &mut self.mixer_show);
+            let open = match (self.view, insert, slot < BANK) {
+                (View::Edit, true, true) => &mut edit.inserts,
+                (View::Edit, true, false) => &mut edit.more_inserts,
+                (View::Edit, false, true) => &mut edit.sends,
+                (View::Edit, false, false) => &mut edit.more_sends,
+                (View::Mix, true, true) => &mut mix.inserts,
+                (View::Mix, true, false) => &mut mix.more_inserts,
+                (View::Mix, false, true) => &mut mix.sends,
+                (View::Mix, false, false) => &mut mix.more_sends,
+            };
+            *open = true;
+        }
         Ok(())
     }
 }
@@ -304,117 +434,183 @@ pub(super) fn decibel_field(gain: &mut f32) -> egui::DragValue<'_> {
 }
 /// What a strip shows besides its track.
 struct Strip<'a> {
+    doc: &'a Session,
+    track: usize,
+    folders: &'a board::Folders,
     color: C,
     solo: bool,
     safe: bool,
+    arm: arm::Lamp,
     picked: bool,
     meter: Meter,
     ahead: bool,
-    inserts: usize,
-    sends: usize,
+    show: &'a Show,
+    inserts: std::ops::Range<usize>,
+    sends: std::ops::Range<usize>,
     buses: &'a [String],
 }
 /// One channel from top to bottom. Also tells whether to put out the light.
 fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<Ask>, bool) {
     let mut ask = None;
     let left = area.left();
+    let (wide, narrow) = (area.width(), look.show.narrow);
+    // The width of a section and of the fields in it.
+    let (part, slot) = (wide - 6., wide - 10.);
     let at = |top: f32, x: f32, h: f32, w: f32| {
         Rect::from_min_size(pos2(left + x, area.top() + top), vec2(w, h))
     };
     let p = ui.painter();
     p.rect_filled(area, 0., BAR);
-    p.rect_filled(at(0., 1., COLOR - 1., STRIP - 2.), 0., look.color);
+    p.rect_filled(at(0., 1., COLOR - 1., wide - 2.), 0., look.color);
     p.vline(area.right() - 0.5, area.y_range(), Stroke::new(1_f32, EDGE));
+    // A folder strip per level above the track's own color.
+    let depth = look.doc.depth(look.track).min(4) as f32;
+    p.hline(
+        area.x_range(),
+        area.top() + COLOR - 0.5,
+        Stroke::new(depth, HEAD),
+    );
+    let kind = track.kind();
+    let (folder, vca) = (kind == Kind::Folder, kind == Kind::Vca);
+    let sounds = !folder && !vca;
     let mut y = COLOR;
     let head = |ui: &egui::Ui, top: f32, name: &str| {
-        let place = at(top + 3., 3., 13., 73.);
+        let place = at(top + 3., 3., 13., part);
         text(ui, place.center(), Align2::CENTER_CENTER, 9., LABEL, name);
     };
-    let names = |bank: usize| {
+    let names = |kind: &str, bank: usize| {
         let first = bank * BANK;
+        let kind = match (narrow, kind) {
+            (false, kind) => kind,
+            (true, "INSERTS") => "I",
+            (true, _) => "S",
+        };
         format!(
-            "{}-{}",
+            "{kind} {}-{}",
             tracks::letter(first),
             tracks::letter(first + BANK - 1)
         )
     };
-    for bank in 0..look.inserts {
+    for bank in look.inserts.clone() {
         ui.painter()
-            .rect_filled(at(y + 2., 3., 103., 73.), 2., SHADE);
-        head(ui, y, &format!("INSERTS {}", names(bank)));
+            .rect_filled(at(y + 2., 3., 103., part), 2., SHADE);
+        head(ui, y, &names("INSERTS", bank));
         for n in 0..BANK {
-            let place = at(y + 16. + 18. * n as f32, 5., 17., 69.);
-            ask = tracks::insert(ui, place, track, bank * BANK + n).or(ask);
+            let place = at(y + 16. + 18. * n as f32, 5., 17., slot);
+            if sounds {
+                ask = tracks::insert(ui, place, track, bank * BANK + n).or(ask);
+            }
         }
         y += RACK;
     }
-    for bank in 0..look.sends {
+    for bank in look.sends.clone() {
         ui.painter()
-            .rect_filled(at(y + 2., 3., 103., 73.), 2., SHADE);
-        head(ui, y, &format!("SENDS {}", names(bank)));
+            .rect_filled(at(y + 2., 3., 103., part), 2., SHADE);
+        head(ui, y, &names("SENDS", bank));
         for n in 0..BANK {
-            let place = at(y + 16. + 18. * n as f32, 5., 17., 69.);
-            ask = tracks::send(ui, place, track, bank * BANK + n, look.buses).or(ask);
+            let place = at(y + 16. + 18. * n as f32, 5., 17., slot);
+            if sounds {
+                ask = tracks::send(ui, place, track, bank * BANK + n, look.buses).or(ask);
+            }
         }
         y += RACK;
     }
-    ui.painter()
-        .rect_filled(at(y + 2., 3., 49., 73.), 2., SHADE);
-    head(ui, y, "I / O");
-    tracks::source(ui, at(y + 14., 5., 17., 69.), track);
-    ask = tracks::output(ui, at(y + 32., 5., 17., 69.), track, look.buses).or(ask);
-    y += PATHS;
+    if look.show.io {
+        ui.painter()
+            .rect_filled(at(y + 2., 3., 49., part), 2., SHADE);
+        head(ui, y, "I / O");
+        if sounds {
+            let place = at(y + 14., 5., 17., slot);
+            let choice = arm::source(ui, place, track, look.arm.width);
+            ask = choice.map(Ask::Source).or(ask);
+            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.buses).or(ask);
+        }
+        if vca {
+            let place = at(y + 14., 5., 17., slot);
+            let act = groups::assignment(ui, place, look.doc, look.track);
+            ask = act.map(Ask::Track).or(ask);
+        }
+        y += PATHS;
+    }
 
     ui.painter()
-        .rect_filled(at(y + 2., 3., 31., 73.), 2., SHADE);
+        .rect_filled(at(y + 2., 3., 31., part), 2., SHADE);
     head(ui, y, "AUTO");
-    ask = tracks::automated(ui, at(y + 14., 5., 17., 69.), track).or(ask);
+    if !folder {
+        ask = tracks::automated(ui, at(y + 14., 5., 17., slot), track).or(ask);
+    }
+    // Without the fader, what stands below it moves up.
+    let (back, foot) = match look.show.faders {
+        true => (475., 461.),
+        false => (229., 215.),
+    };
     ui.painter()
-        .rect_filled(at(y + 37., 3., 475., 73.), 2., SHADE);
-    let group = at(y + 78., 6., 17., 67.);
-    ui.painter().rect_filled(group, 2., FACE);
-    text(
-        ui,
-        group.center(),
-        Align2::CENTER_CENTER,
-        9.,
-        DIM,
-        "no group",
-    );
-    ask = pans(ui, at(y + 98., 3., 65., 73.), track).or(ask);
+        .rect_filled(at(y + 37., 3., back, part), 2., SHADE);
+    let group = at(y + 78., 6., 17., wide - 12.);
+    let act = groups::indicator(ui, group, look.doc, look.track);
+    ask = act.map(Ask::Track).or(ask);
+    if sounds {
+        ask = pans(ui, at(y + 98., 3., 65., part), track).or(ask);
+    }
+    if track.props.folder.is_some() {
+        let place = at(y + 57., wide / 2. - 12.5, 17., 25.);
+        ask = tracks::disclosure(ui, place, track, look.track).or(ask);
+    }
     ask = tracks::switches(
         ui,
-        [
-            at(y + 166., 42., 20., 28.),
-            at(y + 166., 10., 20., 28.),
-            at(y + 191., 10., 20., 28.),
-            at(y + 191., 42., 20., 28.),
-        ],
+        {
+            let (one, two, key) = match narrow {
+                true => (4., 25., 20.),
+                false => (10., 42., 28.),
+            };
+            [
+                at(y + 166., two, 20., key),
+                at(y + 166., one, 20., key),
+                at(y + 191., one, 20., key),
+                at(y + 191., two, 20., key),
+            ]
+        },
         track,
         (look.solo, look.safe),
+        look.arm,
     )
     .or(ask);
     let mut gain = track.gain;
-    fader(ui, at(y + 215., 3., 246., 30.), &mut gain);
-    let bars = look.meter.level[usize::from(!look.ahead)];
-    let mut dark = show_meter(ui, at(y + 218., 33., 234., 40.), bars, look.meter.clipped);
-    let row = at(y + 461., 5., 17., 69.);
+    let mut dark = false;
+    if look.show.faders {
+        let (cap, meter) = if narrow { (20., 19.) } else { (30., 40.) };
+        if !folder {
+            fader(ui, at(y + 215., 3., 246., cap), &mut gain);
+        }
+        let bars = look.meter.level[usize::from(!look.ahead)];
+        let place = at(y + 218., 3. + cap, 234., meter);
+        dark = show_meter(ui, place, bars, [look.meter.clipped; 2]);
+    }
+    let row = at(y + foot, 5., 17., slot);
     ui.painter().rect_filled(row, 2., WELL);
     ui.scope(|ui| {
         tracks::numbers(ui);
+        if folder {
+            return;
+        }
         let place = Rect::from_min_size(row.min, vec2(35., 17.));
         ui.put(place, decibel_field(&mut gain))
             .on_hover_text("Volume");
     });
-    let peak = Rect::from_min_max(pos2(row.left() + 36., row.top()), row.max);
-    let touch = ui.interact(peak, ui.id().with("peak"), egui::Sense::click());
-    let shown = written(look.meter.peak);
-    let ink = if look.meter.clipped { RED } else { NUMBER };
-    text(ui, peak.center(), Align2::CENTER_CENTER, 10., ink, &shown);
-    dark |= touch.on_hover_text("Peak level · click to clear").clicked();
-    icons::mark(ui, at(y + 481., 57., 15., 16.), tracks::art(track), LABEL);
-    if tracks::name(ui, at(y + 500., 3., 15., 73.), track, look.picked).clicked() {
-        ask = Some(Ask::Pick);
+    if !narrow {
+        let peak = Rect::from_min_max(pos2(row.left() + 36., row.top()), row.max);
+        let touch = ui.interact(peak, ui.id().with("peak"), egui::Sense::click());
+        let shown = written(look.meter.peak);
+        let ink = if look.meter.clipped { RED } else { NUMBER };
+        text(ui, peak.center(), Align2::CENTER_CENTER, 10., ink, &shown);
+        dark |= touch.on_hover_text("Peak level · click to clear").clicked();
+    }
+    let kind = at(y + foot + 20., wide - 22., 15., 16.);
+    icons::mark(ui, kind, tracks::art(track), LABEL);
+    let press = tracks::name(ui, at(y + foot + 39., 3., 15., part), track, look.picked);
+    ask = tracks::named(ui, &press, track, look.folders).or(ask);
+    if !look.doc.is_active(look.track) {
+        ui.painter().rect_filled(area, 0., BAR.gamma_multiply(0.55));
     }
     if gain != track.gain {
         ask = Some(Ask::Mix(Box::new(Track {
@@ -435,9 +631,19 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     let moving = !track.pan_points.is_empty();
     let sides = pan.as_mut().unwrap_or(&mut split);
     let both = sides.right.is_some();
-    let knob = |x: f32| Rect::from_min_size(area.min + vec2(x, 5.), vec2(36., 36.));
-    let field = Rect::from_min_size(area.min + vec2(2., 47.), vec2(69., 16.));
-    ui.painter().rect_filled(field, 2., WELL);
+    let narrow = area.width() < 60.;
+    // Two knobs side by side are small in a narrow strip.
+    let (size, top) = match narrow && both {
+        true => (20., 12.),
+        false => (36., 5.),
+    };
+    let knob = |x: f32| Rect::from_min_size(area.min + vec2(x, top), vec2(size, size));
+    let field = Rect::from_min_size(area.min + vec2(2., 47.), vec2(area.width() - 4., 16.));
+    // Their numbers have no room and stand in the hints instead.
+    let written = !(narrow && both);
+    if written {
+        ui.painter().rect_filled(field, 2., WELL);
+    }
     ui.scope(|ui| {
         tracks::numbers(ui);
         if moving {
@@ -445,17 +651,25 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
         }
         dial(
             ui,
-            knob(if both { 0. } else { 18. }),
+            knob(match (both, narrow) {
+                (true, true) => 1.,
+                (true, false) => 0.,
+                (false, _) => (area.width() - size) / 2.,
+            }),
             "Pan",
             &mut sides.left,
         );
-        let half = vec2(if both { 34. } else { 69. }, 16.);
+        let half = vec2(if both { 34. } else { field.width() }, 16.);
         let place = Rect::from_min_size(field.min, half);
-        ui.put(place, tracks::pan_field(&mut sides.left));
+        if written {
+            ui.put(place, tracks::pan_field(&mut sides.left));
+        }
         if let Some(right) = &mut sides.right {
-            dial(ui, knob(37.), "Right pan", right);
+            dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
             let place = place.translate(vec2(35., 0.));
-            ui.put(place, tracks::pan_field(right));
+            if written {
+                ui.put(place, tracks::pan_field(right));
+            }
         }
     });
     if pan.is_none() {
@@ -484,9 +698,12 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
         *value = (*value + (moved.x - moved.y) * speed).clamp(-1., 1.);
     }
     let lit = touch.hovered() || touch.dragged();
-    let touch = touch.on_hover_text("Drag to pan · double-click for the center");
+    let touch = touch.on_hover_text(format!(
+        "{name} {} · drag to pan, double-click for the center",
+        tracks::pan_text(*value)
+    ));
     let p = ui.painter();
-    let (middle, size) = (touch.rect.center(), 13.);
+    let (middle, size) = (touch.rect.center(), at.width() / 2. - 5.);
     // Three quarters of a turn, as on hardware.
     let turn = |v: f32| (v * 0.75 - 0.5) * std::f32::consts::PI;
     let on = |v: f32, far: f32| middle + egui::Vec2::angled(turn(v)) * far;
@@ -502,7 +719,7 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
     p.circle_filled(middle, size, if lit { FACE_OVER } else { FACE });
     p.circle_stroke(middle, size, Stroke::new(1_f32, RIM));
     p.line_segment(
-        [on(*value, 4.), on(*value, size - 1.)],
+        [on(*value, size * 0.3), on(*value, size - 1.)],
         Stroke::new(2_f32, C::WHITE),
     );
 }
@@ -552,7 +769,10 @@ fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) {
         Stroke::new(1_f32, EDGE),
         egui::StrokeKind::Outside,
     );
-    let cap = Rect::from_center_size(pos2(slot.center().x, y(*gain)), vec2(20., 34.));
+    let cap = Rect::from_center_size(
+        pos2(slot.center().x, y(*gain)),
+        vec2(20f32.min(area.width() - 2.), 34.),
+    );
     p.rect_filled(cap.translate(vec2(1., 2.)), 3., C::from_black_alpha(110));
     let shade = |v: u8| C::from_gray(if lit { v.saturating_add(18) } else { v });
     p.rect_filled(cap, 3., shade(118));
@@ -563,13 +783,24 @@ fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) {
     p.hline(cap.x_range(), cap.center().y, Stroke::new(2_f32, C::WHITE));
 }
 /// Returns whether the clip light was clicked.
-fn show_meter(ui: &mut egui::Ui, area: Rect, bars: [f32; 2], clipped: bool) -> bool {
+pub(super) fn show_meter(
+    ui: &mut egui::Ui,
+    area: Rect,
+    bars: [f32; 2],
+    clipped: [bool; 2],
+) -> bool {
     let touch = ui.interact(area, ui.id().with("meter"), egui::Sense::click());
     let p = ui.painter_at(area);
     let scale = |level: f32| (1. + decibels(level) / FLOOR).clamp(0., 1.);
     let (top, bottom) = (area.top() + 9., area.bottom() - 2.);
     let y = |part: f32| bottom - part * (bottom - top);
+    // A narrow strip has bars and no scale.
+    let scaled = area.width() > 30.;
+    let (first, step) = if scaled { (17., 11.) } else { (1., 9.) };
     for mark in [0i32, 3, 6, 10, 15, 20, 30, 40, 50, 60] {
+        if !scaled {
+            break;
+        }
         p.text(
             pos2(area.left() + 14., y(1. - mark as f32 / FLOOR).max(top + 3.)),
             Align2::RIGHT_CENTER,
@@ -579,10 +810,10 @@ fn show_meter(ui: &mut egui::Ui, area: Rect, bars: [f32; 2], clipped: bool) -> b
         );
     }
     for (side, level) in bars.into_iter().enumerate() {
-        let left = area.left() + 17. + side as f32 * 11.;
-        let column = left..=left + 9.;
+        let left = area.left() + first + side as f32 * step;
+        let column = left..=left + step - 2.;
         let light = Rect::from_x_y_ranges(column.clone(), area.top()..=area.top() + 6.);
-        p.rect_filled(light, 1., if clipped { RED } else { WELL });
+        p.rect_filled(light, 1., if clipped[side] { RED } else { WELL });
         p.rect_filled(
             Rect::from_x_y_ranges(column.clone(), top..=bottom),
             0.,
@@ -633,10 +864,10 @@ mod tests {
     #[test]
     fn meters_fall_and_the_clip_light_stays() {
         let mut meters = Meters::default();
-        meters.listen(None, 1);
+        meters.listen(None, 1, &Default::default());
         meters.strips[0].level[1] = [1., 0.5];
         meters.strips[0].clipped = true;
-        (0..200).for_each(|_| meters.listen(None, 1));
+        (0..200).for_each(|_| meters.listen(None, 1, &Default::default()));
         assert_eq!(meters.strips[0].level[1], [0.; 2]);
         assert!(meters.strips[0].clipped);
     }
@@ -720,6 +951,85 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn a_narrow_strip_keeps_a_working_fader() -> Result<()> {
+        let mut window = Window::new()?;
+        let show = &mut window.studio.mixer_show;
+        (show.narrow, show.inserts, show.sends, show.io) = (true, false, false, false);
+        window.frame(vec![]);
+        // Nothing but the color stands above the main section now.
+        let slot = COLOR + 215. + 17.;
+        let gain = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].gain;
+        let unity = slot + (1. - throw(1.)) * 212.;
+        window.drag(pos2(13., unity), pos2(13., unity + 60.));
+        assert!(gain(&window) < 0.8, "{}", gain(&window));
+        // With the faders away, the same place moves nothing.
+        window.studio.mixer_show.faders = false;
+        let before = gain(&window);
+        window.drag(pos2(13., slot + 100.), pos2(13., slot + 30.));
+        assert_eq!(gain(&window), before);
+        Ok(())
+    }
+    #[test]
+    fn closed_banks_stay_closed_until_they_are_first_filled() -> Result<()> {
+        assert_eq!(Show::banks(true, false, 1), 0..1);
+        assert_eq!(Show::banks(true, true, 1), 0..2);
+        assert_eq!(Show::banks(false, true, 3), 1..3);
+        assert!(Show::banks(false, false, 3).is_empty());
+        let mut window = Window::new()?;
+        let studio = &mut window.studio;
+        for _ in 0..5 {
+            studio.rewire(Wire::Insert(0, "trim"))?;
+        }
+        assert!(!studio.mixer_show.more_inserts);
+        studio.rewire(Wire::Insert(0, "trim"))?;
+        assert!(studio.mixer_show.more_inserts && studio.show.more_inserts);
+        studio.mixer_show.more_inserts = false;
+        studio.rewire(Wire::Output(0, None))?;
+        assert!(!studio.mixer_show.more_inserts);
+        // What was just added is never out of sight.
+        studio.view = View::Mix;
+        studio.rewire(Wire::Insert(0, "trim"))?;
+        assert!(studio.mixer_show.more_inserts);
+        (studio.mixer_show.sends, studio.mixer_show.more_sends) = (false, true);
+        studio.show.sends = false;
+        studio.rewire(Wire::Bus(0))?;
+        assert!(studio.mixer_show.sends && !studio.show.sends);
+        Ok(())
+    }
+    #[test]
+    fn the_shortcut_for_narrow_strips_mutes_no_clip() -> Result<()> {
+        let mut window = Window::new()?;
+        let studio = &mut window.studio;
+        studio.selection = Some((0, 0));
+        let before = studio.doc.clone();
+        let modifiers = egui::Modifiers {
+            alt: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            command: true,
+            ..Default::default()
+        };
+        let key = egui::Event::Key {
+            key: egui::Key::M,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        // Everything is let go of again before the second frame is drawn.
+        for (held, narrow) in [(modifiers, true), (Default::default(), false)] {
+            let input = egui::RawInput {
+                modifiers: held,
+                events: vec![key.clone()],
+                ..Default::default()
+            };
+            let _ = window.ctx.run(input, |ctx| studio.shortcuts(ctx));
+            assert_eq!(studio.mixer_show.narrow, narrow);
+            assert_eq!(studio.doc, before);
+        }
+        Ok(())
+    }
+    #[test]
     fn showing_the_mixer_changes_nothing() -> Result<()> {
         let mut window = Window::new()?;
         for gain in [4., 9.5, 0.77777] {
@@ -737,7 +1047,7 @@ mod tests {
     fn another_session_starts_with_dark_meters() -> Result<()> {
         let mut window = Window::new()?;
         let path = window.studio.path.clone();
-        window.studio.meters.listen(None, 1);
+        window.studio.meters.listen(None, 1, &Default::default());
         window.studio.meters.strips[0].clipped = true;
         window.studio.run(Action::Open(path))?;
         assert!(window.studio.meters.strips.iter().all(|m| !m.clipped));

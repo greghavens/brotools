@@ -77,6 +77,10 @@ impl Strip<'_> {
                 .to_opaque()
         };
         pane.paint(&p, hand, &shade, &|_, _| String::new());
+        // What plays on a frozen track is not what could be edited.
+        if self.doc.tracks[self.track].frozen.is_some() {
+            return false;
+        }
         let m = ui.input(|i| i.modifiers);
         let origin = ui.input(|i| i.pointer.press_origin());
         let at = origin.or(touch.hover_pos());

@@ -17,8 +17,8 @@ use std::sync::{
 const MOST: usize = 8;
 /// A knob has no touch sensor. Its moves join into one edit until it rests.
 const REST: Duration = Duration::from_millis(600);
-/// How far a tap on a winding button goes, in seconds.
-const TAP: f64 = 0.5;
+/// How long a winding button is down before it goes on, like on the screen.
+const HOLD: Duration = Duration::from_millis(400);
 /// Without an answer from the session for this long, the last state is shown.
 const PATIENCE: Duration = Duration::from_millis(500);
 
@@ -231,7 +231,8 @@ pub(super) struct Surfaces {
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
     pub(super) wide: std::collections::BTreeMap<u64, Wide>,
-    /// The winding button that is down, and when it last moved the cursor.
+    /// The winding button that is down, and when it last moved the cursor. That
+    /// lies ahead for as long as the press may be a tap.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
 }
@@ -327,24 +328,14 @@ impl Studio {
         if self.surfaces.desks.is_empty() {
             return false;
         }
-        let mut stop = false;
         let mut heard = Vec::new();
         for (n, desk) in self.surfaces.desks.iter_mut().enumerate() {
             if let Ok(worker) = &mut desk.worker {
                 heard.extend(worker.hear().into_iter().map(|e| (n, e)));
             }
         }
-        for (desk, event) in heard {
-            // An event of this same batch may have started the recording.
-            let recording = self.recording.is_some();
-            if let Event::Button { button, down: true } = event
-                && recording
-            {
-                stop |= matches!(button, Button::Stop | Button::Play | Button::Record);
-            }
-            self.heed(desk, event, free && !recording);
-        }
-        self.wind(ctx, free && self.recording.is_none());
+        let stop = self.heed_all(heard, free);
+        self.wind(ctx, free && !self.taken());
         if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
             self.commit_pending_mix();
         }
@@ -363,13 +354,46 @@ impl Studio {
         }
         stop
     }
+    /// Carries out events in order. Returns whether a recording should stop.
+    pub(super) fn heed_all(&mut self, heard: Vec<(usize, Event)>, free: bool) -> bool {
+        let mut stop = false;
+        for (desk, event) in heard {
+            // An event of this same batch may have started a recording, or
+            // brought up a question.
+            let taping = self.recording.is_some() || self.tape.live.is_some();
+            if let Event::Button { button, down: true } = event
+                && taping
+                && matches!(button, Button::Stop | Button::Play | Button::Record)
+            {
+                if self.tape.live.is_some() && button == Button::Record {
+                    self.action(Action::Record);
+                    continue;
+                }
+                if let Some(live) = &mut self.tape.live {
+                    // At once, so that no Record after it punches in.
+                    live.stop();
+                }
+                stop = true;
+                continue;
+            }
+            // Faders go on working through a take on armed tracks.
+            self.heed(desk, event, free && !self.asked());
+        }
+        stop
+    }
     /// Moves the cursor for as long as a winding button is down.
     fn wind(&mut self, ctx: &egui::Context, free: bool) {
         let Some((_, button, since)) = &mut self.surfaces.winding else {
             return;
         };
-        let passed = since.elapsed().min(Duration::from_millis(100));
-        *since = Instant::now();
+        let now = Instant::now();
+        let early = since.saturating_duration_since(now);
+        if !early.is_zero() {
+            ctx.request_repaint_after(early);
+            return;
+        }
+        let passed = (now - *since).min(Duration::from_millis(100));
+        *since = now;
         let back = *button == Button::Rewind;
         ctx.request_repaint_after(Duration::from_millis(16));
         if free {
@@ -383,6 +407,16 @@ impl Studio {
         self.action(Action::Seek(to.max(0.) as u64));
     }
     fn heed(&mut self, desk: usize, event: Event, free: bool) {
+        if matches!(
+            event,
+            Event::Button {
+                button: Button::Stop,
+                down: true
+            }
+        ) {
+            // Even behind a dialog, or a later Play would record.
+            self.tape.ready = false;
+        }
         // Holds are followed in every state, or one could last for ever.
         match event {
             Event::Touch { on, held } => {
@@ -396,10 +430,11 @@ impl Studio {
                 if matches!(button, Button::Rewind | Button::Forward) =>
             {
                 if down {
-                    self.surfaces.winding = Some((desk, button, Instant::now()));
+                    self.surfaces.winding = Some((desk, button, Instant::now() + HOLD));
                     // A tap can be over before the next look at the clock.
                     if free {
-                        self.nudge(if button == Button::Rewind { -TAP } else { TAP });
+                        let to = self.nudged(self.cursor, button == Button::Forward);
+                        self.action(Action::Seek(to));
                     }
                 } else if self
                     .surfaces
@@ -443,6 +478,9 @@ impl Studio {
                     StripKey::Solo if self.solo.has(i) != on => {
                         self.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
                     }
+                    StripKey::Arm if self.arm.has(i) != on => {
+                        self.arm(i, arm::Press::Record(arm::Reach::One));
+                    }
                     _ => {}
                 }
             }
@@ -463,10 +501,11 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
-        let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) else {
+        let Some(doc) = self.doc.as_ref().filter(|d| i < d.tracks.len()) else {
             return;
         };
-        let mut next = track.clone();
+        let track = groups::shown(doc, i);
+        let mut next = track.clone().into_owned();
         change(&mut next);
         if next != *track {
             self.answer(i, tracks::Ask::Mix(Box::new(next)));
@@ -494,7 +533,7 @@ impl Studio {
         };
         self.surfaces.wide.insert(id, wide);
     }
-    fn strip(&mut self, id: u64, key: StripKey) {
+    pub(super) fn strip(&mut self, id: u64, key: StripKey) {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
@@ -515,7 +554,8 @@ impl Studio {
                     self.answer(i, tracks::Ask::Rack(0));
                 }
             }
-            StripKey::Arm | StripKey::Auto => {}
+            StripKey::Arm => self.arm(i, arm::Press::Record(arm::Reach::One)),
+            StripKey::Auto => {}
         }
     }
     fn button(&mut self, button: Button) {
@@ -533,7 +573,7 @@ impl Studio {
             Button::Delete => self.deletion(),
             Button::Separate => self.separation(),
             Button::Record => {
-                if let Err(e) = self.begin_take(None) {
+                if let Err(e) = self.press_record() {
                     self.status = format!("Error · {e}");
                 }
                 return;
@@ -573,17 +613,19 @@ impl Studio {
             self.action(action);
         }
     }
-    fn shown(&self) -> State {
+    pub(super) fn shown(&self) -> State {
         let mut state = State {
             assignment: "PN".into(),
             ..State::default()
         };
         let playing = self.playback.is_some() && !self.paused;
-        let recording = self.recording.is_some();
+        let recording = self.recording.is_some() || self.tape.live.is_some();
+        let live = self.tape.live.as_ref();
+        let records = recording && live.is_none_or(|l| l.records_now() || l.button());
         for (light, on) in [
             (Button::Play, playing || recording),
             (Button::Stop, !playing && !recording),
-            (Button::Record, recording),
+            (Button::Record, records || self.tape.ready),
             (Button::Loop, self.cycle.enabled),
             (Button::ShowMix, self.view == mix::View::Mix),
             (Button::ShowEdit, self.view == mix::View::Edit),
@@ -618,19 +660,37 @@ impl Studio {
                     millis: (ms % 1000) as u32,
                 }
             }
+            rulers::Units::Timecode => {
+                let code = doc.timecode;
+                let label = code.rate.label(code.at(self.cursor, rate));
+                let [hours, minutes, seconds, mut frames] = label.map(|v| v as u8);
+                if code.rate.count() > 100 {
+                    // Desks have two digits for frames, so they count in pairs.
+                    frames /= 2;
+                }
+                Counter::Timecode {
+                    hours,
+                    minutes,
+                    seconds,
+                    frames,
+                }
+            }
             rulers::Units::Samples => Counter::Samples(self.cursor),
         };
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         let tracks = doc.tracks.iter().zip(&self.surfaces.ids).enumerate();
+        // As in the Mix window, without hidden tracks and closed folders.
+        let tracks = tracks.filter(|(i, _)| board::seen(doc, *i));
         state.tracks = tracks
             .map(|(i, (t, &id))| {
+                let gain = doc.fader(i);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
                 brotools_surface::Track {
                     id,
                     name: t.name.clone(),
-                    value: mix::written(t.gain),
-                    fader: mix::throw(t.gain),
+                    value: mix::written(gain),
+                    fader: mix::throw(gain),
                     pot: match t.pan {
                         Some(p) => match p.right {
                             Some(right) => Pot::Pan((p.left + right) / 2.),
@@ -640,7 +700,7 @@ impl Studio {
                     },
                     mute: t.mute,
                     solo: self.solo.has(i),
-                    arm: false,
+                    arm: self.arm.has(i),
                     select: picked == Some(i),
                     peak: bars.map(|level| 20. * level.log10()),
                     clip: meter.clipped,
@@ -864,6 +924,13 @@ mod tests {
     fn studio() -> Studio {
         let names = ["Kick", "Vox", "Verb"];
         let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -1103,12 +1170,34 @@ mod tests {
                 studio.heed(0, Event::Button { button, down }, free);
             }
         };
+        // One unit of the counter, like a click on the screen. First bars.
         tap(&mut studio, Button::Forward, true);
-        assert_eq!(studio.cursor, 264_000);
+        assert_eq!(studio.cursor, 336_000);
         tap(&mut studio, Button::Rewind, true);
         assert_eq!(studio.cursor, 240_000);
         tap(&mut studio, Button::Forward, false);
         assert_eq!(studio.cursor, 240_000);
+        studio.units = rulers::Units::Timecode;
+        tap(&mut studio, Button::Forward, true);
+        assert_eq!(studio.cursor, 241_600);
+        // It can also last for some looks at the clock.
+        let ctx = egui::Context::default();
+        let turn = |down| Event::Button {
+            button: Button::Forward,
+            down,
+        };
+        studio.heed(0, turn(true), true);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(5));
+            studio.wind(&ctx, true);
+        }
+        assert_eq!(studio.cursor, 243_200);
+        // Held for longer, it goes on.
+        studio.surfaces.winding.as_mut().unwrap().2 = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        studio.wind(&ctx, true);
+        assert!(studio.cursor > 245_000);
+        studio.heed(0, turn(false), true);
         assert!(studio.surfaces.winding.is_none());
     }
     #[test]
@@ -1217,8 +1306,24 @@ mod tests {
             if let Ok(size) = tablet.recv(&mut buffer) {
                 named |= buffer[..size].windows(3).any(|w| w == b"Vox");
             }
-            tablet.send_to(&osc("/strip/2/fader", 0.25), listen)?;
+            // A finger that is down before there are tracks holds none of them
+            // until it lifts, so only say hello until the names are there.
+            let address = if named { "/strip/2/fader" } else { "/hello" };
+            tablet.send_to(&osc(address, 0.25), listen)?;
         }
         Ok(())
+    }
+    #[test]
+    fn stop_takes_back_a_pressed_record() {
+        let mut studio = studio();
+        studio.button(Button::Record);
+        assert!(studio.tape.ready);
+        let stop = Event::Button {
+            button: Button::Stop,
+            down: true,
+        };
+        // A dialog holds the session.
+        studio.heed(0, stop, false);
+        assert!(!studio.tape.ready && studio.playback.is_none());
     }
 }

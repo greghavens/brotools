@@ -1,0 +1,1342 @@
+//! Records any set of an interface's inputs in one stream, each to its own
+//! track and file. One interleaved queue keeps every track sample-aligned.
+//! The callback owns no file handles or blocking primitives.
+use super::*;
+use brotools_engine::timecode::Timecode;
+use brotools_engine::{Container, Depth, Reserved, WavTake};
+use cpal::Sample;
+use listen::Ear;
+use overdub::Clock;
+use record::Passes;
+use rtrb::{Consumer, Producer, RingBuffer};
+use stage::Line;
+use std::{
+    collections::BTreeSet,
+    io::{Seek, Write},
+    sync::{
+        OnceLock,
+        atomic::{
+            AtomicU32,
+            Ordering::{Acquire, Release},
+        },
+    },
+};
+
+/// Channels of the input device, counted from zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Inputs {
+    Mono(u16),
+    Stereo(u16, u16),
+}
+impl Inputs {
+    pub fn highest(self) -> u16 {
+        match self {
+            Self::Mono(n) => n,
+            Self::Stereo(left, right) => left.max(right),
+        }
+    }
+    fn list(self) -> Vec<u16> {
+        match self {
+            Self::Mono(n) => vec![n],
+            Self::Stereo(left, right) => vec![left, right],
+        }
+    }
+}
+
+impl From<audio_io::Pick> for Inputs {
+    fn from(pick: audio_io::Pick) -> Self {
+        if pick.stereo {
+            Self::Stereo(pick.first, pick.last())
+        } else {
+            Self::Mono(pick.first)
+        }
+    }
+}
+
+/// One armed track.
+#[derive(Clone, Debug)]
+pub struct Armed {
+    /// The caller's own track number, returned with the finished take.
+    pub track: usize,
+    pub inputs: Inputs,
+    pub depth: Depth,
+    /// A new WAV file. A free name beside it is used if it appears meanwhile.
+    pub path: PathBuf,
+    /// Another one for the right input of a stereo track. Otherwise the first
+    /// holds both.
+    pub right: Option<PathBuf>,
+}
+impl Armed {
+    /// Every file of the track and how many channels it holds.
+    fn files(&self) -> Vec<(&PathBuf, u16)> {
+        let channels = self.inputs.list().len() as u16;
+        match &self.right {
+            Some(right) => vec![(&self.path, 1), (right, 1)],
+            None => vec![(&self.path, channels)],
+        }
+    }
+}
+/// Channels of the widest file, which decide how long a take can get.
+pub fn widest(armed: &[Armed]) -> u16 {
+    let files = armed.iter().flat_map(Armed::files);
+    files.map(|(_, channels)| channels).max().unwrap_or(1)
+}
+
+/// What one take shares between its callback, its writer and the desktop.
+pub struct Shared {
+    passes: Option<Passes>,
+    clock: Option<Arc<Clock>>,
+    /// Captured frames after which the take is complete.
+    limit: AtomicU64,
+    /// Most frames any of the files can hold.
+    ceiling: u64,
+    /// Only the ceiling ends this take so far.
+    open: AtomicBool,
+    rate: u32,
+    frames: AtomicU64,
+    high_water: AtomicU64,
+    /// Two per track.
+    peaks: Vec<AtomicU32>,
+    notices: Notices,
+    failed: AtomicBool,
+    stop: AtomicBool,
+    /// The callback is adding a block. It adds none once it sees `stop`.
+    busy: AtomicBool,
+    /// The driver never returned from its last block.
+    stalled: AtomicBool,
+    /// The writer deletes its files, however late it gets to it.
+    cancelled: AtomicBool,
+    /// The files of the take, by their place in it, that nobody wants.
+    unwanted: OnceLock<Vec<bool>>,
+    /// The output that the session plays on.
+    output: OnceLock<Arc<Line>>,
+    /// Names no take may get. The callback never reads them.
+    reserved: OnceLock<Reserved>,
+    /// The clock that capture times are written in.
+    code: OnceLock<Timecode>,
+}
+impl Shared {
+    fn unwanted(&self, n: usize) -> bool {
+        self.unwanted.get().is_some_and(|u| u.get(n) == Some(&true))
+    }
+    fn reserved(&self) -> &Reserved {
+        self.reserved.get_or_init(Reserved::default)
+    }
+    fn new(armed: &[Armed], rate: u32, passes: Option<Passes>, clock: Option<Arc<Clock>>) -> Self {
+        let ceiling = record::riff_limit(widest(armed));
+        // With a clock, how many frames precede the start is not yet known.
+        let planned = passes.filter(|_| clock.is_none()).map(Passes::total);
+        Self {
+            passes,
+            limit: AtomicU64::new(planned.unwrap_or(ceiling).min(ceiling)),
+            ceiling,
+            open: AtomicBool::new(planned.is_none()),
+            rate,
+            clock,
+            frames: AtomicU64::new(0),
+            high_water: AtomicU64::new(0),
+            peaks: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
+            notices: Notices::default(),
+            failed: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            output: OnceLock::new(),
+            reserved: OnceLock::new(),
+            code: OnceLock::new(),
+            busy: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            unwanted: OnceLock::new(),
+        }
+    }
+    fn rolls(&self) -> [u64; 2] {
+        self.clock.as_ref().map_or([0; 2], |c| c.rolls)
+    }
+    /// All that is planned to play, with what comes before and after.
+    fn total(&self) -> u64 {
+        let [before, after] = self.rolls();
+        let own = self.passes.map_or(u64::MAX, Passes::total);
+        own.saturating_add(before).saturating_add(after)
+    }
+    /// Everything up to the end of the take itself.
+    fn needed(&self) -> u64 {
+        let own = self.passes.map_or(u64::MAX, Passes::total);
+        self.span().min(own.saturating_add(self.rolls()[0]))
+    }
+    /// Heard frames the take may cover.
+    fn span(&self) -> u64 {
+        let total = self.total();
+        total.min(self.clock.as_ref().map_or(u64::MAX, |c| c.span()))
+    }
+    fn lead(&self) -> i64 {
+        self.clock.as_ref().and_then(|c| c.lead()).unwrap_or(0)
+    }
+    /// The device reported trouble, which no longer matters after the end.
+    pub fn fault(&self, kind: cpal::ErrorKind) {
+        self.faults(kind, 1);
+    }
+    /// So many of one kind since the last block.
+    pub fn faults(&self, kind: cpal::ErrorKind, count: u64) {
+        if self.stop.load(SeqCst) {
+            return;
+        }
+        let frames = self.frames.load(Relaxed);
+        // Even then, a gap would bend the measured drift.
+        if let Some(clock) = &self.clock
+            && kind == cpal::ErrorKind::Xrun
+        {
+            clock.missed_input(frames);
+        }
+        if frames < self.limit.load(Relaxed) && !self.notices.add(kind, count, frames) {
+            self.failed.store(true, Release);
+        }
+    }
+    /// Follow the clock from the writer thread.
+    fn bound(&self) {
+        let Some(clock) = &self.clock else { return };
+        if let Some(at) = self.output.get().and_then(|line| line.lost()) {
+            clock.lose(at);
+        }
+        clock.follow();
+        if clock.cut(self.total()) {
+            self.failed.store(true, Release);
+        }
+        if self.frames.load(Acquire) >= self.limit.load(Relaxed) {
+            return;
+        }
+        let span = self.span();
+        if span != u64::MAX
+            && clock.given(span)
+            && let Some(mut end) = clock.captured_by(span)
+        {
+            if !clock.settled() {
+                // Allow for the first estimates being off.
+                end = end.saturating_add(u64::from(self.rate / 10));
+            }
+            if end < self.ceiling {
+                self.open.store(false, Release);
+            }
+            self.limit.store(end.min(self.ceiling), Release);
+        }
+    }
+}
+
+/// Everything the input callback owns.
+pub struct Capture {
+    queue: Producer<f32>,
+    pub shared: Arc<Shared>,
+    /// Device channels in queue order, and the meter each one feeds.
+    lanes: Vec<(usize, usize)>,
+    peaks: Vec<f32>,
+    channels: usize,
+    seen: u64,
+}
+impl Capture {
+    fn new(armed: &[Armed], channels: usize, shared: Arc<Shared>, queue: Producer<f32>) -> Self {
+        let lanes = armed
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| {
+                let list = a.inputs.list().into_iter().enumerate();
+                list.map(move |(side, c)| (usize::from(c), 2 * i + side))
+            })
+            .collect::<Vec<_>>();
+        Self {
+            queue,
+            shared,
+            peaks: vec![0.; lanes.len()],
+            lanes,
+            channels,
+            seen: 0,
+        }
+    }
+    pub(crate) fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
+    where
+        f32: FromSample<T>,
+    {
+        if !data.len().is_multiple_of(self.channels) {
+            self.shared.failed.store(true, Release);
+            return;
+        }
+        // Either this sees the stop, or the writer sees and awaits the block.
+        self.shared.busy.store(true, SeqCst);
+        if !self.over() {
+            if let Some(clock) = &self.shared.clock {
+                clock.captured(self.seen, now, latency);
+            }
+            self.seen += (data.len() / self.channels) as u64;
+            self.commit(data);
+        }
+        self.shared.busy.store(false, SeqCst);
+    }
+    /// The take was asked to stop, so nothing more is added.
+    pub fn over(&self) -> bool {
+        self.shared.stop.load(SeqCst)
+    }
+    fn commit<T: SizedSample>(&mut self, data: &[T])
+    where
+        f32: FromSample<T>,
+    {
+        let shared = &*self.shared;
+        if shared.failed.load(Relaxed) {
+            return;
+        }
+        let room = shared
+            .limit
+            .load(Acquire)
+            .saturating_sub(shared.frames.load(Relaxed));
+        let frames = data.chunks_exact(self.channels);
+        let mut count = frames
+            .len()
+            .min(usize::try_from(room).unwrap_or(usize::MAX));
+        // Filling the file is no planned end.
+        let mut fault = frames.len() as u64 >= room && shared.open.load(Acquire);
+        if count == 0 {
+            if fault {
+                shared.failed.store(true, Release);
+            }
+            return;
+        }
+        let width = self.lanes.len();
+        let free = self.queue.slots();
+        let used = self.queue.buffer().capacity() - free;
+        shared
+            .high_water
+            .fetch_max((used + count * width) as u64, Relaxed);
+        // All tracks lose the same block, so they stay aligned.
+        if count * width > free {
+            shared.failed.store(true, Release);
+            return;
+        }
+        self.peaks.fill(0.);
+        for (n, frame) in frames.clone().take(count).enumerate() {
+            let mut bad = false;
+            for (peak, (channel, _)) in self.peaks.iter_mut().zip(&self.lanes) {
+                let x = f32::from_sample(frame[*channel]).abs();
+                bad |= !x.is_finite();
+                *peak = peak.max(x);
+            }
+            if bad {
+                fault = true;
+                count = n;
+                break;
+            }
+        }
+        let lanes = &self.lanes;
+        let samples = frames
+            .take(count)
+            .flat_map(|frame| lanes.iter().map(|lane| f32::from_sample(frame[lane.0])));
+        if let Ok(chunk) = self.queue.write_chunk_uninit(count * width) {
+            chunk.fill_from_iter(samples);
+        }
+        for (peak, (_, meter)) in self.peaks.iter().zip(&self.lanes) {
+            // Nonnegative floats order like their bits.
+            shared.peaks[*meter].fetch_max(peak.to_bits(), Relaxed);
+        }
+        shared.frames.fetch_add(count as u64, Release);
+        if fault {
+            shared.failed.store(true, Release);
+        }
+    }
+}
+
+/// The best way to open an input that has channel `must`, and as many of the
+/// others as it can.
+pub fn suit(
+    device: &cpal::Device,
+    rate: u32,
+    block: Option<u32>,
+    must: Option<u16>,
+    wishes: impl IntoIterator<Item = u16>,
+) -> Result<cpal::SupportedStreamConfig> {
+    let native = device.default_input_config()?.channels();
+    let configs = device.supported_input_configs()?.collect::<Vec<_>>();
+    let chosen = audio_io::choose_reach(&configs, rate, block, native, must, wishes);
+    let what = must.map_or("these inputs".into(), |first| {
+        let reach = audio_io::Pick {
+            first,
+            stereo: false,
+        };
+        format!("input {reach}")
+    });
+    Ok(chosen.ok_or_else(|| {
+        format!("device cannot open {what} at {rate} Hz and requested buffer size")
+    })?)
+}
+fn capacity(rate: u32, width: usize) -> usize {
+    // Ten seconds, up to 64 MB. Whole frames only.
+    let most = (16_000_000 / width).max(16384);
+    (rate as usize).saturating_mul(10).clamp(16384, most) * width
+}
+
+/// How long a driver may take over one block after its stream was closed.
+const STALL: Duration = Duration::from_secs(2);
+
+struct File {
+    temp: tempfile::NamedTempFile,
+    path: PathBuf,
+    channels: u16,
+    depth: Depth,
+}
+/// Where each take ended up, or why it did not.
+type Written = Vec<std::result::Result<Kept, String>>;
+/// A recording, and the open file itself, since another one may get its name.
+type Kept = (PathBuf, Option<std::fs::File>);
+
+/// A track with all of its files, or why it has no take.
+type Take = (usize, std::result::Result<Vec<Kept>, String>);
+/// The corrected files of a track and their lengths.
+type Fixes = Option<Vec<(Kept, u64)>>;
+
+/// Move everything queued to disk until told to stop, then publish each file.
+fn write(
+    queue: &mut Consumer<f32>,
+    shared: &Shared,
+    mut files: Vec<File>,
+    rate: u32,
+) -> (u64, Written) {
+    // Never unlink a recoverable take on an I/O error. A failed flush may
+    // leave an incomplete WAV, so preserve the path for inspection.
+    for file in &mut files {
+        file.temp.disable_cleanup(true);
+    }
+    let (frames, faults) = fill(queue, shared, &mut files, rate);
+    if faults.iter().any(Option::is_some) {
+        shared.failed.store(true, Release);
+    }
+    let publish = |(n, (file, fault)): (usize, (File, Option<String>))| {
+        let retained = file.temp.path().to_owned();
+        if shared.cancelled.load(Acquire) || shared.unwanted(n) {
+            let gone = file.temp.close().err();
+            let gone = gone.map(|e| format!("could not delete {}: {e}", retained.display()));
+            // This ended the other recordings too.
+            let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+            let fault = fault.map(|e| format!("recording write failed for {name}: {e}"));
+            let told = [fault, gone].into_iter().flatten().collect::<Vec<_>>();
+            return match told.is_empty() {
+                true => Ok((retained, None)),
+                false => Err(told.join(". ")),
+            };
+        }
+        if let Some(e) = fault {
+            let kept = retained.display();
+            return Err(format!(
+                "recording write failed: {e}. Unfinished take retained at {kept}"
+            ));
+        }
+        // The caller was already told where these are.
+        if shared.stalled.load(Acquire) {
+            return Ok((retained, None));
+        }
+        if frames == 0 {
+            let _ = file.temp.close();
+            return Err("capture stopped before receiving any audio".into());
+        }
+        Ok(settle(file.temp, &file.path, shared.reserved()))
+    };
+    let written = files
+        .into_iter()
+        .zip(faults)
+        .enumerate()
+        .map(publish)
+        .collect();
+    (frames, written)
+}
+
+/// Give the file its name, or a free one beside it.
+fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Kept {
+    let folder = path.parent().and_then(|p| p.canonicalize().ok());
+    let barred = |target: &Path| {
+        let whole = folder.as_ref().zip(target.file_name());
+        whole.is_some_and(|(folder, name)| reserved.contains(&folder.join(name)))
+    };
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ending = path.extension().unwrap_or_default().to_string_lossy();
+    for i in 1..1024 {
+        let target = if i == 1 {
+            path.to_owned()
+        } else {
+            path.with_file_name(format!("{stem} {i}.{ending}"))
+        };
+        if barred(&target) {
+            continue;
+        }
+        match temp.persist_noclobber(&target) {
+            Ok(file) => return (target, Some(file)),
+            Err(e) => {
+                temp = e.file;
+                if !target.exists() {
+                    break;
+                }
+            }
+        }
+    }
+    let retained = temp.path().to_owned();
+    match temp.keep() {
+        Ok((file, path)) => (path, Some(file)),
+        Err(_) => (retained, None),
+    }
+}
+
+fn fill(
+    queue: &mut Consumer<f32>,
+    shared: &Shared,
+    files: &mut [File],
+    rate: u32,
+) -> (u64, Vec<Option<String>>) {
+    let widths = files.iter().map(|f| f.channels).collect::<Vec<_>>();
+    let width = widths.iter().map(|n| usize::from(*n)).sum::<usize>();
+    let owner = widths
+        .iter()
+        .enumerate()
+        .flat_map(|(i, n)| std::iter::repeat_n(i, usize::from(*n)))
+        .collect::<Vec<_>>();
+    let mut faults = vec![None; files.len()];
+    let mut writers = files
+        .iter_mut()
+        .zip(&mut faults)
+        .map(|(file, fault)| {
+            let container = Container::of(&file.path).unwrap_or_default();
+            let out = file.temp.as_file_mut();
+            let writer = WavTake::within(container, out, file.channels, rate, file.depth);
+            writer.map_err(|e| *fault = Some(e.to_string())).ok()
+        })
+        .collect::<Vec<_>>();
+    if faults.iter().any(Option::is_some) {
+        shared.failed.store(true, Release);
+    }
+    let mut frames = 0;
+    let mut asked = None;
+    loop {
+        // A failure only asks the callback to stop. Drain until no block can
+        // follow, however long the driver takes.
+        let stopping = shared.stop.load(SeqCst);
+        let stopped = stopping && !shared.busy.load(SeqCst);
+        let late = stopping && asked.get_or_insert_with(Instant::now).elapsed() > STALL;
+        if late && !stopped && !shared.stalled.load(Relaxed) {
+            flush(&mut writers, &mut faults);
+            shared.stalled.store(true, Release);
+        }
+        loop {
+            // Even a long backlog must not delay the end of the take.
+            shared.bound();
+            // Checkpoint the headers once a second.
+            let second = u64::from(rate) - frames % u64::from(rate);
+            let most = second.min(4096) as usize;
+            let count = (queue.slots() / width).min(most);
+            let Ok(chunk) = queue.read_chunk(count * width) else {
+                break;
+            };
+            if count == 0 {
+                break;
+            }
+            let (first, second) = chunk.as_slices();
+            for (x, i) in first.iter().chain(second).zip(owner.iter().cycle()) {
+                if !attempt(&mut writers[*i], &mut faults[*i], |w| w.write_sample(*x)) {
+                    // The other tracks keep what is already queued.
+                    shared.failed.store(true, Release);
+                }
+            }
+            chunk.commit_all();
+            frames += count as u64;
+            if frames.is_multiple_of(u64::from(rate)) {
+                flush(&mut writers, &mut faults);
+                if faults.iter().any(Option::is_some) {
+                    shared.failed.store(true, Release);
+                }
+            }
+        }
+        if stopped {
+            break;
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+    if frames != shared.frames.load(Acquire) {
+        shared.failed.store(true, Release);
+    }
+    for (writer, fault) in writers.iter_mut().zip(&mut faults) {
+        attempt(writer, fault, WavTake::finalize);
+    }
+    for (file, fault) in files.iter().zip(&mut faults) {
+        if let Err(e) = file.temp.as_file().sync_all() {
+            fault.get_or_insert(e.to_string());
+        }
+    }
+    (frames, faults)
+}
+fn flush<W: Write + Seek>(writers: &mut [Option<WavTake<W>>], faults: &mut [Option<String>]) {
+    for (writer, fault) in writers.iter_mut().zip(faults) {
+        attempt(writer, fault, WavTake::flush);
+    }
+}
+/// A writer that fails is done. Anything more could land in the wrong place,
+/// so its file only gets a header for the audio it holds. False if it failed.
+fn attempt<W: Write + Seek>(
+    writer: &mut Option<WavTake<W>>,
+    fault: &mut Option<String>,
+    act: impl FnOnce(&mut WavTake<W>) -> Result<()>,
+) -> bool {
+    let Some(Err(e)) = writer.as_mut().map(act) else {
+        return true;
+    };
+    fault.get_or_insert(e.to_string());
+    if let Some(Err(e)) = writer.take().map(WavTake::mend) {
+        let told = fault.get_or_insert_default();
+        told.push_str(&format!(", and its header was not updated: {e}"));
+    }
+    false
+}
+
+/// Part of a recording and where it belongs on the timeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub pass: u32,
+    pub start: u64,
+    pub offset: u64,
+    pub frames: u64,
+}
+/// One track's finished recording.
+#[derive(Clone, Debug)]
+pub struct TrackTake {
+    pub track: usize,
+    pub path: PathBuf,
+    /// The right side, if it has a file of its own.
+    pub right: Option<PathBuf>,
+    /// The recording as captured, if `path` holds a copy with drift removed.
+    #[allow(dead_code)] // The editor records on one device.
+    pub original: Option<PathBuf>,
+    /// How that copy was made.
+    pub warp: Option<retime::Warp>,
+    /// Timeline frame where recording was asked to begin.
+    pub start: u64,
+    /// Captured frames before that point, negative if capture began late.
+    pub lead: i64,
+    /// Frames of the file's audio after `lead` that belong to the take.
+    pub span: u64,
+    pub rate: u32,
+    pub passes: Option<Passes>,
+    pub partial: bool,
+    pub notices: String,
+}
+impl TrackTake {
+    /// Timeline frame of what lies after so many captured frames.
+    pub fn place(&self, captured: u64) -> u64 {
+        let after = match &self.warp {
+            Some(w) => ((captured as f64 - w.origin) / w.step).round() as i64,
+            None => captured as i64 - self.lead,
+        };
+        self.start.saturating_add(after.max(0) as u64)
+    }
+    /// Clips for a file of `total` frames, one per loop pass.
+    pub fn placements(&self, total: u64) -> Vec<Placement> {
+        let heard = i128::from(total) - i128::from(self.lead);
+        let heard = heard.min(i128::from(self.span));
+        let first = (-i128::from(self.lead)).max(0);
+        let (length, count) = self
+            .passes
+            .map_or((heard.max(1), 1), |p| (i128::from(p.frames), p.count));
+        (0..count)
+            .map(|pass| (pass, i128::from(pass) * length))
+            .filter_map(|(pass, at)| {
+                let from = at.max(first);
+                let frames = (at + length).min(heard) - from;
+                (frames > 0).then(|| Placement {
+                    pass,
+                    start: self.start + (from - at) as u64,
+                    offset: (from + i128::from(self.lead)) as u64,
+                    frames: frames as u64,
+                })
+            })
+            .collect()
+    }
+    /// A session holding only this take, its clips in place and media bound.
+    pub fn session(&self, project: &Path) -> Result<Session> {
+        let mut doc = Session::stems(project, std::slice::from_ref(&self.path))?;
+        if let Some(right) = &self.right {
+            let mut other = Session::stems(project, std::slice::from_ref(right))?;
+            let track = &mut doc.tracks[0];
+            let clip = other.tracks.remove(0).clips.remove(0);
+            if other.sample_rate != doc.sample_rate || clip.frames != track.clips[0].frames {
+                return Err("the sides of the recording do not fit together".into());
+            }
+            track.name = both_sides(&track.name);
+            track.clips[0].right = Some(brotools_engine::Side {
+                media: clip.media,
+                sha256: None,
+            });
+        }
+        if doc.sample_rate != self.rate {
+            return Err("recorded sample rate changed".into());
+        }
+        doc.bind_media(project)?;
+        let mut source = doc.tracks.pop().ok_or("no recorded source")?;
+        if self.partial {
+            source.name.push_str(" [partial]");
+        }
+        if !self.notices.is_empty() {
+            source.name.push_str(&format!(" [{}]", self.notices));
+        }
+        let places = self.placements(source.clips[0].frames);
+        for (lane, place) in places.into_iter().enumerate() {
+            let mut track = source.clone();
+            if self.passes.is_some() {
+                // Lanes count from zero even if a pass was missed entirely.
+                track.mute = lane != 0;
+                track.name = format!("{} · Pass {}", track.name, place.pass + 1);
+                track.take = Some(brotools_engine::Take {
+                    group: 1,
+                    lane: lane as u32,
+                    side: 0,
+                });
+            }
+            let clip = &mut track.clips[0];
+            (clip.start, clip.offset, clip.frames) = (place.start, place.offset, place.frames);
+            doc.tracks.push(track);
+        }
+        if doc.tracks.is_empty() {
+            return Err("recording ended before playback was heard".into());
+        }
+        Ok(doc)
+    }
+    /// Save the take's position in a session of its own beside the recording.
+    pub fn recover(&self) -> Result<PathBuf> {
+        for i in 0..1024 {
+            let target = if i == 0 {
+                self.path.with_added_extension("recovery.brotools")
+            } else {
+                self.path
+                    .with_added_extension(format!("{i}.recovery.brotools"))
+            };
+            if target.try_exists()? {
+                continue;
+            }
+            match self.session(&target)?.save_new(&target) {
+                Ok(()) => return Ok(target),
+                Err(_) if target.try_exists()? => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err("recovery filenames occupied".into())
+    }
+}
+
+pub struct Finished {
+    pub takes: Vec<TrackTake>,
+    /// Tracks without a usable take, and where any audio was kept.
+    pub errors: Vec<(usize, String)>,
+}
+
+/// A running recording. Dropping it stops and still publishes the files.
+pub struct Multitrack {
+    pub input_label: String,
+    pub start: u64,
+    pub rate: u32,
+    /// A stream of its own, which only a take without playback has.
+    stream: Option<cpal::Stream>,
+    writer: Option<thread::JoinHandle<(u64, Written)>>,
+    shared: Arc<Shared>,
+    /// Each track and how many files it has, one after the other.
+    tracks: Vec<(usize, usize)>,
+    /// Where each file is written until it gets its name.
+    spools: Vec<PathBuf>,
+    playback: Option<Arc<Control>>,
+    /// Set once the shared input that this take is recorded from has failed.
+    source: Option<Arc<Line>>,
+    capacity: usize,
+}
+impl Multitrack {
+    /// Record with playback stopped. Nothing is monitored.
+    #[allow(dead_code)] // The editor goes through `record::Recording`.
+    pub fn record(
+        armed: &[Armed],
+        hz: Option<u32>,
+        start: u64,
+        setup: &audio_io::Setup,
+        passes: Option<Passes>,
+    ) -> Result<Self> {
+        let device = audio_io::resolve(setup.input.as_deref(), true)?;
+        let rate = match hz {
+            Some(rate) => rate,
+            None => device.default_input_config()?.sample_rate(),
+        };
+        Self::on(&device, armed, rate, start, setup.block, passes)
+    }
+    pub(crate) fn on(
+        device: &cpal::Device,
+        armed: &[Armed],
+        rate: u32,
+        start: u64,
+        block: Option<u32>,
+        passes: Option<Passes>,
+    ) -> Result<Self> {
+        let take = Self::open(device, armed, rate, start, block, passes)?;
+        take.begin()?;
+        Ok(take)
+    }
+    /// Record from the open input while `player` plays from `start`. Keep the
+    /// playback until the take is finished. A pause, stop or seek through it
+    /// ends the take. With passes, first loop the player over the same range.
+    /// So many frames are played before the take and after it. They are captured
+    /// as well, but are no part of it, and the inputs of the marked tracks are
+    /// not heard then.
+    pub fn overdub(
+        armed: &[Armed],
+        ear: &mut Ear,
+        out: &mut Out,
+        mut player: Player,
+        start: u64,
+        passes: Option<Passes>,
+        rolls: Option<([u64; 2], Arc<[AtomicBool]>)>,
+    ) -> Result<(Self, Playback)> {
+        let rate = player.sample_rate();
+        let independent = !audio_io::one_clock(&ear.id, &out.id);
+        let (rolls, tracks) = rolls.unzip();
+        let [before, after] = rolls.unwrap_or_default();
+        let before = before.min(start);
+        player.approach(start - before);
+        let mut clock = Clock::new(rate, player.latency() as u64, independent);
+        // Without an end there is nothing after it.
+        clock.rolls = [before, passes.map_or(0, |_| after)];
+        let clock = Arc::new(clock);
+        let tied = Some(clock.clone());
+        let (mut take, capture) =
+            Self::prepare(armed, ear.channels, rate, start, passes, tied.clone())?;
+        take.source = Some(ear.attach(capture)?);
+        // Capture must already be running when the first note is heard.
+        let since = Instant::now();
+        let deaf = |take: &Self| ear.runs && take.frames() == 0;
+        while deaf(&take) && !take.failed() && since.elapsed() < Duration::from_millis(500) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if take.failed() || deaf(&take) {
+            return Err(take.abandon("the input delivers no audio"));
+        }
+        let cue = tracks.map(|tracks| {
+            // What plays reaches the output this late.
+            let start = before + player.latency() as u64;
+            let end = passes.filter(|_| after > 0);
+            let end = end.map_or(u64::MAX, |p| start.saturating_add(p.total()));
+            let fade = u64::from(rate / 200).max(1);
+            stage::Cue {
+                tracks,
+                open: if before == 0 { 0..end } else { start..end },
+                gone: 0,
+                fade,
+            }
+        });
+        match out.play_cued(player, tied, cue) {
+            Ok(playback) => {
+                let _ = take.shared.output.set(playback.line());
+                take.playback = Some(playback.ctrl.clone());
+                Ok((take, playback))
+            }
+            Err(e) => Err(take.abandon(&e.to_string())),
+        }
+    }
+    /// Nothing was played. Say where everything captured is kept.
+    fn abandon(self, cause: &str) -> Box<dyn std::error::Error> {
+        let done = self.finish();
+        let mut parts = vec![format!("recording could not start: {cause}")];
+        for take in done.takes {
+            for path in std::iter::once(&take.path).chain(&take.right) {
+                parts.push(format!("Partial audio kept at {}", path.display()));
+            }
+        }
+        parts.extend(done.errors.into_iter().map(|e| e.1));
+        parts.join(". ").into()
+    }
+    fn open(
+        device: &cpal::Device,
+        armed: &[Armed],
+        rate: u32,
+        start: u64,
+        block: Option<u32>,
+        passes: Option<Passes>,
+    ) -> Result<Self> {
+        let highest = armed.iter().flat_map(|a| a.inputs.list()).max();
+        let config = suit(device, rate, block, highest.or(Some(0)), [])?;
+        let name = device.description().map(|d| d.name().to_owned());
+        let format = config.sample_format();
+        let input_label = format!("{} · {format:?}", name.unwrap_or("Input".into()));
+        let channels = usize::from(config.channels());
+        let (mut take, capture) = Self::prepare(armed, channels, rate, start, passes, None)?;
+        let config = audio_io::stream_config(config, block);
+        let stream = match format {
+            SampleFormat::F32 => input::<f32>(device, config, capture)?,
+            SampleFormat::F64 => input::<f64>(device, config, capture)?,
+            SampleFormat::I32 => input::<i32>(device, config, capture)?,
+            SampleFormat::I24 => input::<cpal::I24>(device, config, capture)?,
+            SampleFormat::I16 => input::<i16>(device, config, capture)?,
+            _ => unreachable!(),
+        };
+        take.input_label = input_label;
+        take.stream = Some(stream);
+        Ok(take)
+    }
+    /// Everything but the device: files, queue, writer and callback state.
+    pub(crate) fn prepare(
+        armed: &[Armed],
+        channels: usize,
+        rate: u32,
+        start: u64,
+        passes: Option<Passes>,
+        clock: Option<Arc<Clock>>,
+    ) -> Result<(Self, Capture)> {
+        if armed.is_empty() || armed.len() > 256 {
+            return Err("arm between 1 and 256 tracks".into());
+        }
+        let mapped = armed.iter().flat_map(|a| a.inputs.list());
+        if mapped.into_iter().any(|c| usize::from(c) >= channels) {
+            return Err("that input is not on this device".into());
+        }
+        if armed
+            .iter()
+            .any(|a| a.right.is_some() && a.inputs.list().len() != 2)
+        {
+            return Err("only a stereo track has a file for its right side".into());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for (path, _) in armed.iter().flat_map(Armed::files) {
+            if path.try_exists()? || !names.insert(path) {
+                return Err("choose a new take filename".into());
+            }
+        }
+        if let Some(p) = passes {
+            let width = widest(armed);
+            // An overdub also holds what was captured before playback.
+            let spare = clock.as_ref().map_or(0, |c| c.spare(p.total()));
+            if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
+                return Err("choose passes fitting a single recording".into());
+            }
+        }
+        let files = armed
+            .iter()
+            .flat_map(|a| a.files().into_iter().map(|f| (f, a.depth)))
+            .map(|((path, channels), depth)| {
+                let ending = Container::of(path).unwrap_or_default().ending();
+                let temp = tempfile::Builder::new()
+                    .prefix(&format!(".brotools-take-{rate}Hz-start-{start}-"))
+                    .suffix(&format!(".{ending}"))
+                    .tempfile_in(path.parent().ok_or("no take directory")?)?;
+                Ok(File {
+                    temp,
+                    path: path.clone(),
+                    channels,
+                    depth,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let width = files.iter().map(|f| usize::from(f.channels)).sum();
+        let capacity = capacity(rate, width);
+        let (sender, mut queue) = RingBuffer::new(capacity);
+        if let (Some(clock), Some(p)) = (&clock, passes) {
+            let [before, after] = clock.rolls;
+            clock.plan(p.total().saturating_add(before).saturating_add(after));
+        }
+        let shared = Arc::new(Shared::new(armed, rate, passes, clock));
+        let capture = Capture::new(armed, channels, shared.clone(), sender);
+        let spools = files.iter().map(|f| f.temp.path().to_owned()).collect();
+        let status = shared.clone();
+        let writer = thread::Builder::new()
+            .name("capture-writer".into())
+            .spawn(move || write(&mut queue, &status, files, rate))?;
+        let take = Self {
+            input_label: String::new(),
+            start,
+            rate,
+            stream: None,
+            writer: Some(writer),
+            shared,
+            tracks: armed.iter().map(|a| (a.track, a.files().len())).collect(),
+            spools,
+            playback: None,
+            source: None,
+            capacity,
+        };
+        Ok((take, capture))
+    }
+    fn begin(&self) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            stream.play()?;
+        }
+        Ok(())
+    }
+    /// Highest left and right level of the nth armed track since the last call.
+    pub fn peaks(&self, n: usize) -> [f32; 2] {
+        [0, 1].map(|side| {
+            let peak = self.shared.peaks.get(2 * n + side);
+            peak.map_or(0., |p| f32::from_bits(p.swap(0, Relaxed)))
+        })
+    }
+    /// Files that takes must not be named after, although they may be missing.
+    /// Tell it before the take ends. Only the first call counts.
+    pub fn reserve(&self, names: Reserved) {
+        let _ = self.shared.reserved.set(names);
+    }
+    /// The clock of the session, for capture times. Without one the timeline
+    /// starts at midnight. Tell it before the take ends. Only the first counts.
+    pub fn clock(&self, code: Timecode) {
+        let _ = self.shared.code.set(code);
+    }
+    pub fn frames(&self) -> u64 {
+        self.shared.frames.load(Acquire)
+    }
+    /// The planned passes are complete, or the transport moved.
+    pub fn reached_out(&self) -> bool {
+        self.frames() >= self.shared.limit.load(Relaxed)
+    }
+    /// Timeline position, with the current pass and pass count.
+    pub fn pass_position(&self) -> (u64, Option<(u32, u32)>) {
+        let heard = self.frames().saturating_add_signed(-self.shared.lead());
+        let frames = heard.min(self.shared.span());
+        let before = self.shared.rolls()[0];
+        if frames < before {
+            let first = self.shared.passes.map(|p| (1, p.count));
+            return (self.start - before + frames, first);
+        }
+        let frames = frames - before;
+        if let Some(p) = self.shared.passes {
+            let pass = (frames / p.frames).min(u64::from(p.count - 1));
+            (
+                self.start.saturating_add(frames - pass * p.frames),
+                Some((pass as u32 + 1, p.count)),
+            )
+        } else {
+            (self.start.saturating_add(frames), None)
+        }
+    }
+    /// So far only what plays before the take was heard.
+    pub fn early(&self) -> bool {
+        let heard = self.frames().saturating_add_signed(-self.shared.lead());
+        let before = self.shared.rolls()[0];
+        before > 0 && heard.min(self.shared.span()) <= before
+    }
+    /// Overload, disconnection or a write error stopped the take.
+    pub fn failed(&self) -> bool {
+        let gone = self.source.as_ref().is_some_and(|s| s.lost().is_some());
+        if gone && !self.shared.failed.load(Acquire) {
+            self.shared.fault(cpal::ErrorKind::DeviceNotAvailable);
+        }
+        self.shared.failed.load(Acquire)
+    }
+    pub fn notices(&self) -> String {
+        let mut parts = vec![self.shared.notices.summary()];
+        if let Some(ctrl) = &self.playback {
+            let output = ctrl.notices.summary();
+            if !output.is_empty() {
+                parts.push(format!("playback: {output}"));
+            }
+        }
+        if self.shared.clock.as_ref().is_some_and(|c| c.lost()) {
+            parts.push("playback device failed".into());
+        }
+        if self.shared.open.load(Relaxed) && self.frames() >= self.shared.ceiling {
+            parts.push("reached the largest WAV size".into());
+        }
+        parts.retain(|p| !p.is_empty());
+        parts.join(" · ")
+    }
+    pub fn high_water_percent(&self) -> u64 {
+        self.shared.high_water.load(Relaxed) * 100 / self.capacity as u64
+    }
+    fn close(&mut self) -> Option<(u64, Written)> {
+        self.failed();
+        drop(self.stream.take());
+        self.shared.stop.store(true, SeqCst);
+        let writer = self.writer.take()?;
+        while !writer.is_finished() {
+            // The writer stays behind with the files.
+            if self.shared.stalled.load(Acquire) {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        writer.join().ok()
+    }
+    /// Stop, and have the writer delete everything this take wrote. Returns
+    /// what is left.
+    pub fn cancel(mut self) -> Vec<String> {
+        self.shared.cancelled.store(true, Release);
+        let Some((_, written)) = self.close() else {
+            let left = |spool: &PathBuf| {
+                format!(
+                    "{} is deleted once the driver answers again",
+                    spool.display()
+                )
+            };
+            return self.spools.iter().map(left).collect();
+        };
+        written.into_iter().filter_map(|w| w.err()).collect()
+    }
+    /// Stop, and wait for every file to reach the disk. Takes from separate
+    /// devices are resampled here, so a long one needs a moment.
+    pub fn finish(self) -> Finished {
+        self.finish_without(&BTreeSet::new())
+    }
+    /// The same, but the files of these tracks are deleted.
+    pub fn finish_without(mut self, unwanted: &BTreeSet<usize>) -> Finished {
+        // The track of each file, with its place in the take.
+        let owners = std::mem::take(&mut self.tracks).into_iter().enumerate();
+        let owners = owners.flat_map(|(n, (track, files))| std::iter::repeat_n((n, track), files));
+        let owners = owners.collect::<Vec<_>>();
+        let list = owners.iter().map(|(_, t)| unwanted.contains(t)).collect();
+        let _ = self.shared.unwanted.set(list);
+        let mut done = Finished {
+            takes: vec![],
+            errors: vec![],
+        };
+        let Some((frames, written)) = self.close() else {
+            let lost = |((_, track), spool): ((usize, usize), &PathBuf)| {
+                let kept = spool.display();
+                let cause = "the driver or writer stopped mid-block";
+                (
+                    track,
+                    format!("{cause}. Unfinished take retained at {kept}"),
+                )
+            };
+            let all = owners.into_iter().zip(&self.spools);
+            done.errors = all
+                .filter(|((_, track), _)| !unwanted.contains(track))
+                .map(lost)
+                .collect();
+            return done;
+        };
+        // What could not be deleted is told.
+        let all = owners.into_iter().zip(written);
+        let all = all.filter(|((_, track), w)| w.is_err() || !unwanted.contains(track));
+        let mut sides = all.collect::<Vec<_>>().into_iter().peekable();
+        let mut written = Vec::new();
+        while let Some((owner, file)) = sides.next() {
+            let mut files = vec![file];
+            while let Some((_, file)) = sides.next_if(|(o, _)| *o == owner) {
+                files.push(file);
+            }
+            written.push((owner.1, together(files)));
+        }
+        self.shared.bound();
+        let mut notices = self.notices();
+        let clock = self.shared.clock.as_ref();
+        if clock.is_some_and(|c| c.lead().is_none()) {
+            add(&mut notices, "latency not measured");
+        }
+        let fit = clock.and_then(|c| c.warp());
+        // Under half a millisecond may be nothing but timing noise.
+        let warp = fit.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
+        let mut fixed = None;
+        // A gap cannot be stretched away, unless it follows the take.
+        let whole = |w: &retime::Warp| {
+            let held = i128::from(w.length(frames)) - i128::from(w.lead);
+            let heard = held.clamp(0, i128::from(self.shared.needed())) as u64;
+            let read = w.first(self.shared.rolls()[0])..w.needed(heard).min(frames) as i64;
+            clock.is_some_and(|c| !c.broken(heard, read))
+        };
+        if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
+            fixed = correct(&written, warp, self.shared.reserved());
+        }
+        if clock.is_some_and(|c| c.unmeasured()) {
+            add(&mut notices, "clock drift not measured");
+        }
+        let timed = clock.is_none_or(|c| c.unbroken());
+        // Clocks that disagree this much tell no time.
+        let timed = timed && fit.is_none_or(|w| w.plausible());
+        let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
+        for ((track, files), fixes) in written.into_iter().zip(fixed) {
+            let take = files.and_then(|raws| {
+                let (paths, open) = raws.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+                let kept = paths.iter().map(|p| p.display().to_string());
+                let kept = kept.collect::<Vec<_>>().join(" and ");
+                let mut paths = paths.into_iter();
+                let mut take = TrackTake {
+                    track,
+                    path: paths.next().ok_or("no recording")?,
+                    right: paths.next(),
+                    original: None,
+                    warp: None,
+                    start: self.start,
+                    lead: self.shared.lead(),
+                    span: self.shared.needed(),
+                    rate: self.rate,
+                    passes: self.shared.passes,
+                    partial: self.failed(),
+                    notices: notices.clone(),
+                };
+                // Once measured, drift tells better when capture began.
+                let begun = fit.map_or(take.lead, |w| w.begun());
+                let mut times = open.into_iter().map(|f| (f, begun)).collect::<Vec<_>>();
+                let mut total = frames;
+                if let Some(warp) = warp {
+                    // Two devices always drift a little. Once corrected, that
+                    // is no news.
+                    if let Some(fixes) = fixes {
+                        take.warp = Some(warp);
+                        for (side, ((path, file), length)) in fixes.into_iter().enumerate() {
+                            if side == 0 {
+                                take.original = Some(std::mem::replace(&mut take.path, path));
+                            } else {
+                                take.right = Some(path);
+                            }
+                            (take.lead, total) = (warp.lead, length);
+                            times.push((file, take.lead));
+                        }
+                    } else if warp.plausible() {
+                        let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
+                        let note = format!("{slip:.1} ms of clock drift not corrected");
+                        add(&mut take.notices, &note);
+                    } else {
+                        add(
+                            &mut take.notices,
+                            "input and output ran at different speeds, check the sample rate of both devices",
+                        );
+                    }
+                }
+                // A take that ended itself must hold all that was heard.
+                let held = i128::from(total) - i128::from(take.lead);
+                let short = if held < i128::from(take.span) {
+                    self.reached_out()
+                } else {
+                    clock.is_some_and(|c| !c.given(take.span))
+                };
+                if take.span != u64::MAX && short {
+                    take.partial = true;
+                }
+                // From here on only the take itself counts.
+                let before = self.shared.rolls()[0];
+                if take.span != u64::MAX {
+                    take.span = take.span.saturating_sub(before);
+                }
+                take.lead = take.lead.saturating_add_unsigned(before);
+                if let Some(warp) = &mut take.warp {
+                    warp.origin += before as f64 * warp.step;
+                }
+                if take.placements(total).is_empty() {
+                    return Err(format!(
+                        "recording ended before playback was heard. Audio kept at {kept}"
+                    ));
+                }
+                let code = self.shared.code.get().copied().unwrap_or_default();
+                for (file, lead) in times.iter().filter(|_| timed) {
+                    let first = first_frame(take.start - self.shared.rolls()[0], *lead);
+                    let Some(first) = first.and_then(|f| code.stamp(f, self.rate)) else {
+                        continue;
+                    };
+                    let file = file.as_ref().ok_or_else(|| "no access".into());
+                    if let Err(e) = file.and_then(|f| brotools_engine::stamp(f, first)) {
+                        add(&mut take.notices, &format!("capture time not written: {e}"));
+                    }
+                }
+                Ok(take)
+            });
+            match take {
+                Ok(take) => done.takes.push(take),
+                Err(e) => done.errors.push((track, e)),
+            }
+        }
+        done
+    }
+}
+/// The name of a recording without the mark of its left side.
+pub fn both_sides(name: &str) -> String {
+    match name.rsplit_once(".L") {
+        // What follows tells one copy from another.
+        Some((name, rest)) if rest.is_empty() || rest.starts_with(' ') => format!("{name}{rest}"),
+        _ => name.into(),
+    }
+}
+/// The files of a track, or why it has no take. One side alone is none.
+fn together(files: Written) -> std::result::Result<Vec<Kept>, String> {
+    let count = files.len();
+    let mut good = Vec::new();
+    let mut bad = Vec::new();
+    for file in files {
+        match file {
+            Ok(file) => good.push(file),
+            Err(e) => bad.push(e),
+        }
+    }
+    if good.len() == count {
+        return Ok(good);
+    }
+    let rest = good.iter();
+    bad.extend(rest.map(|(path, _)| format!("Its other side is kept at {}", path.display())));
+    Err(bad.join(". "))
+}
+/// Timeline frame of a file's first sample, `lead` frames ahead of the start.
+/// One before the timeline is not told.
+fn first_frame(start: u64, lead: i64) -> Option<u64> {
+    u64::try_from(i128::from(start) - i128::from(lead)).ok()
+}
+fn add(notices: &mut String, note: &str) {
+    if !notices.is_empty() {
+        notices.push_str(" · ");
+    }
+    notices.push_str(note);
+}
+/// Corrected copies beside the originals. All or none, so tracks stay aligned.
+/// A track that has no take gets none.
+fn correct(written: &[Take], warp: retime::Warp, reserved: &Reserved) -> Option<Vec<Fixes>> {
+    let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
+        let folder = raw.parent().ok_or("no take directory")?;
+        let container = Container::of(raw).unwrap_or_default();
+        let temp = tempfile::Builder::new()
+            .prefix(".brotools-timing-")
+            .suffix(&format!(".{}", container.ending()))
+            .tempfile_in(folder)?;
+        let length = retime::retime(raw, temp.as_file(), container, warp)?;
+        Ok((temp, length))
+    };
+    let good = written.iter().filter_map(|(_, files)| files.as_ref().ok());
+    let raws = good.flatten().map(|(raw, _)| raw);
+    let raws = raws.collect::<Vec<_>>();
+    let mut copies = Vec::with_capacity(raws.len());
+    let workers = thread::available_parallelism().map_or(1, |n| n.get());
+    for group in raws.chunks(workers) {
+        thread::scope(|scope| {
+            let jobs = group.iter().map(|raw| scope.spawn(|| one(raw).ok()));
+            let jobs = jobs.collect::<Vec<_>>();
+            copies.extend(jobs.into_iter().map(|job| job.join().ok().flatten()));
+        });
+    }
+    let copies = copies.into_iter().collect::<Option<Vec<_>>>()?;
+    let mut copies = copies.into_iter();
+    let mut name = |raw: &PathBuf| {
+        let (temp, length) = copies.next()?;
+        let stem = raw.file_stem().unwrap_or_default().to_string_lossy();
+        let ending = raw.extension().unwrap_or_default().to_string_lossy();
+        let target = raw.with_file_name(format!("{stem} in time.{ending}"));
+        Some((settle(temp, &target, reserved), length))
+    };
+    let mut fixes = |(_, files): &Take| {
+        let files = files.as_ref().ok()?;
+        files.iter().map(|(raw, _)| name(raw)).collect()
+    };
+    Some(written.iter().map(&mut fixes).collect())
+}
+impl Drop for Multitrack {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn input<T: SizedSample>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut capture: Capture,
+) -> Result<cpal::Stream>
+where
+    f32: FromSample<T>,
+{
+    let errors = capture.shared.clone();
+    Ok(device.build_input_stream(
+        config,
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
+            let now = Instant::now();
+            let time = info.timestamp();
+            capture.push(data, now, time.callback.duration_since(time.capture));
+        },
+        move |error| errors.fault(error.kind()),
+        None,
+    )?)
+}
+
+#[cfg(test)]
+#[path = "multitrack_tests.rs"]
+pub(crate) mod tests;

@@ -1,13 +1,16 @@
 //! Dialogs of the File and Track menus: New, Revert to Saved, New Tracks and
 //! Scroll To Track.
+use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::midi::MidiTrack;
-use brotools_engine::{Pan, Track};
+use brotools_engine::{Container, Depth, PanDepth};
+use brotools_engine::{Folder, Pan, Track, Vca};
 use egui::Key;
 use std::collections::BTreeSet;
 
 pub(super) enum Dialog {
     Session(Fresh),
+    Template(templates::Saving),
     Revert,
     Tracks(Vec<Row>),
     Scroll { typed: String, at: usize },
@@ -16,6 +19,13 @@ pub(super) struct Fresh {
     name: String,
     folder: PathBuf,
     rate: u32,
+    container: Container,
+    depth: Depth,
+    interleaved: bool,
+    /// The template to begin from, while that option is on.
+    from: Option<PathBuf>,
+    group: String,
+    shelf: templates::Shelf,
     error: String,
 }
 const RATES: [(u32, &str); 6] = [
@@ -32,12 +42,18 @@ pub(super) enum Kind {
     Audio,
     Aux,
     Instrument,
+    Vca,
+    Routing,
+    Folder,
 }
 impl Kind {
-    const ALL: [(Self, &str, &str); 3] = [
+    const ALL: [(Self, &str, &str); 6] = [
         (Self::Audio, "Audio Track", "Audio"),
         (Self::Aux, "Aux Input", "Aux"),
         (Self::Instrument, "Instrument Track", "Inst"),
+        (Self::Vca, "VCA Master", "VCA"),
+        (Self::Routing, "Routing Folder", "Folder"),
+        (Self::Folder, "Basic Folder", "Folder"),
     ];
     fn words(self) -> (&'static str, &'static str) {
         let (_, long, short) = Self::ALL[self as usize];
@@ -64,16 +80,28 @@ impl Default for Row {
     }
 }
 impl Row {
-    fn make(&self, name: String, ppq: u16) -> Track {
+    fn make(&self, name: String, ppq: u16, depth: PanDepth) -> Track {
         let mut track = Track::auxiliary(name);
-        track.routing.auxiliary = self.kind == Kind::Aux;
+        track.routing.auxiliary = matches!(self.kind, Kind::Aux | Kind::Routing);
+        match self.kind {
+            Kind::Vca => track.props.vca = Some(Vca::default()),
+            // The number is given when it joins the session.
+            Kind::Routing | Kind::Folder => {
+                track.props.folder = Some(Folder {
+                    id: 0,
+                    closed: false,
+                });
+            }
+            _ => {}
+        }
         if self.kind == Kind::Instrument {
             track.midi = Some(MidiTrack::empty(ppq, &track.name));
         }
-        track.pan = Some(Pan {
+        let sounds = !matches!(self.kind, Kind::Vca | Kind::Folder);
+        track.pan = sounds.then_some(Pan {
             left: if self.stereo { -1. } else { 0. },
             right: self.stereo.then_some(1.),
-            center: -3.,
+            center: depth.decibels(),
         });
         track
     }
@@ -81,7 +109,7 @@ impl Row {
 /// The tracks these rows ask for, named apart from each other and from `doc`.
 fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
     let mut used: BTreeSet<_> = doc.tracks.iter().map(|t| t.name.clone()).collect();
-    let ppq = doc.tracks.iter().find_map(|t| Some(t.midi.as_ref()?.ppq));
+    let ppq = doc.ppq();
     let mut made = Vec::new();
     for row in rows {
         let typed = row.name.as_deref().map(str::trim);
@@ -101,7 +129,7 @@ fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
                     break name;
                 }
             };
-            made.push(row.make(name, ppq.unwrap_or(480)));
+            made.push(row.make(name, ppq.unwrap_or(480), doc.pan_depth));
         }
     }
     made
@@ -111,6 +139,7 @@ impl Studio {
     pub(super) fn new_session(&mut self) {
         let folder = std::env::home_dir().unwrap_or_default();
         let documents = folder.join("Documents");
+        let shelf = templates::shelf(self.rack.shelf.root());
         self.dialog = Some(Dialog::Session(Fresh {
             name: "Untitled".into(),
             folder: if documents.is_dir() {
@@ -119,8 +148,31 @@ impl Studio {
                 folder
             },
             rate: 48_000,
+            container: Container::Wav,
+            depth: Depth::Int24,
+            interleaved: true,
+            from: None,
+            group: shelf.keys().next().cloned().unwrap_or_default(),
+            shelf,
             error: String::new(),
         }));
+    }
+    /// Opening a template begins a session from it.
+    pub(super) fn new_from(&mut self, template: PathBuf) {
+        self.new_session();
+        if let Some(Dialog::Session(fresh)) = &mut self.dialog {
+            let of = |(_, at): &(String, PathBuf)| *at == template;
+            let known = fresh.shelf.iter().find(|(_, all)| all.iter().any(of));
+            if let Some(group) = known.map(|(group, _)| group.clone()) {
+                fresh.group = group;
+            } else {
+                let name = template.file_stem().unwrap_or_default();
+                let one = (name.to_string_lossy().into_owned(), template.clone());
+                fresh.group = "Opened".into();
+                fresh.shelf.entry("Opened".into()).or_default().push(one);
+            }
+            fresh.from = Some(template);
+        }
     }
     pub(super) fn new_tracks(&mut self) {
         if self.doc.is_some() {
@@ -150,24 +202,37 @@ impl Studio {
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
         self.selection = None;
+        self.editing.made = None;
         self.span = Some(span);
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         if self.dirty() {
             return Err("save changes to the open session first".into());
         }
-        let name = fresh.name.trim();
-        let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
-        if name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains(odd) {
-            return Err("this name cannot be used for a file".into());
-        }
+        let name = templates::file_name(&fresh.name)?;
         let folder = fresh.folder.join(name);
         if recovery::is_snapshot(&folder.join(format!("{name}.brotools"))) {
             return Err("names that end like this are kept for autosaves".into());
         }
+        if let Some(template) = &fresh.from {
+            let path = templates::begin(template, &folder, name)?;
+            self.run(Action::Open(path))?;
+            self.status = format!("Created {}", folder.display());
+            return Ok(());
+        }
         std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let path = folder.join(format!("{name}.brotools"));
         let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: fresh.depth,
+            song: None,
+            split_stereo: !fresh.interleaved,
+            container: fresh.container,
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -179,13 +244,28 @@ impl Studio {
         self.status = format!("Created {}", folder.display());
         Ok(())
     }
-    fn revert(&mut self) -> Result<()> {
+    pub(super) fn revert(&mut self) -> Result<()> {
         self.commit_pending_mix();
-        let doc = Session::load(&self.path)?;
-        self.refresh(doc, self.path.clone(), MediaPool::default())?;
+        let known = if self.original.is_some() {
+            self.reopen_pro_tools()?
+        } else {
+            let mut doc = Session::load(&self.path)?;
+            // The tracks are the saved ones, whatever they are called now. If
+            // another program wrote the file since, all of them are new.
+            let saved = self.saved.clone().filter(|s| *s == doc);
+            let known = saved.is_some();
+            doc = saved.unwrap_or(doc);
+            doc.mark_tracks();
+            self.take_up(doc, self.path.clone(), MediaPool::default())?;
+            known
+        };
+        if !known {
+            self.board.hidden = None;
+        }
         self.saved = self.doc.clone();
         self.history = History::default();
         self.clipboard = None;
+        self.editing = Default::default();
         self.recovery.clean();
         self.status = "Reverted to the saved session".into();
         Ok(())
@@ -193,7 +273,7 @@ impl Studio {
     /// New tracks follow the picked one, or come last.
     fn add_tracks(&mut self, rows: &[Row]) -> Result<()> {
         let before = self.doc.clone().ok_or("open a session")?;
-        let made = tracks(&before, rows);
+        let mut made = tracks(&before, rows);
         let count = made.len();
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         // Both sides of a linked pair stay together.
@@ -205,6 +285,20 @@ impl Studio {
         if made.iter().any(|t| t.midi.is_some()) {
             for midi in next.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
                 midi.format = 1;
+            }
+        }
+        // Behind the tracks of an open folder, and in the same one.
+        let picked = picked.filter(|&i| i < before.tracks.len());
+        let within = picked.and_then(|i| before.tracks[i].props.within);
+        let last = picked.and_then(|i| before.members(i).last().copied());
+        let at = last.map_or(at, |i| at.max(i + 1));
+        let used = before.tracks.iter().filter_map(|t| t.props.folder);
+        let mut top = used.map(|f| f.id).max().unwrap_or(0);
+        for track in &mut made {
+            track.props.within = within;
+            if let Some(folder) = &mut track.props.folder {
+                top = top.checked_add(1).ok_or("folder limit")?;
+                folder.id = top;
             }
         }
         next.tracks.splice(at..at, made);
@@ -251,8 +345,24 @@ impl Studio {
                             }
                         });
                         ui.end_row();
+                        ui.label("File Type:");
+                        // A template has settings of its own.
+                        if fresh.from.is_some() {
+                            ui.disable();
+                        }
+                        let shown = container(fresh.container);
+                        let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
+                        egui::ComboBox::from_id_salt("container")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for to in Container::ALL {
+                                    ui.selectable_value(&mut fresh.container, to, container(to));
+                                }
+                            });
+                        ui.end_row();
                         ui.label("Sample Rate:");
                         let shown = RATES.iter().find(|r| r.0 == fresh.rate).map_or("", |r| r.1);
+                        let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
                         egui::ComboBox::from_id_salt("rate")
                             .selected_text(shown)
                             .show_ui(ui, |ui| {
@@ -261,11 +371,34 @@ impl Studio {
                                 }
                             });
                         ui.end_row();
+                        ui.label("Bit Depth:");
+                        let shown = bits(fresh.depth);
+                        let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
+                        egui::ComboBox::from_id_salt("depth")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for depth in Depth::ALL {
+                                    ui.selectable_value(&mut fresh.depth, depth, bits(depth));
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Interleaved:");
+                        if fresh.from.is_none() {
+                            ui.checkbox(&mut fresh.interleaved, "");
+                        } else {
+                            ui.label("From template");
+                        }
+                        ui.end_row();
                     });
+                template_list(ui, fresh);
                 if !fresh.error.is_empty() {
                     ui.colored_label(C::LIGHT_RED, &fresh.error);
                 }
                 buttons(ui, "Create", &mut ok, &mut done);
+            }
+            Dialog::Template(saving) => {
+                saving.show(ui);
+                buttons(ui, "OK", &mut ok, &mut done);
             }
             Dialog::Revert => {
                 ui.heading("Revert to Saved");
@@ -314,6 +447,7 @@ impl Studio {
             }
         });
         if done {
+            self.choose_again();
             return;
         }
         if !ok {
@@ -325,6 +459,17 @@ impl Studio {
                 if let Err(e) = self.create(fresh) {
                     fresh.error = e.to_string();
                     self.dialog = Some(dialog);
+                }
+                Ok(())
+            }
+            Dialog::Template(saving) => {
+                match self.write_template(saving) {
+                    Ok(true) => {}
+                    Ok(false) => self.dialog = Some(dialog),
+                    Err(e) => {
+                        saving.error = e.to_string();
+                        self.dialog = Some(dialog);
+                    }
                 }
                 Ok(())
             }
@@ -340,9 +485,59 @@ impl Studio {
             }
         };
         if let Err(e) = result {
+            self.choose_again();
             self.status = format!("Error · {e}");
         }
+        if self.dialog.is_none() {
+            self.board.before = None;
+        }
     }
+}
+/// Choose a template by its category.
+fn template_list(ui: &mut egui::Ui, fresh: &mut Fresh) {
+    let any = fresh.shelf.values().any(|all| !all.is_empty());
+    let mut on = fresh.from.is_some();
+    let first = |fresh: &Fresh| Some(fresh.shelf.get(&fresh.group)?.first()?.1.clone());
+    let check = egui::Checkbox::new(&mut on, "Create From Template");
+    let check = ui.add_enabled(any, check);
+    if check
+        .on_disabled_hover_text("File > Save As Template makes one")
+        .changed()
+    {
+        // Begin with a category that has something in it.
+        if first(fresh).is_none()
+            && let Some((group, _)) = fresh.shelf.iter().find(|(_, all)| !all.is_empty())
+        {
+            fresh.group = group.clone();
+        }
+        fresh.from = first(fresh).filter(|_| on);
+    }
+    if !on {
+        return;
+    }
+    let before = fresh.group.clone();
+    egui::ComboBox::from_label("Template Group")
+        .selected_text(&fresh.group)
+        .show_ui(ui, |ui| {
+            for (name, all) in &fresh.shelf {
+                let row = egui::Button::selectable(*name == fresh.group, name);
+                if ui.add_enabled(!all.is_empty(), row).clicked() {
+                    fresh.group = name.clone();
+                }
+            }
+        });
+    if fresh.group != before {
+        fresh.from = first(fresh);
+    }
+    let list = egui::ScrollArea::vertical().max_height(150.);
+    list.auto_shrink([false, true]).show(ui, |ui| {
+        for (name, at) in fresh.shelf.get(&fresh.group).into_iter().flatten() {
+            let on = fresh.from.as_ref() == Some(at);
+            if ui.selectable_label(on, name).clicked() {
+                fresh.from = Some(at.clone());
+            }
+        }
+    });
 }
 /// Tracks whose names begin with what was typed, in either case.
 fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
@@ -352,7 +547,7 @@ fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
         .map(|(i, t)| (i, t.name.clone()))
         .collect()
 }
-fn buttons(ui: &mut egui::Ui, name: &str, ok: &mut bool, done: &mut bool) {
+pub(super) fn buttons(ui: &mut egui::Ui, name: &str, ok: &mut bool, done: &mut bool) {
     ui.separator();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let size = vec2(78., 17.);
@@ -372,13 +567,16 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                 ui.add(egui::DragValue::new(&mut row.count).range(1..=128));
                 ui.label("new");
                 let shown = if row.stereo { "Stereo" } else { "Mono" };
-                egui::ComboBox::from_id_salt("format")
-                    .width(80.)
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut row.stereo, false, "Mono");
-                        ui.selectable_value(&mut row.stereo, true, "Stereo");
-                    });
+                let sounds = !matches!(row.kind, Kind::Vca | Kind::Folder);
+                ui.add_enabled_ui(sounds, |ui| {
+                    egui::ComboBox::from_id_salt("format")
+                        .width(80.)
+                        .selected_text(if sounds { shown } else { "" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut row.stereo, false, "Mono");
+                            ui.selectable_value(&mut row.stereo, true, "Stereo");
+                        });
+                });
                 egui::ComboBox::from_id_salt("type")
                     .width(120.)
                     .selected_text(row.kind.words().0)
@@ -386,10 +584,7 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                         for (kind, name, _) in Kind::ALL {
                             ui.selectable_value(&mut row.kind, kind, name);
                         }
-                        for name in ["Master Fader", "MIDI Track", "VCA Master"] {
-                            ui.add_enabled(false, egui::Button::selectable(false, name));
-                        }
-                        for name in ["Routing Folder", "Basic Folder", "Video Track"] {
+                        for name in ["Master Fader", "MIDI Track", "Video Track"] {
                             ui.add_enabled(false, egui::Button::selectable(false, name));
                         }
                     });
@@ -433,6 +628,12 @@ mod tests {
             name: name.into(),
             folder: dir.path().into(),
             rate: 96_000,
+            container: Container::Wav,
+            depth: Depth::Int16,
+            interleaved: false,
+            from: None,
+            group: String::new(),
+            shelf: Default::default(),
             error: String::new(),
         }
     }

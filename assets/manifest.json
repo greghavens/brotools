@@ -1575,6 +1575,13 @@
     "sha256": "b007d2b18f8ed305c0d8dcdab8df3b929b79124da26852a21d940778eead21dc"
   },
   {
+    "file": "toolbar/clip-gain.svg",
+    "purpose": "Vector toolbar icon for clip-gain",
+    "width": 12,
+    "height": 12,
+    "sha256": "546e4d77772f94e11c84dc53f27912e675179f48d3fd0a0b9814dc9d496130e8"
+  },
+  {
     "file": "toolbar/clock-small.svg",
     "purpose": "Vector toolbar icon for clock-small",
     "width": 13,
@@ -1825,6 +1832,13 @@
     "width": 33,
     "height": 33,
     "sha256": "9e23fce4dcf3b2ffff0099ed979fb08e1d8073c0eb4a681c88ea5af8087f1fb4"
+  },
+  {
+    "file": "toolbar/plugin-target.svg",
+    "purpose": "Vector toolbar icon for plugin-target",
+    "width": 12,
+    "height": 12,
+    "sha256": "f7cf89e4f5ed83185216539f0be75e130175e61b5fe4f296d26fa1ebe181c486"
   },
   {
     "file": "toolbar/record-destructive.svg",
@@ -2233,6 +2247,13 @@
     "sha256": "4b3429a90aec8bfd0faf21d9ae3f24816f7728b97acf184e4e31486da04e1bfc"
   },
   {
+    "file": "toolbar/clip-gain.png",
+    "purpose": "Raster toolbar icon for clip-gain",
+    "width": 48,
+    "height": 48,
+    "sha256": "fe22496ccb05ea313a6588844061bdcc1325009cc214955b1051f408805315ee"
+  },
+  {
     "file": "toolbar/clock-small.png",
     "purpose": "Raster toolbar icon for clock-small",
     "width": 52,
@@ -2483,6 +2504,13 @@
     "width": 132,
     "height": 132,
     "sha256": "c7fa8cd357d859aa0b31f2f05f4cbf5af02b879615644e03237ab26723a9bb7a"
+  },
+  {
+    "file": "toolbar/plugin-target.png",
+    "purpose": "Raster toolbar icon for plugin-target",
+    "width": 48,
+    "height": 48,
+    "sha256": "117ca5dda8e0d9a3667ec3d285e9991c9931f21b94dffaac33b9613c105d9f30"
   },
   {
     "file": "toolbar/record-destructive.png",

@@ -28,9 +28,15 @@ pub struct ClipProps {
     /// layers and both sides of a crossfade are summed.
     #[serde(skip_serializing_if = "bottom")]
     pub layer: i32,
+    /// Plays only this channel of the recording, on both sides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
     /// Clip groups and loops around this clip, the outermost first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<ClipGroup>,
+    /// Red, green and blue, once one was chosen in place of the track's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
     /// What the last Ungroup took away, for Regroup.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ungrouped: Vec<ClipGroup>,
@@ -89,6 +95,10 @@ impl Clip {
     pub fn sync_point(&self) -> Option<u64> {
         let into = self.props.sync?.checked_sub(self.offset)?;
         (into < self.frames).then(|| self.start + into)
+    }
+    /// One of the two hands over to the other in a crossfade.
+    pub fn crossfades(&self, other: &Self) -> bool {
+        joined(self, other)
     }
     pub(super) fn end(&self) -> u64 {
         self.start.saturating_add(self.frames)
@@ -195,6 +205,7 @@ impl Session {
     pub(super) fn staged<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let mut next = self.clone();
         let out = edit(&mut next)?;
+        self.check_frozen(&next)?;
         *self = next;
         Ok(out)
     }
@@ -296,7 +307,7 @@ impl Session {
         out.ok_or_else(|| "select a clip first".into())
     }
     /// The clip heard at a place inside it.
-    pub(super) fn top_clip(&self, track: usize, at: u64) -> Option<usize> {
+    pub fn top_clip(&self, track: usize, at: u64) -> Option<usize> {
         let clips = self.tracks[track].clips.iter().enumerate();
         let under = clips.filter(|(_, c)| {
             let span = c.span();
@@ -313,6 +324,7 @@ impl Session {
         let whole = self.whole_clips(clips)?;
         let mut on = false;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             on |= !self.clip(at)?.props.lock.edit;
         }
         for (t, c) in whole {
@@ -325,6 +337,7 @@ impl Session {
         let whole = self.whole_clips(clips)?;
         let mut on = false;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             let clip = self.clip(at)?;
             clip.editable()?;
             on |= !clip.props.lock.time;
@@ -334,6 +347,34 @@ impl Session {
         }
         Ok(on)
     }
+    /// Whether the other session differs, and only in the colors of tracks and
+    /// clips or in how it counts timecode. It then sounds the same.
+    pub fn recolored(&self, other: &Self) -> bool {
+        let plain = |doc: &Self| {
+            let mut doc = doc.clone();
+            doc.timecode = Default::default();
+            for track in &mut doc.tracks {
+                track.props.color = None;
+                for clip in &mut track.clips {
+                    clip.props.color = None;
+                }
+            }
+            doc
+        };
+        self != other && plain(self) == plain(other)
+    }
+    /// Without a color clips look like their track. Locked ones may have one,
+    /// since it changes neither place nor sound.
+    pub fn color_clips(&mut self, clips: &Clips, color: Option<[u8; 3]>) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        for &(t, _) in &whole {
+            self.tracks[t].thawed()?;
+        }
+        for (t, c) in whole {
+            self.tracks[t].clips[c].props.color = color;
+        }
+        Ok(())
+    }
     /// Name clips, or the clip group they are in.
     pub fn rename_clips(&mut self, clips: &Clips, name: &str) -> Result<()> {
         let name = name.trim();
@@ -342,6 +383,7 @@ impl Session {
         }
         let whole = self.whole_clips(clips)?;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             self.clip(at)?.editable()?;
         }
         for (t, c) in whole {
@@ -418,12 +460,14 @@ impl Session {
         for &at in &whole {
             self.clip(at)?.editable()?;
         }
-        for (t, c) in whole {
-            let clip = &mut self.tracks[t].clips[c];
-            clip.gain = 1.;
-            clip.props.line = Default::default();
-        }
-        Ok(())
+        self.staged(|doc| {
+            for (t, c) in whole {
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.gain = 1.;
+                clip.props.line = Default::default();
+            }
+            Ok(())
+        })
     }
 
     /// Mark the place in a clip that lines up with the grid.
@@ -455,6 +499,7 @@ impl Session {
     pub fn remove_sync_points(&mut self, clips: &Clips) -> Result<()> {
         let whole = self.whole_clips(clips)?;
         for &at in &whole {
+            self.tracks[at.0].thawed()?;
             self.clip(at)?.editable()?;
         }
         for (t, c) in whole {

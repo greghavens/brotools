@@ -46,10 +46,14 @@ impl Rig {
         rig.frame(vec![]);
         rig
     }
+    /// As large as the plug-in in the window needs it.
+    fn size(&self) -> egui::Vec2 {
+        sized(spec(&self.studio.suites.open[0].job.insert.plugin).unwrap()).1
+    }
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
         self.time += 0.5;
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size())),
             time: Some(self.time),
             events,
             ..Default::default()
@@ -94,7 +98,7 @@ impl Rig {
     }
     /// A button of the footer.
     fn foot(&mut self, left: f32) {
-        self.click(pos2(left, SIZE.y - 16.));
+        self.click(pos2(left, self.size().y - 16.));
     }
     fn render(&mut self) {
         self.foot(415.);

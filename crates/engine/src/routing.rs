@@ -2,6 +2,7 @@
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Track,
     automation::{Curve, Lane, Lanes, Trim},
+    keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
 };
@@ -20,6 +21,13 @@ pub struct Routing {
     /// None is the stereo master. Other names address unique auxiliary tracks.
     pub output: Option<String>,
     pub sends: Vec<Send>,
+    /// Plays audio of its own and takes no input. Only set for playback.
+    #[serde(skip)]
+    pub(super) frozen: bool,
+    /// How late the live sound would be where the frozen audio ends. What
+    /// comes after it moves with the clock, so it must not hear it sooner.
+    #[serde(skip)]
+    pub(super) printed: usize,
 }
 impl Routing {
     pub fn direct(&self) -> bool {
@@ -56,8 +64,11 @@ impl Track {
             mute: false,
             midi: None,
             gain_points: Default::default(),
+            input: None,
             inserts: vec![],
+            props: Default::default(),
             clips: vec![],
+            frozen: None,
             routing: Routing {
                 auxiliary: true,
                 ..Default::default()
@@ -71,7 +82,11 @@ struct Edge {
     pre: bool,
     /// Feeds a detector buffer instead of the target strip.
     key: Option<usize>,
+    /// That of a bus.
+    bus: bool,
     pad: Pad,
+    /// The same for what a player plays into a key.
+    played: Pad,
     /// Placement of a send that does not follow its strip.
     place: Option<[Frame; 2]>,
     /// Automation of the level and the placement.
@@ -85,7 +100,9 @@ impl Edge {
             gain: 1.,
             pre: false,
             key: None,
+            bus: false,
             pad: Pad::new(0),
+            played: Pad::new(0),
             place: None,
             level: Lane::default(),
             path: Lane::default(),
@@ -99,6 +116,8 @@ struct Node {
     auxiliary: bool,
     /// The strip places each side itself.
     placed: bool,
+    /// Frames its input trails the timeline.
+    arrive: usize,
     /// Holds local audio until the slowest input of the strip arrives.
     entry: Pad,
     /// Automation travels with the audio it belongs to, through loops too.
@@ -131,9 +150,90 @@ pub(super) struct Graph {
     order: Vec<usize>,
     racks: Vec<Rack>,
     keys: Vec<[Frame; TILE]>,
+    /// What live strips let a listener have of each key.
+    own: Vec<[Frame; TILE]>,
     pub buffers: Vec<[Frame; TILE]>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
+}
+/// What live inputs send to the buses and key inputs of a session, so that a
+/// player of it can process each bus once, with both.
+#[derive(Default)]
+pub struct Feed {
+    /// Where the audio of each track lies, if it takes part.
+    places: Vec<Option<usize>>,
+    /// Of a bus what the inputs send there, of others what they play ahead of
+    /// the fader.
+    audio: Vec<Frame>,
+    most: usize,
+}
+impl Feed {
+    pub(super) fn new(count: usize, tracks: &BTreeSet<usize>, most: usize) -> Self {
+        let mut places = vec![None; count];
+        let there = tracks.iter().filter(|&&i| i < count);
+        for (n, &i) in there.enumerate() {
+            places[i] = Some(n);
+        }
+        Self {
+            places,
+            audio: vec![[0.; 2]; tracks.len() * most],
+            most,
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        self.audio.fill([0.; 2]);
+    }
+    pub(super) fn part(&mut self, track: usize, from: usize, count: usize) -> Option<&mut [Frame]> {
+        let at = (*self.places.get(track)?)? * self.most;
+        let end = (from + count).min(self.most);
+        self.audio.get_mut(at + from.min(end)..at + end)
+    }
+    fn read(&self, track: usize, from: usize, count: usize) -> &[Frame] {
+        let Some(Some(n)) = self.places.get(track) else {
+            return &[];
+        };
+        let end = (from + count).min(self.most);
+        let own = n * self.most + from.min(end)..n * self.most + end;
+        self.audio.get(own).unwrap_or(&[])
+    }
+    /// Multiplies each frame of the block by its own gain.
+    pub fn scale(&mut self, gain: impl Fn(usize) -> f32) {
+        if self.most == 0 {
+            return;
+        }
+        for part in self.audio.chunks_mut(self.most) {
+            for (n, x) in part.iter_mut().enumerate() {
+                *x = x.map(|x| x * gain(n));
+            }
+        }
+    }
+}
+/// How live inputs come into a graph that was silent. They enter each bus along
+/// with the first local audio, so all of them reach the output together.
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    /// Frames rendered since the silence.
+    pub since: u64,
+    pub length: usize,
+}
+impl Entry {
+    /// Level after `n` more frames, where audio arrives `late` frames late.
+    pub fn at(&self, n: usize, late: usize) -> f32 {
+        let gone = (self.since + n as u64).saturating_sub(late as u64);
+        gone.min(self.length as u64) as f32 / self.length as f32
+    }
+}
+/// How a graph works together with that of live inputs.
+pub(super) enum Link<'a> {
+    None,
+    /// Adds what these hold from this frame on.
+    Take(&'a [&'a Feed], usize, Entry),
+    /// Notes what goes to the buses and keys from this frame on. The buses
+    /// themselves sound apart from the rest. What a player has for the keys
+    /// comes along.
+    Give(&'a mut Feed, usize, &'a mut [Frame], Option<&'a Feed>),
+    /// Notes what the tracks in it play into keys from this frame on.
+    Tap(&'a mut Feed, usize),
 }
 fn louder(peak: &mut Frame, x: Frame) {
     peak[0] = peak[0].max(x[0].abs());
@@ -159,27 +259,104 @@ fn lay(input: &[Frame], output: &mut [Frame], spot: Option<[Frame; 2]>, gain: Fr
     }
 }
 
+/// Rendering runs past the end by the latency and the longest tail.
+pub fn fits(end: u64, latency: usize, rate: u32) -> Result<()> {
+    let extra = latency as u64 + (f64::from(rate) * MAX_TAIL) as u64;
+    end.checked_add(extra).ok_or("timeline overflow")?;
+    Ok(())
+}
+
+/// How late the sound reaches each of these tracks, ahead of its inserts.
+pub fn arrivals(tracks: &[Track], rate: u32) -> Result<Vec<usize>> {
+    let mut keys = 0;
+    let plan = |(t, asleep): (&Track, bool)| match asleep {
+        true => Ok(Plan::default()),
+        false => Plan::new(&t.inserts, &t.name, rate, &mut keys),
+    };
+    let plans = tracks.iter().zip(crate::takes::asleep(tracks)).map(plan);
+    let plans = plans.collect::<Result<Vec<_>>>()?;
+    let mut edges = Vec::new();
+    for (i, t) in tracks.iter().enumerate() {
+        let buses = t.routing.sends.iter().map(|s| &s.bus);
+        for bus in t.routing.output.iter().chain(buses) {
+            let found = tracks
+                .iter()
+                .position(|t| t.routing.auxiliary && t.name == *bus);
+            edges.extend(found.map(|to| (i, to)));
+        }
+        for (key, ..) in &plans[i].keys {
+            let found = tracks.iter().position(|t| t.name == *key);
+            edges.extend(found.map(|from| (from, i)));
+        }
+    }
+    let mut arrive = vec![0usize; tracks.len()];
+    for _ in 0..=tracks.len() {
+        let mut settled = true;
+        for &(from, to) in &edges {
+            let late = arrive[from] + plans[from].latency;
+            if arrive[to] < late {
+                (arrive[to], settled) = (late, false);
+            }
+        }
+        if settled {
+            return Ok(arrive);
+        }
+    }
+    Err("feedback cycle in auxiliary outputs, sends or key inputs".into())
+}
+/// How late these inserts are.
+pub fn latency(inserts: &[plugins::Insert], name: &str, rate: u32) -> Result<usize> {
+    Ok(Plan::new(inserts, name, rate, &mut 0)?.latency)
+}
+
 impl Graph {
     pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
+        let made = Self::assemble(tracks, capture, rate, None)?;
+        Ok(made.ok_or("missing routing graph")?)
+    }
+    /// Whether these tracks can play up to this end, without the memory for it.
+    pub fn check(tracks: &[Track], rate: u32, end: u64) -> Result<()> {
+        Self::assemble(tracks, false, rate, Some(end)).map(|_| ())
+    }
+    fn assemble(
+        tracks: &[Track],
+        capture: bool,
+        rate: u32,
+        dry: Option<u64>,
+    ) -> Result<Option<(Option<Self>, Controls)>> {
         let mut key_count = 0;
-        let plans = tracks
-            .iter()
-            .map(|t| Plan::new(&t.inserts, &t.name, rate, &mut key_count))
-            .collect::<Result<Vec<_>>>()?;
+        let asleep = crate::takes::asleep(tracks);
+        let plan = |(t, asleep): (&Track, &bool)| {
+            if *asleep {
+                // It only has to be sound, for when the lane is chosen.
+                Plan::new(&t.inserts, &t.name, rate, &mut 0)?;
+                return Ok(Plan::default());
+            }
+            Plan::new(&t.inserts, &t.name, rate, &mut key_count)
+        };
+        let plans = tracks.iter().zip(&asleep).map(plan);
+        let plans = plans.collect::<Result<Vec<_>>>()?;
         let processed = plans.iter().any(|p| p.active);
         let build = |arrive: &[usize]| {
             let mut keys = 0;
             let built = tracks
                 .iter()
                 .zip(arrive)
-                .map(|(t, &late)| Rack::build(&t.inserts, rate, &mut keys, late));
+                .zip(&asleep)
+                .map(|((t, &late), &asleep)| match asleep {
+                    true => (Rack::default(), vec![None; t.inserts.len()]),
+                    false => Rack::build(&t.inserts, rate, &mut keys, late),
+                });
             let (racks, live): (Vec<_>, Vec<_>) = built.unzip();
             (racks, Controls::new(live))
         };
         let direct = !processed && tracks.iter().all(|t| t.routing.direct() && t.pan.is_none());
         if !capture && direct {
+            if dry.is_some() {
+                return Ok(None);
+            }
             // Nothing here is processed, so this only lists absent controls.
-            return Ok((None, build(&vec![0; tracks.len()]).1));
+            return Ok(Some((None, build(&vec![0; tracks.len()]).1)));
         }
         let mut names = BTreeMap::new();
         for (i, t) in tracks
@@ -187,7 +364,7 @@ impl Graph {
             .enumerate()
             .filter(|(_, t)| t.routing.auxiliary)
         {
-            if !t.clips.is_empty() || t.midi.is_some() {
+            if !t.routing.frozen && (!t.clips.is_empty() || t.midi.is_some()) {
                 return Err(format!("auxiliary {} cannot contain source regions", t.name).into());
             }
             if t.name.trim().is_empty()
@@ -229,8 +406,9 @@ impl Graph {
                 incoming[edge.target] += 1;
             }
             nodes.push(Node {
-                auxiliary: t.routing.auxiliary,
+                auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
+                arrive: 0,
                 entry: Pad::new(0),
                 level: Pad::new(0),
                 path: lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?,
@@ -255,6 +433,7 @@ impl Graph {
             nodes[source].edges.push(Edge {
                 pre: true,
                 key: Some(key),
+                bus: tracks[target].routing.auxiliary,
                 ..Edge::new(target)
             });
         }
@@ -272,8 +451,17 @@ impl Graph {
         if order.len() != tracks.len() {
             return Err("feedback cycle in auxiliary outputs, sends or key inputs".into());
         }
+        // What goes to a frozen auxiliary is in its audio already.
+        for node in &mut nodes {
+            node.edges
+                .retain(|e| e.key.is_some() || !tracks[e.target].routing.frozen);
+        }
         // Delay the early arrivals so parallel paths stay in phase.
         let mut arrive = vec![0usize; tracks.len()];
+        if processed {
+            let printed = arrive.iter_mut().zip(tracks);
+            printed.for_each(|(a, t)| *a = t.routing.printed);
+        }
         let mut late = vec![0usize; tracks.len()];
         for &i in &order {
             late[i] = arrive[i] + plans[i].latency;
@@ -307,13 +495,22 @@ impl Graph {
             frames += (lanes.count() * 2 * late[i]) as f64;
             for edge in &node.edges {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
-                frames += (arrive[edge.target] + extra - late[i]) as f64;
+                // A key has a second line, for what is played into it.
+                let lines = 1 + usize::from(edge.key.is_some());
+                frames += (lines * (arrive[edge.target] + extra - late[i])) as f64;
             }
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
         plugins::check_storage(lines + frames * size_of::<Frame>() as f64)?;
+        if let Some(end) = dry {
+            if processed {
+                fits(end, latency, rate)?;
+            }
+            return Ok(None);
+        }
         let (racks, controls) = build(&arrive);
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
+            node.arrive = arrive[i];
             if !node.auxiliary {
                 node.entry = Pad::new(arrive[i]);
             }
@@ -329,9 +526,12 @@ impl Graph {
                 edge.path.delay(late);
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 edge.pad = Pad::new(arrive[edge.target] + extra - late);
+                if edge.key.is_some() {
+                    edge.played = Pad::new(arrive[edge.target] + extra - late);
+                }
             }
         }
-        Ok((
+        Ok(Some((
             Some(Self {
                 direct_capture: capture && direct,
                 processed,
@@ -342,17 +542,31 @@ impl Graph {
                 order,
                 racks,
                 keys: vec![[[0.; 2]; TILE]; key_count],
+                own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
                 reach: vec![0.; tracks.len()],
             }),
             controls,
-        ))
+        )))
+    }
+    /// Read the controls of all plug-ins, for all of the next block.
+    pub fn aim(&mut self) {
+        self.racks.iter_mut().for_each(Rack::aim);
+    }
+    /// Take what another graph of the same tracks has read.
+    pub fn follow(&mut self, other: &Self) {
+        for (rack, other) in self.racks.iter_mut().zip(&other.racks) {
+            rack.follow(other);
+        }
     }
     /// Notes of each strip and the beats of the session.
     pub fn attach(&mut self, notes: &[Cues], beats: &Cues) {
         for (rack, notes) in self.racks.iter_mut().zip(notes) {
             rack.attach(notes, beats);
         }
+    }
+    pub fn end_at(&mut self, frame: u64) {
+        self.racks.iter_mut().for_each(|r| r.end_at(frame));
     }
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
@@ -391,6 +605,7 @@ impl Graph {
             }
             for edge in &mut node.edges {
                 edge.pad.reset();
+                edge.played.reset();
                 edge.level.reset();
                 edge.path.reset();
             }
@@ -432,19 +647,32 @@ impl Graph {
         out: &mut [Frame],
         timeline: std::ops::Range<u64>,
         offset: usize,
-        mixer: &Mixer,
-        monitor: Option<&[[Trim; 4]]>,
+        (mixer, monitor): (&Mixer, Option<&[[Trim; 4]]>),
         curves: &[Arc<[GainPoint]>],
+        mut link: Link<'_>,
     ) {
         let Self {
             nodes,
             order,
             racks,
-            keys,
+            keys: detectors,
+            own: heard,
             buffers,
             metered,
+            late,
             ..
         } = self;
+        if let Link::Take(feeds, from, gain) = &link {
+            for (i, node) in nodes.iter().enumerate().filter(|(_, n)| n.auxiliary) {
+                for feed in feeds.iter() {
+                    let sent = feed.read(i, *from, out.len());
+                    for (n, (x, own)) in buffers[i].iter_mut().zip(sent).enumerate() {
+                        let g = gain.at(n + 1, node.arrive);
+                        *x = [x[0] + own[0] * g, x[1] + own[1] * g];
+                    }
+                }
+            }
+        }
         // At this point the strips hold local audio only.
         for (node, strip) in nodes.iter_mut().zip(buffers.iter_mut()) {
             if !node.entry.is_empty() {
@@ -454,7 +682,11 @@ impl Graph {
             }
         }
         for &i in order.iter() {
-            racks[i].run(&mut buffers[i][..out.len()], keys, timeline.start);
+            let own = match &link {
+                Link::Give(..) => &heard[..],
+                _ => &[],
+            };
+            racks[i].run(&mut buffers[i][..out.len()], detectors, own, timeline.start);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
             if *metered {
@@ -465,6 +697,14 @@ impl Graph {
             let [post, open, left, right] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // Faders, automation and pan of a resting strip are constant.
+            let noted = match &mut link {
+                Link::Give(feed, from, ..) if !node.auxiliary => feed.part(i, *from, out.len()),
+                Link::Tap(feed, from) => feed.part(i, *from, out.len()),
+                _ => None,
+            };
+            if let Some(to) = noted {
+                keys::tap(to, &buffers[i], open, offset);
+            }
             let still = !post.active() && !open.active() && !left.active() && !right.active();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
                 && node
@@ -482,7 +722,11 @@ impl Graph {
                     mixer.meter(i, [before, after]);
                 }
                 if node.master.is_some() {
-                    lay(&buffers[i], out, spot, post.at(0), 1.);
+                    let own = match &mut link {
+                        Link::Give(_, _, buses, _) if node.auxiliary => &mut **buses,
+                        _ => &mut *out,
+                    };
+                    lay(&buffers[i], own, spot, post.at(0), 1.);
                 }
                 for edge in &node.edges {
                     // A self-edge would have failed topological validation.
@@ -501,6 +745,12 @@ impl Graph {
                     };
                     let spot = edge.place.or(spot.filter(|_| !edge.pre));
                     lay(input, &mut output[..out.len()], spot, gain, edge.gain);
+                    if let Link::Give(feed, from, ..) = &mut link
+                        && !node.auxiliary
+                        && let Some(sent) = feed.part(edge.target, *from, out.len())
+                    {
+                        lay(input, sent, spot, gain, edge.gain);
+                    }
                 }
                 continue;
             }
@@ -509,7 +759,7 @@ impl Graph {
             let held = (period == 1).then(|| curve.sample());
             let mut wrap = period;
             node.seek(timeline.start);
-            for (n, dst) in out.iter_mut().enumerate() {
+            for n in 0..out.len() {
                 let src = buffers[i][n];
                 if n > 0 && n.is_multiple_of(period) {
                     node.seek(timeline.start);
@@ -534,6 +784,10 @@ impl Graph {
                 louder(&mut after, mixed);
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
+                    let dst = match &mut link {
+                        Link::Give(_, _, buses, _) if node.auxiliary => &mut buses[n],
+                        _ => &mut out[n],
+                    };
                     dst[0] += mixed[0];
                     dst[1] += mixed[1];
                 }
@@ -548,14 +802,44 @@ impl Graph {
                         own.map_or(mixed, |x| x.map(|x| x * fader * level))
                     };
                     let signal = [signal[0] * drawn[0], signal[1] * drawn[1]];
-                    let signal = edge.pad.step(signal);
+                    let mut signal = signal;
+                    if let Link::Take(feeds, from, gain) = &link
+                        && edge.key.is_some()
+                        && !node.auxiliary
+                    {
+                        // What it plays live. A bus has that in it already.
+                        let g = gain.at(n + 1, late[i]);
+                        let taps = feeds.iter().filter_map(|f| f.read(i, from + n, 1).first());
+                        for tap in taps {
+                            signal = [signal[0] + tap[0] * g, signal[1] + tap[1] * g];
+                        }
+                    }
+                    let mut signal = edge.pad.step(signal);
                     if let Some(key) = edge.key {
-                        keys[key][n] = signal;
+                        if let Link::Give(_, from, _, played) = &link {
+                            let x = played.and_then(|p| p.read(i, from + n, 1).first());
+                            // It goes on moving while nothing plays.
+                            let x = edge.played.step(x.copied().unwrap_or_default());
+                            let both = [signal[0] + x[0], signal[1] + x[1]];
+                            // What a bus lets one listen to of a played key is in
+                            // what the player notes for that bus.
+                            heard[key][n] = if edge.bus { signal } else { both };
+                            signal = both;
+                        }
+                        detectors[key][n] = signal;
                         continue;
                     }
                     let to = &mut buffers[edge.target][n];
-                    to[0] += signal[0] * edge.gain;
-                    to[1] += signal[1] * edge.gain;
+                    let sent = signal.map(|x| x * edge.gain);
+                    to[0] += sent[0];
+                    to[1] += sent[1];
+                    if let Link::Give(feed, from, ..) = &mut link
+                        && !node.auxiliary
+                        && let Some([to]) = feed.part(edge.target, *from + n, 1)
+                    {
+                        to[0] += sent[0];
+                        to[1] += sent[1];
+                    }
                 }
             }
             if *metered {

@@ -5,12 +5,17 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
-pub(super) fn transfer(path: &Path, mut to: impl Write) -> Result<String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+pub(super) fn transfer(path: &Path, to: impl Write) -> Result<String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    drain(&file, path, to)
+}
+/// All of an open file from its beginning. The path is only told.
+pub(super) fn drain(mut file: &File, path: &Path, mut to: impl Write) -> Result<String> {
+    file.seek(io::SeekFrom::Start(0))?;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(format!("expected regular media: {}", path.display()).into());
@@ -31,12 +36,106 @@ pub(super) fn transfer(path: &Path, mut to: impl Write) -> Result<String> {
     if total != before.len() || total != after.len() || before.modified()? != after.modified()? {
         return Err(format!("changed during read: {}", path.display()).into());
     }
-    let mut hex = String::with_capacity(64);
-    for byte in hash.finalize() {
-        use std::fmt::Write as _;
-        write!(hex, "{byte:02x}")?;
+    Ok(hex(&hash.finalize()))
+}
+/// How much of a file is verified at once.
+const BLOCK: usize = 1 << 20;
+/// Hashes every block of what is written to it.
+#[derive(Default)]
+struct Blocks {
+    done: Vec<[u8; 32]>,
+    hash: Sha256,
+    filled: usize,
+    len: u64,
+}
+impl Write for Blocks {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(BLOCK - self.filled);
+        self.hash.update(&bytes[..n]);
+        self.filled += n;
+        self.len += n as u64;
+        if self.filled == BLOCK {
+            self.flush()?;
+        }
+        Ok(n)
     }
-    Ok(hex)
+    /// Ends the block, which only the last one needs from outside.
+    fn flush(&mut self) -> io::Result<()> {
+        if self.filled > 0 {
+            self.done.push(self.hash.finalize_reset().into());
+            self.filled = 0;
+        }
+        Ok(())
+    }
+}
+/// A file too large to hold. Every block read is the one that was hashed.
+pub(super) struct Verified {
+    file: File,
+    len: u64,
+    blocks: Vec<[u8; 32]>,
+    held: Vec<u8>,
+    block: Option<usize>,
+    at: u64,
+}
+impl Verified {
+    /// The identity of the file, and its contents.
+    pub fn new(file: File, path: &Path) -> Result<(String, Self)> {
+        let mut blocks = Blocks::default();
+        let hash = drain(&file, path, &mut blocks)?;
+        blocks.flush()?;
+        let verified = Self {
+            // As many bytes as were hashed, whatever the file grew to since.
+            len: blocks.len,
+            file,
+            blocks: blocks.done,
+            held: Vec::new(),
+            block: None,
+            at: 0,
+        };
+        Ok((hash, verified))
+    }
+}
+impl Read for Verified {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let block = (self.at / BLOCK as u64) as usize;
+        let Some(expected) = self.blocks.get(block) else {
+            return Ok(0);
+        };
+        if self.block != Some(block) {
+            self.block = None;
+            self.held.clear();
+            let start = (block * BLOCK) as u64;
+            self.file.seek(io::SeekFrom::Start(start))?;
+            let mut rest = (&mut self.file).take(BLOCK as u64);
+            rest.read_to_end(&mut self.held)?;
+            if Sha256::digest(&self.held)[..] != expected[..] {
+                return Err(io::Error::other("recording changed during read"));
+            }
+            self.block = Some(block);
+        }
+        let from = (self.at % BLOCK as u64) as usize;
+        let n = (&self.held[from.min(self.held.len())..]).read(out)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+impl Seek for Verified {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            io::SeekFrom::Start(n) => Some(n),
+            io::SeekFrom::End(n) => self.len.checked_add_signed(n),
+            io::SeekFrom::Current(n) => self.at.checked_add_signed(n),
+        };
+        self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+/// The identity a file with these contents has.
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 /// Whole-file identity used to associate a saved project with its transfer snapshot.
@@ -68,7 +167,7 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
 /// Every media reference of a session with its identity.
 pub(super) fn sources(doc: &Session) -> impl Iterator<Item = (&Path, Option<&str>)> {
     doc.tracks.iter().flat_map(|t| {
-        let clips = t.clips.iter().flat_map(|c| c.files());
+        let clips = t.recordings().flat_map(|c| c.files());
         let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
         clips.chain(sounds.map(|i| (i.media.as_path(), i.sha256.as_deref())))
     })
@@ -78,10 +177,44 @@ pub(super) fn references(
     doc: &mut Session,
 ) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
     doc.tracks.iter_mut().flat_map(|t| {
-        let clips = t.clips.iter_mut().flat_map(|c| c.files_mut());
+        let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
+        let clips = t.clips.iter_mut().chain(frozen);
+        let clips = clips.flat_map(|c| c.files_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
     })
+}
+impl super::plugins::Impulse {
+    /// Refer to a sound file from this project, and to what it holds now.
+    pub fn new(project: &Path, file: &Path) -> Result<Self> {
+        let full = file.canonicalize()?;
+        let root = parent(project).canonicalize()?;
+        Ok(Self {
+            media: super::portable_path(&full, &root),
+            sha256: Some(file_sha256(&full)?),
+        })
+    }
+    /// Why the file cannot be used at this rate, as its header tells.
+    pub fn check(&self, project: &Path, rate: u32) -> Result<()> {
+        let file = parent(project).join(&self.media);
+        if !file.try_exists()? {
+            return Err("this file is missing".into());
+        }
+        let form = super::wav::open(&file)
+            .map_err(|e| format!("this file cannot be read ({e})"))?
+            .spec();
+        if form.sample_rate != rate {
+            return Err(format!(
+                "this file has {} Hz and the session {rate} Hz",
+                form.sample_rate
+            )
+            .into());
+        }
+        if form.channels > 2 {
+            return Err("this file has more than two channels".into());
+        }
+        Ok(())
+    }
 }
 #[derive(Serialize)]
 struct Mapping {
@@ -98,9 +231,10 @@ fn index_folder(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
         let item = item?;
         let path = item.path();
         if item.file_type()?.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("bwf"))
+            && path.extension().is_some_and(|e| {
+                let audio = ["wav", "bwf", "aif", "aiff", "aifc"];
+                audio.iter().any(|a| e.eq_ignore_ascii_case(a))
+            })
         {
             let digest = transfer(&path, io::sink())?;
             index.entry(digest).or_insert(path);
@@ -148,13 +282,34 @@ impl Session {
         search: Option<&Path>,
         pool: Option<&super::MediaPool>,
     ) -> Result<PathBuf> {
+        self.collect_as(project, destination, "Session.brotools", search, pool)
+    }
+
+    /// The same with another name for the session file. Nothing appears at the
+    /// destination before every file has its final name.
+    pub fn collect_as(
+        &self,
+        project: &Path,
+        destination: &Path,
+        name: &str,
+        search: Option<&Path>,
+        pool: Option<&super::MediaPool>,
+    ) -> Result<PathBuf> {
+        if Path::new(name).file_name() != Some(name.as_ref())
+            || ["Audio", "Media.json"]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Err("this name cannot be used for the session file".into());
+        }
         if destination.try_exists()? {
             return Err("choose a new project folder".into());
         }
         let mut candidates = None;
         let stage = tempfile::tempdir_in(parent(destination))?;
-        let root = stage.path();
-        fs::create_dir(root.join("Audio"))?;
+        // A folder inside, as the outer one is closed to other users.
+        let root = &stage.path().join("Project");
+        fs::create_dir_all(root.join("Audio"))?;
         let mut records = Vec::new();
         let mut paths = BTreeMap::new();
         let mut unique = BTreeMap::<String, PathBuf>::new();
@@ -193,14 +348,16 @@ impl Session {
             let target = if let Some(existing) = unique.get(&hash) {
                 existing.clone()
             } else {
-                let target = PathBuf::from(format!("Audio/{:06}.wav", unique.len() + 1));
-                let mut out = File::create_new(root.join(&target))?;
+                let copy = PathBuf::from(format!("Audio/{:06}.copy", unique.len() + 1));
+                let mut out = File::create_new(root.join(&copy))?;
                 if transfer(&file, &mut out)? != hash {
                     return Err(
                         format!("source changed during collection: {}", file.display()).into(),
                     );
                 }
                 out.sync_all()?;
+                drop(out);
+                let target = super::aiff::name_copy(root, &copy)?;
                 unique.insert(hash.clone(), target.clone());
                 target
             };
@@ -227,8 +384,11 @@ impl Session {
                 return Err("auxiliary contains clips".into());
             }
             track.clips.clear();
+            if let Some(frozen) = &mut track.frozen {
+                frozen.clips.clear();
+            }
         }
-        let native = root.join("Session.brotools");
+        let native = root.join(name);
         control.prepare(&native)?;
         let mut sizes = BTreeMap::new();
         for (hash, target) in unique {
@@ -248,23 +408,69 @@ impl Session {
             sizes.insert(target, audio.len() as u64);
         }
         for track in &next.tracks {
-            for clip in &track.clips {
+            for clip in track.recordings() {
                 for (media, _) in clip.files() {
                     super::validate_region(track, clip, sizes[media])?;
                 }
             }
         }
         super::publish(&native, |f| {
-            serde_json::to_writer_pretty(f, &next)?;
-            Ok(())
+            let mut out = std::io::BufWriter::new(f);
+            serde_json::to_writer_pretty(&mut out, &next)?;
+            Ok(out.flush()?)
         })?;
         let mut report = File::create_new(root.join("Media.json"))?;
         serde_json::to_writer_pretty(&mut report, &records)?;
         report.sync_all()?;
-        fs::create_dir(destination)?;
-        for name in ["Audio", "Media.json", "Session.brotools"] {
-            fs::rename(root.join(name), destination.join(name))?;
+        // Windows moves no folder with an open file in it.
+        drop(report);
+        appear(root, destination)?;
+        Ok(destination.join(name))
+    }
+}
+/// Gives a complete folder its place in one step. What is there stays.
+fn appear(from: &Path, to: &Path) -> Result<()> {
+    let taken = || Err("choose a new project folder".into());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => return taken(),
+            // Not every disk can do that.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+            Err(e) => return Err(io::Error::from(e).into()),
         }
-        Ok(destination.join("Session.brotools"))
+    }
+    // A folder never replaces a file or a folder with something in it.
+    if to.symlink_metadata().is_ok() {
+        return taken();
+    }
+    Ok(fs::rename(from, to)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_appears_whole_and_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let [from, to] = ["from", "to"].map(|n| dir.path().join(n));
+        fs::create_dir_all(from.join("Audio")).unwrap();
+        fs::write(&to, "theirs").unwrap();
+        assert!(appear(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"theirs");
+        fs::remove_file(&to).unwrap();
+        // Not even an empty folder.
+        fs::create_dir(&to).unwrap();
+        assert!(appear(&from, &to).is_err());
+        assert!(from.join("Audio").is_dir());
+        fs::remove_dir(&to).unwrap();
+        appear(&from, &to).unwrap();
+        assert!(to.join("Audio").is_dir() && !from.exists());
     }
 }

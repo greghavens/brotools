@@ -66,12 +66,25 @@
 <h2 id="edit-grid-and-clipboard">Edit modes</h2>
 <p>Four buttons above the tracks set how clips move.</p>
 <ul>
-  <li><p><strong>Shuffle</strong> (<kbd>F1</kbd>) closes the gap after Cut or Delete. Overlapping clips block this.</p></li>
+  <li><p><strong>Shuffle</strong> (<kbd>F1</kbd>) closes the gap after Cut or Delete, and moves what follows later when you paste, duplicate or repeat. Pasting into a selection replaces it, and what follows slides to fit. A clip that overlaps another cannot be deleted in this mode.</p></li>
   <li><p><strong>Slip</strong> (<kbd>F2</kbd>) moves clips freely.</p></li>
   <li><p><strong>Spot</strong> (<kbd>F3</kbd>) asks for the exact position of a clip you click.</p></li>
   <li><p><strong>Grid</strong> (<kbd>F4</kbd>) snaps to the value in the menu beside it, from quarters to thirty-seconds, eighth-note triplets or a number of samples. Hold <kbd>Shift</kbd> to move freely.</p></li>
 </ul>
-<p>Musical positions follow the tempo map. Sessions without one use 120 BPM. Automation points and markers stay where they are.</p>
+<p>Musical positions follow the tempo map. Sessions without one use 120 BPM. Markers stay where they are.</p>
+<p>With <strong>Options &rsaquo; Automation Follows Edit</strong> on, volume, pan and send automation goes along when you cut, copy, paste, move, repeat or delete clips and notes. Turn it off to leave automation in place. The button below the tools is blue when it is on and orange when it is off. Trimming and separating never move automation. Automation of a send stays out of a paste when the other track does not have that send, and the status line says so.</p>
+<h2 id="nudge">Nudge</h2>
+<p>Nudging moves clips by an exact amount, also while the session plays. Choose the amount from the <strong>Nudge</strong> menu below the grid: bars and notes, milliseconds, frames of timecode or samples. It uses the main time scale, or one of its own when <strong>Follow Main Time Scale</strong> is off.</p>
+<p>Select clips and press <kbd>+</kbd> or <kbd>-</kbd> on the number pad to move them later or earlier. With a range selected, the range moves along with the clips that lie wholly inside it. Hold a key to nudge something else:</p>
+<ul>
+<li><kbd>Shift</kbd>: only the selection</li>
+<li><kbd>Alt</kbd>: trim the start of the clips</li>
+<li><kbd>Ctrl</kbd>: trim the end of the clips</li>
+<li><kbd>Alt</kbd>+<kbd>Shift</kbd>: the start of the selection</li>
+<li><kbd>Ctrl</kbd>+<kbd>Shift</kbd>: the end of the selection</li>
+<li><kbd>Ctrl</kbd>+<kbd>Alt</kbd>: change the nudge value. <kbd>+</kbd> picks the one above it in the menu, <kbd>-</kbd> the one below.</li>
+</ul>
+<p>On a Mac use <kbd>Option</kbd> for Alt and <kbd>Command</kbd> for Ctrl.</p>
 <h2 id="smart-tool">Smart Tool</h2>
 <p>The Smart Tool picks the right tool from where you point at a clip.</p>
 <ul>
@@ -82,16 +95,61 @@
 </ul>
 <p><strong>Zoom</strong>, <strong>Trim</strong>, <strong>Select</strong> and <strong>Grab</strong> (<kbd>F5</kbd> to <kbd>F8</kbd>) do one thing everywhere.</p>
 <p>Start, End and Length show the selected range. <kbd>Delete</kbd> clears it, <kbd>B</kbd> separates the clips at both ends, and Cut, Copy, Paste and Duplicate work on all its tracks. A pasted range replaces what it lands on. <strong>Loop selection</strong> plays it round and round.</p>
+<h2 id="keyboard-focus">Keyboard Focus</h2>
+<p>The <strong>a–z</strong> buttons decide what the letters on your keyboard do. One of the three can be on at a time. Click its button, or press Ctrl+Alt+1 for the commands of the Edit window, Ctrl+Alt+2 for the Clip List or Ctrl+Alt+3 for the Groups List (Command+Option on a Mac).</p>
+<p>With the commands on, single keys edit:</p>
+<ul>
+<li><kbd>A</kbd>, <kbd>S</kbd>: trim the start or the end of the clip to the cursor</li>
+<li><kbd>D</kbd>, <kbd>G</kbd>: fade from the start to the cursor, or from the cursor to the end</li>
+<li><kbd>F</kbd>: crossfade the clips that overlap at the cursor</li>
+<li><kbd>H</kbd>, <kbd>J</kbd>, <kbd>K</kbd>: snap the start, sync point or end of the selected clips to the cursor</li>
+<li><kbd>B</kbd>: separate</li>
+<li><kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd>: cut, copy and paste</li>
+<li><kbd>Z</kbd>, <kbd>Shift</kbd>+<kbd>Z</kbd>: undo and redo</li>
+<li><kbd>R</kbd>, <kbd>T</kbd>: zoom out and in</li>
+<li><kbd>1</kbd> to <kbd>5</kbd>: recall a <a href="#zoom">zoom preset</a></li>
+<li><kbd>E</kbd>: <a href="#zoom-toggle">Zoom Toggle</a></li>
+<li><kbd>Q</kbd>, <kbd>W</kbd>: show the start or the end of the selection</li>
+<li><kbd>L</kbd>, <kbd>’</kbd>: go to the previous or the next edit</li>
+<li><kbd>,</kbd>, <kbd>.</kbd>: <a href="#nudge">nudge</a> earlier or later</li>
+<li><kbd>M</kbd>, <kbd>/</kbd>: nudge earlier or later by the value above it in the menu</li>
+<li><kbd>P</kbd>, <kbd>;</kbd>: go to the track above or below. Hold Shift to extend the selection.</li>
+</ul>
+<p>On a Mac, Control with one of these keys does the same while the button is off.</p>
+<p>With the Clip List on, type the start of a clip’s name to select it. With the Groups List on, type a group’s letter as the list shows it, such as <kbd>b</kbd> or <kbd>2</kbd> <kbd>a</kbd>, to switch it on or off.</p>
+<h2 id="zoom">Zoom</h2>
+<p>The zoom buttons sit beside the edit modes. The outer two zoom out and in along the timeline. The one with the waveform makes every waveform higher or lower. Click for one step, or drag to zoom smoothly.</p>
+<ul>
+<li><kbd>Ctrl [</kbd>, <kbd>Ctrl ]</kbd>: zoom out and in</li>
+<li><kbd>Ctrl Alt [</kbd>, <kbd>Ctrl Alt ]</kbd>: lower and higher waveforms</li>
+<li><kbd>Alt F</kbd>: fill the window with the selection</li>
+<li><kbd>Alt A</kbd>: show the whole session, with waveforms at their usual height</li>
+<li><kbd>Ctrl Alt E</kbd>, or Alt-click a zoom button: go back to the view before</li>
+</ul>
+<p>On a Mac, use Command for Ctrl and Option for Alt.</p>
+<p>Buttons <strong>1</strong> to <strong>5</strong> hold zoom presets. Click one to recall it. Ctrl-click it to save the current zoom there, or hold the button for its menu.</p>
+<p>Double-click the Zoom tool’s button to show the whole session, or Alt-click it to fill the window with the selection.</p>
+<h2 id="zoom-toggle">Zoom Toggle</h2>
+<p>Select a range or a clip and click the Zoom Toggle button below the Zoom tool. With the commands of <a href="#keyboard-focus">Keyboard Focus</a> on, press <kbd>E</kbd>. The selection fills the window from side to side and its track from top to bottom. Click or press again to go back.</p>
+<p>What you change while the button is lit is kept for the next time. Alt-click the button to go back and clear it, or press <kbd>Alt Shift E</kbd> to stay in the new view.</p>
+<p>Choose <strong>Setup &gt; Preferences</strong> to set how it zooms:</p>
+<ul>
+<li><strong>Horizontal Zoom</strong>: fit the selection, or use the zoom from last time</li>
+<li><strong>Track Height</strong>: the height from last time, a fixed height, or the whole window</li>
+<li><strong>Remove Range Selection After Zooming In</strong>: leave only the cursor at its start. The selection returns when you zoom out, unless you have made another one.</li>
+<li><strong>Separate Grid Settings When Zoomed In</strong>: keep a Grid value for the closer view</li>
+<li><strong>Zoom Toggle Follows Edit Selection</strong>: when you select on another track, that track becomes the high one. Several tracks that share the window stay as they are.</li>
+</ul>
 <h2 id="clipboard">Clipboard</h2>
 <p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste.</p>
 <p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
 <p>Opening another session or saving to a new location clears the clipboard.</p>
 <h2 id="clip-mute-and-stereo-edits">Clip mute and stereo edits</h2>
-<p>Select an audio clip and press <kbd>U</kbd> to toggle mute. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
+<p>Select an audio clip and press <kbd>Ctrl M</kbd> to toggle mute. <kbd>U</kbd> does the same while all three <a href="#keyboard-focus">Keyboard Focus</a> buttons are off. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
 <p>On linked split pairs, mute, drag, trim, split, deletion and crossfade actions apply to both members in one history entry. A source trim preserves the offset difference between the left and right recordings.</p>
 <p>Mismatched clip placement blocks linked edits until the session has matching channel rows.</p>
 <h2 id="crossfades">Crossfades</h2>
-<p>Overlap two clips on a track, select one and put the cursor in the overlap. Use <strong>Fades</strong> or <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
+<p>Overlap two clips on a track, select one and put the cursor in the overlap. Use <strong>Fades</strong>, or <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear while all three <a href="#keyboard-focus">Keyboard Focus</a> buttons are off. With the commands on, <kbd>F</kbd> is equal power and <kbd>X</kbd> cuts. With a list on, the letters search or switch groups. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
 <p>Crossfades replace the two inner ramps and keep the outer fades and source positions.</p>
 <p>One-frame, nested and three-way overlaps are rejected. Reduce an overlapping outer ramp before retrying.</p>
 <h2 id="markers-and-memory-locations">Markers and memory locations</h2>
@@ -104,7 +162,9 @@
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#edit-grid-and-clipboard">Edit modes</a>
+      <a href="#nudge">Nudge</a>
       <a href="#smart-tool">Smart Tool</a>
+      <a href="#keyboard-focus">Keyboard Focus</a>
       <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>
       <a href="#crossfades">Crossfades</a>

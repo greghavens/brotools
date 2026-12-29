@@ -15,6 +15,14 @@ pub enum Trim {
     To(Range<u64>),
 }
 
+/// Which ends of a clip grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Start,
+    End,
+    Both,
+}
+
 /// The part of a clip in this window. Fades at an edge follow it.
 fn trimmed(clip: &Clip, window: &Range<u64>) -> Result<Option<Clip>> {
     let Some(mut out) = takes::portion(clip, window.clone())? else {
@@ -97,6 +105,119 @@ impl Session {
         })
     }
 
+    /// Grow the clips of a selection into its gaps, as far as their recordings
+    /// reach. Returns whether anything grew.
+    pub fn fill_selection(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        tracks: &BTreeSet<usize>,
+        range: Range<u64>,
+        edge: Edge,
+    ) -> Result<bool> {
+        let mut clips = Clips::new();
+        for lane in self.lanes(tracks)? {
+            let row = self.tracks[lane[0]].clips.iter().enumerate();
+            let inside = row.filter(|(_, c)| c.overlaps(&range));
+            clips.extend(inside.map(|(c, _)| (lane[0], c)));
+        }
+        self.grow(project, pool, &clips, &range, edge)
+    }
+    /// Grow clips to the ends of their recordings, or to the clips next to
+    /// them. Returns whether anything grew.
+    pub fn fill_file(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        clips: &Clips,
+        edge: Edge,
+    ) -> Result<bool> {
+        for &at in clips {
+            self.clip(at)?;
+        }
+        self.grow(project, pool, clips, &(0..u64::MAX), edge)
+    }
+    fn grow(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        clips: &Clips,
+        window: &Range<u64>,
+        edge: Edge,
+    ) -> Result<bool> {
+        if clips.is_empty() {
+            return Err("select a clip first".into());
+        }
+        self.staged(|doc| {
+            let mut grew = false;
+            for starts in [true, false] {
+                let idle = if starts { Edge::End } else { Edge::Start };
+                if edge == idle {
+                    continue;
+                }
+                for lane in doc.lanes(&clips.iter().map(|c| c.0).collect())? {
+                    let own = clips.iter().filter(|c| lane.contains(&c.0));
+                    let own = own.map(|c| c.1).collect::<BTreeSet<_>>();
+                    for c in own {
+                        // Both sides grow by what the shorter recording allows.
+                        let mut room = u64::MAX;
+                        for &t in &lane {
+                            let clip = &doc.tracks[t].clips[c];
+                            let space = doc.space(t, c, starts, window);
+                            let rest = if starts {
+                                clip.offset
+                            } else if space > 0 {
+                                doc.after(project, pool, clip)?
+                            } else {
+                                0
+                            };
+                            room = room.min(space).min(rest);
+                        }
+                        if room == 0 {
+                            continue;
+                        }
+                        grew = true;
+                        for &t in &lane {
+                            let clip = &mut doc.tracks[t].clips[c];
+                            clip.editable()?;
+                            if !clip.props.groups.is_empty() {
+                                let name = clip.title();
+                                return Err(format!("ungroup or unloop {name} first").into());
+                            }
+                            clip.widen(starts, room);
+                        }
+                    }
+                }
+            }
+            Ok(grew)
+        })
+    }
+    /// Free time next to a clip, inside the window.
+    fn space(&self, track: usize, clip: usize, starts: bool, window: &Range<u64>) -> u64 {
+        let row = &self.tracks[track].clips;
+        let (start, end) = (row[clip].start, row[clip].end());
+        let others = row.iter().enumerate();
+        let others = others.filter(|(i, _)| *i != clip).map(|(_, o)| o);
+        if starts {
+            let near = others.filter(|o| o.start <= start);
+            let near = near.map(|o| o.end()).max().unwrap_or(0);
+            start.saturating_sub(near.max(window.start))
+        } else {
+            let near = others.filter(|o| o.end() >= end);
+            let near = near.map(|o| o.start).min().unwrap_or(u64::MAX);
+            near.min(window.end).saturating_sub(end)
+        }
+    }
+    /// Frames of the recording behind the end of a clip.
+    fn after(&self, project: &Path, pool: &mut MediaPool, clip: &Clip) -> Result<u64> {
+        let mut length = u64::MAX;
+        for (media, sha256) in clip.files() {
+            let audio = self.recording(project, pool, media, sha256)?;
+            length = length.min(audio.len() as u64);
+        }
+        Ok(length.saturating_sub(clip.offset.saturating_add(clip.frames)))
+    }
+
     /// Join neighbours in a selection that were one clip. A gap between them
     /// fills up again, as after Strip Silence. Returns how many cuts closed.
     pub fn heal_separation(
@@ -173,10 +294,30 @@ impl Session {
     }
 }
 
+impl Clip {
+    /// Fades at the edge that moves go with it.
+    fn widen(&mut self, starts: bool, by: u64) {
+        let (first, end) = (self.offset, self.offset + self.frames);
+        self.frames += by;
+        if starts {
+            self.start -= by;
+            self.offset -= by;
+        }
+        if let Some(fades) = &mut self.fades {
+            if starts && fades.first == first {
+                fades.first -= by;
+            }
+            if !starts && fades.end == end {
+                fades.end += by;
+            }
+        }
+    }
+}
+
 /// Whether these play one stretch of one recording in the same way.
 fn mends(a: &Clip, b: &Clip) -> bool {
     let place = |c: &Clip| i128::from(c.start) - i128::from(c.offset);
-    let kept = |c: &Clip| (c.props.sync, c.props.layer, c.props.lock);
+    let kept = |c: &Clip| (c.props.sync, c.props.layer, c.props.lock, c.props.channel);
     a.end() <= b.start
         && place(a) == place(b)
         && a.files().eq(b.files())

@@ -1,0 +1,381 @@
+//! What the Edit and Clip menus hold, and the shortcuts of their commands.
+use super::*;
+use brotools_engine::{Moves, Snap};
+use edits::{Command, Cut, Select};
+use egui::{Key, Modifiers};
+use special::Special;
+
+/// A command that is listed in its place and not built yet.
+fn later(ui: &mut egui::Ui, names: &[&str]) {
+    for name in names {
+        ui.add_enabled(false, egui::Button::new(*name));
+    }
+}
+#[derive(Clone)]
+enum Do {
+    Act(Action),
+    Ask(fn(&mut Studio)),
+    /// Copy automation alone, or cut it.
+    Special(Moves, bool),
+}
+impl From<Command> for Do {
+    fn from(command: Command) -> Self {
+        Self::Act(Action::Command(command))
+    }
+}
+impl From<Select> for Do {
+    fn from(how: Select) -> Self {
+        Self::Act(Action::Select(how))
+    }
+}
+/// Collects the item that was clicked.
+struct Picked(Option<Do>);
+impl Picked {
+    fn item(&mut self, ui: &mut egui::Ui, on: bool, name: &str, keys: &str, what: impl Into<Do>) {
+        let button = egui::Button::new(name).shortcut_text(keys);
+        if ui.add_enabled(on, button).clicked() {
+            self.0 = Some(what.into());
+            ui.close();
+        }
+    }
+}
+impl From<Action> for Do {
+    fn from(action: Action) -> Self {
+        Self::Act(action)
+    }
+}
+impl From<fn(&mut Studio)> for Do {
+    fn from(ask: fn(&mut Studio)) -> Self {
+        Self::Ask(ask)
+    }
+}
+
+/// The guide's Start key. Only a Mac reports it, as Control.
+pub(super) const START: Option<Modifiers> = match cfg!(target_os = "macos") {
+    true => Some(Modifiers::CTRL),
+    false => None,
+};
+
+impl Studio {
+    fn perform(&mut self, what: Do) {
+        match what {
+            Do::Act(action) => self.action(action),
+            Do::Ask(ask) => ask(self),
+            Do::Special(what, cut) => {
+                if let Err(e) = self.copy_special(what, cut) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+        }
+    }
+    pub(super) fn edit_menu(&mut self, ui: &mut egui::Ui) {
+        let open = self.doc.is_some();
+        let ranged = self.ranged();
+        let any = self.selection.is_some() || ranged;
+        let mut p = Picked(None);
+        p.item(ui, open, "Undo", "Ctrl+Z", Action::Undo(false));
+        p.item(ui, open, "Redo", "Ctrl+Shift+Z", Action::Undo(true));
+        let last = Select::Restore;
+        p.item(ui, open, "Restore Last Selection", "Ctrl+Alt+Z", last);
+        ui.separator();
+        p.item(ui, any, "Cut", "Ctrl+X", Action::Copy(true));
+        p.item(ui, any, "Copy", "Ctrl+C", Action::Copy(false));
+        p.item(ui, open, "Paste", "Ctrl+V", Action::Paste);
+        p.item(ui, any, "Clear", "Ctrl+B", self.deletion());
+        let kinds = [
+            ("All Automation", Moves::All),
+            ("Pan Automation", Moves::Pan),
+        ];
+        ui.menu_button("Cut Special", |ui| {
+            for (name, what) in kinds {
+                let keys = if what == Moves::All {
+                    "Alt+Shift+X"
+                } else {
+                    ""
+                };
+                p.item(ui, any, name, keys, Do::Special(what, true));
+            }
+            later(ui, &["Plugin Automation"]);
+            later(ui, &["Cut Clip Gain", "Cut Clip Effects"]);
+        });
+        ui.menu_button("Copy Special", |ui| {
+            for (name, what) in kinds {
+                p.item(ui, any, name, "", Do::Special(what, false));
+            }
+            later(ui, &["Plugin Automation"]);
+            later(ui, &["Copy Clip Gain", "Copy Clip Effects"]);
+        });
+        ui.menu_button("Paste Special", |ui| {
+            let notes = self.clipboard.as_ref().is_some_and(|c| c.has_notes());
+            let merge = Command::Special(Special::Merge);
+            p.item(ui, open && notes, "Merge MIDI", "", merge);
+            later(ui, &["Merge Markers"]);
+            let on = any && self.holds_curves() || ranged && self.holds_tune();
+            let fill = Command::Special(Special::Paste { fill: true });
+            p.item(ui, on, "Repeat to Fill Selection", "", fill);
+            later(ui, &["To Current Automation Type"]);
+        });
+        ui.menu_button("Clear Special", |ui| {
+            for (name, what) in kinds {
+                p.item(ui, any, name, "", Command::Special(Special::Clear(what)));
+            }
+            later(ui, &["Plugin Automation"]);
+            p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
+            later(ui, &["Clear Clip Effects"]);
+        });
+        ui.separator();
+        p.item(ui, open, "Select All", "Ctrl+A", Do::Ask(Self::select_all));
+        ui.menu_button("Selection", |ui| {
+            later(ui, &["Play Edit", "Play Timeline"]);
+            later(ui, &["Change Timeline to Match Edit"]);
+            later(ui, &["Change Edit to Match Timeline"]);
+            ui.separator();
+            p.item(ui, any, "Double Selection", "", Select::Double);
+            p.item(ui, any, "Halve Selection", "", Select::Halve);
+            let extend = Action::Extend;
+            p.item(ui, any, "Duplicate and Extend Selection", "", extend);
+            p.item(ui, any, "Move Edit Left", "", Select::Left);
+            p.item(ui, any, "Move Edit Right", "", Select::Right);
+            ui.separator();
+            for (name, how) in [
+                ("Move Edit Up", Select::Up),
+                ("Move Edit Down", Select::Down),
+                ("Extend Edit Up", Select::ExtendUp),
+                ("Extend Edit Down", Select::ExtendDown),
+                ("Remove Edit From Top", Select::RemoveTop),
+                ("Remove Edit From Bottom", Select::RemoveBottom),
+            ] {
+                p.item(ui, open, name, "", how);
+            }
+        });
+        ui.separator();
+        p.item(ui, any, "Duplicate", "Ctrl+D", Action::Duplicate);
+        p.item(ui, any, "Repeat…", "Alt+R", Do::Ask(Self::ask_repeat));
+        p.item(ui, any, "Shift…", "", Do::Ask(Self::ask_shift));
+        later(ui, &["Space Clips…"]);
+        p.item(ui, ranged, "Insert Silence", "", Command::Silence);
+        ui.menu_button("Snap To", |ui| {
+            p.item(ui, any, "Next", "", Command::Snap(Snap::Next));
+            p.item(ui, any, "Previous", "", Command::Snap(Snap::Previous));
+        });
+        ui.separator();
+        ui.menu_button("Trim Clip", |ui| {
+            for (on, name, keys, cut) in [
+                (ranged, "To Selection", "", Cut::ToSelection),
+                (
+                    open,
+                    "Start To Insertion",
+                    "Alt+Shift+7",
+                    Cut::StartToInsertion,
+                ),
+                (open, "End To Insertion", "Alt+Shift+8", Cut::EndToInsertion),
+                (
+                    ranged,
+                    "Start To Fill Selection",
+                    "",
+                    Cut::Fill(true, false),
+                ),
+                (ranged, "End To Fill Selection", "", Cut::Fill(false, true)),
+                (ranged, "To Fill Selection", "", Cut::Fill(true, true)),
+                (any, "To File Start", "", Cut::File(true, false)),
+                (any, "To File End", "", Cut::File(false, true)),
+                (any, "To File Boundaries", "", Cut::File(true, true)),
+            ] {
+                p.item(ui, on, name, keys, Command::Trim(cut));
+            }
+        });
+        ui.menu_button("Separate Clip", |ui| {
+            p.item(ui, open, "At Selection", "Ctrl+E", self.separation());
+            p.item(ui, ranged, "On Grid…", "", Do::Ask(Self::ask_grid));
+            later(ui, &["At Transients…"]);
+        });
+        p.item(ui, ranged, "Heal Separation", "Ctrl+H", Command::Heal);
+        let whole = Command::Consolidate;
+        p.item(ui, any, "Consolidate Clip", "Alt+Shift+3", whole);
+        p.item(ui, any, "Mute Clips", "Ctrl+M", Action::ToggleClipMute);
+        ui.menu_button("Copy Selection To", |ui| {
+            p.item(ui, any, "Main Playlist", "", Command::ToMain);
+            later(ui, &["New Playlist", "Duplicate Playlist"]);
+        });
+        ui.separator();
+        p.item(
+            ui,
+            any,
+            "Strip Silence",
+            "Ctrl+U",
+            Do::Ask(Self::open_strip),
+        );
+        ui.menu_button("TCE Edit to", |ui| later(ui, &["Timeline Selection"]));
+        ui.menu_button("Automation", |ui| {
+            later(ui, &["Copy to Send…", "Thin"]);
+            p.item(ui, any, "Thin All", "", Command::Special(Special::Thin));
+            ui.separator();
+            later(ui, &["Write to Current", "Write to All Enabled"]);
+            later(ui, &["Trim to Current", "Trim to All Enabled"]);
+            later(ui, &["Glide to Current", "Glide to All Enabled"]);
+            later(ui, &["Glide Pan Only"]);
+            ui.separator();
+            later(ui, &["Convert Clip Gain to Volume Automation"]);
+            later(ui, &["Convert Volume to Clip Gain"]);
+            later(ui, &["Coalesce Clip Gain to Volume Automation"]);
+            later(ui, &["Coalesce Volume to Clip Gain"]);
+        });
+        ui.menu_button("Fades", |ui| {
+            for (name, batch, linear) in [
+                ("Create, Equal Power", false, false),
+                ("Create, Linear", false, true),
+                ("Create on Track, Equal Power", true, false),
+                ("Create on Track, Linear", true, true),
+            ] {
+                let on = self.selection.is_some();
+                p.item(ui, on, name, "", Action::Crossfade { batch, linear });
+            }
+        });
+        if let Some(what) = p.0 {
+            self.perform(what);
+        }
+    }
+    pub(super) fn clip_menu(&mut self, ui: &mut egui::Ui) {
+        let open = self.doc.is_some();
+        let any = self.selection.is_some() || self.ranged();
+        let mut p = Picked(None);
+        p.item(ui, any, "Mute/Unmute", "Ctrl+M", Action::ToggleClipMute);
+        p.item(ui, any, "Edit Lock/Unlock", "Ctrl+L", Command::EditLock);
+        p.item(ui, any, "Time Lock/Unlock", "", Command::TimeLock);
+        p.item(ui, any, "Send to Back", "", Command::Front(false));
+        p.item(ui, any, "Bring to Front", "", Command::Front(true));
+        ui.separator();
+        p.item(ui, any, "Group", "Ctrl+Alt+G", Command::Group);
+        let one = Command::Ungroup { all: false };
+        p.item(ui, any, "Ungroup", "Ctrl+Alt+U", one);
+        p.item(ui, any, "Ungroup All", "", Command::Ungroup { all: true });
+        p.item(ui, any, "Regroup", "Ctrl+Alt+R", Command::Regroup);
+        ui.separator();
+        p.item(ui, any, "Loop…", "Ctrl+Alt+L", Do::Ask(Self::ask_loop));
+        p.item(ui, any, "Unloop…", "", Do::Ask(Self::ask_unloop));
+        ui.separator();
+        p.item(ui, any, "Rename…", "Ctrl+Shift+R", Do::Ask(Self::ask_names));
+        p.item(ui, open, "Identify Sync Point", "", Command::Sync);
+        p.item(ui, any, "Remove Sync Point", "", Command::Unsync);
+        p.item(ui, any, "Quantize to Grid", "Ctrl+0", Command::Quantize);
+        ui.menu_button("Clip Gain", |ui| {
+            p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
+            later(ui, &["Bypass Clip Gain", "Render Clip Gain"]);
+            let line = match self.clip_show.gain_line {
+                true => "Hide Clip Gain Line",
+                false => "Show Clip Gain Line",
+            };
+            if ui.button(line).clicked() {
+                ui.close();
+                self.clip_show.gain_line ^= true;
+            }
+        });
+        if let Some(what) = p.0 {
+            self.perform(what);
+        }
+    }
+
+    /// Runs the command of a pressed shortcut. The longer combinations come
+    /// first, or the short ones take them.
+    pub(super) fn edit_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        let all = Modifiers::COMMAND;
+        let (alt, shift) = (Modifiers::ALT, Modifiers::SHIFT);
+        let ask = |f: fn(&mut Self)| Do::Ask(f);
+        let mut keys: Vec<(Modifiers, Key, Do)> = vec![
+            (all | alt, Key::Z, Select::Restore.into()),
+            (all | alt, Key::G, Command::Group.into()),
+            (all | alt, Key::U, Command::Ungroup { all: false }.into()),
+            (all | alt, Key::R, Command::Regroup.into()),
+            (all | alt, Key::L, ask(Self::ask_loop)),
+            (all | shift, Key::R, ask(Self::ask_names)),
+            (
+                alt | shift,
+                Key::Num7,
+                Command::Trim(Cut::StartToInsertion).into(),
+            ),
+            (
+                alt | shift,
+                Key::Num8,
+                Command::Trim(Cut::EndToInsertion).into(),
+            ),
+            (alt | shift, Key::X, Do::Special(Moves::All, true)),
+            (alt | shift, Key::Num3, Command::Consolidate.into()),
+            (all, Key::H, Command::Heal.into()),
+            (all, Key::L, Command::EditLock.into()),
+            (all, Key::U, ask(Self::open_strip)),
+            (all, Key::Num0, Command::Quantize.into()),
+            (alt, Key::R, ask(Self::ask_repeat)),
+        ];
+        if let Some(start) = START {
+            let far = all | alt | start;
+            let mut mac = vec![
+                (far | shift, Key::Quote, Select::Double.into()),
+                (far | shift, Key::L, Select::Halve.into()),
+                (far | shift, Key::D, Do::Act(Action::Extend)),
+                (far, Key::Quote, Select::Right.into()),
+                (far, Key::L, Select::Left.into()),
+                (alt | start, Key::P, Select::RemoveTop.into()),
+                (alt | start, Key::Semicolon, Select::RemoveBottom.into()),
+                (alt | start, Key::L, Command::TimeLock.into()),
+                (
+                    alt | start,
+                    Key::Comma,
+                    Command::Snap(Snap::Previous).into(),
+                ),
+                (alt | start, Key::Period, Command::Snap(Snap::Next).into()),
+                (
+                    all | start,
+                    Key::R,
+                    Command::Trim(Cut::File(true, false)).into(),
+                ),
+                (
+                    all | start,
+                    Key::Y,
+                    Command::Trim(Cut::File(false, true)).into(),
+                ),
+                (
+                    all | start,
+                    Key::T,
+                    Command::Trim(Cut::File(true, true)).into(),
+                ),
+                (start | shift, Key::P, Select::ExtendUp.into()),
+                (start | shift, Key::Semicolon, Select::ExtendDown.into()),
+                (start | shift, Key::B, Command::ClearGain.into()),
+                (start, Key::P, Select::Up.into()),
+                (start, Key::Semicolon, Select::Down.into()),
+            ];
+            mac.append(&mut keys);
+            keys = mac;
+        }
+        // A quick press can be over before the frame is, so what counts is what
+        // was held with the key. Exact, or a longer combination matches too.
+        let hit = ctx.input_mut(|i| {
+            let mut hit = None;
+            i.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let same = |k: &(Modifiers, Key, Do)| k.1 == *key && modifiers.matches_exact(k.0);
+                if hit.is_none() {
+                    hit = keys.iter().position(same);
+                    return hit.is_none();
+                }
+                true
+            });
+            hit.map(|n| keys.swap_remove(n))
+        });
+        let Some((_, _, what)) = hit else {
+            return false;
+        };
+        if self.doc.is_some() {
+            self.perform(what);
+        }
+        true
+    }
+}

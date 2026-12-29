@@ -1,0 +1,875 @@
+//! Offline rendering of single tracks into new files: the track with all that
+//! feeds it, cut into the pieces its clips ask for.
+use super::*;
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    time::SystemTime,
+};
+
+/// How far a render has come, and the way to stop it.
+#[derive(Default)]
+pub struct Watch {
+    stop: AtomicBool,
+    done: AtomicU32,
+}
+impl Watch {
+    pub fn cancel(&self) {
+        self.stop.store(true, Relaxed);
+    }
+    /// From zero to one.
+    pub fn share(&self) -> f32 {
+        f32::from_bits(self.done.load(Relaxed))
+    }
+    pub(super) fn reach(&self, share: f32) -> Result<()> {
+        self.done.store(share.clamp(0., 1.).to_bits(), Relaxed);
+        self.go_on()
+    }
+    /// An error once the render is cancelled.
+    pub fn go_on(&self) -> Result<()> {
+        match self.stop.load(Relaxed) {
+            true => Err(Cancelled.into()),
+            false => Ok(()),
+        }
+    }
+    fn hash(&self, path: &Path) -> Result<String> {
+        let made = assets::transfer(path, Listening(self));
+        self.go_on()?;
+        made
+    }
+}
+/// Takes everything until the render is cancelled.
+struct Listening<'a>(&'a Watch);
+impl Write for Listening<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.0.stop.load(Relaxed) {
+            true => Err(std::io::Error::other("cancelled")),
+            false => Ok(bytes.len()),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// The render was stopped on request.
+#[derive(Debug)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+/// One track to render.
+pub(super) struct Job {
+    pub track: usize,
+    /// How many inserts, from the top, to go through.
+    pub inserts: usize,
+    pub volume: bool,
+    /// The fader and mute include those of VCA masters.
+    pub masters: bool,
+    pub mute: bool,
+    pub pan: bool,
+    /// Exactly this time, instead of everything with its echoes.
+    pub range: Option<Range<u64>>,
+    /// One piece from the first clip to the last.
+    pub whole: bool,
+    /// Begin with the session, not with the first clip.
+    pub from_start: bool,
+    /// Let only the sound tell where pieces begin.
+    pub detect: bool,
+}
+impl Job {
+    pub fn new(track: usize, inserts: usize) -> Self {
+        Self {
+            track,
+            inserts,
+            volume: false,
+            masters: false,
+            mute: false,
+            pan: false,
+            range: None,
+            whole: false,
+            from_start: false,
+            detect: false,
+        }
+    }
+}
+
+/// -144 dB. Anything quieter is silence.
+const QUIET: f32 = 6.309_573e-8;
+/// An echo may take this long to come back, in seconds.
+const HOLD: u64 = 60;
+/// Frames in one stereo float file, at most.
+const LONGEST: u64 = (u32::MAX as u64 - 128) / 8;
+
+/// A stereo float file in the making, and what the timeline shows of it.
+pub(super) struct Piece {
+    pub file: tempfile::NamedTempFile,
+    pub start: u64,
+    pub parts: Vec<Range<u64>>,
+    /// The sides differ.
+    pub wide: bool,
+}
+struct Reel {
+    piece: Piece,
+    writer: hound::WavWriter<BufWriter<File>>,
+    written: u64,
+    /// Silence that only counts if sound follows.
+    pending: Vec<Frame>,
+    /// Where the latest clip ends without its echoes.
+    edge: u64,
+}
+impl Reel {
+    fn write(&mut self, x: Frame) -> Result<()> {
+        if self.written == LONGEST {
+            return Err("the render is too long for one WAV file".into());
+        }
+        if !x[0].is_finite() || !x[1].is_finite() {
+            return Err("the track is too loud to render".into());
+        }
+        self.piece.wide |= x[0].to_bits() != x[1].to_bits();
+        self.writer.write_sample(x[0])?;
+        self.writer.write_sample(x[1])?;
+        self.written += 1;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.drain(..).try_for_each(|x| self.write(x))?;
+        self.pending = pending;
+        Ok(())
+    }
+}
+struct Tape<'a> {
+    root: &'a Path,
+    rate: u32,
+    whole: bool,
+    /// Sound outside the clips counts too.
+    loose: bool,
+    /// Whatever comes first, the file begins with the session.
+    from_start: bool,
+    spans: Vec<Range<u64>>,
+    next: usize,
+    reel: Option<Reel>,
+    done: Vec<Piece>,
+}
+impl Tape<'_> {
+    fn open(&mut self, at: u64, end: u64) -> Result<()> {
+        let file = tempfile::NamedTempFile::new_in(self.root)?;
+        let writer = hound::WavWriter::new(BufWriter::new(file.reopen()?), float(2, self.rate))?;
+        self.reel = Some(Reel {
+            piece: Piece {
+                file,
+                start: at,
+                parts: std::iter::once(at..end).collect(),
+                wide: false,
+            },
+            writer,
+            written: 0,
+            pending: Vec::new(),
+            edge: end,
+        });
+        Ok(())
+    }
+    fn close(&mut self) -> Result<()> {
+        if let Some(reel) = self.reel.take() {
+            reel.writer.finalize()?;
+            self.done.push(reel.piece);
+        }
+        Ok(())
+    }
+    /// The next frame of the track. Frames arrive in order.
+    fn take(&mut self, at: u64, x: Frame) -> Result<()> {
+        if let Some(span) = self.spans.get(self.next).filter(|s| s.start == at) {
+            let end = span.end;
+            self.next += 1;
+            let near = u64::from(self.rate / 100);
+            match &mut self.reel {
+                None => self.open(at, end)?,
+                Some(reel) => {
+                    reel.flush()?;
+                    let last = reel.piece.parts.last_mut().ok_or("empty render")?;
+                    // Echoes that run into the next clip join the two.
+                    let rings = last.end > reel.edge && at - last.end <= near;
+                    if self.whole || rings {
+                        last.end = end;
+                    } else {
+                        reel.piece.parts.push(at..end);
+                    }
+                    reel.edge = end;
+                }
+            }
+        }
+        let loud = x[0].abs() >= QUIET || x[1].abs() >= QUIET;
+        // Unusable numbers are refused by the writer, not skipped here.
+        let loud = loud || x[0].is_nan() || x[1].is_nan();
+        let Some(reel) = &mut self.reel else {
+            if self.loose && loud {
+                let start = if self.from_start { 0 } else { at };
+                self.open(start, at + 1)?;
+                let reel = self.reel.as_mut().ok_or("empty render")?;
+                reel.edge = at;
+                (start..at).try_for_each(|_| reel.write([0.; 2]))?;
+                reel.write(x)?;
+            }
+            return Ok(());
+        };
+        if at < reel.edge {
+            return reel.write(x);
+        }
+        if loud {
+            reel.flush()?;
+            reel.write(x)?;
+            reel.piece.parts.last_mut().ok_or("empty render")?.end = at + 1;
+            return Ok(());
+        }
+        reel.pending.push(x);
+        if reel.pending.len() as u64 >= HOLD * u64::from(self.rate) {
+            match self.whole {
+                true => reel.flush()?,
+                false => self.close()?,
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) fn float(channels: u16, rate: u32) -> hound::WavSpec {
+    hound::WavSpec {
+        channels,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }
+}
+
+/// Cut a set of clips into neighbours at every start, without overlaps.
+fn neighbours(mut spans: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    spans.retain(|s| !s.is_empty());
+    spans.sort_unstable_by_key(|s| (s.start, s.end));
+    let mut out = Vec::<Range<u64>>::new();
+    for span in spans {
+        match out.last_mut().filter(|last| span.start < last.end) {
+            Some(last) if span.start == last.start => last.end = last.end.max(span.end),
+            Some(last) => {
+                let end = last.end.max(span.end);
+                last.end = span.start;
+                out.push(span.start..end);
+            }
+            None => out.push(span),
+        }
+    }
+    out
+}
+
+impl Session {
+    /// A track that has sound to render.
+    pub(super) fn source(&self, i: usize) -> Result<&Track> {
+        let track = self.tracks.get(i).ok_or("unknown track")?;
+        if track.is_control() {
+            return Err(format!("{} has no audio of its own", track.name).into());
+        }
+        if !self.is_active(i) {
+            return Err(format!("{} is inactive", track.name).into());
+        }
+        Ok(track)
+    }
+    /// The track and everything that reaches it, through keys too if wanted.
+    fn feeding(&self, job: &Job, keys: bool) -> BTreeSet<usize> {
+        let mut all = BTreeSet::from([job.track]);
+        let mut open = vec![job.track];
+        while let Some(to) = open.pop() {
+            let target = &self.tracks[to];
+            let bus = target.routing.auxiliary && !target.routing.frozen;
+            let count = match to == job.track {
+                true => job.inserts,
+                false => target.inserts.len(),
+            };
+            let heard = &target.inserts[..count];
+            for (i, t) in self.tracks.iter().enumerate() {
+                let sends = t.routing.sends.iter().any(|s| s.bus == target.name);
+                let feeds = bus && (sends || t.routing.output.as_ref() == Some(&target.name));
+                let mut wanted = heard.iter().filter_map(|i| i.key.as_ref());
+                let key = keys && wanted.any(|k| *k == t.name);
+                if (feeds || key) && all.insert(i) {
+                    open.push(i);
+                }
+            }
+        }
+        all
+    }
+    /// The same tracks in the same places, with only this one going to the
+    /// master and nothing playing that does not reach it.
+    fn alone(&self, job: &Job) -> Result<Self> {
+        let mut doc = self.heard()?.into_owned();
+        let own = &self.tracks[job.track];
+        let track = &mut doc.tracks[job.track];
+        track.mute = own.mute;
+        if job.masters {
+            track.mute |= self.is_led_mute(job.track);
+        } else {
+            (track.gain, track.gain_points) = (own.gain, own.gain_points.clone());
+        }
+        // Folders, groups and masters have done their part.
+        *doc.grouping = Grouping::default();
+        for (i, t) in doc.tracks.iter_mut().enumerate() {
+            *t.props = TrackProps {
+                inactive: !self.is_active(i),
+                ..TrackProps::default()
+            };
+        }
+        if doc.tracks[job.track]
+            .frozen
+            .as_ref()
+            .is_some_and(|f| f.inserts > job.inserts)
+        {
+            doc.tracks[job.track].frozen = None;
+        }
+        // The rendered lane is awake, the others sleep as they do in playback.
+        doc.tracks[job.track].take = None;
+        let asleep = takes::asleep(&doc.tracks);
+        for (t, _) in doc.tracks.iter_mut().zip(asleep).filter(|(_, a)| *a) {
+            t.inserts.clear();
+            t.clips.clear();
+            t.frozen = None;
+        }
+        let end = self.end()?;
+        let mut doc = doc.played()?.into_owned();
+        doc.minimum_frames = Some(end);
+        doc.locations.clear();
+        let needed = doc.feeding(job, true);
+        let taken = |name: &str| doc.tracks.iter().any(|t| t.name == name);
+        let mut names = (0..).map(|n| format!("elsewhere {n}"));
+        let nowhere = names.find(|n| !taken(n)).ok_or("no name left")?;
+        let buses = needed.iter().map(|&i| &doc.tracks[i]);
+        let buses = buses.filter(|t| t.routing.auxiliary);
+        let buses = buses.map(|t| t.name.clone()).collect::<BTreeSet<_>>();
+        for (i, t) in doc.tracks.iter_mut().enumerate() {
+            t.take = None;
+            if i == job.track {
+                t.inserts.truncate(job.inserts);
+                t.routing.output = None;
+                t.routing.sends.clear();
+                t.mute &= job.mute;
+                if !job.volume {
+                    (t.gain, t.gain_points) = (1., Default::default());
+                }
+                if !job.pan {
+                    (t.balance, t.pan, t.pan_points) = (0., None, Default::default());
+                }
+                continue;
+            }
+            if !needed.contains(&i) {
+                t.clips.clear();
+                t.inserts.clear();
+                if let Some(midi) = &mut t.midi {
+                    // The tempo may be on any track.
+                    midi.hush();
+                }
+            }
+            t.routing.sends.retain(|s| buses.contains(&s.bus));
+            if t.routing.output.as_ref().is_none_or(|o| !buses.contains(o)) {
+                t.routing.output = Some(nowhere.clone());
+            }
+        }
+        let mut nowhere = Track::auxiliary(nowhere);
+        nowhere.mute = true;
+        doc.tracks.push(nowhere);
+        Ok(doc)
+    }
+    /// Where the clips of one track play, its notes counting as one clip.
+    /// For one piece, the silence inside clip groups counts as well.
+    fn clip_spans(&self, i: usize, score: &midi::Score, whole: bool) -> Vec<Range<u64>> {
+        let track = &self.tracks[i];
+        let layers = clips::Layers::new(&track.clips);
+        let heard = track.clips.iter().enumerate().filter(|(_, c)| !c.muted);
+        let mut spans = heard
+            .flat_map(|(n, _)| layers.audible(n))
+            .collect::<Vec<_>>();
+        if whole {
+            spans.extend(track.clips.iter().filter(|c| !c.muted).map(Clip::span));
+        }
+        let notes = score.notes[i].iter().filter(|n| n.stop > n.start);
+        let first = notes.clone().map(|n| n.start).min();
+        let last = notes.map(|n| n.stop).max();
+        spans.extend(first.zip(last).map(|(from, to)| from..to));
+        spans
+    }
+    fn spans(&self, job: &Job) -> Result<Vec<Range<u64>>> {
+        if job.detect {
+            return Ok(vec![]);
+        }
+        let score = midi::Score::compile(self)?;
+        let sources = self.feeding(job, false);
+        let sources = sources.into_iter();
+        let heard = sources.filter(|&i| i == job.track || !self.tracks[i].mute);
+        let spans = heard.flat_map(|i| self.clip_spans(i, &score, job.whole));
+        let spans = spans.collect();
+        let mut spans = neighbours(spans);
+        if let Some(range) = &job.range {
+            for span in &mut spans {
+                *span = span.start.max(range.start)..span.end.min(range.end);
+            }
+            spans.retain(|s| !s.is_empty());
+            // The selection has the first and the last word.
+            match spans.first_mut() {
+                Some(first) => first.start = range.start,
+                None => spans.push(range.clone()),
+            }
+            if let Some(last) = spans.last_mut() {
+                last.end = range.end;
+            }
+        }
+        if (job.whole || job.from_start)
+            && let (Some(first), Some(last)) = (spans.first(), spans.last())
+        {
+            let start = if job.from_start { 0 } else { first.start };
+            spans = std::iter::once(start..last.end).collect();
+        }
+        Ok(spans)
+    }
+    /// Play one track on its own into files under `root`.
+    pub(super) fn print_track(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        job: &Job,
+        root: &Path,
+        progress: impl Fn(f32) -> Result<()>,
+    ) -> Result<Vec<Piece>> {
+        let doc = self.alone(job)?;
+        let spans = doc.spans(job)?;
+        let track = &doc.tracks[job.track];
+        let mut tape = Tape {
+            root,
+            rate: doc.sample_rate,
+            whole: job.whole,
+            // Plug-ins can sound without a clip to play.
+            loose: job.range.is_none()
+                && (track.routing.auxiliary || track.midi.is_some() || !track.inserts.is_empty()),
+            from_start: job.from_start,
+            spans,
+            next: 0,
+            reel: None,
+            done: vec![],
+        };
+        if tape.spans.is_empty() && !tape.loose {
+            return Ok(vec![]);
+        }
+        let mut player = doc.audition(project, pool)?;
+        player.silence();
+        let end = match &job.range {
+            Some(range) => range.end,
+            None => player.end() + player.tail(),
+        };
+        // What came before still sounds in the plug-ins, so they hear it all.
+        let first = tape.spans.first().map_or(0, |s| s.start);
+        let from = if player.processed() { 0 } else { first };
+        let all = (end - from).max(1) as f32;
+        let begin = job.range.as_ref().map_or(0, |r| r.start);
+        player.blocks_in(from..end, |start, frames| {
+            progress((start - from) as f32 / all)?;
+            for (at, x) in (start..).zip(frames) {
+                if at >= begin {
+                    tape.take(at, *x)?;
+                }
+            }
+            Ok(())
+        })?;
+        tape.close()?;
+        Ok(tape.done)
+    }
+    /// Render tracks into new float files. None of them shows before all are
+    /// done.
+    pub(super) fn render(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        jobs: &[Job],
+        root: &Path,
+        suffix: &str,
+        (reserved, watch): (&Reserved, &Watch),
+    ) -> Result<Rendered> {
+        std::fs::create_dir_all(root)?;
+        // As the names that undo needs are written.
+        let root = &root.canonicalize()?;
+        let home = parent(project).canonicalize()?;
+        let count = jobs.len() as f32;
+        let mut ready = Vec::new();
+        for (n, job) in jobs.iter().enumerate() {
+            let progress = |share: f32| watch.reach((n as f32 + share) / count);
+            for piece in self.print_track(project, pool, job, root, progress)? {
+                let (start, parts) = (piece.start, piece.parts.clone());
+                let mode = match piece.wide || job.pan {
+                    true => Mode::Stereo,
+                    false => Mode::Left,
+                };
+                let file = piece.encode(root, self.sample_rate, mode, watch)?;
+                file.as_file().sync_all()?;
+                let sha256 = watch.hash(file.path())?;
+                ready.push((n, file, sha256, start, parts));
+            }
+        }
+        watch.reach(1.)?;
+        let mut out = Rendered {
+            clips: vec![vec![]; jobs.len()],
+            files: Vec::new(),
+        };
+        for (n, file, sha256, start, parts) in ready {
+            let name = format!("{}-{suffix}", self.tracks[jobs[n].track].name);
+            let file = match keep(file, root, &name, (reserved, watch)) {
+                Ok(file) => file,
+                Err(e) => return Err(discard(&out.files, e)),
+            };
+            out.clips[n].extend(parts.into_iter().map(|part| Clip {
+                muted: false,
+                sha256: Some(sha256.clone()),
+                media: portable_path(&file, &home),
+                right: None,
+                start: part.start,
+                offset: part.start - start,
+                frames: part.end - part.start,
+                gain: 1.,
+                fades: None,
+                props: Default::default(),
+            }));
+            out.files.push(file);
+        }
+        Ok(out)
+    }
+}
+/// The clips of each job and the files they play.
+pub(super) struct Rendered {
+    pub clips: Vec<Vec<Clip>>,
+    pub files: Vec<NewFile>,
+}
+
+/// What a file takes from both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Stereo,
+    Left,
+    Right,
+    Sum,
+}
+/// Size of the samples in a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Depth {
+    #[serde(rename = "16")]
+    Int16,
+    #[serde(rename = "24")]
+    Int24,
+    #[default]
+    #[serde(rename = "32f")]
+    Float,
+}
+impl Depth {
+    pub const ALL: [Self; 3] = [Self::Int16, Self::Int24, Self::Float];
+
+    pub(super) fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+    /// Of one sample.
+    pub fn bytes(self) -> u32 {
+        match self {
+            Self::Int16 => 2,
+            Self::Int24 => 3,
+            Self::Float => 4,
+        }
+    }
+    /// A sample as an integer, without dither and limited to full scale. None
+    /// in float.
+    pub fn whole(self, x: f32) -> Option<i32> {
+        if self == Self::Float {
+            return None;
+        }
+        let full = f64::from(1u32 << (8 * self.bytes() - 1));
+        Some((f64::from(x) * full).round().clamp(-full, full - 1.) as i32)
+    }
+}
+impl Piece {
+    pub fn encode(
+        self,
+        root: &Path,
+        rate: u32,
+        mode: Mode,
+        watch: &Watch,
+    ) -> Result<tempfile::NamedTempFile> {
+        if mode == Mode::Stereo {
+            return Ok(self.file);
+        }
+        self.copy(root, rate, mode, Depth::Float, watch)
+    }
+    /// Another file with these samples.
+    pub fn copy(
+        &self,
+        root: &Path,
+        rate: u32,
+        mode: Mode,
+        depth: Depth,
+        watch: &Watch,
+    ) -> Result<tempfile::NamedTempFile> {
+        let file = tempfile::NamedTempFile::new_in(root)?;
+        let channels = if mode == Mode::Stereo { 2 } else { 1 };
+        let mut spec = float(channels, rate);
+        if depth != Depth::Float {
+            spec.bits_per_sample = 8 * depth.bytes() as u16;
+            spec.sample_format = hound::SampleFormat::Int;
+        }
+        let mut writer = hound::WavWriter::new(BufWriter::new(file.reopen()?), spec)?;
+        let mut put = |x: f32| match depth.whole(x) {
+            Some(n) => writer.write_sample(n),
+            None => writer.write_sample(x),
+        };
+        let mut reader = hound::WavReader::open(self.file.path())?;
+        let mut samples = reader.samples::<f32>();
+        let mut count = 0u32;
+        while let Some(left) = samples.next() {
+            count = count.wrapping_add(1);
+            if count.is_multiple_of(1 << 16) {
+                watch.go_on()?;
+            }
+            let (left, right) = (left?, samples.next().ok_or("odd render")??);
+            match mode {
+                Mode::Stereo => {
+                    put(left)?;
+                    put(right)?;
+                }
+                Mode::Left => put(left)?,
+                Mode::Right => put(right)?,
+                // Both sides at -3 dB reach full scale together.
+                Mode::Sum => put((left + right) * std::f32::consts::FRAC_1_SQRT_2)?,
+            }
+        }
+        writer.finalize()?;
+        Ok(file)
+    }
+}
+
+/// Characters every system takes in a file name.
+pub(super) fn safe(name: &str) -> String {
+    let safe = |c: char| match c.is_alphanumeric() || " -_".contains(c) {
+        true => c,
+        false => '_',
+    };
+    let name = name.chars().take(80).map(safe).collect::<String>();
+    match name.trim() {
+        "" => "Audio".into(),
+        name => name.into(),
+    }
+}
+/// A file that was just made. It tells itself from any other that takes its
+/// place later.
+#[derive(Clone, Debug)]
+pub struct NewFile {
+    path: PathBuf,
+    id: Option<Arc<Id>>,
+}
+/// Kept open, so that no other file can get the same identity.
+#[derive(Debug)]
+struct Id {
+    handle: same_file::Handle,
+    length: u64,
+    changed: SystemTime,
+}
+impl Id {
+    fn of(file: File) -> Result<Self> {
+        let now = file.metadata()?;
+        Ok(Self {
+            handle: same_file::Handle::from_file(file)?,
+            length: now.len(),
+            changed: now.modified()?,
+        })
+    }
+    /// The same file, and nobody has written to it.
+    fn is(&self, path: &Path) -> Result<bool> {
+        let now = path.symlink_metadata()?;
+        Ok(now.is_file()
+            && (now.len(), now.modified()?) == (self.length, self.changed)
+            && same_file::Handle::from_path(path)? == self.handle)
+    }
+}
+impl std::ops::Deref for NewFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+impl AsRef<Path> for NewFile {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+impl PartialEq<PathBuf> for NewFile {
+    fn eq(&self, path: &PathBuf) -> bool {
+        self.path == *path
+    }
+}
+impl NewFile {
+    /// Move a finished file to this path, unless there is one.
+    pub(super) fn publish(
+        file: tempfile::NamedTempFile,
+        path: PathBuf,
+    ) -> std::result::Result<Self, tempfile::PersistError> {
+        let file = file.persist_noclobber(&path)?;
+        let id = Id::of(file).ok().map(Arc::new);
+        Ok(Self { path, id })
+    }
+    /// Why it is still there, if it is.
+    fn remove(&self) -> Option<String> {
+        let gone = self.path.symlink_metadata();
+        if gone.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return None;
+        }
+        let shown = self.path.display();
+        match self.ours(&self.path) {
+            true => self.take_away().err().map(|e| e.to_string()),
+            false => Some(format!("{shown} was changed meanwhile and stays")),
+        }
+    }
+    fn ours(&self, path: &Path) -> bool {
+        let id = self.id.as_ref();
+        id.is_some_and(|id| id.is(path).unwrap_or(false))
+    }
+    /// Another file can take the place at any moment, so this one is moved to
+    /// where nobody else looks before it is known to be the right one.
+    fn take_away(&self) -> Result<()> {
+        let shown = self.path.display();
+        let failed = |e: std::io::Error| format!("Could not remove {shown} ({e})");
+        let aside = tempfile::Builder::new()
+            .prefix(".brotools-")
+            .tempdir_in(parent(&self.path))
+            .map_err(failed)?;
+        // It may hold the only copy of a file, so it never cleans itself up.
+        let aside = aside.keep();
+        let name = self.path.file_name().unwrap_or_default();
+        let moved = aside.join(name);
+        let done = match std::fs::rename(&self.path, &moved) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(failed(e).into()),
+            Ok(()) if self.ours(&moved) => std::fs::remove_file(&moved).map_err(|e| {
+                let place = moved.display();
+                format!("Could not remove {place} ({e})").into()
+            }),
+            Ok(()) => Err(match put_back(&moved, &self.path) {
+                Ok(()) => format!("{shown} was changed meanwhile and stays").into(),
+                Err(e) => {
+                    let place = moved.display();
+                    format!("{shown} was changed meanwhile and is now {place} ({e})").into()
+                }
+            }),
+        };
+        // Only an empty one goes.
+        let _ = std::fs::remove_dir(&aside);
+        done
+    }
+}
+/// Move a file, unless there is another one by now.
+fn put_back(from: &Path, to: &Path) -> Result<()> {
+    let back = tempfile::TempPath::try_from_path(from)?;
+    match back.persist_noclobber(to) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            e.path.keep()?;
+            Err(e.error.into())
+        }
+    }
+}
+/// Publish a finished file under the first free name.
+fn keep(
+    mut file: tempfile::NamedTempFile,
+    root: &Path,
+    name: &str,
+    (reserved, watch): (&Reserved, &Watch),
+) -> Result<NewFile> {
+    let name = safe(name);
+    for n in 1..100_000 {
+        watch.go_on()?;
+        let path = root.join(format!("{name}-{n:02}.wav"));
+        if reserved.contains(&path) {
+            continue;
+        }
+        match NewFile::publish(file, path) {
+            Ok(made) => return Ok(made),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => file = e.file,
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    Err("no free file name".into())
+}
+/// Remove files that were just made and that nothing refers to, because of this
+/// error. It also names those that stay.
+pub fn discard(files: &[NewFile], error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    match files.iter().filter_map(NewFile::remove).collect::<Vec<_>>() {
+        left if left.is_empty() => error,
+        left => format!("{error}. {}", left.join(". ")).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_comes_in_the_last_moment_is_put_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a.wav");
+        let make = || -> Result<NewFile> {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
+            file.write_all(b"ours")?;
+            Ok(NewFile::publish(file, path.clone())?)
+        };
+        let names = || {
+            let all = std::fs::read_dir(dir.path()).unwrap();
+            all.map(|f| f.unwrap().file_name()).collect::<Vec<_>>()
+        };
+        let made = make()?;
+        // As long and as old, but not the same.
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"them")?;
+        let changed = made.id.as_ref().unwrap().changed;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(changed)?;
+        assert!(made.remove().unwrap().ends_with("stays"));
+        // The same after the last look.
+        assert!(made.take_away().unwrap_err().to_string().ends_with("stays"));
+        assert_eq!(std::fs::read(&path)?, b"them");
+        assert_eq!(names(), ["a.wav"]);
+        std::fs::remove_file(&path)?;
+        let made = make()?;
+        assert!(made.remove().is_none() && names().is_empty());
+        assert!(made.remove().is_none() && made.take_away().is_ok());
+        assert!(names().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_tracks_stay_inactive_in_a_render() -> Result<()> {
+        let mut doc = Session {
+            version: 1,
+            locations: vec![],
+            minimum_frames: Some(100),
+            sample_rate: 48_000,
+            tracks: ["A", "B", "C"].map(Track::blank).into(),
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
+        };
+        // One by itself, the other through its folder.
+        doc.set_active(&BTreeSet::from([1]), false)?;
+        let folder = doc.move_to_new_folder(&BTreeSet::from([2]), "F", false, false)?;
+        doc.set_active(&BTreeSet::from([folder]), false)?;
+        let alone = doc.alone(&Job::new(0, 0))?;
+        let active = (0..doc.tracks.len()).filter(|&i| alone.is_active(i));
+        assert_eq!(active.collect::<Vec<_>>(), [0]);
+        Ok(())
+    }
+}

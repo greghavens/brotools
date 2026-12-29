@@ -1,41 +1,73 @@
 //! Control-side document preparation and deterministic stereo rendering.
+mod aiff;
+pub use aiff::{AiffFormat, name_copy as name_audio_copy, taken as aiff_take};
 mod arrange;
-pub use arrange::Snap;
+pub use arrange::{ClipMoves, Snap};
 mod assets;
-pub use assets::file_sha256;
 pub mod audiosuite;
+pub use assets::{file_sha256, sha256};
 mod automation;
 pub use automation::{GainPoint, PanPoint};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
+mod commit;
+pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
 mod editor;
+mod folders;
+mod follow;
+pub use follow::Moved;
+mod freeze;
+pub use freeze::Frozen;
+mod grouping;
+pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
+mod keys;
 pub mod midi;
 mod notes;
 pub use notes::{Controller, NoteChange, Release};
+mod naming;
+pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 mod pan;
+mod phrases;
+pub use phrases::{Close, Paste, Phrase};
 pub mod plugins;
 mod ranges;
-pub use pan::Pan;
+pub use pan::{Pan, PanDepth};
+mod render;
+pub use render::{Cancelled, Depth, NewFile, Watch, discard};
 mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
+mod sound;
+pub use sound::Sound;
 mod stems;
 mod steps;
 mod stereo;
+mod stretch;
+mod strips;
+pub use routing::Feed;
 pub use stereo::Side;
+mod bars;
+mod song;
+pub use bars::{Reach, Realign, Shifts};
+pub use song::{Beat, Meter, Place, Song};
+pub use stretch::{Automation, Beats, Moves, Thin};
+pub use strips::Strips;
 mod takes;
 pub use takes::Take;
+pub mod timecode;
+mod tracks;
+pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
 mod trim;
-pub use trim::Trim;
+pub use trim::{Edge, Trim};
 mod wav;
-pub use editor::{History, MediaPool, Mixer, Step};
+pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -44,7 +76,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-pub use wav::{WavBatch, WavInspection, inspect as inspect_wav};
+pub use wav::{
+    Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
+    inspect as inspect_wav, open as open_audio, stamp, time_reference,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Frame = [f32; 2];
@@ -59,6 +94,26 @@ pub struct Session {
     pub version: u32,
     pub sample_rate: u32,
     pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Grouping::is_plain")]
+    pub grouping: Box<Grouping>,
+    #[serde(default, skip_serializing_if = "timecode::Timecode::is_plain")]
+    pub timecode: timecode::Timecode,
+    /// Where pans have their center. Each pan holds the level itself.
+    #[serde(default, skip_serializing_if = "PanDepth::is_plain")]
+    pub pan_depth: PanDepth,
+    /// What new recordings are written in. A session that does not say so
+    /// was made when all of them were in float.
+    #[serde(default, skip_serializing_if = "Depth::is_plain")]
+    pub bit_depth: Depth,
+    /// The tempo map, unless it is on MIDI tracks alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song: Option<Box<Song>>,
+    /// New stereo recordings get a mono file for each side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_stereo: bool,
+    /// What new recordings are written as.
+    #[serde(default, skip_serializing_if = "Container::is_plain")]
+    pub container: Container,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -115,8 +170,23 @@ pub struct Track {
     /// Moves the pan over time, in place of its positions.
     #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
     pub pan_points: Arc<[PanPoint]>,
+    /// Where the track records from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Input>,
     pub mute: bool,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "TrackProps::is_plain")]
+    pub props: Box<TrackProps>,
+    /// Audio that plays in place of the clips, the notes and some inserts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Box<Frozen>>,
+}
+/// Channels of an audio interface, counted from zero.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    pub first: u16,
+    pub stereo: bool,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +275,7 @@ impl Session {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                input: None,
                 origin: None,
                 pan_points: Default::default(),
                 inserts: vec![],
@@ -218,6 +289,7 @@ impl Session {
                 balance: 0.,
                 pan: None,
                 mute: false,
+                frozen: None,
                 clips: vec![Clip {
                     muted: false,
                     sha256: None,
@@ -230,6 +302,7 @@ impl Session {
                     gain: 1.,
                     props: Default::default(),
                 }],
+                props: Default::default(),
             });
         }
         Ok(Self {
@@ -238,6 +311,13 @@ impl Session {
             minimum_frames: None,
             sample_rate: rate.ok_or("provide one or more WAV stems")?,
             tracks,
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -263,8 +343,10 @@ impl Session {
     pub fn save_new_cached(&self, path: &Path, pool: &mut MediaPool) -> Result<()> {
         self.compile(path, pool)?;
         publish(path, |file| {
-            serde_json::to_writer_pretty(file, self)?;
-            Ok(())
+            // Unbuffered, every number and brace is a write of its own.
+            let mut out = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut out, self)?;
+            Ok(out.flush()?)
         })
     }
     pub fn prepare(&self, path: &Path) -> Result<Player> {
@@ -283,7 +365,9 @@ impl Session {
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
         let mut player = self.plan(path, pool, true)?;
         if player.graph.is_none() {
-            (player.graph, _) = routing::Graph::compile(&self.tracks, true, self.sample_rate)?;
+            let heard = self.heard()?;
+            let tracks = &heard.played()?.tracks;
+            (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate)?;
         }
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
@@ -295,10 +379,43 @@ impl Session {
         if self.version != 1 || self.sample_rate == 0 {
             return Err("invalid version or rate".into());
         }
+        self.check_tracks()?;
+        // An inactive clip may be the one that knows the identity of a file.
+        let files = assets::listed(self)?;
+        // What is inactive still takes its time.
+        let end = self.end()?;
+        let heard = self.heard()?;
+        let player = heard.plan_heard(path, pool, audition, &files, end)?;
+        // Inactive clips are still drawn, as far as their files can be found.
+        for (i, track) in self.tracks.iter().enumerate() {
+            if !self.is_active(i) {
+                for (media, _) in track.recordings().flat_map(Clip::files) {
+                    if let Ok(full) = parent(path).join(media).canonicalize() {
+                        let _ = pool.resolve(full, self.sample_rate, files[media].as_deref(), true);
+                    }
+                }
+            }
+        }
+        Ok(player)
+    }
+    fn plan_heard(
+        &self,
+        path: &Path,
+        pool: &mut MediaPool,
+        audition: bool,
+        identities: &BTreeMap<PathBuf, Option<String>>,
+        end: u64,
+    ) -> Result<Player> {
         Location::validate(&self.locations)?;
-        takes::validate(&self.tracks)?;
+        self.timecode.validate()?;
+        self.check_strips()?;
+        if let std::borrow::Cow::Owned(doc) = self.played()? {
+            let mut player = doc.plan_heard(path, pool, audition, identities, end)?;
+            // Frozen notes are still there to be seen.
+            player.score = midi::Score::compile(self)?;
+            return Ok(player);
+        }
         let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
-        let identities = assets::listed(self)?;
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
         // Resolve each logical path once per plan. Repeated edits share one
@@ -322,8 +439,112 @@ impl Session {
         let scales = score.scales(self)?;
         let mut room = plugins::ROOM;
         let mut parts = Vec::with_capacity(self.tracks.len());
-        let mut end = self.minimum_frames.unwrap_or_default().max(score.end);
+        let mut end = end;
         for (index, t) in self.tracks.iter().enumerate() {
+            let (notes, cues) = self.perform(index, &score, &scales, &mut room)?;
+            parts.push(cues);
+            for note in &notes {
+                regions.push(Region {
+                    source: Source::Synth(instrument.voice(
+                        note,
+                        self.sample_rate,
+                        t.midi.as_ref().ok_or("instrument missing")?.patch,
+                    )),
+                    start: note.start,
+                    stop: note.stop,
+                    offset: 0,
+                    track: index,
+                    gain: 1.,
+                    fades: None,
+                    line: Default::default(),
+                    channel: None,
+                });
+            }
+            let layers = clips::Layers::new(&t.clips);
+            for (n, c) in t.clips.iter().enumerate() {
+                let audio = open(&c.media)?;
+                let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
+                let length = right
+                    .as_ref()
+                    .map_or(audio.len(), |r| r.len().min(audio.len()));
+                let stop = validate_region(t, c, length as u64)?;
+                // A group or loop may go on in silence after its last clip.
+                end = end.max(stop).max(c.span().end);
+                for part in layers.audible(n) {
+                    regions.push(Region {
+                        source: Source::Audio(audio.clone(), right.clone()),
+                        start: part.start,
+                        stop: part.end,
+                        offset: c.offset + (part.start - c.start),
+                        track: index,
+                        gain: if c.muted { 0. } else { c.gain },
+                        fades: c.fades,
+                        line: c.props.line.clone(),
+                        channel: c.props.channel.map(usize::from),
+                    });
+                }
+            }
+        }
+
+        if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
+            let beats = self.beats(&score, end)?;
+            graph.attach(&parts, &plugins::beats(&beats));
+            for (i, t) in self.tracks.iter().enumerate() {
+                let files = t.inserts.iter().filter(|i| i.convolves());
+                let files = files
+                    .map(|i| i.impulse.as_ref().map(|m| open(&m.media)).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+                graph.load(i, files.into_iter());
+            }
+        }
+
+        if let Some(graph) = graph.as_ref().filter(|g| g.processed) {
+            routing::fits(end, graph.latency, self.sample_rate)?;
+        }
+        Ok(Player {
+            graph,
+            controls,
+            monitor: None,
+            repeat: None,
+            curves: self.tracks.iter().map(|t| t.gain_points.clone()).collect(),
+            score,
+            instrument,
+            schedule: schedule::Schedule::compile(&regions),
+            mixer,
+            regions,
+            end,
+            pos: 0,
+            playing: false,
+            rate: self.sample_rate,
+            fed: false,
+            drained: 0,
+            since: u64::MAX / 2,
+            keys: None,
+            tap: None,
+            aimed: false,
+            rest: 0,
+            fresh: false,
+            seen: None,
+            ahead: false,
+            until: None,
+        })
+    }
+
+    fn has_clicks(&self) -> bool {
+        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
+        self.tracks.iter().flat_map(|t| &t.inserts).any(beating)
+    }
+    /// What clicks follow, where there are any.
+    fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
+        match self.has_clicks() {
+            true => score.beats(self, end),
+            false => Ok(vec![]),
+        }
+    }
+    /// Everything about strips and clips that shows without their files.
+    fn check_strips(&self) -> Result<()> {
+        takes::validate(&self.tracks)?;
+        for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
             }
@@ -349,98 +570,54 @@ impl Session {
             if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
             }
-            let notes = plugins::perform(&t.inserts, &score.notes[index], &scales, &mut room)?;
-            // An instrument on the track plays instead of the built-in voice.
-            let played = t.inserts.iter().any(plugins::Insert::plays);
-            parts.push(if played {
-                plugins::cues(self, index, &notes, &score)?
-            } else {
-                Default::default()
-            });
-            for note in notes.iter().filter(|_| !played) {
-                regions.push(Region {
-                    source: Source::Synth(instrument.voice(
-                        note,
-                        self.sample_rate,
-                        t.midi.as_ref().ok_or("instrument missing")?.patch,
-                    )),
-                    start: note.start,
-                    stop: note.stop,
-                    offset: 0,
-                    track: index,
-                    gain: 1.,
-                    fades: None,
-                    line: Default::default(),
-                });
-            }
-            let layers = clips::Layers::new(&t.clips);
-            for (n, c) in t.clips.iter().enumerate() {
-                let audio = open(&c.media)?;
-                let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
-                let length = right
-                    .as_ref()
-                    .map_or(audio.len(), |r| r.len().min(audio.len()));
-                let stop = validate_region(t, c, length as u64)?;
-                // A group or loop may go on in silence after its last clip.
-                end = end.max(stop).max(c.span().end);
-                for part in layers.audible(n) {
-                    regions.push(Region {
-                        source: Source::Audio(audio.clone(), right.clone()),
-                        start: part.start,
-                        stop: part.end,
-                        offset: c.offset + (part.start - c.start),
-                        track: index,
-                        gain: if c.muted { 0. } else { c.gain },
-                        fades: c.fades,
-                        line: c.props.line.clone(),
-                    });
-                }
+            for clip in &t.clips {
+                validate_region(t, clip, u64::MAX)?;
             }
         }
-
-        if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
-            let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
-            let wanted = self.tracks.iter().flat_map(|t| &t.inserts).any(beating);
-            let beats = if wanted {
-                score.beats(self, end)?
-            } else {
-                vec![]
-            };
-            graph.attach(&parts, &plugins::beats(&beats));
-            for (i, t) in self.tracks.iter().enumerate() {
-                let files = t.inserts.iter().filter(|i| i.convolves());
-                let files = files
-                    .map(|i| i.impulse.as_ref().map(|m| open(&m.media)).transpose())
-                    .collect::<Result<Vec<_>>>()?;
-                graph.load(i, files.into_iter());
-            }
+        Ok(())
+    }
+    /// Notes for the built-in voice of a track, or for its own instrument.
+    fn perform(
+        &self,
+        track: usize,
+        score: &midi::Score,
+        scales: &[(u64, u16)],
+        room: &mut usize,
+    ) -> Result<(Vec<midi::Note>, plugins::Cues)> {
+        if !self.is_active(track) {
+            return Ok(Default::default());
         }
-
-        // Rendering runs past the end by the latency and the longest tail.
-        if graph.as_ref().is_some_and(|g| {
-            let extra = g.latency as u64 + (f64::from(self.sample_rate) * plugins::MAX_TAIL) as u64;
-            g.processed && end.checked_add(extra).is_none()
-        }) {
-            return Err("timeline overflow".into());
+        let inserts = &self.tracks[track].inserts;
+        let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
+        if inserts.iter().any(plugins::Insert::plays) {
+            return Ok((vec![], plugins::cues(self, track, &notes, score)?));
         }
-        Ok(Player {
-            graph,
-            controls,
-            monitor: None,
-            repeat: None,
-            curves: self.tracks.iter().map(|t| t.gain_points.clone()).collect(),
-            score,
-            instrument,
-            schedule: schedule::Schedule::compile(&regions),
-            mixer,
-            regions,
-            end,
-            pos: 0,
-            playing: false,
-            rate: self.sample_rate,
-            fed: false,
-            drained: 0,
-        })
+        Ok((notes, Default::default()))
+    }
+    /// After edits that take something away. That can ask for more as well, but
+    /// a session that was too much already may only get lighter.
+    fn check_less(&self, before: &Self) -> Result<()> {
+        match self.check_mix() {
+            Err(e) if before.check_mix().is_ok() => Err(e),
+            _ => self.check_tracks(),
+        }
+    }
+    /// After edits that can put more to work than fits. Opens no files.
+    fn check_mix(&self) -> Result<()> {
+        self.check_tracks()?;
+        let heard = self.heard()?;
+        heard.check_strips()?;
+        let heard = heard.played()?;
+        let end = self.end()?;
+        routing::Graph::check(&heard.tracks, self.sample_rate, end)?;
+        let score = midi::Score::compile(&heard)?;
+        let scales = score.scales(&heard)?;
+        heard.beats(&score, end)?;
+        let mut room = plugins::ROOM;
+        for i in 0..heard.tracks.len() {
+            heard.perform(i, &score, &scales, &mut room)?;
+        }
+        Ok(())
     }
 }
 
@@ -450,6 +627,7 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
         || c.frames == 0
         || c.fades.is_some_and(|f| !f.valid(len))
         || !automation::valid(&c.props.line, MAX_CLIP_GAIN * 1.0001)
+        || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
         || c.offset.checked_add(c.frames).is_none_or(|n| n > len)
     {
         return Err(format!("invalid clip in {}", t.name).into());
@@ -459,24 +637,43 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
 
 /// The samples, and whether the file has two channels.
 fn decode(path: &Path, hz: u32, identity: Option<&str>) -> Result<(Vec<Frame>, bool)> {
-    let mut r = if let Some(expected) = identity {
-        // Decode the bytes we hashed. Never reopen by path between verification
-        // and decode. Only one additional source file is staged at a time.
-        let mut bytes = Vec::new();
-        if assets::transfer(path, &mut bytes)? != expected {
-            return Err(format!(
-                "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
-                path.display()
-            )
-            .into());
-        }
-        wav::stream(std::io::Cursor::new(bytes))?
-    } else {
-        wav::open(path)?
+    decode_staging(path, hz, identity, STAGED)
+}
+/// Files up to this size are held in memory while they are decoded.
+const STAGED: u64 = 256 << 20;
+fn decode_staging(
+    path: &Path,
+    hz: u32,
+    identity: Option<&str>,
+    staged: u64,
+) -> Result<(Vec<Frame>, bool)> {
+    let Some(expected) = identity else {
+        return samples(wav::open(path)?, hz);
     };
+    let verify = |actual: String| match actual == expected {
+        true => Ok(()),
+        false => Err(format!(
+            "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
+            path.display()
+        )),
+    };
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Decode the bytes we hashed. Never reopen by path between verification
+    // and decode. Only one additional source file is staged at a time.
+    if file.metadata()?.len() <= staged {
+        let mut bytes = Vec::new();
+        verify(assets::drain(&file, path, &mut bytes)?)?;
+        return samples(wav::stream(std::io::Cursor::new(bytes))?, hz);
+    }
+    // A large one is read from the open file, each block verified again.
+    let (hash, verified) = assets::Verified::new(file, path)?;
+    verify(hash)?;
+    samples(wav::stream(verified)?, hz)
+}
+fn samples<R: std::io::Read>(mut r: hound::WavReader<R>, hz: u32) -> Result<(Vec<Frame>, bool)> {
     let s = r.spec();
     if s.sample_rate != hz || !(1..=2).contains(&s.channels) {
-        return Err("expected matching-rate mono or stereo WAV".into());
+        return Err("expected mono or stereo audio at the rate of the session".into());
     }
     let mut frames = Vec::new();
     let mut push = |i: usize, x: f32| -> Result<()> {
@@ -521,6 +718,8 @@ struct Region {
     fades: Option<Fades>,
     /// Clip gain by frame of the recording.
     line: Arc<[GainPoint]>,
+    /// Plays this channel of the recording on both sides.
+    channel: Option<usize>,
 }
 pub struct Player {
     graph: Option<routing::Graph>,
@@ -541,8 +740,59 @@ pub struct Player {
     fed: bool,
     /// Frames rendered past the end to let plug-ins finish.
     drained: u64,
+    /// Frames rendered since all plug-ins and delays were silent.
+    since: u64,
+    /// Plays the key inputs of live strips ahead of the rest.
+    keys: Option<Box<keys::Keys>>,
+    /// Notes what the tracks in it play into keys.
+    tap: Option<Feed>,
+    /// The faders and controls were read for the next block.
+    aimed: bool,
+    /// Frames that sound after the end, as known when they were read.
+    rest: u64,
+    /// The next reading of the faders is not to be faded to.
+    fresh: bool,
+    /// The faders, if its owner tells when to read them.
+    seen: Option<Box<Seen>>,
+    /// It runs into the loop from before it.
+    ahead: bool,
+    /// The end was moved here, away from that of the session.
+    until: Option<u64>,
+}
+/// All faders as they were at one moment, and as they are being read.
+struct Seen {
+    now: Vec<[Frame; 4]>,
+    next: Vec<[Frame; 4]>,
 }
 impl Player {
+    /// From here on it reads its faders only by `look`, and follows them only
+    /// by `accept`. Call on the control thread.
+    pub fn lead(&mut self) {
+        if self.monitor.is_none() {
+            self.enable_monitoring();
+        }
+        let now = (0..self.curves.len()).map(|i| self.mixer.read(i));
+        let now = now.collect::<Vec<_>>();
+        let next = now.clone();
+        self.seen = Some(Box::new(Seen { now, next }));
+        // The first block starts right there.
+        self.fresh = true;
+    }
+    /// Reads all faders. Safe to call while the device plays.
+    pub fn look(&mut self) {
+        let next = self.seen.iter_mut().flat_map(|s| &mut s.next);
+        for (i, next) in next.enumerate() {
+            *next = self.mixer.read(i);
+        }
+    }
+    /// What was read last counts from the next block on. Without this, all
+    /// stays as it was.
+    pub fn accept(&mut self) {
+        if let Some(seen) = &mut self.seen {
+            let Seen { now, next } = &mut **seen;
+            std::mem::swap(now, next);
+        }
+    }
     pub fn into_score(self) -> midi::Score {
         self.score
     }
@@ -573,12 +823,54 @@ impl Player {
     fn silence(&mut self) {
         self.fed = false;
         self.drained = 0;
+        if self.monitor.is_some() {
+            self.since = 0;
+        }
         if let Some(graph) = &mut self.graph {
+            if self.tap.is_none() {
+                graph.aim();
+            }
             graph.reset();
         }
+        if let Some(keys) = &mut self.keys {
+            keys.follow(self.graph.as_ref(), self.monitor.as_deref());
+            keys.seek(self.pos);
+        }
+    }
+    /// Read the faders and controls. A block keeps to what they are here, and a
+    /// player for keys to what its owner has read.
+    fn aim(&mut self) {
+        if self.tap.is_some() {
+            return;
+        }
+        let fresh = std::mem::take(&mut self.fresh);
+        if let Some(trims) = &mut self.monitor {
+            for (i, trim) in trims.iter_mut().enumerate() {
+                let levels = match &self.seen {
+                    Some(seen) => seen.now[i],
+                    None => self.mixer.read(i),
+                };
+                if fresh {
+                    *trim = levels.map(automation::Trim::fixed);
+                    continue;
+                }
+                for (t, level) in trim.iter_mut().zip(levels) {
+                    t.retarget(level, (self.rate / 200).max(1));
+                }
+            }
+        }
+        if let Some(graph) = &mut self.graph {
+            graph.aim();
+        }
+        // Nothing sounds on if it starts at the end.
+        self.rest = match self.fed || self.processed() && self.pos < self.end {
+            true => self.latency() as u64 + self.tail(),
+            false => 0,
+        };
     }
     fn locate(&self, frame: u64) -> u64 {
         match &self.repeat {
+            Some(range) if self.ahead && frame < range.start => frame,
             Some(range) if !range.contains(&frame) => range.start,
             _ => frame.min(self.end),
         }
@@ -586,7 +878,8 @@ impl Player {
     /// Offline rendering of at most one tile, past the session end if needed.
     fn step(&mut self, out: &mut [Frame]) {
         out.fill([0.; 2]);
-        self.render_span(out, 0);
+        self.aim();
+        self.render_span(out, 0, &[], 0);
     }
     pub fn sample_rate(&self) -> u32 {
         self.rate
@@ -599,6 +892,12 @@ impl Player {
     }
     /// Call on the control thread before handing the player to the device.
     pub fn enable_monitoring(&mut self) {
+        self.fresh = false;
+        // The inputs come over from their own buses while the player starts.
+        self.since = 0;
+        if let Some(keys) = &mut self.keys {
+            keys.enable_monitoring();
+        }
         self.monitor = Some(
             (0..self.curves.len())
                 .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
@@ -612,6 +911,9 @@ impl Player {
         {
             return Err("loop must be a nonempty range inside the session".into());
         }
+        if let Some(keys) = &mut self.keys {
+            keys.set_loop(range.clone());
+        }
         self.repeat = range;
         self.seek(self.pos);
         Ok(())
@@ -622,10 +924,16 @@ impl Player {
         if at != self.pos {
             self.seek(at);
         }
-        self.playing = true
+        self.turn(true);
+    }
+    fn turn(&mut self, playing: bool) {
+        self.playing = playing;
+        if let Some(keys) = &mut self.keys {
+            keys.turn(playing);
+        }
     }
     pub fn pause(&mut self) {
-        self.playing = false
+        self.turn(false);
     }
     pub fn stop(&mut self) {
         self.pause();
@@ -633,27 +941,85 @@ impl Player {
         self.silence();
     }
     pub fn seek(&mut self, frame: u64) {
+        self.ahead = false;
         self.pos = self.locate(frame);
         self.silence();
     }
+    /// The same, but a loop only begins once it is reached.
+    pub fn approach(&mut self, frame: u64) {
+        self.seek(frame);
+        self.ahead = true;
+        self.pos = self.locate(frame);
+        if let Some(keys) = &mut self.keys {
+            keys.approach(frame);
+        }
+    }
+    /// Goes on from where another player is. One that has not reached the loop
+    /// yet plays up to it.
+    pub fn go_on(&mut self, frame: u64) {
+        match self.repeat.as_ref().is_some_and(|r| frame < r.start) {
+            true => self.approach(frame),
+            false => self.seek(frame),
+        }
+    }
+    /// Ends here instead of at the end of the session. What sounds then fades
+    /// quickly, and only plug-ins ring on. Call before it plays.
+    pub fn end_at(&mut self, frame: u64) {
+        if frame < self.end {
+            (self.end, self.until) = (frame, Some(frame));
+            self.pos = self.pos.min(frame);
+            if let Some(graph) = &mut self.graph {
+                graph.end_at(frame);
+            }
+            if let Some(keys) = &mut self.keys {
+                keys.end_at(frame);
+            }
+        }
+    }
     /// Render into caller storage. Trailing frames and paused blocks are silent.
     pub fn render(&mut self, out: &mut [Frame]) {
-        out.fill([0.; 2]);
-        if !self.playing {
-            return;
+        self.render_with(out, &[]);
+    }
+    /// Whether it can process what live inputs send to the buses.
+    pub fn takes_live(&self) -> bool {
+        self.graph.is_some()
+    }
+    /// The same with live inputs on its buses. Those go on after the end.
+    pub fn render_with(&mut self, out: &mut [Frame], live: &[&Feed]) {
+        // Delays stand still while it is paused.
+        if self.mix(out, live) {
+            self.since = self.since.saturating_add(out.len() as u64);
         }
-        if let Some(trims) = &mut self.monitor {
-            for (i, trim) in trims.iter_mut().enumerate() {
-                for (t, level) in trim.iter_mut().zip(self.mixer.read(i)) {
-                    t.retarget(level, (self.rate / 200).max(1));
-                }
-            }
+    }
+    fn entry(&self) -> routing::Entry {
+        routing::Entry {
+            since: self.since,
+            length: (self.rate / 200).max(1) as usize,
+        }
+    }
+    /// How much of the live inputs its output holds in each frame of the next
+    /// block, counted from 0. They take as long as plug-ins delay all else.
+    pub fn live_level(&self) -> impl Fn(usize) -> f32 + use<> {
+        let (entry, late) = (self.entry(), self.latency());
+        move |n| entry.at(n + 1, late)
+    }
+    /// Returns whether anything was rendered.
+    fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) -> bool {
+        out.fill([0.; 2]);
+        let aimed = std::mem::take(&mut self.aimed);
+        if !self.playing && (live.is_empty() || !self.finished()) {
+            return false;
+        }
+        if !aimed {
+            self.aim();
         }
         let mut ramping = self
             .monitor
             .as_ref()
             .is_some_and(|trims| trims.iter().flatten().any(automation::Trim::active));
         let processed = self.processed();
+        // Nothing may be copied that has to be noted.
+        let plain = live.is_empty() && self.tap.is_none();
         let mut offset = 0;
         let boundary = self.repeat.as_ref().map_or(self.end, |r| r.end);
         while offset < out.len() && self.pos < boundary {
@@ -665,10 +1031,11 @@ impl Player {
                     .chunks_mut(routing::TILE)
                     .enumerate()
                 {
-                    self.render_span(tile, i * routing::TILE);
+                    let i = i * routing::TILE;
+                    self.render_span(tile, i, live, offset + i);
                 }
             } else {
-                self.render_span(&mut out[offset..offset + count], 0);
+                self.render_span(&mut out[offset..offset + count], 0, &[], 0);
             }
             offset += count;
             let mut advanced = count;
@@ -678,7 +1045,7 @@ impl Player {
                 self.pos = range.start;
                 // A full stateless cycle with stable faders is periodic. Copy
                 // within this block instead of rescheduling very short loops.
-                if !processed && !ramping && from == range.start && offset < out.len() {
+                if plain && !processed && !ramping && from == range.start && offset < out.len() {
                     let remaining = out.len() - offset;
                     let base = offset - count;
                     while offset < out.len() {
@@ -687,7 +1054,8 @@ impl Player {
                         offset += n;
                     }
                     self.pos += (remaining % count) as u64;
-                } else if !processed
+                } else if plain
+                    && !processed
                     && ramping
                     && from == range.start
                     && count <= routing::TILE / 2
@@ -704,9 +1072,9 @@ impl Player {
                             tile,
                             range.clone(),
                             advanced,
-                            &self.mixer,
-                            self.monitor.as_deref(),
+                            (&self.mixer, self.monitor.as_deref()),
                             &self.curves,
+                            routing::Link::None,
                         );
                         advanced += tile.len();
                     }
@@ -723,25 +1091,32 @@ impl Player {
             }
         }
         if self.pos == self.end && self.repeat.is_none() {
-            self.drain(&mut out[offset..]);
+            self.drain(out, offset, live);
         }
+        true
     }
     /// Let latency and tails sound after the last source, then stop.
-    fn drain(&mut self, out: &mut [Frame]) {
-        let total = if self.fed {
-            self.latency() as u64 + self.tail()
-        } else {
-            0
+    fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
+        // The owner of a player for keys tells when it is over.
+        let total = match (&self.tap, self.fed) {
+            (Some(_), _) => u64::MAX,
+            // The last frames of the session may have opened up a reverb.
+            (_, true) => self.rest.max(self.latency() as u64 + self.tail()),
+            _ => self.rest,
         };
-        for tile in out.chunks_mut(routing::TILE) {
-            let count = total.saturating_sub(self.drained).min(tile.len() as u64);
+        for tile in out[from..].chunks_mut(routing::TILE) {
+            let count = match live.is_empty() {
+                true => total.saturating_sub(self.drained).min(tile.len() as u64),
+                false => tile.len() as u64,
+            };
             if count == 0 {
                 break;
             }
             self.pos = self.end + self.drained;
-            self.render_span(&mut tile[..count as usize], 0);
+            self.render_span(&mut tile[..count as usize], 0, live, from);
             self.pos = self.end;
             self.drained += count;
+            from += count as usize;
             for trim in self.monitor.iter_mut().flatten().flatten() {
                 trim.advance(count as usize);
             }
@@ -750,7 +1125,14 @@ impl Player {
             self.pause();
         }
     }
-    fn render_span(&mut self, master: &mut [Frame], tile_offset: usize) {
+    /// `from` is the place of these frames in what the inputs send.
+    fn render_span(
+        &mut self,
+        master: &mut [Frame],
+        tile_offset: usize,
+        live: &[&Feed],
+        from: usize,
+    ) {
         if let Some(graph) = &mut self.graph {
             self.fed |= graph.processed;
             graph.clear(master.len());
@@ -803,6 +1185,13 @@ impl Player {
             // live fader transitions only incur per-sample work when active.
             if r.fades.is_none() && r.line.is_empty() && points.is_empty() && !trim.active() {
                 let gains = trim.at(0).map(|g| r.gain * g);
+                if let Some(ch) = r.channel {
+                    for (o, (x, _)) in out[dst..dst + n].iter_mut().zip(sides) {
+                        o[0] += x[ch] * gains[0];
+                        o[1] += x[ch] * gains[1];
+                    }
+                    continue;
+                }
                 for (o, (l, r)) in out[dst..dst + n].iter_mut().zip(sides) {
                     o[0] += l[0] * gains[0];
                     o[1] += r[1] * gains[1];
@@ -810,14 +1199,35 @@ impl Player {
                 continue;
             }
             let mut line = automation::Curve::new(&r.line, src as u64);
+            let [from_left, from_right] = r.channel.map_or([0, 1], |ch| [ch; 2]);
             for (index, (o, (left, right))) in out[dst..dst + n].iter_mut().zip(sides).enumerate() {
                 let level = curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
                 let level = level * line.sample();
                 let gains = trim.at(index + 1);
-                o[0] += left[0] * (r.gain * gains[0]) * level;
-                o[1] += right[1] * (r.gain * gains[1]) * level;
+                o[0] += left[from_left] * (r.gain * gains[0]) * level;
+                o[1] += right[from_right] * (r.gain * gains[1]) * level;
             }
         }
+        let fade = u64::from(self.rate / 200).max(1);
+        if let Some(until) = self.until
+            && next + fade > until
+        {
+            let first = self.pos;
+            let level = |n: usize| until.saturating_sub(first + n as u64).min(fade) as f32;
+            let close = |all: &mut [Frame]| {
+                for (n, x) in all.iter_mut().enumerate() {
+                    *x = x.map(|x| x * (level(n) / fade as f32));
+                }
+            };
+            match &mut self.graph {
+                Some(graph) => {
+                    let all = graph.buffers.iter_mut();
+                    all.for_each(|b| close(&mut b[..master.len()]));
+                }
+                None => close(master),
+            }
+        }
+        let entry = self.entry();
         if let Some(graph) = &mut self.graph
             && !graph.direct_capture
         {
@@ -825,9 +1235,16 @@ impl Player {
                 master,
                 self.pos..next,
                 tile_offset,
-                &self.mixer,
-                self.monitor.as_deref(),
+                (&self.mixer, self.monitor.as_deref()),
                 &self.curves,
+                match (&mut self.tap, live.is_empty()) {
+                    (Some(tap), _) => routing::Link::Tap(tap, from),
+                    (None, true) => routing::Link::None,
+                    (None, false) => {
+                        let since = entry.since + from as u64;
+                        routing::Link::Take(live, from, routing::Entry { since, ..entry })
+                    }
+                },
             );
         }
         self.pos = next;
@@ -841,7 +1258,7 @@ impl Player {
         range: std::ops::Range<u64>,
         mut consume: impl FnMut(u64, &[Frame]) -> Result<()>,
     ) -> Result<()> {
-        self.monitor = None;
+        (self.monitor, self.keys) = (None, None);
         self.repeat = None;
         if self.processed() {
             // Tails and envelopes depend on everything before the range, and
@@ -968,5 +1385,60 @@ fn portable_path(full: &Path, root: &Path) -> PathBuf {
         }
         Ok(relative) => relative.to_owned(),
         Err(_) => full.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_large_file_is_verified_without_being_held() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Long.wav");
+        let mut wav = WavTake::new(File::create_new(&path)?, 2, 48_000)?;
+        (0..9000).try_for_each(|n| wav.write_sample((n % 97) as f32 / 97.))?;
+        wav.finalize()?;
+        drop(wav);
+        let hash = file_sha256(&path)?;
+        let staged = decode_staging(&path, 48_000, Some(&hash), STAGED)?;
+        let read = decode_staging(&path, 48_000, Some(&hash), 0)?;
+        assert_eq!((read.0.len(), read.1), (4500, true));
+        assert!(read == staged);
+        // Longer than a block, and changed once it was verified.
+        let long = dir.path().join("Blocks.wav");
+        let mut wav = WavTake::new(File::create_new(&long)?, 1, 48_000)?;
+        (0..700_000).try_for_each(|n| wav.write_sample((n % 89) as f32 / 89.))?;
+        wav.finalize()?;
+        drop(wav);
+        let original = std::fs::read(&long)?;
+        // It ends where the hashed bytes end, whatever is added to the file.
+        let (_, mut verified) = assets::Verified::new(File::open(&long)?, &long)?;
+        std::fs::write(&long, [&original[..], &[0; 9]].concat())?;
+        let end = std::io::Seek::seek(&mut verified, std::io::SeekFrom::End(0))?;
+        assert_eq!(end, original.len() as u64);
+        for at in [None, Some(1000), Some(2_000_000), Some(original.len() - 1)] {
+            std::fs::write(&long, &original)?;
+            let (hash, verified) = assets::Verified::new(File::open(&long)?, &long)?;
+            assert_eq!(hash, file_sha256(&long)?);
+            if let Some(at) = at {
+                let mut changed = original.clone();
+                changed[at] ^= 1;
+                std::fs::write(&long, changed)?;
+            }
+            let read = wav::stream(verified).and_then(|r| samples(r, 48_000));
+            assert_eq!(read.is_ok(), at.is_none(), "{at:?}");
+            if let Ok((frames, _)) = read {
+                assert!(frames == decode(&long, 48_000, Some(&hash))?.0);
+            }
+        }
+        // Another sample is another file, held or not.
+        let mut bytes = std::fs::read(&path)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes)?;
+        for size in [0, STAGED] {
+            let error = decode_staging(&path, 48_000, Some(&hash), size).unwrap_err();
+            assert!(error.to_string().contains("SHA-256 mismatch"));
+        }
+        Ok(())
     }
 }

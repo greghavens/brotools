@@ -18,7 +18,7 @@ pub(super) enum Position {
     Ticks(i64),
 }
 impl Position {
-    fn decode(raw: u64) -> Result<Self> {
+    pub fn decode(raw: u64) -> Result<Self> {
         if raw & MUSICAL != 0 {
             Ok(Self::Ticks(musical(raw & !MUSICAL)?))
         } else if raw >> 60 == 0 {
@@ -135,6 +135,9 @@ pub(super) struct Document {
     pub plugins: Vec<PluginRef>,
     /// The reason when the mixer could not be read. Edits still open.
     pub mixer: std::result::Result<Option<Mixer>, String>,
+    /// The MIDI playlist that shows the tempo. It is the first one, unless the
+    /// document was made from another one in which that has moved.
+    pub conductor: usize,
 }
 
 impl Document {
@@ -167,6 +170,7 @@ impl Document {
             markers: markers(&c)?,
             plugins,
             mixer,
+            conductor: 0,
         };
         doc.check()?;
         Ok(doc)

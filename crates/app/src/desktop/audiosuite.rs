@@ -12,7 +12,13 @@ use std::collections::BTreeMap;
 const WIDE: f32 = 453.;
 const HEAD: f32 = 84.;
 const FOOT: f32 = 33.;
-const SIZE: egui::Vec2 = vec2(WIDE, HEAD + 300. + FOOT);
+/// The controls of a plug-in and the size of a window around them.
+fn sized(s: &brotools_engine::plugins::Spec) -> (faces::Face, egui::Vec2) {
+    let face = faces::Face::new(s);
+    let high = HEAD + face.size.y.min(faces::TALLEST) + FOOT;
+    let size = vec2(face.size.x.max(WIDE), high);
+    (face, size)
+}
 
 /// Categories in the order of the menu, and the families they hold.
 const CATEGORIES: [(&str, &str); 11] = [
@@ -416,14 +422,17 @@ impl Studio {
         free: bool,
         act: &mut Option<Action>,
     ) -> bool {
-        let name = spec(&own.job.insert.plugin).map_or("", |s| s.name);
+        let Some(s) = spec(&own.job.insert.plugin) else {
+            return false;
+        };
+        let (name, size) = (s.name, sized(s).1);
         let title = format!("AudioSuite: {name}");
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
             .with_app_id("brotools")
-            .with_inner_size(SIZE)
-            .with_min_inner_size(vec2(WIDE, HEAD + 80. + FOOT))
-            .with_max_inner_size(vec2(WIDE, 2_000.))
+            .with_inner_size(size)
+            .with_min_inner_size(vec2(size.x, size.y.min(HEAD + 80. + FOOT)))
+            .with_max_inner_size(vec2(size.x, 2_000.))
             .with_always_on_top();
         let id = egui::ViewportId::from_hash_of(("audiosuite", own.id));
         ctx.show_viewport_immediate(id, builder, |ctx, class| {
@@ -432,7 +441,7 @@ impl Studio {
                 egui::Window::new(&title)
                     .id(egui::Id::new(("audiosuite", own.id)))
                     .open(&mut open)
-                    .default_size(SIZE)
+                    .default_size(size)
                     .show(ctx, |ui| {
                         ui.add_enabled_ui(free, |ui| self.audiosuite(ui, own));
                     });
@@ -462,10 +471,12 @@ impl Studio {
         let Some(s) = spec(&own.job.insert.plugin) else {
             return;
         };
+        let (face, size) = sized(s);
         let (all, _) = ui.allocate_exact_size(
-            vec2(WIDE, ui.available_height().clamp(HEAD + FOOT, 2_000.)),
+            vec2(size.x, ui.available_height().clamp(HEAD + FOOT, 2_000.)),
             egui::Sense::hover(),
         );
+        ui.painter().rect_filled(all, 0., BAR);
         let mut asked = None;
         self.audiosuite_head(ui, all.min, own, s, &mut asked);
         let foot = pos2(all.left(), all.bottom() - FOOT);
@@ -480,16 +491,20 @@ impl Studio {
             p.text(at, Align2::LEFT_CENTER, &self.status, font, RED);
         }
         ui.painter().rect_filled(body, 0., SHADE);
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(8.)));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
         inner.set_clip_rect(body.intersect(ui.clip_rect()));
-        let mut change = None;
+        let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate);
+        let heard = self.suites.preview.as_ref().filter(|p| p.owner == own.id);
+        let heard = heard.and_then(|p| p.play.as_ref()?.inserts.last()?.first()?.as_ref());
+        let depth = heard.map_or(0., |l| l.take_reduction());
+        let mut settled = None;
         egui::ScrollArea::vertical()
             .id_salt(("audiosuite", own.id))
             .auto_shrink(false)
             .show(&mut inner, |ui| {
-                plugins::controls(ui, s, &mut own.job.insert, 0, &mut change);
+                settled = face.show(ui, s, &mut own.job.insert, depth, rate);
             });
-        if let Some(plugins::Change::Structural(_, p, value)) = change {
+        if let Some((p, value)) = settled {
             own.job.insert.set(p, value);
         }
         self.audiosuite_foot(ui, foot, own, s, &mut asked);

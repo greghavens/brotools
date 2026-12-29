@@ -1,0 +1,97 @@
+//! The shell of every window that stays open beside the main one, and the
+//! controls their layouts share.
+use super::*;
+use skin::*;
+
+pub(super) struct Shell<'a> {
+    pub id: egui::Id,
+    pub title: &'a str,
+    pub size: egui::Vec2,
+    pub least: egui::Vec2,
+}
+
+/// Show a window of its own, or one inside the main window where the system
+/// has no others. Returns whether it stays open and a key meant for the session.
+pub(super) fn show(
+    ctx: &egui::Context,
+    shell: &Shell<'_>,
+    mut add: impl FnMut(&mut egui::Ui),
+) -> (bool, Option<Action>) {
+    let builder = egui::ViewportBuilder::default()
+        .with_title(shell.title)
+        .with_app_id("brotools")
+        .with_inner_size(shell.size)
+        .with_min_inner_size(shell.least)
+        .with_always_on_top();
+    let id = egui::ViewportId(shell.id);
+    ctx.show_viewport_immediate(id, builder, |ctx, class| {
+        if class == egui::ViewportClass::Embedded {
+            let mut open = true;
+            egui::Window::new(shell.title)
+                .id(shell.id)
+                .open(&mut open)
+                .default_size(shell.size)
+                .min_size(shell.least)
+                .show(ctx, |ui| add(ui));
+            return (open, None);
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(LIST))
+            .show(ctx, |ui| add(ui));
+        // Letters typed into a field are not commands.
+        let typing = ctx.wants_keyboard_input();
+        ctx.input_mut(|i| {
+            let key = if live::cancel_key(i) {
+                Some(Action::Cancel)
+            } else if live::record_key(i) {
+                Some(Action::Record)
+            } else if typing {
+                None
+            } else if live::play_key(i) {
+                Some(Action::Play)
+            } else {
+                let undo = struck(i, egui::Key::Z).filter(|m| m.command);
+                undo.map(|held| Action::Undo(held.shift))
+            };
+            (!i.viewport().close_requested(), key)
+        })
+    })
+}
+
+/// What was held as this key went down. A quick hand has let go of everything
+/// by the time the frame is drawn, so the frame's own state would mislead.
+pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modifiers> {
+    i.events.iter().find_map(|event| match event {
+        egui::Event::Key {
+            key: this,
+            pressed: true,
+            modifiers,
+            ..
+        } if *this == key => Some(*modifiers),
+        _ => None,
+    })
+}
+/// The choices of a pop-up, which scroll where the window is low.
+pub(super) fn choices(press: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Popup::menu(press).show(|ui| scrolled(ui, add));
+}
+/// Content of a pop-up that is never higher than its window.
+pub(super) fn scrolled(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let room = (ui.ctx().content_rect().height() - 24.).max(16.);
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        // It grows again with its window.
+        .min_scrolled_height(room)
+        .show(ui, add);
+}
+/// A lettered button at an exact place.
+pub(super) fn plate(ui: &mut egui::Ui, at: Rect, face: Key<'_>, word: &str) -> egui::Response {
+    let ink = match (face.enabled && ui.is_enabled(), face.lit) {
+        (false, _) => LABEL.gamma_multiply(0.45),
+        (_, Some(_)) => C::WHITE,
+        _ => C::from_gray(225),
+    };
+    let touch = key(ui, at, face);
+    text(ui, at.center(), Align2::CENTER_CENTER, 10., ink, word);
+    touch
+}

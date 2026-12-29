@@ -2,7 +2,7 @@
 use super::*;
 
 /// A command that is listed in its place and not built yet.
-fn later(ui: &mut egui::Ui, names: &[&str]) {
+pub(super) fn later(ui: &mut egui::Ui, names: &[&str]) {
     for name in names {
         ui.add_enabled(false, egui::Button::new(*name));
     }
@@ -11,8 +11,6 @@ fn later(ui: &mut egui::Ui, names: &[&str]) {
 impl Studio {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let open = self.doc.is_some();
-        let clip = self.selection.is_some();
-        let ranged = self.ranged();
         let mut act = None;
         let mut item = |ui: &mut egui::Ui, on: bool, name: &str, keys: &str, action: Action| {
             let button = egui::Button::new(name).shortcut_text(keys);
@@ -41,7 +39,11 @@ impl Studio {
                 item(ui, open, "Save", "Ctrl+S", Action::Save(false));
                 item(ui, open, "Save As…", "Ctrl+Shift+S", Action::Save(true));
                 item(ui, open, "Save Copy In…", "", Action::RecoveryCopy);
-                later(ui, &["Save As Template…"]);
+                let template = egui::Button::new("Save As Template…");
+                if ui.add_enabled(open, template).clicked() {
+                    ui.close();
+                    self.save_as_template();
+                }
                 if ui
                     .add_enabled(
                         self.revertible(),
@@ -78,54 +80,7 @@ impl Studio {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            ui.menu_button("Edit", |ui| {
-                item(ui, open, "Undo", "Ctrl+Z", Action::Undo(false));
-                item(ui, open, "Redo", "Ctrl+Shift+Z", Action::Undo(true));
-                ui.separator();
-                let any = clip || ranged;
-                item(ui, any, "Cut", "Ctrl+X", Action::Copy(true));
-                item(ui, any, "Copy", "Ctrl+C", Action::Copy(false));
-                item(ui, open, "Paste", "Ctrl+V", Action::Paste);
-                let clear = match ranged {
-                    true => Action::ClearRange,
-                    false => Action::Delete,
-                };
-                item(ui, any, "Clear", "Ctrl+B", clear);
-                later(ui, &["Cut Special", "Copy Special", "Paste Special"]);
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("Select All").shortcut_text("Ctrl+A"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.select_all();
-                }
-                later(ui, &["Selection"]);
-                item(ui, any, "Duplicate", "Ctrl+D", Action::Duplicate);
-                later(ui, &["Repeat…", "Shift…", "Insert Silence", "Snap To"]);
-                later(ui, &["Trim Clip"]);
-                let separate = match ranged {
-                    true => Action::SeparateRange,
-                    false => Action::Split,
-                };
-                item(ui, open, "Separate Clip", "Ctrl+E", separate);
-                later(ui, &["Heal Separation", "Consolidate Clip"]);
-                later(ui, &["Mute Clips", "Strip Silence", "TCE Edit to"]);
-                later(ui, &["Automation"]);
-                ui.menu_button("Fades", |ui| {
-                    for (name, batch, linear) in [
-                        ("Create, Equal Power", false, false),
-                        ("Create, Linear", false, true),
-                        ("Create on Track, Equal Power", true, false),
-                        ("Create on Track, Linear", true, true),
-                    ] {
-                        item(ui, clip, name, "", Action::Crossfade { batch, linear });
-                    }
-                });
-            });
+            ui.menu_button("Edit", |ui| self.edit_menu(ui));
             ui.menu_button("View", |ui| {
                 ui.menu_button("Edit Window Views", |ui| {
                     ui.checkbox(&mut self.show.inserts, "Inserts A-E");
@@ -135,10 +90,24 @@ impl Studio {
                     ui.checkbox(&mut self.show.io, "I/O");
                     ui.checkbox(&mut self.show.color, "Track Color");
                 });
-                later(ui, &["Mix Window Views", "Narrow Mix"]);
+                ui.menu_button("Mix Window Views", |ui| {
+                    let show = &mut self.mixer_show;
+                    ui.checkbox(&mut show.inserts, "Inserts A-E");
+                    ui.checkbox(&mut show.more_inserts, "Inserts F-J");
+                    ui.checkbox(&mut show.sends, "Sends A-E");
+                    ui.checkbox(&mut show.more_sends, "Sends F-J");
+                    ui.checkbox(&mut show.io, "I/O");
+                    ui.checkbox(&mut show.faders, "Meters and Faders");
+                });
+                let narrow = egui::Button::new("Narrow Mix").selected(self.mixer_show.narrow);
+                if ui.add(narrow.shortcut_text("Ctrl+Alt+M")).clicked() {
+                    ui.close();
+                    self.mixer_show.narrow ^= true;
+                }
                 ui.menu_button("Rulers", |ui| {
                     ui.checkbox(&mut self.show.bars, "Bars|Beats");
                     ui.checkbox(&mut self.show.minutes, "Min:Secs");
+                    ui.checkbox(&mut self.show.timecode, "Timecode");
                     ui.checkbox(&mut self.show.samples, "Samples");
                     ui.checkbox(&mut self.show.tempo, "Tempo");
                     ui.checkbox(&mut self.show.meter, "Meter");
@@ -147,49 +116,19 @@ impl Studio {
                 ui.menu_button("Other Displays", |ui| {
                     ui.checkbox(&mut self.show.tracks, "Track List");
                     ui.checkbox(&mut self.show.clips, "Clip List");
-                    later(ui, &["Universe", "MIDI Editor", "Clip Effects"]);
-                });
-                later(ui, &["Clip", "Waveforms", "Transport"]);
-            });
-            ui.menu_button("Track", |ui| {
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("New…").shortcut_text("Ctrl+Shift+N"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.new_tracks();
-                }
-                if ui.button("New Instrument Track").clicked() {
-                    ui.close();
-                    if let Err(e) = self.add_midi(None) {
-                        self.status = format!("Error · {e}");
+                    let universe = egui::Button::new("Universe").selected(self.universe.open);
+                    if ui.add(universe.shortcut_text("Alt+7")).clicked() {
+                        ui.close();
+                        self.universe.open ^= true;
                     }
-                }
-                later(ui, &["Group…", "Duplicate…", "Split Into Mono"]);
-                later(ui, &["Make Inactive", "Delete…", "Freeze", "Commit…"]);
-                later(ui, &["Bounce…"]);
-                if ui
-                    .add_enabled(
-                        open,
-                        egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F"),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.scroll_to_track();
-                }
+                    later(ui, &["MIDI Editor", "Clip Effects"]);
+                });
+                ui.menu_button("Clip", |ui| self.clip_shows(ui));
+                ui.menu_button("Waveforms", |ui| self.waves_menu(ui));
+                ui.menu_button("Transport", |ui| self.floats.parts.choices(ui));
             });
-            ui.menu_button("Clip", |ui| {
-                item(ui, clip, "Mute/Unmute", "Ctrl+M", Action::ToggleClipMute);
-                later(ui, &["Edit Lock/Unlock", "Time Lock/Unlock"]);
-                later(ui, &["Send to Back", "Bring to Front"]);
-                ui.separator();
-                later(ui, &["Group", "Ungroup", "Regroup", "Loop…", "Unloop…"]);
-                later(ui, &["Rename…", "Clip Gain", "Quantize to Grid"]);
-            });
+            ui.menu_button("Track", |ui| self.track_menu(ui));
+            ui.menu_button("Clip", |ui| self.clip_menu(ui));
             ui.menu_button("Event", |ui| {
                 if ui
                     .add_enabled(open, egui::Button::new("Tempo Operations…"))
@@ -198,8 +137,27 @@ impl Studio {
                     ui.close();
                     self.open_tempo();
                 }
-                later(ui, &["Time Operations", "Event Operations"]);
-                later(ui, &["Beat Detective", "Identify Beat…"]);
+                ui.menu_button("Time Operations", |ui| {
+                    for (name, page) in [
+                        ("Time Operations Window", None),
+                        ("Change Meter…", Some(times::Page::Meter)),
+                        ("Insert Time…", Some(times::Page::Insert)),
+                        ("Cut Time…", Some(times::Page::Cut)),
+                    ] {
+                        if ui.add_enabled(open, egui::Button::new(name)).clicked() {
+                            ui.close();
+                            self.open_times(page);
+                        }
+                    }
+                    later(ui, &["Move Song Start…"]);
+                });
+                later(ui, &["Event Operations"]);
+                later(ui, &["Beat Detective"]);
+                let identify = egui::Button::new("Identify Beat…").shortcut_text("Ctrl+I");
+                if ui.add_enabled(open, identify).clicked() {
+                    ui.close();
+                    self.ask_beat();
+                }
                 later(ui, &["Renumber Bars…", "All MIDI Notes Off"]);
             });
             ui.menu_button("AudioSuite", |ui| {
@@ -214,6 +172,10 @@ impl Studio {
                 let playing = self.playback.is_some() && !self.paused;
                 self.cycle.controls(ui, self.end, self.cursor, playing);
                 ui.checkbox(&mut self.meters.ahead, "Pre-Fader Metering");
+                let mut on = !self.editing.apart;
+                if ui.checkbox(&mut on, follow::NAME).changed() {
+                    self.editing.apart = !on;
+                }
                 ui.menu_button("Solo Mode", |ui| {
                     let mut on = true;
                     ui.radio_value(&mut on, true, "SIP (Solo In Place)");
@@ -222,10 +184,28 @@ impl Studio {
                     self.solo.choices(ui);
                     later(ui, &["Momentary"]);
                 });
-                later(ui, &["Destructive Record", "Loop Record", "QuickPunch"]);
+                later(ui, &["Destructive Record"]);
+                let still = self.tape.live.is_none();
+                for (mode, name) in [
+                    (live::Mode::Loop, "Loop Record"),
+                    (live::Mode::Quick, "QuickPunch"),
+                    (live::Mode::Track, "TrackPunch"),
+                ] {
+                    let mut on = self.tape.mode == mode;
+                    let press = ui.add_enabled(still, egui::Checkbox::new(&mut on, name));
+                    if press.changed() {
+                        self.tape.mode = if on { mode } else { live::Mode::Normal };
+                    }
+                }
                 later(ui, &["Pre/Post-Roll", "Dynamic Transport", "Click"]);
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
-                later(ui, &["Edit Window Scrolling", "Delay Compensation"]);
+                ui.menu_button("Edit Window Scrolling", |ui| {
+                    for (mode, name) in scrolling::Mode::ALL {
+                        ui.radio_value(&mut self.scrolling.mode, mode, name);
+                    }
+                    later(ui, &["Center Playhead"]);
+                });
+                later(ui, &["Delay Compensation"]);
             });
             ui.menu_button("Setup", |ui| {
                 later(ui, &["Hardware…"]);
@@ -238,12 +218,24 @@ impl Studio {
                     ui.close();
                     self.open_routes();
                 }
-                later(ui, &["Session", "MIDI"]);
+                let setup = egui::Button::new("Session").selected(self.setup.open);
+                if ui
+                    .add_enabled(open, setup.shortcut_text("Ctrl+2"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.setup.open ^= true;
+                }
+                later(ui, &["MIDI"]);
                 if ui.button("Peripherals…").clicked() {
                     ui.close();
                     self.surfaces.open();
                 }
-                later(ui, &["Preferences…"]);
+                if ui.button("Preferences…").clicked() {
+                    ui.close();
+                    let toggle = &mut self.zooming.toggle;
+                    toggle.draft = Some(toggle.choices);
+                }
             });
             ui.menu_button("Window", |ui| {
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {
@@ -288,7 +280,16 @@ impl Studio {
                     ui.close();
                     self.floats.undo ^= true;
                 }
-                later(ui, &["System Usage", "Color Palette"]);
+                let usage = egui::Button::new("System Usage").selected(self.usage.open);
+                if ui.add(usage).clicked() {
+                    ui.close();
+                    self.usage.open ^= true;
+                }
+                let colors = egui::Button::new("Color Palette").selected(self.palette.open);
+                if ui.add(colors).clicked() {
+                    ui.close();
+                    self.palette.open ^= true;
+                }
             });
             ui.menu_button("Help", |ui| {
                 ui.hyperlink_to("Bro Tools Help", "https://greghavens.github.io/brotools/");

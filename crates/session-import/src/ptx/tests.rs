@@ -8,8 +8,13 @@ use super::{
 use brotools_engine::Session;
 use std::{fs, path::Path};
 
-mod check;
+pub(super) mod check;
+mod index;
+mod links;
 mod mixer;
+mod order;
+mod original;
+mod recordings;
 mod save;
 
 const ORIGIN: u64 = 1_000_000_000_000;
@@ -143,6 +148,73 @@ fn marker(number: u16, name: &str, position: u64, kind: u8) -> Vec<u8> {
     body.extend(position.to_le_bytes());
     block(0x2077, 14, &body)
 }
+/// Lists the blocks the way Pro Tools does: every table, the rows of some, and
+/// blocks further down behind the row they belong to.
+fn add_index(raw: &mut Vec<u8>) {
+    let level = |kind: u16, around: Option<usize>, list: bool, row: usize| {
+        let around = around.map_or(u32::MAX, |a| a as u32);
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend(around.to_le_bytes());
+        out.push(u8::from(list));
+        out.extend((row as u32).to_le_bytes());
+        out
+    };
+    let item = |starts: &[usize]| {
+        let mut out = vec![1];
+        out.extend((starts.len() as u16 * 4).to_le_bytes());
+        out.extend((starts.len() as u16).to_le_bytes());
+        out.extend(starts.iter().flat_map(|s| (*s as u32).to_le_bytes()));
+        out.extend([0; 6]);
+        out
+    };
+    let entry = |levels: &[Vec<u8>], items: &[Vec<u8>]| {
+        let mut out = (levels.len() as u32).to_le_bytes().to_vec();
+        out.extend(levels.concat());
+        out.extend((items.len() as u32).to_le_bytes());
+        out.extend(items.concat());
+        out
+    };
+    let start = |b: &(u16, check::Span)| b.1.0 - 9;
+    let mut entries = Vec::new();
+    for table in check::blocks(raw, (20, raw.len())).iter().skip(1) {
+        let (kind, own) = (table.0, start(table));
+        if ![0x1015, 0x1054, 0x1058, 0x2519, 0x2624].contains(&kind) {
+            entries.push(entry(&[level(kind, None, false, 0)], &[item(&[own])]));
+            continue;
+        }
+        let inside = check::blocks(raw, table.1);
+        // All tracks are listed twice. The list is the second time.
+        let twice = inside.windows(2).position(|w| w[0].1.1 != start(&w[1]));
+        let (rest, rows) = inside.split_at(twice.map_or(0, |n| n + 1));
+        let starts = [own].into_iter().chain(rows.iter().map(start));
+        let items = starts.map(|s| item(&[s])).collect::<Vec<_>>();
+        entries.push(entry(&[level(kind, None, true, 0)], &items));
+        for (n, row) in rows.iter().enumerate() {
+            if let Some(inner) = check::blocks(raw, row.1).first().filter(|_| kind == 0x2624) {
+                let levels = [
+                    level(kind, None, true, n + 1),
+                    level(row.0, Some(own), false, 0),
+                    level(inner.0, Some(start(row)), false, 0),
+                ];
+                entries.push(entry(&levels, &[item(&[start(inner)])]));
+            }
+        }
+        if let Some(first) = rest.first() {
+            let levels = [
+                level(kind, None, false, 0),
+                level(first.0, Some(own), false, 0),
+            ];
+            let same = rest.iter().filter(|b| b.0 == first.0);
+            entries.push(entry(
+                &levels,
+                &[item(&same.map(start).collect::<Vec<_>>())],
+            ));
+        }
+    }
+    let at = raw.len() as u32;
+    raw[27..31].copy_from_slice(&at.to_le_bytes());
+    raw.extend(list(2, &entries));
+}
 fn document(blocks: &[Vec<u8>], seed: u8) -> Vec<u8> {
     let mut raw = b"\x030010111100101011\0\x05".to_vec();
     raw.push(seed);
@@ -154,6 +226,7 @@ fn document(blocks: &[Vec<u8>], seed: u8) -> Vec<u8> {
     format.extend([0; 20]);
     raw.extend(block(0x1028, 10, &format));
     raw.extend(blocks.concat());
+    add_index(&mut raw);
     let step = (0..=255u8)
         .find(|s| s.wrapping_mul(11) == seed.wrapping_neg())
         .unwrap();
@@ -291,17 +364,26 @@ fn listed_sessions_match_a_separate_reading() {
         convert(Path::new(song), Path::new(audio), &out).unwrap();
         let raw = fs::read(song).unwrap();
         println!("{:?}", check::matches(&raw, &out, Path::new(audio)));
+        // Every check from here on makes copies of its own.
+        drop(dir);
         assert!(rewritten(&raw) == raw, "{song} changed");
+        index::is_rebuilt(&raw);
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
+        markers_survive_saving(Path::new(song), Path::new(audio), &raw);
+        names_survive_saving(Path::new(song), Path::new(audio), &raw);
+        order::survives_saving(Path::new(song), Path::new(audio), &raw);
+        automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
+        original::survives_in_place(Path::new(song), Path::new(audio), &raw);
+        recordings::survive_saving(Path::new(song), Path::new(audio), &raw);
     }
 }
 
 /// Joining the sides of a real session changes neither its sound nor its file.
 fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
-    let (before, _) = super::open(song, audio, true, &project).unwrap();
+    let (before, _) = super::open(raw, audio, true, &project).unwrap();
     let mut now = before.clone();
     now.join_sides();
     let sides = |s: &Session| s.tracks.iter().filter(|t| t.balance == -1.).count();
@@ -316,7 +398,7 @@ fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
         now.part_sides(&before) == before,
         "sides differ after parting"
     );
-    let (bytes, lost) = super::save(raw, audio, true, &project, &now).unwrap();
+    let (bytes, lost) = saved(raw, audio, &project, &now);
     assert!(bytes == raw && lost.is_empty(), "{lost:?}");
     let mut pool = brotools_engine::MediaPool::default();
     let mut a = before.audition(&project, &mut pool).unwrap();
@@ -355,10 +437,144 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             moved += 1;
         }
     }
-    let (bytes, lost) = super::save(raw, audio, true, &project, &now).unwrap();
+    let (bytes, lost) = saved(raw, audio, &project, &now);
     println!("{moved} strips saved, {} differences", lost.len());
     lost.iter().take(12).for_each(|l| println!("  {l}"));
+    // An inactive strip is silent whatever its mute says. All else has to go in.
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
+    for line in &lost {
+        let name = line.strip_suffix(": mute");
+        let off = |name: &str| strips.iter().any(|s| s.name == name && !s.active);
+        assert!(name.is_some_and(off), "{line}");
+    }
     assert_eq!(bytes.len(), raw.len());
+}
+/// Moves and renames every marker, and adds one.
+fn markers_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let (mut now, _) = super::open(raw, audio, true, &project).unwrap();
+    let Some(last) = now.locations.last().cloned() else {
+        return;
+    };
+    for place in &mut now.locations {
+        place.start += 12_345;
+        place.name.push('+');
+    }
+    now.locations.push(brotools_engine::Location {
+        number: 999,
+        start: last.start + 48_000,
+        ..last
+    });
+    let (bytes, lost) = saved(raw, audio, &project, &now);
+    println!("{} markers changed", now.locations.len());
+    assert_eq!(lost, Vec::<String>::new());
+    let out = tempfile::tempdir().unwrap();
+    let again = out.path().join("Again.ptx");
+    fs::write(&again, &bytes).unwrap();
+    let folder = out.path().join("New");
+    convert(&again, audio, &folder).unwrap();
+    check::matches(&bytes, &folder, audio);
+}
+/// Gives every track a new name, longer or shorter than the one it had.
+fn names_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let doc = Document::decode(raw).unwrap();
+    let opened = super::assemble(&doc, audio, true, super::Place::Keep(&project)).unwrap();
+    let mut now = opened.session;
+    now.bind_media(&project).unwrap();
+    now.join_sides();
+    let homes = opened.homes.iter().map(|h| h.origin).collect::<Vec<_>>();
+    let mut names = std::collections::HashMap::new();
+    for (n, t) in now.tracks.iter_mut().enumerate() {
+        if t.origin.is_some_and(|o| homes.contains(&o)) {
+            let new = format!("{n}{}", "é".repeat(n % 40));
+            names.insert(std::mem::replace(&mut t.name, new.clone()), new);
+        }
+    }
+    for t in &mut now.tracks {
+        let sends = t.routing.sends.iter_mut().map(|s| &mut s.bus);
+        let keys = t.inserts.iter_mut().filter_map(|i| i.key.as_mut());
+        for to in t.routing.output.iter_mut().chain(sends).chain(keys) {
+            if let Some(new) = names.get(to) {
+                to.clone_from(new);
+            }
+        }
+    }
+    let (bytes, lost) = saved(raw, audio, &project, &now);
+    println!("{} tracks renamed", names.len());
+    assert_eq!(lost, Vec::<String>::new());
+    let out = tempfile::tempdir().unwrap();
+    let again = out.path().join("Again.ptx");
+    fs::write(&again, &bytes).unwrap();
+    let folder = out.path().join("New");
+    convert(&again, audio, &folder).unwrap();
+    check::matches(&bytes, &folder, audio);
+}
+/// Draws on every strip that rests, and lowers one point of those that move.
+fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let doc = Document::decode(raw).unwrap();
+    let opened = super::assemble(&doc, audio, true, super::Place::Keep(&project)).unwrap();
+    let mut now = opened.session;
+    now.bind_media(&project).unwrap();
+    let (mut drawn, mut changed) = (0, 0);
+    let homes = opened.homes.iter().map(|h| h.origin).collect::<Vec<_>>();
+    let tracks = now.tracks.iter_mut();
+    let tracks = tracks.filter(|t| t.origin.is_some_and(|o| homes.contains(&o)));
+    // Ramps are close to the source, not equal. Each strip gets a time of its
+    // own, or the small errors of a track, its bus and its master would add up.
+    for (at, t) in (0..).step_by(400_000).zip(tracks) {
+        let mut points = t.gain_points.to_vec();
+        if points.is_empty() {
+            let point = |frame, gain, step| brotools_engine::GainPoint { frame, gain, step };
+            points = vec![
+                point(at + 1_000, 1., false),
+                point(at + 100_000, 0.25, true),
+                point(at + 200_001, 0.7, false),
+                point(at + 300_000, 0., false),
+            ];
+            t.gain = t.gain.min(1.);
+            drawn += 1;
+        } else {
+            let middle = points.len() / 2;
+            points[middle].gain *= 0.5;
+            changed += 1;
+        }
+        t.gain_points = points.into();
+    }
+    let (bytes, lost) = saved(raw, audio, &project, &now);
+    let count = lost.len();
+    println!("{drawn} lanes drawn, {changed} changed, {count} differences");
+    // The level behind a moving mute is not known. All else has to go in.
+    let mixer = doc.mixer.as_ref().unwrap().as_ref().unwrap();
+    let hidden = |name: &str| {
+        let mut strips = mixer.strips.iter().filter(|s| s.name == name);
+        strips.any(|s| s.main.as_ref().is_some_and(|m| m.mutes.moves()))
+    };
+    for line in &lost {
+        let name = line.strip_suffix(": volume automation");
+        assert!(name.is_some_and(hidden), "{line}");
+    }
+    let out = tempfile::tempdir().unwrap();
+    let again = out.path().join("Again.ptx");
+    fs::write(&again, &bytes).unwrap();
+    let folder = out.path().join("New");
+    convert(&again, audio, &folder).unwrap();
+    check::matches(&bytes, &folder, audio);
+}
+/// The document with these edits, and those it could not take.
+fn saved(raw: &[u8], audio: &Path, project: &Path, now: &Session) -> (Vec<u8>, Vec<String>) {
+    let out = super::save(
+        raw,
+        audio,
+        true,
+        project,
+        now,
+        super::Before::Nothing.into(),
+    )
+    .unwrap();
+    check::indexed(&out.bytes).unwrap();
+    (out.bytes, out.missing)
 }
 fn rewritten(raw: &[u8]) -> Vec<u8> {
     super::tree::Document::read(raw).unwrap().write().unwrap()

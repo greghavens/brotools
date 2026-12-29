@@ -130,6 +130,29 @@ pub(super) fn zone(tool: Tool, clip: Option<Rect>, at: Pos2) -> Zone {
     }
 }
 
+/// A clip that fades from its start to this place, or from there to its end.
+/// A ramp left from before a split moves to the edge the clip has now.
+pub(super) fn fade_to(clip: &Clip, zone: Zone, to: u64) -> Result<Clip> {
+    let mut new = drag_edge(clip, zone, to, None)?;
+    let ahead = zone == Zone::FadeIn;
+    let length = new.fades.map_or(0, |f| match ahead {
+        true => f.fade_in,
+        false => f.fade_out,
+    });
+    let Some(fades) = new.fades.as_mut().filter(|_| length > 0) else {
+        return Err("the other fade takes up the whole clip".into());
+    };
+    match ahead {
+        true => fades.first = clip.offset,
+        false => fades.end = clip.offset + clip.frames,
+    }
+    let room = fades.end.checked_sub(fades.first);
+    if room.is_none_or(|r| r < fades.fade_in.max(fades.fade_out)) {
+        return Err("the other fade goes on past a cut. Remove it first.".into());
+    }
+    Ok(new)
+}
+
 /// A clip with one end or fade dragged to a new place.
 /// `media` is the length of its recording, as far as it is known.
 pub(super) fn drag_edge(clip: &Clip, zone: Zone, to: u64, media: Option<u64>) -> Result<Clip> {
@@ -194,6 +217,12 @@ impl Span {
             head: (track, at),
         }
     }
+    pub fn over(tracks: std::ops::RangeInclusive<usize>, range: &std::ops::Range<u64>) -> Self {
+        Self {
+            anchor: (*tracks.start(), range.start),
+            head: (*tracks.end(), range.end),
+        }
+    }
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
     }
@@ -224,7 +253,7 @@ pub(super) enum Drag {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn clip() -> Clip {
@@ -320,15 +349,15 @@ mod tests {
     }
 
     /// A session with one second of audio on two tracks, drawn in a window.
-    struct Window {
-        ctx: egui::Context,
-        studio: Studio,
-        time: f64,
+    pub struct Window {
+        pub ctx: egui::Context,
+        pub studio: Studio,
+        pub time: f64,
         _dir: tempfile::TempDir,
     }
     impl Window {
-        const WIDTH: f32 = 1_200.;
-        fn new() -> Result<Self> {
+        pub const WIDTH: f32 = 1_200.;
+        pub fn new() -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let mut files = Vec::new();
             for name in ["one.wav", "two.wav"] {
@@ -360,23 +389,65 @@ mod tests {
             window.frame(vec![]);
             Ok(window)
         }
-        fn frame(&mut self, events: Vec<egui::Event>) {
-            self.time += 1.;
+        pub fn frame(&mut self, events: Vec<egui::Event>) {
+            let held = events.iter().find_map(|e| match e {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            });
+            self.run(events, held.unwrap_or_default());
+        }
+        /// What a frame with these events draws.
+        pub fn shapes(&mut self, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+            let all = self.run(events, Default::default()).shapes;
+            all.into_iter().map(|s| s.shape).collect()
+        }
+        /// Whether a frame puts something on the clipboard of the system.
+        pub fn labels(&mut self) -> bool {
+            let out = self.run(vec![], Default::default());
+            let mut all = out.platform_output.commands.iter();
+            all.any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+        }
+        /// Keys that went up again before the frame began.
+        pub fn quick(&mut self, events: Vec<egui::Event>) {
+            self.run(events, Default::default());
+        }
+        fn run(
+            &mut self,
+            events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+        ) -> egui::FullOutput {
+            self.time += 0.4;
             let input = egui::RawInput {
+                modifiers,
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(Self::WIDTH, 600.))),
                 time: Some(self.time),
                 events,
                 ..Default::default()
             };
             let studio = &mut self.studio;
-            let _ = self.ctx.run(input, |ctx| {
+            self.ctx.run(input, |ctx| {
+                // As the window does, with one dialog at a time.
+                if studio.dialog.is_some() {
+                    studio.dialog_window(ctx);
+                } else if studio.freezer.busy() {
+                    studio.freezer_window(ctx);
+                } else if studio.board.dialog.is_some() {
+                    studio.track_dialog(ctx);
+                } else if studio.editing.dialog.is_some() {
+                    studio.edit_dialog(ctx);
+                } else {
+                    studio.times_window(ctx);
+                    if !studio.strip_window(ctx) {
+                        studio.shortcuts(ctx);
+                    }
+                }
                 let frame = egui::Frame::NONE;
                 let panel = egui::CentralPanel::default().frame(frame);
                 panel.show(ctx, |ui| studio.timeline(ui));
-            });
+            })
         }
         /// Where a moment of a track is, `down` being a part of its height.
-        fn at(&self, second: f32, track: usize, down: f32) -> Pos2 {
+        pub fn at(&self, second: f32, track: usize, down: f32) -> Pos2 {
             let show = tracks::Show::default();
             let head = show.header();
             let width = Self::WIDTH - head - GUTTER;
@@ -386,7 +457,7 @@ mod tests {
                 top + 1. + down * (tracks::MEDIUM - 2.),
             )
         }
-        fn drag(&mut self, from: Pos2, to: Pos2) {
+        pub fn drag(&mut self, from: Pos2, to: Pos2) {
             let button = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -399,14 +470,15 @@ mod tests {
             self.frame(vec![egui::Event::PointerMoved(to)]);
             self.frame(vec![button(to, false)]);
             self.frame(vec![]);
+            self.frame(vec![]);
         }
-        fn clips(&self, track: usize) -> Vec<(u64, u64, u64)> {
+        pub fn clips(&self, track: usize) -> Vec<(u64, u64, u64)> {
             let doc = self.studio.doc.as_ref().unwrap();
             let clips = doc.tracks[track].clips.iter();
             clips.map(|c| (c.start, c.offset, c.frames)).collect()
         }
     }
-    fn near(a: u64, b: u64) {
+    pub fn near(a: u64, b: u64) {
         assert!(a.abs_diff(b) < 150, "{a} is not near {b}");
     }
 

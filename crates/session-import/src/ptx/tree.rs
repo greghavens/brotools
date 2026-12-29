@@ -3,12 +3,12 @@
 use super::container::{Block, Container};
 use brotools_engine::Result;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Part {
     Bytes(Vec<u8>),
     Node(Node),
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Node {
     pub kind: u16,
     version: u16,
@@ -53,6 +53,18 @@ impl Node {
             _ => Err(format!("session block {:#x} is too short", self.kind).into()),
         }
     }
+    /// All of the contents as bytes. Numbers can look like the start of a child.
+    pub fn flat(&mut self) -> Result<&mut Vec<u8>> {
+        let mut all = Vec::new();
+        for part in &self.parts {
+            match part {
+                Part::Bytes(bytes) => all.extend(bytes),
+                Part::Node(node) => node.write(&mut all)?,
+            }
+        }
+        self.parts = vec![Part::Bytes(all)];
+        self.head(0)
+    }
     /// Adds rows to a list, or puts them in place of the ones there. The list
     /// says how many it has at `count`, with the rows right behind.
     pub fn refill(&mut self, count: usize, kind: u16, rows: Vec<Self>, anew: bool) -> Result<()> {
@@ -75,6 +87,14 @@ impl Node {
             .splice(keep..first + had, rows.into_iter().map(Part::Node));
         self.head(start)?[count..].copy_from_slice(&total.to_le_bytes());
         Ok(())
+    }
+    /// Bytes it takes in the document.
+    pub fn size(&self) -> usize {
+        let part = |p: &Part| match p {
+            Part::Bytes(bytes) => bytes.len(),
+            Part::Node(node) => node.size(),
+        };
+        9 + self.parts.iter().map(part).sum::<usize>()
     }
     fn read(data: &[u8], block: &Block) -> Self {
         let version = block.body.start - 8;
@@ -116,8 +136,13 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Document {
     head: Vec<u8>,
+    /// Where the original has its index.
+    pointer: Option<u32>,
+    /// Bytes it may take.
+    pub most: usize,
     pub tables: Vec<Node>,
 }
 impl Document {
@@ -126,6 +151,8 @@ impl Document {
         let read = |b| Node::read(c.data(), b);
         Ok(Self {
             head: raw[..super::container::HEADER].to_vec(),
+            pointer: super::index::pointer(c.data()),
+            most: super::container::MAX_BYTES as usize,
             tables: c.blocks.iter().map(read).collect(),
         })
     }
@@ -133,14 +160,25 @@ impl Document {
         let table = self.tables.iter_mut().find(|t| t.kind == kind);
         table.ok_or_else(|| format!("the session has no block {kind:#x}").into())
     }
+    /// Bytes that can be added before the document gets too large to open. None
+    /// if it is already.
+    pub fn room(&self) -> Option<usize> {
+        let used = self.tables.iter().map(Node::size).sum::<usize>() + self.head.len();
+        self.most.checked_sub(used)
+    }
     pub fn write(&self) -> Result<Vec<u8>> {
         let mut out = self.head.clone();
+        if self.room().is_none() {
+            return Err("the session document gets too large".into());
+        }
         for table in &self.tables {
             table.write(&mut out)?;
         }
-        if out.len() as u64 > super::container::MAX_BYTES {
-            return Err("session document exceeds 512 MiB".into());
-        }
+        #[cfg(test)]
+        let old = out.clone();
+        let out = super::index::refresh(out, self.pointer)?;
+        #[cfg(test)]
+        super::tests::check::written(old, &out, self.pointer);
         // The mask undoes itself. The first page has none, so the header stays.
         Ok(super::container::unmask(&out))
     }

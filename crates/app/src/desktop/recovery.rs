@@ -1,6 +1,7 @@
 //! Non-destructive autosaves. Only the launching editor can retire its own snapshots.
 use super::*;
 use brotools_engine::file_sha256;
+use brotools_session_import::Original;
 use std::{
     fs,
     time::{SystemTime, UNIX_EPOCH},
@@ -38,9 +39,11 @@ pub(super) fn available() -> bool {
 struct Snapshot {
     path: PathBuf,
     digest: String,
+    /// What a Pro Tools session needs to find back to its file.
+    beside: Vec<(PathBuf, String)>,
 }
 impl Snapshot {
-    fn write(dir: &Path, doc: &Session, from: &Path) -> Result<Self> {
+    fn write(dir: &Path, doc: &Session, from: &Path, file: Option<&Original>) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let label: String = from
             .file_stem()
@@ -52,16 +55,29 @@ impl Snapshot {
             .collect();
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = dir.join(format!("{stamp}-{}-{label}{SUFFIX}", std::process::id()));
+        let kept = file.map(|f| f.keep_beside(&path)).transpose()?;
+        let beside = kept.into_iter().flatten();
+        let beside = beside.map(|p| file_sha256(&p).map(|digest| (p, digest)));
+        let beside = beside.collect::<Result<_>>()?;
         doc.save_recovery_copy(from, &path)?;
         let digest = file_sha256(&path)?;
-        Ok(Self { path, digest })
+        Ok(Self {
+            path,
+            digest,
+            beside,
+        })
     }
     fn retire(&self) -> Result<()> {
-        if self.path.try_exists()?
-            && fs::symlink_metadata(&self.path)?.is_file()
-            && file_sha256(&self.path)? == self.digest
-        {
-            fs::remove_file(&self.path)?;
+        let own = std::iter::once((&self.path, &self.digest));
+        let own = own.chain(self.beside.iter().map(|(path, digest)| (path, digest)));
+        for (path, digest) in own {
+            if path.try_exists()? {
+                if !fs::symlink_metadata(path)?.is_file() || file_sha256(path)? != *digest {
+                    // Someone edited it, and may need the rest.
+                    break;
+                }
+                fs::remove_file(path)?;
+            }
         }
         Ok(())
     }
@@ -117,12 +133,14 @@ impl Recovery {
         }
         self.retry_cleanup();
     }
-    fn start(&mut self, doc: Session, from: PathBuf) -> Result<()> {
+    fn start(&mut self, doc: Session, from: PathBuf, file: Option<Original>) -> Result<()> {
         let dir = root()?;
         self.job = Some(
             thread::Builder::new()
                 .name("session-autosave".into())
-                .spawn(move || Snapshot::write(&dir, &doc, &from).map_err(|e| e.to_string()))?,
+                .spawn(move || {
+                    Snapshot::write(&dir, &doc, &from, file.as_ref()).map_err(|e| e.to_string())
+                })?,
         );
         self.due = None;
         Ok(())
@@ -151,6 +169,12 @@ impl Studio {
         Ok(())
     }
 
+    /// Writes an autosave the way the timer does. Returns its path.
+    #[cfg(test)]
+    pub(super) fn autosave_into(&self, dir: &Path) -> Result<PathBuf> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        Ok(Snapshot::write(dir, doc, &self.path, self.original.as_ref())?.path)
+    }
     pub(super) fn poll_recovery(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.recovery.job {
             if !job.is_finished() {
@@ -173,7 +197,8 @@ impl Studio {
         if !self.dirty() {
             self.recovery.clean();
         } else if let Some(doc) = &self.doc {
-            if let Err(e) = self.recovery.start(doc.clone(), self.path.clone()) {
+            let file = self.original.clone();
+            if let Err(e) = self.recovery.start(doc.clone(), self.path.clone(), file) {
                 self.recovery.error = Some(format!("Autosave unavailable · {e}"));
                 self.recovery.due = Some(Instant::now() + Duration::from_secs(15));
             }
@@ -195,6 +220,7 @@ mod tests {
             pending: vec![Snapshot {
                 digest: file_sha256(&path)?,
                 path: path.clone(),
+                beside: vec![],
             }],
             ..Default::default()
         };
@@ -215,8 +241,8 @@ mod tests {
         let mut studio = Studio::default();
         studio.add_midi(None)?;
         let doc = studio.doc.as_ref().unwrap();
-        let other = Snapshot::write(dir.path(), doc, &path)?;
-        let own = Snapshot::write(dir.path(), doc, &path)?;
+        let other = Snapshot::write(dir.path(), doc, &path, None)?;
+        let own = Snapshot::write(dir.path(), doc, &path, None)?;
         assert!(is_snapshot(&own.path));
         let mut restored = Studio::default();
         restored.run(Action::Open(own.path.clone()))?;
