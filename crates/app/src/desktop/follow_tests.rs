@@ -447,7 +447,7 @@ fn what_a_trim_cut_off_does_not_hold_a_clip_back() -> Result<()> {
 }
 #[test]
 fn too_many_pieces_are_refused_before_they_are_laid_out() -> Result<()> {
-    let mut w = window(true)?;
+    let w = window(true)?;
     let mut was = doc(&w);
     was.tracks[0].clips = pieces(&was, 0, &[(0, 100)]);
     was.tracks[1].clips = vec![];
