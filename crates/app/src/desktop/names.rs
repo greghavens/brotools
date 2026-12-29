@@ -79,7 +79,7 @@ impl Naming {
 }
 
 /// Of the text fields for a batch.
-const WIDE: f32 = 230.;
+const WIDE: egui::Vec2 = vec2(230., 18.);
 fn optional(ui: &mut egui::Ui, name: &str, text: &mut Option<String>) {
     let mut on = text.is_some();
     if ui.checkbox(&mut on, name).changed() {
@@ -87,7 +87,7 @@ fn optional(ui: &mut egui::Ui, name: &str, text: &mut Option<String>) {
     }
     let mut none = String::new();
     let edit = TextEdit::singleline(text.as_mut().unwrap_or(&mut none));
-    ui.add_enabled(on, edit.desired_width(WIDE));
+    ui.add_enabled_ui(on, |ui| ui.add_sized(WIDE, edit));
 }
 pub(super) fn batch(ui: &mut egui::Ui, how: &mut BatchRename, ok: &mut bool, done: &mut bool) {
     ui.input_mut(|i| {
@@ -107,13 +107,12 @@ pub(super) fn batch(ui: &mut egui::Ui, how: &mut BatchRename, ok: &mut bool, don
     ui.add_enabled_ui(r.on, |ui| {
         egui::Grid::new("replace").show(ui, |ui| {
             ui.label("Find:");
-            ui.add_enabled(
-                !r.clear,
-                TextEdit::singleline(&mut r.find).desired_width(WIDE),
-            );
+            ui.add_enabled_ui(!r.clear, |ui| {
+                ui.add_sized(WIDE, TextEdit::singleline(&mut r.find))
+            });
             ui.end_row();
             ui.label("Replace:");
-            ui.add(TextEdit::singleline(&mut r.with).desired_width(WIDE));
+            ui.add_sized(WIDE, TextEdit::singleline(&mut r.with));
             ui.end_row();
         });
         ui.horizontal(|ui| {
