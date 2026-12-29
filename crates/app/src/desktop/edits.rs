@@ -4,7 +4,8 @@ use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::timecode::Timecode;
 use brotools_engine::{
-    Clip, Clips, FadeShape, Locked, LoopTo, Naming, Silence, Snap, Strip, Trim, Unloop,
+    Clip, Clips, FadeShape, Locked, LoopTo, Meter, Naming, Reach, Realign, Silence, Snap, Strip,
+    Trim, Unloop,
     midi::{Grid, Score},
 };
 use brotools_engine::{Container, Depth, PanDepth};
@@ -65,6 +66,8 @@ pub(super) enum Command {
     ToMain,
     /// Automation without its clips.
     Special(special::Special),
+    /// A meter from this bar on.
+    Meter(u64, Meter, Reach, Realign),
     /// Silences as the Strip Silence window found them.
     Strip(Vec<Silence>, Strip, Option<Naming>),
 }
@@ -131,6 +134,7 @@ pub(super) struct Editing {
     pub strip: Option<strip::Window>,
     /// The selection that the last trim by nudging left, and its clips.
     pub trims: Option<(tools::Span, nudge::Held)>,
+    pub times: Option<times::Window>,
     /// The user allowed the edit under way to change locked clips.
     allow: bool,
     /// The selection as it is, and the one before it.
@@ -785,6 +789,11 @@ impl Studio {
         let shuffle = self.mode == tools::Mode::Shuffle;
         let follow = !self.editing.apart;
         Ok(match command {
+            Command::Meter(bar, meter, reach, realign) => {
+                doc.change_meter(*bar, *meter, *reach, *realign)?;
+                let status = format!("{}/{} from bar {bar}", meter.beats, meter.unit);
+                status.as_str().into()
+            }
             Command::EditLock => {
                 let on = doc.toggle_edit_lock(self.work()?.whole()?)?;
                 if on { "Edit locked" } else { "Edit unlocked" }.into()

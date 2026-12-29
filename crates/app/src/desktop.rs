@@ -47,6 +47,7 @@ mod strip;
 mod surfaces;
 mod templates;
 mod tempo;
+mod times;
 mod toolbar;
 mod tools;
 mod tracks;
@@ -1186,7 +1187,16 @@ impl Studio {
                 }
             }
             Action::Recall(done) => self.travel(done)?,
-            Action::Command(command) => self.command(command)?,
+            Action::Command(command) => {
+                let bar = match command {
+                    edits::Command::Meter(bar, ..) => Some(bar),
+                    _ => None,
+                };
+                self.command(command)?;
+                if let Some(bar) = bar {
+                    self.metered(bar)?;
+                }
+            }
             Action::Split => self.command(edits::Command::Split)?,
             Action::Delete => self.command(edits::Command::Delete)?,
             Action::ToggleClipMute => self.command(edits::Command::Mute)?,
@@ -3079,6 +3089,7 @@ impl eframe::App for Studio {
                 self.action(Action::Import(files, false));
             }
             free = true;
+            self.times_window(ctx);
             if !self.strip_window(ctx) {
                 self.shortcuts(ctx);
             }

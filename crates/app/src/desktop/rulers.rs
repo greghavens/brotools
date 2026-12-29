@@ -164,7 +164,13 @@ impl<'a> Bars<'a> {
         let m = self.meter(bar);
         fine(m.tick) + u128::from(bar.saturating_sub(m.bar)) * m.length(self.ppq)
     }
-    fn first(&self, bar: u64) -> u64 {
+    /// The bar that begins closest to a frame.
+    pub fn near(&self, frame: u64) -> u64 {
+        let bar = self.place(frame).0;
+        let back = frame.saturating_sub(self.first(bar));
+        bar + u64::from(self.first(bar + 1).saturating_sub(frame) <= back)
+    }
+    pub fn first(&self, bar: u64) -> u64 {
         self.frame(narrow(self.edge(bar).div_ceil(FINE)))
     }
     /// The bar at a tick.
