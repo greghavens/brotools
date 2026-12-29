@@ -225,17 +225,22 @@ impl Session {
             doc.put_frames(from, long, samples)
         })
     }
-    /// Take these ticks out of the bars.
+    /// Take these ticks out of the bars. Meters in them go, and what follows
+    /// takes the one that counts ahead of them.
     pub(super) fn take_ticks(&mut self, range: Range<u64>, realign: Realign) -> Result<()> {
         self.staged(|doc| {
             let mut song = doc.gathered();
             let length = range.end - range.start;
             let mut events = Vec::new();
-            // What counts behind the range goes on counting there.
+            // The last tempo in the range goes on counting behind it.
             let mut last = std::collections::BTreeMap::new();
             for mut e in song.events {
                 let goes = realign != Realign::Meter || e.meta == Some(METER);
                 if goes && range.contains(&e.tick) {
+                    // Nothing counts ahead of what the session begins with.
+                    if e.meta == Some(METER) && e.tick > 0 {
+                        continue;
+                    }
                     e.tick = range.start;
                     last.insert(e.meta, e);
                     continue;
