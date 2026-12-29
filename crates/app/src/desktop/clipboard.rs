@@ -173,7 +173,13 @@ impl Audio {
         Ok(Pasted { span, clips: made })
     }
 
-    pub fn paste(&self, doc: &mut Session, destination: usize, at: u64) -> Result<(usize, usize)> {
+    /// The new clip on this track, and all new ones.
+    pub fn paste(
+        &self,
+        doc: &mut Session,
+        destination: usize,
+        at: u64,
+    ) -> Result<((usize, usize), Clips)> {
         let Self::Clip(clips) = self else {
             return Err("copy a clip first".into());
         };
@@ -207,12 +213,14 @@ impl Audio {
         let selected = (destination, track.clips.len());
         let mut copies = clips.clone();
         doc.renew_groups(&mut copies)?;
+        let mut made = Clips::new();
         for (&i, mut clip) in tracks.iter().zip(copies) {
             at.checked_add(clip.frames)
                 .ok_or("paste exceeds timeline")?;
             clip.start = at;
+            made.insert((i, doc.tracks[i].clips.len()));
             doc.tracks[i].clips.push(clip);
         }
-        Ok(selected)
+        Ok((selected, made))
     }
 }
