@@ -53,6 +53,8 @@ pub(super) struct Window {
     ruler_only: bool,
     samples: bool,
     seen: Option<Seen>,
+    /// The next bar to get a meter, though the cursor may not go that far.
+    next: Option<u64>,
     /// What the number of new bars was worked out for, and what came out.
     fitted: Option<(u64, u64, Meter, u64)>,
 }
@@ -95,6 +97,7 @@ impl Default for Window {
             ruler_only: false,
             samples: true,
             seen: None,
+            next: None,
             fitted: None,
         }
     }
@@ -115,6 +118,7 @@ impl Window {
             self.length = rulers::show_length(units, from, to, bars);
             self.frames = Some(from..to);
             (self.seen, self.fitted) = (Some(seen), None);
+            self.bar = self.next.take().unwrap_or(self.bar);
         }
         let new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
         let now = (self.bar, self.old, self.meter, new);
@@ -368,13 +372,11 @@ impl Studio {
         if window.to == To::Next
             && let Some(doc) = &self.doc
         {
-            window.bar = bar + 1;
-            let at = Bars::new(doc, &self.score).first(window.bar);
+            window.next = Some(bar + 1);
+            let at = Bars::new(doc, &self.score).first(bar + 1);
             (self.span, self.selection) = (None, None);
             // The cursor goes no further than the session does.
             let at = at.min(self.end);
-            let seen = Seen::new(doc, &Bars::new(doc, &self.score), at..at);
-            (window.seen, window.fitted) = (Some(seen), None);
             self.editing.times = Some(window);
             return self.run(Action::Seek(at));
         }
@@ -430,6 +432,30 @@ mod tests {
         w.studio.run(Action::Undo(false))?;
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, was);
+        Ok(())
+    }
+    #[test]
+    fn all_pages_go_on_to_the_next_bar() -> Result<()> {
+        let mut w = Shown::new()?;
+        w.studio.cursor = u64::from(w.studio.doc.as_ref().unwrap().sample_rate) * 2;
+        open(&mut w);
+        let mut held = 0;
+        for bar in 3..40 {
+            press(&mut w, |t| {
+                (t.meter, t.to, t.samples) = (THREE, To::Next, false);
+            });
+            let window = w.studio.editing.times.as_ref().unwrap();
+            assert_eq!(window.bar, bar, "{}", w.studio.status);
+            let bars = Bars::new(w.studio.doc.as_ref().unwrap(), &w.studio.score);
+            let at = w.studio.cursor;
+            // Insert and Cut Time start at the cursor, which stops at the end
+            // of the session. The bar to get a meter goes on.
+            assert_eq!(window.from, bars.written(at));
+            assert_eq!(window.frames, Some(at..bars.turned(at, true)));
+            assert_eq!(at, bars.first(bar).min(w.studio.end));
+            held += u32::from(at == w.studio.end);
+        }
+        assert!(held > 1, "the end was not reached");
         Ok(())
     }
     #[test]
