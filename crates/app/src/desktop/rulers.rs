@@ -123,12 +123,9 @@ impl<'a> Bars<'a> {
             Ok(bar @ 1..) => self.edge(bar) as i128,
             _ => i128::from(bar - 1) * first,
         };
-        let ahead = self.score.start().saturating_sub(at);
+        let ahead = self.ahead(at);
         let (bar, place) = if ahead > 0 {
-            // To the nearest tick, as behind the first bar.
-            let tick = u128::from(self.score.tempo_events()[0].2) * u128::from(self.rate);
-            let past = u128::from(ahead) * u128::from(self.ppq) * 1_000_000;
-            let place = -(fine(narrow((past + tick / 2) / tick)) as i128);
+            let place = -(fine(ahead) as i128);
             (place.div_euclid(first) as i64 + 1, place)
         } else {
             let tick = self.tick(at);
@@ -138,6 +135,27 @@ impl<'a> Bars<'a> {
         let to = if later { bar + by } else { bar - by };
         let there = (edge(to) + place - edge(bar)).min(edge(to + 1));
         (narrow((there - place).unsigned_abs()), FINE as u32)
+    }
+    /// Ticks from here to the first bar, to the nearest as behind it. The first
+    /// tempo also holds before it.
+    fn ahead(&self, frame: u64) -> u64 {
+        let ahead = self.score.start().saturating_sub(frame);
+        if ahead == 0 {
+            return 0;
+        }
+        let tick = u128::from(self.score.tempo_events()[0].2) * u128::from(self.rate);
+        let past = u128::from(ahead) * u128::from(self.ppq) * 1_000_000;
+        narrow((past + tick / 2) / tick)
+    }
+    /// The frame of the tick closest to this one, also ahead of the first bar.
+    pub fn whole(&self, frame: u64) -> u64 {
+        let ahead = self.ahead(frame);
+        if ahead == 0 {
+            return self.frame(self.tick(frame));
+        }
+        let tick = u128::from(self.score.tempo_events()[0].2) * u128::from(self.rate);
+        let past = u128::from(ahead) * tick / (u128::from(self.ppq) * 1_000_000);
+        self.score.start().saturating_sub(narrow(past))
     }
     pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
@@ -212,20 +230,34 @@ impl<'a> Bars<'a> {
     }
     /// Bars that fit into a length, then what is left. It has no first bar.
     pub fn length(&self, from: u64, to: u64) -> String {
-        let (from, to) = (self.tick(from), self.tick(to));
-        let (first, last) = (self.bar(from), self.bar(to.max(from)));
-        let into = fine(from) - self.edge(first);
+        let to = to.max(from);
+        // Ahead of the first bar there are more like it, as many as it takes.
+        let own = self.meters[0].length(self.ppq);
+        let more = fine(self.ahead(from)).div_ceil(own);
+        let (lead, more) = (more * own, narrow(more));
+        let place = |at| lead + fine(self.tick(at)) - fine(self.ahead(at));
+        let edge = |bar: u64| match bar.checked_sub(more) {
+            Some(bar @ 1..) => lead + self.edge(bar),
+            _ => u128::from(bar - 1) * own,
+        };
+        let bar = |place: u128| match place.checked_sub(lead) {
+            Some(place) => more + self.bar(narrow(place / FINE)),
+            None => narrow(place / own) + 1,
+        };
+        let (from, to) = (place(from), place(to));
+        let (first, last) = (bar(from), bar(to));
+        let into = from - edge(first);
         // The same place in a later bar, or the end of a shorter one.
-        let along = |bar| (self.edge(bar) + into).min(self.edge(bar + 1));
-        let reached = if last > first && along(last) > fine(to) {
+        let along = |bar| (edge(bar) + into).min(edge(bar + 1));
+        let reached = if last > first && along(last) > to {
             last - 1
         } else {
             last
         };
-        let left = fine(to).saturating_sub(along(reached));
+        let left = to.saturating_sub(along(reached));
         // A shorter bar passes the rest on to the one behind it.
-        let bar = reached + u64::from(along(reached) == self.edge(reached + 1));
-        let (beats, ticks) = self.beats(self.meter(bar), left);
+        let bar = reached + u64::from(along(reached) == edge(reached + 1));
+        let (beats, ticks) = self.beats(self.meter(bar.saturating_sub(more)), left);
         format!("{}|{beats}|{ticks:03}", reached - first)
     }
     /// The frame of a place, whatever its bar has room for.
