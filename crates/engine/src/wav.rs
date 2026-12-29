@@ -120,13 +120,20 @@ fn time_reference(path: &Path) -> Result<u64> {
 
 /// Bytes of a chunk that holds nothing but a time reference.
 const TIMED: usize = 602;
+const BUFFER: usize = 1 << 16;
 /// Bytes ahead of the audio in a file from `WavTake`.
 pub const HEAD: u32 = 12 + 8 + TIMED as u32 + 8 + 16 + 8;
 
 /// Writes a float WAV with room ahead of the audio for a time reference. That
 /// is usually known only afterwards, when no size should change any more.
+///
+/// It buffers by itself, so after an error it knows what `out` holds. Nothing
+/// may be written then but `mend`.
 pub struct WavTake<W: Write + Seek> {
     out: W,
+    align: u16,
+    held: Vec<u8>,
+    /// Bytes of audio in `out`.
     bytes: u32,
 }
 impl<W: Write + Seek> WavTake<W> {
@@ -145,30 +152,67 @@ impl<W: Write + Seek> WavTake<W> {
         head.extend(align.to_le_bytes());
         head.extend(b"\x20\0data\0\0\0\0");
         out.write_all(&head)?;
-        Ok(Self { out, bytes: 0 })
+        Ok(Self {
+            out,
+            align,
+            held: Vec::with_capacity(BUFFER),
+            bytes: 0,
+        })
     }
     pub fn write_sample(&mut self, x: f32) -> Result<()> {
-        let bytes = self.bytes.checked_add(4);
-        let bytes = bytes.filter(|b| b.checked_add(HEAD).is_some());
-        let bytes = bytes.ok_or("the recording exceeds one WAV")?;
-        self.out.write_all(&x.to_le_bytes())?;
-        self.bytes = bytes;
+        let whole = u64::from(HEAD) + u64::from(self.bytes) + self.held.len() as u64 + 4;
+        if whole > u64::from(u32::MAX) {
+            return Err("the recording exceeds one WAV".into());
+        }
+        self.held.extend(x.to_le_bytes());
+        if self.held.len() >= BUFFER {
+            self.pour()?;
+        }
         Ok(())
     }
-    /// Bring the header up to date with what was written so far.
-    pub fn flush(&mut self) -> Result<()> {
-        // The audio first, so that no header counts what is not there.
-        self.out.flush()?;
+    fn pour(&mut self) -> Result<()> {
+        let mut done = 0;
+        while done < self.held.len() {
+            match self.out.write(&self.held[done..]) {
+                Ok(0) => return Err("the disk takes no more".into()),
+                Ok(n) => {
+                    done += n;
+                    self.bytes += n as u32;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.held.clear();
+        Ok(())
+    }
+    /// Have the header count so much audio.
+    fn count(&mut self, bytes: u32) -> Result<()> {
         self.out.seek(SeekFrom::Start(4))?;
-        self.out.write_all(&(HEAD - 8 + self.bytes).to_le_bytes())?;
+        self.out.write_all(&(HEAD - 8 + bytes).to_le_bytes())?;
         self.out.seek(SeekFrom::Start(u64::from(HEAD) - 4))?;
-        self.out.write_all(&self.bytes.to_le_bytes())?;
-        self.out.seek(SeekFrom::End(0))?;
+        self.out.write_all(&bytes.to_le_bytes())?;
+        self.out.seek(SeekFrom::Start(u64::from(HEAD + bytes)))?;
         self.out.flush()?;
         Ok(())
     }
-    pub fn finalize(mut self) -> Result<()> {
+    /// Bring the file up to date with what was written so far.
+    pub fn flush(&mut self) -> Result<()> {
+        let bytes = u64::from(self.bytes) + self.held.len() as u64;
+        if !bytes.is_multiple_of(self.align.into()) {
+            return Err("the last frame is incomplete".into());
+        }
+        // The audio first, so that no header counts what is not there.
+        self.pour()?;
+        self.count(self.bytes)
+    }
+    pub fn finalize(&mut self) -> Result<()> {
         self.flush()
+    }
+    /// After an error, have the header count every whole frame that was
+    /// written before it.
+    pub fn mend(mut self) -> Result<()> {
+        self.count(self.bytes - self.bytes % u32::from(self.align))
     }
 }
 
