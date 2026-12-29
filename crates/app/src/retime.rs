@@ -1,7 +1,6 @@
 //! Resamples a finished take onto the playback clock when capture ran on its own.
 use super::*;
 use brotools_engine::WavTake;
-use std::io::BufWriter;
 
 /// Which captured frame was heard with each playback frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,8 +85,7 @@ pub fn retime(path: &Path, file: &std::fs::File, warp: Warp) -> Result<u64> {
     let mut samples = wav.samples::<f32>();
     let mut ring = vec![[0f32; RING]; channels];
     let mut read = 0i64;
-    let out = BufWriter::new(file);
-    let mut out = WavTake::new(out, spec.channels, spec.sample_rate)?;
+    let mut out = WavTake::new(file, spec.channels, spec.sample_rate)?;
     for frame in 0..length {
         let at = warp.source(frame);
         let whole = at.floor();
