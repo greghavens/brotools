@@ -961,8 +961,13 @@ impl Studio {
             .is_some_and(|t| t.failed() || t.reached_out() || live.stopping.is_some_and(overdue));
         let ending = over || live.stopping.is_some();
         // A pass that was never punched leaves nothing.
+        if over {
+            // More may have come in since.
+            live.follow();
+        }
         let unused = live.unused();
-        live.cancelled |= ending && unused;
+        // Of any other take the last audio may still be on its way in.
+        live.cancelled |= unused && (over || ending && live.button.is_some());
         let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
             live.stop();
