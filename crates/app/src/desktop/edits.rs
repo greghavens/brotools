@@ -4,8 +4,8 @@ use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::timecode::Timecode;
 use brotools_engine::{
-    Clip, Clips, FadeShape, Locked, LoopTo, Meter, Naming, Reach, Realign, Silence, Snap, Strip,
-    Trim, Unloop,
+    Clip, Clips, FadeShape, Locked, LoopTo, Meter, Naming, Place, Reach, Realign, Shifts, Silence,
+    Snap, Strip, Trim, Unloop,
     midi::{Grid, Score},
 };
 use brotools_engine::{Container, Depth, PanDepth};
@@ -68,6 +68,10 @@ pub(super) enum Command {
     Special(special::Special),
     /// A meter from this bar on.
     Meter(u64, Meter, Reach, Realign),
+    InsertTime(Place, Place, Option<Meter>, Realign),
+    CutTime(Place, Place, Realign),
+    InsertFrames(Range<u64>, Shifts),
+    CutFrames(Range<u64>, Shifts),
     /// Silences as the Strip Silence window found them.
     Strip(Vec<Silence>, Strip, Option<Naming>),
 }
@@ -793,6 +797,24 @@ impl Studio {
                 doc.change_meter(*bar, *meter, *reach, *realign)?;
                 let status = format!("{}/{} from bar {bar}", meter.beats, meter.unit);
                 status.as_str().into()
+            }
+            Command::InsertTime(from, to, meter, realign) => {
+                doc.insert_time(*from, *to, *meter, *realign)?;
+                let status = format!("Time inserted at {}|{}", from.bar, from.beat);
+                status.as_str().into()
+            }
+            Command::CutTime(from, to, realign) => {
+                doc.cut_time(*from, *to, *realign)?;
+                let status = format!("Time cut at {}|{}", from.bar, from.beat);
+                status.as_str().into()
+            }
+            Command::InsertFrames(range, shifts) => {
+                doc.insert_frames(range.clone(), *shifts)?;
+                "Time inserted".into()
+            }
+            Command::CutFrames(range, shifts) => {
+                doc.cut_frames(range.clone(), *shifts)?;
+                "Time cut".into()
             }
             Command::EditLock => {
                 let on = doc.toggle_edit_lock(self.work()?.whole()?)?;

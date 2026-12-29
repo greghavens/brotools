@@ -52,7 +52,7 @@ pub use routing::Feed;
 pub use stereo::Side;
 mod bars;
 mod song;
-pub use bars::{Reach, Realign};
+pub use bars::{Reach, Realign, Shifts};
 pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;

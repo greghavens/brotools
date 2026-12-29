@@ -138,13 +138,18 @@ impl Studio {
                     self.open_tempo();
                 }
                 ui.menu_button("Time Operations", |ui| {
-                    for name in ["Time Operations Window", "Change Meter…"] {
+                    for (name, page) in [
+                        ("Time Operations Window", None),
+                        ("Change Meter…", Some(times::Page::Meter)),
+                        ("Insert Time…", Some(times::Page::Insert)),
+                        ("Cut Time…", Some(times::Page::Cut)),
+                    ] {
                         if ui.add_enabled(open, egui::Button::new(name)).clicked() {
                             ui.close();
-                            self.open_times();
+                            self.open_times(page);
                         }
                     }
-                    later(ui, &["Insert Time…", "Cut Time…", "Move Song Start…"]);
+                    later(ui, &["Move Song Start…"]);
                 });
                 later(ui, &["Event Operations"]);
                 later(ui, &["Beat Detective"]);

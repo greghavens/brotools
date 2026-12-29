@@ -27,6 +27,7 @@ pub(super) enum Press {
     /// The same to incoming timecode.
     Code,
     Zoom(f32),
+    Preset(usize),
     /// Show the start of the selection, or its end.
     Show(bool),
     Track(Select),
@@ -59,6 +60,11 @@ fn press(key: Key, shift: bool) -> Option<Press> {
         (Key::Y | Key::U | Key::I, false) => Press::Code,
         (Key::R, false) => Press::Zoom(0.5),
         (Key::T, false) => Press::Zoom(2.),
+        (Key::Num1, false) => Press::Preset(0),
+        (Key::Num2, false) => Press::Preset(1),
+        (Key::Num3, false) => Press::Preset(2),
+        (Key::Num4, false) => Press::Preset(3),
+        (Key::Num5, false) => Press::Preset(4),
         (Key::Q, false) => Press::Show(true),
         (Key::W, false) => Press::Show(false),
         (Key::P, false) => Press::Track(Select::Up),
@@ -175,7 +181,8 @@ impl Studio {
             Press::Copy(cut) => Action::Copy(cut),
             Press::Paste => Action::Paste,
             Press::Separate => self.separation(),
-            Press::Zoom(factor) => return self.magnify(self.cursor, factor),
+            Press::Zoom(factor) => return self.look(zooming::Look::Closer(factor)),
+            Press::Preset(n) => return self.look(zooming::Look::Preset(n)),
             Press::Show(start) => {
                 let range = self.span.as_ref().map(tools::Span::range);
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
