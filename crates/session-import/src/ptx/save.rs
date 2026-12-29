@@ -14,7 +14,10 @@ use brotools_engine::{
     Clip, Pan, Result, Session, Track, TrackProps,
     midi::{self, MidiTrack},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 /// What a track of ours is in the original document.
 #[derive(Clone, Copy)]
@@ -246,6 +249,7 @@ pub(super) fn rewrite(
 ) -> Result<(Vec<u8>, Vec<Lost>)> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
+    tree.most = shelf.most;
     let tracks = Tracks::of(now);
     let mut reached = BTreeSet::new();
     if let Ok(Some(mixer)) = &doc.mixer {
@@ -276,7 +280,11 @@ pub(super) fn rewrite(
         // Their track could not be written, so they have no place in the list.
         new.retain(|media, _| !unused.contains(media));
     }
-    refused.extend(files.into_iter().map(|(name, what)| Lost::file(name, what)));
+    refused.extend(
+        files
+            .into_iter()
+            .map(|(media, what)| Lost::file(media, what)),
+    );
     markers::write(&mut tree, clock, before, now);
     Ok((tree.write()?, refused))
 }
@@ -374,24 +382,25 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
 pub(super) struct Lost {
     /// The track, or None for the session.
     track: Option<(Option<u64>, String)>,
+    /// The recording, if this is about one.
+    pub file: Option<PathBuf>,
     what: &'static str,
 }
 impl Lost {
     fn of(track: &Track, what: &'static str) -> Self {
         Self {
             track: Some((track.origin, track.name.clone())),
+            file: None,
             what,
         }
     }
-    fn file(name: String, what: &'static str) -> Self {
+    fn file(media: PathBuf, what: &'static str) -> Self {
+        let name = media.file_name().unwrap_or_default();
         Self {
-            track: Some((None, name)),
+            track: Some((None, name.to_string_lossy().into_owned())),
+            file: Some(media),
             what,
         }
-    }
-    /// Whether this is about a recording rather than a track.
-    pub fn is_file(&self) -> bool {
-        matches!(self.track, Some((None, _))) && self.what.starts_with("new recording")
     }
     /// The same thing on the same track, whatever that is called by now.
     fn meets(&self, other: &Self) -> bool {
@@ -402,7 +411,11 @@ impl Lost {
 }
 impl From<&'static str> for Lost {
     fn from(what: &'static str) -> Self {
-        Self { track: None, what }
+        Self {
+            track: None,
+            file: None,
+            what,
+        }
     }
 }
 impl std::fmt::Display for Lost {
