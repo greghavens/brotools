@@ -929,14 +929,16 @@ impl Session {
         let length = range.end - range.start;
         // A copy takes the time ahead of bar 1 along.
         let long = own.end - own.start + lead(&score, &range)?;
+        let until = long.checked_mul(times).and_then(|n| n.checked_add(own.end));
+        let until = until.ok_or(FAR)?;
         let end = match audio {
             true => length
                 .checked_mul(times)
                 .and_then(|n| n.checked_add(range.end)),
+            // Several ticks can share a frame, and the last one belongs to it.
             false => {
-                let all = long.checked_mul(times);
-                let end = all.and_then(|n| n.checked_add(own.end)).ok_or(FAR)?;
-                Some(score.frame_at_tick(end)?)
+                let last = score.frame_at_tick(until - 1)?.checked_add(1);
+                last.map(|last| last.max(score.frame_at_tick(until).unwrap_or(last)))
             }
         };
         let after = range.end..end.ok_or(FAR)?;
@@ -948,9 +950,20 @@ impl Session {
             landing(&score, range.end, new)?;
         }
         self.staged(|doc| {
-            let how = if audio { Close::WithAudio } else { Close::Gap };
-            if shuffle {
-                doc.slide_notes(tracks, range.end..range.end, after.end - after.start, how)?;
+            if !audio {
+                doc.sheets(tracks, |_, sheet| {
+                    if !shuffle {
+                        sheet.clear(&(own.end..until));
+                        return Ok(());
+                    }
+                    sheet.shift(own.end, |t| match t < own.end {
+                        true => Some(t),
+                        false => t.checked_add(until - own.end),
+                    })
+                })?;
+            } else if shuffle {
+                let by = after.end - after.start;
+                doc.slide_notes(tracks, range.end..range.end, by, Close::WithAudio)?;
             } else {
                 doc.clear_notes(tracks, after.clone(), Close::Leave)?;
             }

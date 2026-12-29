@@ -1,20 +1,11 @@
 //! Portable AIFF conversion. Read big-endian IFF lengths, honor SSND offsets,
 //! preserve the full original and emit a native project with a bound WAV.
 use super::*;
-use brotools_engine::Location;
+use brotools_engine::{AiffFormat, Location};
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Seek, SeekFrom},
 };
-
-struct Format {
-    rate: u32,
-    frames: u32,
-    bits: u16,
-    channels: u16,
-    little: bool,
-    float: bool,
-}
 
 fn word(data: &[u8]) -> Result<u16> {
     Ok(u16::from_be_bytes(data[..2].try_into()?))
@@ -23,98 +14,42 @@ fn long(data: &[u8]) -> Result<u32> {
     Ok(u32::from_be_bytes(data[..4].try_into()?))
 }
 
-fn rate(data: &[u8]) -> Result<u32> {
-    let exponent = word(data)?;
-    let mantissa = u64::from_be_bytes(data[2..10].try_into()?);
-    if !(16383..=16414).contains(&exponent) || mantissa >> 63 != 1 {
-        return Err("invalid AIFF sample rate".into());
+fn convert(format: &AiffFormat, src: &mut impl Read, path: &Path, bytes: u64) -> Result<()> {
+    let samples = u64::from(format.frames) * u64::from(format.channels);
+    let width = usize::from(format.bits / 8);
+    if samples * width as u64 != bytes || bytes > u64::from(u32::MAX) - 128 {
+        return Err("sample count and AIFF audio extent disagree or exceed WAV size".into());
     }
-    let shift = 16446 - exponent;
-    if mantissa.trailing_zeros() < u32::from(shift) {
-        return Err("fractional AIFF sample rate".into());
-    }
-    let hz = u32::try_from(mantissa >> shift)?;
-    if hz > 1_920_000 {
-        return Err("AIFF sample rate exceeds project limits".into());
-    }
-    Ok(hz)
-}
-
-impl Format {
-    fn read(input: &mut impl Read, len: u64, compressed: bool) -> Result<Self> {
-        let required = if compressed { 23 } else { 18 };
-        if len < required {
-            return Err("short AIFF common chunk".into());
-        }
-        let mut data = [0; 23];
-        input.read_exact(&mut data[..required as usize])?;
-        let codec = if compressed {
-            if 23 + u64::from(data[22]) > len {
-                return Err("truncated compression label".into());
-            }
-            &data[18..22]
+    let spec = hound::WavSpec {
+        channels: format.channels,
+        sample_rate: format.rate,
+        bits_per_sample: format.bits,
+        sample_format: if format.float {
+            hound::SampleFormat::Float
         } else {
-            b"NONE"
-        };
-        let bits = word(&data[6..])?;
-        let channels = word(&data)?;
-        let frames = long(&data[2..])?;
-        let (little, float) = match codec {
-            b"NONE" | b"twos" => (false, false),
-            b"sowt" => (true, false),
-            b"fl32" | b"FL32" if bits == 32 => (false, true),
-            _ => return Err("unsupported AIFF-C codec".into()),
-        };
-        if !(1..=2).contains(&channels) || !matches!(bits, 8 | 16 | 24 | 32) || frames == 0 {
-            return Err("expected nonempty mono or stereo AIFF in 8/16/24/32 bits".into());
+            hound::SampleFormat::Int
+        },
+    };
+    let mut out = hound::WavWriter::new(BufWriter::new(File::create_new(path)?), spec)?;
+    let mut data = [0; 4];
+    for _ in 0..samples {
+        src.read_exact(&mut data[..width])?;
+        if format.little {
+            data[..width].reverse();
         }
-        Ok(Self {
-            rate: rate(&data[8..])?,
-            frames,
-            bits,
-            channels,
-            little,
-            float,
-        })
-    }
-
-    fn convert(&self, src: &mut impl Read, path: &Path, bytes: u64) -> Result<()> {
-        let samples = u64::from(self.frames) * u64::from(self.channels);
-        let width = usize::from(self.bits / 8);
-        if samples * width as u64 != bytes || bytes > u64::from(u32::MAX) - 128 {
-            return Err("sample count and AIFF audio extent disagree or exceed WAV size".into());
-        }
-        let spec = hound::WavSpec {
-            channels: self.channels,
-            sample_rate: self.rate,
-            bits_per_sample: self.bits,
-            sample_format: if self.float {
-                hound::SampleFormat::Float
-            } else {
-                hound::SampleFormat::Int
-            },
-        };
-        let mut out = hound::WavWriter::new(BufWriter::new(File::create_new(path)?), spec)?;
-        let mut data = [0; 4];
-        for _ in 0..samples {
-            src.read_exact(&mut data[..width])?;
-            if self.little {
-                data[..width].reverse();
+        let value = i32::from_be_bytes(data) >> (32 - format.bits);
+        if format.float {
+            let sample = f32::from_bits(value as u32);
+            if !sample.is_finite() {
+                return Err("non-finite AIFF sample".into());
             }
-            let value = i32::from_be_bytes(data) >> (32 - self.bits);
-            if self.float {
-                let sample = f32::from_bits(value as u32);
-                if !sample.is_finite() {
-                    return Err("non-finite AIFF sample".into());
-                }
-                out.write_sample(sample)?;
-            } else {
-                out.write_sample(value)?;
-            }
+            out.write_sample(sample)?;
+        } else {
+            out.write_sample(value)?;
         }
-        out.finalize()?;
-        Ok(())
     }
+    out.finalize()?;
+    Ok(())
 }
 
 fn markers(r: &mut impl Read, len: u64) -> Result<Vec<Location>> {
@@ -185,7 +120,7 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
         }
         match &chunk[..4] {
             b"COMM" if format.is_none() => {
-                format = Some(Format::read(&mut input, len, compressed)?)
+                format = Some(AiffFormat::read(&mut input, len, compressed)?)
             }
             b"SSND" if payload.is_none() && len >= 8 => {
                 let mut spec = [0; 8];
@@ -209,7 +144,7 @@ pub(super) fn import(info: &Path, root: &Path) -> Result<Session> {
     let (start, bytes) = payload.ok_or("missing AIFF SSND")?;
     let wav = root.join("Audio/000001.wav");
     input.seek(SeekFrom::Start(start))?;
-    format.convert(&mut input, &wav, bytes)?;
+    convert(&format, &mut input, &wav, bytes)?;
     let project = root.join("Session.brotools");
     let mut doc = Session::stems(&project, &[wav])?;
     doc.tracks[0].name = info
