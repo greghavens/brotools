@@ -1,5 +1,6 @@
 //! Resamples a finished take onto the playback clock when capture ran on its own.
 use super::*;
+use brotools_engine::WavTake;
 use std::io::BufWriter;
 
 /// Which captured frame was heard with each playback frame.
@@ -22,6 +23,10 @@ impl Warp {
     /// Real converters differ by far less. More means a gap in the audio.
     pub fn plausible(&self) -> bool {
         (self.step - 1.).abs() < 0.002
+    }
+    /// Playback frames between the first captured one and the take.
+    pub fn begun(&self) -> i64 {
+        (self.origin / self.step).round() as i64
     }
     /// The first captured frame read for the frame at `lead`.
     pub fn first(&self) -> i64 {
@@ -81,7 +86,8 @@ pub fn retime(path: &Path, file: &std::fs::File, warp: Warp) -> Result<u64> {
     let mut samples = wav.samples::<f32>();
     let mut ring = vec![[0f32; RING]; channels];
     let mut read = 0i64;
-    let mut out = hound::WavWriter::new(BufWriter::new(file), spec)?;
+    let out = BufWriter::new(file);
+    let mut out = WavTake::new(out, spec.channels, spec.sample_rate)?;
     for frame in 0..length {
         let at = warp.source(frame);
         let whole = at.floor();
