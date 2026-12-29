@@ -305,6 +305,7 @@ impl Studio {
             (all, Key::U, ask(Self::open_strip)),
             (all, Key::Num0, Command::Quantize.into()),
             (alt, Key::R, ask(Self::ask_repeat)),
+            (alt, Key::Num1, ask(Self::open_times)),
         ];
         if let Some(start) = START {
             let far = all | alt | start;
