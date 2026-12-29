@@ -125,7 +125,8 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
     let mut own = live.stripped(&tracks).0;
     own.song = Some(Box::new(Song {
         start: 0,
-        ppq: doc.ppq().unwrap_or(960),
+        // Beats of any meter are whole ticks, so the last bar is no shorter.
+        ppq: 1 << 14,
         events: vec![
             sign(0x51, tempo.to_vec()),
             sign(0x58, vec![beats, unit.max(1).ilog2() as u8, 24, 8]),
