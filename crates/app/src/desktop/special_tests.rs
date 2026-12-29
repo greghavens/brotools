@@ -587,40 +587,42 @@ fn a_closed_folder_never_passes_a_paste_on_to_the_tracks_below() -> Result<()> {
 #[test]
 fn notes_pasted_with_audio_only_replace_what_is_in_its_range() -> Result<()> {
     // A second at 120 beats a minute, put where the tempo is another.
-    for (bpm, kept) in [(60, vec![(72, 5000)]), (240, vec![(72, 5000)])] {
+    for bpm in [60, 240] {
         let mut w = two_keys()?;
-        set(&mut w, |d| {
-            play(d, 3, &[(60, 0, 100), (61, 700, 800)]);
-            play(d, 4, &[(72, 5000, 5100)]);
+        let score = |d: &Session| brotools_engine::midi::Score::compile(d);
+        let doc = set(&mut w, |d| {
+            // One note just inside the range that is replaced, and one behind it.
+            let own = [
+                (60, 0, 100),
+                (61, 700, 800),
+                (71, 4990, 4995),
+                (72, 5000, 5100),
+            ];
+            play(d, 3, &own);
             tempo(d, 3, 960, bpm);
         })?;
-        let doc = w.now();
-        // The place of tick 5000 there, and a range that ends just before it.
-        let score = brotools_engine::midi::Score::compile(&doc)?;
-        let at = score.frame_at_tick(5000)? - 48_100;
+        let at = score(&doc)?.frame_at_tick(5000)? - 48_100;
         w.mark(0..48_000, (0, 3));
         w.studio.action(Action::Copy(false));
-        w.mark(at..at, (0, 0));
-        w.studio.paste_target = None;
-        let before = w.now();
-        // Notes go to the first instrument, which plays nothing there.
+        w.mark(at..at, (0, 3));
         w.studio.action(Action::Paste);
         w.fine();
         let made = w.now();
         assert_eq!(w.studio.span.as_ref().unwrap().range(), at..at + 48_000);
-        let new = notes(&made, 3).split_off(notes(&before, 3).len());
-        assert_eq!(new.len(), 2);
-        let score = brotools_engine::midi::Score::compile(&made)?;
+        let score = score(&made)?;
+        let new = notes(&made, 3).split_off(2);
+        let find = |key| {
+            let own = new.iter().filter(|n| n.0 == key).map(|n| n.1);
+            own.collect::<Vec<_>>()
+        };
+        assert_eq!(find(72), [5000]);
+        // It starts 900 frames ahead of the end at 60, and 150 at 240.
+        assert!(find(71).is_empty());
+        let (first, last) = (find(60)[0], find(61)[0]);
+        assert_eq!((new.len(), last - first), (3, 700));
         // At half the tempo the second one starts past the end.
-        let last = score.frame_at_tick(new[1].1)?;
-        assert_eq!(last < at + 48_000, bpm == 240);
-        // On the other one, what sounds after the range stays.
-        w.studio.action(Action::Undo(false));
-        let mut goal = tools::Span::new(4, at);
-        goal.extend(4, at);
-        w.studio.span = Some(goal);
-        w.studio.action(Action::Paste);
-        assert_eq!(notes(&w.now(), 4), kept);
+        let inside = score.frame_at_tick(last)? < at + 48_000;
+        assert_eq!(inside, bpm == 240);
     }
     Ok(())
 }
