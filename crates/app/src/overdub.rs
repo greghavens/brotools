@@ -471,6 +471,7 @@ impl Clock {
 
 /// The lead and drift that set the end of a take, and the frames that the runs
 /// behind them began at.
+#[derive(Clone, Copy)]
 pub struct Fit {
     pub lead: i64,
     pub warp: Warp,
