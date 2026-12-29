@@ -182,6 +182,14 @@ fn folders_keep_their_tracks() {
     }
 }
 
+/// Leaves one marker, with less rows than there are tracks.
+fn fewer_in_a_marker(b: &mut Vec<u8>) {
+    let kids = check::blocks(b, (9, b.len()));
+    let row = b[kids[0].1.0..kids[0].1.1].to_vec();
+    let keep = check::blocks(&row, (0, row.len()))[0].1.0 - 9;
+    let row = [&row[..keep], &each(0x2506, 3, 1)].concat();
+    *b = super::list(0x2030, &[block(0x2077, 14, &row)]);
+}
 #[test]
 fn an_unknown_layout_keeps_its_order() {
     type Edit = (&'static str, u16, fn(&mut Vec<u8>));
@@ -194,14 +202,7 @@ fn an_unknown_layout_keeps_its_order() {
             let rows = [&5u32.to_le_bytes()[..], &each(0x2589, 5, 60)].concat();
             *b = layout(&rows);
         }),
-        ("fewer in a marker", 0x2030, |b| {
-            let end = b.len();
-            let kids = check::blocks(b, (9, end));
-            let row = b[kids[0].1.0..kids[0].1.1].to_vec();
-            let keep = check::blocks(&row, (0, row.len()))[0].1.0 - 9;
-            let row = [&row[..keep], &each(0x2506, 3, 1)].concat();
-            *b = super::list(0x2030, &[block(0x2077, 14, &row)]);
-        }),
+        ("fewer in a marker", 0x2030, fewer_in_a_marker),
         ("group without a track", 0x202b, |b| {
             *b = block(0x202b, 1, &group("Odd", &[0, 6]));
         }),
@@ -340,8 +341,18 @@ fn instruments_have_lists_of_their_own() {
 
 /// What saving over an earlier save leaves, however that one is known.
 fn over(song: &Song, raw: &[u8], first: &[&str], change: impl Fn(&mut Session)) -> Vec<String> {
+    over_both(song, raw, first, |_| (), change)
+}
+fn over_both(
+    song: &Song,
+    raw: &[u8],
+    first: &[&str],
+    prepare: impl Fn(&mut Session),
+    change: impl Fn(&mut Session),
+) -> Vec<String> {
     let (mut now, mut original) = song.open();
     put(&mut now, first);
+    prepare(&mut now);
     let out = original.rewrite(&now).unwrap();
     assert_eq!(out.missing, Vec::<String>::new());
     let disk = out.bytes.clone();
@@ -475,6 +486,32 @@ fn a_kept_track_can_be_what_stops_an_order() {
         named.sort_unstable();
         assert_eq!(named, ["Keys: removed track", "Track order"]);
     }
+}
+
+#[test]
+fn an_order_that_goes_back_to_the_first_is_named() {
+    // The only marker does not have all tracks, so no order can be saved with it.
+    let mut blocks = tables(&[]);
+    let own = blocks.iter_mut().find(|b| b[7..9] == [0x30, 0x20]);
+    fewer_in_a_marker(own.unwrap());
+    let (song, raw) = song(&blocks);
+    let markers = song.open().0.locations;
+    assert_eq!(markers.len(), 1);
+    let first = ["Wide", "Hall", "Mono", "Room", "Keys", "Master Fader"];
+    let left = over_both(
+        &song,
+        &raw,
+        &first,
+        |now| now.locations.clear(),
+        |now| {
+            now.locations.clone_from(&markers);
+            now.tracks.retain(|t| t.name != "Hall");
+            put(now, &["Mono", "Wide", "Room", "Keys", "Master Fader"]);
+        },
+    );
+    assert_eq!(left[..6], ALL);
+    let back = "Track order, and what was saved of it before goes back to how it was opened";
+    assert_eq!(left[6..], ["Hall: removed track", back]);
 }
 
 /// Puts more into the block of each track in the mixer.
