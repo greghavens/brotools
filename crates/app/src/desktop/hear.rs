@@ -483,7 +483,7 @@ impl Studio {
         let live = self.tape.live.as_ref();
         let (taking, stopped) = (live.is_some(), self.stopped());
         let hears = |l: &&Listen| {
-            let taken = live.is_some_and(|t| t.records(l.track));
+            let taken = live.is_some_and(|t| t.takes_over(l.track));
             self.arm.only().contains(&l.track) || taken || stopped && self.arm.has(l.track)
         };
         let list = all(doc);
