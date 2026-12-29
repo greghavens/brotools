@@ -4,6 +4,7 @@ mod audiosuite;
 mod automation;
 mod beats;
 mod board;
+mod click;
 mod clip_view;
 mod clipboard;
 mod count;
@@ -245,6 +246,9 @@ struct Studio {
     count: count::Count,
     /// Beats and frames of the last count-off.
     counted: (u64, u64),
+    /// Where the session began behind it.
+    counted_from: u64,
+    click: click::Click,
     /// The selection that plays by itself, with its post-roll.
     part: Option<std::ops::Range<u64>>,
     /// Loop and device the open stream was prepared for.
@@ -603,6 +607,9 @@ impl Studio {
                     for (i, mut level) in levels.into_iter().enumerate() {
                         level.mute |= self.silent(i, &doc.tracks[i]);
                         current &= play.mixer.set(i, &level);
+                        if let Some((mixer, _)) = &play.count {
+                            mixer.set(i, &level);
+                        }
                     }
                 }
                 Err(_) => current = false,
@@ -841,7 +848,12 @@ impl Studio {
         if let Some(next) = next.filter(|_| rolls && self.cursor < end)
             && let Some(mut old) = self.playback.take()
         {
-            match next.and_then(|p| self.roll(p, Some(&mut old), 0)) {
+            // Bars that still pass are heard on.
+            let count = match old.ctrl.waits.load(Relaxed) {
+                0 => Default::default(),
+                _ => self.counting(&doc),
+            };
+            match next.and_then(|p| self.roll(p, Some(&mut old), count)) {
                 // It fades as soon as the new one plays.
                 Ok(()) => self.retiring = Some((old, Instant::now())),
                 Err(e) => {
@@ -869,13 +881,10 @@ impl Studio {
         p.go_on(self.cursor);
         Ok(p)
     }
-    /// Play this after a count-off of `count` frames, or have it go on from the
-    /// last one. It neither records nor punches.
-    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: u64) -> Result<()> {
-        let playback = match last {
-            None => self.start_after(p, count)?,
-            last => self.start(p, last)?,
-        };
+    /// Play this after a count-off, or have it go on from the last one. It
+    /// neither records nor punches.
+    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: stage::Count) -> Result<()> {
+        let playback = self.start_after(p, last, count)?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.playback = Some(playback);
         self.paused = false;
@@ -1184,6 +1193,7 @@ impl Studio {
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
+                self.click.records = false;
                 let mut p = self.player(&doc)?;
                 let looped = self.cycle.active();
                 p.set_loop(looped.clone())?;
@@ -1206,7 +1216,7 @@ impl Studio {
                     None => p.seek(self.cursor.saturating_sub(before)),
                 }
                 self.quiet_auditions();
-                let count = self.count_off(&doc, p.position(), false);
+                let count = self.count_in(&doc, p.position());
                 self.roll(p, None, count)?;
                 self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
@@ -1532,6 +1542,7 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
+        let doc = &*self.click.apply(doc);
         let mut player = doc.metered(&self.path, &mut self.pool)?;
         self.add_keys(doc, &mut player);
         self.meters.clear();
@@ -1551,6 +1562,7 @@ impl Studio {
         let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
             return Ok(());
         };
+        self.click.records = false;
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.playback = Some(self.start(player, None)?);
