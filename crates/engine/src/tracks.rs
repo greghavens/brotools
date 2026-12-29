@@ -515,6 +515,7 @@ impl Session {
     pub(super) fn conductor(&self) -> BTreeMap<(u8, u64), &[u8]> {
         let events = self.tracks.iter().filter_map(|t| t.midi.as_ref());
         let events = events.flat_map(|m| m.events.iter());
+        let events = self.song.iter().flat_map(|s| &s.events).chain(events);
         let signs = events.filter_map(|e| Some((e.meta?, e.tick, e.data.as_slice())));
         signs
             // Keys of any other length are not read.
