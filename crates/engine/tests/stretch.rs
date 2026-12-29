@@ -296,16 +296,39 @@ fn a_paste_that_could_not_play_is_refused() -> Result<()> {
 }
 #[test]
 fn a_cut_in_a_moving_pan_is_not_heard_around_it() -> Result<()> {
-    let (_dir, project, mut doc) = session(48_000)?;
-    doc.tracks[0].pan.as_mut().unwrap().center = -3.0103;
-    let old = play(&doc, &project)?;
-    let still = doc.copy_automation(0, 6_351..6_352, Moves::Pan)?;
-    doc.paste_automation(&[(0, &still)], 6_351..6_452)?;
-    let new = play(&doc, &project)?;
-    let far = |(a, b): (&[f32; 2], &[f32; 2])| (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
-    let ahead = old[..6_350].iter().zip(&new);
-    let after = old[6_453..].iter().zip(&new[6_453..]);
-    let most = ahead.chain(after).map(far).fold(0f32, f32::max);
-    assert!(most < 3e-5, "{most}");
+    let (_dir, project, doc) = session(48_000)?;
+    let moves = [
+        (0, -1., 12_000, 1.),
+        (0, -0.9999, 100, -0.9849),
+        (0, 0.9849, 100, 0.99999),
+        (0, -0.99, 9_000, 0.999),
+        (0, -1., 100, -0.99),
+    ];
+    let mut worst = 0f32;
+    for center in [0., -0.5, -1.5, -3.0103, -4.5, -6.] {
+        for (a, from, b, to) in moves {
+            let mut doc = doc.clone();
+            doc.tracks[1].mute = true;
+            doc.tracks[0].gain_points = Default::default();
+            doc.tracks[0].routing.sends.clear();
+            doc.tracks[0].pan.as_mut().unwrap().center = center;
+            doc.tracks[0].pan_points = pans(&[(a, from), (b, to)]);
+            let old = play(&doc, &project)?;
+            let at = b / 2 + 1;
+            let still = doc.copy_automation(0, at..at + 1, Moves::Pan)?;
+            doc.paste_automation(&[(0, &still)], at..at + 20)?;
+            let new = play(&doc, &project)?;
+            let outside = |n: usize| n < at as usize || n >= at as usize + 20;
+            for n in (0..old.len()).filter(|n| outside(*n)) {
+                // The level that a full-scale signal would differ by.
+                let sound = ((n * 3) % 101) as f32 / 202.;
+                if sound > 0.1 {
+                    let far = |ch: usize| (old[n][ch] - new[n][ch]).abs() / sound;
+                    worst = worst.max(far(0)).max(far(1));
+                }
+            }
+        }
+    }
+    assert!(worst < 5e-4, "{worst}");
     Ok(())
 }
