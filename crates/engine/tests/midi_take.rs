@@ -634,6 +634,65 @@ fn a_silent_note_does_not_silence_a_new_one() {
     assert!(new.0 < new.1, "{new:?}");
 }
 #[test]
+fn a_silent_note_that_ended_ahead_stays_silent() {
+    // Ticks 1 and 2 are both played at frame 1.
+    let old: &[(u64, &[u8])] = &[
+        (1, &[0x90, 60, 1]),
+        (1, &[0x80, 60, 0]),
+        (2, &[0x90, 60, 2]),
+        (2, &[0x80, 60, 0]),
+    ];
+    let hit = |i: i64| [(1, [0x90, 60, 9 + i as u8]), (1, [0xc0, 5, 0])];
+    let mut played = hit(0).to_vec();
+    played.push((5, [0x80, 60, 0]));
+    let mut doc = session(48_000, 32_767, old);
+    doc.record_midi(0, &[frames(0, 900, &played)], LATCH)
+        .unwrap();
+    let all = heard(&doc);
+    let sounds = |v| all.iter().any(|n| n.2 == v && n.0 < n.1);
+    assert_eq!((sounds(1), sounds(9)), (false, true), "{all:?}");
+    // Many of both take no longer. Too many sound at once then.
+    let old = [old[2], old[3]].repeat(30_000);
+    let mut doc = session(48_000, 32_767, &old);
+    let played = (0..30_000).flat_map(|i| hit(i % 100)).collect::<Vec<_>>();
+    let start = std::time::Instant::now();
+    let done = doc.record_midi(0, &[frames(0, 900, &played)], LATCH);
+    assert!(done.is_err());
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+#[test]
+fn channels_do_not_change_each_other() {
+    let old: &[(u64, &[u8])] = &[(100, &[0xb0, 64, 127]), (500, &[0xb0, 64, 0])];
+    let played = [
+        (50, [0x90, 60, 9]),
+        (50, [0x91, 61, 8]),
+        (100, [0x80, 60, 0]),
+        (100, [0x91, 63, 7]),
+        (100, [0xb1, 66, 127]),
+        (100, [0x81, 61, 0]),
+    ];
+    for count in [3, 6] {
+        let mut doc = plain(old);
+        doc.record_midi(0, &[round(0, 960, &played[..count])], NEXT)
+            .unwrap();
+        let first = heard(&doc).into_iter().find(|n| n.2 == 9);
+        assert_eq!(first, Some((50 * T as u64, 100 * T as u64, 9)));
+    }
+    let mut doc = plain(old);
+    doc.record_midi(0, &[round(0, 960, &played)], NEXT).unwrap();
+    assert!(order(&doc, &[&[0x91, 63, 7], &[0xb1, 66, 127]]).is_sorted());
+    // A pedal of the first channel still counts behind the old one.
+    let mut both = played.to_vec();
+    both.insert(2, (100, [0xb0, 64, 1]));
+    doc = plain(&[(100, &[0xb0, 64, 0])]);
+    doc.record_midi(0, &[round(0, 960, &both)], NEXT).unwrap();
+    let at = rest(&doc)
+        .into_iter()
+        .filter(|e| e.0 == 100 && e.1[0] == 0xb0);
+    let at = at.map(|e| e.1[2]).collect::<Vec<_>>();
+    assert_eq!(at, [1, 0, 1]);
+}
+#[test]
 fn many_pedals_at_one_tick_are_written_at_once() {
     let old = vec![(100, &[0xb0, 64, 9][..]); 20_000];
     let mut doc = plain(&old);
