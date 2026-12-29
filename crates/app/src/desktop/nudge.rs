@@ -65,7 +65,7 @@ impl Value {
                 move_by((u64::from(n) * long + many * 50_000) / (many * 100_000))
             }
             Self::Bars(n) => {
-                let away = bars.bars_away(at, n.into(), later);
+                let away = bars.bars_away(at, n, later);
                 bars.along(at, away, later)
             }
             Self::Note(part, feel) => {
@@ -78,7 +78,7 @@ impl Value {
             }
         }
     }
-    /// The next larger one in the menu of its scale. The largest stays.
+    /// The one above it in the menu of its scale. The topmost stays.
     pub fn larger(self, code: Timecode) -> Self {
         let all = values(self.units(), code, self.feel());
         let bigger = |v: &&Self| v.size() > self.size();
@@ -257,27 +257,10 @@ impl Studio {
             }
             return;
         };
-        let playing = self.tape.live.is_none() && !self.paused;
-        let playing = playing && self.playback.is_some();
-        if let Some(p) = &self.playback {
-            self.cursor = p.ctrl.cursor();
-        }
-        let steps = self.history.done();
-        self.action(command.clone().into());
-        if self.history.done() == steps {
-            return;
-        }
-        if let Command::NudgeEnd(clips, ..) = command {
-            self.editing.trims = self.span.clone().zip(self.held(clips));
-        }
-        // The change stopped it, so it goes on from there.
-        if playing && self.playback.is_none() {
-            self.action(Action::Play);
-        }
+        self.action(command.into());
     }
-    /// These clips as they are, or the ones that are wholly selected.
-    fn held(&self, clips: Option<Clips>) -> Option<Held> {
-        let clips = clips.or_else(|| Some(self.area().ok()?.clips))?;
+    /// These clips as they are.
+    pub(super) fn held(&self, clips: Clips) -> Option<Held> {
         let doc = self.doc.as_ref()?;
         let own = |(t, c): (usize, usize)| Some(((t, c), doc.tracks.get(t)?.clips.get(c)?.clone()));
         clips.into_iter().map(own).collect()
