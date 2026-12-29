@@ -166,8 +166,6 @@ pub struct Feed {
     /// the fader.
     audio: Vec<Frame>,
     most: usize,
-    /// Where in the block the next frames are noted.
-    pub(super) base: usize,
 }
 impl Feed {
     pub(super) fn new(count: usize, tracks: &BTreeSet<usize>, most: usize) -> Self {
@@ -180,17 +178,10 @@ impl Feed {
             places,
             audio: vec![[0.; 2]; tracks.len() * most],
             most,
-            base: 0,
         }
     }
     pub(super) fn clear(&mut self) {
         self.audio.fill([0.; 2]);
-    }
-    /// Silence from this frame on.
-    pub(super) fn end(&mut self, from: usize) {
-        for part in self.audio.chunks_exact_mut(self.most.max(1)) {
-            part[from.min(self.most)..].fill([0.; 2]);
-        }
     }
     pub(super) fn part(&mut self, track: usize, from: usize, count: usize) -> Option<&mut [Frame]> {
         let at = (*self.places.get(track)?)? * self.most;
@@ -578,28 +569,17 @@ impl Graph {
         self.racks[strip].load(files);
     }
     /// Seconds of sound after the last source, limited for endless settings.
-    /// Some strips can count as they are in another graph of the same tracks.
-    pub fn tail_with(&mut self, other: Option<(&Self, &[bool])>) -> f64 {
-        let racks = &self.racks;
-        let now = |i: usize| match other {
-            Some((other, theirs)) if theirs[i] => &other.racks[i],
-            _ => &racks[i],
-        };
+    pub fn tail(&mut self) -> f64 {
         self.reach.fill(0.);
         let mut longest = 0f64;
         for &i in &self.order {
-            let here = (self.reach[i] + now(i).tail()).min(MAX_TAIL);
+            let here = (self.reach[i] + self.racks[i].tail()).min(MAX_TAIL);
             if self.nodes[i].master.is_some() {
                 longest = longest.max(here);
             }
             for edge in &self.nodes[i].edges {
                 // A detector only carries sound while someone listens to it.
-                let deaf = |k| {
-                    // Key buffers are counted anew in every graph.
-                    let slot = racks[edge.target].listener(k);
-                    !slot.is_some_and(|slot| now(edge.target).hears(slot))
-                };
-                if edge.key.is_some_and(deaf) {
+                if edge.key.is_some_and(|k| !self.racks[edge.target].hears(k)) {
                     continue;
                 }
                 self.reach[edge.target] = self.reach[edge.target].max(here);
@@ -716,7 +696,7 @@ impl Graph {
             // Faders, automation and pan of a resting strip are constant.
             let noted = match &mut link {
                 Link::Give(feed, from, ..) if !node.auxiliary => feed.part(i, *from, out.len()),
-                Link::Tap(feed, from) => feed.part(i, feed.base + *from, out.len()),
+                Link::Tap(feed, from) => feed.part(i, *from, out.len()),
                 _ => None,
             };
             if let Some(to) = noted {
