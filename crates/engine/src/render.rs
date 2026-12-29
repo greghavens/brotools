@@ -23,10 +23,31 @@ impl Watch {
     }
     pub(super) fn reach(&self, share: f32) -> Result<()> {
         self.done.store(share.clamp(0., 1.).to_bits(), Relaxed);
+        self.go_on()
+    }
+    fn go_on(&self) -> Result<()> {
         match self.stop.load(Relaxed) {
             true => Err(Cancelled.into()),
             false => Ok(()),
         }
+    }
+    fn hash(&self, path: &Path) -> Result<String> {
+        let made = assets::transfer(path, Listening(self));
+        self.go_on()?;
+        made
+    }
+}
+/// Takes everything until the render is cancelled.
+struct Listening<'a>(&'a Watch);
+impl Write for Listening<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.0.stop.load(Relaxed) {
+            true => Err(std::io::Error::other("cancelled")),
+            false => Ok(bytes.len()),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 /// The render was stopped on request.
@@ -126,6 +147,8 @@ struct Tape<'a> {
     whole: bool,
     /// Sound outside the clips counts too.
     loose: bool,
+    /// Whatever comes first, the file begins with the session.
+    from_start: bool,
     spans: Vec<Range<u64>>,
     next: usize,
     reel: Option<Reel>,
@@ -183,9 +206,11 @@ impl Tape<'_> {
         let loud = loud || x[0].is_nan() || x[1].is_nan();
         let Some(reel) = &mut self.reel else {
             if self.loose && loud {
-                self.open(at, at + 1)?;
+                let start = if self.from_start { 0 } else { at };
+                self.open(start, at + 1)?;
                 let reel = self.reel.as_mut().ok_or("empty render")?;
                 reel.edge = at;
+                (start..at).try_for_each(|_| reel.write([0.; 2]))?;
                 reel.write(x)?;
             }
             return Ok(());
@@ -281,14 +306,17 @@ impl Session {
         let track = &mut doc.tracks[job.track];
         track.mute = own.mute;
         if job.masters {
-            track.mute |= self.vcas(job.track).any(|v| self.is_muted(v));
+            track.mute |= self.is_led_mute(job.track);
         } else {
             (track.gain, track.gain_points) = (own.gain, own.gain_points.clone());
         }
         // Folders, groups and masters have done their part.
         *doc.grouping = Grouping::default();
-        for t in &mut doc.tracks {
-            *t.props = TrackProps::default();
+        for (i, t) in doc.tracks.iter_mut().enumerate() {
+            *t.props = TrackProps {
+                inactive: !self.is_active(i),
+                ..TrackProps::default()
+            };
         }
         if doc.tracks[job.track]
             .frozen
@@ -328,7 +356,7 @@ impl Session {
                 t.inserts.clear();
                 if let Some(midi) = &mut t.midi {
                     // The tempo may be on any track.
-                    Arc::make_mut(&mut midi.events).retain(|e| !matches!(e.status >> 4, 8 | 9));
+                    midi.hush();
                 }
             }
             t.routing.sends.retain(|s| buses.contains(&s.bus));
@@ -408,7 +436,10 @@ impl Session {
             root,
             rate: doc.sample_rate,
             whole: job.whole,
-            loose: job.range.is_none() && (track.routing.auxiliary || track.midi.is_some()),
+            // Plug-ins can sound without a clip to play.
+            loose: job.range.is_none()
+                && (track.routing.auxiliary || track.midi.is_some() || !track.inserts.is_empty()),
+            from_start: job.from_start,
             spans,
             next: 0,
             reel: None,
@@ -440,9 +471,8 @@ impl Session {
         tape.close()?;
         Ok(tape.done)
     }
-    /// Render tracks into new float files and hand back clips that play them.
-    /// Every file made is listed, even if a later one fails.
-    #[expect(clippy::too_many_arguments)]
+    /// Render tracks into new float files. None of them shows before all are
+    /// done.
     pub(super) fn render(
         &self,
         project: &Path,
@@ -450,46 +480,58 @@ impl Session {
         jobs: &[Job],
         root: &Path,
         suffix: &str,
-        watch: &Watch,
-        files: &mut Vec<PathBuf>,
-    ) -> Result<Vec<Vec<Clip>>> {
+        (reserved, watch): (&Reserved, &Watch),
+    ) -> Result<Rendered> {
         std::fs::create_dir_all(root)?;
         let home = parent(project).canonicalize()?;
         let count = jobs.len() as f32;
-        let mut out = Vec::new();
+        let mut ready = Vec::new();
         for (n, job) in jobs.iter().enumerate() {
             let progress = |share: f32| watch.reach((n as f32 + share) / count);
-            let pieces = self.print_track(project, pool, job, root, progress)?;
-            let name = format!("{}-{suffix}", self.tracks[job.track].name);
-            let mut clips = Vec::new();
-            for piece in pieces {
+            for piece in self.print_track(project, pool, job, root, progress)? {
                 let (start, parts) = (piece.start, piece.parts.clone());
                 let mode = match piece.wide || job.pan {
                     true => Mode::Stereo,
                     false => Mode::Left,
                 };
-                let made = piece.encode(root, self.sample_rate, mode, Depth::Float)?;
-                let file = keep(made, root, &name)?;
-                files.push(file.clone());
-                let sha256 = file_sha256(&file)?;
-                clips.extend(parts.into_iter().map(|part| Clip {
-                    muted: false,
-                    sha256: Some(sha256.clone()),
-                    media: portable_path(&file, &home),
-                    right: None,
-                    start: part.start,
-                    offset: part.start - start,
-                    frames: part.end - part.start,
-                    gain: 1.,
-                    fades: None,
-                    props: Default::default(),
-                }));
+                let file = piece.encode(root, self.sample_rate, mode, watch)?;
+                file.as_file().sync_all()?;
+                let sha256 = watch.hash(file.path())?;
+                ready.push((n, file, sha256, start, parts));
             }
-            out.push(clips);
         }
         watch.reach(1.)?;
+        let mut out = Rendered {
+            clips: vec![vec![]; jobs.len()],
+            files: Vec::new(),
+        };
+        for (n, file, sha256, start, parts) in ready {
+            let name = format!("{}-{suffix}", self.tracks[jobs[n].track].name);
+            let file = match keep(file, root, &name, reserved) {
+                Ok(file) => file,
+                Err(e) => return Err(discard(&out.files, e)),
+            };
+            out.clips[n].extend(parts.into_iter().map(|part| Clip {
+                muted: false,
+                sha256: Some(sha256.clone()),
+                media: portable_path(&file, &home),
+                right: None,
+                start: part.start,
+                offset: part.start - start,
+                frames: part.end - part.start,
+                gain: 1.,
+                fades: None,
+                props: Default::default(),
+            }));
+            out.files.push(file);
+        }
         Ok(out)
     }
+}
+/// The clips of each job and the files they play.
+pub(super) struct Rendered {
+    pub clips: Vec<Vec<Clip>>,
+    pub files: Vec<PathBuf>,
 }
 
 /// What a file takes from both sides.
@@ -514,12 +556,12 @@ impl Piece {
         root: &Path,
         rate: u32,
         mode: Mode,
-        depth: Depth,
+        watch: &Watch,
     ) -> Result<tempfile::NamedTempFile> {
-        if (mode, depth) == (Mode::Stereo, Depth::Float) {
+        if mode == Mode::Stereo {
             return Ok(self.file);
         }
-        self.copy(root, rate, mode, depth)
+        self.copy(root, rate, mode, Depth::Float, watch)
     }
     /// Another file with these samples.
     pub fn copy(
@@ -528,6 +570,7 @@ impl Piece {
         rate: u32,
         mode: Mode,
         depth: Depth,
+        watch: &Watch,
     ) -> Result<tempfile::NamedTempFile> {
         let file = tempfile::NamedTempFile::new_in(root)?;
         let channels = if mode == Mode::Stereo { 2 } else { 1 };
@@ -552,7 +595,12 @@ impl Piece {
         };
         let mut reader = hound::WavReader::open(self.file.path())?;
         let mut samples = reader.samples::<f32>();
+        let mut count = 0u32;
         while let Some(left) = samples.next() {
+            count = count.wrapping_add(1);
+            if count.is_multiple_of(1 << 16) {
+                watch.go_on()?;
+            }
             let (left, right) = (left?, samples.next().ok_or("odd render")??);
             match mode {
                 Mode::Stereo => {
@@ -583,11 +631,18 @@ pub(super) fn safe(name: &str) -> String {
     }
 }
 /// Publish a finished file under the first free name.
-fn keep(mut file: tempfile::NamedTempFile, root: &Path, name: &str) -> Result<PathBuf> {
-    file.as_file().sync_all()?;
+fn keep(
+    mut file: tempfile::NamedTempFile,
+    root: &Path,
+    name: &str,
+    reserved: &Reserved,
+) -> Result<PathBuf> {
     let name = safe(name);
     for n in 1..100_000 {
         let path = root.join(format!("{name}-{n:02}.wav"));
+        if reserved.contains(&path) {
+            continue;
+        }
         match file.persist_noclobber(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => file = e.file,
@@ -596,9 +651,41 @@ fn keep(mut file: tempfile::NamedTempFile, root: &Path, name: &str) -> Result<Pa
     }
     Err("no free file name".into())
 }
-/// Remove files that were just made and that nothing refers to.
-pub fn discard(files: &[PathBuf]) {
-    for file in files {
-        let _ = std::fs::remove_file(file);
+/// Remove files that were just made and that nothing refers to, because of this
+/// error. It also names those that would not go.
+pub fn discard(files: &[PathBuf], error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    let gone = |f: &&PathBuf| match std::fs::remove_file(f) {
+        Ok(()) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let left = files.iter().filter(gone).map(|f| f.display().to_string());
+    match left.collect::<Vec<_>>() {
+        left if left.is_empty() => error,
+        left => format!("{error}. Could not remove {}", left.join(", ")).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_tracks_stay_inactive_in_a_render() -> Result<()> {
+        let mut doc = Session {
+            version: 1,
+            locations: vec![],
+            minimum_frames: Some(100),
+            sample_rate: 48_000,
+            tracks: ["A", "B", "C"].map(Track::blank).into(),
+            grouping: Default::default(),
+        };
+        // One by itself, the other through its folder.
+        doc.set_active(&BTreeSet::from([1]), false)?;
+        let folder = doc.move_to_new_folder(&BTreeSet::from([2]), "F", false, false)?;
+        doc.set_active(&BTreeSet::from([folder]), false)?;
+        let alone = doc.alone(&Job::new(0, 0))?;
+        let active = (0..doc.tracks.len()).filter(|&i| alone.is_active(i));
+        assert_eq!(active.collect::<Vec<_>>(), [0]);
+        Ok(())
     }
 }
