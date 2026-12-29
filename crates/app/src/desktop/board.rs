@@ -56,6 +56,7 @@ pub(super) enum Do {
     HideAll,
     /// Hide or show the tracks of one kind.
     Kind(Kind, bool),
+    Render(freeze::Press),
     Restore,
     Scroll,
     NewFolder,
@@ -218,7 +219,7 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
         p.item(ui, true, name, "", Do::Fold);
     }
     ui.separator();
-    later(ui, &["Freeze", "Commit…", "Bounce…"]);
+    p.0 = freeze::track_menu(ui, track).or(p.0);
     if kind == Kind::Vca {
         let name = "Coalesce VCA Master Automation";
         p.item(ui, true, name, "", Do::Coalesce);
@@ -391,6 +392,10 @@ impl Studio {
                     d.split_to_mono(path, pool, &tracks)
                 })?;
             }
+            Do::Render(press) => {
+                let first = some()?.first().copied();
+                self.press_render(first.ok_or("select a track first")?, press);
+            }
             Do::Active(on) => {
                 let tracks = some()?;
                 let done = if on { "Made active" } else { "Made inactive" };
@@ -533,7 +538,7 @@ impl Studio {
         let chosen = edit(&mut next, &self.path, &mut pool)?;
         self.adopt(before, next, pool, chosen, done)
     }
-    fn adopt(
+    pub(super) fn adopt(
         &mut self,
         before: Session,
         next: Session,
@@ -841,7 +846,7 @@ impl Studio {
         let aux = all(Kind::Auxiliary);
         p.item(ui, aux, "Convert Aux to Routing Folder", "", Do::Convert);
         ui.separator();
-        later(ui, &["Freeze", "Commit…", "Bounce…"]);
+        self.render_menu(ui);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         let button = egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F");
