@@ -149,6 +149,10 @@ impl Studio {
                 let playing = self.playback.is_some() && !self.paused;
                 self.cycle.controls(ui, self.end, self.cursor, playing);
                 ui.checkbox(&mut self.meters.ahead, "Pre-Fader Metering");
+                let mut on = !self.editing.apart;
+                if ui.checkbox(&mut on, follow::NAME).changed() {
+                    self.editing.apart = !on;
+                }
                 ui.menu_button("Solo Mode", |ui| {
                     let mut on = true;
                     ui.radio_value(&mut on, true, "SIP (Solo In Place)");
