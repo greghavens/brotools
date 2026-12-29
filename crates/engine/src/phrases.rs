@@ -876,17 +876,20 @@ impl Session {
             })
         })
     }
-    /// Clear these ticks on every MIDI track, and move what begins later so
-    /// that their end is at `to`. Cues, lyrics and keys go along, and the key
+    /// Clear these ticks on every MIDI track, and give what begins later other
+    /// places in the same order. Cues, lyrics and keys go along, and the key
     /// that counts behind these ticks still does, as do the controllers. The
     /// notes or the keys can stay as they are.
     pub(super) fn slide_ticks(
         &mut self,
         ticks: Range<u64>,
-        to: u64,
+        place: impl Fn(u64) -> Result<u64>,
         notes: bool,
         keys: bool,
     ) -> Result<bool> {
+        if keys {
+            self.last_key(&ticks);
+        }
         let tracks = (0..self.tracks.len()).filter(|&i| self.tracks[i].midi.is_some());
         self.sheets(&tracks.collect(), |_, sheet| {
             if notes {
@@ -907,7 +910,6 @@ impl Session {
                 events[i].0.tick = ticks.end;
             }
             events.retain(|(e, _)| !(marks(e) || key(e)) || !own(&e.tick));
-            let place = |t: u64| (t - ticks.end).checked_add(to).ok_or(FAR);
             for (e, _) in events.iter_mut() {
                 // The first key counts for new time ahead of it as well.
                 if (marks(e) || key(e) && e.tick > 0) && e.tick >= ticks.end {
@@ -918,11 +920,52 @@ impl Session {
                 sheet.events.sort_by_key(|(e, _)| e.tick);
                 return Ok(());
             }
+            let live = sheet.events.iter().filter_map(|x| x.1);
+            let live = live.collect::<BTreeSet<_>>();
+            let silent = |notes: &[Held]| {
+                let empty = |n: &&usize| notes[**n].start == notes[**n].stop;
+                live.iter().filter(empty).count()
+            };
+            let before = silent(&sheet.notes);
             sheet.shift(ticks.start, |t| match t < ticks.end {
-                true => Some(t.min(to)),
+                true => Some(t.min(ticks.start)),
                 false => place(t).ok(),
-            })
+            })?;
+            match silent(&sheet.notes) > before {
+                true => Err("a note would be shorter than the smallest musical unit".into()),
+                false => Ok(()),
+            }
         })
+    }
+    /// Of the keys in these ticks leave only the one that counts behind them,
+    /// whatever track it is on. At one tick the later track counts.
+    fn last_key(&mut self, ticks: &Range<u64>) {
+        let key = |e: &Event| e.meta == Some(0x59);
+        let mut last = None;
+        for (i, track) in self.tracks.iter().enumerate() {
+            let events = track.midi.iter().flat_map(|m| m.events.iter().enumerate());
+            for (n, e) in events.filter(|(_, e)| key(e)) {
+                let at = (ticks.start..=ticks.end).contains(&e.tick);
+                if at && last.is_none_or(|l| (e.tick, i, n) > l) {
+                    last = Some((e.tick, i, n));
+                }
+            }
+        }
+        let Some(last) = last else { return };
+        for (i, track) in self.tracks.iter_mut().enumerate() {
+            let Some(midi) = &mut track.midi else {
+                continue;
+            };
+            let goes =
+                |n: usize, e: &Event| key(e) && ticks.contains(&e.tick) && (e.tick, i, n) != last;
+            if midi.events.iter().enumerate().any(|(n, e)| goes(n, e)) {
+                let mut n = 0;
+                Arc::make_mut(&mut midi.events).retain(|e| {
+                    n += 1;
+                    !goes(n - 1, e)
+                });
+            }
+        }
     }
     /// Put the notes of a range behind it, this often, in place of what starts
     /// there or, with `shuffle`, ahead of it. Along with audio every copy begins
