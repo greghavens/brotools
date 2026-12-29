@@ -783,3 +783,61 @@ fn a_track_of_notes_chooses_its_keyboard_and_channel() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn keys_pass_the_arming_on_to_the_next_track_of_notes() -> Result<()> {
+    use egui::Key::{ArrowDown, ArrowUp};
+    let mut w = with_notes(mix::View::Edit)?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    // 4 and 5 play, 6 is audio, 7 and 8 play.
+    for like in [0, 4, 4] {
+        let mut track = doc.tracks[like].clone();
+        track.name = format!("More {}", doc.tracks.len());
+        doc.tracks.push(track);
+    }
+    let keys = |w: &Window| w.studio.arm.keys().iter().copied().collect::<Vec<_>>();
+    // Without an armed track there is nothing to pass on.
+    w.studio.paste_target = Some(4);
+    w.key(Modifiers::COMMAND, ArrowDown);
+    assert!(keys(&w).is_empty());
+    w.studio.arm(4, Press::Record(Reach::One));
+    w.studio.arm(0, Press::Record(Reach::One));
+    // The selection stays, so the armed one is what goes on.
+    for to in [5, 7, 8, 8] {
+        w.key(Modifiers::COMMAND, ArrowDown);
+        assert_eq!(keys(&w), [to]);
+    }
+    assert_eq!((w.studio.paste_target, w.armed()), (Some(4), vec![0]));
+    // Past one that is safe and one that is hidden.
+    w.studio.arm(7, Press::Safe(Reach::One));
+    w.studio.doc.as_mut().unwrap().tracks[5].props.hidden = true;
+    w.key(Modifiers::COMMAND, ArrowUp);
+    assert_eq!(keys(&w), [4]);
+    w.key(Modifiers::COMMAND, ArrowUp);
+    assert_eq!(keys(&w), [4]);
+    // Of several, the one with the selection.
+    w.studio.arm(8, Press::Record(Reach::One));
+    w.studio.doc.as_mut().unwrap().tracks[5].props.hidden = false;
+    w.key(Modifiers::COMMAND, ArrowDown);
+    assert_eq!(keys(&w), [5, 8]);
+    w.key(Modifiers::COMMAND, ArrowDown);
+    assert_eq!(keys(&w), [5, 8]);
+    Ok(())
+}
+#[test]
+fn no_more_than_32_tracks_of_notes_arm() -> Result<()> {
+    let w = with_notes(mix::View::Edit)?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let mut arm = Arm::default();
+    let (none, all) = (BTreeSet::new(), Press::Record(Reach::Every));
+    while doc.tracks.len() < 36 {
+        doc.tracks.push(doc.tracks[4].clone());
+    }
+    arm.press(&doc, 0, &none, all, true)?;
+    assert_eq!((arm.keys().len(), arm.on.len()), (32, 3));
+    arm.press(&doc, 0, &none, all, true)?;
+    doc.tracks.push(doc.tracks[4].clone());
+    // Refused as a whole.
+    assert!(arm.press(&doc, 0, &none, all, true).is_err());
+    assert!(arm.keys().is_empty() && arm.on.is_empty());
+    Ok(())
+}
