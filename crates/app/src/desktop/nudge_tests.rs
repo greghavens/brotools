@@ -173,3 +173,119 @@ fn a_nudge_back_undoes_a_nudge() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn both_sides_of_a_pair_are_trimmed_as_far_as_both_reach() -> Result<()> {
+    let mut w = window()?;
+    w.studio.arrange("", |d| {
+        for (t, offset) in [(0, 5_000), (1, 6_000)] {
+            let track = &mut d.tracks[t];
+            track.take = Some(brotools_engine::Take {
+                group: 1,
+                lane: 0,
+                side: t as u8 + 1,
+            });
+            let clip = &mut track.clips[0];
+            (clip.start, clip.offset, clip.frames) = (10_000, offset, 20_000);
+        }
+        Ok(())
+    })?;
+    w.studio.pick_clip(0, 0);
+    minus(&mut w, Modifiers::COMMAND);
+    assert_eq!(w.clips(0), [(10_000, 5_000, 19_000)]);
+    assert_eq!(w.clips(1), [(10_000, 6_000, 19_000)]);
+    w.studio.nudge.set(Value::Samples(100_000));
+    plus(&mut w, Modifiers::COMMAND);
+    assert_eq!(w.clips(0), [(10_000, 5_000, 42_000)]);
+    assert_eq!(w.clips(1), [(10_000, 6_000, 42_000)]);
+    Ok(())
+}
+#[test]
+fn a_nudge_starts_from_where_the_cursor_is_now() -> Result<()> {
+    let mut w = window()?;
+    w.studio.selection = None;
+    w.studio.pick(1);
+    w.studio.selection = None;
+    w.studio.cursor = 1_000;
+    plus(&mut w, NONE);
+    assert_eq!(w.studio.cursor, 2_000);
+    press(&mut w, Key::Enter, None, NONE);
+    assert_eq!(w.studio.cursor, 0);
+    plus(&mut w, NONE);
+    assert_eq!(w.studio.cursor, 1_000);
+    // Beyond the end it stops there, and the point with it.
+    w.studio.nudge.set(Value::Samples(1_000_000));
+    plus(&mut w, NONE);
+    let end = w.studio.end;
+    assert_eq!(w.studio.cursor, end);
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), end..end);
+    Ok(())
+}
+#[test]
+fn a_longer_range_trims_no_other_clip() -> Result<()> {
+    let mut w = window()?;
+    w.studio.arrange("", |d| {
+        let mut other = d.tracks[0].clips[0].clone();
+        (other.start, other.offset, other.frames) = (9_500, 5_000, 1_200);
+        let own = &mut d.tracks[0].clips[0];
+        (own.start, own.offset, own.frames) = (11_000, 9_000, 8_000);
+        d.tracks[0].clips.push(other);
+        Ok(())
+    })?;
+    w.studio.selection = None;
+    w.studio.span = Some(tools::Span::over(0..=0, &(10_000..20_000)));
+    for _ in 0..3 {
+        minus(&mut w, Modifiers::ALT);
+    }
+    let clips = w.clips(0);
+    assert!(clips.contains(&(8_000, 6_000, 11_000)), "{clips:?}");
+    assert!(clips.contains(&(9_500, 5_000, 1_200)), "{clips:?}");
+    // A selection of the user's own takes what lies in it.
+    w.studio.span = Some(tools::Span::over(0..=0, &(7_000..20_000)));
+    minus(&mut w, Modifiers::ALT);
+    let clips = w.clips(0);
+    assert!(clips.contains(&(8_500, 4_000, 2_200)), "{clips:?}");
+    Ok(())
+}
+/// The lengths are exact where a tick is not, and before the first bar.
+#[test]
+fn notes_keep_their_length_at_any_resolution() -> Result<()> {
+    let w = Window::new()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let mut score = brotools_engine::midi::Score::compile(&doc)?;
+    let mut bars = Bars::new(&doc, &score);
+    let short = Value::Note(64, Feel::Straight);
+    assert_eq!(short.from(0, true, &bars), Some(1_500));
+    assert_eq!(
+        Value::Note(64, Feel::Triplet).from(0, true, &bars),
+        Some(1_000)
+    );
+    // Low resolution, and a tempo that halves after one beat.
+    let tempo = |tick, micros: u32| brotools_engine::midi::Event {
+        tick,
+        status: 255,
+        meta: Some(0x51),
+        data: micros.to_be_bytes()[1..].to_vec(),
+    };
+    let song = |start| brotools_engine::Song {
+        ppq: 24,
+        start,
+        events: vec![tempo(0, 500_000), tempo(24, 1_000_000)],
+        spread: vec![],
+    };
+    doc.song = Some(Box::new(song(0)));
+    score = brotools_engine::midi::Score::compile(&doc)?;
+    bars = Bars::new(&doc, &score);
+    assert_eq!(short.from(0, true, &bars), Some(1_500));
+    let quarter = Value::Note(4, Feel::Straight);
+    assert_eq!(quarter.from(12_000, true, &bars), Some(48_000));
+    assert_eq!(quarter.from(48_000, false, &bars), Some(12_000));
+    // Ahead of the first bar the first tempo goes on.
+    doc.song = Some(Box::new(song(96_000)));
+    score = brotools_engine::midi::Score::compile(&doc)?;
+    bars = Bars::new(&doc, &score);
+    assert_eq!(quarter.from(72_000, false, &bars), Some(48_000));
+    assert_eq!(quarter.from(84_000, true, &bars), Some(108_000));
+    assert_eq!(quarter.from(20_000, false, &bars), None);
+    assert_eq!(Value::Bars(1).from(96_000, false, &bars), Some(0));
+    Ok(())
+}
