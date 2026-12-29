@@ -332,6 +332,7 @@ impl Studio {
             }
         }
         self.ears.rewired(doc);
+        self.ears.retry();
     }
     /// Change the chain as one operation. Returns whether there was a change.
     fn change_chain(&mut self, track: usize, change: Change) -> Result<bool> {
