@@ -461,17 +461,18 @@ fn strangers(doc: &Session, area: &Area) -> bool {
     })
 }
 /// Lay copies of the selected clips alone behind them.
-fn repeat_members(doc: &mut Session, area: &Area, times: u32) -> Result<Range<u64>> {
+fn repeat_members(doc: &mut Session, area: &Area, times: u32, follow: bool) -> Result<Range<u64>> {
     const MOST: u64 = 10_000;
     if times == 0 || (area.clips.len() as u64).saturating_mul(times.into()) > MOST {
         return Err("too many repeats".into());
     }
     area.whole()?;
-    let audio = clipboard::Audio::members(doc, area, false)?;
+    let audio = clipboard::Audio::members(doc, area, follow)?;
     let tracks = area.tracks.iter().copied().collect::<Vec<_>>();
     let mut at = area.range.end;
     for _ in 0..times {
         audio.put(doc, &tracks, at)?;
+        audio.lay(doc, &tracks, at)?;
         at = at
             .checked_add(area.range.end - area.range.start)
             .ok_or("the copies exceed the timeline")?;
@@ -785,14 +786,7 @@ impl Studio {
             }
             Command::Delete => {
                 let area = self.work()?;
-                let gone = follow::spans(doc, &area.clips);
-                let closed = self.delete(doc, &area, shuffle)?;
-                if follow {
-                    match closed {
-                        true => doc.close_along(&area.tracks, area.range).map(|_| ())?,
-                        false => follow::remove(doc, &gone, shuffle)?,
-                    }
-                }
+                self.delete(doc, &area, shuffle, follow)?;
                 "Cleared".into()
             }
             Command::Split => {
@@ -905,11 +899,11 @@ impl Studio {
             }
             Command::Snap(to) => {
                 let clips = self.work()?.whole()?.clone();
-                let moved = doc.carried(&doc.snap_moves(&clips, *to)?);
-                doc.snap_clips(&clips, *to)?;
                 if follow {
+                    let moved = doc.carried(&doc.snap_moves(&clips, *to)?);
                     doc.carry_automation(&moved)?;
                 }
+                doc.snap_clips(&clips, *to)?;
                 let mut done = Done::from("Snapped");
                 // Tracks move apart, so a range no longer fits all of them.
                 if self.ranged() {
@@ -945,17 +939,18 @@ impl Studio {
             }
             Command::Repeat(times) => {
                 let area = self.work()?;
-                let made = match !strangers(doc, &area) {
-                    true => doc.repeat_range(&area.tracks, area.range.clone(), *times, shuffle)?,
-                    false if shuffle => {
+                let made = if strangers(doc, &area) {
+                    if shuffle {
                         return Err("shuffle needs a clip without others in its range".into());
                     }
-                    false => repeat_members(doc, &area, *times)?,
+                    repeat_members(doc, &area, *times, follow)?
+                } else {
+                    let range = area.range.clone();
+                    if follow {
+                        clipboard::repeat_curves(doc, &area.tracks, &range, *times, shuffle)?;
+                    }
+                    doc.repeat_range(&area.tracks, range, *times, shuffle)?
                 };
-                if follow {
-                    let made = made.clone();
-                    doc.repeat_automation(&area.tracks, area.range, made, shuffle)?;
-                }
                 // Copies are added behind the clips of their track.
                 let clip = area
                     .clips
@@ -969,10 +964,10 @@ impl Studio {
             }
             Command::Silence => {
                 let area = self.work()?;
-                doc.insert_silence(&area.tracks, area.range.clone(), shuffle)?;
                 if follow {
-                    follow::silence(doc, &area.tracks, area.range, shuffle)?;
+                    follow::silence(doc, &area.tracks, area.range.clone(), shuffle)?;
                 }
+                doc.insert_silence(&area.tracks, area.range, shuffle)?;
                 "Inserted silence".into()
             }
             Command::Group => {
@@ -1034,11 +1029,11 @@ impl Studio {
             Command::Quantize => {
                 let clips = self.work()?.whole()?.clone();
                 let grid = self.grid_value();
-                let moved = doc.carried(&doc.grid_moves(&clips, grid)?);
-                doc.quantize_clips(&clips, grid)?;
                 if follow {
+                    let moved = doc.carried(&doc.grid_moves(&clips, grid)?);
                     doc.carry_automation(&moved)?;
                 }
+                doc.quantize_clips(&clips, grid)?;
                 let mut done = Done::from("Quantized to the grid");
                 if self.ranged() {
                     done.range = Some(doc.clip_range(&self.work()?.clips)?);
@@ -1082,8 +1077,7 @@ impl Studio {
             ..Done::from(status)
         })
     }
-    /// Returns whether it closed the whole range at once.
-    fn delete(&self, doc: &mut Session, area: &Area, shuffle: bool) -> Result<bool> {
+    fn delete(&self, doc: &mut Session, area: &Area, shuffle: bool, follow: bool) -> Result<()> {
         let whole = area.whole()?;
         for &(t, c) in whole {
             let clip = &doc.tracks[t].clips[c];
@@ -1091,24 +1085,46 @@ impl Studio {
                 return Err(Box::new(Held(clip.title())));
             }
         }
+        if !shuffle {
+            if follow {
+                follow::clear(doc, whole)?;
+            }
+            for &(t, c) in whole.iter().rev() {
+                doc.tracks[t].clips.remove(c);
+            }
+            return Ok(());
+        }
+        const OVERLAPS: &str = "shuffle delete requires a clip without overlaps";
         let grouped = |&(t, c): &(usize, usize)| !doc.tracks[t].clips[c].props.groups.is_empty();
-        if shuffle && whole.iter().any(grouped) {
+        if whole.iter().any(grouped) {
             // Only what the group covers may go along with it.
             if strangers(doc, area) {
-                return Err("shuffle delete requires a clip without overlaps".into());
+                return Err(OVERLAPS.into());
+            }
+            if follow {
+                doc.close_along(&area.tracks, area.range.clone())?;
             }
             doc.clear_range(&area.tracks, area.range.clone(), true)?;
-            return Ok(true);
+            return Ok(());
         }
-        for &(t, c) in whole.iter().rev() {
-            match shuffle {
-                true => doc.tracks[t].shuffle_delete(c)?,
-                false => {
-                    doc.tracks[t].clips.remove(c);
+        // The two sides of a pair close up together.
+        for (t, all) in follow::spans(doc, whole) {
+            let own = BTreeSet::from([t]);
+            for range in all {
+                for side in doc.linked([t]) {
+                    let clips = doc.tracks[side].clips.iter();
+                    let hit = |c: &&Clip| c.start < range.end && range.start < c.start + c.frames;
+                    if clips.filter(hit).count() != 1 {
+                        return Err(OVERLAPS.into());
+                    }
                 }
+                if follow {
+                    doc.close_along(&own, range.clone())?;
+                }
+                doc.clear_range(&own, range, true)?;
             }
         }
-        Ok(false)
+        Ok(())
     }
     /// Move the ends of clips outwards, up to the next clip on the track and
     /// no further than the recording goes.
