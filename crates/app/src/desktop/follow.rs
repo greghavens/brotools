@@ -8,16 +8,16 @@ use std::{
 };
 
 pub(super) const NAME: &str = "Automation Follows Edit";
+pub(super) const SHORT: &str = " · Automation left out for sends missing here";
 
 /// Move clips, with their automation if it follows.
 pub(super) fn nudge(doc: &mut Session, clips: &Clips, by: i64, follow: bool) -> Result<()> {
-    let whole = doc.whole_clips(clips)?;
-    let moved = doc.carried(&whole.into_iter().map(|c| (c, by)).collect());
-    doc.nudge_clips(clips, by)?;
     if follow {
+        let whole = doc.whole_clips(clips)?.into_iter();
+        let moved = doc.carried(&whole.map(|c| (c, by)).collect());
         doc.carry_automation(&moved)?;
     }
-    Ok(())
+    doc.nudge_clips(clips, by)
 }
 /// Clear automation where silence replaces clips, or make room for it.
 pub(super) fn silence(
@@ -39,31 +39,36 @@ pub(super) fn spans(doc: &Session, clips: &Clips) -> BTreeMap<usize, Vec<Range<u
     for &(t, c) in clips {
         let upper = doc.linked([t]).first().copied().unwrap_or(t);
         let own = out.entry(upper).or_default();
-        let span = doc.tracks[t].clips[c].span();
-        if !own.contains(&span) {
-            own.push(span);
-        }
+        own.push(doc.tracks[t].clips[c].span());
     }
     for own in out.values_mut() {
-        own.sort_by_key(|s| std::cmp::Reverse(s.start));
+        own.sort_by_key(|s| std::cmp::Reverse((s.start, s.end)));
+        own.dedup();
     }
     out
 }
-/// Remove the automation of clips that are gone, and its time with `close`.
-pub(super) fn remove(
-    doc: &mut Session,
-    gone: &BTreeMap<usize, Vec<Range<u64>>>,
-    close: bool,
-) -> Result<()> {
-    for (&t, all) in gone {
-        let track = BTreeSet::from([t]);
-        for range in all {
-            match close {
-                true => doc.close_along(&track, range.clone())?,
-                false => doc.clear_automation(&track, range.clone(), Moves::All)?,
-            };
+/// Clear the automation of clips.
+pub(super) fn clear(doc: &mut Session, clips: &Clips) -> Result<()> {
+    for (t, all) in doc.carried(&clips.iter().map(|&c| (c, 0)).collect()) {
+        for (range, _) in all {
+            doc.clear_automation(&BTreeSet::from([t]), range, Moves::All)?;
         }
     }
+    Ok(())
+}
+/// Take automation along with clips whose place was changed by hand, unless only
+/// their start was trimmed.
+pub(super) fn placed(old: &Session, doc: &mut Session, clip: (usize, usize)) -> Result<()> {
+    let [was, now] = [old, &*doc].map(|d| &d.tracks[clip.0].clips[clip.1]);
+    let place = |c: &brotools_engine::Clip| i128::from(c.start) - i128::from(c.offset);
+    let by = place(now) - place(was);
+    if by == 0 || now.start == was.start {
+        return Ok(());
+    }
+    let by = i64::try_from(by).map_err(|_| "move exceeds the timeline")?;
+    let sides = clip_members(old, clip.0, clip.1)?;
+    let moves = sides.into_iter().map(|t| ((t, clip.1), by)).collect();
+    doc.carry_automation(&old.carried(&moves))?;
     Ok(())
 }
 
