@@ -945,3 +945,30 @@ fn the_page_for_picking_has_its_key_and_reads_places() -> Result<()> {
     assert_eq!((by.position, to), (Some(((1, 0), (2, 480))), None));
     Ok(())
 }
+#[test]
+fn notes_that_could_not_be_pasted_are_not_cut() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let events = &mut doc.tracks[2].midi.as_mut().unwrap().events;
+    let events = Arc::make_mut(events);
+    let end = events.len() - 1;
+    events[end].tick = 1_000;
+    events.insert(end, event(980, 0x90, &[70, 64]));
+    events.insert(end + 1, event(980, 0x80, &[70, 0]));
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc.clone(), path, pool)?;
+    let steps = w.studio.history.done();
+    for cut in [false, true] {
+        w.studio.paste_target = Some(2);
+        w.studio.span = None;
+        pick(&mut w, |p| (p.split, p.cut) = (true, cut));
+        assert!(w.studio.status.contains("one tick"), "{}", w.studio.status);
+        assert_eq!(w.studio.doc.as_ref(), Some(&doc));
+        assert_eq!(w.studio.history.done(), steps);
+        assert!(w.studio.editors.held.is_none());
+    }
+    // Without that one it works.
+    pick(&mut w, |p| p.duration = (true, (1, QUARTER)));
+    assert_eq!(w.studio.status, "Cut 4 notes");
+    Ok(())
+}
