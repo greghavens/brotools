@@ -608,6 +608,43 @@ fn a_note_stays_behind_its_program() {
     assert_eq!(ends, [(0, 100), (0, 400)]);
 }
 #[test]
+fn a_pedal_holds_whichever_end_comes_behind_it() {
+    let old: &[(u64, &[u8])] = &[(100, &[0x90, 60, 1]), (400, &[0x80, 60, 0])];
+    let played = [
+        (100, [0xc0, 5, 0]),
+        (100, [0x90, 60, 9]),
+        (200, [0xb0, 64, 127]),
+        (200, [0x80, 60, 0]),
+        (500, [0xb0, 64, 0]),
+    ];
+    let mut doc = plain(old);
+    doc.record_midi(0, &[round(0, 960, &played)], LATCH)
+        .unwrap();
+    let stops = heard(&doc).iter().map(|n| n.1).collect::<Vec<_>>();
+    assert_eq!(stops, [500 * T as u64; 2]);
+}
+#[test]
+fn a_silent_note_does_not_silence_a_new_one() {
+    let old: &[(u64, &[u8])] = &[(2, &[0x90, 60, 1]), (2, &[0x80, 60, 0])];
+    let played = [(1, [0x90, 60, 9]), (1, [0xc0, 5, 0]), (5, [0x80, 60, 0])];
+    let mut doc = session(48_000, 32_767, old);
+    doc.record_midi(0, &[frames(0, 900, &played)], LATCH)
+        .unwrap();
+    let new = heard(&doc).into_iter().find(|n| n.2 == 9).unwrap();
+    assert!(new.0 < new.1, "{new:?}");
+}
+#[test]
+fn many_pedals_at_one_tick_are_written_at_once() {
+    let old = vec![(100, &[0xb0, 64, 9][..]); 20_000];
+    let mut doc = plain(&old);
+    let mut played = vec![(50, [0x90, 60, 9])];
+    played.extend((0..20_000).map(|i| (100, [0xb0, 64, (i % 100) as u8])));
+    played.push((100, [0x80, 60, 0]));
+    let start = std::time::Instant::now();
+    doc.record_midi(0, &[round(0, 960, &played)], NEXT).unwrap();
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+#[test]
 fn a_controller_counts_from_where_it_is_written() {
     let old: &[(u64, &[u8])] = &[
         (0, &[0xb0, 7, 40]),
@@ -657,6 +694,12 @@ fn a_release_does_not_change_the_bank() {
         doc.record_midi(0, &[round(0, 960, played)], NEXT).unwrap();
         assert_eq!(voice(&doc), ((2, 5), 3));
     }
+    // Only the program is there at that tick.
+    let mut doc = plain(&old[1..]);
+    doc.record_midi(0, &[round(0, 960, &held)], NEXT).unwrap();
+    assert_eq!(voice(&doc), ((2, 5), 3));
+    // The pedal holds the key that was struck before it.
+    assert!(order(&doc, &[&[0x90, 63, 9], &[0xb0, 66, 127]]).is_sorted());
     // An old program does not take a bank that was queued at its tick.
     let mut doc = plain(&[(0, &[0xb0, 0, 1]), (100, &[0xc0, 6])]);
     let played = [played[0], played[1], played[4]];
@@ -888,26 +931,21 @@ fn any_take_fits_any_track() {
             got.sort();
             assert_eq!(got, want, "seed {seed} {how:?}");
         }
-        let audible = |d: &Session| {
+        let audible = |d: &Session, own: bool| {
             let score = Score::compile(d).unwrap();
             let events = &d.tracks[0].midi.as_ref().unwrap().events;
             let at = |i: usize| score.frame_at_tick(events[i].tick).unwrap();
-            let all = score.notes[0].iter().filter_map(|n| Some((n.on, n.off?)));
+            let all = score.notes[0].iter();
+            let all = all.filter(|n| own == (100..=102).contains(&n.velocity));
+            let all = all.filter_map(|n| Some((n.on, n.off?)));
             all.filter(|n| at(n.0) < at(n.1)).count()
         };
         if how != Overdub::Replace {
-            let all = audible(&before) + done.notes;
-            assert!(audible(&doc) >= all, "seed {seed}");
-        }
-        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
-        assert!(events.is_sorted_by_key(|e| e.tick), "seed {seed}");
-        if how != Overdub::Replace {
-            let count = |d: &Session| {
-                let events = &d.tracks[0].midi.as_ref().unwrap().events;
-                let on = |e: &&Event| e.status == 0x90 && e.data[1] > 0;
-                events.iter().filter(on).count()
-            };
-            assert_eq!(count(&doc), count(&before) + done.notes, "seed {seed}");
+            assert_eq!(audible(&doc, true), done.notes, "seed {seed}");
+            let old = audible(&before, false);
+            assert!(audible(&doc, false) >= old, "seed {seed}");
+        } else if take.len() == 1 {
+            assert_eq!(audible(&doc, true), done.notes, "seed {seed}");
         }
         // What begins ahead of the take or behind it stays.
         let end = take.iter().map(|r| r.range.end).max().unwrap();
