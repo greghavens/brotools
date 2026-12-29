@@ -444,6 +444,36 @@ fn quantize_takes_clips_and_notes_together() -> Result<()> {
     Ok(())
 }
 #[test]
+fn notes_chosen_by_hand_are_quantized_without_clips() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let clip = &mut doc.tracks[0].clips[0];
+    (clip.start, clip.offset, clip.frames) = (20_000, 0, 2_000);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc.clone(), path, pool)?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    let set = |o: &mut Window| {
+        o.settings.note = Some((4, Shape::Straight));
+        o.settings.audio = true;
+    };
+    let start = |w: &Shown| w.studio.doc.as_ref().unwrap().tracks[0].clips[0].start;
+    // The clip alone.
+    press(&mut w, Page::Quantize, set);
+    assert_eq!((start(&w), times(&w)[1]), (24_000, (240, 360)));
+    w.studio.action(Action::Undo(false));
+    // One note, which stays chosen.
+    let notes = Notes::from([(2, 2)]);
+    w.studio.selection = Some((0, 0));
+    w.studio.editors.edit.choose(&doc, notes);
+    press(&mut w, Page::Quantize, set);
+    assert_eq!(w.studio.status, "Quantized 1 note");
+    assert_eq!((start(&w), times(&w)[1]), (20_000, (480, 600)));
+    assert_eq!(w.studio.picked_notes()?.len(), 1);
+    assert!(w.studio.span.is_none());
+    Ok(())
+}
+#[test]
 fn quantized_notes_do_not_bring_other_clips_into_the_selection() -> Result<()> {
     for audio in [true, false] {
         let mut w = window()?;

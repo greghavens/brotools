@@ -19,7 +19,7 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
   trap "kill $pid 2>/dev/null || true" EXIT
   timeout 15 xdotool search --sync --onlyvisible --name "Bro Tools" windowfocus windowmove 0 0 windowsize 1300 800
   sleep 2
-  xdotool mousemove 822 262 sleep .25 click 1
+  xdotool mousemove 822 325 sleep .25 click 1
   sleep .3
   xdotool key --delay 55 b
   sleep .3
