@@ -72,8 +72,8 @@ impl Phrase {
         note.map_or(e.tick, |n| self.notes[n].start)
     }
     /// Every event counted from this tick.
-    fn whole(&self, at: u64) -> Vec<Option<u64>> {
-        vec![Some(at); self.events.len()]
+    fn whole(&self, at: u64) -> Vec<Place> {
+        vec![Some((at, 0)); self.events.len()]
     }
     /// How many ticks each event moves back in a range that audio takes up, which
     /// can lie between ticks, because it would start past the end by that alone.
@@ -128,7 +128,7 @@ impl Phrase {
         range: &Range<u64>,
         together: Option<u64>,
         all: bool,
-    ) -> Result<Vec<Option<u64>>> {
+    ) -> Result<Vec<Place>> {
         let (at, end) = (
             first_tick(score, range.start)?,
             first_tick(score, range.end)?,
@@ -149,7 +149,7 @@ impl Phrase {
             };
             let fits = all || tick < end || moves[i] > 0;
             let fits = fits || score.frame_at_tick(tick)? - range.start <= spot + late + 1;
-            out.push(fits.then_some(at - back));
+            out.push(fits.then_some((at, back)));
         }
         Ok(out)
     }
@@ -218,6 +218,10 @@ pub enum Close {
     /// tempo would part them.
     WithAudio,
 }
+
+/// The tick that an event of a copy is counted from, and how far it moves back
+/// from there. None for what is left out.
+type Place = Option<(u64, u64)>;
 
 /// The channel and kind of an event, with the number of a controller or key.
 fn kind(e: &Event) -> (u8, Option<u8>) {
@@ -652,7 +656,9 @@ impl Session {
         let copies = (0..times).map(|n| {
             let at = ticks.start + n * new.ticks;
             let begins = new.events.iter().map(|x| new.begins(x));
-            begins.map(|b| (b < ticks.end - at).then_some(at)).collect()
+            begins
+                .map(|b| (b < ticks.end - at).then_some((at, 0)))
+                .collect()
         });
         let copies = copies.collect::<Vec<_>>();
         let gone = (how == Paste::Replace).then_some(&ticks);
@@ -693,14 +699,13 @@ impl Session {
         let gone = (how == Paste::Replace).then_some(from..to);
         self.put(track, gone.as_ref(), new, &[new.whole(from)])
     }
-    /// Put in copies, each given as the tick that every event is counted from,
-    /// or none for what is left out.
+    /// Put in copies, each given as the places of all its events.
     fn put(
         &mut self,
         track: usize,
         gone: Option<&Range<u64>>,
         new: &Phrase,
-        copies: &[Vec<Option<u64>>],
+        copies: &[Vec<Place>],
     ) -> Result<bool> {
         self.plays_notes(track)?;
         // Not more than one edit may make.
@@ -719,16 +724,22 @@ impl Session {
                 let mut same = (None, false);
                 let all = new.events.iter().zip(&new.behind).zip(copy);
                 for (((e, note), behind), at) in all {
-                    let Some(at) = *at else { continue };
+                    let Some((at, back)) = *at else { continue };
+                    // What moves back starts at least as far in.
+                    let place = |tick: u64| {
+                        Ok::<_, Box<dyn std::error::Error>>(
+                            tick.checked_add(at).ok_or(FAR)?.saturating_sub(back),
+                        )
+                    };
                     let mut id = None;
-                    let tick = e.tick.checked_add(at).ok_or(FAR)?;
+                    let tick = place(e.tick)?;
                     if let Some(note) = *note {
                         if let std::collections::btree_map::Entry::Vacant(e) = ids.entry(note) {
                             let own = &new.notes[note];
                             e.insert(notes.len());
                             notes.push(Held {
-                                start: own.start.checked_add(at).ok_or(FAR)?,
-                                stop: own.stop.checked_add(at).ok_or(FAR)?,
+                                start: place(own.start)?,
+                                stop: place(own.stop)?,
                                 ..own.clone()
                             });
                         }
