@@ -41,13 +41,22 @@ impl Session {
                 }
                 note.stop = match what.duration {
                     true => note.start.checked_add(was.length.unwrap_or(long)),
-                    false if note.stop > note.start => Some(note.stop),
-                    false => note.start.checked_add(1),
+                    // One without a length was never heard.
+                    false if long == 0 && note.stop != note.start => note.start.checked_add(1),
+                    false if long > 0 && note.stop <= note.start => {
+                        let text = "ends ahead of where it was played. Restore the duration too";
+                        return Err(format!("a note on {name} {text}").into());
+                    }
+                    false => Some(note.stop),
                 }
                 .ok_or("the notes go past the end of time")?;
                 if what.velocity {
                     note.velocity = was.velocity.unwrap_or(note.velocity);
-                    note.off.1 = was.release.unwrap_or(note.off.1);
+                    if let Some(release) = was.release {
+                        // A note on without velocity ends notes, but has none.
+                        let status = if release > 0 { 0x80 } else { note.off.0 };
+                        note.off = (status, release);
+                    }
                 }
                 if what.pitch {
                     let key = i32::from(note.key.1) + i32::from(was.key.unwrap_or(0));
