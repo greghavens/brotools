@@ -234,6 +234,11 @@ pub(super) fn volume(lane: &Lane, clock: &Clock, before: &Track, now: &Track) ->
         let start = start(lane, clock);
         start.and_then(|at| Some(vec![(at, tenths(now.gain)?)]))
     } else if !same && before.gain_points == now.gain_points && before.gain > 0. {
+        if now.gain == 0. {
+            // No shift leads to silence. The curve can be silent over a lane that moves,
+            // since a jump may hide a level.
+            return Err(Refused);
+        }
         // A fader on top of drawn moves shifts all of them.
         let by = 200. * (f64::from(now.gain) / f64::from(before.gain)).log10();
         shifted(lane, clock, by.round() as i32)
