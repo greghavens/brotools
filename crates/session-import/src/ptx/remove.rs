@@ -52,6 +52,13 @@ impl Gaps {
     }
 }
 impl Cuts {
+    fn new(c: &Container) -> Self {
+        Self {
+            data: c.data().to_vec(),
+            spans: BTreeMap::new(),
+            lists: BTreeMap::new(),
+        }
+    }
     fn put(&mut self, at: usize, bytes: &[u8]) {
         self.data[at..at + bytes.len()].copy_from_slice(bytes);
     }
@@ -178,9 +185,6 @@ fn track_list(c: &Container, ids: &[Id], stay: &[bool], cuts: &mut Cuts) -> Resu
 /// The rows of audio tracks, with the numbers of their playlists. Those go if no
 /// other track has them.
 fn audio(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
-    if stay.iter().all(|s| *s) {
-        return Ok(());
-    }
     let list = c.top(0x1015)?.ok_or_else(unknown)?;
     let rows = c.list(list, 0x1014)?;
     if rows.len() != doc.tracks.len() || rows.len() != stay.len() {
@@ -258,9 +262,6 @@ fn audio(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Resul
     Ok(())
 }
 fn midi(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
-    if stay.iter().all(|s| *s) {
-        return Ok(());
-    }
     // The first one shows the tempo of the session.
     if stay.first() == Some(&false) || stay.len() != doc.midi_playlists.len() {
         return Err(unknown());
@@ -329,6 +330,71 @@ fn folders(c: &Container, ids: &[Id], stay: &[bool], cuts: &mut Cuts) -> Result<
     }
 }
 
+/// Those of the missing strips that can go. A folder goes with all that is in it,
+/// or stays with some of that, and no group loses its last track.
+fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet<usize>> {
+    let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+    let strips = &mixer.ok_or_else(unknown)?.strips;
+    let count = strips.len();
+    let mut whole = vec![false; count];
+    missing.iter().for_each(|&n| whole[n] = true);
+    // Lists that only some tracks are in hold no others back.
+    let (tracks, lists) = (doc.tracks.len(), doc.midi_playlists.len());
+    let mut cuts = Cuts::new(c);
+    let audio = audio(c, doc, &vec![true; tracks], &mut cuts).is_ok();
+    let midi = midi(c, doc, &vec![true; lists], &mut cuts).is_ok();
+    let first = strips.iter().position(|s| s.kind == Kind::Instrument);
+    for (n, strip) in strips.iter().enumerate() {
+        whole[n] &= match strip.kind {
+            Kind::Audio => audio,
+            Kind::Instrument => midi && Some(n) != first,
+            _ => true,
+        };
+    }
+    let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
+    let folders = order::folders(c, &ids)?;
+    let inside = order::nested(count, &folders).ok_or_else(unknown)?;
+    let mut parents = vec![None; count];
+    for (folder, tracks) in &folders {
+        tracks.iter().for_each(|&t| parents[t] = Some(*folder));
+    }
+    // Folders lie ahead of what they hold.
+    for n in (0..count).rev() {
+        whole[n] &= inside[n].iter().all(|&t| whole[t]);
+    }
+    let groups = order::group_tracks(c, count)?;
+    let mut left = groups.iter().map(|g| g.tracks.len()).collect::<Vec<_>>();
+    let mut of = vec![vec![]; count];
+    for (n, group) in groups.iter().enumerate() {
+        group.tracks.iter().for_each(|&t| of[t].push(n));
+    }
+    let mut rest = inside.iter().map(Vec::len).collect::<Vec<_>>();
+    let top = |&n: &usize| whole[n] && !parents[n].is_some_and(|p: usize| whole[p]);
+    let mut next = (0..count).rev().filter(top).collect::<Vec<_>>();
+    let mut gone = BTreeSet::new();
+    while let Some(root) = next.pop() {
+        let mut all = vec![root];
+        let mut taken = BTreeMap::<usize, usize>::new();
+        let mut at = 0;
+        while let Some(&n) = all.get(at) {
+            all.extend(&inside[n]);
+            of[n]
+                .iter()
+                .for_each(|g| *taken.entry(*g).or_default() += 1);
+            at += 1;
+        }
+        let last = parents[root].is_some_and(|p| rest[p] == 1);
+        if last || taken.iter().any(|(g, n)| left[*g] == *n) {
+            next.extend(inside[root].iter().rev());
+            continue;
+        }
+        taken.iter().for_each(|(g, n)| left[*g] -= n);
+        parents[root].into_iter().for_each(|p| rest[p] -= 1);
+        gone.extend(all);
+    }
+    Ok(gone)
+}
+
 /// The document without these strips, or an error if some list cannot do that.
 fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<u8>> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
@@ -348,24 +414,21 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
         out.resize(all.max(out.len()), true);
         out
     };
-    let mut cuts = Cuts {
-        data: c.data().to_vec(),
-        spans: BTreeMap::new(),
-        lists: BTreeMap::new(),
-    };
+    let mut cuts = Cuts::new(c);
     track_list(c, &ids, &stay, &mut cuts)?;
     if let Some((list, rows)) = order::all_tracks(c, &ids)? {
         cuts.rows(list, &rows, &stay)?;
     }
     let strips = c.top(0x2624)?.ok_or_else(unknown)?;
     cuts.rows(strips, &strips.children.iter().collect::<Vec<_>>(), &stay)?;
-    audio(c, doc, &of(Kind::Audio, doc.tracks.len()), &mut cuts)?;
-    midi(
-        c,
-        doc,
-        &of(Kind::Instrument, doc.midi_playlists.len()),
-        &mut cuts,
-    )?;
+    let own = of(Kind::Audio, doc.tracks.len());
+    if own.contains(&false) {
+        audio(c, doc, &own, &mut cuts)?;
+    }
+    let own = of(Kind::Instrument, doc.midi_playlists.len());
+    if own.contains(&false) {
+        midi(c, doc, &own, &mut cuts)?;
+    }
     for (list, rows) in order::marks_and_layouts(c, ids.len())? {
         cuts.rows(list, &rows, &stay)?;
     }
@@ -412,24 +475,13 @@ pub(super) fn tracks(
         return Ok(None);
     }
     let c = Container::parse(raw)?;
-    let mut gone = BTreeSet::new();
-    let mut out = None;
-    // Those that go together do. A set that cannot is tried in halves, and what is
-    // left once more, as a folder has to wait for its tracks.
-    for _ in 0..2 {
-        let left = missing.iter().filter(|n| !gone.contains(*n));
-        let mut sets = vec![left.copied().collect::<Vec<_>>()];
-        while let Some(mut set) = sets.pop().filter(|s| !s.is_empty()) {
-            let more = gone.iter().chain(&set).copied().collect();
-            if let Ok(bytes) = without(&c, doc, &more) {
-                (gone, out) = (more, Some(bytes));
-            } else if set.len() > 1 {
-                let rest = set.split_off(set.len().div_ceil(2));
-                sets.extend([rest, set]);
-            }
-        }
-    }
-    let Some(bytes) = out else { return Ok(None) };
+    let made = possible(&c, doc, &missing).and_then(|gone| {
+        let bytes = without(&c, doc, &gone)?;
+        Ok((gone, bytes))
+    });
+    let Some((gone, bytes)) = made.ok().filter(|m| !m.0.is_empty()) else {
+        return Ok(None);
+    };
     let left = homes.iter().filter(|h| !gone.contains(&h.strip));
     let left = left.map(|h| Home {
         strip: h.strip - gone.range(..h.strip).count(),
