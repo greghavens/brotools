@@ -1,6 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
 mod aiff;
-pub use aiff::{AiffFormat, name_copy as name_audio_copy};
+pub use aiff::{AiffFormat, name_copy as name_audio_copy, taken as aiff_take};
 mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;
@@ -50,6 +50,8 @@ mod stretch;
 mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
+mod song;
+pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;
 mod takes;
@@ -70,8 +72,8 @@ use std::{
     sync::Arc,
 };
 pub use wav::{
-    Broadcast, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, inspect as inspect_wav,
-    stamp,
+    Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
+    inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -98,9 +100,15 @@ pub struct Session {
     /// was made when all of them were in float.
     #[serde(default, skip_serializing_if = "Depth::is_plain")]
     pub bit_depth: Depth,
+    /// The tempo map, unless it is on MIDI tracks alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song: Option<Box<Song>>,
     /// New stereo recordings get a mono file for each side.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_stereo: bool,
+    /// What new recordings are written as.
+    #[serde(default, skip_serializing_if = "Container::is_plain")]
+    pub container: Container,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -302,7 +310,9 @@ impl Session {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             split_stereo: false,
+            container: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -515,10 +525,13 @@ impl Session {
         })
     }
 
+    fn has_clicks(&self) -> bool {
+        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
+        self.tracks.iter().flat_map(|t| &t.inserts).any(beating)
+    }
     /// What clicks follow, where there are any.
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
-        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
-        match self.tracks.iter().flat_map(|t| &t.inserts).any(beating) {
+        match self.has_clicks() {
             true => score.beats(self, end),
             false => Ok(vec![]),
         }

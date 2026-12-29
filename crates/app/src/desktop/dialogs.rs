@@ -1,9 +1,9 @@
 //! Dialogs of the File and Track menus: New, Revert to Saved, New Tracks and
 //! Scroll To Track.
-use super::session_setup::bits;
+use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::midi::MidiTrack;
-use brotools_engine::{Depth, PanDepth};
+use brotools_engine::{Container, Depth, PanDepth};
 use brotools_engine::{Folder, Pan, Track, Vca};
 use egui::Key;
 use std::collections::BTreeSet;
@@ -19,6 +19,7 @@ pub(super) struct Fresh {
     name: String,
     folder: PathBuf,
     rate: u32,
+    container: Container,
     depth: Depth,
     interleaved: bool,
     /// The template to begin from, while that option is on.
@@ -108,7 +109,7 @@ impl Row {
 /// The tracks these rows ask for, named apart from each other and from `doc`.
 fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
     let mut used: BTreeSet<_> = doc.tracks.iter().map(|t| t.name.clone()).collect();
-    let ppq = doc.tracks.iter().find_map(|t| Some(t.midi.as_ref()?.ppq));
+    let ppq = doc.ppq();
     let mut made = Vec::new();
     for row in rows {
         let typed = row.name.as_deref().map(str::trim);
@@ -147,6 +148,7 @@ impl Studio {
                 folder
             },
             rate: 48_000,
+            container: Container::Wav,
             depth: Depth::Int24,
             interleaved: true,
             from: None,
@@ -228,7 +230,9 @@ impl Studio {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: fresh.depth,
+            song: None,
             split_stereo: !fresh.interleaved,
+            container: fresh.container,
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -341,11 +345,22 @@ impl Studio {
                             }
                         });
                         ui.end_row();
-                        ui.label("Sample Rate:");
-                        // A template has a rate of its own.
+                        ui.label("File Type:");
+                        // A template has settings of its own.
                         if fresh.from.is_some() {
                             ui.disable();
                         }
+                        let shown = container(fresh.container);
+                        let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
+                        egui::ComboBox::from_id_salt("container")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for to in Container::ALL {
+                                    ui.selectable_value(&mut fresh.container, to, container(to));
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Sample Rate:");
                         let shown = RATES.iter().find(|r| r.0 == fresh.rate).map_or("", |r| r.1);
                         let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
                         egui::ComboBox::from_id_salt("rate")
@@ -613,6 +628,7 @@ mod tests {
             name: name.into(),
             folder: dir.path().into(),
             rate: 96_000,
+            container: Container::Wav,
             depth: Depth::Int16,
             interleaved: false,
             from: None,

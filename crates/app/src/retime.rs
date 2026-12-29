@@ -1,6 +1,6 @@
 //! Resamples a finished take onto the playback clock when capture ran on its own.
 use super::*;
-use brotools_engine::{Depth, WavTake};
+use brotools_engine::{Container, Depth, WavTake};
 
 /// Which captured frame was heard with each playback frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,14 +73,14 @@ fn kernel() -> Vec<[f32; TAPS]> {
 }
 
 /// Write a corrected copy of `path` into `file`. Returns its length.
-pub fn retime(path: &Path, file: &std::fs::File, warp: Warp) -> Result<u64> {
-    let mut wav = hound::WavReader::open(path)?;
+pub fn retime(path: &Path, file: &std::fs::File, container: Container, warp: Warp) -> Result<u64> {
+    let mut wav = brotools_engine::open_audio(path)?;
     let spec = wav.spec();
     let channels = usize::from(spec.channels);
     let total = u64::from(wav.duration());
     let length = warp.length(total);
     if length > record::riff_limit(spec.channels) {
-        return Err("the corrected take exceeds one WAV".into());
+        return Err("the corrected take exceeds one file".into());
     }
     let kernel = kernel();
     // The corrected take stays in the format of the raw one.
@@ -97,7 +97,7 @@ pub fn retime(path: &Path, file: &std::fs::File, warp: Warp) -> Result<u64> {
     };
     let mut ring = vec![[0f32; RING]; channels];
     let mut read = 0i64;
-    let mut out = WavTake::with_depth(file, spec.channels, spec.sample_rate, depth)?;
+    let mut out = WavTake::within(container, file, spec.channels, spec.sample_rate, depth)?;
     for frame in 0..length {
         let at = warp.source(frame);
         let whole = at.floor();
@@ -156,7 +156,7 @@ mod tests {
             }
             wav.finalize()?;
             let file = tempfile::NamedTempFile::new_in(dir.path())?;
-            retime(&path, file.as_file(), warp)?;
+            retime(&path, file.as_file(), Container::Wav, warp)?;
             let mut wav = hound::WavReader::open(file.path())?;
             Ok(wav.samples::<f32>().nth(797 + 999).unwrap()?)
         };
@@ -166,10 +166,11 @@ mod tests {
     }
     #[test]
     fn a_corrected_take_keeps_its_bit_depth() -> Result<()> {
-        for depth in Depth::ALL {
+        let kinds = Depth::ALL.map(|depth| Container::ALL.map(|kind| (depth, kind)));
+        for (depth, kind) in kinds.into_iter().flatten() {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("raw.wav");
-            let mut raw = WavTake::with_depth(std::fs::File::create(&path)?, 1, 48000, depth)?;
+            let mut raw = WavTake::within(kind, std::fs::File::create(&path)?, 1, 48000, depth)?;
             for _ in 0..3001 {
                 raw.write_sample(0.25)?;
             }
@@ -180,8 +181,8 @@ mod tests {
                 lead: 0,
                 step: 1.0001,
             };
-            retime(&path, file.as_file(), warp)?;
-            let mut wav = hound::WavReader::open(file.path())?;
+            retime(&path, file.as_file(), kind, warp)?;
+            let mut wav = brotools_engine::open_audio(file.path())?;
             let bits = wav.spec().bits_per_sample;
             assert_eq!(u32::from(bits), 8 * depth.bytes());
             let middle = match depth {
@@ -221,7 +222,7 @@ mod tests {
             }
             wav.finalize()?;
             let file = tempfile::NamedTempFile::new_in(dir.path())?;
-            let length = retime(&path, file.as_file(), warp)?;
+            let length = retime(&path, file.as_file(), Container::Wav, warp)?;
             let mut wav = hound::WavReader::open(file.path())?;
             assert_eq!(u64::from(wav.duration()), length);
             let data = wav.samples::<f32>().collect::<hound::Result<Vec<_>>>()?;

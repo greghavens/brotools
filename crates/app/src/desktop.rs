@@ -1,6 +1,7 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod arm;
 mod automation;
+mod beats;
 mod board;
 mod clip_view;
 mod clipboard;
@@ -936,7 +937,9 @@ impl Studio {
                     timecode: Default::default(),
                     pan_depth: Default::default(),
                     bit_depth: Depth::Int24,
+                    song: None,
                     split_stereo: false,
+                    container: Default::default(),
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -1534,6 +1537,9 @@ impl Studio {
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
             }
+            if pressed(all, Key::I) {
+                return self.ask_beat();
+            }
             if pressed(all | Modifiers::SHIFT, Key::N) {
                 return self.new_tracks();
             }
@@ -1675,22 +1681,20 @@ impl Studio {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
+        let ending = self.doc.as_ref().map_or("wav", |d| d.container.ending());
         let Some(mut path) = FileDialog::new()
-            .set_title("Record from selected input to a new WAV file")
-            .add_filter("WAV", &["wav"])
-            .set_file_name("Take.wav")
+            .set_title("Record from selected input to a new file")
+            .add_filter("WAV or AIFF", &["wav", "aif", "aiff"])
+            .set_file_name(format!("Take.{ending}"))
             .save_file()
         else {
             return Ok(());
         };
         if path.extension().is_none() {
-            path.set_extension("wav");
+            path.set_extension(ending);
         }
-        if !path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        {
-            return Err("use a WAV filename".into());
+        if brotools_engine::Container::of(&path).is_none() {
+            return Err("use a WAV or AIFF filename".into());
         }
         if let Some(doc) = &self.doc {
             self.history.verify_take_path(&self.path, doc, &path)?;
@@ -2778,7 +2782,9 @@ fn blank() -> Session {
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        song: None,
         split_stereo: false,
+        container: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3301,7 +3307,9 @@ mod tests {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             split_stereo: false,
+            container: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],

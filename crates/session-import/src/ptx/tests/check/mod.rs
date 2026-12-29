@@ -3,6 +3,7 @@
 mod edits;
 mod index;
 mod mixer;
+pub mod order;
 mod source;
 pub use source::{Span, blocks};
 

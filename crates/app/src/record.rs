@@ -42,7 +42,7 @@ impl Passes {
             || total > riff_limit(channels)
         {
             let most = Self::MOST;
-            return Err(format!("choose 1–{most} passes fitting a single WAV recording").into());
+            return Err(format!("choose 1–{most} passes fitting a single recording").into());
         }
         Ok(total)
     }
