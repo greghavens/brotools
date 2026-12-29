@@ -46,6 +46,7 @@ impl Desk {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            bar_offset: 0,
             container: Default::default(),
             minimum_frames: None,
         };
@@ -122,6 +123,7 @@ impl Desk {
             bit_depth: Default::default(),
             song: None,
             split_stereo: false,
+            bar_offset: 0,
             container: Default::default(),
             minimum_frames: Some(frames),
         };
@@ -695,6 +697,7 @@ fn bused() -> Result<(Desk, Session)> {
         bit_depth: Default::default(),
         song: None,
         split_stereo: false,
+        bar_offset: 0,
         container: Default::default(),
         minimum_frames: Some(4800),
     };
