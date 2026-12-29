@@ -289,3 +289,229 @@ fn the_system_learns_that_something_was_copied() -> Result<()> {
     assert!(w.labels() && !w.labels());
     Ok(())
 }
+
+/// The key and start of each note on a track.
+fn notes(doc: &Session, track: usize) -> Vec<(u8, u64)> {
+    let events = &doc.tracks[track].midi.as_ref().unwrap().events;
+    let on = events.iter().filter(|e| e.status == 0x90);
+    on.map(|e| (e.data[0], e.tick)).collect()
+}
+/// The same window with a second instrument below the first, which plays
+/// another note at the same time.
+fn two_keys() -> Result<Window> {
+    let mut w = window()?;
+    let mut doc = w.now();
+    let mut pad = Track::auxiliary("Pad".into());
+    pad.routing.auxiliary = false;
+    let events = vec![
+        event(0, 0x90, &[72, 80]),
+        event(100, 0x80, &[72, 0]),
+        event(100, 0xff, &[]),
+    ];
+    pad.midi = Some(MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: events.into(),
+    });
+    doc.tracks.push(pad);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)?;
+    Ok(w)
+}
+
+#[test]
+fn notes_are_cut_and_pasted() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Copy(true));
+    w.fine();
+    let cut = w.now();
+    assert_eq!((notes(&cut, 3), notes(&cut, 4)), (vec![], vec![(72, 0)]));
+    // At the cursor of the track it was cut from, and then on another.
+    w.studio.cursor = 40_000;
+    w.studio.action(Action::Paste);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 800)]);
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 40_000..60_000);
+    // What is there gives way.
+    w.mark(0..0, (4, 4));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let made = w.now();
+    assert_eq!(notes(&made, 4), [(60, 0)]);
+    let wheel = |t: usize| {
+        let events = &made.tracks[t].midi.as_ref().unwrap().events;
+        events.iter().filter(|e| e.status == 0xb0).count()
+    };
+    assert_eq!((wheel(3), wheel(4)), (1, 1));
+    for (new, old) in made.tracks.iter().zip(&before.tracks) {
+        assert_eq!(new.clips, old.clips);
+    }
+    assert_eq!(w.studio.history.done(), 3);
+    for _ in 0..3 {
+        w.studio.action(Action::Undo(false));
+    }
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn audio_and_notes_go_to_tracks_of_their_kind() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    // Audio, a bus and an instrument.
+    w.mark(0..20_000, (1, 3));
+    w.studio.action(Action::Copy(false));
+    w.fine();
+    w.mark(40_000..40_000, (0, 3));
+    w.studio.action(Action::Paste);
+    w.fine();
+    let doc = w.now();
+    let own = before.copy_range(1, 0..20_000)?;
+    assert!(!own.is_empty());
+    assert_eq!(doc.copy_range(0, 40_000..60_000)?, own);
+    assert_eq!(doc.tracks[1], before.tracks[1]);
+    assert_eq!(doc.tracks[2], before.tracks[2]);
+    assert_eq!(notes(&doc, 3), [(60, 0), (60, 800)]);
+    assert_eq!(doc.tracks[4], before.tracks[4]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.now(), before);
+    // No audio track is left from here on, so nothing is pasted at all.
+    w.mark(40_000..40_000, (4, 4));
+    w.studio.action(Action::Paste);
+    assert!(
+        w.studio.status.contains("do not match"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(w.now(), before);
+    // Audio alone still needs an audio track.
+    w.mark(0..20_000, (0, 0));
+    w.studio.action(Action::Copy(false));
+    w.mark(0..0, (3, 3));
+    w.studio.action(Action::Paste);
+    assert!(
+        w.studio.status.contains("audio lane"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn merging_keeps_the_notes_that_are_there() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    w.mark(0..20_000, (0, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(0..0, (4, 4));
+    w.studio.action(do_(Special::Merge));
+    w.fine();
+    assert_eq!(w.studio.status, "Merged MIDI");
+    let doc = w.now();
+    let mut all = notes(&doc, 4);
+    all.sort();
+    assert_eq!(all, [(60, 0), (72, 0)]);
+    assert_eq!(doc.tracks[..4], before.tracks[..4]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.now(), before);
+    // Controllers alone merge as well.
+    w.mark(0..20_000, (3, 3));
+    w.studio.copy_special(Moves::All, false)?;
+    w.mark(0..0, (4, 4));
+    w.studio.action(do_(Special::Merge));
+    w.fine();
+    let events = w.now().tracks[4].midi.clone().unwrap().events;
+    assert!(events.contains(&event(200, 0xb0, &[1, 90])));
+    assert_eq!(notes(&w.now(), 4), [(72, 0)]);
+    // Audio has nothing to merge.
+    let before = w.now();
+    w.mark(0..20_000, (0, 0));
+    w.studio.action(Action::Copy(false));
+    w.studio.action(do_(Special::Merge));
+    assert!(w.studio.status.starts_with("Error"));
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn notes_fill_the_selection() -> Result<()> {
+    let mut w = two_keys()?;
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(40_000..90_000, (4, 4));
+    w.studio.action(do_(Special::Paste { fill: true }));
+    w.fine();
+    let made = [(72, 0), (60, 800), (60, 1200), (60, 1600)];
+    assert_eq!(notes(&w.now(), 4), made);
+    assert_eq!(w.studio.history.done(), 1);
+    Ok(())
+}
+#[test]
+fn clearing_takes_notes_along_and_shuffle_closes_the_gap() -> Result<()> {
+    let mut w = two_keys()?;
+    w.mark(0..20_000, (3, 3));
+    w.studio.action(Action::Copy(false));
+    w.mark(40_000..40_000, (3, 3));
+    w.studio.action(Action::Paste);
+    let before = w.now();
+    // Shorter than a tick, only the audio changes.
+    w.mark(10_001..10_020, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    let doc = w.now();
+    assert_ne!(doc.tracks[0].clips, before.tracks[0].clips);
+    assert_eq!(doc.tracks[3], before.tracks[3]);
+    w.studio.action(Action::Undo(false));
+    w.studio.mode = tools::Mode::Shuffle;
+    w.mark(0..20_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    let doc = w.now();
+    assert_eq!(notes(&doc, 3), [(60, 400)]);
+    let rest = before.copy_range(0, 20_000..30_000)?;
+    assert_eq!(doc.copy_range(0, 0..10_000)?.len(), rest.len());
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
+fn separating_cuts_notes_unless_audio_is_selected() -> Result<()> {
+    let mut w = two_keys()?;
+    let before = w.now();
+    w.mark(5_000..10_000, (3, 3));
+    w.studio.action(Action::SeparateRange);
+    w.fine();
+    assert_eq!(notes(&w.now(), 3), [(60, 0), (60, 100), (60, 200)]);
+    w.studio.action(Action::Undo(false));
+    w.mark(5_000..10_000, (0, 3));
+    w.studio.action(Action::SeparateRange);
+    w.fine();
+    let doc = w.now();
+    assert_ne!(doc.tracks[0].clips, before.tracks[0].clips);
+    assert_eq!(doc.tracks[3], before.tracks[3]);
+    Ok(())
+}
+#[test]
+fn a_frozen_instrument_keeps_its_notes() -> Result<()> {
+    let mut w = two_keys()?;
+    let freeze = |d: &mut Session| {
+        d.tracks[3].frozen = Some(Box::new(Frozen {
+            made: 1,
+            inserts: 0,
+            clips: vec![],
+        }));
+    };
+    let before = set(&mut w, freeze)?;
+    w.mark(0..20_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert_eq!(w.now(), before);
+    // Where it has nothing to clear it is no obstacle.
+    w.mark(20_000..25_000, (0, 3));
+    w.studio.action(Action::ClearRange);
+    w.fine();
+    assert_ne!(w.now().tracks[0].clips, before.tracks[0].clips);
+    assert_eq!(w.now().tracks[3], before.tracks[3]);
+    Ok(())
+}
