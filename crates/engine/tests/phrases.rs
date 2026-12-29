@@ -924,7 +924,7 @@ fn two_frames_of_rounding_cost_no_note_at_a_fine_resolution() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_paste_at_a_slower_tempo_never_starts_just_past_its_end() -> Result<()> {
+fn a_paste_at_a_slower_tempo_keeps_every_note() -> Result<()> {
     // From 120 beats a minute to 80, in ranges of any length and place.
     for seed in 0..10_000 {
         let mut dice = Dice(seed);
@@ -934,12 +934,26 @@ fn a_paste_at_a_slower_tempo_never_starts_just_past_its_end() -> Result<()> {
         let most = [100, 1_000, 10_000][dice.roll(3) as usize];
         let range = from..from + 100 + dice.roll(most);
         let new = doc.copy_notes(0, range.clone())?;
+        let old = notes(&doc, 0).into_iter();
+        let old = old
+            .filter(|n| range.contains(&(n.0 * TICK)))
+            .collect::<Vec<_>>();
         let at = 48_000 + dice.roll(20_000);
         let to = at..at + (range.end - range.start);
         doc.paste_once(&[(0, &new)], to.clone(), Paste::Replace)?;
         let score = Score::compile(&doc)?;
-        for n in notes(&doc, 0).iter().filter(|n| n.0 >= 960) {
-            assert!(to.contains(&score.frame_at_tick(n.0)?), "{seed}");
+        let made = notes(&doc, 0).into_iter().filter(|n| n.0 >= 960);
+        let made = made.collect::<Vec<_>>();
+        assert_eq!(made.len(), old.len(), "{seed}");
+        for new in made {
+            assert_eq!(new.1, 5);
+            // Past the end only where the tempo alone puts it there, more than
+            // the rounding of two places.
+            let was = old.iter().find(|o| o.2 == new.2).unwrap().0 * TICK - from;
+            let place = score.frame_at_tick(new.0)?;
+            let late = 75;
+            assert!(to.contains(&place) || place > at + was + 2, "{seed}");
+            assert!(place <= at + was * 3 / 2 + late, "{seed}");
         }
     }
     Ok(())
