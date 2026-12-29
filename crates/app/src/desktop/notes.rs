@@ -67,6 +67,7 @@ impl Studio {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: brotools_engine::Depth::Int24,
+            split_stereo: false,
             version: 1,
             locations: vec![],
             minimum_frames: None,
