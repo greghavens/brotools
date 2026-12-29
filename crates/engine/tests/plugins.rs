@@ -1210,7 +1210,7 @@ fn a_live_input_sounds_like_its_recording_played_back() -> Result<()> {
     assert!(reached.into_iter().eq(0..4));
     assert!(bare.tracks[4].inserts.is_empty() && !bare.tracks[1].inserts.is_empty());
     assert!(bare.tracks[0].clips.is_empty());
-    let mut strips = bare.strips(&project, &mut MediaPool::default(), &heard)?;
+    let mut strips = bare.strips(&project, &mut MediaPool::default(), &heard, 1024)?;
     let mut live = vec![[0.; 2]; audio.len()];
     let mut at = 0;
     // Any size of block.
@@ -1219,10 +1219,16 @@ fn a_live_input_sounds_like_its_recording_played_back() -> Result<()> {
         if count == 0 {
             break;
         }
-        strips.render(&mut live[at..at + count], |track, from, out| {
+        let mut buses = [[0.; 2]; 1024];
+        let own = &mut live[at..at + count];
+        let input = |track, from, out: &mut [Frame]| {
             assert_eq!(track, 0);
             out.copy_from_slice(&audio[at + from..][..out.len()]);
-        });
+        };
+        strips.render(own, &mut buses[..count], |_| true, input);
+        for (x, bus) in own.iter_mut().zip(buses) {
+            *x = [x[0] + bus[0], x[1] + bus[1]];
+        }
         at += count;
     }
     let late = live
@@ -1236,5 +1242,114 @@ fn a_live_input_sounds_like_its_recording_played_back() -> Result<()> {
     );
     let level = strips.mixer().take_peaks(0);
     assert!(level[0][0] > 0. && level[1][0] > 0. && strips.controls()[0].len() == 2);
+    Ok(())
+}
+
+/// Renders `doc` with track 0 played live, and returns the mix. The buses of
+/// the live strips are left out, as the player has them.
+fn live_mix(
+    project: &Path,
+    doc: &Session,
+    voice: &[Frame],
+    open: impl Fn(usize) -> bool + Copy,
+) -> Result<Vec<Frame>> {
+    use brotools_engine::MediaPool;
+    let heard = [0].into_iter().collect();
+    let mut pool = MediaPool::default();
+    let bare = doc.stripped(&heard).0;
+    let mut strips = bare.strips(project, &mut pool, &heard, 1024)?;
+    strips.start(open);
+    let mut rest = doc.clone();
+    rest.tracks[0].clips.clear();
+    rest.tracks[0].inserts.clear();
+    rest.tracks[0].routing.sends.clear();
+    rest.minimum_frames = Some(voice.len() as u64);
+    let mut player = rest.metered(project, &mut pool)?;
+    player.enable_monitoring();
+    player.play();
+    let mut mix = vec![[0.; 2]; voice.len()];
+    for (n, out) in mix.chunks_mut(500).enumerate() {
+        let (mut own, mut buses) = ([[0.; 2]; 500], [[0.; 2]; 500]);
+        let count = out.len();
+        let input = |_, from, x: &mut [Frame]| {
+            x.copy_from_slice(&voice[n * 500 + from..][..x.len()]);
+        };
+        strips.render(&mut own[..count], &mut buses[..count], open, input);
+        player.render_with(out, &[&strips.feed]);
+        for (x, own) in out.iter_mut().zip(own) {
+            *x = [x[0] + own[0], x[1] + own[1]];
+        }
+    }
+    Ok(mix)
+}
+fn furthest(a: &[Frame], b: &[Frame]) -> f32 {
+    let pairs = a.iter().flatten().zip(b.iter().flatten());
+    pairs.map(|(a, b)| (a - b).abs()).fold(0., f32::max)
+}
+#[test]
+fn a_bus_takes_live_and_recorded_audio_together() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let loud = sine(200., 0.6).collect::<Vec<_>>();
+    let voice = loud.iter().map(|x| [*x; 2]).collect::<Vec<_>>();
+    let files = vec![("Voice", loud), ("Band", sine(90., 0.5).collect())];
+    let (project, mut doc) = session(dir.path(), files)?;
+    for track in &mut doc.tracks {
+        track.routing.output = Some("Group".into());
+    }
+    let mut bus = brotools_engine::Track::auxiliary("Group".into());
+    bus.inserts = vec![Insert::new("comp")];
+    doc.tracks.push(bus);
+    let play = |doc: &Session| -> Result<Vec<Frame>> {
+        let mut player = doc.metered(&project, &mut Default::default())?;
+        player.enable_monitoring();
+        player.play();
+        let mut out = vec![[0.; 2]; voice.len()];
+        player.render(&mut out);
+        Ok(out)
+    };
+    // The input comes in over the first 5 ms, and the compressor settles.
+    let late = 24000..;
+    let together = play(&doc)?;
+    let live = live_mix(&project, &doc, &voice, |_| true)?;
+    let off = furthest(&live[late.clone()], &together[late.clone()]);
+    assert!(off < 1e-3, "{off}");
+    // It would not be so if each had the bus to itself.
+    let alone = |i: usize| {
+        let mut doc = doc.clone();
+        doc.tracks[i].mute = true;
+        play(&doc)
+    };
+    let (a, b) = (alone(0)?, alone(1)?);
+    let apart = a.iter().zip(&b).map(|(a, b)| [a[0] + b[0], a[1] + b[1]]);
+    let apart = apart.collect::<Vec<_>>();
+    assert!(furthest(&apart[late.clone()], &together[late]) > 0.01);
+    // A generator on the bus sounds once.
+    doc.tracks[2].inserts = vec![Insert::new("signal")];
+    let together = play(&doc)?;
+    let live = live_mix(&project, &doc, &voice, |_| true)?;
+    assert!(furthest(&live[1000..], &together[1000..]) < 1e-4);
+    Ok(())
+}
+#[test]
+fn a_closed_live_strip_lets_nothing_out() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let quiet = vec![0f32; 48000];
+    let files = vec![("Voice", quiet.clone()), ("Band", quiet)];
+    let (project, mut doc) = session(dir.path(), files)?;
+    doc.tracks[0].inserts = vec![Insert::new("signal")];
+    doc.tracks[0].routing.sends = vec![brotools_engine::Send {
+        bus: "Verb".into(),
+        gain: 1.,
+        pre_fader: true,
+        ..Default::default()
+    }];
+    let mut bus = brotools_engine::Track::auxiliary("Verb".into());
+    bus.gain = 0.5;
+    doc.tracks.push(bus);
+    let voice = vec![[0.; 2]; 48000];
+    let live = live_mix(&project, &doc, &voice, |_| true)?;
+    assert!(live[1000..].iter().any(|x| x[0].abs() > 0.05));
+    let live = live_mix(&project, &doc, &voice, |_| false)?;
+    assert!(live.iter().all(|x| *x == [0.; 2]));
     Ok(())
 }
