@@ -16,8 +16,15 @@ pub(super) struct Palette {
     hold: bool,
     /// The last color clicked while Hold is on, and None within for Default.
     held: Option<Option<[u8; 3]>>,
-    /// What was selected in the frame before, in which state of the session.
-    seen: Option<(u64, Vec<(usize, usize)>)>,
+    /// What was selected in the frame before.
+    seen: Option<Seen>,
+}
+struct Seen {
+    /// The state of the session.
+    revision: u64,
+    targets: Vec<(usize, usize)>,
+    /// The one track and clip that were clicked last, under any range.
+    picked: (Option<usize>, Option<(usize, usize)>),
 }
 
 /// Hues run across, with light, full and deep shades below each other.
@@ -57,10 +64,19 @@ impl Studio {
         if !still {
             return None;
         }
-        let now = (self.history.revision(), self.painted());
-        let before = self.palette.seen.replace(now.clone())?;
+        let targets = self.painted();
+        let now = Seen {
+            revision: self.history.revision(),
+            targets: targets.clone(),
+            picked: (self.paste_target, self.selection),
+        };
+        let picked = now.picked;
+        let before = self.palette.seen.replace(now)?;
         let color = self.palette.held.filter(|_| self.palette.hold)?;
-        let fresh = before.0 == now.0 && before.1 != now.1 && !now.1.is_empty();
+        // A range that goes away uncovers an earlier choice, which is not new.
+        let chosen = self.span.is_some() || before.picked != picked;
+        let same = before.revision == self.history.revision();
+        let fresh = same && chosen && before.targets != targets && !targets.is_empty();
         fresh.then_some(Action::Command(Command::Color(self.palette.paint, color)))
     }
     /// Draw the window. Returns whether it stays open, a key for the session
@@ -274,8 +290,17 @@ mod tests {
         );
         assert_eq!(track(&studio, 0), None);
         assert_eq!(studio.selection, Some((0, 0)));
+        // Neither the color nor its undo loads anything again or stops the
+        // transport, and what was selected stays selected.
+        studio.transport_status = "Playing".into();
+        let peaks = studio.peaks.as_ptr();
         studio.run(Action::Undo(false))?;
         assert_eq!(studio.doc, first);
+        studio.run(Action::Undo(true))?;
+        assert_eq!(studio.selection, Some((0, 0)));
+        assert_eq!(studio.peaks.as_ptr(), peaks);
+        assert_eq!(studio.transport_status, "Playing");
+        assert!(studio.dirty());
         Ok(())
     }
     #[test]
@@ -302,6 +327,21 @@ mod tests {
             frame(&ctx, &mut studio, vec![]);
         }
         assert_eq!((track(&studio, 0), track(&studio, 1)), (red, None));
+        // Drawing a range chooses, clearing it does not.
+        let mut span = tools::Span::new(0, 0);
+        span.extend(0, 100);
+        studio.span = Some(span);
+        for _ in 0..2 {
+            frame(&ctx, &mut studio, vec![]);
+        }
+        studio.paste_target = Some(1);
+        studio.palette.seen = None;
+        frame(&ctx, &mut studio, vec![]);
+        studio.span = None;
+        for _ in 0..2 {
+            frame(&ctx, &mut studio, vec![]);
+        }
+        assert_eq!(track(&studio, 1), None);
         // Off again, a selection stays as it is.
         click(&ctx, &mut studio, 16., 370.);
         studio.pick(1);
