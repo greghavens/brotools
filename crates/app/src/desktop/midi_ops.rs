@@ -513,7 +513,7 @@ pub(super) struct Window {
     steps: i16,
     settings: Settings,
     /// Quantize once with the settings as they are.
-    now: bool,
+    pub now: bool,
 }
 impl Default for Window {
     fn default() -> Self {
