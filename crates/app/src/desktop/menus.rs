@@ -166,6 +166,7 @@ impl Studio {
                 for (mode, name) in [
                     (live::Mode::Loop, "Loop Record"),
                     (live::Mode::Quick, "QuickPunch"),
+                    (live::Mode::Track, "TrackPunch"),
                 ] {
                     let mut on = self.tape.mode == mode;
                     let press = ui.add_enabled(still, egui::Checkbox::new(&mut on, name));

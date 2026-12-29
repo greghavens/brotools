@@ -151,6 +151,19 @@ impl Ears {
             }
         }
     }
+    #[cfg(test)]
+    pub fn ready(&self, track: usize) -> bool {
+        self.sound
+            .as_ref()
+            .is_some_and(|s| s.tracks.contains(&track))
+    }
+    /// Whether the input of the track comes through as the callback sees it.
+    #[cfg(test)]
+    pub fn open(&self, track: usize) -> bool {
+        let sound = self.sound.as_ref().unwrap();
+        let mut all = sound.routes.iter().zip(sound.gates.iter());
+        all.any(|(route, gate)| route.0 == track && gate.load(Relaxed))
+    }
     pub fn hears(&self, track: usize) -> bool {
         self.on.contains(&track)
     }
@@ -207,6 +220,14 @@ impl Ears {
                 made.inserts.clone_from(&t.inserts);
             }
         }
+    }
+    #[cfg(test)]
+    pub fn changes(&self) -> u64 {
+        self.out.as_ref().unwrap().1.changes()
+    }
+    /// See `Out::change`.
+    pub fn change(&self) -> Option<stage::Change> {
+        self.out.as_ref().map(|o| o.1.change())
     }
     /// Loudest sample of each side since the last call, if an output is open.
     pub fn peak(&self) -> Option<[f32; 2]> {
@@ -459,24 +480,22 @@ impl Studio {
     pub(super) fn start(&mut self, player: Player) -> Result<Playback> {
         self.open_out(player.sample_rate())?.play(player, None)
     }
-    /// Records and plays from the next block on. The armed tracks are `heard`
-    /// from the first one, or once they are punched.
+    /// Records and plays from the next block on. Of the armed tracks, those in
+    /// `heard` are heard from that block on, the others once they are punched.
     pub(super) fn start_take(
         &mut self,
         armed: &[Armed],
         player: Player,
         start: u64,
         passes: Option<Passes>,
-        heard: bool,
+        heard: &BTreeSet<usize>,
     ) -> Result<(Multitrack, Playback)> {
         self.open_out(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));
         let mut on = self.arm.only().clone();
         let taken = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
-        if heard {
-            on.extend(&taken);
-        }
+        on.extend(heard);
         let mut ready = list.iter().map(|l| l.track).collect::<BTreeSet<_>>();
         ready.retain(|i| on.contains(i) || taken.contains(i) || self.arm.has(*i));
         if !self.hears_all(&want, &list) {
@@ -513,22 +532,49 @@ impl Studio {
             self.ears.out = None;
         }
     }
+    /// The tracks whose inputs are to be heard.
+    fn heard_now(&self, list: &[Listen]) -> BTreeSet<usize> {
+        let (live, stopped) = (self.tape.live.as_ref(), self.stopped());
+        let hears = |i: &usize| {
+            let taken = live.is_some_and(|t| t.takes_over(*i));
+            self.arm.only().contains(i) || taken || stopped && self.arm.has(*i)
+        };
+        list.iter().map(|l| l.track).filter(hears).collect()
+    }
+    /// Opens and closes the inputs of the strips in use at once. Whatever else
+    /// has changed waits for the next poll.
+    pub(super) fn open_inputs(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let on = self.heard_now(&all(doc));
+        self.ears.hush(&on);
+        if let Some(sound) = &self.ears.sound {
+            for (gate, (track, _)) in sound.gates.iter().zip(&sound.routes) {
+                // Strips about to be replaced let no more in.
+                let may = !sound.stale || gate.load(Relaxed);
+                gate.store(may && on.contains(track), Relaxed);
+            }
+        }
+        self.ears.on = on;
+    }
     fn listen(&mut self, ctx: &egui::Context) {
         let Some(doc) = self.doc.as_ref().filter(|_| self.recording.is_none()) else {
             return self.ears.close();
         };
         let live = self.tape.live.as_ref();
         let (taking, stopped) = (live.is_some(), self.stopped());
-        let hears = |l: &&Listen| {
-            let taken = live.is_some_and(|t| t.takes_over(l.track));
-            self.arm.only().contains(&l.track) || taken || stopped && self.arm.has(l.track)
-        };
         let list = all(doc);
-        let on = list.iter().filter(hears).map(|l| l.track);
-        let on = on.collect::<BTreeSet<_>>();
+        let on = self.heard_now(&list);
         // An armed track is about to be heard, if not now.
+        let soon = match self.tape.mode {
+            live::Mode::Track => self.arm.punchable(),
+            _ => BTreeSet::new(),
+        };
         let ready = list.iter().map(|l| l.track);
-        let ready = ready.filter(|i| on.contains(i) || self.arm.has(*i));
+        let held = |i| live.is_some_and(|t| t.holds(i));
+        let ready = ready.filter(|&i| {
+            // What a take records can be punched in at any time.
+            on.contains(&i) || self.arm.has(i) || soon.contains(&i) || held(i)
+        });
         let ready = ready.collect::<BTreeSet<_>>();
         let needed = taking || !ready.is_empty();
         let now = Tried {

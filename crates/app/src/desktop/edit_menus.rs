@@ -51,7 +51,7 @@ impl From<fn(&mut Studio)> for Do {
 }
 
 /// The guide's Start key. Only a Mac reports it, as Control.
-const START: Option<Modifiers> = match cfg!(target_os = "macos") {
+pub(super) const START: Option<Modifiers> = match cfg!(target_os = "macos") {
     true => Some(Modifiers::CTRL),
     false => None,
 };
