@@ -349,6 +349,7 @@ pub(super) fn import(
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         split_stereo: false,
+        container: Default::default(),
         version: 1,
         sample_rate: rate,
         locations: vec![],
