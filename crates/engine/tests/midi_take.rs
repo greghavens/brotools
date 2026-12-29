@@ -1052,6 +1052,86 @@ fn no_strike_is_moved_by_pedals() {
         );
     }
 }
+#[test]
+fn a_release_does_not_wait_for_a_pedal_that_never_came() {
+    for foot in [64, 66, 69] {
+        let mut played = vec![
+            (2000, [0x90, 64, 9]),
+            (5000, [0x90, 60, 9]),
+            (5010, [0x80, 60, 0]),
+            (5020, [0xb0, foot, 127]),
+            (5030, [0x80, 64, 0]),
+            (5040, [0xb0, foot, 0]),
+        ];
+        let take = |played: &[_]| {
+            let mut doc = session(48_000, 24, &[]);
+            doc.record_midi(0, &[frames(0, 20_000, played)], Overdub::Replace)
+                .unwrap();
+            notes(&doc)
+        };
+        assert_eq!(take(&played), [(2, 5, 64, 9), (5, 6, 60, 9)]);
+        // Another pedal that stays down still holds it back.
+        let other = if foot == 64 { 66 } else { 64 };
+        played.insert(4, (5025, [0xb0, other, 127]));
+        assert_eq!(take(&played), [(2, 6, 64, 9), (5, 6, 60, 9)]);
+        // One that is struck again meanwhile ends there at the latest.
+        played.remove(4);
+        played.insert(5, (5035, [0x90, 64, 9]));
+        played.push((9000, [0x80, 64, 0]));
+        let all = take(&played);
+        assert!(all.contains(&(2, 5, 64, 9)), "{all:?}");
+        // Also if the other pedal stays down.
+        played.insert(4, (5025, [0xb0, other, 127]));
+        let all = take(&played);
+        assert!(all.contains(&(2, 5, 64, 9)), "{all:?}");
+        // A pedal that did come is waited for, also once it is up again.
+        let stays = [
+            &played[..4],
+            &[(5030, [0x80, 64, 0]), (9000, [0xb0, foot, 0])],
+        ];
+        assert_eq!(take(&stays.concat()), [(2, 6, 64, 9), (5, 6, 60, 9)]);
+    }
+}
+#[test]
+fn pedals_that_leave_nothing_behind_change_no_note() {
+    let seeds: u64 = std::env::var("TAKE_SEEDS").map_or(3_000, |n| n.parse().unwrap());
+    let mut met = 0;
+    for seed in 1..=seeds {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let (mut at, mut played) = (3000, vec![]);
+        let spread = [20, 200, 900][dice.below(3) as usize];
+        for _ in 0..24 {
+            at += dice.below(spread) as i64;
+            let key = 60 + dice.below(5) as u8;
+            let foot = [64, 66, 69][dice.below(3) as usize];
+            match dice.below(4) {
+                0 => played.push((at, [0x90, key, 9])),
+                1 => played.push((at, [0x80, key, 0])),
+                _ => {
+                    played.push((at, [0xb0, foot, 127]));
+                    at += dice.below(spread / 4) as i64;
+                    played.push((at, [0x80, key, 0]));
+                    played.push((at, [0xb0, foot, 0]));
+                }
+            }
+        }
+        let take = |played: &[_]| {
+            let mut doc = session(48_000, 24, &[]);
+            let end = at as u64 + 9000;
+            doc.record_midi(0, &[frames(0, end, played)], Overdub::Replace)
+                .unwrap();
+            doc
+        };
+        let doc = take(&played);
+        if rest(&doc).iter().any(|e| e.1[2] == 127) {
+            continue;
+        }
+        met += 1;
+        played.retain(|p| p.1[0] != 0xb0);
+        assert_eq!(notes(&doc), notes(&take(&played)), "seed {seed}");
+    }
+    assert!(met > seeds / 100, "{met} of {seeds}");
+}
 
 struct Dice(u64);
 impl Dice {
