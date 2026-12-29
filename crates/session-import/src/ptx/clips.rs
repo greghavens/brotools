@@ -4,6 +4,7 @@
 use super::{
     Clock, Placed, TOUCH,
     document::{Document, Fade, FadeKind, Position},
+    recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
 };
@@ -11,7 +12,7 @@ use brotools_engine::{Clip, FadeShape, Result, Session};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// A linear ramp, as the original format knows it.
@@ -111,7 +112,7 @@ impl Book<'_> {
             None => &self.clip_rows[base],
             Some(n) => &self.clips[n],
         };
-        let row = cut(old, &name, offset, frames)?;
+        let row = cut(old, &name, offset, frames, None)?;
         self.names.insert(name);
         self.clips.push(row);
         self.known.insert(wanted, self.spans.len());
@@ -150,7 +151,7 @@ impl Book<'_> {
 }
 
 /// The fewest bytes that hold a number.
-fn packed(n: u64) -> Vec<u8> {
+pub(super) fn packed(n: u64) -> Vec<u8> {
     let used = 8 - n.leading_zeros() as usize / 8;
     n.to_le_bytes()[..used].to_vec()
 }
@@ -176,8 +177,15 @@ fn number(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(all)
 }
 
-/// A copy of a clip record for another part of the same recording.
-fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
+/// A copy of a clip record for another part of the same recording, or of one
+/// that starts at the given time of day.
+pub(super) fn cut(
+    old: &Node,
+    name: &str,
+    offset: u64,
+    frames: u64,
+    recorded: Option<u64>,
+) -> Option<Node> {
     let mut row = old.clone();
     let place = row.parts.iter().position(|p| p.is(0x2628))?;
     let Part::Node(core) = &mut row.parts[place] else {
@@ -204,7 +212,11 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
     // Where the clip was recorded, and where the user last put it.
     let stamps = [next(widths[3] & 15)?, next(widths[3] >> 4)?];
     // Nothing was recorded ahead of the session start.
-    let moved = |stamp: u64| Some(stamp.checked_add(offset)?.saturating_sub(old_offset));
+    let moved = |stamp: u64| match recorded {
+        // Both are this in every untouched clip of five real sessions.
+        Some(time) => time.checked_add(offset),
+        None => Some(stamp.checked_add(offset)?.saturating_sub(old_offset)),
+    };
     let [first, second] = [moved(stamps[0])?, moved(stamps[1])?].map(packed);
     let mut rest = head.get(at..)?.to_vec();
     // Newer sessions end the clip with a second identity. The numbers ahead of
@@ -246,9 +258,9 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
 }
 /// Where the identity of a clip lies behind its core. All 911 clips of five real
 /// sessions have it there.
-const IDENTITY: usize = 23;
+pub(super) const IDENTITY: usize = 23;
 /// Whether an identity is marked as a random one.
-fn random(id: &[u8; 16]) -> bool {
+pub(super) fn random(id: &[u8; 16]) -> bool {
     id[6] >> 4 == 4 && id[8] >> 6 == 2
 }
 /// Another random identity. The same edit gets the same one again.
@@ -561,6 +573,27 @@ fn row(look: Option<&Node>, index: usize, at: Position, flags: [u8; 3]) -> Optio
     Some(row)
 }
 
+/// Recordings on changed tracks that the session did not have, with the time at
+/// which their first sample would play.
+pub(super) fn unknown(lanes: &[Placed], before: &Session, now: &Tracks) -> BTreeMap<PathBuf, New> {
+    let clips = before.tracks.iter().flat_map(|t| &t.clips);
+    let known = clips.map(|c| c.media.as_path()).collect::<BTreeSet<_>>();
+    let mut out = BTreeMap::<PathBuf, New>::new();
+    for track in lanes.iter().filter_map(|l| now.get(l.origin)) {
+        let new = |c: &&Clip| !known.contains(c.media.as_path()) && c.right.is_none();
+        for clip in track.clips.iter().filter(new) {
+            let start = clip.start.saturating_sub(clip.offset);
+            let found = out.entry(clip.media.clone()).or_insert(New {
+                sha256: clip.sha256.clone(),
+                start,
+            });
+            found.start = found.start.min(start);
+        }
+    }
+    out
+}
+/// `added` holds recordings the document got for this. Returns those among them
+/// that no playlist took.
 pub(super) fn relay(
     tree: &mut tree::Document,
     doc: &Document,
@@ -568,7 +601,9 @@ pub(super) fn relay(
     clock: &Clock,
     before: &Session,
     now: &Tracks,
-) -> Result<()> {
+    added: &Added,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut unused = added.keys().cloned().collect::<BTreeSet<_>>();
     let rows = |tree: &tree::Document, kind, row| -> Vec<Node> {
         let table = tree.tables.iter().find(|t| t.kind == kind);
         let parts = table.into_iter().flat_map(|t| &t.parts);
@@ -609,7 +644,7 @@ pub(super) fn relay(
     }
     changed.retain(|unit, _| !barred.contains(unit));
     if changed.is_empty() {
-        return Ok(());
+        return Ok(unused);
     }
     let mut media = BTreeMap::new();
     for placed in lanes {
@@ -621,6 +656,9 @@ pub(super) fn relay(
             let known = (doc.clips[index].media, clip.sha256.as_deref());
             media.insert(clip.media.as_path(), known);
         }
+    }
+    for (path, (index, sha256)) in added {
+        media.insert(path, (*index, Some(sha256)));
     }
     let clip_rows = rows(tree, 0x262a, 0x2629);
     let fade_rows = rows(tree, 0x2630, 0x262f).len();
@@ -698,6 +736,9 @@ pub(super) fn relay(
             let named = number(&list.head(8)?[..4]) as usize;
             let head = 4 + named;
             list.refill(head, 0x1050, rows, true)?;
+            lane.now.iter().for_each(|c| {
+                unused.remove(&c.media);
+            });
         }
     }
     if !book.clips.is_empty() {
@@ -706,7 +747,7 @@ pub(super) fn relay(
     if !book.fades.is_empty() {
         tree.table(0x2630)?.refill(0, 0x262f, book.fades, false)?;
     }
-    Ok(())
+    Ok(unused)
 }
 
 /// Colors are reported on their own and keep no clip from being written.
