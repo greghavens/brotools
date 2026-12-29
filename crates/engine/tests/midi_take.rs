@@ -938,7 +938,7 @@ fn a_key_struck_while_its_end_waits_begins_in_time() {
     assert_eq!(all, want);
 }
 #[test]
-fn a_middle_pedal_does_not_catch_a_key_that_waits() {
+fn a_middle_pedal_does_not_catch_a_key_that_was_let_go() {
     let mut doc = session(48_000, 24, &[]);
     let played = [
         (1000, [0xb0, 64, 127]),
@@ -954,9 +954,60 @@ fn a_middle_pedal_does_not_catch_a_key_that_waits() {
     ];
     doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
         .unwrap();
-    let (off, on) = ([0x80, 64, 0], [0x90, 62, 9]);
-    let places = order(&doc, &[&off, &[0xb0, 66, 127], &on]);
+    let places = order(&doc, &[&[0x80, 64, 0], &[0xb0, 66, 127]]);
     assert!(places.is_sorted(), "{places:?}");
+    // Nor one that is only made longer, without any other pedal.
+    let mut doc = session(48_000, 24, &[]);
+    let played = [
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 66, 127]),
+    ];
+    doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+        .unwrap();
+    let places = order(&doc, &[&[0x80, 60, 0], &[0xb0, 66, 127]]);
+    assert!(places.is_sorted(), "{places:?}");
+}
+#[test]
+fn a_pedal_that_went_up_again_holds_nothing_back() {
+    for foot in [66, 69] {
+        let mut played = vec![];
+        for n in 0..10 {
+            let at = 5000 + i64::from(n) * 50;
+            played.extend([
+                (at, [0x90, 60 + n, 9]),
+                (at + 10, [0x80, 60 + n, 0]),
+                (at + 20, [0xb0, 64, 127]),
+                (at + 30, [0xb0, 64, 0]),
+                (at + 35, [0xb0, foot, 127]),
+                (at + 40, [0x90, 80 + n, 9]),
+                (at + 45, [0xb0, foot, 0]),
+            ]);
+        }
+        let mut doc = session(48_000, 24, &[]);
+        doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+            .unwrap();
+        for n in 0..10 {
+            for key in [60 + n, 80 + n] {
+                assert!(notes(&doc).iter().any(|x| (x.0, x.2) == (5, key)));
+            }
+        }
+        let downs = rest(&doc).into_iter().filter(|e| e.1[2] == 127);
+        assert_eq!(downs.count(), 0);
+    }
+    // A key that is let go behind it ends in time as well.
+    let played = [
+        (2000, [0x90, 64, 9]),
+        (5000, [0x90, 60, 9]),
+        (5010, [0x80, 60, 0]),
+        (5020, [0xb0, 64, 127]),
+        (5030, [0xb0, 64, 0]),
+        (5040, [0x80, 64, 0]),
+    ];
+    let mut doc = session(48_000, 24, &[]);
+    doc.record_midi(0, &[frames(0, 20_000, &played)], Overdub::Replace)
+        .unwrap();
+    assert_eq!(notes(&doc), [(2, 5, 64, 9), (5, 6, 60, 9)]);
 }
 #[test]
 fn no_strike_is_moved_by_pedals() {
@@ -975,7 +1026,10 @@ fn no_strike_is_moved_by_pedals() {
                 played.push(match dice.below(5) {
                     0 | 1 => (at, [0x80, key, 0]),
                     2 => (at, [0xb0, 7, 9]),
-                    _ => (at, [0xb0, 64, dice.below(3) as u8 * 63]),
+                    _ => {
+                        let foot = [64, 66, 69][dice.below(3) as usize];
+                        (at, [0xb0, foot, dice.below(3) as u8 * 63])
+                    }
                 });
             }
         }
