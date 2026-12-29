@@ -1,18 +1,21 @@
 //! The MIDI Operations window. It stays open and works on the notes that are
 //! selected when Apply is pressed.
 use super::*;
-use brotools_engine::{Duration, Length, Level, Notes, Pitch, Ramp, Velocity};
+use brotools_engine::midi::Grid;
+use brotools_engine::{Duration, Length, Level, Lines, Notes, Pitch, Ramp, Shape, Velocity};
 use edits::Command;
 use std::{collections::HashMap, ops::RangeInclusive};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Page {
+    Quantize,
     Velocity,
     Duration,
     Transpose,
 }
 impl Page {
-    const ALL: [(Self, &str); 3] = [
+    const ALL: [(Self, &str); 4] = [
+        (Self::Quantize, "Quantize"),
         (Self::Velocity, "Change Velocity"),
         (Self::Duration, "Change Duration"),
         (Self::Transpose, "Transpose"),
@@ -24,6 +27,19 @@ pub(super) enum Change {
     Velocity(Velocity, u64),
     Duration(Duration, u64),
     Transpose(Pitch),
+    Quantize(Quantizing),
+}
+/// What to quantize, and how.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Quantizing {
+    pub to: brotools_engine::Quantize,
+    pub audio: bool,
+    pub seed: u64,
+}
+impl Quantizing {
+    pub fn notes(&self) -> bool {
+        self.to.starts || self.to.ends
+    }
 }
 impl Change {
     /// Returns where the notes are now.
@@ -32,6 +48,7 @@ impl Change {
             Self::Velocity(to, seed) => doc.change_velocity(notes, to, seed),
             Self::Duration(to, seed) => doc.change_duration(notes, to, seed),
             Self::Transpose(to) => doc.transpose_notes(notes, to),
+            Self::Quantize(how) => doc.quantize_notes(notes, &how.to, how.seed),
         }
     }
 }
@@ -151,6 +168,156 @@ impl<T: Copy> Values<T> {
 }
 type Field<T> = fn(&mut egui::Ui, &mut T) -> bool;
 
+/// The settings of the Quantize page. Those with a switch count while it is on.
+#[derive(Clone, Debug)]
+struct Settings {
+    starts: bool,
+    ends: bool,
+    keep: bool,
+    audio: bool,
+    /// The grid of the session, if there is none.
+    note: Option<(u8, Shape)>,
+    tuplet: (bool, (u8, u8)),
+    offset: (bool, i16),
+    swing: (bool, u16),
+    include: (bool, u8),
+    exclude: (bool, u8),
+    strength: (bool, u8),
+    random: (bool, u8),
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            starts: true,
+            ends: false,
+            keep: true,
+            audio: false,
+            note: Some((16, Shape::Straight)),
+            tuplet: (false, (3, 2)),
+            offset: (false, 0),
+            swing: (false, 50),
+            include: (false, 50),
+            exclude: (false, 10),
+            strength: (false, 75),
+            random: (false, 5),
+        }
+    }
+}
+const FOLLOW: &str = "Follow Bars|Beats Grid";
+fn note_name(note: Option<(u8, Shape)>) -> String {
+    let Some((note, shape)) = note else {
+        return FOLLOW.into();
+    };
+    let shape = match shape {
+        Shape::Straight => "",
+        Shape::Dotted => " dotted",
+        Shape::Triplet => " triplet",
+    };
+    format!("1/{note}{shape}")
+}
+/// A value with a switch. A new value also turns it on.
+fn switched<T>(
+    ui: &mut egui::Ui,
+    (on, value): &mut (bool, T),
+    name: &str,
+    fields: impl FnOnce(&mut egui::Ui, &mut T) -> bool,
+) {
+    ui.checkbox(on, name);
+    *on |= ui.horizontal(|ui| fields(ui, value)).inner;
+    ui.end_row();
+}
+fn upto(ui: &mut egui::Ui, value: &mut u8, range: RangeInclusive<u8>) -> bool {
+    typed(ui, value, range, 1., |v| format!("{v}%"), read_percent)
+}
+impl Settings {
+    fn how(&self, seed: u64, grid: Grid) -> Result<Quantizing> {
+        let (note, kind) = match (self.note, grid) {
+            (Some(note), _) => note,
+            (None, Grid::Quarter) => (4, Shape::Straight),
+            (None, Grid::Eighth) => (8, Shape::Straight),
+            (None, Grid::EighthTriplet) => (8, Shape::Triplet),
+            (None, Grid::Sixteenth) => (16, Shape::Straight),
+            (None, Grid::ThirtySecond) => (32, Shape::Straight),
+            _ => return Err("the grid is not in bars and beats. Choose a note value".into()),
+        };
+        if !self.starts && !self.ends && !self.audio {
+            return Err("choose what to quantize".into());
+        }
+        fn own<T: Copy>(value: &(bool, T)) -> Option<T> {
+            value.0.then_some(value.1)
+        }
+        let to = brotools_engine::Quantize {
+            starts: self.starts,
+            ends: self.ends,
+            keep: self.keep,
+            lines: Lines {
+                note,
+                kind,
+                tuplet: own(&self.tuplet),
+                offset: own(&self.offset).unwrap_or(0).into(),
+                swing: own(&self.swing).unwrap_or(0),
+            },
+            include: own(&self.include),
+            exclude: own(&self.exclude),
+            strength: own(&self.strength).unwrap_or(100),
+            random: own(&self.random).unwrap_or(0),
+        };
+        let audio = self.audio;
+        Ok(Quantizing { to, audio, seed })
+    }
+    fn rows(&mut self, ui: &mut egui::Ui) {
+        ui.label("What to Quantize:");
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.starts, "Note On");
+                ui.checkbox(&mut self.ends, "Note Off");
+            });
+            let one = self.starts != self.ends;
+            let keep = egui::Checkbox::new(&mut self.keep, "Preserve Note Duration");
+            ui.add_enabled(one, keep);
+            ui.checkbox(&mut self.audio, "Audio Clips");
+        });
+        ui.end_row();
+        ui.label("Quantize Grid:");
+        egui::ComboBox::from_id_salt("quantize grid")
+            .width(170.)
+            .selected_text(note_name(self.note))
+            .show_ui(ui, |ui| {
+                for note in [1, 2, 4, 8, 16, 32, 64] {
+                    for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
+                        let note = Some((note, shape));
+                        ui.selectable_value(&mut self.note, note, note_name(note));
+                    }
+                }
+                ui.selectable_value(&mut self.note, None, FOLLOW);
+            });
+        ui.end_row();
+        switched(ui, &mut self.tuplet, "Tuplet:", |ui, (notes, of)| {
+            let one = typed(ui, notes, 1..=99, 0.1, |v| v.to_string(), whole);
+            ui.label("in time of");
+            typed(ui, of, 1..=99, 0.1, |v| v.to_string(), whole) | one
+        });
+        switched(ui, &mut self.offset, "Offset Grid by:", |ui, by| {
+            number(ui, by, -9_999..=9_999, " ticks")
+        });
+        switched(ui, &mut self.swing, "Swing:", |ui, by| {
+            typed(ui, by, 0..=300, 1., |v| format!("{v}%"), read_percent)
+        });
+        switched(ui, &mut self.include, "Include Within:", |ui, by| {
+            upto(ui, by, 0..=100)
+        });
+        switched(ui, &mut self.exclude, "Exclude Within:", |ui, by| {
+            upto(ui, by, 0..=100)
+        });
+        switched(ui, &mut self.strength, "Strength:", |ui, by| {
+            upto(ui, by, 0..=100)
+        });
+        switched(ui, &mut self.random, "Randomize:", |ui, by| {
+            upto(ui, by, 1..=100)
+        });
+    }
+}
+
 /// One operation. A new value for it also chooses it.
 fn choice<T: PartialEq>(
     ui: &mut egui::Ui,
@@ -197,8 +364,8 @@ struct Typed {
     /// The field being written in, its text and whether that can be read.
     editing: Option<(egui::Id, String, bool)>,
     /// Texts that could not be read when their field was left, until they are
-    /// put right. Those of other pages wait there.
-    wrong: HashMap<egui::Id, (String, bool)>,
+    /// put right. Those of other pages wait there, with the page.
+    wrong: HashMap<egui::Id, (String, bool, u8)>,
     shown: Vec<egui::Id>,
     page: u8,
     entered: bool,
@@ -236,7 +403,7 @@ fn typed<T: egui::emath::Numeric>(
     let id = ui.next_auto_id().with(("typed", all.page));
     all.shown.push(id);
     let mut changed = false;
-    let left = if let Some((text, fine)) = all.wrong.get_mut(&id) {
+    let left = if let Some((text, fine, _)) = all.wrong.get_mut(&id) {
         let edit = egui::TextEdit::singleline(text).id(id).desired_width(60.);
         let edit = match fine {
             true => edit,
@@ -273,7 +440,7 @@ fn typed<T: egui::emath::Numeric>(
             && !fine
             && !ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
-            all.wrong.insert(id, (text, false));
+            all.wrong.insert(id, (text, false, all.page));
         }
         changed |= field.changed();
         field.lost_focus()
@@ -341,6 +508,9 @@ pub(super) struct Window {
     from_to: (u8, u8),
     to: u8,
     steps: i16,
+    settings: Settings,
+    /// Quantize once with the settings as they are.
+    now: bool,
 }
 impl Default for Window {
     fn default() -> Self {
@@ -359,12 +529,15 @@ impl Default for Window {
             from_to: (60, 60),
             to: 60,
             steps: 0,
+            settings: Settings::default(),
+            now: false,
         }
     }
 }
 impl Window {
-    fn change(&self, seed: u64) -> Result<Change> {
-        Ok(match self.page {
+    fn change(&self, page: Page, seed: u64, grid: Grid) -> Result<Change> {
+        Ok(match page {
+            Page::Quantize => Change::Quantize(self.settings.how(seed, grid)?),
             Page::Velocity => {
                 let v = &self.levels;
                 let how = match v.how {
@@ -441,6 +614,7 @@ impl Window {
         egui::Grid::new(("notes", self.page as u8))
             .num_columns(2)
             .show(ui, |ui| match self.page {
+                Page::Quantize => self.settings.rows(ui),
                 Page::Velocity => {
                     self.levels.first(ui, velocity);
                     let names = ["Change smoothly:", "Change smoothly by percentage:"];
@@ -512,6 +686,19 @@ impl Studio {
         window.open = true;
         window.page = page.unwrap_or(window.page);
     }
+    /// Quantize what is selected, with the settings of the window.
+    pub(super) fn quantize_now(&mut self) {
+        self.editing.midi_ops.now = true;
+    }
+    fn change_notes(&mut self, page: Page) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let seed = now.map_or(0, |t| t.as_nanos() as u64);
+        let grid = self.grid_value();
+        match self.editing.midi_ops.change(page, seed, grid) {
+            Ok(change) => self.action(Action::Command(Command::Notes(change))),
+            Err(e) => self.status = format!("Error · {e}"),
+        }
+    }
     /// The notes that an operation changes.
     pub(super) fn picked_notes(&self) -> Result<Notes> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -526,6 +713,16 @@ impl Studio {
         }
     }
     pub(super) fn midi_ops_window(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.editing.midi_ops.now) && self.doc.is_some() {
+            let page = Page::Quantize;
+            let wrong = |w: &(String, bool, u8)| !w.1 && w.2 == page as u8;
+            if Typed::of(ctx).wrong.values().any(wrong) {
+                self.open_midi_ops(Some(page));
+                self.status = "Error · correct the value that is marked first".into();
+            } else {
+                self.change_notes(page);
+            }
+        }
         if !self.editing.midi_ops.open || self.doc.is_none() {
             return;
         }
@@ -559,11 +756,8 @@ impl Studio {
         }
         window.open = open;
         if apply {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            match window.change(now.map_or(0, |t| t.as_nanos() as u64)) {
-                Ok(change) => self.action(Action::Command(Command::Notes(change))),
-                Err(e) => self.status = format!("Error · {e}"),
-            }
+            let page = window.page;
+            self.change_notes(page);
         }
     }
 }
