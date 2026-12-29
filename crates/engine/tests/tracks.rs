@@ -1008,6 +1008,7 @@ fn midi_copies_and_removals_stay_writable() -> Result<()> {
         status,
         meta,
         data: data.to_vec(),
+        was: None,
     };
     let far = 300_000_000;
     score.events = std::sync::Arc::new(vec![
@@ -1183,6 +1184,7 @@ fn chords(name: &str, notes: u8, signs: &[(u8, &[u8])]) -> Track {
         status,
         meta,
         data: data.to_vec(),
+        was: None,
     };
     let signs = signs.iter().map(|(m, d)| event(0, 0xff, Some(*m), d));
     let mut events = signs.collect::<Vec<_>>();

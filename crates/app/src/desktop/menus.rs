@@ -162,8 +162,12 @@ impl Studio {
                     item(ui, "MIDI Operations Window", "", None);
                     let quantize = Some(midi_ops::Page::Quantize);
                     item(ui, "Quantize…", "Alt+0", quantize);
-                    later(ui, &["Restore Performance…"]);
-                    later(ui, &["Flatten Performance…"]);
+                    for (name, page) in [
+                        ("Restore Performance…", midi_ops::Page::Restore),
+                        ("Flatten Performance…", midi_ops::Page::Flatten),
+                    ] {
+                        item(ui, name, "", Some(page));
+                    }
                     for (name, keys, page) in [
                         ("Change Velocity…", "", midi_ops::Page::Velocity),
                         ("Change Duration…", "Alt+P", midi_ops::Page::Duration),

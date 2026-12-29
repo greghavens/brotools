@@ -11,6 +11,7 @@ fn event(tick: u64, status: u8, data: &[u8]) -> Event {
         status,
         meta: None,
         data: data.to_vec(),
+        was: None,
     }
 }
 /// Clips on a track, and notes as start, stop and key with a pedal among them.
@@ -321,6 +322,7 @@ fn a_clip_just_outside_the_window_is_outside() {
                 status: 0xff,
                 meta: Some(0x51),
                 data: 499_287_u32.to_be_bytes()[1..].to_vec(),
+                was: None,
             };
             Arc::make_mut(&mut midi.events).insert(0, tempo);
             let mut to = to(4);

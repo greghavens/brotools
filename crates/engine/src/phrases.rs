@@ -167,14 +167,31 @@ pub(super) struct Held {
     pub velocity: u8,
     /// Status and velocity of its end.
     pub off: (u8, u8),
+    pub was: Option<Box<midi::Played>>,
 }
 impl Held {
+    /// Remember what a command changed since the note was like this.
+    pub fn remember(&mut self, old: &Self) {
+        let mut was = self.was.take().map_or_else(Default::default, |was| *was);
+        let moved = i64::try_from(i128::from(old.start) - i128::from(self.start));
+        let start = was.start.unwrap_or(0).saturating_add(moved.unwrap_or(0));
+        was.start = Some(start).filter(|by| *by != 0);
+        let key = was.key.unwrap_or(0);
+        let key = key.saturating_add(i16::from(old.key.1) - i16::from(self.key.1));
+        was.key = Some(key).filter(|by| *by != 0);
+        let long = |n: &Self| n.stop - n.start;
+        was.length = midi::first(was.length, long(old), &long(self)).filter(|n| *n > 0);
+        was.velocity = midi::first(was.velocity, old.velocity, &self.velocity);
+        was.release = midi::first(was.release, old.off.1, &self.off.1);
+        self.was = was.boxed();
+    }
     fn on(&self) -> Event {
         Event {
             tick: self.start,
             status: 0x90 | self.key.0,
             meta: None,
             data: vec![self.key.1, self.velocity],
+            was: self.was.clone(),
         }
     }
     fn end(&self) -> Event {
@@ -183,6 +200,7 @@ impl Held {
             status: self.off.0 | self.key.0,
             meta: None,
             data: vec![self.key.1, self.off.1],
+            was: None,
         }
     }
 }
@@ -283,6 +301,7 @@ impl Sheet {
                 key: (n.channel, n.key),
                 velocity: n.velocity,
                 off: (last.status & 0xf0, last.data[1]),
+                was: all[n.on].was.clone(),
             });
         }
         Ok(Self {
@@ -562,9 +581,17 @@ impl Sheet {
         // The part of each cut note that takes over its end.
         let mut last = BTreeMap::new();
         for id in 0..self.notes.len() {
-            let whole = self.notes[id].clone();
+            let mut whole = self.notes[id].clone();
             if whole.start == whole.stop {
                 continue;
+            }
+            // The parts have lengths of their own.
+            if at.range(whole.start + 1..whole.stop).next().is_some()
+                && let Some(mut was) = whole.was.take()
+            {
+                was.length = None;
+                whole.was = was.boxed();
+                self.notes[id].was.clone_from(&whole.was);
             }
             let mut part = id;
             for &to in at.range(whole.start + 1..whole.stop) {
@@ -585,8 +612,12 @@ impl Sheet {
             }
         }
         for (e, n) in &mut self.events {
-            if let Some(part) = n.and_then(|n| last.get(&n)).filter(|_| !e.on()) {
-                *n = Some(*part);
+            let Some((id, part)) = n.and_then(|n| Some((n, *last.get(&n)?))) else {
+                continue;
+            };
+            match e.on() {
+                true => e.was.clone_from(&self.notes[id].was),
+                false => *n = Some(part),
             }
         }
         self.merge(new);

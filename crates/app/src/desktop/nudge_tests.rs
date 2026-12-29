@@ -303,6 +303,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
         status: 255,
         meta: Some(0x51),
         data: micros.to_be_bytes()[1..].to_vec(),
+        was: None,
     };
     let song = |start| brotools_engine::Song {
         ppq: 24,
@@ -334,6 +335,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
             status: 255,
             meta: Some(0x58),
             data: vec![3, 2, 24, 8],
+            was: None,
         },
     ];
     doc.song = Some(Box::new(own));

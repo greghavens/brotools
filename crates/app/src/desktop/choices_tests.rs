@@ -14,6 +14,7 @@ fn window() -> Result<Window> {
         status,
         meta: (status == 0xff).then_some(0x2f),
         data: data.to_vec(),
+        was: None,
     };
     let mut events = vec![];
     for (i, key) in [60, 62, 64, 65].into_iter().enumerate() {

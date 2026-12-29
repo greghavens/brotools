@@ -363,6 +363,7 @@ mod tests {
             status: 0xff,
             meta: Some(0x51),
             data: vec![0x0a, 0x2c, 0x2b],
+            was: None,
         };
         Arc::make_mut(&mut song.events).insert(0, tempo);
         let score = Score::compile(&doc).unwrap();
@@ -387,6 +388,7 @@ mod tests {
             status: 0xff,
             meta: Some(0x51),
             data: vec![0x03, 0x0d, 0x40],
+            was: None,
         };
         let events = Arc::make_mut(&mut song.events);
         // The end of the track stays last.

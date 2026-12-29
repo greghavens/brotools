@@ -306,6 +306,7 @@ fn notes(tempos: &[(u64, u32)]) -> Result<Session> {
         status,
         meta: (status == 0xff).then_some(0x2f),
         data: data.to_vec(),
+        was: None,
     };
     let events = vec![
         event(0, 0x90, &[60, 100]),
@@ -461,6 +462,7 @@ fn points_added_at_tempo_changes_count_too() -> Result<()> {
         status: 0xff,
         meta: Some(0x51),
         data: (900_000 + (tick as u32 % 2) * 100_000).to_be_bytes()[1..].to_vec(),
+        was: None,
     };
     events.extend((0..1_200).map(tempo));
     events.sort_by_key(|e| (e.tick, e.meta == Some(0x2f)));
