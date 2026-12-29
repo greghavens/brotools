@@ -613,7 +613,7 @@ impl Studio {
         let playing = self.playback.is_some() && !self.paused;
         let recording = self.recording.is_some() || self.tape.live.is_some();
         let live = self.tape.live.as_ref();
-        let records = recording && live.is_none_or(live::Live::records_now);
+        let records = recording && live.is_none_or(|l| l.records_now() || l.button());
         for (light, on) in [
             (Button::Play, playing || recording),
             (Button::Stop, !playing && !recording),
