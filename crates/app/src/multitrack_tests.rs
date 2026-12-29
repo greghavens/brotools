@@ -1160,15 +1160,22 @@ struct Ended {
     renderer: Renderer,
     epoch: Instant,
     n: u32,
+    /// Frames ahead of the take, and in it.
     before: u64,
+    own: u64,
     /// Milliseconds until playback is heard.
     heard: u64,
     end: u64,
 }
 impl Ended {
     fn new(dir: &Path, before: u64, late: impl Fn(u32) -> f64, gap: Option<u32>) -> Result<Self> {
+        let mut new = Self::start(dir, before, 480_000, 30)?;
+        new.to_end(late, gap);
+        Ok(new)
+    }
+    fn start(dir: &Path, before: u64, own: u64, heard: u64) -> Result<Self> {
         let passes = Some(Passes {
-            frames: 480_000,
+            frames: own,
             count: 1,
         });
         let mut clock = Clock::new(48000, 0, true);
@@ -1179,37 +1186,48 @@ impl Ended {
         let start = before + 48_000;
         let (take, capture) =
             Multitrack::prepare(&armed, 2, 48000, start, passes, Some(clock.clone()))?;
-        let (_, player) = backing(dir, 48000, 480_000 + before as usize)?;
-        let mut new = Self {
+        let (_, player) = backing(dir, 48000, (own + before) as usize)?;
+        Ok(Self {
             take,
             capture,
             renderer: Renderer::new(player, Arc::default(), Some(clock)),
             epoch: Instant::now() + Duration::from_secs(1),
             n: 0,
             before,
-            heard: 30,
+            own,
+            heard,
             end: 0,
-        };
+        })
+    }
+    /// Runs until the end of the take is set.
+    fn to_end(&mut self, late: impl Fn(u32) -> f64, gap: Option<u32>) {
         let since = Instant::now();
-        while new.end == 0 {
+        while self.end == 0 {
             assert!(since.elapsed() < Duration::from_secs(60));
-            if gap == Some(new.n) {
-                new.take.shared.fault(ErrorKind::Xrun);
+            if gap == Some(self.n) {
+                self.take.shared.fault(ErrorKind::Xrun);
             }
-            let lost = gap.is_some_and(|gap| new.n >= gap);
-            let late = late(new.n);
-            new.step(if lost { late + 0.01 } else { late }, true);
-            while new.capture.queue.slots() < new.capture.queue.buffer().capacity() {
+            let lost = gap.is_some_and(|gap| self.n >= gap);
+            let late = late(self.n);
+            self.step(if lost { late + 0.01 } else { late }, true);
+            while self.capture.queue.slots() < self.capture.queue.buffer().capacity() {
                 assert!(since.elapsed() < Duration::from_secs(60));
                 thread::sleep(Duration::from_micros(100));
             }
             // It looks once more after the queue is empty.
-            thread::sleep(Duration::from_micros(if new.n > 1000 { 10_000 } else { 0 }));
-            let shared = &new.take.shared;
+            let given = u64::from(self.n) * 480 >= self.before + self.own;
+            thread::sleep(Duration::from_millis(if given { 10 } else { 0 }));
+            let shared = &self.take.shared;
             let limit = shared.limit();
-            new.end = if limit < shared.ceiling { limit } else { 0 };
+            self.end = if limit < shared.ceiling { limit } else { 0 };
         }
-        Ok(new)
+    }
+    /// Goes on until capture came up to that end.
+    fn to_shut(&mut self, late: f64) {
+        while self.take.shared.limit.load(Acquire) & SHUT == 0 {
+            assert!(u64::from(self.n) * 480 < self.end + 48_000);
+            self.step(late, true);
+        }
     }
     /// A block of both devices. Without its audio only the times are told.
     fn step(&mut self, late: f64, audio: bool) {
@@ -1233,7 +1251,7 @@ impl Ended {
     /// Frames the take needs by what is known now.
     fn needed(&self) -> u64 {
         let clock = self.take.shared.clock.as_ref().unwrap();
-        clock.warp().unwrap().needed(480_000 + self.before)
+        clock.warp().unwrap().needed(self.own + self.before)
     }
 }
 #[test]
@@ -1270,7 +1288,7 @@ fn a_gap_that_moves_across_the_start_leaves_no_time() -> Result<()> {
         let mut run = Ended::new(dir.path(), 240_000, late, Some(507))?;
         let shared = run.take.shared.clone();
         let clock = shared.clock.as_ref().unwrap();
-        let still = || clock.still(shared.ended.get().unwrap());
+        let still = || clock.still(&shared.ended().unwrap());
         assert_eq!((still(), clock.unbroken()), (true, first));
         run.heard = heard;
         for _ in 0..90 {
@@ -1286,7 +1304,7 @@ fn a_gap_that_moves_across_the_start_leaves_no_time() -> Result<()> {
 fn devices_that_disagree_at_last_are_told_of() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut run = Ended::new(dir.path(), 0, |_| 0.007, None)?;
-    assert!(run.take.shared.ended.get().is_some());
+    assert!(run.take.shared.ended().is_some());
     for _ in 0..90 {
         run.step(0.04, true);
     }
@@ -1298,11 +1316,11 @@ fn devices_that_disagree_at_last_are_told_of() -> Result<()> {
     assert!(!take.partial && placed[0].frames == 480_000);
     Ok(())
 }
-#[test]
-fn a_first_end_is_put_off_until_capture_comes_up_to_it() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
-    // 50 ms, all of it handed out before the estimates settle.
+/// 50 ms, all of it handed out before the estimates settle. After five blocks
+/// they move by more than was allowed for. A slow writer tells only once capture
+/// has come up to the first end. Returns that end, and the take.
+fn put_off(dir: &Path, slow: bool) -> Result<(u64, Multitrack)> {
+    let armed = arm(dir, &[Inputs::Mono(0)]);
     let passes = Some(Passes {
         frames: 2400,
         count: 1,
@@ -1310,10 +1328,18 @@ fn a_first_end_is_put_off_until_capture_comes_up_to_it() -> Result<()> {
     let clock = Arc::new(Clock::new(48000, 0, false));
     let (take, mut capture) =
         Multitrack::prepare(&armed, 2, 48000, 0, passes, Some(clock.clone()))?;
-    let (_, player) = backing(dir.path(), 48000, 48_000)?;
+    let (_, player) = backing(dir, 48000, 48_000)?;
     let mut renderer = Renderer::new(player, Arc::default(), Some(clock));
     let epoch = Instant::now() + Duration::from_secs(1);
-    let mut first = None;
+    let shared = take.shared.clone();
+    let until = |done: &dyn Fn() -> bool| {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let mut first = shared.ceiling;
     for n in 0..60u32 {
         let now = epoch + Duration::from_millis(10) * n;
         let block = Duration::from_millis(10);
@@ -1323,11 +1349,28 @@ fn a_first_end_is_put_off_until_capture_comes_up_to_it() -> Result<()> {
             playback: StreamInstant::ZERO + Duration::from_millis(if n < 5 { 20 } else { 140 }),
         };
         renderer.render(&mut [0.; 960], [2, 0], time, now);
-        thread::sleep(Duration::from_millis(12));
-        let limit = take.shared.limit();
-        first = first.or(Some(limit).filter(|l| *l < take.shared.ceiling));
+        if n == 4 {
+            until(&|| shared.limit() < shared.ceiling);
+            first = shared.limit();
+            shared.held.store(slow, Release);
+            until(&|| shared.waits.load(Acquire) == slow);
+        }
+        // Capture would come up to it with the 17th block.
+        if n == 14 && !slow {
+            until(&|| shared.limit() != first);
+        }
+        if n == 20 {
+            shared.held.store(false, Release);
+            thread::sleep(Duration::from_millis(100));
+        }
     }
-    assert_eq!(first, Some(2400 + 960 + 4800));
+    Ok((first, take))
+}
+#[test]
+fn a_first_end_is_put_off_until_capture_comes_up_to_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (first, take) = put_off(dir.path(), false)?;
+    assert_eq!(first, 2400 + 960 + 4800);
     assert!(take.reached_out() && take.shared.limit.load(Acquire) & SHUT != 0);
     let take = takes(take.finish()).remove(0);
     let placed = take.placements(samples(&take.path).len() as u64);
@@ -1335,32 +1378,134 @@ fn a_first_end_is_put_off_until_capture_comes_up_to_it() -> Result<()> {
     Ok(())
 }
 #[test]
-fn an_end_once_set_moves_only_if_less_was_heard() -> Result<()> {
+fn nothing_is_added_behind_what_was_left_out() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (first, take) = put_off(dir.path(), true)?;
+    assert_eq!(take.shared.limit.load(Acquire), first | SHUT);
+    assert_eq!(take.frames(), first);
+    // Too little was captured, and it says so.
+    assert!(takes(take.finish()).remove(0).partial);
+    Ok(())
+}
+#[test]
+fn an_end_and_its_estimate_follow_the_devices_until_capture_is_there() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Heard long after it was handed out, so there is time for that.
+    let mut run = Ended::start(dir.path(), 288_000, 4800, 900)?;
+    run.to_end(|_| 0.01, None);
+    let shared = run.take.shared.clone();
+    let lead = shared.lead();
+    for _ in 0..70 {
+        run.step(0.002, true);
+    }
+    let since = Instant::now();
+    let latest = || shared.clock.as_ref().unwrap().lead().unwrap();
+    while shared.lead() != latest() {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(shared.limit.load(Acquire) & SHUT == 0);
+    assert!(shared.limit() > run.end + 48 && shared.lead() > lead + 48);
+    run.to_shut(0.002);
+    let take = takes(run.take.finish()).remove(0);
+    let placed = take.placements(samples(&take.path).len() as u64);
+    assert!(!take.partial && placed[0].frames == 4800);
+    Ok(())
+}
+#[test]
+fn an_end_put_off_during_a_block_is_not_shut() {
+    let clock = Arc::new(Clock::new(48000, 0, false));
+    let armed = arm(Path::new(""), &[Inputs::Mono(0)]);
+    let shared = Shared::new(&armed, 48000, None, Some(clock));
+    // The callback saw 8160, but the writer was quicker.
+    shared.limit.store(10_080, Release);
+    assert_eq!(shared.room(8160, 7680, 480), shared.ceiling - 7680);
+    assert_eq!(shared.limit.load(Acquire), 10_080);
+    assert_eq!(shared.room(10_080, 8160, 480), 1920);
+    assert_eq!(shared.limit.load(Acquire), 10_080);
+    assert_eq!(shared.room(10_080, 9840, 480), 240);
+    assert_eq!(shared.limit.load(Acquire), 10_080 | SHUT);
+    assert_eq!(shared.room(10_080 | SHUT, 10_080, 480), 0);
+}
+#[test]
+fn a_gap_just_before_the_take_moves_it() -> Result<()> {
+    // The writer sees it at once, or only after capture has ended.
+    for held in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut run = Ended::start(dir.path(), 240_000, 4800, 300)?;
+        // The last block is handed out long before it is heard.
+        run.to_end(|_| 0.01, None);
+        let lead = run.take.shared.lead();
+        assert!(run.n < 515 && run.take.shared.ended().is_some());
+        while run.n < 520 {
+            run.step(0.01, true);
+        }
+        run.take.shared.held.store(held, Release);
+        // 20 ms of the input are missing.
+        run.take.shared.fault(ErrorKind::Xrun);
+        for _ in 0..80 {
+            run.step(0.03, true);
+            thread::sleep(Duration::from_millis(1));
+        }
+        run.take.shared.held.store(false, Release);
+        let take = takes(run.take.finish()).remove(0);
+        let moved = lead + 240_000 - take.lead;
+        assert!((958..=962).contains(&moved), "{held} {moved}");
+        let placed = take.placements(samples(&take.path).len() as u64);
+        assert!(!take.partial && placed[0].frames == 4800);
+        assert_eq!(time(&take.path), None);
+    }
+    Ok(())
+}
+#[test]
+fn a_short_take_is_not_early_once_its_end_is_set() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // 2 ms after six seconds.
+    let mut run = Ended::start(dir.path(), 288_000, 96, 500)?;
+    run.to_end(|_| 0.01, None);
+    let shared = run.take.shared.clone();
+    run.to_shut(0.01);
+    for _ in 0..50 {
+        run.step(0.002, true);
+    }
+    // By the latest estimate the take itself would not have begun.
+    let latest = shared.clock.as_ref().unwrap().lead().unwrap();
+    assert!(run.take.frames() as i64 - latest <= 288_000);
+    assert!(run.take.reached_out() && !run.take.early());
+    let take = takes(run.take.finish()).remove(0);
+    let placed = take.placements(samples(&take.path).len() as u64);
+    assert!(!take.partial && placed[0].frames == 96);
+    Ok(())
+}
+#[test]
+fn an_end_once_reached_moves_only_if_less_was_heard() -> Result<()> {
     for (late, before) in [(0., 0), (0., 240_000), (0.02, 240_000)] {
         let dir = tempfile::tempdir()?;
         let mut run = Ended::new(dir.path(), before, |_| 0.007, None)?;
-        // The times go on, but the next audio does not come yet.
+        let shared = run.take.shared.clone();
+        run.to_shut(0.007);
+        let end = shared.limit();
+        // The times go on after that.
         for _ in 0..90 {
             run.step(late, false);
         }
         let told = run.needed();
         assert!(if late == 0. {
-            told > run.end
+            told > end
         } else {
-            told < run.end - 300
+            told < end - 300
         });
         thread::sleep(Duration::from_millis(100));
-        let shared = run.take.shared.clone();
-        assert_eq!(shared.limit(), run.end);
+        assert_eq!(shared.limit(), end);
         // The output is lost a tenth of a second before the end was heard.
         let clock = shared.clock.as_ref().unwrap();
         clock.lose(run.epoch + Duration::from_millis(9930 + before / 48));
         let since = Instant::now();
-        while shared.limit() == run.end {
+        while shared.limit() == end {
             assert!(since.elapsed() < Duration::from_secs(20));
             thread::sleep(Duration::from_millis(1));
         }
-        let less = run.end - shared.limit();
+        let less = end - shared.limit();
         assert!((4300..5300).contains(&less), "{less}");
     }
     Ok(())
