@@ -1,4 +1,6 @@
 //! Control-side document preparation and deterministic stereo rendering.
+mod aiff;
+pub use aiff::AiffFormat;
 mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;
@@ -632,7 +634,7 @@ fn decode(path: &Path, hz: u32, identity: Option<&str>) -> Result<(Vec<Frame>, b
     };
     let s = r.spec();
     if s.sample_rate != hz || !(1..=2).contains(&s.channels) {
-        return Err("expected matching-rate mono or stereo WAV".into());
+        return Err("expected mono or stereo audio at the rate of the session".into());
     }
     let mut frames = Vec::new();
     let mut push = |i: usize, x: f32| -> Result<()> {
