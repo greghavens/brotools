@@ -298,7 +298,6 @@ fn groups(c: &Container, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
 /// Folders go with all that is in them. One that got empty was never seen.
 fn folders(c: &Container, ids: &[Id], stay: &[bool], cuts: &mut Cuts) -> Result<()> {
     let folders = order::folders(c, ids)?;
-    order::nested(ids.len(), &folders).ok_or_else(unknown)?;
     let Some(list) = c.top(0x210c)? else {
         return Ok(());
     };
@@ -475,11 +474,11 @@ pub(super) fn tracks(
         return Ok(None);
     }
     let c = Container::parse(raw)?;
-    let made = possible(&c, doc, &missing).and_then(|gone| {
-        let bytes = without(&c, doc, &gone)?;
-        Ok((gone, bytes))
-    });
-    let Some((gone, bytes)) = made.ok().filter(|m| !m.0.is_empty()) else {
+    let gone = possible(&c, doc, &missing).unwrap_or_default();
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    let Ok(bytes) = without(&c, doc, &gone) else {
         return Ok(None);
     };
     let left = homes.iter().filter(|h| !gone.contains(&h.strip));
