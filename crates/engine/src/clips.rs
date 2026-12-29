@@ -302,7 +302,7 @@ impl Session {
         out.ok_or_else(|| "select a clip first".into())
     }
     /// The clip heard at a place inside it.
-    pub(super) fn top_clip(&self, track: usize, at: u64) -> Option<usize> {
+    pub fn top_clip(&self, track: usize, at: u64) -> Option<usize> {
         let clips = self.tracks[track].clips.iter().enumerate();
         let under = clips.filter(|(_, c)| {
             let span = c.span();

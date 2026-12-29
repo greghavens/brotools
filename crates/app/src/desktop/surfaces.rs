@@ -463,10 +463,11 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
-        let Some(track) = self.doc.as_ref().and_then(|d| d.tracks.get(i)) else {
+        let Some(doc) = self.doc.as_ref().filter(|d| i < d.tracks.len()) else {
             return;
         };
-        let mut next = track.clone();
+        let track = groups::shown(doc, i);
+        let mut next = track.clone().into_owned();
         change(&mut next);
         if next != *track {
             self.answer(i, tracks::Ask::Mix(Box::new(next)));
@@ -494,7 +495,7 @@ impl Studio {
         };
         self.surfaces.wide.insert(id, wide);
     }
-    fn strip(&mut self, id: u64, key: StripKey) {
+    pub(super) fn strip(&mut self, id: u64, key: StripKey) {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
@@ -622,15 +623,18 @@ impl Studio {
         };
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         let tracks = doc.tracks.iter().zip(&self.surfaces.ids).enumerate();
+        // As in the Mix window, without hidden tracks and closed folders.
+        let tracks = tracks.filter(|(i, _)| board::seen(doc, *i));
         state.tracks = tracks
             .map(|(i, (t, &id))| {
+                let gain = doc.fader(i);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
                 brotools_surface::Track {
                     id,
                     name: t.name.clone(),
-                    value: mix::written(t.gain),
-                    fader: mix::throw(t.gain),
+                    value: mix::written(gain),
+                    fader: mix::throw(gain),
                     pot: match t.pan {
                         Some(p) => match p.right {
                             Some(right) => Pot::Pan((p.left + right) / 2.),

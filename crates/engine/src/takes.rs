@@ -107,6 +107,7 @@ impl Session {
                 let mut names = std::iter::once(name.clone()).chain(more);
                 copy.name = names.find(|n| !taken(n)).ok_or("track name limit")?;
                 copy.mute = true;
+                copy.props.mark = Default::default();
                 copy.take = Some(Take { lane, ..take });
                 copies.push(copy);
             }

@@ -1,6 +1,6 @@
 //! What a clip shows on the timeline besides its waveform.
 use super::*;
-use brotools_engine::{Clip, Clips, GainPoint};
+use brotools_engine::{Clip, GainPoint};
 
 /// The name on a clip, or on the clip group it is in.
 pub(super) fn name(clip: &Clip) -> String {
@@ -15,11 +15,6 @@ pub(super) fn order(clips: &[Clip]) -> Vec<usize> {
     let mut out = (0..clips.len()).collect::<Vec<_>>();
     out.sort_by_key(|&j| clips[j].props.layer);
     out
-}
-/// Every clip that moves along with the selected one.
-pub(super) fn chosen(doc: &Session, selection: Option<(usize, usize)>) -> Clips {
-    let one = selection.map(|s| Clips::from([s])).unwrap_or_default();
-    doc.whole_clips(&one).unwrap_or(one)
 }
 fn decibels(clip: &Clip) -> Option<String> {
     let still = clip.props.line.is_empty();
