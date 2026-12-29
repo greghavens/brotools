@@ -872,6 +872,7 @@ impl Studio {
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.editing = Default::default();
+                self.setup.forget();
                 self.unsaved = unsaved;
                 self.original = original;
                 self.unwritten = None;
@@ -933,6 +934,14 @@ impl Studio {
                 });
                 if incoming.sample_rate != next.sample_rate {
                     return Err("match the session sample rate before import".into());
+                }
+                if spot {
+                    // One clip per file, still at its time of day.
+                    let clips = incoming.tracks.iter_mut().flat_map(|t| &mut t.clips);
+                    for (clip, file) in clips.zip(&files) {
+                        let at = next.timecode.place(clip.start, next.sample_rate);
+                        clip.start = at.map_err(|e| format!("{}: {e}", file.display()))?;
+                    }
                 }
                 incoming.bind_media(&path)?;
                 next.tracks.append(&mut incoming.tracks);
@@ -1630,6 +1639,7 @@ impl Studio {
         )?;
         if let Some(doc) = &self.doc {
             take.reserve(self.history.reserved(&self.path, doc));
+            take.clock(doc.timecode);
         }
         self.recording = Some(take);
         Ok(())
