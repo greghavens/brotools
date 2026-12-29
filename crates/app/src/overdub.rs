@@ -414,7 +414,10 @@ impl Clock {
     /// A gap came before the drift could be measured.
     pub fn unmeasured(&self) -> bool {
         self.view(|v| {
-            let gap = v.lead().is_some_and(|l| v.broken(u64::MAX, l..i64::MAX));
+            let start = |lead: i64| lead.saturating_add_unsigned(self.rolls[0]);
+            let gap = v
+                .lead()
+                .is_some_and(|l| v.broken(u64::MAX, start(l)..i64::MAX));
             self.independent && v.warp().is_none() && gap
         })
     }
@@ -459,11 +462,19 @@ impl<'a> View<'a> {
     fn slack(&self) -> u64 {
         u64::from(self.clock.rate / 20)
     }
+    /// The take itself among `total` played frames, without what is played
+    /// before and after it.
+    fn own(&self, total: u64) -> std::ops::Range<u64> {
+        let [before, after] = self.clock.rolls;
+        let planned = self.clock.planned.load(Relaxed);
+        before..total.min(planned.saturating_sub(after)).max(before)
+    }
     /// The output run that places a take of `total`.
     fn heard(&self, total: u64) -> Option<&'a Run> {
         let delay = self.clock.delay as i64;
-        let end = delay.saturating_add_unsigned(total);
-        choose(self.output, self.slack(), |_| (delay, end))
+        let own = self.own(total);
+        let ends = [own.start, own.end].map(|n| delay.saturating_add_unsigned(n));
+        choose(self.output, self.slack(), |_| ends.into())
     }
     /// The input and output runs that place the take.
     fn runs(&self) -> Option<(&'a Run, &'a Run)> {
@@ -471,7 +482,9 @@ impl<'a> View<'a> {
         let output = self.heard(total)?;
         let input = choose(self.input, self.slack(), |taken| {
             let lead = self.frames(output.zero() - taken) + self.clock.delay as i64;
-            (lead, lead.saturating_add_unsigned(total))
+            let own = self.own(total);
+            let ends = [own.start, own.end].map(|n| lead.saturating_add_unsigned(n));
+            ends.into()
         })?;
         Some((input, output))
     }
@@ -507,7 +520,8 @@ impl<'a> View<'a> {
             return false;
         };
         let missed = i64::try_from(input.gap(read.start)).unwrap_or(i64::MAX);
-        missed < read.end || output.gap(self.clock.delay as i64) < given
+        let start = self.clock.delay.saturating_add(self.clock.rolls[0]);
+        missed < read.end || output.gap(start as i64) < given
     }
     fn span(&self) -> u64 {
         let clock = self.clock;
@@ -1305,8 +1319,47 @@ mod tests {
                 }
                 let warp = clock.warp().unwrap();
                 assert!((warp.origin - 2048. - f64::from(before)).abs() < 1.);
-                let read = warp.first()..warp.needed(240_000) as i64;
+                let read = warp.first(0)..warp.needed(240_000) as i64;
                 assert_eq!(clock.broken(240_000, read), broken, "{ppm} {before}");
+            }
+        }
+    }
+    #[test]
+    fn a_gap_ahead_of_the_punch_in_moves_the_whole_take() {
+        // Where a stream loses 20 ms, in hundredths of a second.
+        for (input, at, lead) in [
+            (false, 100, 960),
+            (true, 100, -960),
+            (false, 350, 0),
+            (true, 350, 0),
+        ] {
+            for independent in [false, true] {
+                let mut clock = Clock::new(48000, 480, independent);
+                // Two seconds before a take of one, and two after it.
+                clock.rolls = [96_000; 2];
+                clock.plan(240_000);
+                let time = |ms| clock.base + Duration::from_millis(ms);
+                for n in 0..520u64 {
+                    let late = 20 * u64::from(n >= at);
+                    if n == at && input {
+                        clock.missed_input(n * 480);
+                    } else if n == at {
+                        clock.missed_output();
+                    }
+                    let [taken, heard] = if input { [late, 0] } else { [0, late] };
+                    clock.captured(n * 480, time(n * 10 + taken), Duration::ZERO);
+                    clock.playing(480, time(n * 10 + heard), Duration::ZERO);
+                }
+                let case = (input, at, independent);
+                assert_eq!(clock.lead(), Some(480 + lead), "{case:?}");
+                let first = 480 + lead + 96_000;
+                assert!(!clock.broken(144_000, first..first + 48_000), "{case:?}");
+                assert!(clock.broken(240_000, first..first + 144_000) == (at == 350));
+                // The file began before the gap, so its time is not known.
+                assert_eq!(clock.unbroken(), at == 350, "{case:?}");
+                if let Some(end) = clock.captured_by(144_000) {
+                    assert!(end >= (144_480 + lead) as u64, "{case:?}");
+                }
             }
         }
     }
