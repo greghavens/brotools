@@ -142,3 +142,24 @@ fn a_title_of_its_own_is_an_edit() {
     };
     assert_eq!(events(&mut desk, later), ["Keys: notes"]);
 }
+
+#[test]
+fn the_deleted_inserts_of_a_master_are_missed() {
+    let quiet = Feed {
+        volume: -60,
+        pans: &[],
+        ..PLAIN_FEED
+    };
+    let mut top = strip(0x261d, "Top", vec![quiet]);
+    top.inserts = vec![insert(1, None, &[])];
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let mut desk = desk(&[mono, wide, keys, top]);
+    assert_eq!(desk.save().1, Vec::<String>::new());
+    desk.track("Top").routing.output = None;
+    desk.now.tracks.retain(|t| t.name != "Top inserts");
+    let (_, lost) = desk.save();
+    assert_eq!(
+        lost,
+        ["Top: output and sends", "Top inserts: removed track"]
+    );
+}
