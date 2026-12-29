@@ -1,11 +1,11 @@
 //! Edits that go back into the session they were made in.
 use super::super::{
-    clips::Heard,
+    clips::{Heard, IDENTITY, random},
     tree::{Node, Part},
 };
 use super::*;
 use brotools_engine::{Clip, FadeShape, Fades, Location, Track};
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 struct Desk {
     raw: Vec<u8>,
@@ -353,12 +353,33 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     );
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     assert_eq!(lost, beyond);
+    let had = identities(raw);
+    let has = identities(&bytes);
+    assert!(has.starts_with(&had) && has.len() >= had.len() + cut - 2 * lost.len());
+    assert_eq!(has.iter().collect::<BTreeSet<_>>().len(), has.len());
     let out = tempfile::tempdir().unwrap();
     let again = out.path().join("Again.ptx");
     fs::write(&again, &bytes).unwrap();
     let folder = out.path().join("New");
     convert(&again, audio, &folder).unwrap();
     check::matches(&bytes, &folder, audio);
+}
+/// The identities of all clips, each marked as random and followed by a zero.
+fn identities(raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut tree = super::super::tree::Document::read(raw).unwrap();
+    let all = tree.table(0x262a).unwrap().nodes().map(|row| {
+        let place = row.parts.iter().position(|p| p.is(0x2628)).unwrap();
+        let Part::Bytes(tail) = &row.parts[place + 1] else {
+            panic!("a clip without an end");
+        };
+        let id = &tail[IDENTITY..IDENTITY + 17];
+        assert!(
+            random(id.first_chunk().unwrap()) && id[16] == 0,
+            "{id:02x?}"
+        );
+        id[..16].to_vec()
+    });
+    all.collect()
 }
 
 #[test]
@@ -706,4 +727,32 @@ fn a_color_on_a_stereo_track_is_one_loss() {
     wide.props.color = Some([1, 2, 3]);
     wide.clips[0].props.color = Some([4, 5, 6]);
     assert_eq!(desk.save().1, ["Wide: color", "Wide: clip colors"]);
+}
+
+#[test]
+fn a_cut_clip_gets_an_identity_in_the_right_place() {
+    let mut desk = Desk::new(&sample());
+    let mut part = desk.track("Mono").clips[2].clone();
+    part.start += 200_000;
+    part.frames -= 7;
+    desk.track("Mono").clips.push(part);
+    let saved = desk.kept();
+    let tail = |raw: &[u8]| {
+        let mut tree = super::super::tree::Document::read(raw).unwrap();
+        let row = tree.table(0x262a).unwrap().nodes().last().unwrap().clone();
+        match row.parts.last() {
+            Some(Part::Bytes(b)) => b.clone(),
+            _ => panic!("a clip without an end"),
+        }
+    };
+    let (old, new) = (tail(&desk.raw), tail(&saved));
+    assert!(clips(&saved) == clips(&desk.raw) + 1 && new.len() == old.len());
+    assert!(random(new[IDENTITY..].first_chunk().unwrap()));
+    // The generated clips have zeros all around it.
+    assert!(
+        new[8..IDENTITY]
+            .iter()
+            .chain(&new[IDENTITY + 16..])
+            .all(|b| *b == 0)
+    );
 }
