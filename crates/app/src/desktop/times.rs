@@ -133,7 +133,7 @@ impl Window {
     fn ranged(&self) -> bool {
         self.seen.as_ref().is_some_and(|s| !s.range.is_empty())
     }
-    fn command(&self) -> Result<Command> {
+    fn command(&self, bars: &Bars) -> Result<Command> {
         let range = self.frames.clone();
         if self.page != Page::Meter && range.is_none() {
             return Err("type the times again. One of them cannot be read".into());
@@ -144,6 +144,12 @@ impl Window {
                 Page::Cut => Command::CutFrames(range, self.shifts),
                 _ => Command::InsertFrames(range, self.shifts),
             });
+        }
+        let early = |r: &std::ops::Range<u64>| bars.ahead(r.start) > 0;
+        if self.page != Page::Meter && self.frames.as_ref().is_some_and(early) {
+            // Places in bars begin with the first one.
+            let error = "this starts ahead of the first bar. Use another main counter for it";
+            return Err(error.into());
         }
         let ends = || {
             Ok::<_, Box<dyn std::error::Error>>((
@@ -354,7 +360,7 @@ impl Studio {
             .show(ctx, |ui| {
                 apply = window.controls(ui, &bars);
             });
-        let command = window.command();
+        let command = window.command(&bars);
         if open {
             self.editing.times = Some(window);
         }
@@ -399,13 +405,17 @@ mod tests {
         w.studio.open_times(Some(Page::Meter));
         w.frame(vec![]);
     }
+    fn command(w: &Shown) -> Result<Command> {
+        let bars = Bars::new(w.studio.doc.as_ref().unwrap(), &w.studio.score);
+        w.studio.editing.times.as_ref().unwrap().command(&bars)
+    }
     fn press(w: &mut Shown, set: impl FnOnce(&mut Window)) {
         let mut window = w.studio.editing.times.take().unwrap();
         set(&mut window);
         w.studio.editing.times = Some(window);
         // The number of bars follows the meter.
         w.frame(vec![]);
-        let command = w.studio.editing.times.as_ref().unwrap().command().unwrap();
+        let command = command(w).unwrap();
         w.studio.action(Action::Command(command));
         w.frame(vec![]);
     }
@@ -511,7 +521,8 @@ mod tests {
         for wrong in ["from", "until", "length"] {
             w.frame(vec![]);
             let mut window = w.studio.editing.times.take().unwrap();
-            assert!(window.command().is_ok());
+            let bars = Bars::new(&was, &w.studio.score);
+            assert!(window.command(&bars).is_ok());
             let text = match wrong {
                 "from" => &mut window.from,
                 "until" => &mut window.until,
@@ -524,13 +535,57 @@ mod tests {
                 wrong == "length",
             );
             // The places that can still be read are not used.
-            assert!(window.command().is_err(), "{wrong}");
+            let bars = Bars::new(&was, &w.studio.score);
+            assert!(window.command(&bars).is_err(), "{wrong}");
             window.seen = None;
             w.studio.editing.times = Some(window);
         }
         w.studio.run(Action::Undo(false))?;
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, Some(was));
+        Ok(())
+    }
+    #[test]
+    fn bars_cannot_take_time_from_ahead_of_the_first() -> Result<()> {
+        let mut w = Shown::new()?;
+        let doc = w.studio.doc.as_mut().unwrap();
+        doc.song = Some(Box::new(brotools_engine::Song {
+            ppq: 480,
+            start: 144_000,
+            events: vec![],
+            spread: vec![],
+        }));
+        w.studio.score = brotools_engine::midi::Score::compile(doc)?;
+        let doc = doc.clone();
+        for page in [Page::Insert, Page::Cut] {
+            w.studio.units = Units::Bars;
+            w.studio.span = Some(tools::Span::over(0..=0, &(48_000..240_000)));
+            w.studio.open_times(Some(page));
+            w.frame(vec![]);
+            let bars = Bars::new(&doc, &w.studio.score);
+            let window = w.studio.editing.times.as_mut().unwrap();
+            assert_eq!(window.length, "2|0|000");
+            window.typed(&bars, false, true);
+            assert_eq!(window.frames, Some(48_000..240_000));
+            let error = window.command(&bars).unwrap_err().to_string();
+            assert!(error.contains("ahead of the first bar"), "{error}");
+            // From the first bar on it can.
+            window.from = "1|1|000".into();
+            window.typed(&bars, true, false);
+            assert_eq!(window.frames, Some(144_000..240_000));
+            assert!(window.command(&bars).is_ok());
+            // Samples reach all of it.
+            w.studio.editing.times = None;
+            w.studio.units = Units::Samples;
+            w.studio.open_times(Some(page));
+            w.frame(vec![]);
+            let range = match command(&w)? {
+                Command::InsertFrames(range, _) | Command::CutFrames(range, _) => range,
+                _ => panic!("no samples"),
+            };
+            assert_eq!(range, 48_000..240_000);
+            w.studio.editing.times = None;
+        }
         Ok(())
     }
     #[test]
@@ -556,10 +611,11 @@ mod tests {
                 notes: false,
                 samples: true,
             };
-            let command = window.command()?;
+            let command = window.command(&Bars::new(&was, &w.studio.score))?;
             window.length = "x".into();
             window.typed(&Bars::new(&was, &w.studio.score), false, true);
-            assert!(window.command().is_err());
+            let bars = Bars::new(&was, &w.studio.score);
+            assert!(window.command(&bars).is_err());
             w.studio.editing.times = Some(window);
             w.studio.action(Action::Command(command));
             let last = |d: &Session| d.tracks[0].clips.iter().map(|c| c.start).max();
