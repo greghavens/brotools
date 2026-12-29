@@ -1126,6 +1126,12 @@ fn a_writer_held_up_across_the_punch_out_leaves_the_take_as_planned() -> Result<
             rig.step(&mut capture, Some(&mut renderer));
             let held = (36_000..120_000).contains(&rig.now);
             take.shared.held.store(held, Release);
+            // From here on it sets no end.
+            let since = Instant::now();
+            while held && !take.shared.waits.load(Acquire) {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_micros(100));
+            }
             thread::sleep(rig.time(rig.now).saturating_sub(began.elapsed()));
         }
         // Nobody told the input where to end, so it ran on for long.
