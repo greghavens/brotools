@@ -41,8 +41,9 @@ impl Passes {
     }
 }
 
+/// Frames one file can hold beside its header and its capture time.
 pub(crate) fn riff_limit(channels: u16) -> u64 {
-    (u64::from(u32::MAX) - 128) / (4 * u64::from(channels))
+    (u64::from(u32::MAX) - 128 - u64::from(brotools_engine::STAMP)) / (4 * u64::from(channels))
 }
 
 pub struct Take {
