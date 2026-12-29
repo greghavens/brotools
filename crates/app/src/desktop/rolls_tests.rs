@@ -46,6 +46,13 @@ fn alt_clicks_beside_the_selection_set_both_and_within_disable_them() -> Result<
     click(&mut w, at, Modifiers::ALT);
     assert_eq!(w.studio.rolls.on, [false; 2]);
     assert_eq!(w.studio.rolls.amounts, [0; 2]);
+    // The key counts as it was at the click, even if it is up again by now.
+    let at = place(&w, 0.7);
+    let quick = [true, false].map(|down| button(at, down, Modifiers::ALT));
+    w.run(vec![Event::PointerMoved(at)], Modifiers::NONE);
+    w.run(quick.to_vec(), Modifiers::NONE);
+    assert!(near(w.studio.rolls.amounts[1], 4800) && w.studio.rolls.on == [false, true]);
+    assert_eq!(w.studio.rolled(), 19_200..28_800);
     // Without the key it only moves the cursor.
     let at = place(&w, 0.2);
     click(&mut w, at, Modifiers::NONE);
