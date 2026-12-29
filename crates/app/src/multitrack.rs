@@ -3,7 +3,7 @@
 //! The callback owns no file handles or blocking primitives.
 use super::*;
 use brotools_engine::timecode::Timecode;
-use brotools_engine::{Depth, Reserved, WavTake};
+use brotools_engine::{Container, Depth, Reserved, WavTake};
 use cpal::Sample;
 use listen::Ear;
 use overdub::Clock;
@@ -436,11 +436,12 @@ fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -
         whole.is_some_and(|(folder, name)| reserved.contains(&folder.join(name)))
     };
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ending = path.extension().unwrap_or_default().to_string_lossy();
     for i in 1..1024 {
         let target = if i == 1 {
             path.to_owned()
         } else {
-            path.with_file_name(format!("{stem} {i}.wav"))
+            path.with_file_name(format!("{stem} {i}.{ending}"))
         };
         if barred(&target) {
             continue;
@@ -480,8 +481,9 @@ fn fill(
         .iter_mut()
         .zip(&mut faults)
         .map(|(file, fault)| {
-            let writer =
-                WavTake::with_depth(file.temp.as_file_mut(), file.channels, rate, file.depth);
+            let container = Container::of(&file.path).unwrap_or_default();
+            let out = file.temp.as_file_mut();
+            let writer = WavTake::within(container, out, file.channels, rate, file.depth);
             writer.map_err(|e| *fault = Some(e.to_string())).ok()
         })
         .collect::<Vec<_>>();
@@ -866,16 +868,17 @@ impl Multitrack {
             // An overdub also holds what was captured before playback.
             let spare = clock.as_ref().map_or(0, |c| c.spare(p.total()));
             if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
-                return Err("choose passes fitting a single WAV recording".into());
+                return Err("choose passes fitting a single recording".into());
             }
         }
         let files = armed
             .iter()
             .flat_map(|a| a.files().into_iter().map(|f| (f, a.depth)))
             .map(|((path, channels), depth)| {
+                let ending = Container::of(path).unwrap_or_default().ending();
                 let temp = tempfile::Builder::new()
                     .prefix(&format!(".brotools-take-{rate}Hz-start-{start}-"))
-                    .suffix(".wav")
+                    .suffix(&format!(".{ending}"))
                     .tempfile_in(path.parent().ok_or("no take directory")?)?;
                 Ok(File {
                     temp,
@@ -1213,11 +1216,12 @@ fn add(notices: &mut String, note: &str) {
 fn correct(written: &[Take], warp: retime::Warp, reserved: &Reserved) -> Option<Vec<Fixes>> {
     let one = |raw: &PathBuf| -> Result<(tempfile::NamedTempFile, u64)> {
         let folder = raw.parent().ok_or("no take directory")?;
+        let container = Container::of(raw).unwrap_or_default();
         let temp = tempfile::Builder::new()
             .prefix(".brotools-timing-")
-            .suffix(".wav")
+            .suffix(&format!(".{}", container.ending()))
             .tempfile_in(folder)?;
-        let length = retime::retime(raw, temp.as_file(), warp)?;
+        let length = retime::retime(raw, temp.as_file(), container, warp)?;
         Ok((temp, length))
     };
     let good = written.iter().filter_map(|(_, files)| files.as_ref().ok());
@@ -1237,7 +1241,8 @@ fn correct(written: &[Take], warp: retime::Warp, reserved: &Reserved) -> Option<
     let mut name = |raw: &PathBuf| {
         let (temp, length) = copies.next()?;
         let stem = raw.file_stem().unwrap_or_default().to_string_lossy();
-        let target = raw.with_file_name(format!("{stem} in time.wav"));
+        let ending = raw.extension().unwrap_or_default().to_string_lossy();
+        let target = raw.with_file_name(format!("{stem} in time.{ending}"));
         Some((settle(temp, &target, reserved), length))
     };
     let mut fixes = |(_, files): &Take| {

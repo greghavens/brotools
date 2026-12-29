@@ -1234,6 +1234,26 @@ fn a_take_of_the_recorder_brings_its_own_time() {
 }
 
 #[test]
+fn an_aiff_is_refused_whatever_it_is_called() {
+    use brotools_engine::{Container, Depth, WavTake};
+    for name in ["Vox.wav", "Vox.aif"] {
+        let mut song = Song::new(&blocks(0));
+        let out = fs::File::create_new(song.file(name)).unwrap();
+        let mut take = WavTake::within(Container::Aiff, out, 1, 48_000, Depth::Float).unwrap();
+        (0..900).for_each(|n| take.write_sample(n as f32 / 1_000.).unwrap());
+        take.finalize().unwrap();
+        song.track("Mono").clips.push(clip(name, 900_000, 0, 900));
+        let out = song.original.rewrite(&song.now).unwrap();
+        let told = "new recording, not a WAV file that can be described";
+        assert!(
+            out.missing.iter().any(|m| m.contains(told)),
+            "{:?}",
+            out.missing
+        );
+    }
+}
+
+#[test]
 fn a_date_that_changes_during_a_save_elsewhere_stops_it() {
     let mut song = Song::new(&blocks(0));
     take(&song.file("Vox.wav"), MONO, 48_000, 900);

@@ -7,7 +7,7 @@ use super::{
     exactly, identity,
     tree::{self, Node, Part},
 };
-use brotools_engine::{Result, broadcast, file_sha256, inspect_wav, sha256};
+use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, sha256};
 use hound::SampleFormat;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -213,6 +213,9 @@ impl Facts {
         let file = shelf.find(media).ok_or(away)?;
         let name = file.file_name().and_then(|n| n.to_str()).ok_or(odd)?;
         if !name.to_ascii_lowercase().ends_with(".wav") || name.len() > 255 {
+            return Err(odd);
+        }
+        if holds_aiff(file).map_err(|_| odd)? {
             return Err(odd);
         }
         let (spec, frames) = inspect_wav(file).map_err(|_| odd)?;

@@ -1,6 +1,6 @@
 //! The commands of the Edit and Clip menus. Each one is a single undo step,
 //! and asks before it changes a clip that is edit locked.
-use super::session_setup::bits;
+use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::timecode::Timecode;
 use brotools_engine::{
@@ -8,7 +8,7 @@ use brotools_engine::{
     Trim, Unloop,
     midi::{Grid, Score},
 };
-use brotools_engine::{Depth, PanDepth};
+use brotools_engine::{Container, Depth, PanDepth};
 use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +26,7 @@ pub(super) enum Command {
     Bits(Depth),
     /// Whether they hold both sides of a stereo track in one file.
     Interleaved(bool),
+    Container(Container),
     Delete,
     Split,
     /// Move the clip at this place of a track to a new start.
@@ -679,7 +680,8 @@ impl Studio {
                 Command::Clock(..)
                 | Command::Depth(_)
                 | Command::Bits(_)
-                | Command::Interleaved(_) => "Nothing to change",
+                | Command::Interleaved(_)
+                | Command::Container(_) => "Nothing to change",
                 Command::Special(special::Special::Merge) => "Nothing to merge here",
                 Command::Special(_) => "No automation to change in the selection",
                 _ => "Nothing to change in the selection",
@@ -804,6 +806,15 @@ impl Studio {
                 doc.bit_depth = to;
                 Done {
                     status: format!("New recordings are {}", bits(to)),
+                    range: None,
+                    clip: None,
+                    files: vec![],
+                }
+            }
+            &Command::Container(to) => {
+                doc.container = to;
+                Done {
+                    status: format!("New recordings are {}", container(to)),
                     range: None,
                     clip: None,
                     files: vec![],

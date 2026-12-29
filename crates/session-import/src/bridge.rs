@@ -350,6 +350,7 @@ pub(super) fn import(
         bit_depth: Default::default(),
         song: None,
         split_stereo: false,
+        container: Default::default(),
         version: 1,
         sample_rate: rate,
         locations: vec![],
