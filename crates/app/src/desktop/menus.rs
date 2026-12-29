@@ -168,8 +168,11 @@ impl Studio {
                 later(ui, &["All MIDI Notes Off"]);
             });
             ui.menu_button("AudioSuite", |ui| {
-                later(ui, &["EQ", "Dynamics", "Pitch Shift", "Reverb", "Delay"]);
-                later(ui, &["Modulation", "Harmonic", "Noise Reduction", "Other"]);
+                // Its renders are not ready for sessions yet.
+                ui.disable();
+                if let Some(plugin) = audiosuite::choose(ui) {
+                    self.open_audiosuite(plugin);
+                }
             });
             ui.menu_button("Options", |ui| {
                 let playing = self.playback.is_some() && !self.paused;
@@ -254,7 +257,16 @@ impl Studio {
                         self.view = view;
                     }
                 }
-                later(ui, &["MIDI Editor", "Score Editor"]);
+                let shown = !self.editors.open.is_empty();
+                let midi = self.midi_track();
+                let button = egui::Button::new("MIDI Editor").selected(shown);
+                if ui.add_enabled(midi.is_some(), button).clicked() {
+                    ui.close();
+                    if let Some(track) = midi {
+                        self.open_midi_editor(track);
+                    }
+                }
+                later(ui, &["Score Editor"]);
                 let transport = egui::Button::new("Transport");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
                     ui.close();
