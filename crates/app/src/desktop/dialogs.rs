@@ -268,7 +268,7 @@ impl Studio {
         self.saved = self.doc.clone();
         self.history = History::default();
         self.clipboard = None;
-        self.editing = Default::default();
+        self.start_anew();
         self.recovery.clean();
         self.status = "Reverted to the saved session".into();
         Ok(())
