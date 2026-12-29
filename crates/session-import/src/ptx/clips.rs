@@ -3,7 +3,7 @@
 //! something the format or this writer cannot say stays as it was.
 use super::{
     Clock, Placed, TOUCH,
-    document::{Document, Fade, FadeKind, Position},
+    document::{AudioClip, Document, Fade, FadeKind, Position},
     recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
@@ -80,7 +80,7 @@ struct Event {
 type Span = (usize, u32, u64, u64);
 
 /// Records added so far, behind those the session came with.
-struct Book<'a> {
+pub(super) struct Book<'a> {
     doc: &'a Document,
     clips: Vec<Node>,
     /// Media, channel, offset and length of every clip record.
@@ -97,13 +97,38 @@ struct Book<'a> {
     clip_rows: Vec<Node>,
     /// Bytes that can still be added.
     room: usize,
+    /// Whether that was not enough since this was last looked at.
+    short: bool,
 }
 /// The numbers, identities and frames of a new row take less than this.
 const FIELDS: usize = 256;
-impl Book<'_> {
+impl<'a> Book<'a> {
+    pub fn new(doc: &'a Document, clip_rows: Vec<Node>, fade_rows: usize, room: usize) -> Self {
+        let mut first = BTreeMap::new();
+        for (n, c) in doc.clips.iter().enumerate() {
+            first.entry((c.media, c.channel)).or_insert(n);
+        }
+        let span = |c: &AudioClip| (c.media, c.channel, c.offset, c.frames);
+        Self {
+            doc,
+            clips: vec![],
+            spans: doc.clips.iter().map(span).collect(),
+            known: HashMap::new(),
+            first,
+            numbers: HashMap::new(),
+            names: doc.clips.iter().map(|c| c.name.clone()).collect(),
+            fades: vec![],
+            fade_rows,
+            clip_rows,
+            room,
+            short: false,
+        }
+    }
     /// Makes sure there is room for a row before it is made.
     fn reserve(&mut self, size: usize) -> Option<()> {
-        self.room = self.room.checked_sub(size.checked_add(FIELDS)?)?;
+        let left = self.room.checked_sub(size.checked_add(FIELDS)?);
+        self.short |= left.is_none();
+        self.room = left?;
         Some(())
     }
     fn record(&self, n: usize) -> &Node {
@@ -157,9 +182,10 @@ impl Book<'_> {
             self.known.remove(&span);
         }
     }
-    fn fade(&mut self, kind: FadeKind, before: u64, length: u64) -> usize {
+    pub fn fade(&mut self, kind: FadeKind, before: u64, length: u64) -> Option<usize> {
+        self.reserve(0)?;
         self.fades.push(fade(kind, before, length));
-        self.fade_rows + self.fades.len() - 1
+        Some(self.fade_rows + self.fades.len() - 1)
     }
 }
 
@@ -516,7 +542,7 @@ impl Lane<'_> {
                 start += before;
                 offset += before;
                 plain_in = false;
-                let row = Row::Fade(book.fade(FadeKind::Cross, *before, *length));
+                let row = Row::Fade(book.fade(FadeKind::Cross, *before, *length)?);
                 out.push(Event { at: start, row });
             }
             if let Some((before, length)) = cross.get(&(n | NEXT)) {
@@ -527,11 +553,11 @@ impl Lane<'_> {
                 return None;
             }
             if plain_in && clip.fade_in > 0 {
-                let row = Row::Fade(book.fade(FadeKind::In, 0, clip.fade_in));
+                let row = Row::Fade(book.fade(FadeKind::In, 0, clip.fade_in)?);
                 out.push(Event { at: start, row });
             }
             if plain_out && clip.fade_out > 0 {
-                let row = Row::Fade(book.fade(FadeKind::Out, clip.fade_out, clip.fade_out));
+                let row = Row::Fade(book.fade(FadeKind::Out, clip.fade_out, clip.fade_out)?);
                 out.push(Event { at: end, row });
             }
             edges.push((start, end));
@@ -605,8 +631,13 @@ pub(super) fn unknown(lanes: &[Placed], before: &Session, now: &Tracks) -> BTree
     }
     out
 }
-/// `added` holds recordings the document got for this. Returns those among them
-/// that no playlist took.
+/// Recordings that no playlist took.
+pub(super) struct Unused {
+    pub all: BTreeSet<PathBuf>,
+    /// Those whose track would have been written with more room.
+    pub short: BTreeSet<PathBuf>,
+}
+/// `added` holds recordings the document got for this.
 pub(super) fn relay(
     tree: &mut tree::Document,
     doc: &Document,
@@ -615,8 +646,11 @@ pub(super) fn relay(
     before: &Session,
     now: &Tracks,
     added: &Added,
-) -> Result<BTreeSet<PathBuf>> {
-    let mut unused = added.keys().cloned().collect::<BTreeSet<_>>();
+) -> Result<Unused> {
+    let mut unused = Unused {
+        all: added.keys().cloned().collect(),
+        short: BTreeSet::new(),
+    };
     let rows = |tree: &tree::Document, kind, row| -> Vec<Node> {
         let table = tree.tables.iter().find(|t| t.kind == kind);
         let parts = table.into_iter().flat_map(|t| &t.parts);
@@ -678,29 +712,9 @@ pub(super) fn relay(
     if (clip_rows.len(), fade_rows) != (doc.clips.len(), doc.fades.len()) {
         return Err("the session's clip list has an unknown layout".into());
     }
-    let mut first = BTreeMap::new();
-    for (n, c) in doc.clips.iter().enumerate() {
-        first.entry((c.media, c.channel)).or_insert(n);
-    }
     let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
     let room = tree.room().unwrap_or(0);
-    let mut book = Book {
-        doc,
-        clips: vec![],
-        spans: doc
-            .clips
-            .iter()
-            .map(|c| (c.media, c.channel, c.offset, c.frames))
-            .collect(),
-        known: HashMap::new(),
-        first,
-        numbers: HashMap::new(),
-        names: doc.clips.iter().map(|c| c.name.clone()).collect(),
-        fades: vec![],
-        fade_rows,
-        clip_rows,
-        room,
-    };
+    let mut book = Book::new(doc, clip_rows, fade_rows, room);
     let ticks = |list: usize| {
         let events = &doc.playlists[list].events;
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))
@@ -745,6 +759,11 @@ pub(super) fn relay(
         let Some(written) = unit.iter().map(&mut write).collect::<Option<Vec<_>>>() else {
             // Nothing refers to what this track added, so take it back.
             book.rewind(mark);
+            if std::mem::take(&mut book.short) {
+                let clips = unit.iter().flat_map(|lane| lane.now);
+                let new = clips.filter(|c| added.contains_key(&c.media));
+                unused.short.extend(new.map(|c| c.media.clone()));
+            }
             continue;
         };
         for (lane, rows) in unit.iter().zip(written) {
@@ -755,7 +774,7 @@ pub(super) fn relay(
             let head = 4 + named;
             list.refill(head, 0x1050, rows, true)?;
             lane.now.iter().for_each(|c| {
-                unused.remove(&c.media);
+                unused.all.remove(&c.media);
             });
         }
     }
@@ -765,6 +784,7 @@ pub(super) fn relay(
     if !book.fades.is_empty() {
         tree.table(0x2630)?.refill(0, 0x262f, book.fades, false)?;
     }
+    unused.short.retain(|media| unused.all.contains(media));
     Ok(unused)
 }
 
