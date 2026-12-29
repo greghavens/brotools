@@ -469,8 +469,10 @@ fn undoing_a_stroke_of_the_pencil_brings_the_selection_back() -> Result<()> {
         pressed,
         modifiers: Default::default(),
     };
-    // A click, and a drag that sets the length, over a clip and over a range.
-    for (drag, clip) in [(false, false), (false, true), (true, false), (true, true)] {
+    // A click, a drag that sets the length, and one that goes to another pitch,
+    // over a clip and over a range.
+    let ways = [None, Some(0.1), Some(0.9)];
+    for (drag, clip) in ways.into_iter().flat_map(|w| [(w, false), (w, true)]) {
         let mut w = window()?;
         w.studio.tool = tools::Tool::Pencil;
         match clip {
@@ -489,8 +491,8 @@ fn undoing_a_stroke_of_the_pencil_brings_the_selection_back() -> Result<()> {
         let steps = w.studio.history.done();
         // Above the notes there are, with a frame for every move of the button.
         let from = w.at(0.2, 2, 0.1);
-        if drag {
-            w.drag(from, w.at(0.6, 2, 0.1));
+        if let Some(down) = drag {
+            w.drag(from, w.at(0.23, 2, down));
         } else {
             w.frame(vec![egui::Event::PointerMoved(from)]);
             w.frame(vec![button(from, true)]);
@@ -513,5 +515,43 @@ fn undoing_a_stroke_of_the_pencil_brings_the_selection_back() -> Result<()> {
         act(&mut w, Action::Undo(true));
         assert!(drawn(&w));
     }
+    Ok(())
+}
+#[test]
+fn a_stroke_that_is_given_up_leaves_the_selection_alone() -> Result<()> {
+    let mut w = window()?;
+    w.studio.tool = tools::Tool::Pencil;
+    mark(&mut w, (0, 1), 9_000..20_000);
+    w.studio.paste_target = Some(1);
+    w.frame(vec![]);
+    let state = |w: &Window| {
+        let s = &w.studio;
+        let turn = s.editors.edit.turn;
+        (s.span.clone(), s.paste_target, turn, s.history.done())
+    };
+    let before = state(&w);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let (from, to) = (w.at(0.2, 2, 0.1), w.at(0.23, 2, 0.9));
+    w.frame(vec![egui::Event::PointerMoved(from)]);
+    w.frame(vec![button(from, true)]);
+    w.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+    w.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(w.studio.editors.edit.drawing());
+    w.frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    w.frame(vec![button(to, false)]);
+    w.frame(vec![]);
+    assert!(!w.studio.editors.edit.drawing());
+    assert_eq!(state(&w), before);
     Ok(())
 }
