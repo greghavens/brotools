@@ -268,3 +268,31 @@ fn a_recorder_that_fails_amid_a_size_leaves_an_aiff_that_opens() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn only_what_can_be_read_again_is_written() -> Result<()> {
+    for (channels, rate, good) in [
+        (1, 1_920_000, true),
+        (2, 8_000, true),
+        (3, 48_000, false),
+        (0, 48_000, false),
+        (1, 1_920_001, false),
+        (1, 0, false),
+    ] {
+        let file = tempfile::NamedTempFile::new()?;
+        let take = WavTake::within(
+            Container::Aiff,
+            file.reopen()?,
+            channels,
+            rate,
+            Depth::Int16,
+        );
+        assert_eq!(take.is_ok(), good, "{channels} {rate}");
+        if let Ok(mut take) = take {
+            (0..channels).try_for_each(|_| take.write_sample(0.5))?;
+            take.finalize()?;
+            assert_eq!(inspect_wav(file.path())?.0.sample_rate, rate);
+        }
+    }
+    Ok(())
+}
