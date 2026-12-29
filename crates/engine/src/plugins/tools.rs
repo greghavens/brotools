@@ -1,6 +1,6 @@
 //! Measuring, aligning and counting. Original designs.
 use super::{
-    Act, Frame, Process,
+    Act, Ending, Frame, Process,
     filter::{Cut, Line, gain, narrow, pole, settle},
     harmonic::Noise,
 };
@@ -84,6 +84,7 @@ pub struct Signal {
     level: f64,
     noise: Noise,
     pink: [f64; 6],
+    ending: Ending,
 }
 impl Signal {
     const SEED: Noise = Noise::new(0x5bd1_e995);
@@ -96,6 +97,7 @@ impl Signal {
             level: 0.,
             noise: Self::SEED,
             pink: [0.; 6],
+            ending: Ending::default(),
         }
     }
 }
@@ -144,9 +146,12 @@ impl Process for Signal {
                 }
             };
             self.phase = (at + self.step).fract();
-            *f = [narrow(y.clamp(-1., 1.) * self.level); 2];
+            *f = [narrow(y.clamp(-1., 1.) * self.level * self.ending.step()); 2];
         }
         0.
+    }
+    fn ending(&mut self, ending: Ending) {
+        self.ending = ending;
     }
     fn reset(&mut self) {
         (self.phase, self.noise, self.pink) = (0., Self::SEED, [0.; 6]);

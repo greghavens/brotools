@@ -792,3 +792,337 @@ fn a_nudge_right_after_the_end_leaves_the_cursor_there() -> Result<()> {
     assert_eq!(room.studio.cursor, 48_000);
     Ok(())
 }
+/// Selects this on Kick, with so much to play before and after.
+fn rolled(room: &mut Room, range: std::ops::Range<u64>, amounts: [u64; 2]) {
+    let studio = &mut room.studio;
+    studio.span = Some(tools::Span::over(1..=1, &range));
+    studio.cursor = range.start;
+    studio.rolls.amounts = amounts;
+    studio.rolls.on = amounts.map(|n| n > 0);
+}
+/// What is heard over so many blocks.
+fn heard(room: &mut Room, blocks: usize) -> Vec<[f32; 2]> {
+    let all = (0..blocks).flat_map(|_| room.step(1));
+    all.collect::<Vec<_>>().as_chunks::<2>().0.to_vec()
+}
+/// Ends a take without keeping it.
+fn cancel(room: &mut Room) -> Result<()> {
+    room.studio.run(Action::Cancel)?;
+    let since = Instant::now();
+    while room.studio.tape.live.is_some() {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        room.step(1);
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+#[test]
+fn a_recording_is_heard_around_its_take_and_the_input_within() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    // A plug-in that waits, on the armed track or beside it.
+    for (looped, waits) in [
+        (false, None),
+        (true, None),
+        (false, Some(1)),
+        (false, Some(0)),
+    ] {
+        let mut room = Room::new()?;
+        let (music, _) = backing(tempfile::tempdir()?.path(), RATE, RATE as usize)?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.tracks[0].mute = true;
+        doc.tracks[1].gain = 0.5;
+        if let Some(i) = waits {
+            let mut gate = Insert::new("gate");
+            // It lets everything through.
+            gate.params
+                .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+            doc.tracks[i].inserts = vec![gate];
+        }
+        let player = doc.metered(&room.studio.path, &mut MediaPool::default())?;
+        let late = player.latency();
+        assert_eq!(late > 0, waits.is_some());
+        room.press(1, arm::Press::Record);
+        room.step(10);
+        // A loop needs a second.
+        let range = if looped { 4000..52_000 } else { 6000..9000 };
+        let from = range.start as usize - 3001;
+        if looped {
+            room.studio.tape.mode = live::Mode::Loop;
+        }
+        rolled(&mut room, range, [3001, 2000]);
+        room.studio.record()?;
+        assert_eq!(room.studio.transport_status, "Pre-roll");
+        assert!(!room.studio.tape.live.as_ref().unwrap().records_now());
+        let out = heard(&mut room, if looped { 220 } else { 34 });
+        // From here on by the timeline.
+        let out = &out[late..];
+        let old = |n: usize| [0, 1].map(|s| music[from + n][s] * 0.5);
+        let is = |n: usize, level: f32, with: [f32; 2]| {
+            let same = (0..2).all(|s| near(out[n][s], 0.05 * level + with[s]));
+            assert!(same, "{looped} {waits:?} {n}: {:?}", out[n]);
+        };
+        (240..3001).for_each(|n| is(n, 0., old(n)));
+        // The input opens on the first frame of the take, and closes on the
+        // last one.
+        (0..240).for_each(|n| is(3001 + n, (n + 1) as f32 / 240., [0.; 2]));
+        if looped {
+            // No later pass has anything before it.
+            (3241..out.len()).for_each(|n| is(n, 1., [0.; 2]));
+        } else {
+            (3241..6001).for_each(|n| is(n, 1., [0.; 2]));
+            (0..240).for_each(|n| is(6001 + n, 1. - (n + 1) as f32 / 240., old(6001 + n)));
+            (6241..7761).for_each(|n| is(n, 0., old(n)));
+            // Nothing of what follows the post-roll is heard.
+            let last = |n: usize| old(n).map(|x| x * (8001 - n) as f32 / 240.);
+            (7761..8001).for_each(|n| is(n, 0., last(n)));
+            (8001..8300).for_each(|n| is(n, 0., [0.; 2]));
+        }
+        cancel(&mut room)?;
+    }
+    Ok(())
+}
+#[test]
+fn input_only_opens_the_input_around_a_take_too() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].mute = true;
+    room.press(1, arm::Press::Record);
+    room.press(1, arm::Press::Input);
+    room.step(10);
+    rolled(&mut room, 30_000..40_000, [25_000, 0]);
+    room.studio.record()?;
+    for _ in 0..10 {
+        assert!(every(&room.step(1), [0.1; 2]));
+    }
+    // The button works on the way, both ways.
+    room.press(1, arm::Press::Input);
+    room.step(12);
+    assert!(!every(&room.step(1), [0.1; 2]));
+    room.press(1, arm::Press::Input);
+    room.step(12);
+    assert!(every(&room.step(1), [0.1; 2]));
+    assert_eq!(room.studio.transport_status, "Pre-roll");
+    cancel(&mut room)
+}
+#[test]
+fn a_tone_on_an_armed_track_sounds_once_around_a_take() -> Result<()> {
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[0].mute = true;
+    doc.tracks[1].clips.clear();
+    let mut tone = brotools_engine::plugins::Insert::new("signal");
+    // Whole periods in each block, so that two of them would add up.
+    tone.params.insert("freq".into(), 750.);
+    doc.tracks[1].inserts = vec![tone];
+    room.studio.end = 48_000;
+    room.press(1, arm::Press::Record);
+    room.step(20);
+    let loudest = |all: &[[f32; 2]]| all.iter().fold(0f32, |most, f| most.max(f[0].abs()));
+    let alone = loudest(&heard(&mut room, 9));
+    assert!(alone > 0.);
+    rolled(&mut room, 20_000..30_000, [15_000, 0]);
+    room.studio.record()?;
+    room.step(4);
+    let both = loudest(&heard(&mut room, 20));
+    assert_eq!(room.studio.transport_status, "Pre-roll");
+    assert!((both - alone).abs() < 0.01 * alone, "{both} {alone}");
+    cancel(&mut room)
+}
+#[test]
+fn a_short_pre_roll_and_a_short_take_still_change_smoothly() -> Result<()> {
+    let mut room = Room::new()?;
+    let (music, _) = backing(tempfile::tempdir()?.path(), RATE, RATE as usize)?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[0].mute = true;
+    room.press(1, arm::Press::Record);
+    room.step(10);
+    rolled(&mut room, 6000..6024, [120, 2000]);
+    room.studio.record()?;
+    let out = heard(&mut room, 8);
+    let input = |n: usize| match n {
+        0..120 => 1. - (n + 1) as f32 / 120.,
+        120..144 => (n - 119) as f32 / 240.,
+        144..384 => 0.1 * (1. - (n - 143) as f32 / 240.),
+        _ => 0.,
+    };
+    for (n, frame) in out.iter().enumerate().take(400) {
+        let old = if (120..144).contains(&n) { 0. } else { 1. };
+        for (x, music) in frame.iter().zip(music[5880 + n]) {
+            let wanted = music * old + 0.1 * input(n);
+            assert!((x - wanted).abs() < 1e-5, "{n}: {x} {wanted}");
+        }
+    }
+    cancel(&mut room)
+}
+#[test]
+fn a_generator_that_waits_keeps_its_place_around_a_take() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    let mut room = Room::new()?;
+    let (music, _) = backing(tempfile::tempdir()?.path(), RATE, RATE as usize)?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[0].mute = true;
+    let mut tone = Insert::new("signal");
+    tone.bypass = true;
+    // Four whole periods a block, so that two generators always add up.
+    tone.params.insert("freq".into(), 750.);
+    let mut trim = Insert::new("trim");
+    trim.params.insert("gain".into(), -20.);
+    doc.tracks[1].inserts = vec![tone, trim];
+    room.press(1, arm::Press::Record);
+    room.step(10);
+    rolled(&mut room, 40_000..41_000, [39_000, 0]);
+    room.studio.record()?;
+    room.step(20);
+    let near = |room: &mut Room, level: f32| {
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor() as usize;
+        let out = heard(room, 1);
+        let off = |(x, y): (&[f32; 2], &[f32; 2])| (x[0] - y[0] * level).abs() > 1e-3;
+        assert!(!out.iter().zip(&music[from..]).any(off), "{level}");
+    };
+    near(&mut room, 0.1);
+    // Its gain is found behind the generator, and so is the generator.
+    let set = |room: &mut Room, change: fn(&mut Track)| {
+        change(&mut room.studio.doc.as_mut().unwrap().tracks[1]);
+        room.studio.update_inserts();
+        room.step(40);
+    };
+    set(&mut room, |t| t.inserts[1].params.clear());
+    near(&mut room, 1.);
+    let loudest = |all: Vec<[f32; 2]>| all.iter().fold(0f32, |most, f| most.max(f[0].abs()));
+    set(&mut room, |t| t.inserts[0].bypass = false);
+    // At -20 dB, once.
+    let tone = loudest(heard(&mut room, 5));
+    assert!((tone - 0.1).abs() < 1e-3, "{tone}");
+    assert_eq!(room.studio.transport_status, "Pre-roll");
+    cancel(&mut room)
+}
+#[test]
+fn a_seek_in_a_selection_goes_there_and_records_nothing() -> Result<()> {
+    for tracked in [false, true] {
+        let mut room = Room::new()?;
+        rolled(&mut room, 9000..40_000, [0; 2]);
+        room.play()?;
+        room.step(3);
+        room.studio.rolls.on = [true; 2];
+        room.studio.rolls.amounts = [4000; 2];
+        if tracked {
+            room.studio.tape.mode = live::Mode::Track;
+            room.studio.arm(1, arm::Press::Punch(arm::Reach::One));
+        }
+        // Even to the start of the selection.
+        for to in [20_000, 9000] {
+            room.studio.run(Action::Seek(to))?;
+            assert!(room.studio.tape.live.is_none() && room.studio.part.is_none());
+            assert_eq!(room.studio.playback.as_ref().unwrap().ctrl.cursor(), to);
+            room.step(2);
+        }
+        room.studio.run(Action::Stop)?;
+        room.step(10);
+        // There is nothing behind the end.
+        room.studio.tape.mode = live::Mode::Normal;
+        rolled(&mut room, 9000..40_000, [0; 2]);
+        room.play()?;
+        let end = room.studio.end;
+        room.studio.run(Action::Seek(end))?;
+        assert!(room.studio.playback.is_none() && room.studio.cursor == end);
+    }
+    Ok(())
+}
+#[test]
+fn play_ends_with_the_selection_and_returns_to_it() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].mute = true;
+    for amounts in [[0; 2], [2000, 1000]] {
+        // As often as it is asked for.
+        for _ in 0..2 {
+            rolled(&mut room, 9000..12_000, amounts);
+            room.play()?;
+            let from = 9000 - amounts[0];
+            assert_eq!(room.studio.playback.as_ref().unwrap().ctrl.cursor(), from);
+            let frames = (3000 + amounts[0] + amounts[1]) as usize;
+            let out = heard(&mut room, 40);
+            assert!(out[300..frames - 300].iter().any(|f| f[0] != 0.));
+            assert!(out[frames..].iter().all(|f| *f == [0.; 2]));
+            assert!(room.studio.playback.is_none());
+            assert_eq!(room.studio.cursor, 9000);
+            assert_eq!(room.studio.transport_status, "End of selection");
+        }
+    }
+    // Stopped on the way it returns too.
+    rolled(&mut room, 9000..40_000, [0; 2]);
+    room.play()?;
+    room.step(5);
+    room.play()?;
+    assert!(room.studio.playback.is_none() && room.studio.cursor == 9000);
+    // Elsewhere, or once it was sent elsewhere, it goes on past the end.
+    for ahead in [true, false] {
+        rolled(&mut room, 9000..10_000, [0; 2]);
+        if !ahead {
+            room.play()?;
+            room.step(1);
+        }
+        room.studio.run(Action::Seek(5000))?;
+        if ahead {
+            room.play()?;
+        }
+        assert!(room.studio.part.is_none());
+        room.step(30);
+        assert!(room.studio.playback.is_some() && room.studio.cursor > 11_000);
+        room.studio.run(Action::Stop)?;
+        room.step(10);
+    }
+    // A loop is run into from before it.
+    room.studio.cycle.recall(Some(20_000..30_000));
+    rolled(&mut room, 20_000..30_000, [4000, 4000]);
+    room.play()?;
+    assert_eq!(room.studio.playback.as_ref().unwrap().ctrl.cursor(), 16_000);
+    room.step(80);
+    assert!((20_000..30_000).contains(&room.studio.cursor));
+    Ok(())
+}
+#[test]
+fn a_nudge_leaves_a_selection_its_end_and_its_start() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 10_000..14_000, [4000, 3000]);
+    room.play()?;
+    room.step(12);
+    let part = room.studio.part.clone();
+    assert_eq!(part, Some(10_000..17_000));
+    // On the way there, and past its own end.
+    for blocks in [20, 1] {
+        nudge(&mut room, 100, true);
+        assert!(room.studio.playback.is_some());
+        assert_eq!(room.studio.part, part);
+        room.step(blocks);
+    }
+    let mut far = 0;
+    for _ in 0..100 {
+        room.step(1);
+        let Some(p) = &room.studio.playback else {
+            break;
+        };
+        far = far.max(p.ctrl.position.load(Relaxed));
+    }
+    assert_eq!(far, 17_000);
+    assert!(room.studio.playback.is_none() && room.studio.part.is_none());
+    assert_eq!(room.studio.cursor, 10_000);
+    Ok(())
+}
+#[test]
+fn a_nudge_ahead_of_a_loop_does_not_jump_into_it() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.cycle.recall(Some(20_000..30_000));
+    rolled(&mut room, 20_000..30_000, [10_000, 0]);
+    room.play()?;
+    room.step(8);
+    nudge(&mut room, 100, true);
+    room.step(4);
+    assert!(
+        (12_000..14_000).contains(&room.studio.cursor),
+        "{}",
+        room.studio.cursor
+    );
+    room.step(200);
+    assert!((20_000..30_000).contains(&room.studio.cursor));
+    Ok(())
+}

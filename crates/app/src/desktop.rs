@@ -34,6 +34,7 @@ mod preflight;
 mod presets;
 mod protools;
 mod recovery;
+mod rolls;
 mod routes;
 mod rulers;
 mod scrolling;
@@ -228,6 +229,9 @@ struct Studio {
     playback: Option<Playback>,
     /// The open stream waits with its echoes intact.
     paused: bool,
+    rolls: rolls::Rolls,
+    /// The selection that plays by itself, with its post-roll.
+    part: Option<std::ops::Range<u64>>,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
@@ -776,7 +780,7 @@ impl Studio {
         let carry = carry && !self.paused && self.playback.is_some();
         self.doc = Some(doc.clone());
         // The old one plays on meanwhile.
-        let next = carry.then(|| self.player(&doc));
+        let next = carry.then(|| self.successor(&doc));
         // Once it is over it moves no more, so where it got to is read after.
         let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
         let rolls = self.playback.as_ref().is_some_and(rolling);
@@ -811,13 +815,23 @@ impl Studio {
         } else {
             self.end_playback("Stopped");
         }
+        // A selection that ended returns to its start.
+        self.cursor = self.cursor.min(end);
         Ok(())
     }
-    /// Play this from the cursor, or on from the last one. It neither records
-    /// nor punches.
-    fn roll(&mut self, mut p: Player, last: Option<&mut Playback>) -> Result<()> {
+    /// A player for the edited session that ends where the current one does.
+    fn successor(&mut self, doc: &Session) -> Result<Player> {
+        let mut p = self.player(doc)?;
         p.set_loop(self.cycle.active())?;
-        p.seek(self.cursor);
+        if let Some(part) = &self.part {
+            p.end_at(part.end);
+        }
+        p.go_on(self.cursor);
+        Ok(p)
+    }
+    /// Play this, or have it go on from the last one. It neither records nor
+    /// punches.
+    fn roll(&mut self, p: Player, last: Option<&mut Playback>) -> Result<()> {
         self.playback = Some(self.start(p, last)?);
         self.paused = false;
         self.prepared = self.setup();
@@ -1085,6 +1099,10 @@ impl Studio {
             Action::Play => {
                 if let Some(play) = &self.playback {
                     self.cursor = play.ctrl.cursor();
+                    if self.part.is_some() {
+                        self.end_playback("Stopped");
+                        return Ok(());
+                    }
                     if !self.paused {
                         play.ctrl.command.store(PAUSE, SeqCst);
                         self.paused = true;
@@ -1109,8 +1127,25 @@ impl Studio {
                 if self.cursor >= self.end {
                     self.cursor = 0;
                 }
-                let p = self.player(&doc.clone())?;
+                let mut p = self.player(&doc.clone())?;
+                let looped = self.cycle.active();
+                p.set_loop(looped.clone())?;
+                let [before, after] = self.rolls.active();
+                // A selection plays alone, unless the cursor was moved away.
+                let part = self.loopable().filter(|_| looped.is_none());
+                let part = part.filter(|r| r.start == self.cursor);
+                if let Some(part) = &part {
+                    p.end_at(part.end.saturating_add(after));
+                }
+                match looped {
+                    Some(range) if range.start < self.cursor && self.cursor < range.end => {
+                        p.seek(self.cursor);
+                    }
+                    Some(range) => p.approach(range.start.saturating_sub(before)),
+                    None => p.seek(self.cursor.saturating_sub(before)),
+                }
                 self.roll(p, None)?;
+                self.part = part.map(|r| r.start..r.end.saturating_add(after));
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
             }
@@ -1123,6 +1158,13 @@ impl Studio {
             }
             Action::Seek(frame) => {
                 self.cursor = frame.min(self.end);
+                if self.part.is_some() {
+                    // Its playback ends with the selection, but this goes on.
+                    let to = self.cursor;
+                    self.end_playback("Stopped");
+                    self.cursor = to;
+                    return self.play_on();
+                }
                 if self.paused && self.prepared != self.setup() {
                     // This stream still folds positions into its old loop.
                     self.end_playback("Paused");
@@ -1419,12 +1461,29 @@ impl Studio {
         }
         Ok(player)
     }
+    /// Play from the cursor to the end of the session, whatever else the Play
+    /// button would do now.
+    fn play_on(&mut self) -> Result<()> {
+        let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
+            return Ok(());
+        };
+        let mut player = self.player(&doc)?;
+        player.seek(self.cursor);
+        self.playback = Some(self.start(player, None)?);
+        self.scrolling.watch(true);
+        self.transport_status = "Playing".into();
+        self.playback_warning.clear();
+        Ok(())
+    }
     fn end_playback(&mut self, reason: &str) {
         if let Some(live) = &mut self.tape.live {
             // The stream has to stay until the take is finished.
             return live.stop();
         }
         self.paused = false;
+        if let Some(part) = self.part.take() {
+            self.cursor = part.start;
+        }
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
             if !p.failed() && !p.ctrl.done.load(Relaxed) {
@@ -1450,6 +1509,8 @@ impl Studio {
             } else if p.ctrl.done.load(Relaxed) {
                 let reason = if p.ctrl.requested_seek().is_some() {
                     "Stopped at seek target"
+                } else if self.part.is_some() {
+                    "End of selection"
                 } else {
                     "End of session"
                 };

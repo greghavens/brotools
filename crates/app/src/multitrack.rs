@@ -148,9 +148,23 @@ impl Shared {
             unwanted: OnceLock::new(),
         }
     }
+    fn rolls(&self) -> [u64; 2] {
+        self.clock.as_ref().map_or([0; 2], |c| c.rolls)
+    }
+    /// All that is planned to play, with what comes before and after.
+    fn total(&self) -> u64 {
+        let [before, after] = self.rolls();
+        let own = self.passes.map_or(u64::MAX, Passes::total);
+        own.saturating_add(before).saturating_add(after)
+    }
+    /// Everything up to the end of the take itself.
+    fn needed(&self) -> u64 {
+        let own = self.passes.map_or(u64::MAX, Passes::total);
+        self.span().min(own.saturating_add(self.rolls()[0]))
+    }
     /// Heard frames the take may cover.
     fn span(&self) -> u64 {
-        let total = self.passes.map_or(u64::MAX, Passes::total);
+        let total = self.total();
         total.min(self.clock.as_ref().map_or(u64::MAX, |c| c.span()))
     }
     fn lead(&self) -> i64 {
@@ -183,7 +197,7 @@ impl Shared {
             clock.lose(at);
         }
         clock.follow();
-        if clock.cut(self.passes.map_or(u64::MAX, Passes::total)) {
+        if clock.cut(self.total()) {
             self.failed.store(true, Release);
         }
         if self.frames.load(Acquire) >= self.limit.load(Relaxed) {
@@ -761,6 +775,9 @@ impl Multitrack {
     /// Record from the open input while `player` plays from `start`. Keep the
     /// playback until the take is finished. A pause, stop or seek through it
     /// ends the take. With passes, first loop the player over the same range.
+    /// So many frames are played before the take and after it. They are captured
+    /// as well, but are no part of it, and the inputs of the marked tracks are
+    /// not heard then.
     pub fn overdub(
         armed: &[Armed],
         ear: &mut Ear,
@@ -768,11 +785,18 @@ impl Multitrack {
         mut player: Player,
         start: u64,
         passes: Option<Passes>,
+        rolls: Option<([u64; 2], Arc<[AtomicBool]>)>,
     ) -> Result<(Self, Playback)> {
         let rate = player.sample_rate();
         let independent = !audio_io::one_clock(&ear.id, &out.id);
-        player.seek(start);
-        let clock = Arc::new(Clock::new(rate, player.latency() as u64, independent));
+        let (rolls, tracks) = rolls.unzip();
+        let [before, after] = rolls.unwrap_or_default();
+        let before = before.min(start);
+        player.approach(start - before);
+        let mut clock = Clock::new(rate, player.latency() as u64, independent);
+        // Without an end there is nothing after it.
+        clock.rolls = [before, passes.map_or(0, |_| after)];
+        let clock = Arc::new(clock);
         let tied = Some(clock.clone());
         let (mut take, capture) =
             Self::prepare(armed, ear.channels, rate, start, passes, tied.clone())?;
@@ -786,7 +810,20 @@ impl Multitrack {
         if take.failed() || deaf(&take) {
             return Err(take.abandon("the input delivers no audio"));
         }
-        match out.play(player, tied) {
+        let cue = tracks.map(|tracks| {
+            // What plays reaches the output this late.
+            let start = before + player.latency() as u64;
+            let end = passes.filter(|_| after > 0);
+            let end = end.map_or(u64::MAX, |p| start.saturating_add(p.total()));
+            let fade = u64::from(rate / 200).max(1);
+            stage::Cue {
+                tracks,
+                open: if before == 0 { 0..end } else { start..end },
+                gone: 0,
+                fade,
+            }
+        });
+        match out.play_cued(player, tied, cue) {
             Ok(playback) => {
                 let _ = take.shared.output.set(playback.line());
                 take.playback = Some(playback.ctrl.clone());
@@ -892,7 +929,8 @@ impl Multitrack {
         let capacity = capacity(rate, width);
         let (sender, mut queue) = RingBuffer::new(capacity);
         if let (Some(clock), Some(p)) = (&clock, passes) {
-            clock.plan(p.total());
+            let [before, after] = clock.rolls;
+            clock.plan(p.total().saturating_add(before).saturating_add(after));
         }
         let shared = Arc::new(Shared::new(armed, rate, passes, clock));
         let capture = Capture::new(armed, channels, shared.clone(), sender);
@@ -950,6 +988,12 @@ impl Multitrack {
     pub fn pass_position(&self) -> (u64, Option<(u32, u32)>) {
         let heard = self.frames().saturating_add_signed(-self.shared.lead());
         let frames = heard.min(self.shared.span());
+        let before = self.shared.rolls()[0];
+        if frames < before {
+            let first = self.shared.passes.map(|p| (1, p.count));
+            return (self.start - before + frames, first);
+        }
+        let frames = frames - before;
         if let Some(p) = self.shared.passes {
             let pass = (frames / p.frames).min(u64::from(p.count - 1));
             (
@@ -959,6 +1003,12 @@ impl Multitrack {
         } else {
             (self.start.saturating_add(frames), None)
         }
+    }
+    /// So far only what plays before the take was heard.
+    pub fn early(&self) -> bool {
+        let heard = self.frames().saturating_add_signed(-self.shared.lead());
+        let before = self.shared.rolls()[0];
+        before > 0 && heard.min(self.shared.span()) <= before
     }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
@@ -1075,8 +1125,8 @@ impl Multitrack {
         // A gap cannot be stretched away, unless it follows the take.
         let whole = |w: &retime::Warp| {
             let held = i128::from(w.length(frames)) - i128::from(w.lead);
-            let heard = held.clamp(0, i128::from(self.shared.span())) as u64;
-            let read = w.first()..w.needed(heard).min(frames) as i64;
+            let heard = held.clamp(0, i128::from(self.shared.needed())) as u64;
+            let read = w.first(self.shared.rolls()[0])..w.needed(heard).min(frames) as i64;
             clock.is_some_and(|c| !c.broken(heard, read))
         };
         if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
@@ -1103,7 +1153,7 @@ impl Multitrack {
                     warp: None,
                     start: self.start,
                     lead: self.shared.lead(),
-                    span: self.shared.span(),
+                    span: self.shared.needed(),
                     rate: self.rate,
                     passes: self.shared.passes,
                     partial: self.failed(),
@@ -1148,6 +1198,15 @@ impl Multitrack {
                 if take.span != u64::MAX && short {
                     take.partial = true;
                 }
+                // From here on only the take itself counts.
+                let before = self.shared.rolls()[0];
+                if take.span != u64::MAX {
+                    take.span = take.span.saturating_sub(before);
+                }
+                take.lead = take.lead.saturating_add_unsigned(before);
+                if let Some(warp) = &mut take.warp {
+                    warp.origin += before as f64 * warp.step;
+                }
                 if take.placements(total).is_empty() {
                     return Err(format!(
                         "recording ended before playback was heard. Audio kept at {kept}"
@@ -1155,7 +1214,7 @@ impl Multitrack {
                 }
                 let code = self.shared.code.get().copied().unwrap_or_default();
                 for (file, lead) in times.iter().filter(|_| timed) {
-                    let first = first_frame(take.start, *lead);
+                    let first = first_frame(take.start - self.shared.rolls()[0], *lead);
                     let Some(first) = first.and_then(|f| code.stamp(f, self.rate)) else {
                         continue;
                     };

@@ -174,12 +174,26 @@ pub(crate) fn backing(dir: &Path, rate: u32, frames: usize) -> Result<(Vec<[f32;
 fn duplex(
     armed: &[Armed],
     rig: &Rig,
-    mut player: Player,
+    player: Player,
     start: u64,
     passes: Option<Passes>,
 ) -> Result<(Multitrack, Capture, Renderer)> {
-    player.seek(start);
-    let clock = Arc::new(Clock::new(rig.rate, player.latency() as u64, false));
+    rolled(armed, rig, player, start, passes, [0; 2], false)
+}
+/// The same, with frames that play before the take and after it.
+fn rolled(
+    armed: &[Armed],
+    rig: &Rig,
+    mut player: Player,
+    start: u64,
+    passes: Option<Passes>,
+    rolls: [u64; 2],
+    independent: bool,
+) -> Result<(Multitrack, Capture, Renderer)> {
+    player.approach(start - rolls[0]);
+    let mut clock = Clock::new(rig.rate, player.latency() as u64, independent);
+    clock.rolls = rolls;
+    let clock = Arc::new(clock);
     let tied = Some(clock.clone());
     let (mut take, capture) =
         Multitrack::prepare(armed, rig.channels, rig.rate, start, passes, tied)?;
@@ -196,6 +210,60 @@ fn replay(take: &TrackTake, dir: &Path, from: u64, frames: usize) -> Result<Vec<
     let mut out = vec![[0.; 2]; frames];
     player.render(&mut out);
     Ok(out)
+}
+
+#[test]
+fn what_plays_around_a_take_is_no_part_of_it() -> Result<()> {
+    for rate in [44100, 192000] {
+        for looped in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut rig = Rig::new(4, rate, 256);
+            let (music, mut player) = backing(dir.path(), rate, 60_000)?;
+            let (start, frames) = (20_000, 9000);
+            if looped {
+                player.set_loop(Some(start..start + frames))?;
+            }
+            let passes = Passes {
+                frames,
+                count: 1 + 2 * u32::from(looped),
+            };
+            let armed = arm(dir.path(), &[Inputs::Stereo(0, 1)]);
+            let rolls = [7001, 3000 * u64::from(!looped)];
+            let (take, mut capture, mut renderer) =
+                rolled(&armed, &rig, player, start, Some(passes), rolls, false)?;
+            assert_eq!(
+                take.pass_position(),
+                (start - 7001, Some((1, passes.count)))
+            );
+            let mut seen = BTreeSet::new();
+            let since = Instant::now();
+            while !take.reached_out() {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                rig.step(&mut capture, Some(&mut renderer));
+                seen.insert(take.pass_position().0 / 1000);
+                thread::sleep(Duration::from_millis(1));
+            }
+            // It came from before, and went past the end only without a loop.
+            assert!(seen.contains(&13) && seen.contains(&28));
+            assert_eq!(seen.contains(&30), !looped);
+            let take = takes(take.finish()).remove(0);
+            assert!(!take.partial && take.start == start && take.span == passes.total());
+            let total = samples(&take.path).len() as u64 / 2;
+            let places = take.placements(total);
+            assert_eq!(places.len(), passes.count as usize);
+            let taken = samples(&take.path);
+            for place in places {
+                assert_eq!((place.start, place.frames), (start, frames));
+                let own = &taken.as_chunks::<2>().0[place.offset as usize..][..frames as usize];
+                let wanted = &music[start as usize..][..frames as usize];
+                let off = own.iter().zip(wanted).filter(|(a, b)| a != b).count();
+                assert!(off < 3, "{rate} {looped}: {off}");
+            }
+            // The file itself begins before all that was played.
+            assert_eq!(time(&take.path), Some(start - take.lead as u64));
+        }
+    }
+    Ok(())
 }
 
 #[test]
