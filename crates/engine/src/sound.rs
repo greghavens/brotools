@@ -2,57 +2,67 @@
 use super::*;
 use std::ops::Range;
 
-/// So many frames have a peak of their own, and as many of those one again.
-const BLOCK: usize = 64;
+/// So many frames are measured as one, and as many of those as one again.
+const BLOCK: usize = 32;
 
-/// Made once for a recording. Any stretch of it can then be measured exactly
-/// without going through all of its samples.
-pub(super) struct Summary {
-    /// Lowest and highest value of both channels, each level for longer blocks.
-    peaks: Vec<Vec<[Frame; 2]>>,
-    /// The sum of the squares of both channels before each block.
-    squares: Vec<[f64; 2]>,
+/// Of both channels.
+#[derive(Clone, Copy, Default)]
+struct Measure {
+    /// Lowest and highest value.
+    peaks: [Frame; 2],
+    /// The sum of the squares.
+    squares: [f32; 2],
 }
-fn wider(a: [Frame; 2], b: &[Frame; 2]) -> [Frame; 2] {
-    [0, 1].map(|c| [a[c][0].min(b[c][0]), a[c][1].max(b[c][1])])
+impl Measure {
+    fn of(audio: &[Frame]) -> Self {
+        let mut out = Self::default();
+        for f in audio {
+            for (c, x) in f.iter().enumerate() {
+                let [lo, hi] = out.peaks[c];
+                out.peaks[c] = [lo.min(*x), hi.max(*x)];
+                out.squares[c] += x * x;
+            }
+        }
+        out
+    }
+    fn and(self, b: &Self) -> Self {
+        let peak = |c: usize| {
+            let (a, b) = (self.peaks[c], b.peaks[c]);
+            [a[0].min(b[0]), a[1].max(b[1])]
+        };
+        Self {
+            peaks: [0, 1].map(peak),
+            squares: [0, 1].map(|c| self.squares[c] + b.squares[c]),
+        }
+    }
+    fn all(parts: &[Self]) -> Self {
+        parts.iter().fold(Self::default(), Self::and)
+    }
 }
+/// Made once for a recording. Any stretch of it can then be measured without
+/// going through all of its samples. Each level has longer blocks.
+pub(super) struct Summary(Vec<Vec<Measure>>);
 impl Summary {
     pub fn new(audio: &[Frame]) -> Self {
-        let mut squares = vec![[0.; 2]];
-        let mut sum = [0.; 2];
-        let mut first = Vec::new();
-        for block in audio.chunks_exact(BLOCK) {
-            first.push(peak(block));
-            for f in block {
-                sum = [0, 1].map(|c| sum[c] + f64::from(f[c]) * f64::from(f[c]));
-            }
-            squares.push(sum);
+        let first = audio.as_chunks::<BLOCK>().0.iter();
+        let mut levels = vec![first.map(|b| Measure::of(b)).collect::<Vec<_>>()];
+        while let Some(last) = levels.last().filter(|l| l.len() > BLOCK) {
+            let next = last.as_chunks::<BLOCK>().0.iter();
+            let next = next.map(|b| Measure::all(b)).collect();
+            levels.push(next);
         }
-        let mut peaks = vec![first];
-        while let Some(last) = peaks.last().filter(|l| l.len() > BLOCK) {
-            let next = last.chunks_exact(BLOCK);
-            let next = next.map(|b| b.iter().fold([[0.; 2]; 2], wider)).collect();
-            peaks.push(next);
-        }
-        Self { peaks, squares }
+        Self(levels)
     }
-    fn blocks(&self, level: usize, part: Range<usize>) -> [Frame; 2] {
-        let all = &self.peaks[level];
-        let fold = |part: Range<usize>| all[part].iter().fold([[0.; 2]; 2], wider);
+    fn blocks(&self, level: usize, part: Range<usize>) -> Measure {
+        let all = &self.0[level];
         let inner = part.start.div_ceil(BLOCK)..part.end / BLOCK;
-        if inner.is_empty() || level + 1 == self.peaks.len() {
-            return fold(part);
+        if inner.is_empty() || level + 1 == self.0.len() {
+            return Measure::all(&all[part]);
         }
-        let ends = wider(
-            fold(part.start..inner.start * BLOCK),
-            &fold(inner.end * BLOCK..part.end),
-        );
-        wider(ends, &self.blocks(level + 1, inner))
+        Measure::all(&all[part.start..inner.start * BLOCK])
+            .and(&self.blocks(level + 1, inner.clone()))
+            .and(&Measure::all(&all[inner.end * BLOCK..part.end]))
     }
-}
-fn peak(audio: &[Frame]) -> [Frame; 2] {
-    let one = |f: &Frame| f.map(|x| [x, x]);
-    audio.iter().fold([[0.; 2]; 2], |a, f| wider(a, &one(f)))
 }
 
 /// One side of a clip as it was when it was loaded, for drawing it.
@@ -83,51 +93,36 @@ impl Sound {
             side,
         })
     }
-    /// Frames of the clip as frames of the recording, with the whole blocks in them.
-    fn place(&self, frames: Range<usize>) -> (Range<usize>, Range<usize>) {
+    /// With the number of frames there are.
+    fn measure(&self, frames: Range<usize>) -> (Measure, usize) {
         let at = |n: usize| self.part.start.saturating_add(n).min(self.part.end);
         let part = at(frames.start)..at(frames.end).max(at(frames.start));
+        let count = part.len();
         let blocks = part.start.div_ceil(BLOCK)..part.end / BLOCK;
-        (part, blocks)
+        if blocks.is_empty() {
+            return (Measure::of(&self.audio[part]), count);
+        }
+        let all = Measure::of(&self.audio[part.start..blocks.start * BLOCK])
+            .and(&self.summary.blocks(0, blocks.clone()))
+            .and(&Measure::of(&self.audio[blocks.end * BLOCK..part.end]));
+        (all, count)
     }
     /// The lowest and highest value between two frames of the clip.
     pub fn peak(&self, frames: Range<usize>) -> Frame {
-        let (part, blocks) = self.place(frames);
-        let both = if blocks.is_empty() {
-            peak(&self.audio[part])
-        } else {
-            let ends = wider(
-                peak(&self.audio[part.start..blocks.start * BLOCK]),
-                &peak(&self.audio[blocks.end * BLOCK..part.end]),
-            );
-            wider(ends, &self.summary.blocks(0, blocks))
-        };
+        let [left, right] = self.measure(frames).0.peaks;
         match self.side {
-            Some(n) => both[n],
-            None => [both[0][0].min(both[1][0]), both[0][1].max(both[1][1])],
+            Some(n) => [left, right][n],
+            None => [left[0].min(right[0]), left[1].max(right[1])],
         }
     }
     /// The root mean square between two frames of the clip.
     pub fn power(&self, frames: Range<usize>) -> f32 {
-        let (part, blocks) = self.place(frames);
-        let count = part.len().max(1) as f64;
-        let sum = |c: usize| {
-            let add = |part: Range<usize>| {
-                let squares = self.audio[part].iter().map(|f| f64::from(f[c]).powi(2));
-                squares.sum::<f64>()
-            };
-            if blocks.is_empty() {
-                return add(part.clone());
-            }
-            let inner = &self.summary.squares;
-            let ends = add(part.start..blocks.start * BLOCK) + add(blocks.end * BLOCK..part.end);
-            ends + (inner[blocks.end][c] - inner[blocks.start][c])
-        };
-        let mean = match self.side {
-            Some(n) => sum(n) / count,
-            None => (sum(0) + sum(1)) / count / 2.,
-        };
-        mean.max(0.).sqrt() as f32
+        let (all, count) = self.measure(frames);
+        let count = count.max(1) as f32;
+        match self.side {
+            Some(n) => (all.squares[n] / count).sqrt(),
+            None => (all.squares.iter().sum::<f32>() / count / 2.).sqrt(),
+        }
     }
 }
 
@@ -149,7 +144,7 @@ mod tests {
         });
         let audio = Arc::new(audio.collect::<Vec<Frame>>());
         let summary = Arc::new(Summary::new(&audio));
-        assert_eq!(summary.peaks.len(), 3);
+        assert_eq!(summary.0.len(), 3);
         let clip = serde_json::json!({"media": "a.wav", "start": 0, "offset": 33,
             "frames": 290_000, "gain": 1.});
         let clip = serde_json::from_value::<Clip>(clip).unwrap();
@@ -180,6 +175,21 @@ mod tests {
                 assert!(off.abs() < 1e-6, "{part:?} {off}");
             }
         }
+    }
+    #[test]
+    fn quiet_sound_after_loud_sound_keeps_its_power() {
+        let quiet = 2_f32.powi(-17);
+        let mut audio = vec![[1.; 2]; 1 << 20];
+        audio.extend([[quiet; 2]; 64]);
+        let summary = Arc::new(Summary::new(&audio));
+        let clip = serde_json::json!({"media": "a.wav", "start": 0, "offset": 0,
+            "frames": audio.len(), "gain": 1.});
+        let clip = serde_json::from_value::<Clip>(clip).unwrap();
+        let sound = Sound::new(&Arc::new(audio), &summary, &clip, None).unwrap();
+        for part in [1 << 20..(1 << 20) + 64, (1 << 20) + 32..(1 << 20) + 64] {
+            assert_eq!(sound.power(part), quiet);
+        }
+        assert_eq!(sound.power(0..1 << 20), 1.);
     }
     #[test]
     fn a_clip_must_lie_in_its_recording() {
