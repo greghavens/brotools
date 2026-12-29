@@ -1,0 +1,165 @@
+use super::super::tools::tests::Window;
+use super::*;
+use brotools_engine::{Group, plugins::Insert};
+use egui::Event;
+use std::time::Instant;
+
+fn doc(w: &Window) -> &Session {
+    w.studio.doc.as_ref().unwrap()
+}
+fn set<const N: usize>(all: [usize; N]) -> BTreeSet<usize> {
+    all.into()
+}
+fn key(key: Button, modifiers: Modifiers) -> Vec<Event> {
+    vec![Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }]
+}
+/// Let the render end. Returns what the status line says then.
+fn wait(w: &mut Window) -> String {
+    let since = Instant::now();
+    while w.studio.freezer.job.is_some() {
+        assert!(since.elapsed().as_secs() < 60, "the render hangs");
+        thread::sleep(Duration::from_millis(5));
+        w.frame(vec![]);
+    }
+    w.studio.status.clone()
+}
+fn frozen(w: &Window) -> Vec<bool> {
+    let all = doc(w).tracks.iter();
+    all.map(|t| t.frozen.is_some()).collect()
+}
+
+#[test]
+fn a_frozen_track_plays_on_and_refuses_edits() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        for t in &mut d.tracks {
+            t.inserts = vec![Insert::new("comp"), Insert::new("eq7")];
+        }
+        d.put_group(Group::new(1, "Both"), &set([0, 1]), None, false)?;
+        Ok(set([0]))
+    })?;
+    let before = doc(&w).clone();
+    w.studio.press_render(0, Press::UpTo(0));
+    assert!(w.studio.taken());
+    assert_eq!(wait(&mut w), "Frozen");
+    assert_eq!(frozen(&w), [true, false]);
+    assert!(w.studio.any_frozen() && !w.studio.taken());
+    assert_eq!(w.studio.peaks[0].len(), doc(&w).tracks[0].sounding().len());
+    // Its clips, and the plug-in that is in the audio, stay as they are.
+    let held = doc(&w).clone();
+    let edit = |d: &mut Session| d.tracks[0].clips[0].start += 5;
+    let mut next = held.clone();
+    edit(&mut next);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    assert!(w.studio.refresh(next, path, pool).is_err());
+    w.studio.selection = Some((0, 0));
+    w.studio.action(Action::Delete);
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    let mut turned = held.tracks[1].inserts[0].clone();
+    turned.bypass = true;
+    let next = w.studio.doc.as_mut().unwrap();
+    groups::set_insert(next, 1, 0, turned.clone());
+    assert!(next.tracks[1].inserts[0].bypass && !next.tracks[0].inserts[0].bypass);
+    w.studio.doc = Some(held.clone());
+    w.studio.press_render(0, Press::Toggle);
+    assert_eq!(w.studio.status, "Unfrozen");
+    assert_eq!(doc(&w), &before);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &held);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    // Every track, but none that is hidden or inactive.
+    w.studio.press_render(0, Press::Every);
+    wait(&mut w);
+    assert_eq!(frozen(&w), [true, true]);
+    w.studio.press_render(1, Press::Every);
+    assert_eq!(frozen(&w), [false, false]);
+    w.studio.rework("", |d, _, _| {
+        d.set_active(&set([1]), false)?;
+        Ok(set([0]))
+    })?;
+    w.studio.press_render(0, Press::Every);
+    wait(&mut w);
+    assert_eq!(frozen(&w), [true, false]);
+    Ok(())
+}
+#[test]
+fn commit_makes_new_tracks_from_the_dialog() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.choose(set([0]));
+    let before = doc(&w).clone();
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert!(w.studio.freezer.open == Some(Dialog::Commit) && w.studio.taken());
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    assert!(!w.studio.freezer.busy());
+    w.frame(key(COMMIT.1, COMMIT.0));
+    // From Mute back to Make Inactive.
+    w.frame(key(Button::ArrowLeft, Modifiers::COMMAND));
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    assert_eq!(wait(&mut w), "Committed");
+    let names = doc(&w).tracks.iter().map(|t| t.name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["one", "one.cm", "two"]);
+    assert!(!doc(&w).is_active(0) && doc(&w).is_active(1));
+    assert_eq!(w.studio.chosen(), set([1]));
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
+fn bounce_writes_files_and_changes_nothing() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.choose(set([0, 1]));
+    let before = doc(&w).clone();
+    let done = w.studio.history.revision();
+    w.frame(key(BOUNCE.1, BOUNCE.0));
+    assert!(w.studio.freezer.open == Some(Dialog::Bounce));
+    w.studio.freezer.bounce.name = "Song".into();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.starts_with("Bounced 2 files"), "{status}");
+    let folder = w.studio.path.parent().unwrap().join("Bounced Files");
+    for name in ["Song_one_1.wav", "Song_two_2.wav"] {
+        assert!(folder.join(name).is_file(), "{name}");
+    }
+    assert_eq!((doc(&w), w.studio.history.revision()), (&before, done));
+    Ok(())
+}
+#[test]
+fn a_cancelled_render_leaves_no_file_behind() -> Result<()> {
+    let mut w = Window::new()?;
+    let before = doc(&w).clone();
+    let folder = w.studio.path.parent().unwrap().join("Rendered Files");
+    w.studio.press_render(0, Press::Toggle);
+    if let Some(job) = &w.studio.freezer.job {
+        job.watch.cancel();
+    }
+    let status = wait(&mut w);
+    // A quick render can end before it hears of it.
+    if status == "Freeze cancelled" {
+        assert_eq!(doc(&w), &before);
+        let left = std::fs::read_dir(&folder).map_or(0, Iterator::count);
+        assert_eq!(left, 0);
+    }
+    // Closing the program in the middle waits for the worker as well.
+    w.studio.press_render(1, Press::Toggle);
+    w.studio.freezer.job = None;
+    let kept = usize::from(frozen(&w)[0]);
+    let left = std::fs::read_dir(&folder).map_or(0, Iterator::count);
+    assert_eq!(left, kept);
+    Ok(())
+}
+#[test]
+fn a_session_without_a_file_is_saved_first() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.path = PathBuf::new();
+    w.studio.press_render(0, Press::Toggle);
+    assert!(w.studio.status.contains("save the session first"));
+    assert!(w.studio.freezer.job.is_none());
+    Ok(())
+}
