@@ -510,6 +510,7 @@ fn edit_window(rig: &mut Rig, events: Vec<Event>) {
     let input = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 640.))),
         time: Some(rig.time),
+        modifiers: rig.mods,
         events,
         ..Default::default()
     };
@@ -1141,6 +1142,329 @@ fn time_without_notes_in_the_window_leaves_older_notes_alone() {
     let status = &rig.studio.status;
     assert!(status.contains("no MIDI notes begin"), "{status}");
 }
+/// Press, drag and let go on the first track of the Edit window.
+fn draw(rig: &mut Rig, reach: (f32, f32), held: Modifiers) {
+    let up = stroke(rig, reach, held);
+    rig.time -= 0.45;
+    edit_window(rig, vec![up]);
+    rig.mods = Modifiers::NONE;
+    edit_window(rig, vec![]);
+}
+/// The same without letting go. Returns what would.
+fn stroke(rig: &mut Rig, (from, to): (f32, f32), held: Modifiers) -> Event {
+    let left = rig.studio.show.header();
+    let wide = 1130. - left - GUTTER;
+    let end = rig.studio.end as f32;
+    let y = rig.studio.show.rulers() + tracks::MEDIUM / 2.;
+    // Half a second is a quarter note.
+    let x = |tick: f32| left + tick / PPQ as f32 * 24_000. / end * wide;
+    let (from, to) = (pos2(x(from), y), pos2(x(to), y));
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: held,
+    };
+    rig.mods = held;
+    edit_window(rig, vec![Event::PointerMoved(from)]);
+    rig.time -= 0.45;
+    edit_window(rig, vec![press(from, true)]);
+    if from != to {
+        edit_window(rig, vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        edit_window(rig, vec![Event::PointerMoved(to)]);
+    }
+    press(to, false)
+}
+fn pencil() -> Rig {
+    // The last note keeps the session long enough to draw in.
+    let mut rig = Rig::new(&[note(40, 7_200, 480)]);
+    rig.studio.mode = tools::Mode::Grid;
+    rig.studio.grid = brotools_engine::midi::Grid::Quarter;
+    edit_window(&mut rig, vec![]);
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    edit_window(&mut rig, vec![key(Key::F10)]);
+    assert_eq!(rig.studio.tool, tools::Tool::Pencil);
+    assert_eq!(rig.studio.editors.shape, Shape::Free);
+    rig
+}
+#[test]
+fn the_pencil_of_the_edit_window_draws_and_erases_a_note() {
+    let mut rig = pencil();
+    draw(&mut rig, (500., 500.), Modifiers::NONE);
+    let new = rig.notes(0)[0];
+    assert_eq!((new.1, new.2), (480, 480));
+    assert_eq!(rig.notes(1), []);
+    // A drag sets the length.
+    draw(&mut rig, (1_930., 3_340.), Modifiers::NONE);
+    let long = rig.notes(0)[1];
+    assert_eq!((long.1, long.2), (1_920, 1_440));
+    assert_eq!(rig.steps(), 2);
+    // A note that is alone lies in the middle of its track.
+    let mut rig = pencil();
+    draw(&mut rig, (7_400., 7_400.), Modifiers::ALT);
+    assert_eq!(rig.notes(0), []);
+}
+#[test]
+fn a_shape_of_the_pencil_draws_a_row_of_notes_in_the_edit_window() {
+    let mut rig = pencil();
+    let f10 = |pressed| Event::Key {
+        key: Key::F10,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..3 {
+        edit_window(&mut rig, vec![f10(false)]);
+        edit_window(&mut rig, vec![f10(true)]);
+    }
+    assert_eq!(rig.studio.editors.shape, Shape::Square);
+    // A held key stays with its shape.
+    edit_window(&mut rig, vec![f10(true)]);
+    assert_eq!(rig.studio.editors.shape, Shape::Square);
+    draw(&mut rig, (10., 1_600.), Modifiers::NONE);
+    let new = &rig.notes(0)[..4];
+    let begins: Vec<_> = new.iter().map(|n| (n.1, n.3)).collect();
+    assert_eq!(begins, [(0, 80), (480, 127), (960, 80), (1_440, 127)]);
+    assert!(new.iter().all(|n| n.0 == new[0].0 && n.2 == 480));
+    assert_eq!(rig.steps(), 1);
+}
+#[test]
+fn the_pencil_takes_the_grid_value_the_toolbar_shows_from_the_start() {
+    let mut rig = pencil();
+    // Nothing has been picked yet, which the toolbar shows as a quarter note.
+    rig.studio.grid = brotools_engine::midi::Grid::default();
+    rig.studio.editors.shape = Shape::Square;
+    draw(&mut rig, (10., 1_600.), Modifiers::NONE);
+    let begins: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
+    assert_eq!(begins[..4], [0, 480, 960, 1_440]);
+}
+fn row(rig: &Rig) -> Vec<u64> {
+    let drawn = |n: &&(u8, u64, u64, u8)| n.0 != 40 || n.1 != 7_200;
+    rig.notes(0).iter().filter(drawn).map(|n| n.1).collect()
+}
+#[test]
+fn a_row_of_notes_follows_every_kind_of_grid() {
+    use brotools_engine::midi::Grid;
+    let code = brotools_engine::timecode::Timecode::default();
+    for (grid, to, want) in [
+        (Grid::Second(code), 3_000., vec![0, 960, 1_920, 2_880]),
+        (Grid::Samples(12_000), 800., vec![0, 240, 480, 720]),
+        (Grid::EighthTriplet, 500., vec![0, 160, 320, 480]),
+    ] {
+        let mut rig = pencil();
+        rig.studio.grid = grid;
+        rig.studio.editors.shape = Shape::Square;
+        draw(&mut rig, (2., to), Modifiers::NONE);
+        assert_eq!(row(&rig), want, "{grid:?}");
+    }
+    // A frame of timecode is not a whole number of ticks.
+    let mut rig = pencil();
+    rig.studio.grid = Grid::Frame(code);
+    rig.studio.editors.shape = Shape::Square;
+    draw(&mut rig, (2., 1_000.), Modifiers::NONE);
+    let doc = rig.studio.doc.as_ref().unwrap();
+    let bars = Bars::new(doc, &rig.studio.score);
+    let mut want: Vec<_> = (0..200)
+        .filter_map(|n| code.spot(code.start + n, 48_000))
+        .map(|f| bars.tick(f))
+        .collect();
+    want.retain(|t| *t <= *row(&rig).last().unwrap());
+    assert!(want.len() > 20);
+    assert_eq!(row(&rig), want);
+}
+#[test]
+fn a_row_of_notes_runs_through_short_bars_like_the_grid_it_is_drawn_on() {
+    let mut rig = pencil();
+    rig.studio
+        .edit_midi(|doc| {
+            let midi = doc.tracks[0].midi.as_mut().unwrap();
+            let meter = brotools_engine::midi::Event {
+                tick: 0,
+                status: 0xff,
+                meta: Some(0x58),
+                data: vec![3, 3, 24, 8],
+            };
+            std::sync::Arc::make_mut(&mut midi.events).insert(0, meter);
+            Ok(Default::default())
+        })
+        .unwrap();
+    rig.studio.editors.shape = Shape::Square;
+    draw(&mut rig, (2., 1_500.), Modifiers::NONE);
+    assert_eq!(row(&rig), [0, 480, 960, 1_440]);
+}
+#[test]
+fn escape_gives_up_a_stroke_with_nothing_chosen() {
+    for shape in [Shape::Free, Shape::Square] {
+        let mut rig = pencil();
+        rig.studio.editors.shape = shape;
+        let steps = rig.steps();
+        let up = stroke(&mut rig, (10., 1_600.), Modifiers::NONE);
+        assert!(rig.studio.editors.edit.dragging());
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        edit_window(&mut rig, vec![escape]);
+        edit_window(&mut rig, vec![up]);
+        edit_window(&mut rig, vec![]);
+        assert!(row(&rig).is_empty());
+        assert_eq!(rig.steps(), steps);
+    }
+}
+#[test]
+fn escape_gives_up_a_drag_in_the_midi_editor_and_keeps_the_choice() {
+    let mut rig = Rig::new(&[note(60, 0, 240)]);
+    let from = rig.at(60, 60);
+    rig.frame(vec![Event::PointerMoved(from)]);
+    rig.button(from, true);
+    for by in [60., 120.] {
+        rig.frame(vec![Event::PointerMoved(from + vec2(by, 0.))]);
+    }
+    assert!(rig.ed.hand.dragging());
+    let (before, steps) = (rig.notes(0), rig.steps());
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(!rig.ed.hand.dragging());
+    rig.button(from + vec2(120., 0.), false);
+    rig.frame(vec![]);
+    assert_eq!((rig.notes(0), rig.steps()), (before, steps));
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+}
+#[test]
+fn a_quick_alt_click_still_erases() {
+    let mut rig = pencil();
+    let up = stroke(&mut rig, (7_400., 7_400.), Modifiers::ALT);
+    // Alt is let go of in the frame the button comes up in.
+    rig.mods = Modifiers::NONE;
+    rig.time -= 0.45;
+    edit_window(&mut rig, vec![up]);
+    edit_window(&mut rig, vec![]);
+    assert_eq!(rig.notes(0), []);
+}
+#[test]
+fn another_held_key_does_not_stop_the_shapes() {
+    let mut rig = pencil();
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    edit_window(&mut rig, vec![key(Key::F10, false), key(Key::F2, true)]);
+    edit_window(&mut rig, vec![key(Key::F2, true), key(Key::F10, true)]);
+    assert_eq!(rig.studio.editors.shape, Shape::ALL[1].0);
+}
+#[test]
+fn a_long_row_is_whole_or_not_drawn_at_all() {
+    let mut rig = pencil();
+    rig.studio.grid = brotools_engine::midi::Grid::Samples(1);
+    rig.studio.editors.shape = Shape::Square;
+    draw(&mut rig, (0., 5_000.), Modifiers::NONE);
+    let drawn = row(&rig);
+    let last = *drawn.last().unwrap();
+    assert!(last > 4_900, "{last}");
+    assert_eq!(drawn, (0..=last).collect::<Vec<_>>());
+    // Far more than one stroke may write.
+    let mut rig = pencil();
+    let far = NoteEdit {
+        tick: 200_000,
+        ..note(40, 0, 480)
+    };
+    rig.studio
+        .edit_midi(|doc| midi_edit::write(doc, vec![(0, (None, Some(far)))]))
+        .unwrap();
+    rig.studio.grid = brotools_engine::midi::Grid::Samples(1);
+    rig.studio.editors.shape = Shape::Square;
+    let (before, steps) = (rig.notes(0), rig.steps());
+    draw(&mut rig, (0., 150_000.), Modifiers::NONE);
+    assert_eq!((rig.notes(0), rig.steps()), (before, steps));
+    assert!(rig.studio.status.contains("wider grid"));
+}
+#[test]
+fn the_pencil_leaves_a_frozen_track_and_the_selection_alone() {
+    let mut rig = pencil();
+    rig.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![],
+    }));
+    rig.studio.span = Some(tools::Span::new(1, 0));
+    let before = rig.studio.cursor;
+    draw(&mut rig, (500., 500.), Modifiers::NONE);
+    draw(&mut rig, (500., 1_900.), Modifiers::NONE);
+    assert_eq!(rig.notes(0).len(), 1);
+    assert!(rig.studio.span.is_some());
+    assert_eq!((rig.studio.cursor, rig.steps()), (before, 0));
+}
+#[test]
+fn a_held_f10_does_not_take_the_pencil_back() {
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut rig = pencil();
+    edit_window(&mut rig, vec![key(Key::F8, true)]);
+    assert_eq!(rig.studio.tool, tools::Tool::Grab);
+    // F10 was never let go of, so this one is a repeat.
+    edit_window(&mut rig, vec![key(Key::F10, true)]);
+    assert_eq!(rig.studio.tool, tools::Tool::Grab);
+
+    let mut rig = Rig::new(&[]);
+    rig.frame(vec![key(Key::F10, true)]);
+    assert_eq!(rig.ed.kit, Kit::Pencil);
+    rig.frame(vec![key(Key::F8, true)]);
+    rig.frame(vec![key(Key::F10, true)]);
+    assert_eq!(rig.ed.kit, Kit::Grab);
+    // Shift goes down behind the key, in the same frame.
+    rig.frame(vec![key(Key::F10, false)]);
+    rig.mods = Modifiers::SHIFT;
+    rig.frame(vec![key(Key::F10, true)]);
+    assert_eq!(rig.ed.kit, Kit::Pencil);
+}
+#[test]
+fn a_long_row_counts_on_all_tracks_together() {
+    let mut rig = Rig::new(&[]);
+    rig.studio.add_midi(None).unwrap();
+    rig.studio.add_midi(None).unwrap();
+    rig.ed.shown = (0..4).collect();
+    rig.ed.pencil = (0..4).collect();
+    rig.ed.kit = Kit::Pencil;
+    rig.ed.shape = Shape::Square;
+    rig.ed.grid = Value::new(64);
+    rig.ed.wide = 0.5;
+    rig.frame(vec![]);
+    let steps = rig.steps();
+    // Each track alone would get fewer notes than one stroke may write.
+    let from = rig.at(0, 60) + vec2(1., 0.);
+    rig.drag(from, from + vec2(700., 0.));
+    assert_eq!(rig.steps(), steps);
+    assert!((0..4).all(|t| rig.notes(t).is_empty()));
+    let status = &rig.studio.status;
+    assert!(status.contains("wider grid"), "{status}");
+}
+#[test]
+fn a_note_drawn_in_the_edit_window_is_the_latest_choice() {
+    let mut rig = pencil();
+    lay(&mut rig, 7_000..7_800);
+    draw(&mut rig, (500., 500.), Modifiers::NONE);
+    let drawn = rig.notes(0)[0].0;
+    operate(&mut rig, octave());
+    let keys: Vec<_> = rig.notes(0).iter().map(|n| n.0).collect();
+    assert_eq!(keys, [drawn + 12, 40], "{}", rig.studio.status);
+}
 #[test]
 fn notes_chosen_by_time_stay_chosen_when_they_leave_it() {
     let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 3000, 240)]);
@@ -1228,4 +1552,24 @@ fn a_quick_quantize_key_in_the_window_keeps_its_modifiers() {
         assert_eq!(quick(both), (true, false));
         assert_eq!(quick(Modifiers::ALT), (false, true));
     }
+}
+#[test]
+fn a_zoom_click_on_a_track_leaves_the_last_choice_alone() {
+    let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 7_200, 480)]);
+    edit_window(&mut rig, vec![]);
+    let mut span = tools::Span::new(0, 0);
+    span.extend(0, 2_000);
+    rig.studio.span = Some(span);
+    rig.studio.picked();
+    rig.click(rig.at(1100, 62));
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    // The app notes this in the frame of the click.
+    rig.studio.note_turn(&mut rig.ed);
+    rig.studio.tool = tools::Tool::Zoom;
+    let zoom = rig.studio.zoom;
+    draw(&mut rig, (3_000., 3_000.), Modifiers::NONE);
+    assert!(rig.studio.zoom > zoom);
+    operate(&mut rig, quantize(4));
+    let starts: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
+    assert_eq!(starts, [10, 960, 7_200], "{}", rig.studio.status);
 }
