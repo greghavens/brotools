@@ -28,7 +28,7 @@ mod phrases;
 pub use phrases::{Close, Paste, Phrase};
 pub mod plugins;
 mod ranges;
-pub use pan::Pan;
+pub use pan::{Pan, PanDepth};
 mod render;
 pub use render::{Cancelled, Depth, NewFile, Watch, discard};
 mod routing;
@@ -86,6 +86,9 @@ pub struct Session {
     pub grouping: Box<Grouping>,
     #[serde(default, skip_serializing_if = "timecode::Timecode::is_plain")]
     pub timecode: timecode::Timecode,
+    /// Where pans have their center. Each pan holds the level itself.
+    #[serde(default, skip_serializing_if = "PanDepth::is_plain")]
+    pub pan_depth: PanDepth,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -285,6 +288,7 @@ impl Session {
             tracks,
             grouping: Default::default(),
             timecode: Default::default(),
+            pan_depth: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
