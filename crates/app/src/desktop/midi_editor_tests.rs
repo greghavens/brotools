@@ -275,6 +275,24 @@ fn stalks_and_pencil_change_velocities() {
     assert_eq!(rig.steps(), 2);
 }
 #[test]
+fn escape_gives_up_a_drawn_velocity() {
+    let mut rig = Rig::new(&[note(60, 0, 480), note(64, 480, 480)]);
+    rig.ed.kit = Kit::Pencil;
+    let before = rig.notes(0);
+    let y = |rig: &Rig, part| rig.value(part);
+    let from = pos2(rig.x(0) - 3., y(&rig, 0.9));
+    let to = pos2(rig.x(480) + 6., y(&rig, 0.2));
+    rig.frame(vec![Event::PointerMoved(from)]);
+    rig.button(from, true);
+    rig.frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+    rig.frame(vec![Event::PointerMoved(to)]);
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.button(to, false);
+    rig.frame(vec![]);
+    assert_eq!(rig.notes(0), before);
+    assert_eq!(rig.steps(), 0);
+}
+#[test]
 fn the_pencil_draws_controllers_and_the_trimmer_scales_them() {
     let mut rig = Rig::new(&[note(60, 0, 3840)]);
     let wheel = Controller::Number(1);
