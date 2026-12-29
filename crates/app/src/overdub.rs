@@ -410,6 +410,29 @@ impl Clock {
         // can still shift a little.
         end.max(last).saturating_add(u64::from(self.rate / 200))
     }
+    /// Tells where the take was when something was heard, in frames since it
+    /// began and below zero ahead of it. All it tells comes from one look at the
+    /// estimates, so notes keep their distance. Not for a callback.
+    pub fn place(&self) -> Option<impl Fn(Instant) -> i64 + use<>> {
+        let (zero, slope) = self.view(|v| {
+            let run = v.heard(self.planned.load(Relaxed).min(v.span()))?;
+            // Keyboards go by the computer, so drift counts even if input and
+            // output share a converter.
+            let line = run.line(self.rate);
+            Some(line.unwrap_or((run.zero() as f64, 0.)))
+        })?;
+        let step = 1e9 / f64::from(self.rate) + slope;
+        let (base, before) = (self.base, self.delay.saturating_add(self.rolls[0]));
+        Some(move |at: Instant| {
+            // Keys can be down since before there was a clock.
+            let since = match at.checked_duration_since(base) {
+                Some(after) => after.as_nanos() as f64,
+                None => -(base.duration_since(at).as_nanos() as f64),
+            };
+            let frame = ((since - zero) / step).round() as i64;
+            frame.saturating_sub_unsigned(before)
+        })
+    }
     /// The output has been given the first `span` timeline frames. Until then
     /// a gap could still delay them.
     pub fn given(&self, span: u64) -> bool {
@@ -1469,6 +1492,57 @@ mod tests {
                 assert_eq!(clock.unbroken(), !ahead);
             }
         }
+    }
+    #[test]
+    fn what_was_played_is_placed_where_the_take_was_heard() {
+        for rate in [44100, 48000, 88200, 96000, 176400, 192000] {
+            for (ppm, independent) in [(-100., false), (0., true), (100., false), (100., true)] {
+                let mut clock = Clock::new(rate, 700, independent);
+                clock.rolls = [u64::from(rate) * 2, 0];
+                // Away from the zero of the clock, so times ahead of it exist.
+                clock.base += Duration::from_secs(100);
+                assert!(clock.place().is_none());
+                let real = f64::from(rate) * (1. + ppm * 1e-6);
+                let begun = clock.base + Duration::from_millis(250);
+                let at = |s: f64| begun + Duration::from_secs_f64(s);
+                let late = |n: u64| (n * 7919 % 101) as f64 * 1e-6;
+                let block = u64::from(rate) / 100;
+                for n in 0..60_000 {
+                    if n % 1000 == 0 {
+                        clock.follow();
+                    }
+                    let first = (n * block) as f64 / real;
+                    let ahead = Duration::from_millis(20);
+                    clock.playing(block as usize, at(first + late(n)), ahead);
+                }
+                let place = clock.place().unwrap();
+                let before = (700 + 2 * u64::from(rate)) as f64;
+                for second in [0., 1., 2.5, 60., 300., 599.] {
+                    let heard = (second - 0.02) * real - before;
+                    let error = (place(at(second)) as f64 - heard).abs() / f64::from(rate);
+                    assert!(error < 100e-6, "{rate} Hz, {ppm} ppm, {second} s: {error}");
+                }
+                // A key pressed long before playback stays there.
+                let early = place(clock.base - Duration::from_secs(50));
+                let wanted = -(50.27 * real + before);
+                assert!((early as f64 - wanted).abs() < f64::from(rate) * 1e-3);
+            }
+        }
+    }
+    #[test]
+    fn a_short_take_places_notes_by_its_first_estimates() {
+        let clock = Clock::new(48000, 0, false);
+        let at = |frames: u64| clock.base + Duration::from_secs_f64(frames as f64 / 48000.);
+        (0..10).for_each(|n| clock.playing(480, at(n * 480), Duration::from_millis(10)));
+        let place = clock.place().unwrap();
+        assert_eq!(
+            [480, 960, 4800, 0].map(|n| place(at(n))),
+            [0, 480, 4320, -480]
+        );
+        // Later estimates do not move what was told already.
+        clock.missed_output();
+        clock.playing(480, at(9600), Duration::from_millis(10));
+        assert_eq!(place(at(960)), 480);
     }
     #[test]
     fn drift_through_the_rolls_has_its_room_as_well() {
