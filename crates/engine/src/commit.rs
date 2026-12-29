@@ -35,7 +35,7 @@ pub struct Commit {
 #[derive(Debug, Default)]
 pub struct Committed {
     pub tracks: BTreeSet<usize>,
-    pub files: Vec<PathBuf>,
+    pub files: Vec<NewFile>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,7 +231,7 @@ impl Session {
         options: &Bounce,
         reserved: &Reserved,
         watch: &Watch,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<Vec<NewFile>> {
         let base = options.name.trim();
         let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
         if base.is_empty() || base.starts_with('.') || base.contains(odd) {
@@ -250,12 +250,8 @@ impl Session {
             if let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
                 return Err(format!("{} already exists", path.display()).into());
             }
-            let home = options.folder.canonicalize();
-            let whole = |p: &&PathBuf| match (&home, p.file_name()) {
-                (Ok(home), Some(name)) => reserved.contains(&home.join(name)),
-                _ => reserved.contains(p),
-            };
-            if let Some(path) = paths.iter().find(whole) {
+            let needed = |p: &&PathBuf| reserved.contains(&editor::whole(p));
+            if let Some(path) = paths.iter().find(needed) {
                 return Err(format!("{} is still needed by this session", path.display()).into());
             }
             let job = Job {
@@ -302,11 +298,14 @@ impl Session {
         watch.reach(1.)?;
         let mut files = Vec::new();
         for (file, path) in ready {
-            if let Err(e) = file.persist_noclobber(path) {
-                let e = format!("{}: {}", path.display(), e.error);
-                return Err(render::discard(&files, e.into()));
+            let made = watch.go_on().and_then(|()| {
+                let made = NewFile::publish(file, path.clone());
+                Ok(made.map_err(|e| format!("{}: {}", path.display(), e.error))?)
+            });
+            match made {
+                Ok(made) => files.push(made),
+                Err(e) => return Err(render::discard(&files, e)),
             }
-            files.push(path.clone());
         }
         Ok(files)
     }

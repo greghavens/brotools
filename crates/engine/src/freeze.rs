@@ -140,7 +140,7 @@ impl Session {
         tracks: &[(usize, Option<usize>)],
         reserved: &Reserved,
         watch: &Watch,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<Vec<NewFile>> {
         let stamp = self.free_stamp()?;
         stamp
             .checked_add(tracks.len() as u64)

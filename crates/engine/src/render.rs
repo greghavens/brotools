@@ -5,6 +5,7 @@ use std::{
     collections::BTreeSet,
     ops::Range,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    time::SystemTime,
 };
 
 /// How far a render has come, and the way to stop it.
@@ -25,7 +26,8 @@ impl Watch {
         self.done.store(share.clamp(0., 1.).to_bits(), Relaxed);
         self.go_on()
     }
-    fn go_on(&self) -> Result<()> {
+    /// An error once the render is cancelled.
+    pub fn go_on(&self) -> Result<()> {
         match self.stop.load(Relaxed) {
             true => Err(Cancelled.into()),
             false => Ok(()),
@@ -491,6 +493,8 @@ impl Session {
         (reserved, watch): (&Reserved, &Watch),
     ) -> Result<Rendered> {
         std::fs::create_dir_all(root)?;
+        // As the names that undo needs are written.
+        let root = &root.canonicalize()?;
         let home = parent(project).canonicalize()?;
         let count = jobs.len() as f32;
         let mut ready = Vec::new();
@@ -515,7 +519,7 @@ impl Session {
         };
         for (n, file, sha256, start, parts) in ready {
             let name = format!("{}-{suffix}", self.tracks[jobs[n].track].name);
-            let file = match keep(file, root, &name, reserved) {
+            let file = match keep(file, root, &name, (reserved, watch)) {
                 Ok(file) => file,
                 Err(e) => return Err(discard(&out.files, e)),
             };
@@ -539,7 +543,7 @@ impl Session {
 /// The clips of each job and the files they play.
 pub(super) struct Rendered {
     pub clips: Vec<Vec<Clip>>,
-    pub files: Vec<PathBuf>,
+    pub files: Vec<NewFile>,
 }
 
 /// What a file takes from both sides.
@@ -638,21 +642,93 @@ pub(super) fn safe(name: &str) -> String {
         name => name.into(),
     }
 }
+/// A file that was just made. It tells itself from any other that takes its
+/// place later.
+#[derive(Clone, Debug)]
+pub struct NewFile {
+    path: PathBuf,
+    id: Option<Id>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Id {
+    #[cfg(unix)]
+    place: (u64, u64),
+    length: u64,
+    changed: SystemTime,
+}
+impl Id {
+    fn of(m: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            #[cfg(unix)]
+            place: (m.dev(), m.ino()),
+            length: m.len(),
+            changed: m.modified().ok()?,
+        })
+    }
+}
+impl std::ops::Deref for NewFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+impl AsRef<Path> for NewFile {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+impl PartialEq<PathBuf> for NewFile {
+    fn eq(&self, path: &PathBuf) -> bool {
+        self.path == *path
+    }
+}
+impl NewFile {
+    /// Move a finished file to this path, unless there is one.
+    pub(super) fn publish(
+        file: tempfile::NamedTempFile,
+        path: PathBuf,
+    ) -> std::result::Result<Self, tempfile::PersistError> {
+        let file = file.persist_noclobber(&path)?;
+        let id = file.metadata().ok().and_then(|m| Id::of(&m));
+        Ok(Self { path, id })
+    }
+    /// Why it is still there, if it is.
+    fn remove(&self) -> Option<String> {
+        let shown = self.path.display();
+        let now = match self.path.symlink_metadata() {
+            Ok(now) => now,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("Could not remove {shown} ({e})")),
+        };
+        if self.id.is_none() || Id::of(&now) != self.id {
+            return Some(format!("{shown} was changed meanwhile and stays"));
+        }
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Some(format!("Could not remove {shown} ({e})"))
+            }
+            _ => None,
+        }
+    }
+}
 /// Publish a finished file under the first free name.
 fn keep(
     mut file: tempfile::NamedTempFile,
     root: &Path,
     name: &str,
-    reserved: &Reserved,
-) -> Result<PathBuf> {
+    (reserved, watch): (&Reserved, &Watch),
+) -> Result<NewFile> {
     let name = safe(name);
     for n in 1..100_000 {
+        watch.go_on()?;
         let path = root.join(format!("{name}-{n:02}.wav"));
         if reserved.contains(&path) {
             continue;
         }
-        match file.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
+        match NewFile::publish(file, path) {
+            Ok(made) => return Ok(made),
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => file = e.file,
             Err(e) => return Err(e.error.into()),
         }
@@ -660,16 +736,11 @@ fn keep(
     Err("no free file name".into())
 }
 /// Remove files that were just made and that nothing refers to, because of this
-/// error. It also names those that would not go.
-pub fn discard(files: &[PathBuf], error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    let gone = |f: &&PathBuf| match std::fs::remove_file(f) {
-        Ok(()) => false,
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    };
-    let left = files.iter().filter(gone).map(|f| f.display().to_string());
-    match left.collect::<Vec<_>>() {
+/// error. It also names those that stay.
+pub fn discard(files: &[NewFile], error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    match files.iter().filter_map(NewFile::remove).collect::<Vec<_>>() {
         left if left.is_empty() => error,
-        left => format!("{error}. Could not remove {}", left.join(", ")).into(),
+        left => format!("{error}. {}", left.join(". ")).into(),
     }
 }
 

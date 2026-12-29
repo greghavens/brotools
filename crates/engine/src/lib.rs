@@ -28,7 +28,7 @@ pub mod plugins;
 mod ranges;
 pub use pan::Pan;
 mod render;
-pub use render::{Cancelled, Depth, Watch, discard};
+pub use render::{Cancelled, Depth, NewFile, Watch, discard};
 mod routing;
 pub use routing::{Routing, Send};
 mod schedule;
