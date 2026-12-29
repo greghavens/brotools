@@ -351,9 +351,9 @@ impl Gauge {
             return None;
         }
         let done = std::mem::take(self);
-        let spent = u64::try_from(done.spent.as_micros()).unwrap_or(u64::MAX);
-        let lasts = done.samples.saturating_mul(1000) / (second / 1000).max(1);
-        Some(spent.saturating_mul(1000) / lasts.max(1))
+        let spent = done.spent.as_micros().saturating_mul(second.into());
+        let load = spent / u128::from(done.samples).saturating_mul(1000).max(1);
+        Some(u64::try_from(load).unwrap_or(u64::MAX))
     }
 }
 #[test]
@@ -363,6 +363,9 @@ fn callbacks_are_measured_against_the_time_they_have() {
     // 480 stereo frames at 48 kHz last 10 ms.
     assert_eq!(gauge.add(ms(5), 960, 96_000), Some(500));
     assert_eq!(gauge.add(ms(20), 960, 96_000), Some(2000));
+    // Rates that are no whole thousands count in full.
+    let spent = Duration::from_micros(9010);
+    assert_eq!(gauge.add(spent, 882, 88_200), Some(901));
     // One slow frame among many quick ones is no overload.
     let mut heard = vec![];
     for n in 0..480 {
