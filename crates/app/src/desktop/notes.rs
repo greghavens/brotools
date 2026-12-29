@@ -69,6 +69,7 @@ impl Studio {
             bit_depth: brotools_engine::Depth::Int24,
             song: None,
             split_stereo: false,
+            bar_offset: 0,
             container: Default::default(),
             version: 1,
             locations: vec![],
