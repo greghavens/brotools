@@ -860,6 +860,7 @@ mod tests {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             split_stereo: false,
+            container: Default::default(),
         };
         // One by itself, the other through its folder.
         doc.set_active(&BTreeSet::from([1]), false)?;
