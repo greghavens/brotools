@@ -127,8 +127,12 @@ impl Window {
         self.seen.as_ref().is_some_and(|s| !s.range.is_empty())
     }
     fn command(&self) -> Result<Command> {
-        if self.units != Units::Bars && self.page != Page::Meter {
-            let range = self.frames.clone().ok_or("this is no time")?;
+        let range = self.frames.clone();
+        if self.page != Page::Meter && range.is_none() {
+            return Err("type the times again. One of them cannot be read".into());
+        }
+        if let Some(range) = range.filter(|_| self.units != Units::Bars && self.page != Page::Meter)
+        {
             return Ok(match self.page {
                 Page::Cut => Command::CutFrames(range, self.shifts),
                 _ => Command::InsertFrames(range, self.shifts),
@@ -471,9 +475,26 @@ mod tests {
             "{}",
             w.studio.status
         );
-        let mut window = w.studio.editing.times.take().unwrap();
-        window.until = "x".into();
-        assert!(window.command().is_err());
+        for wrong in ["from", "until", "length"] {
+            w.frame(vec![]);
+            let mut window = w.studio.editing.times.take().unwrap();
+            assert!(window.command().is_ok());
+            let text = match wrong {
+                "from" => &mut window.from,
+                "until" => &mut window.until,
+                _ => &mut window.length,
+            };
+            *text = "x".into();
+            window.typed(
+                &Bars::new(&was, &w.studio.score),
+                wrong == "from",
+                wrong == "length",
+            );
+            // The places that can still be read are not used.
+            assert!(window.command().is_err(), "{wrong}");
+            window.seen = None;
+            w.studio.editing.times = Some(window);
+        }
         w.studio.run(Action::Undo(false))?;
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, Some(was));
