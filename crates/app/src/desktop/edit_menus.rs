@@ -305,6 +305,12 @@ impl Studio {
             (all, Key::L, Command::EditLock.into()),
             (all, Key::U, ask(Self::open_strip)),
             (all, Key::Num0, Command::Quantize.into()),
+            (all | alt, Key::Num0, ask(Self::quantize_now)),
+            (
+                alt,
+                Key::Num0,
+                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Quantize))),
+            ),
             (alt, Key::R, ask(Self::ask_repeat)),
             (
                 alt,
