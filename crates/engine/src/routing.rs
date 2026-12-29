@@ -655,17 +655,21 @@ impl Graph {
                         own.map_or(mixed, |x| x.map(|x| x * fader * level))
                     };
                     let signal = [signal[0] * drawn[0], signal[1] * drawn[1]];
+                    let mut signal = signal;
+                    if let Link::Take(feeds, from, gain) = &link
+                        && edge.key.is_some()
+                        && !node.auxiliary
+                    {
+                        // What it plays live. A bus has that in it already.
+                        let g = gain.at(n + 1)[0];
+                        let taps = feeds.iter().filter_map(|f| f.read(i, from + n, 1).first());
+                        for tap in taps {
+                            signal = [signal[0] + tap[0] * g, signal[1] + tap[1] * g];
+                        }
+                    }
                     let signal = edge.pad.step(signal);
                     if let Some(key) = edge.key {
                         keys[key][n] = signal;
-                        if let Link::Take(feeds, from, gain) = &link {
-                            let g = gain.at(n + 1)[0];
-                            let taps = feeds.iter().filter_map(|f| f.read(i, from + n, 1).first());
-                            for tap in taps {
-                                let x = &mut keys[key][n];
-                                *x = [x[0] + tap[0] * g, x[1] + tap[1] * g];
-                            }
-                        }
                         continue;
                     }
                     let to = &mut buffers[edge.target][n];
