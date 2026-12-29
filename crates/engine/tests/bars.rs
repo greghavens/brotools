@@ -46,6 +46,7 @@ fn session(rate: u32) -> Session {
             status,
             meta: None,
             data: vec![key, velocity],
+            was: None,
         };
         [event(n * 480, 0x90, 100), event(n * 480 + 240, 0x80, 0)]
     };
@@ -248,6 +249,7 @@ fn controllers_of_a_cut_beat_still_count() -> Result<()> {
         status,
         meta: None,
         data: data.to_vec(),
+        was: None,
     };
     // The pedal goes down in the third beat and up in the fourth, and a bank
     // is chosen ahead of a program and another one behind it.
@@ -296,6 +298,7 @@ fn a_pedal_that_goes_up_in_a_cut_ends_its_notes() -> Result<()> {
             status: 0xb0,
             meta: None,
             data: vec![64, value],
+            was: None,
         };
         let at = events.partition_point(|x| x.tick <= tick);
         events.insert(at, pedal);
@@ -334,6 +337,7 @@ fn the_meter_behind_comes_back_as_it_was() -> Result<()> {
         status: 0xff,
         meta: Some(0x58),
         data: data.clone(),
+        was: None,
     };
     Arc::make_mut(&mut midi.events).insert(0, first);
     // Its bars have 60 ticks, so the second note moves by 1380.
@@ -359,6 +363,7 @@ fn a_meter_with_bytes_of_its_own_ends_where_it_did() -> Result<()> {
             status: 0xff,
             meta: Some(0x58),
             data: data.to_vec(),
+            was: None,
         };
         let at = events.partition_point(|x| x.tick < tick);
         events.insert(at, sign);
@@ -379,6 +384,7 @@ fn a_bar_behind_a_short_one_keeps_its_place() -> Result<()> {
         status: 0xff,
         meta: Some(0x58),
         data: THREE_BYTES.to_vec(),
+        was: None,
     };
     let midi = doc.tracks[1].midi.as_mut().unwrap();
     let events = Arc::make_mut(&mut midi.events);
@@ -689,6 +695,7 @@ fn what_precedes_the_place_stays_with_notes_alone() -> Result<()> {
             status,
             meta: None,
             data,
+            was: None,
         };
         events.insert(at, event);
     }
@@ -731,6 +738,7 @@ fn fine(all: &[(u64, u64)]) -> Session {
             status,
             meta: None,
             data: vec![60, 100],
+            was: None,
         };
         let at = events.partition_point(|x| x.tick <= tick);
         events.insert(at, event);
@@ -787,6 +795,7 @@ fn the_last_key_in_a_cut_counts_on_whatever_track() -> Result<()> {
             status: 0xff,
             meta: Some(0x59),
             data: vec![sharps, 0],
+            was: None,
         };
         let at = events.partition_point(|x| x.tick <= tick);
         events.insert(at, event);
@@ -815,6 +824,7 @@ fn the_last_key_in_a_cut_counts_on_whatever_track() -> Result<()> {
         status: 0xff,
         meta: Some(0x59),
         data: vec![9],
+        was: None,
     };
     let n = events.partition_point(|x| x.tick <= 1200);
     events.insert(n, odd);
@@ -832,6 +842,7 @@ fn the_last_key_in_a_cut_counts_on_whatever_track() -> Result<()> {
         status,
         meta,
         data,
+        was: None,
     };
     events.insert(n, event);
     doc.cut_time(at(1, 3), at(1, 4), ALL)?;
@@ -970,6 +981,7 @@ fn keys_and_spread_tempos_go_along() -> Result<()> {
         status: 0xff,
         meta: Some(0x59),
         data: vec![sharps, 0],
+        was: None,
     };
     for e in [
         key(0, 1),
