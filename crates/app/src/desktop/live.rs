@@ -422,6 +422,28 @@ fn clips(take: &TrackTake, project: &Path) -> Result<Vec<Clip>> {
     let doc = take.session(project)?;
     Ok(doc.tracks.into_iter().flat_map(|t| t.clips).collect())
 }
+/// Which tracks miss their end, how much they have, and why.
+fn cut_short<'a>(
+    doc: Option<&Session>,
+    takes: impl Iterator<Item = &'a TrackTake>,
+) -> Option<String> {
+    let mut takes = takes.filter(|t| t.partial).peekable();
+    // All tracks of a take end together.
+    let one = *takes.peek()?;
+    // Both sides of a pair go by the first.
+    let first = |t: &usize| doc.is_some_and(|d| d.linked([*t]).first() == Some(t));
+    let name = |t: usize| doc.and_then(|d| Some(d.tracks.get(t)?.name.clone()));
+    let names = takes.map(|t| t.track).filter(first).filter_map(name);
+    let names = names.collect::<Vec<_>>().join(", ");
+    let planned = one.passes.map(|p| clock(p.total(), one.rate));
+    let planned = planned.map_or(String::new(), |p| format!(" of {p}"));
+    let kept = clock(one.kept, one.rate);
+    let told = format!("{names} cut short, {kept}{planned} kept");
+    Some(match one.cause {
+        "" => told,
+        cause => format!("{told}: {cause}"),
+    })
+}
 type New = [(usize, Vec<Clip>)];
 /// The punches of each track, in captured frames.
 type Cuts = BTreeMap<usize, Vec<Range<u64>>>;
@@ -1006,7 +1028,7 @@ impl Studio {
         if over && let Some(take) = live.take.take() {
             live.stop();
             if unused && take.failed() {
-                live.trouble = take.notices();
+                live.trouble = take.trouble();
                 if live.trouble.is_empty() {
                     live.trouble = "the input stopped".into();
                 }
@@ -1080,6 +1102,7 @@ impl Studio {
     /// Says what became of the take. No audio is given up here.
     fn place_live(&mut self, (takes, errors): Written, punches: Option<Cuts>) -> String {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
+        let short = cut_short(self.doc.as_ref(), takes.iter().map(|t| &t.0));
         let mut kept = Vec::new();
         let mut new = Vec::new();
         let mut lost = Vec::new();
@@ -1166,13 +1189,8 @@ impl Studio {
                 format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
-        let mut notes = Vec::new();
-        for take in &kept {
-            if take.partial {
-                notes.push("the take was cut short");
-            }
-            notes.push(&take.notices);
-        }
+        let mut notes = short.iter().map(String::as_str).collect::<Vec<_>>();
+        notes.extend(kept.iter().map(|t| t.notices.as_str()));
         notes.retain(|n| !n.is_empty());
         notes.dedup();
         let count = kept.len();
