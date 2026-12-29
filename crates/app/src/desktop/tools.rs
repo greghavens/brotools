@@ -437,6 +437,7 @@ pub(super) mod tests {
                     studio.edit_dialog(ctx);
                 } else {
                     studio.times_window(ctx);
+                    studio.midi_ops_window(ctx);
                     if !studio.strip_window(ctx) {
                         studio.shortcuts(ctx);
                     }
