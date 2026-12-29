@@ -1,4 +1,5 @@
 //! Tracks in another order.
+use super::super::Before;
 use super::index::{Song, tables_with};
 use super::*;
 use brotools_engine::Track;
@@ -33,6 +34,10 @@ fn each(kind: u16, count: usize, seed: u8) -> Vec<u8> {
     let row = |n: usize| block(kind, 1, &vec![seed + n as u8; 4 + n]);
     (0..count).map(row).collect::<Vec<_>>().concat()
 }
+fn layout(rows: &[u8]) -> Vec<u8> {
+    let list = block(0x258b, 1, &block(0x258a, 1, rows));
+    block(0x2587, 1, &block(0x2551, 1, &list))
+}
 /// A session with everything that knows the order of its tracks. Hall and Room
 /// are folders here if the list says so.
 fn tables(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
@@ -42,8 +47,7 @@ fn tables(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let half = [&2u32.to_le_bytes()[..], &groups.concat()].concat();
     blocks.push(block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat()));
     let rows = [&6u32.to_le_bytes()[..], &each(0x2589, count, 60)].concat();
-    let window = block(0x258b, 1, &block(0x258a, 1, &rows));
-    blocks.push(block(0x2587, 1, &window));
+    blocks.push(layout(&rows));
     let list = [&(folders.len() as u32).to_le_bytes()[..], &folders.concat()].concat();
     blocks.push(block(0x210c, 1, &list));
     let markers = blocks.iter_mut().find(|b| b[7..9] == [0x30, 0x20]).unwrap();
@@ -188,7 +192,7 @@ fn an_unknown_layout_keeps_its_order() {
         }),
         ("fewer in a layout", 0x2587, |b| {
             let rows = [&5u32.to_le_bytes()[..], &each(0x2589, 5, 60)].concat();
-            *b = block(0x2587, 1, &block(0x258a, 1, &rows));
+            *b = layout(&rows);
         }),
         ("fewer in a marker", 0x2030, |b| {
             let end = b.len();
@@ -302,23 +306,21 @@ fn tracks_with_one_identifier_stay() {
     keeps_its_order(&blocks);
 }
 
+/// Two instruments, and this many rows of inputs for them.
+fn instruments(count: u8) -> Vec<Vec<u8>> {
+    let order = [("Keys", 1), ("Mono", 2), ("Bass", 3), ("Wide", 4)];
+    let midi = |name| playlist(0x1057, 0x1056, name, &[At(0, MUSICAL | ORIGIN, PLAIN)]);
+    let mut blocks = tables_with(mixer::names::with(&order));
+    let own = blocks.iter_mut().find(|b| b[7..9] == [0x58, 0x10]);
+    *own.unwrap() = super::list(0x1058, &[midi("Keys"), midi("Bass")]);
+    let rows = (1..=count).map(|n| block(0x2005, 1, &vec![n; 8 + usize::from(n)]));
+    blocks.push(super::list(0x2004, &rows.collect::<Vec<_>>()));
+    blocks
+}
 #[test]
 fn instruments_have_lists_of_their_own() {
-    let order = [("Keys", 1), ("Mono", 2), ("Bass", 3), ("Wide", 4)];
-    let inputs = |count: u8| {
-        let rows = (1..=count).map(|n| block(0x2005, 1, &vec![n; 8 + usize::from(n)]));
-        super::list(0x2004, &rows.collect::<Vec<_>>())
-    };
-    let midi = |name| playlist(0x1057, 0x1056, name, &[At(0, MUSICAL | ORIGIN, PLAIN)]);
-    let with = |count: u8| {
-        let mut blocks = tables_with(mixer::names::with(&order));
-        let own = blocks.iter_mut().find(|b| b[7..9] == [0x58, 0x10]);
-        *own.unwrap() = super::list(0x1058, &[midi("Keys"), midi("Bass")]);
-        blocks.push(inputs(count));
-        blocks
-    };
     for (count, lost) in [(2, vec![]), (3, vec!["Track order".to_string()])] {
-        let (song, raw) = song(&with(count));
+        let (song, raw) = song(&instruments(count));
         let (mut now, original) = song.open();
         put(&mut now, &["Bass", "Mono", "Keys", "Wide"]);
         let out = original.rewrite(&now).unwrap();
@@ -334,6 +336,184 @@ fn instruments_have_lists_of_their_own() {
         assert_eq!(out.missing, Vec::<String>::new());
         assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
     }
+}
+
+/// What saving over an earlier save leaves, however that one is known.
+fn over(song: &Song, raw: &[u8], first: &[&str], change: impl Fn(&mut Session)) -> Vec<String> {
+    let (mut now, mut original) = song.open();
+    put(&mut now, first);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    let disk = out.bytes.clone();
+    original.replace(out).unwrap();
+    change(&mut now);
+    let known = original.rewrite(&now).unwrap();
+    let project = song.path.with_extension("brotools");
+    let last = Before::File(&disk).into();
+    let folder = song.dir.path();
+    let file = super::super::save(raw, folder, false, &project, &now, last).unwrap();
+    assert_eq!(known.missing, file.missing);
+    assert!(known.bytes == file.bytes);
+    fs::write(&song.path, raw).unwrap();
+    let again = Song::new(&known.bytes);
+    let mut shown = names(&again.open().0)
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    shown.truncate(first.len());
+    shown.extend(known.missing);
+    shown
+}
+#[test]
+fn a_track_that_cannot_be_removed_keeps_its_place() {
+    let first = ["Wide", "Hall", "Mono", "Room", "Keys", "Master Fader"];
+    // Hall holds Mono, and Room holds Keys.
+    for folders in [vec![], vec![folder(1, &[2]), folder(4, &[5])]] {
+        let (song, raw) = song(&tables(&folders));
+        let first = match folders.is_empty() {
+            true => first,
+            false => ["Room", "Keys", "Wide", "Hall", "Mono", "Master Fader"],
+        };
+        for gone in &first[..5] {
+            let left = over(&song, &raw, &first, |now| {
+                now.tracks.retain(|t| t.name != *gone);
+            });
+            assert_eq!(left[..6], first);
+            // A stereo track is named with its sides.
+            let named = |l: &String| l.starts_with(gone) && l.ends_with(": removed track");
+            assert!(left.len() > 6 && left[6..].iter().all(named));
+        }
+    }
+    let (song, raw) = song(&tables(&[]));
+    // Others can still go anywhere, and it stays behind the one it followed.
+    let left = over(&song, &raw, &first, |now| {
+        now.tracks.retain(|t| t.name != "Mono");
+        put(now, &["Keys", "Hall", "Wide", "Room", "Master Fader"]);
+    });
+    let new = ["Keys", "Hall", "Mono", "Wide", "Room", "Master Fader"];
+    assert_eq!(left[..6], new);
+    assert_eq!(left[6..], ["Mono: removed track"]);
+}
+#[test]
+fn a_kept_track_holds_up_no_folder() {
+    // Room holds Keys and Master, and Keys is removed while Room moves.
+    let (song, raw) = song(&tables(&[folder(4, &[5, 6])]));
+    let left = over(&song, &raw, &ALL, |now| {
+        now.tracks.retain(|t| t.name != "Keys");
+        put(now, &["Room", "Master Fader", "Hall", "Mono", "Wide"]);
+    });
+    let new = ["Room", "Keys", "Master Fader", "Hall", "Mono", "Wide"];
+    assert_eq!(left[..6], new);
+    assert_eq!(left[6..], ["Keys: removed track"]);
+}
+#[test]
+fn a_kept_track_holds_up_no_other() {
+    // Room follows Wide, which goes ahead of Mono inside of Hall.
+    let (song, raw) = song(&tables(&[folder(1, &[2, 3])]));
+    let left = over(&song, &raw, &ALL, |now| {
+        now.tracks.retain(|t| t.name != "Room");
+        put(now, &["Hall", "Wide", "Mono", "Keys", "Master Fader"]);
+    });
+    let new = ["Hall", "Wide", "Mono", "Room", "Keys", "Master Fader"];
+    assert_eq!(left[..6], new);
+    assert_eq!(left[6..], ["Room: removed track"]);
+    // Room holds Keys, which is removed, and Master, which goes to the end.
+    let blocks = tables(&[folder(4, &[5, 6])]);
+    let (song, raw) = self::song(&blocks);
+    let first = ["Hall", "Room", "Keys", "Master Fader", "Mono", "Wide"];
+    let left = over(&song, &raw, &first, |now| {
+        now.tracks
+            .retain(|t| !["Keys", "Room"].contains(&t.name.as_str()));
+        put(now, &["Hall", "Mono", "Wide", "Master Fader"]);
+    });
+    let new = ["Hall", "Mono", "Wide", "Room", "Keys", "Master Fader"];
+    assert_eq!(left[..6], new);
+    assert_eq!(left[6..].len(), 2);
+}
+
+#[test]
+fn an_order_that_cannot_be_saved_leaves_the_one_before() {
+    let (song, raw) = song(&instruments(3));
+    let first = ["Mono", "Keys", "Bass", "Wide"];
+    let left = over(&song, &raw, &first, |now| {
+        put(now, &["Mono", "Bass", "Keys", "Wide"]);
+    });
+    assert_eq!(left[..4], first);
+    assert_eq!(left[4..], ["Track order"]);
+}
+
+/// Puts more into the block of each track in the mixer.
+fn into_strips(blocks: &mut [Vec<u8>], more: impl Fn(u8) -> Vec<u8>) {
+    let strips = blocks.iter_mut().find(|b| b[7..9] == [0x24, 0x26]).unwrap();
+    let kids = check::blocks(strips, (9, strips.len()));
+    let rows = (0..)
+        .zip(kids)
+        .map(|(n, (kind, (a, z)))| block(kind, strips[a - 8], &[&strips[a..z], &more(n)].concat()));
+    *strips = super::list(0x2624, &rows.collect::<Vec<_>>());
+}
+#[test]
+fn settings_that_look_like_a_list_of_tracks_are_left_alone() {
+    let marks = |seed| block(0x2030, 1, &block(0x2077, 1, &each(0x2506, 6, seed)));
+    let mut blocks = tables(&[]);
+    into_strips(&mut blocks, |n| {
+        let rows = [&6u32.to_le_bytes()[..], &each(0x2589, 6, 20 * n)].concat();
+        block(0x1038, 1, &[layout(&rows), marks(90 + n)].concat())
+    });
+    let (song, raw) = song(&blocks);
+    let (mut now, original) = song.open();
+    put(
+        &mut now,
+        &["Master Fader", "Keys", "Room", "Wide", "Mono", "Hall"],
+    );
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    // Compares every byte of each strip.
+    assert_eq!(check::order::reordered(&raw, &out.bytes), 6);
+    // In another table nobody knows if it is about tracks.
+    let mut blocks = tables(&[]);
+    blocks.push(block(0x7001, 1, &marks(1)));
+    keeps_its_order(&blocks);
+}
+#[test]
+fn all_tracks_are_known_by_their_own_identifier() {
+    let mut blocks = tables(&[]);
+    let list = blocks.iter_mut().find(|b| b[7..9] == [0x07, 0x21]).unwrap();
+    let rows = check::blocks(list, (9, list.len()));
+    let mut row = |n: usize| list[rows[n].1.0..rows[n].1.1].to_vec();
+    let mark = |n: u8| [&[0x2a, 0, 0, 0][..], &mixer::id(n)].concat();
+    // Each of the first two is the other one, and mentions the right one.
+    let odd = [[row(1), mark(1)].concat(), [row(0), mark(2)].concat()];
+    let rest = (2..6).map(&mut row).collect::<Vec<_>>();
+    let all = odd.into_iter().chain(rest);
+    let all = all.map(|r| block(0x210b, 1, &r)).collect::<Vec<_>>();
+    let head = list[9..rows[0].1.0 - 9].to_vec();
+    *list = block(0x2107, 1, &[head, all.concat()].concat());
+    keeps_its_order(&blocks);
+}
+#[test]
+fn entries_of_other_tables_do_not_part_the_rows() {
+    let plain = document(&tables(&[]), 0xc5);
+    let kind = |e: &[u8]| (e[0], u16::from_le_bytes([e[4], e[5]]));
+    // The entry of another table goes between those of the first two strips.
+    let (mut from, mut to) = (0, 0);
+    let raw = super::index::relisted(&plain, |all| {
+        from = all.iter().position(|e| kind(e) == (1, 0x7000)).unwrap();
+        let other = all.remove(from);
+        to = all.iter().position(|e| kind(e) == (3, 0x2624)).unwrap() + 1;
+        all.insert(to, other);
+    });
+    assert!(raw != plain);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    put(&mut now, &["Mono", "Hall", "Master Fader"]);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    let back = super::index::relisted(&out.bytes, |all| {
+        let other = all.remove(to);
+        assert_eq!(kind(&other), (1, 0x7000));
+        all.insert(from, other);
+    });
+    assert!(indexed(&back) == back);
 }
 
 /// Turns the tracks of a real session around, with folders as they are.
