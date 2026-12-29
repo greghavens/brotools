@@ -465,14 +465,16 @@ impl Rack {
         }
     }
     pub fn tail(&self) -> f64 {
-        let active = self.slots.iter().filter(|s| s.blend > 0.);
+        let active = self.slots.iter().filter(|s| s.sounds());
         active.map(|s| s.process.tail()).sum()
     }
-    /// Whether the insert reading this key buffer passes it on as audio.
+    /// Whether the insert reading this key buffer passes it on as audio, or
+    /// will by the end of the block.
     pub fn hears(&self, key: usize) -> bool {
         self.slots.iter().any(|s| {
             let listen = s.spec.params.iter().position(|p| p.id == "key_listen");
-            s.blend > 0. && s.key == Some(key) && listen.is_some_and(|i| s.current[i] > 0.5)
+            let on = |i: usize| s.current[i].max(s.want[i]) > 0.5;
+            s.sounds() && s.key == Some(key) && listen.is_some_and(on)
         })
     }
 }
@@ -485,6 +487,10 @@ fn bounded(x: f32) -> f32 {
     }
 }
 impl Slot {
+    /// It is not bypassed all through this block.
+    fn sounds(&self) -> bool {
+        self.on || self.blend > 0.
+    }
     fn target(&self) -> f32 {
         if self.on { 1. } else { 0. }
     }
