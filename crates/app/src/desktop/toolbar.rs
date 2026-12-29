@@ -277,6 +277,7 @@ impl Studio {
             NUMBER,
             &hover,
         );
+        self.note_entry(ui, o);
         let muted = self
             .doc
             .as_ref()
@@ -298,6 +299,38 @@ impl Studio {
         }
         egui::Popup::context_menu(&press).show(|ui| self.solo.choices(ui));
         press.on_hover_text("Click to clear every solo · right-click for how solos add up");
+    }
+    /// How new notes are drawn on the tracks, and whether edits are heard.
+    fn note_entry(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
+        ui.scope(|ui| {
+            // They need a track with notes.
+            if self.instruments().is_empty() {
+                ui.disable();
+            }
+            ui.painter().vline(
+                o.x + 145.,
+                o.y + 58.0..=o.y + 74.,
+                Stroke::new(1_f32, C::from_gray(50)),
+            );
+            icons::mark(ui, at(o, 60., 150., 12., 12.), "tool-pencil", LABEL);
+            let grid = midi_track::note_value(self.grid);
+            let entry = &mut self.editors.entry;
+            entry.duration(ui, at(o, 59., 166., 14., 26.), grid);
+            entry.loudness(ui, at(o, 59., 196., 14., 24.));
+            let place = at(o, 59., 226., 14., 16.);
+            let name = "Play MIDI Notes When Editing";
+            let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
+            let (on, loud) = (ui.is_enabled(), !self.editors.silent);
+            press.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, on, loud, name)
+            });
+            let ink = if loud { NUMBER } else { C::from_gray(60) };
+            icons::mark(ui, place, "tool-scrubber", ink);
+            if press.clicked() {
+                self.editors.silent = loud;
+            }
+            press.on_hover_text("Play MIDI notes when editing");
+        });
     }
     fn grids(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         well(ui, at(o, 17., 8., 50., 149.));
