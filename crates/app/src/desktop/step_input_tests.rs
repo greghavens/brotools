@@ -1,0 +1,589 @@
+use super::super::tools::tests::Window as Shown;
+use super::*;
+use brotools_engine::{
+    Track,
+    midi::{Event, MidiTrack},
+};
+use egui::Modifiers;
+
+/// Two audio tracks, then two empty MIDI tracks at 120 BPM.
+fn window() -> Result<Shown> {
+    let mut w = Shown::new()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    for name in ["Keys", "Bass"] {
+        let mut track = Track::auxiliary(name.into());
+        track.routing.auxiliary = false;
+        let end = Event {
+            tick: 0,
+            status: 0xff,
+            meta: Some(0x2f),
+            data: vec![],
+            was: None,
+        };
+        track.midi = Some(MidiTrack {
+            patch: Default::default(),
+            format: 1,
+            ppq: 480,
+            events: vec![end].into(),
+        });
+        doc.tracks.push(track);
+    }
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)?;
+    w.studio.open_midi_ops(Some(midi_ops::Page::Step));
+    w.frame(vec![]);
+    w.studio.editing.steps.on = true;
+    Ok(w)
+}
+fn play(w: &mut Shown, all: &[&[u8]]) {
+    let new = |b: &&[u8]| Message::new("Keys", Instant::now(), b).unwrap();
+    w.studio.editing.steps.hear(all.iter().map(new).collect());
+    w.frame(vec![]);
+}
+fn strike(w: &mut Shown, key: u8) {
+    play(w, &[&[0x90, key, 100], &[0x80, key, 0]]);
+}
+fn hit(w: &mut Shown, key: Key) {
+    let event = |pressed| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![event(true)]);
+    w.frame(vec![event(false)]);
+}
+/// Tick, key, velocity and length.
+fn notes(w: &Shown, track: usize) -> Vec<(u64, u8, u8, u64)> {
+    let doc = w.studio.doc.as_ref().unwrap();
+    let all = w.studio.score.notes[track].iter();
+    let all = all.map(|n| roll::read(doc, &w.studio.score, (track, n.on)).unwrap());
+    all.map(|n| (n.tick, n.key, n.velocity, n.length)).collect()
+}
+
+#[test]
+fn chords_are_entered_step_by_step() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 90], &[0x90, 64, 70]]);
+    assert!(notes(&w, 2).is_empty(), "they are still held");
+    play(&mut w, &[&[0x90, 60, 0], &[0x80, 64, 0]]);
+    assert_eq!(notes(&w, 2), [(0, 60, 90, 240), (0, 64, 70, 240)]);
+    assert_eq!(w.studio.cursor, 12_000);
+    let steps = &mut w.studio.editing.steps;
+    (steps.note, steps.length, steps.fixed, steps.velocity) = (4, 50, true, 33);
+    strike(&mut w, 62);
+    assert_eq!(notes(&w, 2)[2], (240, 62, 33, 240));
+    assert_eq!(w.studio.cursor, 36_000);
+    // One step of history for a chord.
+    w.studio.action(Action::Undo(false));
+    assert_eq!(notes(&w, 2).len(), 2);
+    w.studio.action(Action::Undo(false));
+    assert!(notes(&w, 2).is_empty() && notes(&w, 3).is_empty());
+    Ok(())
+}
+#[test]
+fn steps_go_on_from_the_cursor_and_on_the_chosen_track() -> Result<()> {
+    let mut w = window()?;
+    strike(&mut w, 60);
+    w.studio.action(Action::Seek(48_000));
+    strike(&mut w, 61);
+    let ids = w.studio.surfaces.ids.clone();
+    w.studio.editing.steps.to = Some(ids[3]);
+    strike(&mut w, 40);
+    assert_eq!(notes(&w, 2), [(0, 60, 100, 240), (960, 61, 100, 240)]);
+    assert_eq!(notes(&w, 3), [(1_200, 40, 100, 240)]);
+    Ok(())
+}
+#[test]
+fn a_step_can_be_undone_and_redone() -> Result<()> {
+    let mut w = window()?;
+    w.studio.editing.steps.keypad = true;
+    strike(&mut w, 60);
+    hit(&mut w, Key::Enter);
+    strike(&mut w, 62);
+    let both = notes(&w, 2);
+    assert_eq!(both, [(0, 60, 100, 240), (480, 62, 100, 240)]);
+    hit(&mut w, Key::Num0);
+    assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, 24_000));
+    hit(&mut w, Key::Num0);
+    assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, 12_000));
+    for _ in 0..2 {
+        w.studio.step_press(Press::Redo)?;
+    }
+    assert_eq!((notes(&w, 2), w.studio.cursor), (both, 36_000));
+    // Taken back by Undo already, so only the place goes back.
+    w.studio.action(Action::Undo(false));
+    w.studio.step_press(Press::Undo)?;
+    assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, 24_000));
+    Ok(())
+}
+#[test]
+fn the_keypad_changes_a_held_note() -> Result<()> {
+    let mut w = window()?;
+    w.studio.editing.steps.keypad = true;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    hit(&mut w, Key::Num4);
+    hit(&mut w, Key::Enter);
+    hit(&mut w, Key::Num6);
+    hit(&mut w, Key::Period);
+    hit(&mut w, Key::Enter);
+    hit(&mut w, Key::Enter);
+    hit(&mut w, Key::Num0);
+    play(&mut w, &[&[0x80, 60, 0]]);
+    assert_eq!(notes(&w, 2), [(0, 60, 100, 240 + 480 + 180)]);
+    hit(&mut w, Key::Num3);
+    assert!(w.studio.editing.steps.tuplet.0);
+    // Without the switch the keys belong to the rest of the window.
+    w.studio.editing.steps.keypad = false;
+    hit(&mut w, Key::Num1);
+    assert_eq!(w.studio.editing.steps.note, 16);
+    Ok(())
+}
+#[test]
+fn a_pad_can_trigger_the_buttons() -> Result<()> {
+    let mut w = window()?;
+    w.studio.editing.steps.learning = Some((1, None));
+    play(&mut w, &[&[0x99, 36, 80], &[0x89, 36, 0]]);
+    assert_eq!(
+        w.studio.editing.steps.triggers[1], None,
+        "not confirmed yet"
+    );
+    hit(&mut w, Key::Enter);
+    w.studio.editing.steps.learning = Some((0, None));
+    play(&mut w, &[&[0xb0, 20, 127]]);
+    hit(&mut w, Key::Enter);
+    assert!(notes(&w, 2).is_empty());
+    strike(&mut w, 60);
+    play(&mut w, &[&[0x99, 36, 5], &[0x89, 36, 0]]);
+    assert_eq!(w.studio.cursor, 24_000);
+    // Only its extreme value counts.
+    play(&mut w, &[&[0xb0, 20, 64]]);
+    assert_eq!(w.studio.cursor, 24_000);
+    play(&mut w, &[&[0xb0, 20, 127]]);
+    play(&mut w, &[&[0xb0, 20, 127]]);
+    assert!(notes(&w, 2).is_empty() && w.studio.cursor == 0);
+    w.studio.editing.steps.learning = Some((0, None));
+    hit(&mut w, Key::Backspace);
+    assert_eq!(w.studio.editing.steps.triggers[0], None);
+    Ok(())
+}
+#[test]
+fn nothing_is_entered_unless_it_is_enabled_and_shown() -> Result<()> {
+    let mut w = window()?;
+    w.studio.editing.steps.on = false;
+    strike(&mut w, 60);
+    w.studio.editing.steps.on = true;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    assert!(w.studio.editing.steps.holds());
+    w.studio.editing.midi_ops.page = midi_ops::Page::Transpose;
+    play(&mut w, &[&[0x80, 60, 0], &[0x90, 61, 100]]);
+    assert!(!w.studio.editing.steps.holds());
+    w.studio.editing.midi_ops.open = false;
+    strike(&mut w, 62);
+    assert!(notes(&w, 2).is_empty());
+    Ok(())
+}
+#[test]
+fn a_key_let_go_at_any_time_is_not_held() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    w.studio.editing.steps.learning = Some((0, None));
+    play(&mut w, &[&[0x80, 60, 0]]);
+    assert_eq!(
+        (notes(&w, 2).len(), w.studio.editing.steps.holds()),
+        (1, false)
+    );
+    hit(&mut w, Key::Escape);
+    // Switched off, or behind a dialog, nobody knows what is still down.
+    play(&mut w, &[&[0x90, 62, 100]]);
+    w.studio.editing.steps.on = false;
+    w.frame(vec![]);
+    assert!(!w.studio.editing.steps.holds());
+    w.studio.editing.steps.on = true;
+    play(&mut w, &[&[0x90, 64, 100]]);
+    assert!(w.studio.editing.steps.holds());
+    w.studio.editing.steps.hear(vec![]);
+    w.studio.editing.steps.hear(vec![]);
+    assert!(!w.studio.editing.steps.holds());
+    assert_eq!(notes(&w, 2).len(), 1);
+    Ok(())
+}
+#[test]
+fn a_step_that_cannot_be_written_is_not_taken() -> Result<()> {
+    let mut w = window()?;
+    w.studio.editing.steps.note = 2;
+    strike(&mut w, 60);
+    // Inside another of its key it could not be told apart.
+    w.studio.action(Action::Seek(12_000));
+    w.studio.editing.steps.note = 8;
+    strike(&mut w, 60);
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, 12_000));
+    strike(&mut w, 61);
+    assert_eq!(notes(&w, 2)[1], (240, 61, 100, 240));
+    Ok(())
+}
+/// Plays to nowhere. No device is opened.
+fn silent(w: &mut Shown) {
+    w.studio.ears.ports = Some(hear::Ports {
+        output: Box::new(|_| Ok(Out::prepare("one".into(), 2, 0).0)),
+        input: Box::new(|_, _, _| Err("no input".into())),
+    });
+}
+fn draw(w: &mut Shown, track: usize, tick: u64, key: u8) {
+    let new = NoteEdit {
+        channel: 0,
+        key,
+        velocity: 100,
+        tick,
+        length: 240,
+    };
+    let edits = vec![(track, (None, Some(new)))];
+    let done = w.studio.edit_midi(|doc| midi_edit::write(doc, edits));
+    done.unwrap();
+}
+fn undo_step(w: &mut Shown) {
+    w.studio.step_press(Press::Undo).unwrap();
+    w.frame(vec![]);
+}
+
+#[test]
+fn undo_step_leaves_notes_of_others_alone() -> Result<()> {
+    let mut w = window()?;
+    strike(&mut w, 60);
+    w.studio.action(Action::Undo(false));
+    // The same in every respect, but drawn.
+    draw(&mut w, 2, 0, 60);
+    undo_step(&mut w);
+    assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, 0));
+    // Other edits do not take away what is ours.
+    let mut w = window()?;
+    strike(&mut w, 60);
+    draw(&mut w, 2, 960, 72);
+    draw(&mut w, 3, 0, 60);
+    undo_step(&mut w);
+    assert_eq!(notes(&w, 2), [(960, 72, 100, 240)]);
+    assert_eq!(notes(&w, 3).len(), 1);
+    Ok(())
+}
+#[test]
+fn nothing_is_entered_during_playback() -> Result<()> {
+    let mut w = window()?;
+    silent(&mut w);
+    strike(&mut w, 60);
+    w.studio.action(Action::Seek(0));
+    play(&mut w, &[&[0x90, 64, 100]]);
+    w.studio.run(Action::Play)?;
+    assert!(!w.studio.stopped());
+    play(&mut w, &[&[0x80, 64, 0]]);
+    strike(&mut w, 65);
+    assert!(w.studio.status.contains("stop playback"));
+    w.studio.editing.steps.keypad = true;
+    hit(&mut w, Key::Num0);
+    assert!(!w.studio.stopped(), "it plays on");
+    w.studio.end_playback("Stopped");
+    w.frame(vec![]);
+    assert_eq!(notes(&w, 2).len(), 1);
+    strike(&mut w, 65);
+    assert_eq!(notes(&w, 2).len(), 2);
+    Ok(())
+}
+#[test]
+fn a_value_that_cannot_be_read_ends_the_chord() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    let new = Message::new("Keys", Instant::now(), &[0x80, 60, 0]).unwrap();
+    w.studio.editing.steps.hear(vec![new]);
+    let ctx = w.ctx.clone();
+    w.studio.step_input(&ctx, None, true);
+    assert!(!w.studio.editing.steps.holds());
+    w.frame(vec![]);
+    assert!(notes(&w, 2).is_empty() && w.studio.cursor == 0);
+    Ok(())
+}
+#[test]
+fn a_step_can_go_past_the_end() -> Result<()> {
+    let mut w = window()?;
+    // The music ends at one second, in the middle of the last step.
+    w.studio.action(Action::Seek(36_000));
+    w.studio.editing.steps.note = 2;
+    w.studio.editing.steps.length = 50;
+    for (key, tick) in [(60, 720), (62, 1_680)] {
+        strike(&mut w, key);
+        assert_eq!(notes(&w, 2).last(), Some(&(tick, key, 100, 480)));
+    }
+    assert_eq!(w.studio.cursor, 36_000 + 96_000);
+    w.studio.step_press(Press::Next)?;
+    w.frame(vec![]);
+    assert_eq!(w.studio.cursor, 36_000 + 144_000);
+    strike(&mut w, 64);
+    assert_eq!(notes(&w, 2)[2].0, 720 + 3 * 960);
+    Ok(())
+}
+#[test]
+fn another_place_begins_a_new_history() -> Result<()> {
+    for track in [false, true] {
+        let mut w = window()?;
+        strike(&mut w, 60);
+        match track {
+            true => w.studio.editing.steps.to = Some(w.studio.surfaces.ids[3]),
+            false => w.studio.action(Action::Seek(24_000)),
+        }
+        let at = w.studio.cursor;
+        w.frame(vec![]);
+        w.studio.editing.steps.keypad = true;
+        hit(&mut w, Key::Num0);
+        assert_eq!((notes(&w, 2).len(), w.studio.cursor), (1, at));
+    }
+    Ok(())
+}
+#[test]
+fn pressure_on_a_key_is_a_trigger() -> Result<()> {
+    let mut w = window()?;
+    for pressure in [&[0xa0, 60, 64][..], &[0xd0, 64]] {
+        w.studio.editing.steps.learning = Some((1, None));
+        play(&mut w, &[pressure]);
+        hit(&mut w, Key::Enter);
+        let learned = w.studio.editing.steps.triggers[1].clone().unwrap();
+        assert_eq!(learned, pressure);
+        assert!(told(&learned).to_lowercase().contains("pressure 64"));
+        let at = w.studio.cursor;
+        play(&mut w, &[pressure]);
+        assert_eq!(w.studio.cursor, at + 12_000);
+    }
+    Ok(())
+}
+#[test]
+fn closing_the_window_enters_nothing() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 100]]);
+    let id = egui::Id::new("MIDI Operations");
+    let area = w.ctx.memory(|m| m.area_rect(id)).unwrap();
+    let cross = area.right_top() + vec2(-15., 16.);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: cross,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![egui::Event::PointerMoved(cross)]);
+    let new = Message::new("Keys", Instant::now(), &[0x80, 60, 0]).unwrap();
+    // The note is still held when the frame begins that closes the window.
+    w.studio.editing.steps.hear(vec![new]);
+    w.frame(vec![button(true), button(false)]);
+    assert!(!w.studio.editing.midi_ops.open, "missed the button");
+    assert!(notes(&w, 2).is_empty() && w.studio.cursor == 0);
+    Ok(())
+}
+#[test]
+fn a_jump_through_the_history_ends_what_is_ours() -> Result<()> {
+    let mut w = window()?;
+    draw(&mut w, 2, 0, 60);
+    let on = w.studio.score.notes[2][0].on;
+    let gone = vec![(2, (Some(on), None))];
+    w.studio.edit_midi(|doc| midi_edit::write(doc, gone))?;
+    strike(&mut w, 60);
+    // Back to the one that was drawn, over a time without any.
+    w.studio.travel(1)?;
+    w.studio.action(Action::Seek(12_000));
+    w.frame(vec![]);
+    assert_eq!(notes(&w, 2).len(), 1);
+    undo_step(&mut w);
+    assert_eq!(notes(&w, 2).len(), 1);
+    Ok(())
+}
+#[test]
+fn notes_that_begin_alike_are_nobodys() -> Result<()> {
+    let mut w = window()?;
+    draw(&mut w, 2, 0, 60);
+    w.studio.editing.steps.note = 2;
+    strike(&mut w, 60);
+    assert_eq!(notes(&w, 2).len(), 2, "{}", w.studio.status);
+    assert!(w.studio.editing.steps.walk.as_ref().unwrap().own.is_empty());
+    // The same if the other one comes later.
+    let mut w = window()?;
+    w.studio.editing.steps.note = 16;
+    strike(&mut w, 60);
+    let own = |w: &Shown| w.studio.editing.steps.walk.as_ref().unwrap().own.len();
+    assert_eq!(own(&w), 1);
+    draw(&mut w, 2, 0, 60);
+    assert_eq!((notes(&w, 2).len(), own(&w)), (2, 0));
+    Ok(())
+}
+#[test]
+fn a_rest_past_the_end_makes_the_session_longer() -> Result<()> {
+    let mut w = window()?;
+    silent(&mut w);
+    let music = w.studio.end;
+    w.studio.run(Action::Play)?;
+    w.studio.run(Action::Play)?;
+    assert!(w.studio.paused && w.studio.playback.is_some());
+    w.studio.action(Action::Seek(music - 100));
+    let ctx = w.ctx.clone();
+    w.studio.poll_playback(&ctx);
+    w.studio.cursor = music - 100;
+    let least = |w: &Shown| w.studio.doc.as_ref().unwrap().minimum_frames;
+    for _ in 0..2 {
+        w.studio.step_press(Press::Next)?;
+        w.studio.poll_playback(&ctx);
+        w.frame(vec![]);
+    }
+    assert!(w.studio.playback.is_none());
+    let at = w.studio.cursor;
+    assert!(at > music + 20_000, "{at}");
+    assert_eq!((w.studio.end, least(&w)), (at, Some(at)));
+    // All of it can be played, also as a loop.
+    w.studio.cycle = Default::default();
+    w.studio.cycle.resize(at);
+    w.studio.cycle.enabled = true;
+    w.studio.action(Action::Seek(music));
+    w.studio.run(Action::Play)?;
+    assert!(w.studio.playback.is_some(), "{}", w.studio.status);
+    w.studio.end_playback("Stopped");
+    w.studio.cycle.enabled = false;
+    w.studio.action(Action::Seek(at));
+    // Undo takes them back.
+    w.studio.run(Action::Undo(false))?;
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(w.studio.end, music);
+    Ok(())
+}
+#[test]
+fn a_note_and_the_rest_of_its_step_are_one_edit() -> Result<()> {
+    let mut w = window()?;
+    let music = w.studio.end;
+    let before = w.studio.doc.clone().unwrap();
+    w.studio.editing.steps.length = 50;
+    w.studio.action(Action::Seek(music));
+    let done = w.studio.history.done();
+    strike(&mut w, 60);
+    assert_eq!(notes(&w, 2).len(), 1, "{}", w.studio.status);
+    assert_eq!(w.studio.history.done(), done + 1);
+    let long = w.studio.end;
+    assert!(long > music && w.studio.cursor == long);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(
+        (w.studio.doc.as_ref(), w.studio.end),
+        (Some(&before), music)
+    );
+    w.studio.run(Action::Undo(true))?;
+    assert_eq!(w.studio.end, long);
+    // Longer notes need no such help.
+    w.studio.editing.steps.length = 100;
+    w.studio.action(Action::Seek(long));
+    strike(&mut w, 62);
+    w.studio.step_press(Press::Next)?;
+    strike(&mut w, 64);
+    let doc = w.studio.doc.as_ref().unwrap();
+    // The rest between them had to be added, the last note did not.
+    assert!(doc.minimum_frames.is_some_and(|n| n < w.studio.end));
+    assert_eq!(w.studio.end, w.studio.cursor);
+    Ok(())
+}
+fn at_least(w: &mut Shown, frames: Option<u64>) -> Result<()> {
+    let mut doc = w.studio.doc.clone().unwrap();
+    doc.minimum_frames = frames;
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)
+}
+#[test]
+fn undoing_a_rest_takes_a_selection_in_it_along() -> Result<()> {
+    let mut w = window()?;
+    let music = w.studio.end;
+    w.studio.action(Action::Seek(music));
+    w.frame(vec![]);
+    w.studio.step_press(Press::Next)?;
+    w.frame(vec![]);
+    let long = w.studio.end;
+    w.studio.span = Some(tools::Span::over(0..=0, &(music + 1_000..long)));
+    w.studio.picked();
+    w.frame(vec![]);
+    w.studio.run(Action::Undo(false))?;
+    w.frame(vec![]);
+    assert_eq!((w.studio.end, w.studio.cursor), (music, music));
+    assert!(w.studio.span.is_none());
+    w.studio.run(Action::Undo(true))?;
+    assert_eq!((w.studio.end, w.studio.cursor), (long, long));
+    Ok(())
+}
+#[test]
+fn no_step_makes_the_session_shorter() -> Result<()> {
+    let mut w = window()?;
+    let music = w.studio.end;
+    let least = |w: &Shown| w.studio.doc.as_ref().unwrap().minimum_frames;
+    w.studio.action(Action::Seek(music));
+    w.studio.step_press(Press::Next)?;
+    let long = w.studio.end;
+    w.studio.step_press(Press::Undo)?;
+    assert_eq!((w.studio.cursor, w.studio.end), (music, long));
+    // Another edit asks for the same length. It keeps that.
+    at_least(&mut w, None)?;
+    at_least(&mut w, Some(long))?;
+    w.studio.cursor = music;
+    for press in [Press::Redo, Press::Undo] {
+        w.studio.step_press(press)?;
+        assert_eq!(least(&w), Some(long));
+    }
+    Ok(())
+}
+#[test]
+fn a_step_that_fails_leaves_a_pause_alone() -> Result<()> {
+    let mut w = window()?;
+    silent(&mut w);
+    w.studio.editing.steps.note = 2;
+    strike(&mut w, 60);
+    w.studio.run(Action::Play)?;
+    w.studio.run(Action::Play)?;
+    w.studio.action(Action::Seek(12_000));
+    let ctx = w.ctx.clone();
+    w.studio.poll_playback(&ctx);
+    w.studio.cursor = 12_000;
+    w.studio.editing.steps.note = 8;
+    let (end, done) = (w.studio.end, w.studio.history.done());
+    strike(&mut w, 60);
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert!(w.studio.paused && w.studio.playback.is_some());
+    assert_eq!((w.studio.end, w.studio.history.done()), (end, done));
+    Ok(())
+}
+#[test]
+fn steps_go_back_to_the_very_frame() -> Result<()> {
+    let mut w = window()?;
+    // Closer to the tick behind it.
+    let end = w.studio.end + 99;
+    at_least(&mut w, Some(end))?;
+    let before = w.studio.doc.clone();
+    w.studio.action(Action::Seek(end));
+    w.studio.step_press(Press::Next)?;
+    assert!(w.studio.end > end + 1_000);
+    w.studio.step_press(Press::Undo)?;
+    assert_eq!(w.studio.cursor, end);
+    w.studio.run(Action::Undo(false))?;
+    assert!(w.studio.doc == before);
+    Ok(())
+}
+#[test]
+fn a_new_destination_counts_at_once() -> Result<()> {
+    for held in [false, true] {
+        let mut w = window()?;
+        strike(&mut w, 60);
+        if held {
+            play(&mut w, &[&[0x90, 64, 100]]);
+        }
+        w.studio.editing.steps.triggers[0] = Some(vec![0xb0, 20, 127]);
+        let bytes = [[0xb0, 20, 127], [0x80, 64, 0]];
+        let new = bytes.map(|b| Message::new("Keys", Instant::now(), &b).unwrap());
+        w.studio
+            .editing
+            .steps
+            .hear(new[usize::from(held)..][..1].to_vec());
+        // As the list does while the page is drawn.
+        w.studio.editing.steps.to = Some(w.studio.surfaces.ids[3]);
+        let ctx = w.ctx.clone();
+        w.studio.step_input(&ctx, None, false);
+        assert_eq!((notes(&w, 2).len(), notes(&w, 3).len()), (1, 0));
+        assert!(!w.studio.editing.steps.holds());
+    }
+    Ok(())
+}

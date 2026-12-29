@@ -150,6 +150,7 @@ pub(super) struct Editing {
     pub trims: Option<(tools::Span, nudge::Held)>,
     pub times: Option<times::Window>,
     pub midi_ops: midi_ops::Window,
+    pub steps: step_input::StepInput,
     /// The user allowed the edit under way to change locked clips.
     allow: bool,
     /// The selection as it is, and the one before it.
@@ -187,11 +188,13 @@ impl Editing {
     /// Earlier selections mean nothing once the tracks are others.
     pub fn forget(&mut self) {
         (self.seen, self.last, self.made) = (None, None, None);
+        self.steps.forget();
     }
     /// Give up remembered clips on tracks that this edit changed, unless it is
     /// one that leaves every clip its place in the list. What a track held
     /// before and after does not tell, as clips can equal each other.
     pub fn follow(&mut self, old: &Session, new: &Session, steady: bool) {
+        self.steps.follow(old, new);
         for kept in [&mut self.seen, &mut self.last].into_iter().flatten() {
             if let Some((t, _)) = kept.clip {
                 let rows = old.tracks.get(t).zip(new.tracks.get(t));

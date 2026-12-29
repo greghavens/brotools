@@ -24,11 +24,18 @@ pub(super) fn folder(n: u8, inside: &[u8]) -> Vec<u8> {
     out
 }
 pub(super) fn group(name: &str, tracks: &[u16]) -> Vec<u8> {
+    // No VCA master.
+    group_of(name, tracks, u16::MAX)
+}
+/// A group with the track in this row in charge of it.
+pub(super) fn group_of(name: &str, tracks: &[u16], master: u16) -> Vec<u8> {
     let mut body = text(name);
     body.extend([1, 2, 0, 0, 0, 0, 0]);
     body.extend((tracks.len() as u32).to_le_bytes());
     tracks.iter().for_each(|t| body.extend(t.to_le_bytes()));
-    body.extend([0xfe; 12]);
+    body.extend([0xfe, 0xff, 0x10, 0x80, 1, 0, 0, 0, 0, 0]);
+    body.extend(master.to_le_bytes());
+    body.extend(block(0x258e, 1, &[0; 62]));
     block(0x202a, 1, &body)
 }
 /// One block for each track, each with another size and value.
@@ -343,6 +350,10 @@ fn tracks_with_one_identifier_stay() {
     keeps_its_order(&blocks);
 }
 
+pub(super) const INPUTS: &str = "Instrument tracks cannot be moved or removed yet in a Pro Tools \
+                                 file that links them to MIDI inputs";
+pub(super) const MASTER: &str =
+    "Tracks cannot be moved or removed yet in a Pro Tools file with a VCA master";
 /// Two instruments, and this many rows of inputs for them.
 pub(super) fn instruments(count: u8) -> Vec<Vec<u8>> {
     let order = [("Keys", 1), ("Mono", 2), ("Bass", 3), ("Wide", 4)];
@@ -356,14 +367,18 @@ pub(super) fn instruments(count: u8) -> Vec<Vec<u8>> {
 }
 #[test]
 fn instruments_have_lists_of_their_own() {
-    for (count, lost) in [(2, vec![]), (3, vec!["Track order".to_string()])] {
+    for (count, lost) in [
+        (0, &[][..]),
+        (2, &["Track order", INPUTS]),
+        (3, &["Track order", INPUTS]),
+    ] {
         let (song, raw) = song(&instruments(count));
         let (mut now, original) = song.open();
         put(&mut now, &["Bass", "Mono", "Keys", "Wide"]);
         let out = original.rewrite(&now).unwrap();
         assert_eq!(out.missing, lost);
-        assert_eq!(out.bytes == raw, count == 3);
-        if count == 2 {
+        assert_eq!(out.bytes == raw, count > 0);
+        if count == 0 {
             assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
             assert!(indexed(&out.bytes) == out.bytes);
         }
@@ -486,7 +501,7 @@ fn an_order_that_cannot_be_saved_leaves_the_one_before() {
         put(now, &["Mono", "Bass", "Keys", "Wide"]);
     });
     assert_eq!(left[..4], first);
-    assert_eq!(left[4..], ["Track order"]);
+    assert_eq!(left[4..], ["Track order", INPUTS]);
 }
 
 #[test]
@@ -520,7 +535,7 @@ fn a_kept_track_can_be_what_stops_an_order() {
         assert_eq!(left[..4], first);
         let mut named = left[4..].to_vec();
         named.sort_unstable();
-        assert_eq!(named, ["Keys: removed track", "Track order"]);
+        assert_eq!(named, [INPUTS, "Keys: removed track", "Track order"]);
     }
 }
 
@@ -624,21 +639,32 @@ fn entries_of_other_tables_do_not_part_the_rows() {
     assert!(indexed(&back) == back);
 }
 
+/// Whether the mixer has a VCA master.
+pub(super) fn has_master(raw: &[u8]) -> bool {
+    let doc = Document::decode(raw).unwrap();
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
+    let vca = super::super::mixer::Kind::Vca;
+    strips.iter().any(|s| s.kind == vca)
+}
 /// Turns the tracks of a real session around, with folders as they are.
 pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
     let read = check::order::tracks(raw);
-    // One row too many says nothing about which instrument has which.
-    let clear = read.inputs.0 == read.inputs.1;
     let (bytes, lost) = saved(raw, audio, &project, &turned(song, audio, raw, false));
-    if clear {
+    if has_master(raw) {
+        assert_eq!(lost, ["Track order", MASTER]);
+        assert!(bytes == raw);
+        println!("tracks stay beside a VCA master");
+        return;
+    }
+    if read.inputs.0 == 0 || read.instruments.len() < 2 {
         assert_eq!(lost, Vec::<String>::new());
         written(audio, raw, &bytes);
         return;
     }
-    assert_eq!(lost, ["Track order"]);
+    assert_eq!(lost, ["Track order", INPUTS]);
     assert!(bytes == raw);
-    println!("instruments stay, as their inputs are not clear");
+    println!("instruments stay beside their inputs");
     let (bytes, lost) = saved(raw, audio, &project, &turned(song, audio, raw, true));
     assert_eq!(lost, Vec::<String>::new());
     written(audio, raw, &bytes);
