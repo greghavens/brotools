@@ -121,7 +121,8 @@ pub enum Counter {
         frames: u8,
     },
     Bars {
-        bar: u32,
+        /// Bars ahead of the first can count down from zero.
+        bar: i64,
         beat: u32,
         tick: u32,
     },
@@ -187,8 +188,16 @@ impl Counter {
             Self::Bars { bar, beat, tick } => {
                 // The wide display has a subdivision field we leave dark.
                 let gap = if wide { "  " } else { "" };
-                let (bar, beat) = (field(n(bar), 3, 1), field(n(beat), 2, 1));
-                format!("{bar}.{beat}.{gap}{}", field(n(tick), 3, 3))
+                let bar = match bar {
+                    0.. => field(bar.unsigned_abs(), 3, 1) + ".",
+                    // A HUI has no minus. No number is better than a wrong one.
+                    _ if !wide => "   ".into(),
+                    -99.. => format!("{bar:>3}."),
+                    // Without its first digits it would be another bar.
+                    _ => "---.".into(),
+                };
+                let beat = field(n(beat), 2, 1);
+                format!("{bar}{beat}.{gap}{}", field(n(tick), 3, 3))
             }
             Self::Time {
                 minutes,
@@ -289,6 +298,13 @@ mod tests {
         };
         assert_eq!(text(bars(12), true), " 12. 3.  048");
         assert_eq!(text(bars(1234), false), "234. 3.048");
+        assert_eq!(text(bars(0), true), "  0. 3.  048");
+        assert_eq!(text(bars(-7), true), " -7. 3.  048");
+        assert_eq!(text(bars(-99), true), "-99. 3.  048");
+        assert_eq!(text(bars(-100), true), "---. 3.  048");
+        assert_eq!(text(bars(i64::MIN), true), "---. 3.  048");
+        assert_eq!(text(bars(-7), false), "    3.048");
+        assert_eq!(bars(-999_999).text(), "-999999|3|048");
         let time = Counter::Time {
             minutes: 61,
             seconds: 5,
