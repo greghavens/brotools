@@ -87,10 +87,13 @@ impl Solo {
         self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
         self.update(after);
     }
-    /// Where each track of one session went in the next. One block of tracks
-    /// added or taken off anywhere is found by its unchanged neighbours.
-    /// Otherwise names have to tell.
+    /// Where each track of one session went in the next. Their marks tell. In
+    /// a session from elsewhere one block of tracks added or taken off is
+    /// found by its unchanged neighbours, and otherwise names have to do.
     pub fn places(before: &Session, after: &Session) -> Vec<Option<usize>> {
+        if let Some(places) = after.places_since(before) {
+            return places;
+        }
         // Adding an instrument changes the MIDI format, never the events.
         let notes = |t: &Track| t.midi.as_ref().map(|m| m.events.clone());
         let alike = |(a, b): (&Track, &Track)| {
@@ -103,18 +106,8 @@ impl Solo {
         let pairs = before.tracks.iter().rev().zip(after.tracks.iter().rev());
         let tail = pairs.take(fewest - head).take_while(|&p| alike(p)).count();
         let block = head + tail == fewest;
-        let twins = Self::twins(before, after);
         let place = |i: usize| {
             let name = &before.tracks.get(i)?.name;
-            if let Some(place) = twins.get(&i) {
-                return *place;
-            }
-            // Renamed where it is.
-            let known = |d: &Session, n: &String| d.tracks.iter().any(|t| t.name == *n);
-            let new = after.tracks.get(i).filter(|_| old == count);
-            if new.is_some_and(|t| !known(after, name) && !known(before, &t.name)) {
-                return Some(i);
-            }
             let one = |d: &Session| {
                 let mut all = (0..d.tracks.len()).filter(|&n| d.tracks[n].name == *name);
                 all.next().filter(|_| all.next().is_none())
@@ -132,67 +125,6 @@ impl Solo {
             one(before).and_then(|_| one(after))
         };
         (0..before.tracks.len()).map(place).collect()
-    }
-    /// Where tracks of one name went that changed places among themselves.
-    /// Their content tells them apart. Those it cannot tell apart stay where
-    /// they are, or are given up if others took that place.
-    fn twins(before: &Session, after: &Session) -> BTreeMap<usize, Option<usize>> {
-        let mut out = BTreeMap::new();
-        if before.tracks.len() != after.tracks.len() {
-            return out;
-        }
-        let named = |d: &Session| {
-            let mut all = BTreeMap::<String, Vec<usize>>::new();
-            for (i, t) in d.tracks.iter().enumerate() {
-                all.entry(t.name.clone()).or_default().push(i);
-            }
-            all
-        };
-        let new = named(after);
-        for (name, old) in named(before) {
-            let Some(new) = new
-                .get(&name)
-                .filter(|new| old.len() > 1 && new.len() == old.len())
-            else {
-                continue;
-            };
-            // Moving a track changes nothing but the folder it is in.
-            let same = |i: usize, n: usize| {
-                let (a, b) = (&before.tracks[i], &after.tracks[n]);
-                a == b || {
-                    let mut a = a.clone();
-                    a.props.within = b.props.within;
-                    a == *b
-                }
-            };
-            let mut free = new.iter().copied().collect::<BTreeSet<_>>();
-            let mut rest = Vec::new();
-            for &i in &old {
-                if free.contains(&i) && same(i, i) {
-                    free.remove(&i);
-                    out.insert(i, Some(i));
-                }
-            }
-            for &i in old
-                .iter()
-                .filter(|i| !out.contains_key(i))
-                .collect::<Vec<_>>()
-            {
-                match free.iter().copied().find(|&n| same(i, n)) {
-                    Some(n) => {
-                        free.remove(&n);
-                        out.insert(i, Some(n));
-                    }
-                    None => rest.push(i),
-                }
-            }
-            let one = rest.len() == 1;
-            for i in rest {
-                let place = if one { free.first().copied() } else { Some(i) };
-                out.insert(i, place.filter(|n| free.contains(n)));
-            }
-        }
-        out
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
         ui.radio_value(&mut self.alone, false, "Latch");
@@ -216,6 +148,7 @@ mod tests {
             });
         }
         doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc.mark_tracks();
         doc
     }
     fn heard(solo: &Solo, doc: &Session) -> Vec<usize> {
