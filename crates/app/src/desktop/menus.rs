@@ -234,7 +234,11 @@ impl Studio {
                 if ui.add(both.shortcut_text("Ctrl+K")).clicked() {
                     self.rolls.switch();
                 }
-                later(ui, &["Dynamic Transport", "Click"]);
+                later(ui, &["Dynamic Transport"]);
+                let mut on = self.click.on;
+                if ui.checkbox(&mut on, "Click").changed() {
+                    self.turn_click();
+                }
                 later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
                 ui.menu_button("Edit Window Scrolling", |ui| {
                     for (mode, name) in scrolling::Mode::ALL {

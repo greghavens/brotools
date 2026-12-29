@@ -1,9 +1,54 @@
 //! Which of several identical ports is which, also after one is unplugged.
+use crate::keys::Found;
 use std::collections::BTreeMap;
 
 /// Ports as the system lists them: name and identifier.
 type Listed = [Port];
 pub(crate) type Port = (String, String);
+
+/// What the ports are called, in every list. One keeps its name for as long as
+/// it is there, whatever comes and goes. Identical ones are numbered.
+#[derive(Default)]
+pub(crate) struct Called {
+    names: BTreeMap<Port, String>,
+    /// When the newest list that was seen had been asked for.
+    newest: u64,
+}
+impl Called {
+    /// Names for a list, and whether it is the newest. Lists can overtake each
+    /// other, and an old one does not know what has gone.
+    pub fn names(&mut self, asked: u64, listed: &Listed) -> (Vec<String>, bool) {
+        let fresh = asked >= self.newest;
+        if fresh {
+            self.newest = asked;
+            self.names.retain(|port, _| listed.contains(port));
+        }
+        let names = listed.iter().map(|port| {
+            if let Some(name) = self.names.get(port) {
+                return name.clone();
+            }
+            let base = &port.0;
+            let numbered = (2..).map(|n| format!("{base} #{n}"));
+            let taken = |n: &String| self.names.values().any(|t| t == n);
+            let mut all = std::iter::once(base.clone()).chain(numbered);
+            let name = all.find(|n| !taken(n)).unwrap_or_default();
+            self.names.insert(port.clone(), name.clone());
+            name
+        });
+        (names.collect(), fresh)
+    }
+    /// The name under which a port was opened. Who had it takes the other.
+    pub fn rename(&mut self, port: &Port, name: &str) {
+        let before = self.names.insert(port.clone(), name.into());
+        let other = self
+            .names
+            .iter_mut()
+            .find(|(p, n)| *p != port && *n == name);
+        if let (Some((_, other)), Some(before)) = (other, before) {
+            *other = before;
+        }
+    }
+}
 
 /// Remembers the port behind each name. Identical units are named "Desk",
 /// "Desk #2" and so on, in the order they were first listed.
@@ -14,10 +59,6 @@ pub(crate) struct Identity {
     /// The port of each name. Its identifier can be out of date, and is empty
     /// for a lost unit whose old one proves nothing.
     bound: BTreeMap<String, Port>,
-    /// What the names of the last list stood for.
-    shown: BTreeMap<String, Port>,
-    /// Ports in use anywhere, with their names there. Other lists use the same.
-    pub claimed: BTreeMap<Port, String>,
     /// Whether the system gives a freed identifier to the next device.
     reused: bool,
     /// Name and identifier of identical units that nobody set up. They never
@@ -40,20 +81,18 @@ impl Identity {
         Self {
             expected: expected.map(str::to_owned).collect(),
             bound: BTreeMap::new(),
-            shown: BTreeMap::new(),
-            claimed: BTreeMap::new(),
             reused,
             spare: vec![],
             crowd: BTreeMap::new(),
         }
     }
     /// Other names from now on. Those that stay keep their ports, and new ones
-    /// mean the ports that had them in the list.
-    pub fn expect(&mut self, names: &[String], reused: bool) {
+    /// mean the ports they were `seen` with.
+    pub fn expect(&mut self, names: &[String], seen: &[Found], reused: bool) {
         self.reused = reused;
         self.bound.retain(|name, _| names.contains(name));
         for name in names.iter().filter(|n| !self.expected.contains(n)) {
-            let Some(port) = self.shown.get(name) else {
+            let Some(Found { port, .. }) = seen.iter().find(|s| s.name == *name) else {
                 continue;
             };
             if self.owner(&port.1).is_none() {
@@ -62,39 +101,12 @@ impl Identity {
             }
         }
         self.expected = names.to_vec();
+        // The others beside them were not chosen.
+        self.mark(&seen.iter().map(|s| s.port.clone()).collect::<Vec<_>>());
     }
     fn owner(&self, id: &str) -> Option<&str> {
         let owner = self.bound.iter().find(|(_, bound)| bound.1 == id);
         owner.map(|(name, _)| &**name)
-    }
-    /// Names for a list to choose from. Ports in use keep theirs.
-    pub fn names(&mut self, listed: &Listed) -> Vec<String> {
-        self.forget(listed);
-        let names = self.named(listed);
-        let all = names.iter().cloned().zip(listed.iter().cloned());
-        self.shown = all.collect();
-        names
-    }
-    fn named(&self, listed: &Listed) -> Vec<String> {
-        let mut kept: Vec<_> = listed.iter().map(|(_, id)| self.owner(id)).collect();
-        for (n, port) in listed.iter().enumerate() {
-            let name = self.claimed.get(port).map(|s| &**s);
-            if kept[n].is_none() && !kept.contains(&name) {
-                kept[n] = name;
-            }
-        }
-        let mut names: Vec<String> = vec![];
-        for ((base, _), kept_name) in listed.iter().zip(&kept) {
-            let free = |n: &String| !names.contains(n) && !kept.contains(&Some(&**n));
-            let numbered = (2..).map(|n| format!("{base} #{n}"));
-            let mut all = std::iter::once(base.clone()).chain(numbered);
-            let name = match kept_name {
-                Some(name) => (*name).to_owned(),
-                None => all.find(free).unwrap_or_default(),
-            };
-            names.push(name);
-        }
-        names
     }
     fn forget(&mut self, listed: &Listed) {
         for port in self.bound.values_mut().filter(|_| self.reused) {
@@ -108,6 +120,9 @@ impl Identity {
     /// its port, the others of that name are spare.
     pub fn observe(&mut self, listed: &Listed) {
         self.forget(listed);
+        self.mark(listed);
+    }
+    fn mark(&mut self, listed: &Listed) {
         for (base, id) in listed {
             let here = |port: &Port| listed.iter().any(|(_, l)| *l == port.1);
             let twin = |n: &&String| split(n, listed).0 == base;
@@ -126,12 +141,22 @@ impl Identity {
             }
         }
     }
-    /// The position of a port in the list. Refuses to guess between identical
+    #[cfg(test)]
+    fn find(&mut self, name: &str, listed: &Listed) -> Result<usize, String> {
+        self.locate(name, listed, &Called::default().names(0, listed).0)
+    }
+    /// The position of a port in the list, whose ports are `called` so. Refuses to guess between identical
     /// units, because the wrong one would move the wrong tracks.
-    pub fn find(&mut self, name: &str, listed: &Listed) -> Result<usize, String> {
+    pub fn locate(
+        &mut self,
+        name: &str,
+        listed: &Listed,
+        called: &[String],
+    ) -> Result<usize, String> {
         self.forget(listed);
         let known = |port: &Port| listed.iter().position(|(_, l)| *l == port.1);
         if let Some(at) = self.bound.get(name).and_then(known) {
+            self.observe(listed);
             return Ok(at);
         }
         let base = split(name, listed).0;
@@ -150,7 +175,6 @@ impl Identity {
             .collect();
         twins.sort();
         twins.dedup();
-        let called = self.named(listed);
         let place = |name: &str| {
             let at = called.iter().position(|n| n == name)?;
             (listed[at].0 == base).then(|| listed[at].clone())
@@ -203,7 +227,6 @@ mod tests {
     fn two() -> (Identity, Vec<(String, String)>) {
         let mut i = Identity::new(["Desk", "Desk #2"].into_iter(), false);
         let all = listed(&[("Desk", "20:0"), ("Other", "9:0"), ("Desk", "24:0")]);
-        assert_eq!(i.names(&all), ["Desk", "Other", "Desk #2"]);
         // The first line opens before the second is even asked for.
         assert_eq!(i.find("Desk", &all), Ok(0));
         assert_eq!(i.find("Desk #2", &all), Ok(2));
@@ -215,11 +238,9 @@ mod tests {
         let left = listed(&[("Desk", "24:0")]);
         assert!(i.find("Desk", &left).is_err());
         assert_eq!(i.find("Desk #2", &left), Ok(0));
-        assert_eq!(i.names(&left), ["Desk #2"]);
         // It returns with a new number, listed after its twin.
         let back = listed(&[("Desk", "24:0"), ("Desk", "28:0")]);
         assert_eq!(i.find("Desk", &back), Ok(1));
-        assert_eq!(i.names(&back), ["Desk #2", "Desk"]);
     }
     #[test]
     fn it_does_not_guess() {
@@ -309,28 +330,52 @@ mod tests {
         i.observe(&listed(&[("Desk", "24:0")]));
         assert_eq!(i.find("Desk", &all), Ok(0));
     }
+    fn seen(all: &[(&str, &str, &str)]) -> Vec<Found> {
+        let own = |&(name, base, id): &(&str, &str, &str)| Found {
+            name: name.into(),
+            port: (base.into(), id.into()),
+        };
+        all.iter().map(own).collect()
+    }
     #[test]
-    fn a_choice_means_the_port_that_was_shown() {
+    fn a_choice_means_the_port_that_was_seen() {
         // Another device was there all along and is chosen later.
         let mut i = Identity::default();
         let all = listed(&[("Upper", "1"), ("Lower", "2")]);
-        i.names(&all);
-        i.expect(&["Upper".into()], true);
+        let names = seen(&[("Upper", "Upper", "1"), ("Lower", "Lower", "2")]);
+        i.expect(&["Upper".into()], &names, true);
         assert_eq!(i.find("Upper", &all), Ok(0));
-        i.observe(&all);
-        i.expect(&["Upper".into(), "Lower".into()], true);
+        i.expect(&["Upper".into(), "Lower".into()], &names, true);
         assert_eq!(i.find("Lower", &all), Ok(1));
         // So is a twin that was a spare until now, in another order.
         let mut i = Identity::default();
-        let all = listed(&[("Desk", "1"), ("Desk", "2")]);
-        i.names(&all);
-        i.expect(&["Desk #2".into()], true);
-        assert_eq!(i.find("Desk #2", &all), Ok(1));
+        let names = seen(&[("Desk", "Desk", "1"), ("Desk #2", "Desk", "2")]);
+        i.expect(&["Desk #2".into()], &names, true);
         let turned = listed(&[("Desk", "2"), ("Desk", "1")]);
-        i.observe(&turned);
-        assert_eq!(i.names(&turned), ["Desk #2", "Desk"]);
-        i.expect(&["Desk".into(), "Desk #2".into()], true);
+        assert_eq!(i.find("Desk #2", &turned), Ok(0));
+        i.expect(&["Desk".into(), "Desk #2".into()], &names, true);
         assert_eq!(i.find("Desk", &turned), Ok(1));
+    }
+    #[test]
+    fn an_unchosen_twin_never_steps_in() {
+        let names = seen(&[("Desk", "Desk", "1"), ("Desk #2", "Desk", "2")]);
+        let left = listed(&[("Desk", "2")]);
+        // Gone before it was opened at all.
+        let mut i = Identity::default();
+        i.expect(&["Desk".into()], &names, true);
+        assert!(i.find("Desk", &left).is_err());
+        // Or right after that, when no list had been looked at since.
+        let mut i = Identity::new(["Desk"].into_iter(), true);
+        let both = listed(&[("Desk", "1"), ("Desk", "2")]);
+        assert_eq!(i.find("Desk", &both), Ok(0));
+        assert!(i.find("Desk", &left).is_err());
+        let back = listed(&[("Desk", "2"), ("Desk", "3")]);
+        assert_eq!(i.find("Desk", &back), Ok(1));
+        // The twin came after the choice, and before the port was opened.
+        let mut i = Identity::default();
+        i.expect(&["Desk".into()], &names[..1], true);
+        assert_eq!(i.find("Desk", &both), Ok(0));
+        assert!(i.find("Desk", &left).is_err());
     }
     #[test]
     fn a_new_device_does_not_inherit_a_name() {
@@ -338,29 +383,34 @@ mod tests {
         assert_eq!(i.find("Upper", &listed(&[("Upper", "20:0")])), Ok(0));
         let other = listed(&[("Drums", "20:0")]);
         assert!(i.find("Upper", &other).is_err());
-        assert_eq!(i.names(&other), ["Drums"]);
         i.observe(&other);
         let both = listed(&[("Drums", "20:0"), ("Upper", "24:0")]);
         assert_eq!(i.find("Upper", &both), Ok(1));
     }
     #[test]
-    fn all_lists_call_a_port_in_use_the_same() {
-        // One keyboard is Desk. Its twin came later and is listed first.
-        let all = listed(&[("Desk", "2"), ("Desk", "1")]);
-        let claimed: BTreeMap<_, _> = [(all[1].clone(), "Desk".to_owned())].into();
-        let mut list = Identity {
-            claimed: claimed.clone(),
-            ..Default::default()
-        };
-        assert_eq!(list.names(&all), ["Desk #2", "Desk"]);
-        let mut desk = Identity::new(["Desk #2"].into_iter(), true);
-        desk.claimed = claimed;
-        assert_eq!(desk.find("Desk #2", &all), Ok(0));
-        // The own name of a port comes before what others call another.
-        let mut own = Identity::new(["Desk"].into_iter(), true);
-        assert_eq!(own.find("Desk", &all), Ok(0));
-        own.claimed = list.claimed;
-        assert_eq!(own.names(&all), ["Desk", "Desk #2"]);
+    fn a_port_keeps_its_name_while_it_is_there() {
+        let mut c = Called::default();
+        let both = listed(&[("Desk", "1"), ("X", "5"), ("Desk", "2")]);
+        assert_eq!(c.names(1, &both).0, ["Desk", "X", "Desk #2"]);
+        let turned = listed(&[("Desk", "2"), ("Desk", "1")]);
+        assert_eq!(c.names(2, &turned).0, ["Desk #2", "Desk"]);
+        // The survivor does not take the name of the one that is gone.
+        let left = listed(&[("Desk", "2")]);
+        assert_eq!(c.names(3, &left).0, ["Desk #2"]);
+        // A list from before that says nothing about now.
+        let (names, fresh) = c.names(1, &listed(&[("X", "5")]));
+        assert_eq!((names, fresh), (vec!["X".to_owned()], false));
+        let back = listed(&[("Desk", "2"), ("Desk", "3")]);
+        assert_eq!(
+            c.names(4, &back),
+            (vec!["Desk #2".into(), "Desk".into()], true)
+        );
+        c.rename(&back[0], "Desk");
+        assert_eq!(c.names(5, &back).0, ["Desk", "Desk #2"]);
+        // Names mean the same to who opens them.
+        let mut i = Identity::new(["Desk"].into_iter(), true);
+        let called = ["Desk #2".to_owned(), "Desk".to_owned()];
+        assert_eq!(i.locate("Desk", &back, &called), Ok(1));
     }
     #[test]
     fn single_units_and_names_with_numbers_just_work() {

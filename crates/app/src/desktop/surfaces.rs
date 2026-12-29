@@ -168,38 +168,37 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
     Worker::start(ports, &profile, pairs, ctx)
 }
 
+/// A list of ports that was asked for. A system can take its time.
+type Asked = Option<Receiver<std::result::Result<Names, String>>>;
 struct Panel {
     profiles: Vec<Profile>,
     picked: usize,
     main: u8,
     pairs: Vec<Pair>,
     names: Names,
-    /// The list that was asked for. A system can take its time.
-    asked: Option<Receiver<std::result::Result<Names, String>>>,
     error: String,
 }
 impl Panel {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new() -> Self {
         let mut panel = Self {
             profiles: built_in(),
             picked: 0,
             main: 0,
             pairs: vec![],
             names: Names::default(),
-            asked: None,
             error: String::new(),
         };
-        panel.look(ctx, || Midi::default().names());
         panel.fit();
         panel
     }
     /// Asks for the ports, unless an answer is still to come.
     fn look(
         &mut self,
+        asked: &mut Asked,
         ctx: &egui::Context,
         names: impl FnOnce() -> std::result::Result<Names, String> + Send + 'static,
     ) {
-        if self.asked.is_some() {
+        if asked.is_some() {
             return;
         }
         self.error.clear();
@@ -211,12 +210,12 @@ impl Panel {
             ctx.request_repaint();
         };
         match thread.spawn(work) {
-            Ok(_) => self.asked = Some(from),
+            Ok(_) => *asked = Some(from),
             Err(e) => self.error = e.to_string(),
         }
     }
-    fn seen(&mut self) {
-        match self.asked.as_ref().map(Receiver::try_recv) {
+    fn seen(&mut self, asked: &mut Asked) {
+        match asked.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return,
             Some(Ok(Ok(names))) => self.names = names,
             Some(Ok(Err(e))) => self.error = e,
@@ -224,7 +223,7 @@ impl Panel {
                 self.error = "the MIDI system failed".into();
             }
         }
-        self.asked = None;
+        *asked = None;
     }
     fn fit(&mut self) {
         let Some(profile) = self.profiles.get(self.picked) else {
@@ -264,10 +263,17 @@ pub(super) struct Surfaces {
     /// lies ahead for as long as the press may be a tap.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
+    /// One at a time, also if the window closes and opens again.
+    asked: Asked,
 }
 impl Surfaces {
     pub fn open(&mut self, ctx: &egui::Context) {
-        self.panel = Some(Panel::new(ctx));
+        // One that is ready may be old by now.
+        let waits = |a: &Receiver<_>| matches!(a.try_recv(), Err(TryRecvError::Empty));
+        self.asked.take_if(|a| !waits(a));
+        let mut panel = Panel::new();
+        panel.look(&mut self.asked, ctx, || Midi::default().names());
+        self.panel = Some(panel);
     }
     pub fn is_open(&self) -> bool {
         self.panel.is_some()
@@ -767,7 +773,7 @@ impl Studio {
         let Some(mut panel) = self.surfaces.panel.take() else {
             return;
         };
-        panel.seen();
+        panel.seen(&mut self.surfaces.asked);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut remove, mut add) = (None, false);
         egui::Modal::new("peripherals".into()).show(ctx, |ui| {
@@ -861,7 +867,8 @@ impl Studio {
                         .add_enabled(ready, egui::Button::new("Connect"))
                         .clicked();
                     if ui.button("Refresh").clicked() {
-                        panel.look(ctx, || Midi::default().names());
+                        let names = || Midi::default().names();
+                        panel.look(&mut self.surfaces.asked, ctx, names);
                     }
                 });
             }
@@ -1291,33 +1298,38 @@ mod tests {
     #[test]
     fn a_slow_list_of_ports_does_not_hold_the_window() {
         let ctx = egui::Context::default();
-        let mut panel = Panel::new(&ctx);
-        let until = |panel: &mut Panel| {
+        let (mut panel, mut asked) = (Panel::new(), None);
+        let until = |panel: &mut Panel, asked: &mut Asked| {
             let end = Instant::now() + Duration::from_secs(20);
-            while panel.asked.is_some() {
+            while asked.is_some() {
                 assert!(Instant::now() < end);
-                panel.seen();
+                panel.seen(asked);
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
-        until(&mut panel);
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        panel.look(&ctx, move || {
+        panel.look(&mut asked, &ctx, move || {
             let _ = wait.recv();
             Ok(Names {
                 inputs: vec!["Desk".into()],
                 outputs: vec![],
             })
         });
-        panel.seen();
-        // Another click does not start another one.
-        panel.look(&ctx, || panic!("asked twice"));
-        assert!(panel.asked.is_some() && !panel.names.inputs.contains(&"Desk".into()));
+        panel.seen(&mut asked);
+        // Another click does not start another one, nor does another window.
+        panel.look(&mut asked, &ctx, || panic!("asked twice"));
+        assert!(asked.is_some() && panel.names.inputs.is_empty());
+        let mut surfaces = Surfaces {
+            asked,
+            ..Default::default()
+        };
+        surfaces.open(&ctx);
+        let (mut panel, mut asked) = (surfaces.panel.unwrap(), surfaces.asked);
         drop(go);
-        until(&mut panel);
+        until(&mut panel, &mut asked);
         assert_eq!(panel.names.inputs, ["Desk"]);
-        panel.look(&ctx, || Err("no ports".into()));
-        until(&mut panel);
+        panel.look(&mut asked, &ctx, || Err("no ports".into()));
+        until(&mut panel, &mut asked);
         assert_eq!(panel.error, "no ports");
     }
     #[test]

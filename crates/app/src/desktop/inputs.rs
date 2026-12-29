@@ -3,7 +3,7 @@
 use super::*;
 use brotools_surface::{
     MidiKeys,
-    keys::{Keyboards, Status},
+    keys::{Found, Keyboards, Status},
 };
 use serde_json::{Value, json};
 use std::{
@@ -15,11 +15,10 @@ const FILE: &str = "keyboards.json";
 /// How often the open window looks for new keyboards.
 const LOOK: Duration = Duration::from_secs(1);
 
-type Names = std::result::Result<Vec<String>, String>;
+type Names = std::result::Result<Vec<Found>, String>;
 struct Panel {
-    names: Vec<String>,
+    names: Vec<Found>,
     on: BTreeSet<String>,
-    asked: Option<Receiver<Names>>,
     looked: Instant,
     /// Why there is no list, and why the choice did not work.
     unlisted: String,
@@ -33,6 +32,8 @@ pub(super) struct Inputs {
     keys: Option<Keyboards>,
     on: Vec<String>,
     panel: Option<Panel>,
+    /// A list that was asked for. One at a time, also if the window closes.
+    asked: Option<Receiver<Names>>,
     /// Where the choice is kept.
     file: Option<PathBuf>,
 }
@@ -58,16 +59,19 @@ impl Inputs {
         let read = serde_json::from_slice(&bytes).unwrap_or_default();
         let mut on = understood(&read);
         on.retain(|name| !used(name));
-        if !on.is_empty() && self.keys(ctx).choose(&on).is_ok() {
+        if !on.is_empty() && self.keys(ctx).choose(&on, &[]).is_ok() {
             self.on = on;
         }
     }
     pub fn open(&mut self, ctx: &egui::Context) {
-        let asked = Some(self.keys(ctx).names());
+        // One that is ready may be old by now.
+        let waits = |a: &Receiver<Names>| matches!(a.try_recv(), Err(TryRecvError::Empty));
+        if !self.asked.as_ref().is_some_and(waits) {
+            self.asked = Some(self.keys(ctx).names());
+        }
         self.panel = Some(Panel {
             names: vec![],
             on: self.on.iter().cloned().collect(),
-            asked,
             looked: Instant::now(),
             unlisted: String::new(),
             error: String::new(),
@@ -79,28 +83,51 @@ impl Inputs {
         self.keys.as_ref().map(Keyboards::hear).unwrap_or_default()
     }
     fn look(&mut self, panel: &mut Panel, ctx: &egui::Context) {
-        match panel.asked.as_ref().map(Receiver::try_recv) {
+        match self.asked.as_ref().map(Receiver::try_recv) {
             Some(Ok(Ok(names))) => {
-                (panel.names, panel.asked) = (names, None);
+                panel.follow(names, &self.on);
+                self.asked = None;
                 panel.unlisted.clear();
             }
-            Some(Ok(Err(e))) => (panel.unlisted, panel.asked) = (e, None),
-            Some(Err(TryRecvError::Disconnected)) => panel.asked = None,
+            Some(Ok(Err(e))) => (panel.unlisted, self.asked) = (e, None),
+            Some(Err(TryRecvError::Disconnected)) => self.asked = None,
             Some(Err(TryRecvError::Empty)) => {}
             None if panel.looked.elapsed() >= LOOK => {
                 panel.looked = Instant::now();
-                panel.asked = Some(self.keys(ctx).names());
+                self.asked = Some(self.keys(ctx).names());
             }
             None => {}
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
-    fn choose(&mut self, ctx: &egui::Context, on: Vec<String>) -> Result<()> {
-        self.keys(ctx).choose(&on)?;
+    fn choose(&mut self, ctx: &egui::Context, on: Vec<String>, seen: &[Found]) -> Result<()> {
+        self.keys(ctx).choose(&on, seen)?;
         self.on = on;
+        Ok(())
+    }
+    fn keep(&self) -> Result<()> {
         let file = self.file.as_ref().ok_or("no settings folder".into());
         file.and_then(|f| surfaces::keep(f, &json!(self.on)))
             .map_err(|e| format!("This choice will not be remembered: {e}").into())
+    }
+}
+impl Panel {
+    /// A new list. What was ticked means a port, not its name in the last one.
+    fn follow(&mut self, names: Vec<Found>, on: &[String]) {
+        let mut ticked = BTreeSet::new();
+        for name in std::mem::take(&mut self.on) {
+            if on.contains(&name) {
+                ticked.insert(name);
+                continue;
+            }
+            let before = self.names.iter().find(|f| f.name == name);
+            let now = before.and_then(|b| names.iter().find(|f| f.port == b.port));
+            match now {
+                Some(found) => _ = ticked.insert(found.name.clone()),
+                None => self.error = format!("{name} was disconnected and is no longer ticked"),
+            }
+        }
+        (self.on, self.names) = (ticked, names);
     }
 }
 fn understood(file: &Value) -> Vec<String> {
@@ -129,6 +156,7 @@ impl Studio {
             let all: BTreeSet<_> = panel
                 .names
                 .iter()
+                .map(|f| &f.name)
                 .chain(self.inputs.on())
                 .cloned()
                 .collect();
@@ -175,13 +203,17 @@ impl Studio {
         });
         drop(area);
         if close && self.inputs.on != panel.before {
-            // The choice worked, but could not be saved.
-            if let Err(e) = self.inputs.choose(ctx, panel.before.clone()) {
-                self.status = format!("Error · {e}");
+            // The choice worked, but could not be saved. The file still has
+            // what it had, which can be more than what was on.
+            let before = panel.before.clone();
+            if let Err(e) = self.inputs.choose(ctx, before, &panel.names) {
+                panel.error = e.to_string();
+                close = false;
             }
         } else if enter && !close {
             let on = panel.on.iter().cloned().collect();
-            match self.inputs.choose(ctx, on) {
+            let chosen = self.inputs.choose(ctx, on, &panel.names);
+            match chosen.and_then(|()| self.inputs.keep()) {
                 Ok(()) => close = true,
                 Err(e) => panel.error = e.to_string(),
             }
@@ -208,12 +240,18 @@ mod tests {
     }
     impl Source for Fake {
         fn names(&self) -> Names {
-            Ok(["Desk in", "Lower", "Upper"].map(String::from).to_vec())
+            Ok(["Desk in", "Lower", "Upper"].map(|n| found(n, n)).to_vec())
         }
-        fn expect(&self, _: &[String]) {}
+        fn expect(&self, _: &[String], _: &[Found]) {}
         fn open(&self, name: &str, gate: Gate) -> std::result::Result<Box<dyn Line>, String> {
             self.0.lock().unwrap().push((name.into(), gate));
             Ok(Box::new(Cable))
+        }
+    }
+    fn found(name: &str, id: &str) -> Found {
+        Found {
+            name: name.into(),
+            port: ("Keys".into(), id.into()),
         }
     }
     struct Rig {
@@ -359,6 +397,47 @@ mod tests {
         }
         rig.click("Cancel");
         assert!(!rig.studio.inputs.is_open() && rig.studio.inputs.on().is_empty());
+        // Cancel writes nothing, even if it could by now.
+        rig.studio.inputs.open(&rig.ctx.clone());
+        rig.click("Upper");
+        rig.click("OK");
+        assert!(warned(&mut rig));
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        rig.click("Cancel");
+        assert!(!folder.join(FILE).exists() && rig.studio.inputs.on().is_empty());
+    }
+    #[test]
+    fn a_list_that_hangs_is_asked_for_once() {
+        let mut rig = Rig::new();
+        let (_hangs, asked) = std::sync::mpsc::channel();
+        rig.studio.inputs.asked = Some(asked);
+        for _ in 0..3 {
+            rig.studio.inputs.open(&rig.ctx.clone());
+            rig.studio.inputs.panel.as_mut().unwrap().looked = Instant::now() - LOOK * 2;
+            rig.frame(vec![]);
+            let waits = rig.studio.inputs.asked.as_ref().unwrap().try_recv();
+            assert!(matches!(waits, Err(TryRecvError::Empty)));
+            rig.studio.inputs.panel = None;
+        }
+    }
+    #[test]
+    fn a_tick_stays_with_its_port() {
+        let mut rig = Rig::new();
+        rig.studio.inputs.open(&rig.ctx);
+        let mut panel = rig.studio.inputs.panel.take().unwrap();
+        panel.follow(vec![found("Keys", "1"), found("Keys #2", "2")], &[]);
+        panel.on = ["Keys".to_owned()].into();
+        // The names have changed places, and later the port is gone.
+        let turned = vec![found("Keys", "2"), found("Keys #2", "1")];
+        panel.follow(turned, &[]);
+        assert_eq!(panel.on, ["Keys #2".to_owned()].into());
+        assert!(panel.error.is_empty());
+        panel.on.insert("Old".into());
+        let new = vec![found("Keys", "2"), found("Keys #2", "3")];
+        panel.follow(new, &["Old".into()]);
+        assert_eq!(panel.on, ["Old".to_owned()].into(), "it was on already");
+        assert!(panel.error.contains("Keys #2 was disconnected"));
     }
     #[test]
     fn a_port_of_a_surface_cannot_be_chosen() {

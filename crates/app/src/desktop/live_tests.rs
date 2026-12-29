@@ -2528,3 +2528,568 @@ fn a_paused_session_goes_on_from_there_behind_a_count_off() -> Result<()> {
     }
     Ok(())
 }
+/// Blocks of the first output.
+fn listened(desk: &mut Desk, blocks: usize) -> Vec<f32> {
+    let mut heard = vec![];
+    for _ in 0..blocks {
+        let ends = desk.ends.clone();
+        let mut ends = ends.borrow_mut();
+        desk.rig.turn(
+            |out, time, now| {
+                ends.0.as_mut().unwrap().render(out, time, now);
+                heard.extend(out.as_chunks::<4>().0.iter().map(|f| f[0]));
+            },
+            |_, _, _| (),
+        );
+        drop(ends);
+        desk.poll();
+    }
+    heard
+}
+/// A click track beside silent music, held back by the delay of another track.
+/// A beat lasts so many microseconds.
+fn clicked(beat: u32) -> Result<Desk> {
+    let mut desk = Desk::new()?;
+    paced(&mut desk, 480, [beat; 2])?;
+    let studio = &mut desk.studio;
+    studio.create_click()?;
+    let mut doc = studio.doc.clone().unwrap();
+    doc.minimum_frames = Some(200_000);
+    doc.tracks[0].mute = true;
+    doc.tracks[0].inserts = vec![Insert::new("limiter")];
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    Ok(desk)
+}
+fn loud(heard: &[f32]) -> bool {
+    heard.iter().any(|x| x.abs() > 0.01)
+}
+#[test]
+fn a_count_off_clicks_just_as_the_bars_before_would() -> Result<()> {
+    let mut desk = clicked(200_000)?;
+    // A beat cuts off what rings of the one before, but not across the end of
+    // the count-off. Beats this far apart leave nothing to cut.
+    desk.studio.run(Action::Play)?;
+    let plain = listened(&mut desk, 500);
+    assert!(loud(&plain[..38_400]) && loud(&plain[76_800..]));
+    for edited in [false, true] {
+        let mut desk = clicked(200_000)?;
+        count(&mut desk);
+        desk.studio.count.bars = 2;
+        desk.studio.cursor = 76_800;
+        desk.studio.run(Action::Play)?;
+        let mut heard = listened(&mut desk, 100);
+        if edited {
+            // Another player takes over in the middle of it.
+            let studio = &mut desk.studio;
+            let mut doc = studio.doc.clone().unwrap();
+            doc.tracks[1].name = "Other".into();
+            studio.editing.carry = true;
+            studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        }
+        heard.extend(listened(&mut desk, 400));
+        let off = plain
+            .iter()
+            .zip(&heard)
+            .position(|(a, b)| (a - b).abs() > 1e-3);
+        assert_eq!(off, None, "{edited}");
+    }
+    Ok(())
+}
+#[test]
+fn a_count_off_has_no_beat_of_the_bar_behind_it() -> Result<()> {
+    let mut desk = clicked(2_000_000)?;
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    // A bar of 3/32 lasts 37.5 ticks, and a beat 12000 frames.
+    let song = doc.song.as_mut().unwrap();
+    song.ppq = 100;
+    song.events[1].tick = 400;
+    let mut meter = song.events[0].clone();
+    (meter.meta, meter.data) = (Some(0x58), vec![3, 5, 24, 8]);
+    song.events.insert(1, meter);
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    count(&mut desk);
+    desk.studio.click.when = click::When::CountOff;
+    desk.studio.run(Action::Play)?;
+    assert_eq!(
+        (desk.studio.counted.beats, desk.studio.counted.frames),
+        (3, 36_000)
+    );
+    let heard = listened(&mut desk, 190);
+    for beat in heard[..36_000].chunks(12_000) {
+        assert!(loud(&beat[..3000]) && !loud(&beat[11_000..]));
+    }
+    assert!(!loud(&heard[35_000..]));
+    Ok(())
+}
+#[test]
+fn a_click_sounds_only_when_it_is_asked_to() -> Result<()> {
+    use click::When;
+    for (on, when, counts, plays) in [
+        (true, When::Always, true, true),
+        (true, When::Recording, false, false),
+        (true, When::CountOff, true, false),
+        (false, When::Always, false, false),
+    ] {
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        (desk.studio.click.on, desk.studio.click.when) = (on, when);
+        desk.studio.run(Action::Play)?;
+        let heard = listened(&mut desk, 75);
+        // What still rings behind the last bar is no beat.
+        let found = [loud(&heard[..9000]), loud(&heard[11_800..])];
+        assert_eq!(found, [counts, plays], "{on} {when:?}");
+        desk.studio.run(Action::Stop)?;
+        listened(&mut desk, 8);
+        // A take has its own rule.
+        desk.arm(&[1]);
+        desk.record()?;
+        let heard = listened(&mut desk, 75);
+        let plays = on && when != When::CountOff;
+        let found = [loud(&heard[..9000]), loud(&heard[11_800..])];
+        assert_eq!(found, [on, plays], "take, {on} {when:?}");
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_click_can_be_turned_over_while_it_runs() -> Result<()> {
+    for bars in [0, 3] {
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        (desk.studio.count.on, desk.studio.count.bars) = (bars > 0, bars);
+        desk.studio.run(Action::Play)?;
+        assert!(loud(&listened(&mut desk, 10)));
+        desk.studio.turn_click();
+        listened(&mut desk, 10);
+        assert!(!loud(&listened(&mut desk, 30)), "{bars}");
+        desk.studio.turn_click();
+        assert!(loud(&listened(&mut desk, 20)), "{bars}");
+        // Its fader holds in the bars before as well.
+        let i = desk.studio.doc.as_ref().unwrap().tracks.len() - 1;
+        desk.studio.doc.as_mut().unwrap().tracks[i].mute = true;
+        desk.studio.mix();
+        listened(&mut desk, 10);
+        assert!(!loud(&listened(&mut desk, 20)), "{bars}");
+        desk.studio.run(Action::Stop)?;
+        listened(&mut desk, 8);
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_silences_the_count_off() -> Result<()> {
+    let mut desk = clicked(50_000)?;
+    count(&mut desk);
+    desk.studio.run(Action::Play)?;
+    assert!(loud(&listened(&mut desk, 10)));
+    desk.studio.run(Action::Play)?;
+    listened(&mut desk, 4);
+    assert!(!loud(&listened(&mut desk, 40)));
+    // It goes on without a count, and without what was left of the last one.
+    desk.studio.count.on = false;
+    desk.studio.click.when = click::When::Recording;
+    desk.studio.update_inserts();
+    desk.studio.run(Action::Play)?;
+    // The plug-in fades as it is bypassed.
+    let heard = listened(&mut desk, 40);
+    assert!(!loud(&heard[1024..]));
+    Ok(())
+}
+#[test]
+fn a_click_track_is_a_small_aux_input_that_undo_takes_back() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let before = desk.studio.doc.as_ref().unwrap().tracks.len();
+    desk.studio.create_click()?;
+    desk.studio.create_click()?;
+    let made = &desk.studio.doc.as_ref().unwrap().tracks[before..];
+    assert_eq!((&*made[0].name, &*made[1].name), ("Click", "Click 1"));
+    for track in made {
+        assert!(track.routing.auxiliary && track.pan.unwrap().right.is_none());
+        assert_eq!(track.inserts, [Insert::new("click")]);
+    }
+    assert_eq!(desk.studio.heights[&before], tracks::HEIGHTS[0].1);
+    desk.studio.run(Action::Undo(false))?;
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(desk.studio.doc.as_ref().unwrap().tracks.len(), before);
+    Ok(())
+}
+/// Puts these ahead of or behind the click.
+fn beside_click(desk: &mut Desk, ahead: &[Insert], behind: &[Insert]) -> Result<usize> {
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    let i = doc.tracks.len() - 1;
+    doc.tracks[i].inserts = [ahead, &[Insert::new("click")], behind].concat();
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    Ok(i)
+}
+#[test]
+fn a_click_goes_on_past_the_last_clip_of_a_take() -> Result<()> {
+    // From the start of a session as good as empty, up to the end of a range,
+    // and for punches.
+    for (range, quick) in [(None, false), (Some(0..60_000), false), (None, true)] {
+        let mut desk = clicked(50_000)?;
+        let studio = &mut desk.studio;
+        let mut doc = studio.doc.clone().unwrap();
+        doc.minimum_frames = None;
+        for track in &mut doc.tracks {
+            track.clips.clear();
+        }
+        studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        desk.arm(&[1]);
+        count(&mut desk);
+        if quick {
+            desk.studio.tape.mode = Mode::Quick;
+        }
+        if let Some(range) = &range {
+            desk.studio.span = Some(tools::Span::over(1..=1, range));
+        }
+        desk.record()?;
+        let heard = listened(&mut desk, 220);
+        // One beat lasts 2400 frames.
+        let bars = heard[..56_000].chunks(4800);
+        for (n, bar) in bars.enumerate() {
+            assert!(loud(bar), "{range:?} {quick}: {n}");
+        }
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+/// An edit that playback carries on through, on another player.
+fn carried(desk: &mut Desk, edit: impl FnOnce(&mut Session)) -> Result<()> {
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    edit(&mut doc);
+    studio.editing.carry = true;
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())
+}
+/// One that changes nothing to be heard.
+fn renamed(desk: &mut Desk) -> Result<()> {
+    carried(desk, |doc| doc.tracks[1].name.push('+'))
+}
+#[test]
+fn an_edit_in_the_count_off_loses_no_beat_on_its_way() -> Result<()> {
+    let mut dry = Insert::new("space");
+    dry.params.insert("mix".into(), 0.);
+    let play = |bars, edits: &[usize]| -> Result<Vec<f32>> {
+        let mut desk = clicked(200_000)?;
+        beside_click(&mut desk, &[], &[dry.clone()])?;
+        if bars > 0 {
+            count(&mut desk);
+            desk.studio.count.bars = bars;
+            desk.studio.cursor = 38_400 * u64::from(bars);
+        }
+        desk.studio.run(Action::Play)?;
+        let (mut heard, mut at) = (vec![], 0);
+        for &edit in edits {
+            heard.extend(listened(&mut desk, edit - at));
+            at = edit;
+            renamed(&mut desk)?;
+        }
+        heard.extend(listened(&mut desk, 240 - at));
+        Ok(heard)
+    };
+    let plain = play(0, &[])?;
+    // The third beat starts with block 75 and is held back for four. Others
+    // are taken over before it, and while it sounds.
+    let single = [70, 74, 75, 76, 77, 78, 79, 80, 90, 149].map(|n| vec![n]);
+    let several = [
+        vec![76, 77],
+        vec![75, 76, 77, 78],
+        vec![74, 77, 90, 100],
+        (60..80).collect(),
+    ];
+    for edits in single.iter().chain(&several) {
+        let heard = play(1, edits)?;
+        let off = plain
+            .iter()
+            .zip(&heard)
+            .position(|(a, b)| (a - b).abs() > 1e-3);
+        assert_eq!(off, None, "{edits:?}");
+    }
+    Ok(())
+}
+#[test]
+fn nothing_but_a_click_sounds_in_a_count_off() -> Result<()> {
+    let tone = Insert::new("signal");
+    for on in [false, true] {
+        let mut desk = clicked(50_000)?;
+        beside_click(&mut desk, std::slice::from_ref(&tone), &[])?;
+        count(&mut desk);
+        desk.studio.count.bars = 3;
+        desk.studio.click.on = on;
+        desk.studio.run(Action::Play)?;
+        let mut heard = listened(&mut desk, 40);
+        // A control that moves leaves it at that.
+        desk.studio.update_inserts();
+        heard.extend(listened(&mut desk, 40));
+        assert_eq!(loud(&heard), on);
+        // The same without the tone.
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        desk.studio.count.bars = 3;
+        desk.studio.click.on = on;
+        desk.studio.run(Action::Play)?;
+        let alone = listened(&mut desk, 80);
+        assert!(heard.iter().zip(&alone).all(|(a, b)| (a - b).abs() < 1e-3));
+    }
+    Ok(())
+}
+#[test]
+fn a_bypassed_click_can_join_the_count_off() -> Result<()> {
+    let mut desk = clicked(50_000)?;
+    let i = desk.studio.doc.as_ref().unwrap().tracks.len() - 1;
+    desk.studio.doc.as_mut().unwrap().tracks[i].inserts[0].bypass = true;
+    count(&mut desk);
+    desk.studio.count.bars = 3;
+    desk.studio.run(Action::Play)?;
+    assert!(!loud(&listened(&mut desk, 20)));
+    desk.studio.doc.as_mut().unwrap().tracks[i].inserts[0].bypass = false;
+    desk.studio.update_inserts();
+    assert!(loud(&listened(&mut desk, 20)));
+    Ok(())
+}
+#[test]
+fn a_click_behind_a_frozen_insert_counts_off() -> Result<()> {
+    for inserts in [1, 2] {
+        let mut desk = clicked(50_000)?;
+        let i = beside_click(&mut desk, &[Insert::new("eq7")], &[])?;
+        let studio = &mut desk.studio;
+        let mut doc = studio.doc.clone().unwrap();
+        let click = doc.tracks[i].inserts.clone();
+        // On an audio track, as others have nothing to freeze.
+        doc.tracks[1].inserts = click;
+        doc.tracks[1].mute = false;
+        doc.tracks[1].frozen = Some(Box::new(brotools_engine::Frozen {
+            made: 1,
+            inserts,
+            clips: vec![],
+        }));
+        doc.tracks[i].inserts.clear();
+        studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        count(&mut desk);
+        desk.studio.count.bars = 3;
+        desk.studio.run(Action::Play)?;
+        assert_eq!(loud(&listened(&mut desk, 20)), inserts == 1);
+        if inserts == 1 {
+            // Its controls are found behind what is frozen.
+            desk.studio.turn_click();
+            listened(&mut desk, 10);
+            assert!(!loud(&listened(&mut desk, 20)));
+            desk.studio.turn_click();
+            assert!(loud(&listened(&mut desk, 20)));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn an_edit_right_after_the_count_off_leaves_what_rings() -> Result<()> {
+    let play = |edited: Option<usize>| -> Result<Vec<f32>> {
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        // Nothing of the session itself sounds.
+        desk.studio.click.when = click::When::CountOff;
+        desk.studio.run(Action::Play)?;
+        let first = edited.unwrap_or(0);
+        let mut heard = listened(&mut desk, first);
+        if edited.is_some() {
+            assert!(desk.studio.playback.as_ref().unwrap().ctrl.reached() > 0);
+            let studio = &mut desk.studio;
+            let mut doc = studio.doc.clone().unwrap();
+            doc.tracks[1].name = "Other".into();
+            studio.editing.carry = true;
+            studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        }
+        heard.extend(listened(&mut desk, 60 - first));
+        Ok(heard)
+    };
+    // The bar ends within block 37.
+    let plain = play(None)?;
+    assert!(plain[38 * 256..].iter().any(|x| x.abs() > 2e-3));
+    for block in [38, 39] {
+        let heard = play(Some(block))?;
+        let off = plain
+            .iter()
+            .zip(&heard)
+            .position(|(a, b)| (a - b).abs() > 1e-4);
+        assert_eq!(off, None, "{block}");
+    }
+    Ok(())
+}
+/// Has the click wait for the delay of another track, or for nothing.
+fn waiting(beat: u32, held: bool) -> Result<Desk> {
+    let mut desk = clicked(beat)?;
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    let mut dry = Insert::new("space");
+    dry.params.insert("mix".into(), 0.);
+    doc.tracks[0].inserts = if held { vec![dry] } else { vec![] };
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    count(&mut desk);
+    Ok(desk)
+}
+#[test]
+fn an_edit_just_before_a_beat_sounds_it_once() -> Result<()> {
+    for held in [false, true] {
+        // The fourth beat is heard this far into block 112, or 116.
+        let at = 28_800 + if held { 1024 } else { 0 };
+        let play = |edited: Option<usize>| -> Result<Vec<f32>> {
+            let mut desk = waiting(200_000, held)?;
+            desk.studio.run(Action::Play)?;
+            let first = edited.unwrap_or(0);
+            let mut heard = listened(&mut desk, first);
+            if edited.is_some() {
+                renamed(&mut desk)?;
+            }
+            heard.extend(listened(&mut desk, 130 - first));
+            Ok(heard)
+        };
+        let plain = play(None)?;
+        assert!(!loud(&plain[at - 200..at]) && loud(&plain[at..at + 200]));
+        for block in at / 256 - 4..=at / 256 + 1 {
+            let heard = play(Some(block))?;
+            let off = plain
+                .iter()
+                .zip(&heard)
+                .position(|(a, b)| (a - b).abs() > 1e-3);
+            assert_eq!(off, None, "{held} {block}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_starts_no_click() -> Result<()> {
+    let mut dry = Insert::new("space");
+    dry.params.insert("mix".into(), 0.);
+    // The click waits for another track or for its own plug-in, and is paused
+    // well before it, right at it, and less than a fade before it.
+    for own in [false, true] {
+        for (more, blocks) in [(0, 1), (0, 4), (0, 3), (1, 4)] {
+            let mut desk = waiting(200_000, true)?;
+            let studio = &mut desk.studio;
+            let mut doc = studio.doc.clone().unwrap();
+            let i = if own { doc.tracks.len() - 1 } else { 0 };
+            doc.tracks[0].inserts.clear();
+            doc.tracks[i].inserts.push(dry.clone());
+            doc.tracks[i]
+                .inserts
+                .extend(vec![Insert::new("limiter"); more]);
+            studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+            desk.studio.run(Action::Play)?;
+            assert!(!loud(&listened(&mut desk, blocks)));
+            desk.studio.run(Action::Play)?;
+            let heard = listened(&mut desk, 40);
+            assert!(!loud(&heard), "{own} {more} {blocks}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn faders_of_a_group_move_within_one_change() -> Result<()> {
+    let mut desk = clicked(50_000)?;
+    count(&mut desk);
+    desk.studio.run(Action::Play)?;
+    listened(&mut desk, 2);
+    let changes = desk.studio.ears.changes();
+    desk.studio.mix();
+    assert_eq!(desk.studio.ears.changes(), changes + 2);
+    Ok(())
+}
+#[test]
+fn a_click_does_not_keep_generators_going() -> Result<()> {
+    let play = |clicks: Option<bool>| -> Result<Vec<f32>> {
+        let mut desk = clicked(200_000)?;
+        let studio = &mut desk.studio;
+        let mut doc = studio.doc.clone().unwrap();
+        doc.minimum_frames = Some(20_000);
+        for track in &mut doc.tracks {
+            track.clips.clear();
+        }
+        let mut tone = Track::auxiliary("Tone".into());
+        tone.inserts = vec![Insert::new("signal")];
+        doc.tracks.push(tone);
+        if clicks.is_none() {
+            let i = doc.tracks.len() - 2;
+            doc.tracks[i].inserts.clear();
+        }
+        studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        studio.click.on = clicks == Some(true);
+        desk.arm(&[1]);
+        desk.record()?;
+        let heard = listened(&mut desk, 200);
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+        Ok(heard)
+    };
+    let end = 22_000;
+    for clicks in [None, Some(false)] {
+        let heard = play(clicks)?;
+        assert!(loud(&heard[5000..15_000]));
+        assert!(!loud(&heard[end..]), "{clicks:?}");
+    }
+    // Beats alone go on, with silence in between.
+    let heard = play(Some(true))?;
+    assert!(loud(&heard[end..]));
+    let still = |part: &&[f32]| !loud(part);
+    assert!(heard[end..].chunks(256).filter(still).count() > 20);
+    Ok(())
+}
+#[test]
+fn a_count_off_follows_its_tracks_through_edits() -> Result<()> {
+    // What is done to the click after another track moved in ahead of it.
+    type Edit = fn(&mut Desk, usize) -> Result<()>;
+    let edits: [(&str, bool, Edit); 6] = [
+        ("nothing", true, |_, _| Ok(())),
+        ("mute", false, |desk, i| {
+            desk.studio.doc.as_mut().unwrap().tracks[i].mute = true;
+            desk.studio.mix();
+            Ok(())
+        }),
+        ("bypass", false, |desk, i| {
+            desk.studio.doc.as_mut().unwrap().tracks[i].inserts[1].bypass = true;
+            desk.studio.update_inserts();
+            Ok(())
+        }),
+        ("plug-in removed", false, |desk, i| {
+            carried(desk, |doc| {
+                doc.tracks[i].inserts.remove(1);
+            })
+        }),
+        ("another kind of pan", false, |desk, i| {
+            carried(desk, |doc| doc.tracks[i].pan = None)
+        }),
+        ("track removed", false, |desk, i| {
+            carried(desk, |doc| {
+                doc.tracks.remove(i);
+            })
+        }),
+    ];
+    for (name, sounds, edit) in edits {
+        let mut desk = clicked(50_000)?;
+        beside_click(&mut desk, &[Insert::new("eq7")], &[])?;
+        count(&mut desk);
+        desk.studio.count.bars = 6;
+        desk.studio.run(Action::Play)?;
+        assert!(loud(&listened(&mut desk, 10)), "{name}");
+        carried(&mut desk, |doc| {
+            doc.tracks.insert(0, Track::auxiliary("First".into()));
+        })?;
+        assert!(loud(&listened(&mut desk, 20)), "{name}");
+        let i = desk.studio.doc.as_ref().unwrap().tracks.len() - 1;
+        edit(&mut desk, i)?;
+        listened(&mut desk, 12);
+        assert_eq!(loud(&listened(&mut desk, 20)), sounds, "{name}");
+        assert!(
+            desk.studio
+                .playback
+                .as_ref()
+                .unwrap()
+                .ctrl
+                .waits
+                .load(Relaxed)
+                > 0
+        );
+    }
+    Ok(())
+}

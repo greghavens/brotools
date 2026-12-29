@@ -109,8 +109,16 @@
 </ul>
 <p>The recording covers the selection only. Without a selection it starts at the cursor, after the pre-roll, and has no post-roll. Loop Record plays the pre-roll before the first pass and has no post-roll. A QuickPunch or TrackPunch pass begins earlier by the pre-roll, unless it begins inside a punch.</p>
 <p>With the cursor at the start of a selection and no loop on, <strong>Play</strong> plays the selection with both around it. When it reaches the end, the cursor returns to the start of the selection. <strong>Stop</strong> takes it to the start of the session. If you move the cursor away first, <strong>Play</strong> starts there, or earlier by the pre-roll, and goes on to the end of the session.</p>
+<h2 id="click">Click</h2>
+<p>Play to a metronome that follows the meter and tempo of the session.</p>
+<ul>
+  <li><p>Choose <strong>Track → Create Click Track</strong>. It adds a small Aux Input track with <strong>Bro Click</strong> on it. Open the plug-in to pick one of five sounds and the levels of accents and beats.</p></li>
+  <li><p>Click <strong>Metronome Click</strong> in the MIDI controls of the transport, or choose <strong>Options → Click</strong>, to turn all clicks on or off.</p></li>
+  <li><p>Double-click it, or choose <strong>Setup → Click/Countoff…</strong>, to hear the click <strong>During Play and Record</strong>, <strong>Only During Record</strong> or <strong>Only During Countoff</strong>.</p></li>
+  <li><p>On a frozen track, clicks that are part of the frozen audio always play with it. These settings change only a <strong>Bro Click</strong> that is not frozen.</p></li>
+</ul>
 <h2 id="count-off">Count Off</h2>
-<p>Give yourself some bars before the session starts to play or record. The count is silent. The transport shows how many beats are left.</p>
+<p>Give yourself some bars before the session starts to play or record. You hear it from the <a href="#click">click</a> track. Without one the count is silent. The transport shows how many beats are left.</p>
 <ul>
   <li><p>Click <strong>Count Off</strong> in the MIDI controls of the transport to turn it on or off.</p></li>
   <li><p>Double-click it, or choose <strong>Setup → Click/Countoff…</strong>, to set 1 to 99 bars. Turn on <strong>Only During Record</strong> to have <strong>Play</strong> alone start at once.</p></li>
@@ -125,7 +133,7 @@
 <p>The current mode is input only. Monitor through the interface if appropriate. The app checks that the planned recording fits one file.</p>
 <p>Keep the shared file with the project.</p>
 <h2 id="midi-keyboards">MIDI keyboards</h2>
-<p>Choose <strong>Setup → MIDI → Input Devices…</strong> and tick the keyboards you want to play. Several can be on at once, and Bro Tools remembers them. A keyboard that you unplug lets go of its notes, and it is found again when you plug it back in. If a cable is out for less than a quarter of a second, that can go unnoticed. Then press and release a key that still sounds.</p>
+<p>Choose <strong>Setup → MIDI → Input Devices…</strong> and tick the keyboards you want to play. Several can be on at once, and Bro Tools remembers them. A keyboard that you unplug lets go of its notes, and it is found again when you plug it back in. If a cable is out for less than a quarter of a second, that can go unnoticed. If a note still sounds then, untick the keyboard, click <strong>OK</strong>, and tick it again.</p>
 <p>Two keyboards of the same model are called, for example, Keys and Keys #2. If both were unplugged at once, Bro Tools may not know which is which. The window then asks you to choose them again. Untick both, click <strong>OK</strong>, open the window again and tick them.</p>
 <p>A MIDI port serves either a keyboard or a control surface. One that is set up in <strong>Setup → Peripherals…</strong> cannot be ticked here.</p>
 <h2 id="takes-and-comping">Takes and comping</h2>
@@ -144,6 +152,7 @@
       <a href="#quickpunch">QuickPunch</a>
       <a href="#trackpunch">TrackPunch</a>
       <a href="#pre-roll-and-post-roll">Pre-roll and post-roll</a>
+      <a href="#click">Click</a>
       <a href="#count-off">Count Off</a>
       <a href="#record-loop-passes">Record loop passes</a>
       <a href="#midi-keyboards">MIDI keyboards</a>

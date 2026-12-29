@@ -59,10 +59,11 @@ fn a_click_turns_it_over_and_two_open_its_options() {
     click(&mut studio, 5.1);
     // Both clicks together leave it as it was.
     assert!(!studio.count.on);
-    let Some(dialogs::Dialog::Count(count)) = &mut studio.dialog else {
+    let Some(dialogs::Dialog::Count(count, click)) = &mut studio.dialog else {
         panic!("no dialog");
     };
     (count.bars, count.recording) = (3, true);
+    click.when = click::When::CountOff;
     let enter = Event::Key {
         key: egui::Key::Enter,
         physical_key: None,
@@ -73,4 +74,5 @@ fn a_click_turns_it_over_and_two_open_its_options() {
     frame(&ctx, &mut studio, vec![enter], 7.);
     assert!(studio.dialog.is_none());
     assert_eq!((studio.count.bars, studio.count.recording), (3, true));
+    assert!(studio.click.on && studio.click.when == click::When::CountOff);
 }

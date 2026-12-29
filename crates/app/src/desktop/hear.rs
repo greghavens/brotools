@@ -482,16 +482,20 @@ impl Studio {
         player: Player,
         last: Option<&mut Playback>,
     ) -> Result<Playback> {
+        self.start_after(player, last, Default::default())
+    }
+    /// The same, after a count-off.
+    pub(super) fn start_after(
+        &mut self,
+        player: Player,
+        last: Option<&mut Playback>,
+        count: stage::Count,
+    ) -> Result<Playback> {
         let out = self.open_out(player.sample_rate())?;
         match last {
             Some(last) => out.follow(player, last),
-            None => out.play(player, None),
+            None => out.play_cued(player, None, None, count),
         }
-    }
-    /// The same, after a count-off of so many frames.
-    pub(super) fn start_after(&mut self, player: Player, wait: u64) -> Result<Playback> {
-        let out = self.open_out(player.sample_rate())?;
-        out.play_cued(player, None, None, wait)
     }
     /// Records and plays from the next block on. Of the armed tracks, those in
     /// `heard` are heard from that block on, the others once they are punched.

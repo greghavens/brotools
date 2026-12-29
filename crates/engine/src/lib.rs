@@ -992,6 +992,15 @@ impl Player {
             }
         }
     }
+    /// Only the beats go on from here, up to the end. Call before it plays.
+    pub fn rest_at(&mut self, frame: u64) {
+        if let Some(graph) = &mut self.graph {
+            graph.rest_at(frame);
+        }
+        if let Some(keys) = &mut self.keys {
+            keys.rest_at(frame);
+        }
+    }
     /// Render into caller storage. Trailing frames and paused blocks are silent.
     pub fn render(&mut self, out: &mut [Frame]) {
         self.render_with(out, &[]);
