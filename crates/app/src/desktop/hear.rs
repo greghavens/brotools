@@ -459,24 +459,22 @@ impl Studio {
     pub(super) fn start(&mut self, player: Player) -> Result<Playback> {
         self.open_out(player.sample_rate())?.play(player, None)
     }
-    /// Records and plays from the next block on. The armed tracks are `heard`
-    /// from the first one, or once they are punched.
+    /// Records and plays from the next block on. Of the armed tracks, those in
+    /// `heard` are heard from that block on, the others once they are punched.
     pub(super) fn start_take(
         &mut self,
         armed: &[Armed],
         player: Player,
         start: u64,
         passes: Option<Passes>,
-        heard: bool,
+        heard: &BTreeSet<usize>,
     ) -> Result<(Multitrack, Playback)> {
         self.open_out(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));
         let mut on = self.arm.only().clone();
         let taken = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
-        if heard {
-            on.extend(&taken);
-        }
+        on.extend(heard);
         let mut ready = list.iter().map(|l| l.track).collect::<BTreeSet<_>>();
         ready.retain(|i| on.contains(i) || taken.contains(i) || self.arm.has(*i));
         if !self.hears_all(&want, &list) {
@@ -527,8 +525,12 @@ impl Studio {
         let on = list.iter().filter(hears).map(|l| l.track);
         let on = on.collect::<BTreeSet<_>>();
         // An armed track is about to be heard, if not now.
+        let soon = match self.tape.mode {
+            live::Mode::Track => self.arm.punchable(),
+            _ => BTreeSet::new(),
+        };
         let ready = list.iter().map(|l| l.track);
-        let ready = ready.filter(|i| on.contains(i) || self.arm.has(*i));
+        let ready = ready.filter(|i| on.contains(i) || self.arm.has(*i) || soon.contains(i));
         let ready = ready.collect::<BTreeSet<_>>();
         let needed = taking || !ready.is_empty();
         let now = Tried {
