@@ -7,11 +7,10 @@ use super::{
     exactly, identity,
     tree::{self, Node, Part},
 };
-use brotools_engine::{broadcast, file_sha256, inspect_wav};
+use brotools_engine::{Result, broadcast, file_sha256, inspect_wav, sha256};
 use hound::SampleFormat;
 use std::{
     collections::{BTreeMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +21,10 @@ const RECORD: u16 = 0x1003;
 const CLIPS: u16 = 0x262a;
 const CLIP: u16 = 0x2629;
 const ALONE: &str = "new recording, the session has none of the same kind to go by";
+const LARGE: &str = "new recording, the session file would get too large";
+/// Records and clips that new ones are made from are not larger. The records of
+/// five real sessions take 329 bytes at most.
+const LARGEST: usize = 1 << 14;
 /// Names of files, next to those of folders and volumes.
 const FILE: u8 = 2;
 const WAVE: &[u8; 4] = b"EVAW";
@@ -37,7 +40,8 @@ const EPOCH: u64 = 11_644_473_600;
 /// A recording that the document does not list yet.
 pub(super) struct New {
     pub sha256: Option<String>,
-    /// Where the first clip of it would start with all of its material.
+    /// Where the first clip of it would start with all of its material. Files
+    /// that say nothing about their time are listed with this one.
     pub start: u64,
 }
 /// Where new recordings went in the list, and their contents.
@@ -50,6 +54,8 @@ pub(super) struct Shelf<'a> {
     pub home: &'a Path,
     /// By name in small letters.
     pub local: BTreeMap<String, Vec<PathBuf>>,
+    /// The times that an earlier save gave to recordings, by their identity.
+    pub times: BTreeMap<[u8; 16], u64>,
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
@@ -75,10 +81,10 @@ fn text(name: &str) -> Vec<u8> {
     [&(name.len() as u32).to_le_bytes(), name.as_bytes()].concat()
 }
 /// Eight bytes that are the same for the same file.
-fn mixed(from: impl Hash) -> [u8; 8] {
-    let mut hash = DefaultHasher::new();
-    from.hash(&mut hash);
-    hash.finish().to_le_bytes()
+fn mixed(part: u8, contents: &str, name: &str) -> [u8; 8] {
+    let hash = sha256(format!("{part} {contents} {name}").as_bytes());
+    let first = u64::from_str_radix(&hash[..16], 16);
+    first.unwrap_or_default().to_be_bytes()
 }
 /// The date as the document has it, in steps of 100 ns.
 fn filed(at: SystemTime) -> Option<[u8; 8]> {
@@ -197,6 +203,8 @@ impl Facts {
         shelf: &Shelf,
         rate: u32,
     ) -> std::result::Result<Self, &'static str> {
+        let nameless = "new recording, the name of the program that made it is not plain text";
+        let foreign = "new recording, its material number is of an unknown kind";
         let odd = "new recording, not a WAV file that can be described";
         let away = "new recording, not in the folder with the recordings of the session";
         let file = shelf.find(media).ok_or(away)?;
@@ -215,25 +223,33 @@ impl Facts {
             Some(sha256) => sha256.clone(),
             None => file_sha256(file).map_err(|_| odd)?,
         };
-        let time = found.as_ref().map_or(new.start, |f| f.time_reference);
-        let umid = found.as_ref().map_or([0; 64], |f| f.umid);
-        let maker = found.map(|f| f.originator);
-        let plain = |m: &String| !m.is_empty() && m.bytes().all(|b| (32..127).contains(&b));
-        let maker = maker.filter(plain).unwrap_or("Bro Tools".into());
-        // A file without a material number gets one that stays the same.
-        let made = |part: u8| mixed((part, &sha256, name));
-        let half = |at: usize| umid[at..].first_chunk::<8>().copied();
-        let own = umid[..16] == LABEL && umid[23] == 0 && umid[16..32] != [0; 16];
-        let mut material = [made(0), made(1)];
-        material[0][7] = 0;
-        if let (true, Some(a), Some(b)) = (own, half(16), half(24)) {
-            material = [a, b];
-        }
+        let made = |part| mixed(part, &sha256, name);
         let mut own_id = [0; 16];
         own_id[..8].copy_from_slice(&made(2));
         own_id[8..].copy_from_slice(&made(3));
         own_id[6] = own_id[6] & 0x0f | 0x40;
         own_id[8] = own_id[8] & 0x3f | 0x80;
+        // A file without a time keeps the one it was first saved with, wherever
+        // its clips go afterwards.
+        let guess = || *shelf.times.get(&own_id).unwrap_or(&new.start);
+        let time = found.as_ref().map_or_else(guess, |f| f.time_reference);
+        let umid = found.as_ref().map_or([0; 64], |f| f.umid);
+        // Nothing is claimed about a file that does not say who made it. One
+        // record of the five sessions is without a name as well.
+        let maker = found.map_or(Some(String::new()), |f| f.originator);
+        let plain = |m: &String| m.bytes().all(|b| (32..127).contains(&b));
+        let maker = maker.filter(plain).ok_or(nameless)?;
+        // A file without a material number gets a new one that stays the same.
+        let mut material = [made(0), made(1)];
+        material[0][7] = 0;
+        if umid != [0; 64] {
+            let half = |at: usize| umid[at..].first_chunk::<8>().copied();
+            let own = umid[..16] == LABEL && umid[23] == 0 && umid[16..32] != [0; 16];
+            let (true, Some(a), Some(b)) = (own, half(16), half(24)) else {
+                return Err(foreign);
+            };
+            material = [a, b];
+        }
         Ok(Self {
             name: name.into(),
             channels: spec.channels.try_into().map_err(|_| odd)?,
@@ -258,12 +274,17 @@ impl Facts {
         if form.get(4..6) != Some(&[self.channels, self.bits]) {
             return false;
         }
-        let [file] = shelf.named(&doc.media[n].name) else {
+        let media = &doc.media[n];
+        let [file] = shelf.named(&media.name) else {
             return false;
         };
-        inspect_wav(file).is_ok_and(|(spec, _)| {
-            let bits = spec.bits_per_sample == u16::from(self.bits);
-            bits && spec.sample_format == self.format
+        inspect_wav(file).is_ok_and(|(spec, frames)| {
+            // It has to be the file that the record is about.
+            let own = (spec.channels, spec.sample_rate, frames)
+                == (media.channels.into(), media.rate, media.frames);
+            let same =
+                (spec.bits_per_sample, spec.sample_format) == (self.bits.into(), self.format);
+            own && media.rate == doc.rate && same
         })
     }
     /// A clip of the whole recording for each channel.
@@ -409,12 +430,14 @@ fn ordinary(row: &Node) -> bool {
 }
 
 /// Puts recordings into the document, each with a clip for every channel. Gives
-/// back where they went, and those it could not take with the reason.
+/// back where they went, and those it could not take with the reason. They take
+/// up no more than `room` bytes.
 pub(super) fn add(
     tree: &mut tree::Document,
     doc: &Document,
     new: &BTreeMap<PathBuf, New>,
     shelf: &Shelf,
+    mut room: usize,
 ) -> (Added, Refused) {
     let mut refused = Refused::new();
     let mut taken = Vec::new();
@@ -465,17 +488,27 @@ pub(super) fn add(
         let alike = |n: &usize| facts.like(doc, &rows, *n, shelf);
         let made = || {
             // The last ones are the closest in time.
-            let all = (0..rows.len()).rev().filter(alike);
+            let small = |n: &usize| rows[*n].size() <= LARGEST;
+            let all = (0..rows.len()).rev().filter(small).filter(alike);
             let mut all = all.filter_map(|n| Some((n, Layout::of(rows[n], n)?)));
             let (n, layout) = all.next()?;
             let record = facts.record(rows[n], &layout, number)?;
             let mut fit = doc.clips.iter().zip(&cuts);
-            let model = fit.find(|(c, row)| alike(&c.media) && ordinary(row))?.1;
+            let model = fit
+                .find(|(c, row)| row.size() <= LARGEST && ordinary(row) && alike(&c.media))?
+                .1;
             let clips = facts.clips(model, number, &used)?;
             Some((record, clips))
         };
         match made().filter(|_| clear) {
             Some((record, rows)) => {
+                let clips_size = rows.iter().map(|r| r.1.size()).sum::<usize>();
+                let size = record.size() + clips_size + facts.name.len() + 13;
+                let Some(left) = room.checked_sub(size) else {
+                    refused.push((facts.name.clone(), LARGE));
+                    continue;
+                };
+                room = left;
                 added.insert(media.to_path_buf(), (number, facts.sha256.clone()));
                 records.push(record);
                 listed.push(facts.name.as_str());
@@ -514,4 +547,50 @@ fn put(
     *tree.table(LIST).ok()? = list;
     *tree.table(CLIPS).ok()? = cut;
     Some(())
+}
+
+/// The places of a record that hold the date and the time.
+fn stamps(record: &Node, number: usize) -> Option<(Layout, &Vec<u8>)> {
+    let layout = Layout::of(record, number)?;
+    let about = record.of(0x2106).next()?;
+    match about.parts.first()? {
+        Part::Bytes(head) => Some((layout, head)),
+        Part::Node(_) => None,
+    }
+}
+/// The time each recording is listed with, by its identity.
+pub(super) fn times(raw: &[u8]) -> Result<BTreeMap<[u8; 16], u64>> {
+    let tree = tree::Document::read(raw)?;
+    let lists = tree.tables.iter().filter(|t| t.kind == LIST);
+    let records = lists.flat_map(|t| t.of(RECORD).enumerate());
+    let time = |(n, record): (usize, &Node)| {
+        let (layout, head) = stamps(record, n)?;
+        let mut time = [0; 8];
+        let from = head.get(layout.field + 38..layout.end - 9)?;
+        time.get_mut(..from.len())?.copy_from_slice(from);
+        Some((*head.last_chunk()?, u64::from_le_bytes(time)))
+    };
+    Ok(records.filter_map(time).collect())
+}
+/// Gives the records behind the first `old` ones the dates that their files
+/// have now. `files` has them by name.
+pub(super) fn redate(raw: Vec<u8>, old: &[u8], files: &BTreeMap<&str, &Path>) -> Result<Vec<u8>> {
+    let mut before = tree::Document::read(old)?;
+    let old = before.table(LIST).map_or(0, |t| t.of(RECORD).count());
+    let doc = Document::decode(&raw)?;
+    if doc.media.len() == old {
+        return Ok(raw);
+    }
+    let mut tree = tree::Document::read(&raw)?;
+    let rows = tree.table(LIST)?.nodes().filter(|n| n.kind == RECORD);
+    for (n, (row, media)) in rows.zip(&doc.media).enumerate().skip(old) {
+        let unknown = || format!("the record of {} has an unknown layout", media.name);
+        let file = files.get(&*media.name).ok_or_else(unknown)?;
+        let date = filed(std::fs::metadata(file)?.modified()?).ok_or_else(unknown)?;
+        let (Layout { maker, end, .. }, _) = stamps(row, n).ok_or_else(unknown)?;
+        let head = row.child(0x2106)?.head(end)?;
+        head[maker - 20..maker - 12].copy_from_slice(&date);
+        head[end - 8..end].copy_from_slice(&date);
+    }
+    tree.write()
 }
