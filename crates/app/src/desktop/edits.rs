@@ -169,8 +169,19 @@ fn hidden(doc: &Session, clips: &Clips) -> Result<bool> {
     let whole = doc.whole_clips(clips)?;
     Ok(whole.iter().any(|c| !doc.is_shown(c.0)))
 }
-const HIDDEN: &str = "these clips go on in hidden tracks. Show those first.";
+pub(super) const HIDDEN: &str = "these clips go on in hidden tracks. Show those first.";
 impl Area {
+    /// Clips with any part in the range.
+    fn touched(&self, doc: &Session) -> Clips {
+        let mut clips = Clips::new();
+        for &t in &self.tracks {
+            let rows = doc.tracks[t].clips.iter().enumerate();
+            let hit = rows
+                .filter(|(_, c)| c.start < self.range.end && self.range.start < c.start + c.frames);
+            clips.extend(hit.map(|(j, _)| (t, j)));
+        }
+        clips
+    }
     fn whole(&self) -> Result<&Clips> {
         match self.clips.is_empty() {
             true => Err("select one or more whole clips first".into()),
@@ -416,9 +427,10 @@ fn repeat_members(doc: &mut Session, area: &Area, times: u32) -> Result<Range<u6
     }
     area.whole()?;
     let audio = clipboard::Audio::members(doc, area)?;
+    let tracks = area.tracks.iter().copied().collect::<Vec<_>>();
     let mut at = area.range.end;
     for _ in 0..times {
-        audio.put(doc, &area.tracks, at)?;
+        audio.put(doc, &tracks, at)?;
         at = at
             .checked_add(area.range.end - area.range.start)
             .ok_or("the copies exceed the timeline")?;
@@ -491,6 +503,15 @@ impl Studio {
             hidden: hidden(doc, &clips)?,
             clips,
         })
+    }
+    /// The same for an edit. What belongs to a picked clip changes as one, so
+    /// all of it has to show.
+    fn work(&self) -> Result<Area> {
+        let area = self.area()?;
+        match area.hidden && !self.ranged() {
+            true => Err(HIDDEN.into()),
+            false => Ok(area),
+        }
     }
     /// Audio tracks that the cursor stands on.
     fn under_cursor(&self) -> Result<BTreeSet<usize>> {
@@ -635,29 +656,29 @@ impl Studio {
         let shuffle = self.mode == tools::Mode::Shuffle;
         Ok(match command {
             Command::EditLock => {
-                let on = doc.toggle_edit_lock(self.area()?.whole()?)?;
+                let on = doc.toggle_edit_lock(self.work()?.whole()?)?;
                 if on { "Edit locked" } else { "Edit unlocked" }.into()
             }
             Command::TimeLock => {
-                let on = doc.toggle_time_lock(self.area()?.whole()?)?;
+                let on = doc.toggle_time_lock(self.work()?.whole()?)?;
                 if on { "Time locked" } else { "Time unlocked" }.into()
             }
             Command::Front(true) => {
-                doc.bring_to_front(self.area()?.whole()?)?;
+                doc.bring_to_front(self.work()?.whole()?)?;
                 "Brought to front".into()
             }
             Command::Front(false) => {
-                doc.send_to_back(self.area()?.whole()?)?;
+                doc.send_to_back(self.work()?.whole()?)?;
                 "Sent to back".into()
             }
             Command::Mute => {
-                let whole = doc.whole_clips(self.area()?.whole()?)?;
+                let whole = doc.whole_clips(self.work()?.whole()?)?;
                 let on = whole.iter().any(|&(t, c)| !doc.tracks[t].clips[c].muted);
                 set_muted(doc, &whole, on, self.editing.allow)?;
                 if on { "Muted" } else { "Unmuted" }.into()
             }
             Command::Delete => {
-                let area = self.area()?;
+                let area = self.work()?;
                 self.delete(doc, &area, shuffle)?;
                 "Cleared".into()
             }
@@ -688,7 +709,7 @@ impl Studio {
                 let by = i64::try_from(by).map_err(|_| "move exceeds the timeline")?;
                 let one = (*track, *clip);
                 let clips = match self.selection == Some(one) && !self.ranged() {
-                    true => self.area()?.whole()?.clone(),
+                    true => self.work()?.whole()?.clone(),
                     false => Clips::from([one]),
                 };
                 if hidden(doc, &clips)? {
@@ -698,7 +719,7 @@ impl Studio {
                 "Moved".into()
             }
             Command::SeparateOnGrid(ahead) => {
-                let area = self.area()?;
+                let area = self.work()?;
                 let rate = doc.sample_rate;
                 let ahead = self.frames_of(*ahead);
                 // The lines whose cuts come to lie inside the selection.
@@ -716,13 +737,13 @@ impl Studio {
                 "Separated on the grid".into()
             }
             Command::Heal => {
-                let area = self.area()?;
+                let area = self.work()?;
                 let count = doc.heal_separation(&area.tracks, area.range)?;
                 let s = if count == 1 { "" } else { "s" };
                 format!("Healed {count} separation{s}").as_str().into()
             }
             Command::Consolidate => {
-                let area = self.area()?;
+                let area = self.work()?;
                 let range = area.range.clone();
                 let now = self.doc.as_ref().ok_or("open a session")?;
                 let reserved = self.history.reserved(&self.path, now);
@@ -739,47 +760,49 @@ impl Studio {
                 match *cut {
                     Cut::ToSelection => {
                         let area = self.area()?;
+                        if hidden(doc, &area.touched(doc))? {
+                            return Err(HIDDEN.into());
+                        }
                         doc.trim_clips(&area.tracks, Trim::To(area.range))?;
                     }
-                    Cut::StartToInsertion => {
-                        doc.trim_clips(&self.under_cursor()?, Trim::StartTo(self.cursor))?;
-                    }
-                    Cut::EndToInsertion => {
-                        doc.trim_clips(&self.under_cursor()?, Trim::EndTo(self.cursor))?;
+                    Cut::StartToInsertion | Cut::EndToInsertion => {
+                        let tracks = self.under_cursor()?;
+                        let hit = |&t: &usize| Some((t, top(&doc.tracks[t].clips, self.cursor)?));
+                        if hidden(doc, &tracks.iter().filter_map(hit).collect())? {
+                            return Err(HIDDEN.into());
+                        }
+                        let to = match cut {
+                            Cut::StartToInsertion => Trim::StartTo(self.cursor),
+                            _ => Trim::EndTo(self.cursor),
+                        };
+                        doc.trim_clips(&tracks, to)?;
                     }
                     Cut::Fill(start, end) => {
-                        let area = self.area()?;
-                        let mut clips = Clips::new();
-                        for &t in &area.tracks {
-                            let rows = doc.tracks[t].clips.iter().enumerate();
-                            let hit = rows.filter(|(_, c)| {
-                                c.start < area.range.end && area.range.start < c.start + c.frames
-                            });
-                            clips.extend(hit.map(|(j, _)| (t, j)));
-                        }
+                        let area = self.work()?;
+                        let clips = area.touched(doc);
                         let reach = (start, end, area.range);
                         self.draw_out(doc, pool, &clips, &reach)?;
                     }
                     Cut::File(start, end) => {
                         let reach = (start, end, 0..u64::MAX);
-                        self.draw_out(doc, pool, self.area()?.whole()?, &reach)?;
+                        self.draw_out(doc, pool, self.work()?.whole()?, &reach)?;
                     }
                 }
                 "Trimmed".into()
             }
             Command::Snap(to) => {
-                doc.snap_clips(self.area()?.whole()?, *to)?;
+                doc.snap_clips(self.work()?.whole()?, *to)?;
                 let mut done = Done::from("Snapped");
                 // Tracks move apart, so a range no longer fits all of them.
                 if self.ranged() {
-                    let moved = doc.clip_range(&self.area()?.clips)?;
+                    let moved = doc.clip_range(&self.work()?.clips)?;
                     done.range = Some(moved);
                 }
                 done
             }
             Command::Shift(by) => {
                 let mut done = Done::from("Shifted");
-                let area = self.area()?;
+                let area = self.work()?;
                 if self.ranged() {
                     done.range = Some(doc.shift_range(&area.tracks, area.range, *by)?);
                 } else {
@@ -788,7 +811,7 @@ impl Studio {
                 done
             }
             Command::Repeat(times) => {
-                let area = self.area()?;
+                let area = self.work()?;
                 let made = match self.ranged() || !strangers(doc, &area) {
                     true => doc.repeat_range(&area.tracks, area.range, *times, shuffle)?,
                     false if shuffle => {
@@ -808,12 +831,12 @@ impl Studio {
                 }
             }
             Command::Silence => {
-                let area = self.area()?;
+                let area = self.work()?;
                 doc.insert_silence(&area.tracks, area.range, shuffle)?;
                 "Inserted silence".into()
             }
             Command::Group => {
-                let area = self.area()?;
+                let area = self.work()?;
                 doc.group_clips(&area.tracks, area.range.clone(), None)?;
                 Done {
                     range: Some(area.range),
@@ -821,11 +844,11 @@ impl Studio {
                 }
             }
             Command::Ungroup { all } => {
-                doc.ungroup_clips(self.area()?.whole()?, *all)?;
+                doc.ungroup_clips(self.work()?.whole()?, *all)?;
                 self.kept("Ungrouped")?
             }
             Command::Regroup => {
-                let area = self.area()?;
+                let area = self.work()?;
                 let clips = area.whole()?;
                 doc.regroup_clips(clips)?;
                 Done {
@@ -834,7 +857,7 @@ impl Studio {
                 }
             }
             Command::Loop(to, fade) => {
-                let area = self.area()?;
+                let area = self.work()?;
                 let clips = area.whole()?;
                 doc.loop_clips(clips, *to, *fade)?;
                 // The first pass keeps its place among the clips.
@@ -844,7 +867,7 @@ impl Studio {
                 }
             }
             Command::Unloop(how) => {
-                doc.unloop_clips(self.area()?.whole()?, *how)?;
+                doc.unloop_clips(self.work()?.whole()?, *how)?;
                 self.kept("Unlooped")?
             }
             Command::Rename(names) => {
@@ -854,7 +877,7 @@ impl Studio {
                 "Renamed".into()
             }
             Command::ClearGain => {
-                doc.clear_clip_gain(self.area()?.whole()?)?;
+                doc.clear_clip_gain(self.work()?.whole()?)?;
                 "Cleared clip gain".into()
             }
             Command::Sync => {
@@ -862,19 +885,19 @@ impl Studio {
                 "Identified the sync point".into()
             }
             Command::Unsync => {
-                doc.remove_sync_points(self.area()?.whole()?)?;
+                doc.remove_sync_points(self.work()?.whole()?)?;
                 "Removed the sync point".into()
             }
             Command::Quantize => {
-                doc.quantize_clips(self.area()?.whole()?, self.grid_value())?;
+                doc.quantize_clips(self.work()?.whole()?, self.grid_value())?;
                 let mut done = Done::from("Quantized to the grid");
                 if self.ranged() {
-                    done.range = Some(doc.clip_range(&self.area()?.clips)?);
+                    done.range = Some(doc.clip_range(&self.work()?.clips)?);
                 }
                 done
             }
             Command::ToMain => {
-                let area = self.area()?;
+                let area = self.work()?;
                 let mut takes = std::collections::BTreeMap::new();
                 for &t in &area.tracks {
                     if let Some(take) = doc.tracks[t].take.filter(|t| t.lane != 0) {
@@ -1055,7 +1078,11 @@ impl Studio {
             if last.lost {
                 return Err("the clips on the track of that selection have changed".into());
             }
-            // It can have been moved or trimmed since.
+            // It can have been moved or trimmed since, or hidden.
+            let doc = self.doc.as_ref().ok_or("open a session")?;
+            if !board::seen(doc, t) {
+                return Err(HIDDEN.into());
+            }
             self.pick_clip(t, c);
             let now = self.area()?.span();
             self.mark(now)?;
