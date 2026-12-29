@@ -457,13 +457,20 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
     if gone.iter().any(|n| numbers.several.contains(n)) {
         return Err(unknown());
     }
-    let left = |of, old: usize| {
-        let stay = match of {
-            Of::Tracks => &stay,
-            Of::Audio => &sound,
-            Of::Midi => &notes,
+    // How many stay ahead of each.
+    let ahead = |stay: &[bool]| {
+        let mut left = 0;
+        let count = |stay: &bool| {
+            left += usize::from(*stay);
+            left - usize::from(*stay)
         };
-        stay[..old].iter().filter(|s| **s).count()
+        stay.iter().map(count).collect::<Vec<_>>()
+    };
+    let (tracks, sound, notes) = (ahead(&stay), ahead(&sound), ahead(&notes));
+    let left = |of, old: usize| match of {
+        Of::Tracks => tracks[old],
+        Of::Audio => sound[old],
+        Of::Midi => notes[old],
     };
     for (at, bytes) in numbers.renewed(left)? {
         cuts.put(at, &bytes);
