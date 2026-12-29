@@ -1,6 +1,7 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod arm;
 mod automation;
+mod beats;
 mod board;
 mod clip_view;
 mod clipboard;
@@ -929,6 +930,7 @@ impl Studio {
                     timecode: Default::default(),
                     pan_depth: Default::default(),
                     bit_depth: Depth::Int24,
+                    song: None,
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -2725,6 +2727,7 @@ fn blank() -> Session {
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        song: None,
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3247,6 +3250,7 @@ mod tests {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             version: 1,
             sample_rate: 48000,
             locations: vec![],
