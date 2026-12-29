@@ -1042,11 +1042,23 @@ fn one_failed_correction_leaves_every_track_as_captured() -> Result<()> {
     };
     let unwritten = Err("disk full".to_owned());
     let none = Reserved::default();
-    let fixed = correct(&vec![unwritten, Ok((good.clone(), None))], warp, &none).unwrap();
-    assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.0.is_file());
+    let fixed = correct(
+        &[(0, unwritten), (1, Ok(vec![(good.clone(), None)]))],
+        warp,
+        &none,
+    )
+    .unwrap();
+    assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap()[0].0.0.is_file());
     let before = std::fs::read_dir(dir.path())?.count();
     let missing = dir.path().join("Missing.wav");
-    assert!(correct(&vec![Ok((good, None)), Ok((missing, None))], warp, &none).is_none());
+    assert!(
+        correct(
+            &[(0, Ok(vec![(good, None)])), (1, Ok(vec![(missing, None)]))],
+            warp,
+            &none
+        )
+        .is_none()
+    );
     assert_eq!(std::fs::read_dir(dir.path())?.count(), before);
     Ok(())
 }
@@ -1321,6 +1333,50 @@ fn both_files_of_a_drifting_take_are_corrected_alike() -> Result<()> {
     assert_eq!(doc.tracks[0].name, "Wide in time");
     assert_eq!(both_sides("Mr.Lee"), "Mr.Lee");
     assert!(doc.tracks[0].clips[0].right.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_side_without_the_other_is_not_corrected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut armed = arm(dir.path(), &[Inputs::Stereo(0, 1), Inputs::Mono(1)]);
+    armed[0].right = Some(dir.path().join("Right.wav"));
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, None, None)?;
+    push(&mut capture, &block(2, 0..5000));
+    let takes = takes(take.finish());
+    let (left, mono) = (takes[0].path.clone(), takes[1].path.clone());
+    // The right side never reached the disk.
+    let sides = together(vec![Ok((left.clone(), None)), Err("lost".into())]);
+    let list = [(7, sides), (8, together(vec![Ok((mono, None))]))];
+    let warp = retime::Warp {
+        origin: 0.,
+        lead: 0,
+        step: 1.0005,
+    };
+    let fixed = correct(&list, warp, &Reserved::default()).unwrap();
+    assert!(fixed[0].is_none() && fixed[1].as_ref().is_some_and(|f| f.len() == 1));
+    // Both raw files are still there, and only the whole take has a copy.
+    assert!(left.exists() && armed[0].right.as_ref().unwrap().exists());
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 4);
+    Ok(())
+}
+
+#[test]
+fn split_files_are_limited_as_the_mono_files_they_are() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut armed = arm(dir.path(), &[Inputs::Stereo(0, 1), Inputs::Mono(1)]);
+    let long = Some(Passes {
+        frames: 4 * 3600 * 48000,
+        count: 1,
+    });
+    assert_eq!(widest(&armed), 2);
+    assert!(Multitrack::prepare(&armed, 2, 48000, 0, long, None).is_err());
+    armed[0].right = Some(dir.path().join("Right.wav"));
+    assert_eq!(widest(&armed), 1);
+    let shared = Shared::new(&armed, 48000, None, None);
+    assert_eq!(shared.ceiling, record::riff_limit(1));
+    let (take, _) = Multitrack::prepare(&armed, 2, 48000, 0, long, None)?;
+    take.cancel();
     Ok(())
 }
 
