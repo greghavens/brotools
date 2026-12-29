@@ -6,7 +6,7 @@ use brotools_engine::timecode::Timecode;
 use brotools_engine::{Container, Depth, Reserved, WavTake};
 use cpal::Sample;
 use listen::Ear;
-use overdub::Clock;
+use overdub::{Clock, Fit};
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
 use stage::Line;
@@ -14,10 +14,10 @@ use std::{
     collections::BTreeSet,
     io::{Seek, Write},
     sync::{
-        OnceLock,
+        Mutex, MutexGuard, OnceLock,
         atomic::{
             AtomicU32,
-            Ordering::{Acquire, Release},
+            Ordering::{AcqRel, Acquire, Release},
         },
     },
 };
@@ -92,11 +92,15 @@ pub fn widest(armed: &[Armed]) -> u16 {
     files.map(|(_, channels)| channels).max().unwrap_or(1)
 }
 
+/// A block came up to the limit, so from then on it can only become less.
+const SHUT: u64 = 1 << 63;
+
 /// What one take shares between its callback, its writer and the desktop.
 pub struct Shared {
     passes: Option<Passes>,
     clock: Option<Arc<Clock>>,
     /// Captured frames after which the take is complete.
+    /// Perhaps with `SHUT`.
     limit: AtomicU64,
     /// Most frames any of the files can hold.
     ceiling: u64,
@@ -124,6 +128,9 @@ pub struct Shared {
     /// It does so now.
     #[cfg(test)]
     waits: AtomicBool,
+    /// The lead and drift that set the end. Estimates go on moving, but the
+    /// take is placed by these, as it holds no more. The callback never looks.
+    ended: Mutex<Option<Fit>>,
     /// The output that the session plays on.
     output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
@@ -155,6 +162,7 @@ impl Shared {
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            ended: Mutex::default(),
             output: OnceLock::new(),
             reserved: OnceLock::new(),
             code: OnceLock::new(),
@@ -167,6 +175,10 @@ impl Shared {
             #[cfg(test)]
             waits: AtomicBool::new(false),
         }
+    }
+    /// Captured frames that end the take.
+    fn limit(&self) -> u64 {
+        self.limit.load(Acquire) & !SHUT
     }
     fn rolls(&self) -> [u64; 2] {
         self.clock.as_ref().map_or([0; 2], |c| c.rolls)
@@ -191,7 +203,9 @@ impl Shared {
         total.min(self.clock.as_ref().map_or(u64::MAX, |c| c.span()))
     }
     fn lead(&self) -> i64 {
-        self.clock.as_ref().and_then(|c| c.lead()).unwrap_or(0)
+        let kept = self.ended().as_ref().map(|e| e.lead);
+        let lead = kept.or_else(|| self.clock.as_ref()?.lead());
+        lead.unwrap_or(0)
     }
     /// The device reported trouble, which no longer matters after the end.
     pub fn fault(&self, kind: cpal::ErrorKind) {
@@ -209,7 +223,7 @@ impl Shared {
         {
             clock.missed_input(frames);
         }
-        if frames < self.limit.load(Relaxed) && !self.notices.add(kind, count, frames) {
+        if frames < self.limit() && !self.notices.add(kind, count, frames) {
             self.failed.store(true, Release);
         }
     }
@@ -223,23 +237,98 @@ impl Shared {
         if clock.cut(self.total()) {
             self.failed.store(true, Release);
         }
-        if self.frames.load(Acquire) >= self.limit.load(Relaxed) {
+        let span = self.span();
+        if span == u64::MAX || !clock.given(span) {
             return;
         }
-        let span = self.span();
-        if span != u64::MAX
-            && clock.given(span)
-            && let Some(mut end) = clock.captured_by(span)
-        {
-            if !clock.settled() {
-                // Allow for the first estimates being off.
-                end = end.saturating_add(u64::from(self.rate / 10));
-            }
-            if end < self.ceiling {
+        let Some((lead, by)) = clock.ending() else {
+            return;
+        };
+        let settled = clock.settled();
+        // Allow for the first estimates being off.
+        let spare = if settled { 0 } else { self.rate / 10 };
+        let warp = by.map(|f| f.warp);
+        let first = clock.reach(span, lead, warp).saturating_add(spare.into());
+        let holds = |frames: u64| self.holds(lead, warp, frames);
+        let mut ended = self.ended();
+        let mut old = self.limit.load(Acquire);
+        // Only the callback interferes, and only within one block.
+        loop {
+            let most = old & !SHUT;
+            let taken = self.frames.load(Acquire);
+            let shut = old & SHUT != 0 || taken >= most;
+            // A slow writer may set the end below what was captured. The last
+            // block may still be on its way, unless the take was stopped.
+            let have = match self.stop.load(SeqCst) && !self.busy.load(SeqCst) {
+                true => self.frames.load(Acquire),
+                false => taken.max(most),
+            };
+            // Once capture came up to the end, what set it stays, unless a gap
+            // moved the take and enough was captured for that.
+            let fit = match *ended {
+                _ if !shut => by.filter(|_| settled),
+                Some(fit) if clock.still(&fit) || !holds(have) => Some(fit),
+                None if !settled || !holds(have) => None,
+                _ => by,
+            };
+            let new = fit.map_or(first, |f| clock.reach(span, f.lead, Some(f.warp)));
+            let new = new.min(if shut { most } else { self.ceiling });
+            if new < self.ceiling {
                 self.open.store(false, Release);
             }
-            self.limit.store(end.min(self.ceiling), Release);
+            let set = new | old & SHUT;
+            match self.limit.compare_exchange(old, set, AcqRel, Acquire) {
+                Ok(_) => {
+                    *ended = fit;
+                    return;
+                }
+                Err(now) => old = now,
+            }
         }
+    }
+    /// So many captured frames hold all of the take itself, if these place it.
+    fn holds(&self, lead: i64, warp: Option<retime::Warp>, frames: u64) -> bool {
+        let needed = i128::from(self.needed());
+        let reaches = |frames: u64, lead: i64| i128::from(frames) - i128::from(lead) >= needed;
+        let fixed = warp.filter(|w| self.corrects(w, frames));
+        reaches(frames, lead) && fixed.is_none_or(|w| reaches(w.length(frames), w.lead))
+    }
+    /// A take of so many captured frames is brought onto the playback clock.
+    fn corrects(&self, warp: &retime::Warp, frames: u64) -> bool {
+        // A gap cannot be stretched away, unless it follows the take.
+        let whole = || {
+            let held = i128::from(warp.length(frames)) - i128::from(warp.lead);
+            let heard = held.clamp(0, i128::from(self.needed())) as u64;
+            let read = warp.first(self.rolls()[0])..warp.needed(heard).min(frames) as i64;
+            let clock = self.clock.as_ref();
+            clock.is_some_and(|c| !c.broken(heard, read))
+        };
+        self.drifts(warp, frames) && warp.plausible() && whole()
+    }
+    /// Under half a millisecond may be nothing but timing noise.
+    fn drifts(&self, warp: &retime::Warp, frames: u64) -> bool {
+        warp.slip(frames) >= f64::from(self.rate) / 2000.
+    }
+    /// What set the end. Never for a callback.
+    fn ended(&self) -> MutexGuard<'_, Option<Fit>> {
+        self.ended.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// How many frames the callback, about to add `count` to those `taken`, has
+    /// room for if `limit` is where it saw the end.
+    fn room(&self, limit: u64, taken: u64, count: u64) -> u64 {
+        let left = |limit: u64| (limit & !SHUT).saturating_sub(taken);
+        // Behind what was left out nothing is added, wherever the end is now.
+        if count < left(limit) || limit & SHUT != 0 {
+            return left(limit);
+        }
+        // What is left out cannot come back, so from here on the writer must
+        // not put the end off. This tells where it is now.
+        let left = left(self.limit.fetch_or(SHUT, AcqRel));
+        if count < left {
+            // It was just put off to behind this block, so nothing is left out.
+            self.limit.fetch_and(!SHUT, AcqRel);
+        }
+        left
     }
 }
 
@@ -303,11 +392,10 @@ impl Capture {
         if shared.failed.load(Relaxed) {
             return;
         }
-        let room = shared
-            .limit
-            .load(Acquire)
-            .saturating_sub(shared.frames.load(Relaxed));
         let frames = data.chunks_exact(self.channels);
+        let taken = shared.frames.load(Relaxed);
+        let limit = shared.limit.load(Acquire);
+        let room = shared.room(limit, taken, frames.len() as u64);
         let mut count = frames
             .len()
             .min(usize::try_from(room).unwrap_or(usize::MAX));
@@ -1018,7 +1106,7 @@ impl Multitrack {
     }
     /// The planned passes are complete, or the transport moved.
     pub fn reached_out(&self) -> bool {
-        self.frames() >= self.shared.limit.load(Relaxed)
+        self.frames() >= self.shared.limit()
     }
     /// Timeline position, with the current pass and pass count.
     pub fn pass_position(&self) -> (u64, Option<(u32, u32)>) {
@@ -1161,24 +1249,24 @@ impl Multitrack {
         if clock.is_some_and(|c| c.lead().is_none()) {
             add(&mut notices, "latency not measured");
         }
-        let fit = clock.and_then(|c| c.warp());
-        // Under half a millisecond may be nothing but timing noise.
-        let warp = fit.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
+        // What set the end of the take also places it.
+        let ended = *self.shared.ended();
+        let last = clock.and_then(|c| c.warp());
+        // Unless the devices turned out to disagree too much.
+        let odd = last.is_some_and(|w| !w.plausible());
+        let fit = ended.filter(|_| !odd).map(|e| e.warp).or(last);
+        let lead = self.shared.lead();
+        let warp = fit.filter(|w| self.shared.drifts(w, frames));
         let mut fixed = None;
-        // A gap cannot be stretched away, unless it follows the take.
-        let whole = |w: &retime::Warp| {
-            let held = i128::from(w.length(frames)) - i128::from(w.lead);
-            let heard = held.clamp(0, i128::from(self.shared.needed())) as u64;
-            let read = w.first(self.shared.rolls()[0])..w.needed(heard).min(frames) as i64;
-            clock.is_some_and(|c| !c.broken(heard, read))
-        };
-        if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
+        if let Some(warp) = warp.filter(|w| self.shared.corrects(w, frames)) {
             fixed = correct(&written, warp, self.shared.reserved());
         }
         if clock.is_some_and(|c| c.unmeasured()) {
             add(&mut notices, "clock drift not measured");
         }
-        let timed = clock.is_none_or(|c| c.unbroken());
+        // Whether a gap moved it is told from the runs that place it now.
+        let still = ended.is_none_or(|e| clock.is_some_and(|c| c.still(&e)));
+        let timed = still && clock.is_none_or(|c| c.unbroken());
         // Clocks that disagree this much tell no time.
         let timed = timed && fit.is_none_or(|w| w.plausible());
         let fixed = fixed.unwrap_or_else(|| written.iter().map(|_| None).collect());
@@ -1195,7 +1283,7 @@ impl Multitrack {
                     original: None,
                     warp: None,
                     start: self.start,
-                    lead: self.shared.lead(),
+                    lead,
                     span: self.shared.needed(),
                     rate: self.rate,
                     passes: self.shared.passes,
