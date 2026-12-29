@@ -379,7 +379,9 @@ pub(super) fn named(
     folders: &board::Folders,
 ) -> Option<Ask> {
     let mut ask = None;
-    if press.clicked() {
+    if press.double_clicked() {
+        ask = Some(Ask::Track(board::Do::Rename));
+    } else if press.clicked() {
         ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
@@ -870,8 +872,12 @@ impl Studio {
                 }
             });
         if let Some((i, j, start)) = go {
-            self.pick_clip(i, j);
-            self.reveal = Some(i);
+            if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
+                self.pick_clip(i, j);
+                self.reveal = Some(i);
+            } else {
+                self.status = "This clip is on a hidden track".into();
+            }
             self.action(Action::Seek(start));
         }
     }
