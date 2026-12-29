@@ -708,6 +708,9 @@ pub struct History {
     /// The session ahead of an operation that still goes on, such as writing
     /// automation. It becomes a step before any other does.
     open: Option<Session>,
+    /// The session as an edit found it, and with what the open one still did
+    /// before that edit was made.
+    found: Option<(Session, Session)>,
 }
 impl History {
     /// Every file the session or a step of its history plays.
@@ -759,7 +762,14 @@ impl History {
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
+    /// The open operation did more, up to `to`, while an edit was prepared from
+    /// `from`. That is no part of the edit.
+    pub fn amend(&mut self, from: Session, to: Session) {
+        self.found = Some((from, to));
+    }
     pub fn record(&mut self, before: Session) {
+        let found = self.found.take().filter(|f| f.0 == before);
+        let before = found.map_or(before, |f| f.1);
         // `before` holds all that the open one has done.
         self.close(&before);
         self.push(before);
@@ -790,7 +800,7 @@ impl History {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
-        self.open = None;
+        (self.open, self.found) = (None, None);
         self.revision += 1;
     }
     /// Every operation from the oldest to the last one that can be redone.
