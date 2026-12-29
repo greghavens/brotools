@@ -463,8 +463,8 @@ const LAST: usize = u32::MAX as usize;
 
 /// Put the ends of notes ahead of all at their tick that makes no difference
 /// to them, so that `add` can put them ahead of what is there. Pedals do make
-/// one. Where they also hold what is struck at that tick, all of it goes behind
-/// what is there.
+/// one. Where they also hold what is struck at that tick, all that the channel
+/// has goes behind what is there.
 fn ends_first(mut new: Vec<Part>) -> Vec<(Part, Option<usize>)> {
     new.sort_by_key(|x| x.0.tick);
     let mut all = Vec::with_capacity(new.len());
@@ -473,11 +473,11 @@ fn ends_first(mut new: Vec<Part>) -> Vec<(Part, Option<usize>)> {
         // holds the keys that are down matters to it.
         let mut ends = [[false; 2]; 16];
         let mut first = vec![false; tick.len()];
-        let mut behind = false;
+        let mut behind = [false; 16];
         for (i, (e, n)) in tick.iter().enumerate().rev() {
             let [end, held] = &mut ends[usize::from(e.status & 15)];
             if n.is_some() {
-                behind |= e.on() && *held;
+                behind[usize::from(e.status & 15)] |= e.on() && *held;
                 first[i] = !e.on();
                 *end |= !e.on();
             } else if e.status >> 4 == 0xb && matches!(e.data[0], 64 | 66 | 69 | 120..) {
@@ -485,13 +485,15 @@ fn ends_first(mut new: Vec<Part>) -> Vec<(Part, Option<usize>)> {
                 *held |= *end && !matches!(e.data[0], 64 | 69);
             }
         }
-        if behind {
-            all.extend(tick.iter().map(|x| (x.clone(), Some(LAST))));
-            continue;
-        }
         for part in [true, false] {
-            let own = tick.iter().zip(&first).filter(|x| *x.1 == part);
-            all.extend(own.map(|x| (x.0.clone(), None)));
+            let goes = |(e, first): &(&Part, &bool)| {
+                (**first && !behind[usize::from(e.0.status & 15)]) == part
+            };
+            let own = tick.iter().zip(&first).filter(goes);
+            // Without such a channel `add` finds the same places by itself.
+            let place = if part { 0 } else { LAST };
+            let place = Some(place).filter(|_| behind.contains(&true));
+            all.extend(own.map(|x| (x.0.clone(), place)));
         }
     }
     all
@@ -503,7 +505,7 @@ fn again(sheet: &Sheet, new: Vec<(Part, Option<usize>)>) -> Vec<(Part, Option<us
     let mut last = BTreeMap::new();
     let mut set = BTreeMap::new();
     for (i, (x, behind)) in new.iter().enumerate() {
-        if behind.is_some() {
+        if *behind == Some(LAST) {
             continue;
         }
         if x.1.is_some() && !x.0.on() {
@@ -525,7 +527,10 @@ fn again(sheet: &Sheet, new: Vec<(Part, Option<usize>)>) -> Vec<(Part, Option<us
     for (i, x) in new.iter().enumerate() {
         all.push(x.clone());
         let own = more.range((i, 0)..=(i, usize::MAX));
-        all.extend(own.map(|x| new[x.1].clone()));
+        all.extend(own.map(|x| {
+            let (x, place) = &new[x.1];
+            (x.clone(), place.map(|_| LAST))
+        }));
     }
     all
 }
@@ -593,7 +598,7 @@ fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held], bounds: &[Bounds
     let mut cut = BTreeSet::new();
     for (key, own) in own {
         let old = old.remove(&key).unwrap_or_default();
-        let mut from = 0;
+        let (mut from, mut longer) = (0, 0);
         for i in own {
             let note = &mut notes[i];
             let frame = score.frame_at_tick(note.start)?;
@@ -617,14 +622,16 @@ fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held], bounds: &[Bounds
             }
             note.start = to.clamp(bounds[i].0.unwrap_or(0), bounds[i].1);
             if note.start < to {
-                // It cannot pass a controller, so it gets the first of their
-                // ends. That one has to let it be heard.
-                for &n in tied {
+                // It cannot pass a controller, so it can get the end of one that
+                // begins behind it. That end has to let it be heard.
+                let later = old.partition_point(|&n| sheet.notes[n].start <= note.start);
+                for &n in old.get(later.max(longer)..behind).unwrap_or_default() {
                     if sheet.notes[n].stop < next {
                         sheet.notes[n].shorten(next);
                         cut.insert(n);
                     }
                 }
+                longer = behind;
             }
             // Those that began since the last one was struck.
             for &n in &old[from.min(ahead)..ahead] {
