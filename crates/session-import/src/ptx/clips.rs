@@ -206,7 +206,20 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
     // Nothing was recorded ahead of the session start.
     let moved = |stamp: u64| Some(stamp.checked_add(offset)?.saturating_sub(old_offset));
     let [first, second] = [moved(stamps[0])?, moved(stamps[1])?].map(packed);
-    let rest = head[at..].to_vec();
+    let mut rest = head.get(at..)?.to_vec();
+    // Newer sessions end the clip with a second identity. The numbers ahead of
+    // the rest can look like one.
+    let end = match &mut *core.parts {
+        [_] => Some(&mut rest),
+        [_, .., Part::Bytes(end)] => Some(end),
+        _ => None,
+    };
+    if let Some(id) = end
+        .and_then(|e| e.last_chunk_mut::<16>())
+        .filter(|id| random(id))
+    {
+        renew(id, (1, name, offset, frames));
+    }
     let (o, l) = (packed(offset), packed(frames));
     let mut body = (name.len() as u32).to_le_bytes().to_vec();
     body.extend(name.as_bytes());
@@ -224,13 +237,6 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
     for child in core.nodes() {
         conform(child, (old_offset, old_frames), (offset, frames))?;
     }
-    // Newer sessions end the clip with a second identity.
-    if let Some(Part::Bytes(end)) = core.parts.last_mut()
-        && let Some(id) = end.last_chunk_mut::<16>()
-        && random(id)
-    {
-        renew(id, (1, name, offset, frames));
-    }
     let Some(Part::Bytes(tail)) = row.parts.get_mut(place + 1) else {
         return None;
     };
@@ -240,9 +246,9 @@ fn cut(old: &Node, name: &str, offset: u64, frames: u64) -> Option<Node> {
 }
 /// Where the identity of a clip lies behind its core. All 911 clips of five real
 /// sessions have it there.
-pub(super) const IDENTITY: usize = 23;
+const IDENTITY: usize = 23;
 /// Whether an identity is marked as a random one.
-pub(super) fn random(id: &[u8; 16]) -> bool {
+fn random(id: &[u8; 16]) -> bool {
     id[6] >> 4 == 4 && id[8] >> 6 == 2
 }
 /// Another random identity. The same edit gets the same one again.
