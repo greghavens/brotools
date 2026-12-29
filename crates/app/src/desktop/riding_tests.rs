@@ -1430,16 +1430,9 @@ fn a_desk_that_feels_no_hand_keeps_the_fader_for_a_while() -> Result<()> {
         room.play()?;
         let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
         let from = ctrl.cursor();
-        let own = Hand::Desk(0, 0);
-        room.studio.riding.hand = own;
-        pull(&mut room, 0, 0.5);
-        room.studio.riding.hand = Hand::Window;
-        // Longer than this test can take.
-        let until = Instant::now() + std::time::Duration::from_secs(600);
-        let hold = &mut room.studio.riding.holds[0];
-        assert!(hold.hands.insert(own, Some(until)).flatten().is_some());
-        // No control is held, so the mixer comes to rest in the same frame.
-        room.studio.rest_mix();
+        // It goes back to where it stood before both.
+        nudge(&mut room, 0, 0.7);
+        nudge(&mut room, 0, 0.5);
         room.step(20);
         let to = ctrl.cursor();
         room.studio.run(Action::Stop)?;
@@ -1479,8 +1472,8 @@ fn a_plain_fader_let_go_before_anything_plays_stays_there() -> Result<()> {
         begin(&mut room, start)?;
         pull(&mut room, 0, 0.5);
         near(shown(&room, 0), 0.5);
-        assert_eq!(doc(&room).tracks[0].gain, 1.);
         release(&mut room);
+        room.studio.rest_mix();
         room.step(4);
         let track = &doc(&room).tracks[0];
         assert!(track.gain == 0.5 && track.gain_points.is_empty());
@@ -1489,5 +1482,84 @@ fn a_plain_fader_let_go_before_anything_plays_stays_there() -> Result<()> {
         room.studio.run(Action::Undo(false))?;
         assert_eq!(doc(&room).tracks[0].gain, 1.);
     }
+    Ok(())
+}
+/// A desk that cannot tell when it is let go moves this fader, and the mixer
+/// comes to rest.
+fn nudge(room: &mut Room, i: usize, gain: f32) {
+    room.studio.riding.hand = Hand::Desk(0, 0);
+    pull(room, i, gain);
+    room.studio.riding.hand = Hand::Window;
+    // Longer than a test can take.
+    let until = Instant::now() + std::time::Duration::from_secs(600);
+    for hold in &mut room.studio.riding.holds {
+        hold.hands.values_mut().for_each(|u| *u = Some(until));
+    }
+    room.studio.rest_mix();
+}
+#[test]
+fn an_early_move_that_became_an_edit_stays_one() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    let steps = room.studio.history.done();
+    room.play()?;
+    nudge(&mut room, 0, 0.5);
+    // As every command does.
+    room.studio.commit_pending_mix();
+    assert_eq!(room.studio.history.done(), steps + 1);
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    room.step(1);
+    for at in [0, 1_000, 47_500] {
+        near(doc(&room).tracks[0].level_at(at), 0.5);
+    }
+    Ok(())
+}
+#[test]
+fn an_undo_before_anything_plays_takes_back_the_early_move() -> Result<()> {
+    for how in [TOUCH, LATCH, WRITE] {
+        let mut room = Room::new()?;
+        mode(&mut room, 1, TOUCH);
+        mode(&mut room, 0, how);
+        let (before, steps) = (doc(&room).clone(), room.studio.history.done());
+        room.play()?;
+        nudge(&mut room, 0, 0.5);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&room), &before, "{how:?}");
+        assert_eq!(room.studio.history.done(), steps);
+        room.studio.run(Action::Undo(true))?;
+        assert_eq!(doc(&room).tracks[0].gain, 0.5);
+        assert!(!doc(&room).tracks[0].is_ridden());
+        assert_eq!(room.studio.history.done(), steps + 1);
+    }
+    Ok(())
+}
+#[test]
+fn a_dialog_before_anything_plays_keeps_the_early_move() -> Result<()> {
+    let mut room = Room::new()?;
+    let session = room.studio.doc.as_mut().unwrap();
+    session.grouping.groups.push(Group::new(1, "Both"));
+    session.grouping.globals.remove(&Attribute::AutomationMode);
+    for track in &mut session.tracks[..2] {
+        track.props.groups.insert(1);
+    }
+    mode(&mut room, 0, TOUCH);
+    let (before, steps) = (doc(&room).clone(), room.studio.history.done());
+    room.play()?;
+    nudge(&mut room, 0, 0.5);
+    let found = doc(&room).clone();
+    assert_eq!([0, 1].map(|i| found.tracks[i].gain), [0.5; 2]);
+    room.studio.open_routes();
+    room.step(10);
+    // It has the session as it was when it came up.
+    assert_eq!(doc(&room), &found);
+    near(heard(&mut room, 0), 0.5);
+    room.studio.routes = None;
+    room.step(10);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(doc(&room), &found);
+    assert_eq!(room.studio.history.done(), steps + 1);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room), &before);
     Ok(())
 }
