@@ -129,6 +129,10 @@ impl Shared {
     }
     /// The device reported trouble, which no longer matters after the end.
     pub fn fault(&self, kind: cpal::ErrorKind) {
+        self.faults(kind, 1);
+    }
+    /// So many of one kind since the last block.
+    pub fn faults(&self, kind: cpal::ErrorKind, count: u64) {
         if self.stop.load(SeqCst) {
             return;
         }
@@ -139,7 +143,7 @@ impl Shared {
         {
             clock.missed_input(frames);
         }
-        if frames < self.limit.load(Relaxed) && !self.notices.recoverable(kind, frames) {
+        if frames < self.limit.load(Relaxed) && !self.notices.add(kind, count, frames) {
             self.failed.store(true, Release);
         }
     }
