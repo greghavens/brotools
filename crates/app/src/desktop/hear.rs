@@ -724,4 +724,4 @@ impl Studio {
 }
 #[cfg(test)]
 #[path = "hear_tests.rs"]
-mod tests;
+pub(super) mod tests;
