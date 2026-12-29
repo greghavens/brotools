@@ -368,6 +368,10 @@ impl Studio {
                     self.action(Action::Record);
                     continue;
                 }
+                if let Some(live) = &mut self.tape.live {
+                    // At once, so that no Record after it punches in.
+                    live.stop();
+                }
                 stop = true;
                 continue;
             }
