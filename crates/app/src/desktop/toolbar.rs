@@ -317,8 +317,8 @@ impl Studio {
         let (name, art) = match (known, self.grid) {
             (Some(g), _) => (g.1.to_owned(), g.2),
             (None, Grid::Samples(n)) => (format!("{n} samples"), "timebase-samples"),
-            (None, Grid::Frames(_, 1)) => ("1 frame".into(), "timebase-samples"),
-            (None, Grid::Frames(..)) => ("1 second".into(), "timebase-samples"),
+            (None, Grid::Frame(_)) => ("1 frame".into(), "timebase-samples"),
+            (None, Grid::Second(_)) => ("1 second".into(), "timebase-samples"),
             _ => (GRIDS[0].1.to_owned(), GRIDS[0].2),
         };
         let place = at(o, 26., 54., 14., 98.);
@@ -346,10 +346,12 @@ impl Studio {
                         ui.close();
                     }
                 }
-                let rate = self.doc.as_ref().map(|d| d.timecode.rate);
-                let rate = rate.unwrap_or_default();
-                for (count, name) in [(1, "1 frame"), (rate.count(), "1 second of timecode")] {
-                    let value = Grid::Frames(rate, count);
+                let code = self.doc.as_ref().map(|d| d.timecode);
+                let code = code.unwrap_or_default();
+                for (value, name) in [
+                    (Grid::Frame(code), "1 frame"),
+                    (Grid::Second(code), "1 second of timecode"),
+                ] {
                     if ui.selectable_label(self.grid == value, name).clicked() {
                         self.grid = value;
                         ui.close();
@@ -602,7 +604,7 @@ impl Studio {
         }
     }
     /// One step of the main time scale away: a bar, a frame or else a second.
-    fn nudged(&self, at: u64, forward: bool) -> u64 {
+    pub(super) fn nudged(&self, at: u64, forward: bool) -> u64 {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         if self.units == Units::Bars {
@@ -610,10 +612,9 @@ impl Studio {
         }
         let hz = doc.sample_rate.max(1);
         if self.units == Units::Timecode {
-            let rate = doc.timecode.rate;
-            let n = rate.frame_at(at, hz);
+            let n = doc.timecode.at(at, hz);
             let to = if forward { n + 1 } else { n.saturating_sub(1) };
-            return rate.sample_of(to, hz);
+            return doc.timecode.spot(to, hz).unwrap_or(0);
         }
         let second = u64::from(hz);
         match forward {
