@@ -4,6 +4,7 @@ use super::index::Song;
 use super::order::{all_stay, names, put, several, tables};
 use super::remove::delete;
 use super::*;
+use std::collections::BTreeSet;
 
 /// The file `new`, with the numbers in strips that they had in `old`.
 fn stale(old: &[u8], new: &[u8]) -> Vec<u8> {
@@ -141,6 +142,26 @@ fn numbers_that_do_not_fit_are_left_alone() {
         ),
         ("another playlist too low", set(&[(wide, &[4], 0)])),
         ("rows behind other playlists", set(&[(wide, row, 7)])),
+        // Every place is there, so no track went.
+        (
+            "a missing row without a place",
+            set(&[(mono, row, 1), (wide, row, 2), (wide, &[4], 3)]),
+        ),
+        // One track went, but a row of each kind is missing.
+        (
+            "two missing rows for one place",
+            set(&[
+                (mono, &[0], 3),
+                (bass, &[0], 4),
+                (wide, &[0], 5),
+                (hall, &[0], 6),
+                (mono, row, 1),
+                (wide, row, 2),
+                (wide, &[4], 3),
+                (bass, row, 2),
+                (keys, &[4], 3),
+            ]),
+        ),
     ] {
         let (bytes, lost, named) = kept(&raw);
         assert_eq!((lost, named), (vec![], [false; 2]), "{what}");
@@ -250,4 +271,74 @@ fn only_right_numbers_are_read() {
         super::super::numbers::Numbers::read(&c, &Document::decode(raw).unwrap()).is_ok()
     };
     assert!(read(&raw) && read(&good) && !read(&stale(&raw, &good)));
+}
+#[test]
+fn rows_in_another_order_than_the_strips_are_left_alone() {
+    // The strips point at the right names, and only their order is another one.
+    let blocks = tables(&[]);
+    let read = check::order::tracks(&document(&blocks, 0xc5));
+    let mut turned = blocks.clone();
+    let own = turned.iter_mut().find(|b| b[7..9] == [0x15, 0x10]).unwrap();
+    let rows = check::blocks(own, (9, own.len()));
+    let mut rows = rows
+        .iter()
+        .map(|b| own[b.1.0 - 9..b.1.1].to_vec())
+        .collect::<Vec<_>>();
+    rows.reverse();
+    *own = super::list(0x1015, &rows);
+    let mut data = unmask(&document(&turned, 0xc5));
+    let mono = &read.spots[&read.order[1]];
+    let wide = &read.spots[&read.order[3]];
+    for (spots, place, row) in [(mono, 4u32, 1u32), (wide, 2, 0)] {
+        for (n, at) in spots.iter().enumerate() {
+            let value = if n == 0 { place } else { row };
+            data[*at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let raw = unmask(&data);
+    let (bytes, lost, named) = kept(&raw);
+    assert_eq!((lost, named), (vec![], [false; 2]));
+    assert!(bytes == raw);
+}
+/// What is at a place: nothing, or a kind of track and its row. Kind 2 has none.
+type Left = Option<(usize, usize)>;
+#[test]
+fn missing_rows_are_explained_like_in_every_small_session() {
+    const SIZE: usize = 5;
+    // Everything that can be left of a session with that many tracks.
+    let mut real = BTreeSet::<Vec<Left>>::new();
+    for kinds in 0..3usize.pow(SIZE as u32) {
+        let mut rows = [0; 3];
+        let all = (0..SIZE).map(|n| {
+            let kind = kinds / 3usize.pow(n as u32) % 3;
+            rows[kind] += 1;
+            (kind, if kind == 2 { 0 } else { rows[kind] - 1 })
+        });
+        let all = all.collect::<Vec<_>>();
+        for stay in 0..1usize << SIZE {
+            let left = all.iter().enumerate();
+            real.insert(
+                left.map(|(n, t)| (stay >> n & 1 == 1).then_some(*t))
+                    .collect(),
+            );
+        }
+    }
+    // Every way to number them, with rows that go up or not.
+    let mut some = vec![None, Some((2, 0))];
+    some.extend((0..2).flat_map(|kind| (0..SIZE).map(move |row| Some((kind, row)))));
+    let mut agreed = 0;
+    for n in 0..some.len().pow(SIZE as u32) {
+        let pick = |i: usize| some[n / some.len().pow(i as u32) % some.len()];
+        let left = (0..SIZE).map(pick).collect::<Vec<Left>>();
+        let places = (0..SIZE).filter(|i| left[*i].is_some()).collect();
+        let own = |kind| {
+            let all = left.iter().enumerate();
+            let all = all.filter_map(|(at, t)| t.filter(|t| t.0 == kind).map(|t| (at, t.1)));
+            all.collect::<Vec<_>>()
+        };
+        let found = super::super::numbers::explained(&places, [&own(0), &own(1)]);
+        assert_eq!(found, real.contains(&left), "{left:?}");
+        agreed += usize::from(found);
+    }
+    assert_eq!(agreed, real.len());
 }
