@@ -70,6 +70,8 @@ pub struct Line {
     /// Counts the beginning and the end of each `Change`, so it is odd during
     /// one.
     changes: AtomicU64,
+    /// Changes under way, one within the other. Only the control thread knows.
+    nested: AtomicU32,
 }
 impl Default for Line {
     fn default() -> Self {
@@ -81,24 +83,29 @@ impl Default for Line {
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
             changes: AtomicU64::new(0),
+            nested: AtomicU32::new(0),
         }
     }
 }
 /// While this lives, blocks keep to the faders and gates they had before. What
-/// is set meanwhile reaches playback and inputs with one block. Only one at a
-/// time, on the control thread.
+/// is set meanwhile reaches playback and inputs with one block. Make them
+/// on the control thread. One within another belongs to that.
 pub struct Change(Arc<Line>);
 impl Change {
     fn new(line: Arc<Line>) -> Self {
         // Whoever sees anything that is set from here on sees this as well.
-        line.changes.fetch_add(1, Relaxed);
-        fence(Release);
+        if line.nested.fetch_add(1, Relaxed) == 0 {
+            line.changes.fetch_add(1, Relaxed);
+            fence(Release);
+        }
         Self(line)
     }
 }
 impl Drop for Change {
     fn drop(&mut self) {
-        self.0.changes.fetch_add(1, Release);
+        if self.0.nested.fetch_sub(1, Relaxed) == 1 {
+            self.0.changes.fetch_add(1, Release);
+        }
     }
 }
 impl Line {
@@ -278,6 +285,9 @@ impl Voice {
 /// What has arrived of all channels, how many there are, and by which way.
 type Heard<'a> = Option<(&'a [f32], usize, u64)>;
 
+/// Volume curves for the player with this control.
+type Turning = (Arc<Control>, brotools_engine::Curves);
+
 /// Everything the output callback owns.
 pub struct Stage {
     programs: Slot<Box<Renderer>>,
@@ -286,6 +296,9 @@ pub struct Stage {
     leaving: Option<Box<Renderer>>,
     /// Starts once its faders were read together with all others.
     coming: Option<Box<Renderer>>,
+    curves: Slot<Turning>,
+    /// Taken in, but its player is not there yet or has older ones to finish.
+    turning: Option<Turning>,
     inputs: Slot<MonitorOut>,
     heard: Option<MonitorOut>,
     voices: Slot<Box<Voice>>,
@@ -313,6 +326,11 @@ impl Stage {
             let done = |p: &mut Box<Renderer>| p.ctrl.done.load(Relaxed);
             if let Some(old) = place.take_if(done) {
                 self.programs.give_back(old);
+            }
+        }
+        for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
+            if let Some(old) = p.player.spent() {
+                self.curves.give_back((p.ctrl.clone(), old));
             }
         }
         let room = self.leaving.as_ref().is_none_or(|p| p.faded());
@@ -367,8 +385,29 @@ impl Stage {
             for voice in voices.iter_mut().filter_map(|v| v.as_mut()) {
                 voice.look();
             }
+            // They belong to the faders that were set in the same change.
+            for _ in 0..2 {
+                if let Some(new) = self.curves.next()
+                    && let Some(old) = self.turning.replace(new)
+                {
+                    self.curves.give_back(old);
+                }
+            }
         });
-        if whole {
+        let owns = |p: &&mut Box<Renderer>| {
+            let turning = self.turning.as_ref();
+            turning.is_some_and(|t| Arc::ptr_eq(&t.0, &p.ctrl))
+        };
+        let mut owner = players.iter_mut().filter_map(|p| p.as_mut()).find(owns);
+        // Older curves still fade, and the faders wait with the new ones.
+        let ready = owner.as_ref().is_none_or(|p| p.player.ready());
+        if whole && ready {
+            let new = owner.as_ref().and_then(|_| self.turning.take());
+            if let (Some(p), Some((ctrl, curves))) = (&mut owner, new)
+                && let Some(old) = p.player.turn_over(curves)
+            {
+                self.curves.give_back((ctrl, old));
+            }
             for p in players.into_iter().flatten() {
                 p.player.accept();
             }
@@ -477,6 +516,7 @@ pub struct Out {
     pub id: String,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
+    curves: Feed<Turning>,
     inputs: Feed<MonitorOut>,
     voices: Feed<Box<Voice>>,
 }
@@ -518,12 +558,15 @@ impl Out {
         let line = Arc::<Line>::default();
         let (programs, next) = slot();
         let (inputs, heard) = slot();
+        let (curves, turning) = slot();
         let (voices, voice) = slot();
         let stage = Stage {
             programs: next,
             now: None,
             leaving: None,
             coming: None,
+            curves: turning,
+            turning: None,
             inputs: heard,
             heard: None,
             voices: voice,
@@ -543,6 +586,7 @@ impl Out {
             id,
             line,
             programs,
+            curves,
             inputs,
             voices,
         };
@@ -563,6 +607,14 @@ impl Out {
         wait: u64,
     ) -> Result<Playback> {
         self.take_on(player, clock, cue, None, wait)
+    }
+    /// Whether `turn` would be taken now.
+    pub fn turns(&self) -> bool {
+        self.curves.room()
+    }
+    /// Volume curves for this player, in one change with its faders.
+    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Result<()> {
+        self.curves.send((play.ctrl.clone(), curves))
     }
     /// The same, from exactly where the last one is by then. That one plays
     /// until the new one starts, even if it is dropped before.
@@ -660,6 +712,7 @@ impl Out {
     /// Frees players that have ended. Call it now and then.
     pub fn sweep(&mut self) {
         self.programs.sweep();
+        self.curves.sweep();
         self.inputs.sweep();
         self.voices.sweep();
     }
