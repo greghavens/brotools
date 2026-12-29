@@ -2289,6 +2289,107 @@ fn a_fault_of_an_unwanted_file_is_told_and_the_file_deleted() -> Result<()> {
 }
 
 #[test]
+fn an_input_that_went_first_is_the_reason_and_not_the_file() -> Result<()> {
+    for input_first in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+        let (mut capture, mut queue, shared, mut files) = queued(&armed, 9000);
+        let line = Arc::new(Line::default());
+        assert!(shared.input.set(line.clone()).is_ok());
+        push(&mut capture, &block(4, 0..500));
+        if input_first {
+            line.report(cpal::ErrorKind::DeviceNotAvailable);
+        }
+        // The second one cannot be written.
+        let bad = files.pop().unwrap();
+        let path = bad.temp.into_temp_path();
+        let temp = tempfile::NamedTempFile::from_parts(std::fs::File::open(&path)?, path);
+        files.push(File { temp, ..bad });
+        let (_, written) = finish(capture, &mut queue, &shared, files);
+        assert!(written[0].is_ok() && written[1].is_err() && shared.failed());
+        line.report(cpal::ErrorKind::DeviceNotAvailable);
+        let cause = if input_first {
+            Cause::Input
+        } else {
+            Cause::File
+        };
+        assert_eq!(shared.why(), WHY[cause as usize]);
+    }
+    // What fails after all was captured is no reason.
+    let dir = tempfile::tempdir()?;
+    let passes = Some(Passes {
+        frames: 500,
+        count: 1,
+    });
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let shared = Shared::new(&armed, 48000, passes, None);
+    let line = Arc::new(Line::default());
+    assert!(shared.input.set(line.clone()).is_ok());
+    shared.frames.store(500, Release);
+    line.report(cpal::ErrorKind::DeviceNotAvailable);
+    shared.fail(Cause::File);
+    assert_eq!(shared.why(), WHY[Cause::File as usize]);
+    Ok(())
+}
+
+#[test]
+fn an_output_lost_in_the_post_roll_takes_nothing_from_the_take() -> Result<()> {
+    let (before, own) = (4800, 24_000);
+    for arrives in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let (_, player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        rig.late[0] = 2400;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let passes = Some(Passes {
+            frames: own,
+            count: 1,
+        });
+        let rolls = [before, 48_000];
+        let (take, mut capture, mut renderer) =
+            rolled(&armed, &rig, player, 10_000, passes, rolls, false)?;
+        // Blocks arrive as late as they say.
+        let mut coming = std::collections::VecDeque::new();
+        let end = (before + own) as usize;
+        let lost = end + 1440;
+        while !take.reached_out() && rig.now < 96_000 {
+            let plays = rig.now < lost;
+            let wide = [2, 0];
+            rig.turn(
+                |out, time, now| {
+                    if plays {
+                        renderer.render(out, wide, time, now);
+                    }
+                },
+                |data, now, late| coming.push_back((data.to_vec(), now, late)),
+            );
+            let now = rig.epoch + rig.time(rig.now);
+            if rig.now == lost {
+                assert!(take.frames() < end as u64);
+                take.shared.clock.as_ref().unwrap().lose(now);
+                assert!(!take.failed());
+            }
+            while coming.front().is_some_and(|b| b.1 <= now) && (arrives || rig.now < lost) {
+                let (data, now, late) = coming.pop_front().unwrap();
+                capture.push(&data, now, late);
+            }
+            // The writer sets the end.
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(take.reached_out(), arrives);
+        let take = takes(take.finish()).remove(0);
+        let cause = if arrives {
+            ""
+        } else {
+            "the last of the input never came in"
+        };
+        assert_eq!((take.partial, take.cause), (!arrives, cause));
+        assert!(!arrives || take.kept == own);
+    }
+    Ok(())
+}
+
+#[test]
 fn drift_too_small_to_correct_still_tells_when_capture_began() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0)]);
