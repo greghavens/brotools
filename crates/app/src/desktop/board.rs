@@ -1,7 +1,7 @@
 //! Choosing tracks, and the commands of the Track menu and of the menu behind
 //! a track's name. Each one is a single undo step.
 use super::*;
-use brotools_engine::{Duplicate, Kind, Track};
+use brotools_engine::{BatchRename, Duplicate, Kind, SortBy, Track};
 use egui::{Key, Modifiers};
 use skin::*;
 use std::collections::BTreeSet;
@@ -9,19 +9,28 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Board {
     /// Counts only while it holds the track that was picked last.
-    chosen: BTreeSet<usize>,
+    pub chosen: BTreeSet<usize>,
     pub dialog: Option<Dialog>,
-    /// Names of the tracks that were hidden before the last change to that.
-    hidden: Option<BTreeSet<String>>,
+    /// The tracks that were hidden before the last change to that.
+    pub hidden: Option<BTreeSet<usize>>,
     pub kept: groups::Kept,
+    /// Letters switch groups.
+    pub keys: bool,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
 impl Board {
-    /// The tracks are others now.
+    /// Nothing is chosen, or by the one track that a click left.
     pub fn forget(&mut self) {
         self.chosen.clear();
         self.drag = None;
+    }
+    /// Tracks went to new places.
+    pub fn follow(&mut self, places: &[Option<usize>]) {
+        if let Some(hidden) = &mut self.hidden {
+            let was = std::mem::take(hidden).into_iter();
+            hidden.extend(was.filter_map(|i| places.get(i).copied().flatten()));
+        }
     }
     pub fn pick(&mut self, track: usize) {
         self.chosen = BTreeSet::from([track]);
@@ -31,6 +40,9 @@ impl Board {
 pub(super) enum Do {
     New,
     Group(groups::Act),
+    Rename,
+    Batch,
+    Sort(SortBy),
     Duplicate,
     Split,
     Active(bool),
@@ -67,13 +79,16 @@ pub(super) enum Dialog {
         route: bool,
     },
     Group(Box<groups::Draft>),
+    Name(names::Naming),
+    Batch(Box<BatchRename>),
     Either(Box<Either>),
 }
 /// The session with the level of a VCA master kept in its members, and without.
 pub(super) struct Either {
     before: Session,
-    kept: Session,
-    lost: Session,
+    /// Or why it cannot be done.
+    kept: std::result::Result<Session, String>,
+    lost: std::result::Result<Session, String>,
     done: &'static str,
 }
 
@@ -86,7 +101,10 @@ pub(super) fn seen(doc: &Session, i: usize) -> bool {
 pub(super) fn reach(doc: &Session, tracks: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
     let known = tracks.into_iter().filter(|&i| i < doc.tracks.len());
     let own = known.filter(|&i| seen(doc, i)).collect();
-    doc.linked(doc.edit_tracks(&own))
+    let mut all = doc.linked(doc.edit_tracks(&own));
+    // Both sides of a pair, or neither.
+    all.retain(|&i| doc.linked([i]).iter().all(|&n| doc.is_shown(n)));
+    all
 }
 /// The folder that a track is in.
 fn folder_of(doc: &Session, i: usize) -> Option<usize> {
@@ -205,7 +223,8 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     }
     ui.separator();
     p.item(ui, true, "New…", "", Do::New);
-    later(ui, &["Rename…", "Batch Rename…"]);
+    p.item(ui, true, "Rename…", "", Do::Rename);
+    p.item(ui, true, "Batch Rename…", "Alt+Shift+R", Do::Batch);
     p.item(ui, true, "Duplicate…", "", Do::Duplicate);
     if kind == Kind::Audio {
         p.item(ui, true, "Split Into Mono", "", Do::Split);
@@ -306,10 +325,16 @@ impl Studio {
     }
     /// The same on a track that may not be among the chosen ones.
     pub(super) fn track_do_on(&mut self, i: usize, what: Do) {
+        let (span, clip, target) = (self.span.clone(), self.selection, self.paste_target);
+        let chosen = self.board.chosen.clone();
         if !self.chosen().contains(&i) {
             self.pick(i);
         }
-        self.track_do(what);
+        if let Err(e) = self.track_command(what) {
+            (self.span, self.selection, self.paste_target) = (span, clip, target);
+            self.board.chosen = chosen;
+            self.status = format!("Error · {e}");
+        }
     }
     fn track_command(&mut self, what: Do) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -321,6 +346,18 @@ impl Studio {
         match what {
             Do::New => self.new_tracks(),
             Do::Group(act) => self.group_act(act)?,
+            Do::Rename => {
+                let own = *some()?.first().ok_or("select a track first")?;
+                // The one that was clicked last, among several.
+                let at = self.paste_target.filter(|i| chosen.contains(i));
+                let naming = names::Naming::new(doc, at.unwrap_or(own));
+                self.board.dialog = Some(Dialog::Name(naming));
+            }
+            Do::Batch => {
+                some()?;
+                self.board.dialog = Some(Dialog::Batch(Box::default()));
+            }
+            Do::Sort(by) => self.sort_tracks(by)?,
             Do::Duplicate => {
                 some()?;
                 self.board.dialog = Some(Dialog::Duplicate(Duplicate::default()));
@@ -378,8 +415,8 @@ impl Studio {
                 let hidden = self.board.hidden.clone();
                 let hidden = hidden.ok_or("no tracks were shown or hidden yet")?;
                 self.hide(|d| {
-                    for t in &mut d.tracks {
-                        t.props.hidden = hidden.contains(&t.name);
+                    for (i, t) in d.tracks.iter_mut().enumerate() {
+                        t.props.hidden = hidden.contains(&i);
                     }
                     Ok(())
                 })?;
@@ -513,14 +550,17 @@ impl Studio {
         self.history.record(before);
         self.recovery.changed();
         self.mix();
+        // A clip that is out of sight is no longer selected.
+        let shows = |s: &(usize, usize)| self.doc.as_ref().is_some_and(|d| seen(d, s.0));
+        self.selection = self.selection.filter(shows);
         self.status = done.into();
         Ok(())
     }
     pub(super) fn hide(&mut self, edit: impl FnOnce(&mut Session) -> Result<()>) -> Result<()> {
         let hidden = |s: &Self| {
-            let tracks = s.doc.iter().flat_map(|d| &d.tracks);
-            let hidden = tracks.filter(|t| t.props.hidden);
-            hidden.map(|t| t.name.clone()).collect::<BTreeSet<_>>()
+            let tracks = s.doc.iter().flat_map(|d| &d.tracks).enumerate();
+            let hidden = tracks.filter(|(_, t)| t.props.hidden);
+            hidden.map(|(i, _)| i).collect::<BTreeSet<_>>()
         };
         let before = hidden(self);
         self.arrange("Changed which tracks show", edit)?;
@@ -546,12 +586,18 @@ impl Studio {
     ) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
-        let (mut kept, mut lost) = (before.clone(), before.clone());
-        edit(&mut kept, true)?;
-        edit(&mut lost, false)?;
-        if kept == lost {
-            return self.adopt(before, kept, self.pool.clone(), self.chosen(), done);
-        }
+        let run = |keep| {
+            let mut next = before.clone();
+            let done = edit(&mut next, keep).map_err(|e| e.to_string());
+            done.map(|()| next)
+        };
+        let (kept, lost) = match (run(true), run(false)) {
+            (Err(e), Err(_)) => return Err(e.into()),
+            (Ok(kept), Ok(lost)) if kept == lost => {
+                return self.adopt(before, kept, self.pool.clone(), self.chosen(), done);
+            }
+            both => both,
+        };
         self.board.dialog = Some(Dialog::Either(Box::new(Either {
             before,
             kept,
@@ -648,15 +694,23 @@ impl Studio {
                 dialogs::buttons(ui, "Create", &mut ok, &mut done);
             }
             Dialog::Group(draft) => draft.show(ui, doc, &mut ok, &mut done),
-            Dialog::Either(_) => {
+            Dialog::Name(naming) => naming.show(ui, doc, &mut ok, &mut done),
+            Dialog::Batch(how) => names::batch(ui, how, &mut ok, &mut done),
+            Dialog::Either(e) => {
                 ui.set_width(360.);
                 ui.heading("Coalesce VCA Master Automation");
                 ui.label("Keep the level that the VCA master gave to these tracks?");
+                if let Some(why) = e.kept.as_ref().err().or(e.lost.as_ref().err()) {
+                    ui.label(why);
+                }
+                ok &= e.kept.is_ok();
                 ui.separator();
                 ui.horizontal(|ui| {
                     done |= ui.button("Cancel").clicked();
-                    other = ui.button("Do Not Coalesce").clicked();
-                    ok |= ui.add(egui::Button::new("Coalesce").fill(PICKED)).clicked();
+                    let button = egui::Button::new("Do Not Coalesce");
+                    other = ui.add_enabled(e.lost.is_ok(), button).clicked();
+                    let button = egui::Button::new("Coalesce").fill(PICKED);
+                    ok |= ui.add_enabled(e.kept.is_ok(), button).clicked();
                 });
             }
         });
@@ -684,19 +738,30 @@ impl Studio {
                 Ok(BTreeSet::from([at]))
             }),
             Dialog::Group(draft) => self.put_draft(draft),
+            Dialog::Name(naming) => self.put_names(naming),
+            Dialog::Batch(how) => self.put_batch(&chosen, how),
             Dialog::Either(e) if self.doc.as_ref() != Some(&e.before) => {
                 Err("the session has changed. Try the edit again.".into())
             }
             Dialog::Either(e) => {
                 let next = if ok { &e.kept } else { &e.lost };
                 let pool = self.pool.clone();
-                self.adopt(e.before.clone(), next.clone(), pool, chosen, e.done)
+                match next.clone() {
+                    Ok(next) => self.adopt(e.before.clone(), next, pool, chosen, e.done),
+                    Err(e) => Err(e.into()),
+                }
             }
         };
         if let Err(e) = result {
             self.status = format!("Error · {e}");
             // What was typed can be put right.
-            if matches!(dialog, Dialog::Group(_) | Dialog::Folder { .. }) {
+            if matches!(
+                dialog,
+                Dialog::Group(_) | Dialog::Folder { .. } | Dialog::Name(_) | Dialog::Batch(_)
+            ) {
+                if let Dialog::Name(naming) = &mut dialog {
+                    naming.again();
+                }
                 self.board.dialog = Some(dialog);
             }
         }
@@ -784,6 +849,18 @@ impl Studio {
         let was = self.board.hidden.is_some();
         let name = "Restore Previously Shown Tracks";
         p.item(ui, was, name, "", Do::Restore);
+        ui.separator();
+        ui.menu_button("Sort Tracks By", |ui| {
+            for (by, name) in [
+                (SortBy::Name, "Name"),
+                (SortBy::Type, "Type"),
+                (SortBy::EditGroup, "Edit Group"),
+                (SortBy::MixGroup, "Mix Group"),
+            ] {
+                p.item(ui, true, name, "", Do::Sort(by));
+            }
+            later(ui, &["Voice"]);
+        });
         p.0
     }
     /// Returns whether a key was one of the Track menu.
@@ -793,6 +870,7 @@ impl Studio {
             (all | alt | shift, Key::N, Do::NewFolder),
             (all, Key::G, Do::Group(groups::Act::New)),
             (alt | shift, Key::D, Do::Duplicate),
+            (alt | shift, Key::R, Do::Batch),
             (shift, Key::F, Do::Fold),
         ];
         let hit = ctx.input_mut(|i| {
@@ -882,10 +960,10 @@ impl Studio {
             return;
         }
         self.board.drag = None;
-        if !self.chosen().contains(&held) {
-            self.pick(held);
+        let mut tracks = self.chosen();
+        if !tracks.contains(&held) {
+            tracks = BTreeSet::from([held]);
         }
-        let tracks = self.chosen();
         let moved = self.rework("Moved", |d, _, _| {
             d.move_tracks(&tracks, spot.to, spot.into)
         });
