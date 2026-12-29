@@ -594,6 +594,20 @@ mod tests {
         assert!(beats::place("-1", &bars).is_err());
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, was);
+        // Later bars can have higher numbers than the first may.
+        w.studio
+            .action(Action::Command(Command::Renumber(1, 999_999)));
+        let high = w.studio.doc.clone();
+        w.studio.cursor = u64::from(high.as_ref().unwrap().sample_rate) * 2;
+        w.studio.ask_number();
+        w.frame(vec![]);
+        let Some(edit_dialogs::Dialog::Number(from, to)) = w.studio.editing.dialog else {
+            panic!("the dialog is not open: {}", w.studio.status);
+        };
+        assert_eq!((from, to), (1_000_000, 1_000_000), "{}", w.studio.status);
+        w.frame(vec![key(true)]);
+        w.frame(vec![key(false)]);
+        assert_eq!(w.studio.doc, high);
         Ok(())
     }
     #[test]
