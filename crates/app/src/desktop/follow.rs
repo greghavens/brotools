@@ -59,16 +59,22 @@ pub(super) fn clear(doc: &mut Session, clips: &Clips) -> Result<()> {
 /// Take automation along with clips whose place was changed by hand, unless only
 /// their start was trimmed.
 pub(super) fn placed(old: &Session, doc: &mut Session, clip: (usize, usize)) -> Result<()> {
-    let [was, now] = [old, &*doc].map(|d| &d.tracks[clip.0].clips[clip.1]);
-    let place = |c: &brotools_engine::Clip| i128::from(c.start) - i128::from(c.offset);
-    let by = place(now) - place(was);
-    if by == 0 || now.start == was.start {
-        return Ok(());
+    let mut moved = brotools_engine::Moved::new();
+    for t in clip_members(old, clip.0, clip.1)? {
+        let [was, now] = [old, &*doc].map(|d| &d.tracks[t].clips[clip.1]);
+        let place = |c: &brotools_engine::Clip| i128::from(c.start) - i128::from(c.offset);
+        let by = place(now) - place(was);
+        // What is still heard of it goes along.
+        let start = now.offset.max(was.offset);
+        let end = now.offset.saturating_add(now.frames);
+        let end = end.min(was.offset.saturating_add(was.frames));
+        if by != 0 && now.start != was.start && start < end {
+            let by = i64::try_from(by).map_err(|_| "move exceeds the timeline")?;
+            let at = |offset: u64| was.start + (offset - was.offset);
+            moved.insert(t, vec![(at(start)..at(end), by)]);
+        }
     }
-    let by = i64::try_from(by).map_err(|_| "move exceeds the timeline")?;
-    let sides = clip_members(old, clip.0, clip.1)?;
-    let moves = sides.into_iter().map(|t| ((t, clip.1), by)).collect();
-    doc.carry_automation(&old.carried(&moves))?;
+    doc.carry_automation(&moved)?;
     Ok(())
 }
 
