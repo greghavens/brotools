@@ -187,6 +187,9 @@ impl<W: Write + Seek> WavTake<W> {
         Ok(())
     }
     /// Have the header count so much audio.
+    /// Each size exists already and lies within one disk sector, bytes 4 to 8
+    /// and 650 to 654, so files take it whole or not at all. In between, the
+    /// old audio size still fits the new file size.
     fn count(&mut self, bytes: u32) -> Result<()> {
         self.out.seek(SeekFrom::Start(4))?;
         self.out.write_all(&(HEAD - 8 + bytes).to_le_bytes())?;
