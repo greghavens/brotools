@@ -280,8 +280,13 @@ impl Lane<'_> {
     /// Which clip of `now` still is which clip of `before`. A clip stays only
     /// together with every fade that touches it.
     fn kept(&self) -> Option<Vec<Option<usize>>> {
-        // Every field shows in this form, so equal text is an equal clip.
-        let whole = |c: &Clip| format!("{c:?}");
+        // Every field shows in this form, so equal text is an equal clip. The
+        // color is reported on its own.
+        let whole = |c: &Clip| {
+            let mut c = c.clone();
+            c.props.color = None;
+            format!("{c:?}")
+        };
         let mut free = HashMap::<_, VecDeque<usize>>::new();
         for (n, clip) in self.now.iter().enumerate() {
             free.entry(whole(clip)).or_default().push_back(n);
