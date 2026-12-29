@@ -75,16 +75,9 @@ impl Phrase {
     fn whole(&self, at: u64) -> Vec<Option<u64>> {
         vec![Some(at); self.events.len()]
     }
-    /// Where the events go in a range that audio takes up, which can lie between
-    /// ticks. What starts past its end because of that alone moves back by a
-    /// tick, with everything else if there is room ahead. What a slower tempo
-    /// puts there stays there if `all` is wanted, and is left out if not.
-    fn beside_audio(
-        &self,
-        score: &Score,
-        range: &Range<u64>,
-        all: bool,
-    ) -> Result<Vec<Option<u64>>> {
+    /// How many ticks each event moves back in a range that audio takes up, which
+    /// can lie between ticks, because it would start past the end by that alone.
+    fn early(&self, score: &Score, range: &Range<u64>) -> Result<Vec<u64>> {
         let (at, end) = (
             first_tick(score, range.start)?,
             first_tick(score, range.end)?,
@@ -92,20 +85,58 @@ impl Phrase {
         let late = score.frame_at_tick(at)? - range.start;
         let last = end.saturating_sub(1).max(at);
         let edge = score.frame_at_tick(last)?;
-        // How far an event moves back.
-        let back = |begins: u64| {
-            let tick = at.checked_add(begins).ok_or(FAR)?;
+        let mut starts = vec![None; self.notes.len()];
+        let all = self.events.iter().zip(&self.spots).map(|(x, spot)| {
+            // The start of a note, which comes first, stands for all of it.
+            let spot = x.1.map_or(*spot, |n| *starts[n].get_or_insert(*spot));
+            let tick = at.checked_add(self.begins(x)).ok_or(FAR)?;
+            if tick < end || tick <= last {
+                return Ok(0);
+            }
             let place = score.frame_at_tick(tick)?;
             let near = tick == last + 1 || place <= edge + 1;
-            let rounded = tick >= end && tick > last && near && place - late < range.end;
-            Ok::<_, Box<dyn std::error::Error>>(if rounded { tick - last } else { 0 })
-        };
+            // Both places in time are rounded to a frame.
+            let same = place - range.start <= spot + late + 2;
+            let inside = place - late < range.end;
+            Ok(if near && (inside || same) {
+                tick - last
+            } else {
+                0
+            })
+        });
+        all.collect()
+    }
+    /// How far all of these move back together, so that what starts at once on
+    /// several tracks still does. None if there is no room ahead.
+    fn together(all: &[&Self], score: &Score, range: &Range<u64>) -> Result<Option<u64>> {
+        let mut most = 0;
+        for new in all {
+            most = most.max(new.early(score, range)?.into_iter().max().unwrap_or(0));
+        }
+        let mut begins = all
+            .iter()
+            .flat_map(|p| p.events.iter().map(|x| p.begins(x)));
+        Ok(begins.all(|b| b >= most).then_some(most))
+    }
+    /// Where the events go in a range that audio takes up. What starts past its
+    /// end only because that lies between ticks moves back by a tick, with all
+    /// the rest or, without room for that, alone. What a slower tempo puts
+    /// there stays there if `all` is wanted, and is left out if not.
+    fn beside_audio(
+        &self,
+        score: &Score,
+        range: &Range<u64>,
+        together: Option<u64>,
+        all: bool,
+    ) -> Result<Vec<Option<u64>>> {
+        let (at, end) = (
+            first_tick(score, range.start)?,
+            first_tick(score, range.end)?,
+        );
+        let late = score.frame_at_tick(at)? - range.start;
         let own = self.events.iter().map(|x| self.begins(x));
         let own = own.collect::<Vec<_>>();
-        let moves = own.iter().map(|&b| back(b));
-        let moves = moves.collect::<Result<Vec<_>>>()?;
-        let most = moves.iter().copied().max().unwrap_or(0);
-        let together = most > 0 && own.iter().all(|b| *b >= most);
+        let moves = self.early(score, range)?;
         // The start of the same key can meet the end of the note before it.
         let meets = |note: Option<usize>, back: u64| {
             let note = note.map(|n| &self.notes[n]);
@@ -119,11 +150,10 @@ impl Phrase {
         let mut starts = vec![None; self.notes.len()];
         for (i, (_, note)) in self.events.iter().enumerate() {
             let tick = at.checked_add(own[i]).ok_or(FAR)?;
-            let back = match moves[i] {
-                _ if together => most,
-                0 => 0,
-                back if meets(*note, back) => 0,
-                back => back,
+            let back = match (together, moves[i]) {
+                (Some(back), _) => back,
+                (None, back) if back > 0 && meets(*note, back) => 0,
+                (None, back) => back,
             };
             // The start of a note, which comes first, stands for all of it.
             let spot = match note {
@@ -641,19 +671,27 @@ impl Session {
         let gone = (how == Paste::Replace).then_some(&ticks);
         self.put(track, gone, new, &copies)
     }
-    /// The same for a single copy along with audio, however long the range is.
+    /// Put one copy on each of these tracks along with audio, however long the
+    /// range is.
     pub fn paste_once(
         &mut self,
-        track: usize,
+        rows: &[(usize, &Phrase)],
         range: Range<u64>,
-        new: &Phrase,
         how: Paste,
     ) -> Result<bool> {
         let score = Score::compile(self)?;
         let ticks = ticks(&score, &range)?;
-        let copy = new.beside_audio(&score, &range, false)?;
         let gone = (how == Paste::Replace).then_some(&ticks);
-        self.put(track, gone, new, &[copy])
+        let all = rows.iter().map(|r| r.1).collect::<Vec<_>>();
+        let back = Phrase::together(&all, &score, &range)?;
+        self.staged(|doc| {
+            let mut changed = false;
+            for (track, new) in rows {
+                let copy = new.beside_audio(&score, &range, back, false)?;
+                changed |= doc.put(*track, gone, new, &[copy])?;
+            }
+            Ok(changed)
+        })
     }
     /// The same for one copy that begins here.
     pub fn paste_phrase(
@@ -829,17 +867,25 @@ impl Session {
             } else {
                 doc.clear_notes(tracks, after.clone(), Close::Leave)?;
             }
-            for (i, new) in &copies {
+            let all = copies.iter().map(|c| &c.1).collect::<Vec<_>>();
+            for new in &all {
                 // Before all of them are laid out.
                 new.copies(times, 1)?;
-                let all = (0..times).map(|n| match audio {
-                    true => {
-                        let at = range.end + n * length;
-                        new.beside_audio(&score, &(at..at + length), true)
-                    }
-                    false => Ok(new.whole(own.end + n * new.ticks)),
-                });
-                doc.put(*i, None, new, &all.collect::<Result<Vec<_>>>()?)?;
+            }
+            let places = (0..times).filter(|_| audio).map(|n| {
+                let at = range.end + n * length;
+                let own = at..at + length;
+                Ok((Phrase::together(&all, &score, &own)?, own))
+            });
+            let places = places.collect::<Result<Vec<_>>>()?;
+            for (i, new) in &copies {
+                let beside = places
+                    .iter()
+                    .map(|(back, own)| new.beside_audio(&score, own, *back, true));
+                let whole = (0..times).filter(|_| !audio);
+                let whole = whole.map(|n| Ok(new.whole(own.end + n * new.ticks)));
+                let all = beside.chain(whole).collect::<Result<Vec<_>>>()?;
+                doc.put(*i, None, new, &all)?;
             }
             Ok(())
         })?;
