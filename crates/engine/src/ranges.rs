@@ -122,8 +122,15 @@ impl Session {
                 staged.push((i, clips));
             }
         }
-        let changed = !staged.is_empty();
-        for (i, clips) in staged {
+        self.put_clips(staged)
+    }
+    /// Give tracks other clips, all of them or none. Returns whether any did.
+    pub(super) fn put_clips(&mut self, edits: Vec<(usize, Vec<Clip>)>) -> Result<bool> {
+        for (i, _) in &edits {
+            self.tracks[*i].thawed()?;
+        }
+        let changed = !edits.is_empty();
+        for (i, clips) in edits {
             self.tracks[i].clips = clips;
         }
         Ok(changed)
