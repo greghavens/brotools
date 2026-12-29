@@ -17,6 +17,8 @@ pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 pub mod midi;
+mod naming;
+pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 mod pan;
 pub mod plugins;
 mod ranges;
