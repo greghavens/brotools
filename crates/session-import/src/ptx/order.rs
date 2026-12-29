@@ -97,32 +97,7 @@ fn sorted(tracks: &[usize], places: &[Option<usize>]) -> Vec<usize> {
 /// would leave its folder.
 fn wanted(mixer: &Mixer, folders: &[Folder], homes: &Homes, order: &Order) -> Option<Vec<usize>> {
     let count = mixer.strips.len();
-    // The last one holds those that are in no folder.
-    let mut inside = vec![vec![]; count + 1];
-    let mut top = vec![true; count];
-    for (folder, tracks) in folders {
-        for &track in tracks {
-            // Folders lie ahead of what they hold, so there are no circles.
-            if track <= *folder || !std::mem::replace(&mut top[track], false) {
-                return None;
-            }
-        }
-        inside[*folder].clone_from(tracks);
-    }
-    inside[count] = (0..count).filter(|&n| top[n]).collect();
-    let flat = |inside: &[Vec<usize>]| {
-        let mut left = inside[count].clone();
-        left.reverse();
-        let mut out = Vec::with_capacity(count);
-        while let Some(n) = left.pop() {
-            out.push(n);
-            left.extend(inside[n].iter().rev());
-        }
-        out
-    };
-    if !flat(&inside).is_sorted() {
-        return None;
-    }
+    let mut inside = nested(count, folders)?;
     // First as they were saved, then as they are now.
     for tracks in [&order.last, &order.now] {
         let mut first = ranks(homes, count, tracks)?;
@@ -139,6 +114,33 @@ fn wanted(mixer: &Mixer, folders: &[Folder], homes: &Homes, order: &Order) -> Op
     let order = flat(&inside);
     let shown = order.iter().filter_map(|&n| own[n]);
     shown.is_sorted().then_some(order)
+}
+/// What is right inside of each track. The last one holds those that are in no
+/// folder. None if folders do not lie around their tracks.
+pub(super) fn nested(count: usize, folders: &[Folder]) -> Option<Vec<Vec<usize>>> {
+    let mut inside = vec![vec![]; count + 1];
+    let mut top = vec![true; count];
+    for (folder, tracks) in folders {
+        for &track in tracks {
+            // Folders lie ahead of what they hold, so there are no circles.
+            if track <= *folder || !std::mem::replace(&mut top[track], false) {
+                return None;
+            }
+        }
+        inside[*folder].clone_from(tracks);
+    }
+    inside[count] = (0..count).filter(|&n| top[n]).collect();
+    flat(&inside).is_sorted().then_some(inside)
+}
+fn flat(inside: &[Vec<usize>]) -> Vec<usize> {
+    let mut left = inside.last().cloned().unwrap_or_default();
+    left.reverse();
+    let mut out = Vec::with_capacity(inside.len());
+    while let Some(n) = left.pop() {
+        out.push(n);
+        left.extend(inside[n].iter().rev());
+    }
+    out
 }
 
 /// The document with everything that has moved in it.
@@ -208,7 +210,7 @@ fn named(r: &mut Cursor, end: usize) -> Result<Named> {
     Ok(Named { id, end })
 }
 /// The number that shows next to a track counts those in sight. Others have none.
-fn numbered(old: &[u32], order: &[usize]) -> Result<Vec<u32>> {
+pub(super) fn numbered(old: &[u32], order: &[usize]) -> Result<Vec<u32>> {
     let count = |numbers: &mut dyn Iterator<Item = u32>| {
         let mut last = 0;
         let next = |n| {
