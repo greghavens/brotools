@@ -35,6 +35,7 @@ pub(super) fn group_of(name: &str, tracks: &[u16], master: u16) -> Vec<u8> {
     tracks.iter().for_each(|t| body.extend(t.to_le_bytes()));
     body.extend([0xfe, 0xff, 0x10, 0x80, 1, 0, 0, 0, 0, 0]);
     body.extend(master.to_le_bytes());
+    body.extend(block(0x258e, 1, &[0; 62]));
     block(0x202a, 1, &body)
 }
 /// One block for each track, each with another size and value.
