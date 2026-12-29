@@ -568,6 +568,9 @@ impl Graph {
     pub fn end_at(&mut self, frame: u64) {
         self.racks.iter_mut().for_each(|r| r.end_at(frame));
     }
+    pub fn rest_at(&mut self, frame: u64) {
+        self.racks.iter_mut().for_each(|r| r.rest_at(frame));
+    }
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
     }
