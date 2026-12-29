@@ -105,6 +105,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
         pan_depth: Default::default(),
         bit_depth: brotools_engine::Depth::Int24,
         song: None,
+        split_stereo: false,
         version: 1,
         locations: vec![],
         minimum_frames: None,

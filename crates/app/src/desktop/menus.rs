@@ -150,7 +150,7 @@ impl Studio {
                 });
                 later(ui, &["Event Operations"]);
                 later(ui, &["Beat Detective"]);
-                let identify = egui::Button::new("Identify Beat…");
+                let identify = egui::Button::new("Identify Beat…").shortcut_text("Ctrl+I");
                 if ui.add_enabled(open, identify).clicked() {
                     ui.close();
                     self.ask_beat();

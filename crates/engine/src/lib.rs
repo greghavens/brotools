@@ -103,6 +103,9 @@ pub struct Session {
     /// The tempo map, unless it is on MIDI tracks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub song: Option<Box<Song>>,
+    /// New stereo recordings get a mono file for each side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_stereo: bool,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -305,6 +308,7 @@ impl Session {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             song: None,
+            split_stereo: false,
         })
     }
     pub fn load(path: &Path) -> Result<Self> {

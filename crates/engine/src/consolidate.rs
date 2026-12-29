@@ -52,6 +52,7 @@ impl Session {
                     pan_depth: Default::default(),
                     bit_depth: Default::default(),
                     song: None,
+                    split_stereo: false,
                 };
                 // Listen first, since two equal channels go into a mono file.
                 let mut stereo = false;

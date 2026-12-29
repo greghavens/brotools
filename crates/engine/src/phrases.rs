@@ -564,6 +564,10 @@ impl Session {
         landing(&score, at, new)?;
         let stop = first_tick(&score, at)?.checked_add(new.ticks).ok_or(FAR)?;
         let end = at.checked_add(new.frames).ok_or(FAR)?;
+        if at < score.start() {
+            // Silence has no place in the bars there.
+            return Ok(at..end);
+        }
         Ok(match first_tick(&score, end)? == stop {
             true => at..end,
             false => at..score.frame_at_tick(stop)?,
@@ -707,7 +711,10 @@ impl Session {
         let score = Score::compile(self)?;
         landing(&score, at, new)?;
         let from = first_tick(&score, at)?;
-        let to = from.checked_add(new.ticks).ok_or(FAR)?;
+        let to = match at < score.start() {
+            true => first_tick(&score, at.checked_add(new.frames).ok_or(FAR)?)?,
+            false => from.checked_add(new.ticks).ok_or(FAR)?,
+        };
         let gone = (how == Paste::Replace).then_some(from..to);
         self.put(track, gone.as_ref(), new, &[new.whole(from)])
     }
@@ -897,12 +904,14 @@ impl Session {
             return Err("choose how often to repeat".into());
         }
         let length = range.end - range.start;
+        // A copy takes the time ahead of bar 1 along.
+        let long = own.end - own.start + lead(&score, &range)?;
         let end = match audio {
             true => length
                 .checked_mul(times)
                 .and_then(|n| n.checked_add(range.end)),
             false => {
-                let all = (own.end - own.start).checked_mul(times);
+                let all = long.checked_mul(times);
                 let end = all.and_then(|n| n.checked_add(own.end)).ok_or(FAR)?;
                 Some(score.frame_at_tick(end)?)
             }

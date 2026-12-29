@@ -19,6 +19,7 @@ fn session(rate: u32) -> Session {
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         song: None,
+        split_stereo: false,
     }
 }
 fn bar(bar: u64) -> Beat {
@@ -378,7 +379,7 @@ fn a_tick_that_no_note_can_have_is_refused() -> Result<()> {
     keys.routing.auxiliary = false;
     keys.midi = Some(MidiTrack::empty(480, "Keys"));
     doc.tracks.push(keys);
-    refused(&doc, 0..25, at(1, 1, 0), at(1, 1, 1), "no such tick");
+    refused(&doc, 0..25, at(1, 1, 0), at(1, 1, 1), "no tick");
     Ok(())
 }
 #[test]
@@ -501,5 +502,67 @@ fn automation_keeps_the_time_ahead_of_bar_one() -> Result<()> {
     let part = doc.copy_automation(1, range, Moves::All)?;
     let to = 240_000..360_000;
     assert_eq!(part.fitted(&doc, &beats, to)?, part);
+    Ok(())
+}
+#[test]
+fn a_beat_between_two_ticks_is_refused() -> Result<()> {
+    let mut doc = session(48_000);
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(MidiTrack::empty(101, "Keys"));
+    doc.tracks.push(keys);
+    let six = |beat| meter(at(1, beat, 0), 6, 8);
+    refused(&doc, 0..12_119, six(1), six(2), "no tick");
+    doc.identify_beat(0..24_000, six(1), six(3))?;
+    Ok(())
+}
+#[test]
+fn silence_pasted_ahead_of_bar_one_erases_nothing() -> Result<()> {
+    use brotools_engine::Paste;
+    let doc = late_start()?;
+    let new = doc.copy_notes(1, 144_000..168_000)?;
+    assert!(new.is_empty());
+    assert_eq!(doc.phrase_range(0, &new)?, 0..24_000);
+    let mut next = doc.clone();
+    next.paste_phrase(1, 0, &new, Paste::Replace)?;
+    next.paste_once(&[(1, &new)], 0..24_000, Paste::Replace)?;
+    assert_eq!(starts(&next)?, starts(&doc)?);
+    // What reaches past bar 1 clears there, as far as it is long.
+    next.paste_phrase(1, 30_000, &new, Paste::Replace)?;
+    assert_eq!(starts(&next)?, [96_000]);
+    Ok(())
+}
+#[test]
+fn repeats_take_the_time_ahead_of_bar_one_along() -> Result<()> {
+    let doc = late_start()?;
+    let all = std::collections::BTreeSet::from([1]);
+    for audio in [false, true] {
+        for (shuffle, expected) in [
+            (false, &[48_000, 144_000, 240_000][..]),
+            (true, &[48_000, 144_000, 240_000, 288_000]),
+        ] {
+            let mut next = doc.clone();
+            let made = next.repeat_notes(&all, 0..96_000, 2, shuffle, audio)?;
+            assert_eq!(made, 96_000..288_000);
+            assert_eq!(starts(&next)?, expected, "{shuffle} {audio}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_dense_map_is_no_slower_to_name() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.identify_beat(0..0, bar(1), bar(1))?;
+    let song = doc.song.as_mut().unwrap();
+    let old = song.events.iter().find(|e| e.meta == Some(0x51)).unwrap();
+    let old = old.clone();
+    song.events.extend((1..50_000u64).map(|n| Event {
+        tick: n * 240,
+        data: vec![7, 161, 30 + (n % 5) as u8],
+        ..old.clone()
+    }));
+    let near = 3_000 * 96_000;
+    doc.identify_beat(near + 90..near + 90, bar(3_001), bar(3_001))?;
+    assert_eq!(quarter(&doc, 12_000)?, near + 90);
     Ok(())
 }

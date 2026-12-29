@@ -932,6 +932,7 @@ impl Studio {
                     pan_depth: Default::default(),
                     bit_depth: Depth::Int24,
                     song: None,
+                    split_stereo: false,
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -1483,6 +1484,9 @@ impl Studio {
             };
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
+            }
+            if pressed(all, Key::I) {
+                return self.ask_beat();
             }
             if pressed(all | Modifiers::SHIFT, Key::N) {
                 return self.new_tracks();
@@ -2729,6 +2733,7 @@ fn blank() -> Session {
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         song: None,
+        split_stereo: false,
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3253,6 +3258,7 @@ mod tests {
             pan_depth: Default::default(),
             bit_depth: Default::default(),
             song: None,
+            split_stereo: false,
             version: 1,
             sample_rate: 48000,
             locations: vec![],

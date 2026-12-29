@@ -428,7 +428,10 @@ fn cut(new: &mut New, takes: &[TrackTake], punches: &Cuts) -> BTreeMap<usize, Ve
             continue;
         };
         let stem = whole.media.file_stem().unwrap_or_default();
-        let stem = stem.to_string_lossy().into_owned();
+        let mut stem = stem.to_string_lossy().into_owned();
+        if whole.right.is_some() {
+            stem = multitrack::both_sides(&stem);
+        }
         let end = whole.start + whole.frames;
         let punches = punches.get(track).map_or(&[][..], |p| p);
         for (n, part) in punches.iter().enumerate() {
@@ -657,14 +660,10 @@ impl Studio {
             return Err("select at least one second to loop record".into());
         }
         let armed = self.armed(&doc)?;
-        let wide = armed.iter().any(|a| matches!(a.inputs, Inputs::Stereo(..)));
-        let passes = range.clone().map(|r| match (looped, r.end - r.start) {
-            (true, frames) => Passes::endless(frames, 1 + u16::from(wide), 60 * second),
-            (false, frames) => Passes { frames, count: 1 },
-        });
+        let length = range.as_ref().map(|r| r.end - r.start);
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
-        let end = passes.map_or(u64::MAX, |p| start + p.frames);
+        let end = length.map_or(u64::MAX, |n| start + n);
         let mut rest = match quick {
             // They play until they are punched.
             true => doc.clone(),
@@ -677,6 +676,13 @@ impl Studio {
         self.end_playback("Stopped");
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
+        // Whether the devices share a clock shows later, so none is assumed.
+        let delay = player.latency() as u64;
+        let spare = |total| overdub::spare(doc.sample_rate, delay, true, total);
+        let passes = length.map(|frames| match looped {
+            true => Passes::endless(frames, multitrack::widest(&armed), spare),
+            false => Passes { frames, count: 1 },
+        });
         // What is recorded into the session from the first frame on.
         let open = match quick {
             true => &tracks & &self.armed_lanes(),
@@ -775,13 +781,24 @@ impl Studio {
             let name = plain(&track.name);
             std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
             let whole = folder.canonicalize().ok();
-            let mut paths = (1..100_000).map(|n| folder.join(format!("{name}_{n:02}.wav")));
+            let sides: &[&str] = match input.stereo && doc.split_stereo {
+                true => &[".L", ".R"],
+                false => &[""],
+            };
+            let mut names = (1..100_000).map(|n| {
+                let one = |side: &&str| folder.join(format!("{name}_{n:02}{side}.wav"));
+                sides.iter().map(one).collect::<Vec<_>>()
+            });
             let free = |path: &PathBuf| {
                 !path.exists()
-                    && out.iter().all(|a| a.path != *path)
+                    && out
+                        .iter()
+                        .all(|a| a.path != *path && a.right.as_ref() != Some(path))
                     && self.history.verify_take_path(&self.path, doc, path).is_ok()
                     && !whole.as_ref().is_some_and(|w| barred(w, path))
             };
+            let names = names.find(|all| all.iter().all(free));
+            let mut names = names.ok_or("no take name left")?.into_iter();
             out.push(Armed {
                 track: i,
                 inputs: audio_io::Pick {
@@ -790,7 +807,8 @@ impl Studio {
                 }
                 .into(),
                 depth: doc.bit_depth,
-                path: paths.find(free).ok_or("no take name left")?,
+                path: names.next().ok_or("no take name left")?,
+                right: names.next(),
             });
         }
         Ok(out)
@@ -1007,7 +1025,9 @@ impl Studio {
                         clock(to, take.rate)
                     )
                 });
-                format!("{e}. Audio kept at {}{at}", take.path.display())
+                let paths = std::iter::once(&take.path).chain(&take.right);
+                let paths = paths.map(|p| p.display().to_string()).collect::<Vec<_>>();
+                format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
         let mut notes = Vec::new();
