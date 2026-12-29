@@ -13,6 +13,8 @@ use std::{
 pub(super) struct Keys {
     /// Follows the faders and the plug-in controls of the one it belongs to.
     player: Player,
+    /// The tracks that it has the plug-ins of.
+    kept: Vec<bool>,
     /// These come as late as they are heard.
     pads: Vec<(usize, Pad)>,
     /// Nobody listens to its mix.
@@ -113,6 +115,7 @@ impl Session {
         own.tap = Some(Feed::new(doc.tracks.len(), sources, most));
         player.keys = Some(Box::new(Keys {
             player: own,
+            kept: (0..doc.tracks.len()).map(|i| kept.contains(&i)).collect(),
             pads,
             spare: vec![[0.; 2]; most],
         }));
@@ -149,6 +152,11 @@ impl Keys {
     pub fn enable_monitoring(&mut self) {
         self.player.enable_monitoring();
     }
+    fn note_from(&mut self, base: usize) {
+        if let Some(tap) = &mut self.player.tap {
+            tap.base = base;
+        }
+    }
 }
 impl Player {
     /// What it will play into key inputs in the next `count` frames. Render
@@ -166,16 +174,25 @@ impl Player {
                 due = due.min(left + self.rest.saturating_sub(self.drained));
             }
         }
-        let keys = self.keys.as_mut()?;
+        // Its owner has these while it asks how long to go on.
+        let mut keys = self.keys.take()?;
         let count = count.min(keys.spare.len());
         keys.follow(self.graph.as_ref(), self.monitor.as_deref());
         keys.player.playing = runs;
         // All of the block, to be in step if its owner goes on after all.
-        keys.player.render(&mut keys.spare[..count]);
-        if left > 0 && left <= count as u64 && keys.player.pos == keys.player.end {
-            // Its last frames may have opened up a reverb.
-            due = due.max(left + late + keys.player.rest).min(count as u64);
+        let mut done = 0;
+        if runs && self.repeat.is_none() && left > 0 && left <= count as u64 {
+            done = left as usize;
+            keys.player.render(&mut keys.spare[..done]);
+            // The last frames may have opened up a reverb.
+            let now = keys.player.graph.as_ref();
+            let tail = self.tail_with(now.map(|graph| (graph, &keys.kept[..])));
+            due = due.max(left + late + tail).min(count as u64);
         }
+        keys.note_from(done);
+        keys.player.render(&mut keys.spare[done..count]);
+        keys.note_from(0);
+        let keys = self.keys.insert(keys);
         let tap = keys.player.tap.as_mut()?;
         if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
