@@ -1,18 +1,20 @@
 //! Session-local clipboard. Save As can rebase paths, so only keep references
 //! inside the document whose root supplied them.
 use super::*;
-use brotools_engine::{Clip, Clips, Close, Kind, Paste, Phrase};
+use brotools_engine::{Automation, Clip, Clips, Close, Kind, Moves, Paste, Phrase};
 use std::{collections::BTreeSet, ops::Range};
 
 pub(super) enum Audio {
-    /// One clip, or both sides of a stereo clip.
-    Clip(Vec<Clip>),
+    /// One clip, or both sides of a stereo clip, with their automation.
+    Clip(Vec<Clip>, Vec<Automation>),
     Range {
         frames: u64,
         lanes: Vec<Lane>,
         /// No other audio track lay between them.
         dense: bool,
         tunes: Tunes,
+        /// The automation of the lanes and then of the notes, or none.
+        curves: Vec<Automation>,
     },
     /// Automation without its clips.
     Curves(special::Curves),
@@ -151,9 +153,15 @@ fn tuned(doc: &Session, span: &tools::Span, audio: bool) -> Result<BTreeSet<usiz
     }
 }
 /// Remove what plays in the selected range, notes included.
-pub(super) fn clear(doc: &mut Session, span: &tools::Span, close: bool) -> Result<bool> {
+pub(super) fn clear(
+    doc: &mut Session,
+    span: &tools::Span,
+    close: bool,
+    follow: bool,
+) -> Result<bool> {
     let audio = Holds::Audio.reach(doc, span.tracks());
     let mut notes = tuned(doc, span, !audio.is_empty())?;
+    let all = &audio | &notes;
     if !close {
         // What has nothing to clear may be frozen.
         let mut full = BTreeSet::new();
@@ -176,6 +184,12 @@ pub(super) fn clear(doc: &mut Session, span: &tools::Span, close: bool) -> Resul
     if !notes.is_empty() {
         changed |= doc.clear_notes(&notes, span.range(), gap)?;
     }
+    if follow {
+        changed |= match close {
+            true => doc.close_along(&all, span.range())?,
+            false => doc.clear_automation(&all, span.range(), Moves::All)?,
+        };
+    }
     Ok(changed)
 }
 /// Clear a range, which may be empty, and leave time of this length in its
@@ -186,7 +200,15 @@ fn make_room(
     notes: &BTreeSet<usize>,
     old: &Range<u64>,
     length: u64,
+    follow: bool,
 ) -> Result<()> {
+    if follow {
+        let all = audio | notes;
+        if !old.is_empty() {
+            doc.close_along(&all, old.clone())?;
+        }
+        doc.open_along(&all, old.start, length)?;
+    }
     if !notes.is_empty() {
         let how = match audio.is_empty() {
             true => Close::Gap,
@@ -206,6 +228,21 @@ fn make_room(
 }
 /// Put copies of the selected range behind it. Returns where they are.
 pub(super) fn repeat(
+    doc: &mut Session,
+    span: &tools::Span,
+    times: u32,
+    shuffle: bool,
+    follow: bool,
+) -> Result<Range<u64>> {
+    let audio = Holds::Audio.reach(doc, span.tracks());
+    let all = &tuned(doc, span, !audio.is_empty())? | &audio;
+    let made = repeat_held(doc, span, times, shuffle)?;
+    if follow {
+        doc.repeat_automation(&all, span.range(), made.clone(), shuffle)?;
+    }
+    Ok(made)
+}
+fn repeat_held(
     doc: &mut Session,
     span: &tools::Span,
     times: u32,
@@ -280,17 +317,48 @@ fn again(
     })
 }
 
+/// The automation of these tracks, if it goes along.
+fn curves(
+    doc: &Session,
+    tracks: impl IntoIterator<Item = usize>,
+    range: &Range<u64>,
+    follow: bool,
+) -> Result<Vec<Automation>> {
+    let tracks = tracks.into_iter().filter(|_| follow);
+    let all = tracks.map(|i| doc.copy_automation(i, range.clone(), Moves::All));
+    all.collect()
+}
+/// Put copied automation on these tracks, for as long as it is and no longer
+/// than this range.
+fn lay(
+    doc: &mut Session,
+    tracks: impl IntoIterator<Item = usize>,
+    curves: &[Automation],
+    range: &Range<u64>,
+) -> Result<()> {
+    let rows = tracks.into_iter().zip(curves).filter(|r| !r.1.is_empty());
+    let rows = rows.collect::<Vec<_>>();
+    let Some(frames) = rows.iter().map(|r| r.1.frames).max() else {
+        return Ok(());
+    };
+    let end = range.end.min(range.start.saturating_add(frames));
+    doc.paste_automation(&rows, range.start..end)?;
+    Ok(())
+}
+
 impl Audio {
-    pub fn copy(doc: &Session, track: usize, index: usize) -> Result<Self> {
+    pub fn copy(doc: &Session, track: usize, index: usize, follow: bool) -> Result<Self> {
         let mut members = clip_members(doc, track, index)?;
         members.sort_by_key(|&i| doc.tracks[i].take.map(|v| v.side));
         let clips = members
             .iter()
             .map(|&i| doc.tracks[i].clips[index].clone())
             .collect();
-        Ok(Self::Clip(clips))
+        let span = doc.tracks[track].clips[index].span();
+        let curves = curves(doc, members, &span, follow)?;
+        Ok(Self::Clip(clips, curves))
     }
-    pub fn range(doc: &Session, span: &tools::Span) -> Result<Self> {
+    pub fn range(doc: &Session, span: &tools::Span, follow: bool) -> Result<Self> {
         let range = span.range();
         let tracks = Holds::Audio.reach(doc, span.tracks());
         let notes = tuned(doc, span, !tracks.is_empty())?;
@@ -316,10 +384,11 @@ impl Audio {
                 rows: rows.collect::<Result<_>>()?,
                 dense: Holds::Notes.dense(doc, &notes),
             },
+            curves: curves(doc, tracks.iter().chain(&notes).copied(), &range, follow)?,
         })
     }
     /// The selected clips alone, without others that play between them.
-    pub fn members(doc: &Session, area: &edits::Area) -> Result<Self> {
+    pub fn members(doc: &Session, area: &edits::Area, follow: bool) -> Result<Self> {
         if area.tracks.is_empty() {
             return Err("choose a clip".into());
         }
@@ -341,6 +410,7 @@ impl Audio {
             lanes: lanes.collect(),
             dense: Holds::Audio.dense(doc, &area.tracks),
             tunes: Tunes::default(),
+            curves: curves(doc, area.tracks.iter().copied(), &area.range, follow)?,
         })
     }
     pub fn is_range(&self) -> bool {
@@ -370,7 +440,7 @@ impl Audio {
         match self {
             Self::Range { tunes, .. } => !tunes.rows.is_empty(),
             Self::Curves(all) => all.steers(),
-            Self::Clip(_) => false,
+            Self::Clip(..) => false,
         }
     }
     /// The track for each row of notes, from this one on.
@@ -398,6 +468,7 @@ impl Audio {
         track: usize,
         old: Range<u64>,
         shuffle: bool,
+        follow: bool,
     ) -> Result<Pasted> {
         let at = old.start;
         let Self::Range {
@@ -405,6 +476,7 @@ impl Audio {
             lanes,
             dense,
             tunes,
+            curves,
         } = self
         else {
             return Err("copy a range first".into());
@@ -426,7 +498,7 @@ impl Audio {
         let own = notes.iter().map(|n| n.0).collect::<BTreeSet<_>>();
         let mut how = Paste::Replace;
         if shuffle && old != range {
-            make_room(doc, &audio, &own, &old, range.end - range.start)?;
+            make_room(doc, &audio, &own, &old, range.end - range.start, follow)?;
             how = Paste::Merge;
         }
         let clips = match lanes.is_empty() {
@@ -435,6 +507,10 @@ impl Audio {
         };
         if !notes.is_empty() {
             doc.paste_once(&notes, range.clone(), how)?;
+        }
+        if follow {
+            let rows = targets.iter().copied().chain(notes.iter().map(|n| n.0));
+            lay(doc, rows, curves, &range)?;
         }
         Ok(Pasted {
             span: again(doc, &audio, &own, range),
@@ -469,9 +545,10 @@ impl Audio {
         destination: usize,
         old: Range<u64>,
         shuffle: bool,
+        follow: bool,
     ) -> Result<((usize, usize), Clips)> {
         let at = old.start;
-        let Self::Clip(clips) = self else {
+        let Self::Clip(clips, curves) = self else {
             return Err("copy a clip first".into());
         };
         let track = doc
@@ -504,7 +581,7 @@ impl Audio {
         if shuffle {
             let all = tracks.iter().copied().collect();
             let length = clips.iter().map(|c| c.frames).max().unwrap_or_default();
-            make_room(doc, &all, &BTreeSet::new(), &old, length)?;
+            make_room(doc, &all, &BTreeSet::new(), &old, length, follow)?;
         }
         let selected = (destination, doc.tracks[destination].clips.len());
         let mut copies = clips.clone();
@@ -516,6 +593,9 @@ impl Audio {
             clip.start = at;
             made.insert((i, doc.tracks[i].clips.len()));
             doc.tracks[i].clips.push(clip);
+        }
+        if follow {
+            lay(doc, tracks, curves, &(at..u64::MAX))?;
         }
         Ok((selected, made))
     }
