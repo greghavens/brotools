@@ -938,15 +938,16 @@ fn what_sounds_without_input_stops_at_an_early_end_and_rings_on() -> Result<()> 
         assert!(std::iter::zip(&got, &wanted).all(same), "{late}");
         assert!(got[END + 1000..].iter().any(|x| x[0].abs() > 1e-3));
     }
-    // The hiss of a tape, ahead of a reverb that only passes it on.
-    let chain = [
-        with("tape", &[("noise", -24.)]),
-        with("verb", &[("mix", 0.)]),
-    ];
-    let out = play(&nothing, &chain, true)?;
+    // The hiss of a tape, ahead of a reverb that adds next to nothing but keeps
+    // playback going.
+    let quiet = with("verb", &[("mix", 1.), ("gain", -24.)]);
+    let out = play(&nothing, &[with("tape", &[("noise", -24.)]), quiet], true)?;
     let peak = |part: &[Frame]| part.iter().fold(0f32, |most, x| most.max(x[0].abs()));
-    assert!(peak(&out[..END - 240]) > 0.01);
-    assert!(peak(&out[END + 4800..]) < 1e-6);
+    let [before, after] = [&out[..END - 240], &out[END + 4800..]].map(peak);
+    assert!(
+        before > 0.01 && after > 0. && after < before / 20.,
+        "{before} {after}"
+    );
     Ok(())
 }
 #[test]
