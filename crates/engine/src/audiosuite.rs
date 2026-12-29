@@ -191,6 +191,13 @@ impl AudioSuite {
     pub fn may_render(doc: &Session, target: &Target) -> Result<()> {
         prepared(doc, target).map(drop)
     }
+    /// The tracks of a preview that are heard, behind all of its gain. Each
+    /// side may have one of its own.
+    pub fn outputs(preview: &Session) -> impl Iterator<Item = usize> {
+        let tracks = preview.tracks.iter().enumerate();
+        let heard = |t: &Track| t.routing.auxiliary && t.routing.output.is_none() && !t.mute;
+        tracks.filter(move |(_, t)| heard(t)).map(|(n, _)| n)
+    }
     /// Process the clips of these tracks inside the range and put the results
     /// in their place. Returns the edited session and the files made for it.
     pub fn render(
