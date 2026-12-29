@@ -27,6 +27,11 @@ pub(super) fn group(name: &str, tracks: &[u16]) -> Vec<u8> {
     // No VCA master.
     group_of(name, tracks, u16::MAX)
 }
+/// The table with these groups, which it has twice.
+pub(super) fn table(groups: &[Vec<u8>]) -> Vec<u8> {
+    let half = [&(groups.len() as u32).to_le_bytes()[..], &groups.concat()].concat();
+    block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat())
+}
 /// A group with the track in this row in charge of it.
 pub(super) fn group_of(name: &str, tracks: &[u16], master: u16) -> Vec<u8> {
     let mut body = text(name);
@@ -75,8 +80,7 @@ fn tables_of(mixer: Vec<Vec<u8>>, folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut blocks = tables_with(mixer);
     let count = ORDER.len();
     let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("Two", &[1, 4])];
-    let half = [&2u32.to_le_bytes()[..], &groups.concat()].concat();
-    blocks.push(block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat()));
+    blocks.push(table(&groups));
     blocks.push(layout_with(&[3, 0, 5, 1, 4, 2]));
     let list = [&(folders.len() as u32).to_le_bytes()[..], &folders.concat()].concat();
     blocks.push(block(0x210c, 1, &list));
@@ -95,9 +99,8 @@ fn tables_of(mixer: Vec<Vec<u8>>, folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
 pub(super) fn held(folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut blocks = tables(folders);
     let groups = (0..6).map(|n| group("Alone", &[n])).collect::<Vec<_>>();
-    let half = [&6u32.to_le_bytes()[..], &groups.concat()].concat();
     let own = blocks.iter_mut().find(|b| b[7..9] == [0x2b, 0x20]);
-    *own.unwrap() = block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat());
+    *own.unwrap() = table(&groups);
     blocks
 }
 /// Gives the tracks these numbers in all three lists.
@@ -233,7 +236,7 @@ fn fewer_in_a_marker(b: &mut Vec<u8>) {
 }
 /// Something the lists of tracks never had, and the table that has it.
 type Edit = (&'static str, u16, fn(&mut Vec<u8>));
-pub(super) fn odd_layouts() -> [Edit; 11] {
+pub(super) fn odd_layouts() -> [Edit; 16] {
     [
         ("number of a track", 0x2519, |b| *b.last_mut().unwrap() = 1),
         ("list of all tracks", 0x2107, |b| {
@@ -244,10 +247,26 @@ pub(super) fn odd_layouts() -> [Edit; 11] {
         }),
         ("fewer in a marker", 0x2030, fewer_in_a_marker),
         ("group without a track", 0x202b, |b| {
-            *b = block(0x202b, 1, &group("Odd", &[0, 6]));
+            *b = table(&[group("Odd", &[0, 6])]);
         }),
         ("group out of order", 0x202b, |b| {
-            *b = block(0x202b, 1, &group("Odd", &[3, 1]));
+            *b = table(&[group("Odd", &[3, 1])]);
+        }),
+        ("groups without their number", 0x202b, |b| {
+            *b = block(0x202b, 1, &group("Odd", &[1, 3]));
+        }),
+        ("bytes between the groups", 0x202b, |b| {
+            let two = [group("All", &[0, 1, 2]), vec![0; 3], group("Odd", &[1, 3])].concat();
+            let half = [&2u32.to_le_bytes()[..], &two].concat();
+            *b = block(0x202b, 1, &[&half[..], &half, &[0, 0]].concat());
+        }),
+        ("fewer groups than their number", 0x202b, |b| b[9] += 1),
+        ("groups in one list alone", 0x202b, |b| {
+            let one = [&1u32.to_le_bytes()[..], &group("Odd", &[1, 3])].concat();
+            *b = block(0x202b, 1, &[&one[..], &[0; 6]].concat());
+        }),
+        ("bytes behind the groups", 0x202b, |b| {
+            *b.last_mut().unwrap() = 1
         }),
         ("folder of nobody", 0x210c, |b| {
             let list = [&1u32.to_le_bytes()[..], &folder(9, &[1])].concat();

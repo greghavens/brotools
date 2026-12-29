@@ -5,6 +5,7 @@ use serde_json::json;
 
 mod drawn;
 pub(super) mod names;
+pub(super) mod seconds;
 
 const TAG: [u8; 4] = [0x2a, 0, 0, 0];
 
