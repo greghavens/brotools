@@ -139,6 +139,8 @@ impl Node {
 #[derive(Clone)]
 pub(super) struct Document {
     head: Vec<u8>,
+    /// Bytes it may take.
+    pub most: usize,
     pub tables: Vec<Node>,
 }
 impl Document {
@@ -147,6 +149,7 @@ impl Document {
         let read = |b| Node::read(c.data(), b);
         Ok(Self {
             head: raw[..super::container::HEADER].to_vec(),
+            most: super::container::MAX_BYTES as usize,
             tables: c.blocks.iter().map(read).collect(),
         })
     }
@@ -158,12 +161,12 @@ impl Document {
     /// if it is already.
     pub fn room(&self) -> Option<usize> {
         let used = self.tables.iter().map(Node::size).sum::<usize>() + self.head.len();
-        (super::container::MAX_BYTES as usize).checked_sub(used)
+        self.most.checked_sub(used)
     }
     pub fn write(&self) -> Result<Vec<u8>> {
         let mut out = self.head.clone();
         if self.room().is_none() {
-            return Err("session document exceeds 512 MiB".into());
+            return Err("the session document gets too large".into());
         }
         for table in &self.tables {
             table.write(&mut out)?;
