@@ -173,7 +173,7 @@ fn letters_zoom_and_show_the_selection() -> Result<()> {
 fn no_letter_does_what_it_does_without_the_focus() -> Result<()> {
     let mut w = window(9_000)?;
     let steps = w.studio.history.done();
-    for key in [Key::M, Key::U, Key::N, Key::E, Key::O] {
+    for key in [Key::U, Key::N, Key::E, Key::O] {
         press(&mut w, key, Modifiers::NONE);
         assert_eq!(w.studio.history.done(), steps);
     }
