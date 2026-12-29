@@ -1059,22 +1059,23 @@ pub(super) fn save(
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
         most,
     };
-    let write = |now: &Session, order: Order| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
-        let (bytes, mut refused) = save::rewrite(
+    type Written = (Vec<u8>, Session, Vec<save::Lost>, bool);
+    let write = |now: &Session, order: &Order| -> Result<Written> {
+        let (bytes, mut refused, stuck) = save::rewrite(
             raw,
             &doc,
             &clock,
             from,
             &before.session,
-            (now, &order),
+            (now, order),
             &shelf,
         )?;
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
-        Ok((bytes, reopened, refused))
+        Ok((bytes, reopened, refused, stuck))
     };
-    let (mut bytes, mut parted, mut refused) = write(now, Order::of(now))?;
+    let (mut bytes, mut parted, mut refused, _) = write(now, &Order::of(now))?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1088,13 +1089,20 @@ pub(super) fn save(
         }
     };
     if let Some(last) = last {
-        let again;
-        // An order that cannot be written must not undo the one before it.
-        let order = match lost.contains(&save::Lost::from("Track order")) {
-            true => Order::of(last),
-            false => Order::after(now, last),
+        let held = save::fall_back(now, last, &lost);
+        let lost_order = lost.contains(&save::Lost::from("Track order"));
+        // An order that cannot be written must not undo the one before it. With
+        // the tracks that stay, that can show only now.
+        let round = match lost_order {
+            true => None,
+            false => Some(write(&held, &Order::after(now, last))?),
         };
-        (bytes, parted, again) = write(&save::fall_back(now, last, &lost), order)?;
+        let round = round.filter(|(_, _, _, stuck)| !stuck);
+        let again;
+        (bytes, parted, again, _) = match round {
+            Some(round) => round,
+            None => write(&held, &Order::of(last))?,
+        };
         // Recordings of the earlier save can be gone by now.
         let files = again
             .iter()
