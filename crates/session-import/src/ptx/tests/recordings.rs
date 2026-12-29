@@ -1,6 +1,8 @@
 //! New recordings that go into the list of a session.
 use super::super::{
-    Before, Earlier, local_audio, recordings as writer,
+    Before, Earlier,
+    clips::Book,
+    document, local_audio, recordings as writer,
     tree::{self, Node, Part},
 };
 use super::*;
@@ -999,6 +1001,80 @@ fn a_take_that_the_earlier_save_brings_back_is_not_named() {
     let (saved, lost) = song.save();
     assert_eq!(lost, ["Mono: clips".into(), format!("Vox.wav: {ALONE}")]);
     assert_eq!(listed(&saved), ["Mono.wav", "Wide.wav", "vox.wav"]);
+}
+
+#[test]
+fn absolute_paths_lead_to_the_same_recordings() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("vox.wav"), MONO, 48_000, 900);
+    let far = |song: &Song, name: &str, start| {
+        let mut clip = clip(name, start, 0, 900);
+        clip.media = song.file(name);
+        clip
+    };
+    let vox = far(&song, "vox.wav", 900_000);
+    song.track("Mono").clips.push(vox);
+    let out = song.original.rewrite(&song.now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    assert_eq!(listed(&out.bytes), ["Mono.wav", "Wide.wav", "vox.wav"]);
+    song.original.replace(out).unwrap();
+    if song.file("Vox.wav").exists() {
+        return;
+    }
+    take(&song.file("Vox.wav"), (1, 32, Float), 48_000, 900);
+    let odd = far(&song, "Vox.wav", 950_000);
+    song.track("Mono").clips.push(odd);
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["Mono: clips".into(), format!("Vox.wav: {ALONE}")]);
+    assert_eq!(listed(&saved), ["Mono.wav", "Wide.wav", "vox.wav"]);
+}
+
+#[test]
+fn fades_are_paid_for_before_they_are_made() {
+    let raw = document(&blocks(0), 0xc5);
+    let doc = Document::decode(&raw).unwrap();
+    let mut book = Book::new(&doc, vec![], 3, 1_000);
+    let made = (0..10).map_while(|_| book.fade(document::FadeKind::In, 0, 10));
+    assert_eq!(made.collect::<Vec<_>>(), [3, 4, 5]);
+}
+
+#[test]
+fn a_take_that_has_no_room_leaves_it_to_the_others() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("A.wav"), MONO, 48_000, 900);
+    take(&song.file("B.wav"), WIDE, 48_000, 900);
+    song.track("Mono")
+        .clips
+        .push(clip("A.wav", 900_000, 0, 900));
+    song.track("Wide")
+        .clips
+        .push(clip("B.wav", 900_000, 0, 900));
+    let folder = song.file("");
+    let project = song.original.project();
+    let mut last = 0;
+    // More room never saves less.
+    for more in (0..6_000).step_by(50) {
+        let earlier = Earlier {
+            most: song.raw.len() + more,
+            ..Before::Nothing.into()
+        };
+        let out = super::super::save(&song.raw, &folder, false, project, &song.now, earlier);
+        let out = out.unwrap();
+        let there = listed(&out.bytes);
+        let takes = there.len() - 2;
+        let gone = |name: &str| usize::from(!there.iter().any(|t| t == name));
+        assert!(takes >= last, "{more}: {takes}");
+        let named = ["Mono: clips", "Wide · L: clips", "Wide · R: clips"];
+        let tracks = out.missing.iter().filter(|l| named.contains(&l.as_str()));
+        assert_eq!(
+            tracks.count(),
+            gone("A.wav") + 2 * gone("B.wav"),
+            "{more}: {:?}",
+            out.missing
+        );
+        last = takes;
+    }
+    assert_eq!(last, 2);
 }
 
 #[test]
