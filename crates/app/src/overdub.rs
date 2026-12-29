@@ -277,7 +277,7 @@ pub fn spare(rate: u32, delay: u64, independent: bool, total: u64, rolls: [u64; 
     around.saturating_add(5 * u64::from(rate) + delay + drift)
 }
 /// Callbacks use only what is atomic here: `captured`, `playing`, the two that
-/// report a gap, `lose` and `moved`. The rest reads the history.
+/// report a gap, `lose`, `lost`, `left` and `moved`. The rest reads the history.
 impl Clock {
     pub fn new(rate: u32, delay: u64, independent: bool) -> Self {
         Self {
@@ -461,6 +461,10 @@ impl Clock {
     }
     pub fn lost(&self) -> bool {
         self.lost.load(Acquire) != u64::MAX
+    }
+    /// The transport has left it.
+    pub fn left(&self) -> bool {
+        self.moved.load(Acquire) != u64::MAX
     }
     /// The failure cut short a take that would have ended after `total`.
     pub fn cut(&self, total: u64) -> bool {
