@@ -564,9 +564,9 @@ fn moves_that_the_stream_had_no_room_for_follow() -> Result<()> {
         pull(&mut room, 0, gain);
         release(&mut room);
     }
-    assert!(room.studio.riding.late);
+    assert!(!room.studio.riding.late.is_empty());
     room.step(100);
-    assert!(!room.studio.riding.late);
+    assert!(room.studio.riding.late.is_empty());
     near(heard(&mut room, 0), 1.);
     Ok(())
 }
@@ -1764,5 +1764,116 @@ fn a_track_that_comes_in_write_mode_is_not_written_before_it_is_seen() -> Result
         near(track.level_at(at), before.level_at(at));
     }
     near(track.level_at(seen + 4_000), before.level_at(seen));
+    Ok(())
+}
+/// Takes in what the meters saw, and leaves all else as it is.
+fn listen(room: &mut Room) {
+    let studio = &mut room.studio;
+    let mixer = studio.playback.as_ref().map(|p| &p.mixer);
+    studio.meters.listen(mixer, 3, &BTreeSet::new());
+}
+/// Plays a ramp on the first two tracks.
+fn ramps() -> Result<(Room, Track)> {
+    let mut room = Room::new()?;
+    for track in &mut room.studio.doc.as_mut().unwrap().tracks[..2] {
+        track.gain_points = points(&[(0, 0.2, false), (47_000, 1., false)]);
+    }
+    let before = doc(&room).tracks[0].clone();
+    mode(&mut room, 0, TOUCH);
+    mode(&mut room, 1, TOUCH);
+    room.play()?;
+    room.step(8);
+    Ok((room, before))
+}
+#[test]
+fn what_the_stream_had_no_room_for_is_not_written_as_heard() -> Result<()> {
+    for how in [WRITE, TOUCH] {
+        let (mut room, before) = ramps()?;
+        if how == WRITE {
+            for how in [WRITE, AutomationMode::Read, WRITE] {
+                room.studio.set_automation(0, how)?;
+            }
+        } else {
+            pull(&mut room, 1, 0.9);
+            release(&mut room);
+            pull(&mut room, 0, 0.9);
+        }
+        assert!(room.studio.riding.late.contains(&0), "{how:?}");
+        // This plays by one of the earlier curves.
+        room.stall(30);
+        let seen = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        room.step(1);
+        assert!(room.studio.riding.late.is_empty());
+        room.step(30);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        near(track.level_at(seen - 300), before.level_at(seen - 300));
+        let held = track.level_at(seen + 1_000);
+        near(track.level_at(seen + 7_000), held);
+        assert!((held - before.level_at(seen + 7_000)).abs() > 0.05);
+    }
+    Ok(())
+}
+#[test]
+fn a_fader_does_not_wait_for_the_curves_of_others() -> Result<()> {
+    let (mut room, before) = ramps()?;
+    // This one is held from before.
+    pull(&mut room, 1, 0.2);
+    room.step(4);
+    for how in [WRITE, AutomationMode::Read, WRITE] {
+        room.studio.set_automation(0, how)?;
+    }
+    assert!(room.studio.riding.late.contains(&0));
+    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    pull(&mut room, 1, 0.5);
+    assert!(!room.studio.riding.late.contains(&1));
+    // One is heard at once. The other plays by its curve alone until then.
+    room.stall(8);
+    listen(&mut room);
+    room.studio.meters.clear();
+    room.stall(1);
+    let at = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    listen(&mut room);
+    let ratio = |i| {
+        let [before, after] = room.level(i);
+        after[0] / before[0]
+    };
+    near(ratio(1), 0.5);
+    near(ratio(0), before.level_at(at));
+    // There is room by now, but only `ride` knows how far this was heard.
+    room.studio.mix();
+    assert!(room.studio.riding.late.contains(&0));
+    room.stall(20);
+    room.step(1);
+    room.studio.run(Action::Stop)?;
+    near(doc(&room).tracks[1].level_at(from + 5_000), 0.5);
+    Ok(())
+}
+#[test]
+fn a_touch_goes_by_one_look_at_the_stream() -> Result<()> {
+    let (mut room, _) = ramps()?;
+    room.studio.run(Action::Seek(20_000))?;
+    // The window knows of nothing that was played there.
+    assert_eq!(room.studio.now(), 20_000);
+    room.stall(1);
+    assert!(!room.studio.begun());
+    room.studio.now();
+    assert!(room.studio.begun());
+    Ok(())
+}
+#[test]
+fn a_block_in_the_middle_of_a_jump_stays_where_it_was() -> Result<()> {
+    let (mut room, _) = ramps()?;
+    mode(&mut room, 0, WRITE);
+    room.step(4);
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let at = ctrl.cursor();
+    room.play_into_seek();
+    room.studio.run(Action::Seek(24_000))?;
+    // It went on with the levels it had, and jumps with the next one.
+    assert_eq!(ctrl.position.load(Relaxed), at + 256);
+    assert_eq!(ctrl.cursor(), 24_000);
+    room.stall(1);
+    assert_eq!(ctrl.position.load(Relaxed), 24_256);
     Ok(())
 }
