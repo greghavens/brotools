@@ -1,5 +1,10 @@
 //! Live inputs through the strips of their tracks, beside any playback.
-use super::{Frame, MediaPool, Mixer, Player, Result, Session, Track, plugins, routing::TILE};
+use super::{
+    Feed, Frame, MediaPool, Mixer, Player, Result, Session, Track,
+    automation::Trim,
+    plugins,
+    routing::{Link, TILE},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -10,6 +15,8 @@ use std::{
 pub struct Strips {
     player: Player,
     tracks: Vec<usize>,
+    /// What was sent to the buses in the last block.
+    pub feed: Feed,
     /// Frames rendered, for plug-ins that move by themselves.
     at: u64,
 }
@@ -59,17 +66,31 @@ impl Session {
         };
         (bare, reached)
     }
-    /// Prepares what `stripped` returned, for inputs on these tracks.
+    /// Prepares what `stripped` returned, for inputs on these tracks and blocks
+    /// of `most` frames.
     pub fn strips(
         &self,
         path: &Path,
         pool: &mut MediaPool,
         heard: &BTreeSet<usize>,
+        most: usize,
     ) -> Result<Strips> {
         let mut player = self.metered(path, pool)?;
         player.enable_monitoring();
         let there = |i: &usize| *i < self.tracks.len();
+        let buses = self.tracks.iter().enumerate();
+        let buses = buses.filter(|(_, t)| t.routing.auxiliary).map(|(i, _)| i);
+        let fed = heard.iter().copied().chain(buses.filter(|i| {
+            // Only what the heard tracks lead to can receive anything.
+            let name = &self.tracks[*i].name;
+            let leads = |t: &Track| {
+                let mut sends = t.routing.sends.iter();
+                t.routing.output.as_ref() == Some(name) || sends.any(|s| s.bus == *name)
+            };
+            heard.iter().filter_map(|h| self.tracks.get(*h)).any(leads)
+        }));
         Ok(Strips {
+            feed: Feed::new(self.tracks.len(), &fed.collect(), most),
             player,
             tracks: heard.iter().copied().filter(there).collect(),
             at: 0,
@@ -90,20 +111,41 @@ impl Strips {
     pub fn controls(&self) -> plugins::Controls {
         self.player.controls()
     }
-    /// `input` fills in one track from this frame of the block on. Safe to call
-    /// while the device plays.
-    pub fn render(&mut self, out: &mut [Frame], mut input: impl FnMut(usize, usize, &mut [Frame])) {
+    /// Starts with these tracks open and the others closed.
+    pub fn start(&mut self, open: impl Fn(usize) -> bool) {
+        let mixer = &self.player.mixer;
+        for (i, trims) in self.player.monitor.iter_mut().flatten().enumerate() {
+            let shut = self.tracks.contains(&i) && !open(i);
+            *trims = levels(mixer, i, shut).map(Trim::fixed);
+        }
+    }
+    /// `input` fills in one track from this frame of the block on. A track that
+    /// is not open is processed too, but nothing of it gets out of its strip.
+    /// The buses sound apart from the tracks. Safe to call while the device
+    /// plays.
+    pub fn render(
+        &mut self,
+        out: &mut [Frame],
+        buses: &mut [Frame],
+        open: impl Fn(usize) -> bool,
+        mut input: impl FnMut(usize, usize, &mut [Frame]),
+    ) {
         out.fill([0.; 2]);
+        buses.fill([0.; 2]);
+        self.feed.clear();
         let player = &mut self.player;
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
             return;
         };
         for (i, trim) in trims.iter_mut().enumerate() {
-            for (t, level) in trim.iter_mut().zip(player.mixer.read(i)) {
+            // A strip that is not heard never has a level to lose.
+            let shut = self.tracks.contains(&i) && !open(i);
+            for (t, level) in trim.iter_mut().zip(levels(&player.mixer, i, shut)) {
                 t.retarget(level, (player.rate / 200).max(1));
             }
         }
-        for (n, tile) in out.chunks_mut(TILE).enumerate() {
+        let tiles = out.chunks_mut(TILE).zip(buses.chunks_mut(TILE));
+        for (n, (tile, bus)) in tiles.enumerate() {
             let count = tile.len();
             graph.clear(count);
             for &i in &self.tracks {
@@ -114,14 +156,22 @@ impl Strips {
                 tile,
                 self.at..next,
                 0,
-                &player.mixer,
-                Some(trims),
+                (&player.mixer, Some(trims)),
                 &player.curves,
+                Link::Give(&mut self.feed, n * TILE, bus),
             );
             self.at = next;
             for trim in trims.iter_mut().flatten() {
                 trim.advance(count);
             }
         }
+    }
+}
+/// Levels of a strip, with nothing let out if it is shut.
+fn levels(mixer: &Mixer, i: usize, shut: bool) -> [Frame; 4] {
+    let [post, open, left, right] = mixer.read(i);
+    match shut {
+        true => [[0.; 2], [0.; 2], left, right],
+        false => [post, open, left, right],
     }
 }
