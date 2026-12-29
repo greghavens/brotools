@@ -2722,8 +2722,9 @@ impl Studio {
             self.open_tempo();
         }
         if let Some((center, factor)) = zoom_to {
-            self.remember_view();
+            let was = self.sight();
             self.magnify(center, factor);
+            self.keep_view(was);
         }
         if let Some((i, j)) = spot
             && let Some(clip) = self
