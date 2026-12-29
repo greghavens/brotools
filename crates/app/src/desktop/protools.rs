@@ -67,11 +67,19 @@ fn name(path: &Path) -> String {
         .into()
 }
 /// Tells the tracks of a session that was read again which ones they are. Their
-/// place in the file says so. One that several tracks share says nothing.
+/// place in the file says so, and the name of a track that was made up when the
+/// file was opened. What several tracks share says nothing.
 fn keep_marks(read: &mut Session, known: &Session) {
-    for track in read.tracks.iter_mut().filter(|t| t.origin.is_some()) {
-        let mut same = known.tracks.iter().filter(|t| t.origin == track.origin);
-        if let (Some(same), None) = (same.next(), same.next()) {
+    type Key<'a> = (Option<u64>, Option<&'a str>);
+    fn key(t: &brotools_engine::Track) -> Key<'_> {
+        (t.origin, t.origin.is_none().then_some(&*t.name))
+    }
+    let find = |k: Key| {
+        let mut same = known.tracks.iter().filter(|t| key(t) == k);
+        same.next().filter(|_| same.next().is_none())
+    };
+    for track in &mut read.tracks {
+        if let Some(same) = find(key(track)) {
             track.props.mark = same.props.mark;
         }
     }
@@ -196,8 +204,9 @@ impl Studio {
                 (moved.session, moved.reopened)
             }
         };
-        // Read back from the file, but still the same tracks.
-        keep_marks(&mut reopened, &doc);
+        // Read back from the file, but still the same tracks. Those of the last
+        // save are the ones in the file, even if they are deleted here.
+        keep_marks(&mut reopened, self.saved.as_ref().unwrap_or(&doc));
         reopened.mark_tracks();
         self.saved = Some(if lost == 0 { doc.clone() } else { reopened });
         self.doc = Some(doc);
@@ -359,6 +368,9 @@ mod tests {
         studio: Studio,
     }
     fn song() -> Result<Song> {
+        song_of(document())
+    }
+    fn song_of(raw: Vec<u8>) -> Result<Song> {
         let dir = tempfile::tempdir()?;
         let home = dir.path().join("Song");
         std::fs::create_dir_all(home.join("Audio Files"))?;
@@ -373,7 +385,6 @@ mod tests {
             wav.write_sample(n)?;
         }
         wav.finalize()?;
-        let raw = document();
         let path = home.join("Song.ptx");
         std::fs::write(&path, &raw)?;
         let mut studio = Studio::default();
@@ -489,6 +500,55 @@ mod tests {
         assert!(at(&studio) == 2000 && mark(&studio).is_some());
         assert!(mark(&studio) != first && !studio.solo.any());
         assert!(studio.board.hidden.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refused_deletions_and_made_up_tracks_keep_their_identity() -> Result<()> {
+        // A steady 90 beats per minute, for which opening makes up a track.
+        let mut beat = b"TMS\x01\0".to_vec();
+        beat.extend([0; 14]);
+        beat.extend(1_000_000_000_000u64.to_le_bytes());
+        beat.extend([0; 2]);
+        beat.extend(90f64.to_le_bytes());
+        beat.extend([0; 8]);
+        let raw = [document(), block(0x2028, &beat)].concat();
+        let Song {
+            dir: _dir,
+            path: _,
+            raw: _,
+            mut studio,
+        } = song_of(raw)?;
+        let marks = |s: &Studio| {
+            let tracks = s.doc.as_ref().unwrap().tracks.iter();
+            tracks
+                .map(|t| (t.name.clone(), t.props.mark.id().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let first = marks(&studio);
+        assert_eq!([&*first[0].0, &*first[1].0], ["Tone", "Tempo"]);
+        assert_eq!(studio.doc.as_ref().unwrap().tracks[1].origin, None);
+        studio.answer(1, tracks::Ask::Solo(solo::Press::Toggle));
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.revert()?;
+        assert!(marks(&studio) == first && studio.solo.has(1));
+
+        // The file keeps the deleted track, and so does what was saved.
+        studio.rework("", |d, _, _| {
+            d.delete_tracks(&[0].into(), false)?;
+            Ok(Default::default())
+        })?;
+        studio.run(Action::Save(false))?;
+        let asked = studio.unwritten.as_ref().unwrap();
+        assert_eq!(asked.out.missing, ["Tone: removed track"]);
+        studio.save_without()?;
+        studio.run(Action::Undo(false))?;
+        assert_eq!(marks(&studio), first);
+        studio.answer(0, tracks::Ask::Solo(solo::Press::Toggle));
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.revert()?;
+        assert!(marks(&studio) == first && at(&studio) == 2000);
+        assert!(studio.solo.has(0) && studio.solo.has(1));
         Ok(())
     }
 
