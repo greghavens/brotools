@@ -378,6 +378,23 @@ impl std::fmt::Display for Lost {
         }
     }
 }
+/// The color of a stereo track and its clips is one loss, not one per side.
+/// `whole` holds the tracks the user sees, with the origins of their sides.
+pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Vec<Lost> {
+    let mut out = Vec::<Lost>::new();
+    for mut one in lost {
+        if ["color", "clip colors"].contains(&one.what)
+            && let Some((Some(origin), _)) = one.track
+            && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
+        {
+            one = Lost::of(track, one.what);
+        }
+        if !out.contains(&one) {
+            out.push(one);
+        }
+    }
+    out
+}
 /// One line for each. `undone` is what an earlier save had put in the file
 /// and this one takes out again.
 pub(super) fn lines(lost: &[Lost], undone: &[Lost]) -> Vec<String> {
@@ -615,8 +632,8 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     }
 }
 fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
-    let colors = |t: &Track| t.clips.iter().map(|c| c.props.color).collect::<Vec<_>>();
-    let painted = colors(a) != colors(b);
+    // The format has no place for them.
+    let painted = a.clips.iter().any(|c| c.props.color.is_some());
     let (mut plain, mut b) = (a.clone(), b.clone());
     plain.clips = clips::uncolored(&a.clips);
     b.clips = clips::uncolored(&b.clips);
@@ -641,7 +658,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("plug-ins", a.inserts == b.inserts),
         ("folder, groups and state", a.props == b.props),
         ("color", color),
-        ("clip colors", !painted || a.clips.len() != b.clips.len()),
+        ("clip colors", !painted),
     ] {
         if !same {
             out.push(Lost::of(a, what));
