@@ -129,12 +129,14 @@ impl Strips {
     }
     /// `input` fills in one track from this frame of the block on. A track that
     /// is not open is processed too, but nothing of it gets out of its strip.
-    /// The buses sound apart from the tracks. Safe to call while the device
+    /// The buses sound apart from the tracks. `keys` is what a player adds to
+    /// the key inputs in the same block. Safe to call while the device
     /// plays.
     pub fn render(
         &mut self,
         out: &mut [Frame],
         buses: &mut [Frame],
+        keys: Option<&Feed>,
         open: impl Fn(usize) -> bool,
         mut input: impl FnMut(usize, usize, &mut [Frame]),
     ) {
@@ -145,6 +147,7 @@ impl Strips {
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
             return;
         };
+        graph.aim();
         for (i, trim) in trims.iter_mut().enumerate() {
             // A strip that is not heard never has a level to lose.
             let shut = self.tracks.contains(&i) && !open(i);
@@ -166,7 +169,7 @@ impl Strips {
                 0,
                 (&player.mixer, Some(trims)),
                 &player.curves,
-                Link::Give(&mut self.feed, n * TILE, bus),
+                Link::Give(&mut self.feed, n * TILE, bus, keys),
             );
             self.at = next;
             for trim in trims.iter_mut().flatten() {
