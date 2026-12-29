@@ -13,14 +13,20 @@ pub struct Passes {
 impl Passes {
     /// The most passes one take can hold.
     pub const MOST: u32 = 999;
-    /// As many as fit a file of this width, with some room before the first.
-    pub fn endless(frames: u64, channels: u16, spare: u64) -> Self {
-        let room = riff_limit(channels).saturating_sub(spare);
+    /// As many as fit a file of this width, beside what has to be spared for a
+    /// take of that length.
+    pub fn endless(frames: u64, channels: u16, spare: impl Fn(u64) -> u64) -> Self {
+        let room = riff_limit(channels);
         let count = (room / frames.max(1)).clamp(1, u64::from(Self::MOST));
-        Self {
+        let mut passes = Self {
             frames,
             count: count as u32,
+        };
+        let fits = |p: Self| p.total().saturating_add(spare(p.total())) <= room;
+        while passes.count > 1 && !fits(passes) {
+            passes.count -= 1;
         }
+        passes
     }
     pub(crate) fn total(self) -> u64 {
         self.frames.saturating_mul(u64::from(self.count))
@@ -179,6 +185,24 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_loop_always_leaves_what_the_recorder_reserves() {
+        for rate in [32000, 44100, 48000, 96000, 192_000] {
+            for (seconds, delay) in [(1, 0), (7, 4096), (87, 0), (87, 300_000), (1800, 0)] {
+                for channels in [1, 2] {
+                    let spare = |total| crate::overdub::spare(rate, delay, true, total);
+                    let p = Passes::endless(seconds * u64::from(rate), channels, spare);
+                    let room = riff_limit(channels);
+                    assert!(p.total() + spare(p.total()) <= room || p.count == 1);
+                    // And not one pass fewer than would fit.
+                    let more = p.total() + p.frames;
+                    assert!(p.count == Passes::MOST || more + spare(more) > room);
+                }
+            }
+        }
+        let spare = |total| crate::overdub::spare(32000, 0, true, total);
+        assert_eq!(Passes::endless(87 * 32000, 1, spare).count, 384);
+    }
     #[test]
     fn planned_pass_length_obeys_wav_and_count_limits() {
         for (frames, count) in [
