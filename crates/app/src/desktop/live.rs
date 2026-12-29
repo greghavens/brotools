@@ -4,7 +4,7 @@ use super::*;
 use brotools_engine::Clip;
 use multitrack::{Armed, Inputs, Multitrack, TrackTake};
 use record::Passes;
-use std::{collections::BTreeSet, ops::Range};
+use std::collections::BTreeSet;
 
 pub(super) const BUSY: &str = "stop recording first";
 /// The picture of a running take holds this many columns a second.
@@ -137,10 +137,11 @@ impl Live {
 }
 
 /// What plays during a take. The input stands in for the whole strip of each
-/// armed track, so nothing of that strip may sound or show a level.
-fn backing(doc: &Session, armed: &BTreeSet<usize>, range: Range<u64>) -> Result<Session> {
+/// armed track, so nothing of that strip may sound or show a level, not even
+/// in the moment between the end of a selection and that of the playback.
+fn backing(doc: &Session, armed: &BTreeSet<usize>) -> Result<Session> {
     let mut rest = doc.clone();
-    rest.allow_locked(|d| d.clear_range(armed, range, false))?;
+    rest.allow_locked(|d| d.clear_range(armed, 0..u64::MAX, false))?;
     for &i in armed {
         rest.tracks[i].inserts.clear();
         rest.tracks[i].routing.sends.clear();
@@ -287,7 +288,7 @@ impl Studio {
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
         let end = passes.map_or(u64::MAX, |p| start + p.frames);
-        let mut rest = backing(&doc, &tracks, start..end)?;
+        let mut rest = backing(&doc, &tracks)?;
         if looped {
             // The loop may reach past the last clip.
             rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
