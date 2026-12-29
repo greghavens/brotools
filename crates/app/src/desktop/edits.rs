@@ -142,6 +142,8 @@ pub(super) struct Editing {
     pub apart: bool,
     /// The edit under way leaves every clip its place in the list.
     pub steady: bool,
+    /// The edit under way lets the session play on.
+    pub carry: bool,
     /// Something was copied, which the clipboard of the system has to show, or
     /// it sends no Paste.
     pub label: bool,
@@ -717,10 +719,20 @@ impl Studio {
         let (target, chosen) = (self.paste_target, self.chosen());
         let steady = command.steady(&before, &next);
         self.editing.steady = steady;
+        self.editing.carry = matches!(command, Command::Nudge(..) | Command::NudgeEnd(..));
+        // The clips of the first of several trims stay the ones to trim.
+        let trimmed = match &command {
+            Command::NudgeEnd(clips, ..) => {
+                let own = || area.as_ref().map(|a| a.clips.clone());
+                clips.clone().or_else(own)
+            }
+            _ => None,
+        };
         let shown = match same {
             true => Ok(()),
             false => self.refresh(next, self.path.clone(), pool),
         };
+        self.editing.carry = false;
         if let Err(e) = shown {
             // Written a moment ago for this step, and nothing refers to it.
             for file in &done.files {
@@ -759,6 +771,10 @@ impl Studio {
                 self.selection = kept.and_then(|one| follow(&before, doc?, one, steady));
             }
         }
+        if let Some(clips) = trimmed {
+            self.editing.trims = self.span.clone().zip(self.held(clips));
+        }
+        self.settle_point();
         if !same {
             self.history.record(before);
         }
@@ -1368,6 +1384,11 @@ impl Studio {
             }),
             _ => clip(),
         };
+        let trims = self.editing.trims.as_ref();
+        if trims.is_some_and(|t| self.span.as_ref() != Some(&t.0)) {
+            // The same range drawn again is a new one.
+            self.editing.trims = None;
+        }
         let same = match (&now, &self.editing.seen) {
             (Some(a), Some(b)) => a.same(b),
             (a, b) => a.is_none() && b.is_none(),
@@ -1487,6 +1508,7 @@ impl Studio {
     /// Select a range, with the insertion point and the target at its start.
     pub(super) fn mark(&mut self, span: tools::Span) -> Result<()> {
         self.selection = None;
+        self.editing.trims = None;
         let first = *span.tracks().start();
         self.paste_target = Some(first);
         self.board.pick(first);
