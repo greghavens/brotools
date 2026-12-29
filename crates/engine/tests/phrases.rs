@@ -808,3 +808,37 @@ fn room_for_notes_is_refused_where_the_tempo_parts_them_from_audio() -> Result<(
     assert_eq!(all, [0, 1_180, 1_680]);
     Ok(())
 }
+#[test]
+fn copies_beside_audio_keep_every_note_inside() -> Result<()> {
+    for seed in 0..3_000 {
+        let mut dice = Dice(seed);
+        let rate = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000][dice.roll(6) as usize];
+        let tempo = 200_000 + dice.roll(1_500_000) as u32;
+        let tempo = mark(0, 0x51, &tempo.to_be_bytes()[1..]);
+        let mut doc = session(vec![Track::auxiliary("A".into())])?;
+        doc.sample_rate = rate;
+        // Notes of keys of their own on the first and the last ticks too.
+        let tune = (0..8).map(|k| (dice.roll(200), 1 + dice.roll(60), 60 + k as u8));
+        doc.tracks[0] = track(&tune.collect::<Vec<_>>(), &[tempo]);
+        let score = Score::compile(&doc)?;
+        let frame = |tick| score.frame_at_tick(tick).unwrap();
+        let from = dice.roll(frame(20));
+        let mut range = from..from + frame(100) + dice.roll(frame(101));
+        let held = |doc: &Session, range: &std::ops::Range<u64>| {
+            let all = notes(doc, 0).into_iter();
+            let mut all = all
+                .filter(|n| range.contains(&frame(n.0)))
+                .map(|n| (n.2, n.1));
+            let mut all = all.by_ref().collect::<Vec<_>>();
+            all.sort_unstable();
+            all
+        };
+        let own = held(&doc, &range);
+        // Each copy is repeated in its turn.
+        for _ in 0..4 {
+            range = doc.repeat_notes(&one(0), range, 1, false, true)?;
+            assert_eq!(held(&doc, &range), own, "{seed}");
+        }
+    }
+    Ok(())
+}
