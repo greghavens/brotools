@@ -42,6 +42,10 @@ pub(super) enum Command {
     Snap(Snap),
     /// Frames, later or earlier.
     Shift(i64),
+    /// Move the clips that are wholly selected by this value, later or not.
+    Nudge(nudge::Value, bool),
+    /// Trim their starts by it, or else their ends.
+    NudgeEnd(bool, nudge::Value, bool),
     Repeat(u32),
     Silence,
     Group,
@@ -96,7 +100,8 @@ impl Command {
             Self::Fade(_) | Self::Crossfade => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
-            Self::Trim(_) => {
+            Self::NudgeEnd(..) => true,
+            Self::Trim(_) | Self::Nudge(..) => {
                 let count = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
                 count(old) == count(new)
             }
@@ -1033,6 +1038,33 @@ impl Studio {
                     }
                 } else {
                     follow::nudge(doc, area.whole()?, *by, follow)?;
+                }
+                done
+            }
+            &Command::Nudge(by, later) => {
+                let area = self.work()?;
+                let clips = area.whole()?;
+                let by = self.nudge_by(doc, area.range.start, by, later)?;
+                follow::nudge(doc, clips, by, follow)?;
+                let mut done = Done::from("Nudged");
+                if self.ranged() {
+                    let to = |at: u64| at.checked_add_signed(by).ok_or("the nudge is too long");
+                    done.range = Some(to(area.range.start)?..to(area.range.end)?);
+                }
+                done
+            }
+            &Command::NudgeEnd(start, by, later) => {
+                let area = self.work()?;
+                let clips = area.whole()?.clone();
+                self.nudge_ends(doc, pool, &clips, (start, by, later))?;
+                let mut done = Done::from("Trimmed");
+                // The clips stay wholly selected, for the next press.
+                if self.ranged() {
+                    let now = doc.clip_range(&clips)?;
+                    done.range = Some(match start {
+                        true => now.start.min(area.range.end)..area.range.end,
+                        false => area.range.start..now.end,
+                    });
                 }
                 done
             }
