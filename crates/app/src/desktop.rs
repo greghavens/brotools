@@ -29,6 +29,7 @@ mod solo;
 mod sounds;
 mod strip;
 mod surfaces;
+mod templates;
 mod tempo;
 mod toolbar;
 mod tools;
@@ -86,7 +87,15 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
 }
 
 fn openable() -> Vec<&'static str> {
-    let mut all = vec!["brotools", "json", "mid", "midi", "wav", "bwf"];
+    let mut all = vec![
+        "brotools",
+        templates::SUFFIX,
+        "json",
+        "mid",
+        "midi",
+        "wav",
+        "bwf",
+    ];
     all.extend(brotools_session_import::FOREIGN);
     all
 }
@@ -676,6 +685,10 @@ impl Studio {
                 }
                 if self.dirty() {
                     return Err("save changes before opening another project".into());
+                }
+                if templates::is_template(&p) {
+                    self.new_from(p);
+                    return Ok(());
                 }
                 let snapshot = recovery::is_snapshot(&p);
                 let foreign = brotools_session_import::is_foreign(&p);
