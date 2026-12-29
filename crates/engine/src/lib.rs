@@ -483,6 +483,7 @@ impl Session {
             tap: None,
             aimed: false,
             rest: 0,
+            fresh: false,
         })
     }
 
@@ -684,6 +685,8 @@ pub struct Player {
     aimed: bool,
     /// Frames that sound after the end, as known when they were read.
     rest: u64,
+    /// The next reading of the faders is not to be faded to.
+    fresh: bool,
 }
 impl Player {
     pub fn into_score(self) -> midi::Score {
@@ -736,8 +739,13 @@ impl Player {
         if self.tap.is_some() {
             return;
         }
+        let fresh = std::mem::take(&mut self.fresh);
         if let Some(trims) = &mut self.monitor {
             for (i, trim) in trims.iter_mut().enumerate() {
+                if fresh {
+                    *trim = self.mixer.read(i).map(automation::Trim::fixed);
+                    continue;
+                }
                 for (t, level) in trim.iter_mut().zip(self.mixer.read(i)) {
                     t.retarget(level, (self.rate / 200).max(1));
                 }
@@ -775,6 +783,7 @@ impl Player {
     }
     /// Call on the control thread before handing the player to the device.
     pub fn enable_monitoring(&mut self) {
+        self.fresh = false;
         // The inputs come over from their own buses while the player starts.
         self.since = 0;
         if let Some(keys) = &mut self.keys {
@@ -948,10 +957,11 @@ impl Player {
     /// Let latency and tails sound after the last source, then stop.
     fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
         // The owner of a player for keys tells when it is over.
-        let total = if self.tap.is_some() {
-            u64::MAX
-        } else {
-            self.rest
+        let total = match (&self.tap, self.fed) {
+            (Some(_), _) => u64::MAX,
+            // The last frames of the session may have opened up a reverb.
+            (_, true) => self.rest.max(self.latency() as u64 + self.tail()),
+            _ => self.rest,
         };
         for tile in out[from..].chunks_mut(routing::TILE) {
             let count = match live.is_empty() {
