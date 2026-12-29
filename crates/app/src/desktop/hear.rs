@@ -3,10 +3,11 @@
 //! time. Playback and takes start and stop without closing anything, so that
 //! nobody who plays loses the sound.
 use super::*;
-use listen::{Ear, Listen};
+use brotools_engine::plugins::Controls;
+use listen::Ear;
 use multitrack::{Armed, Inputs, Multitrack};
-use overdub::MonitorIn;
 use record::Passes;
+use stage::{Channels, Gates};
 use std::collections::BTreeSet;
 
 /// Long enough for the last fade before a stream closes.
@@ -27,26 +28,58 @@ pub(super) struct Want {
     pub output: Option<String>,
     pub block: Option<u32>,
     pub rate: u32,
-    /// Every track that has an input, without gains.
-    pub list: Vec<Listen>,
 }
-/// Both of them, the tracks to hear, whether stopped, and the scans so far.
-type Tried = (Want, Route, BTreeSet<usize>, bool, u64);
+/// A track and its input.
+#[derive(Clone, PartialEq)]
+struct Listen {
+    track: usize,
+    inputs: Inputs,
+}
+/// All that decides whether and how the devices open.
+#[derive(Clone, PartialEq)]
+struct Tried {
+    want: Want,
+    route: Route,
+    list: Vec<Listen>,
+    /// The tracks to hear.
+    on: BTreeSet<usize>,
+    stopped: bool,
+    scans: u64,
+}
 #[cfg(test)]
 type OpenOut = dyn Fn(&Route) -> Result<Out>;
 #[cfg(test)]
-type OpenEar = dyn Fn(&Want, &[Listen], MonitorIn) -> Result<Ear>;
+type OpenEar = dyn Fn(&Want, &[Inputs], &mut Out) -> Result<Ear>;
 /// Stands in for the devices in tests.
 #[cfg(test)]
 pub(super) struct Ports {
     pub output: Box<OpenOut>,
     pub input: Box<OpenEar>,
 }
+/// The strips that inputs are heard through.
+struct Sound {
+    /// Tracks that are heard, or armed and about to be.
+    tracks: BTreeSet<usize>,
+    /// Those and the buses they lead to.
+    reached: BTreeSet<usize>,
+    routes: Vec<Channels>,
+    gates: Gates,
+    /// The way from the open input that these belong to.
+    way: u64,
+    /// The part of the session they stand for.
+    made: Session,
+    /// None if they could not be made.
+    live: Option<(Mixer, Controls)>,
+    stale: bool,
+}
 #[derive(Default)]
 pub(super) struct Ears {
     ear: Option<(Want, Ear)>,
     /// Outlives the players on it while anything is heard.
     out: Option<(Route, Out)>,
+    sound: Option<Sound>,
+    /// Tracks heard now.
+    on: BTreeSet<usize>,
     /// Since when nothing was heard.
     quiet: Option<Instant>,
     /// What could not be opened. It is tried again once anything changes.
@@ -62,10 +95,11 @@ impl Ears {
     /// Closes the input alone. Playback goes on.
     pub fn close(&mut self) {
         (self.ear, self.quiet) = (None, None);
+        self.on.clear();
     }
     fn shut(&mut self) {
         self.close();
-        self.out = None;
+        (self.out, self.sound) = (None, None);
     }
     /// Whether the input and then the output has failed.
     fn lost(&self) -> [bool; 2] {
@@ -74,8 +108,57 @@ impl Ears {
     }
     /// The next poll opens again what a take has lost, or says why not.
     pub fn renew(&mut self) {
-        if self.lost() != [false; 2] {
-            self.shut();
+        match self.lost() {
+            [_, true] => self.shut(),
+            [true, _] => self.close(),
+            _ => {}
+        }
+    }
+    pub fn hears(&self, track: usize) -> bool {
+        self.on.contains(&track)
+    }
+    pub fn controls(&self) -> Option<&Controls> {
+        let sound = self.sound.as_ref().filter(|s| !s.stale)?;
+        sound.live.as_ref().map(|l| &l.1)
+    }
+    /// The session changed, so its strips may have.
+    pub fn stale(&mut self) {
+        if let Some(sound) = &mut self.sound {
+            sound.stale = true;
+        }
+    }
+    /// Follows faders, pans, mutes and solos.
+    pub fn level(&mut self, doc: &Session, solo: &solo::Solo) {
+        // Those of another session, or of other tracks, are replaced first.
+        let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
+            return;
+        };
+        let Some((mixer, _)) = &sound.live else {
+            return;
+        };
+        for &i in &sound.reached {
+            let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) else {
+                continue;
+            };
+            if !mixer.fits(i, t) {
+                sound.stale = true;
+                continue;
+            }
+            (made.gain, made.balance, made.pan, made.mute) = (t.gain, t.balance, t.pan, t.mute);
+            let mut level = t.clone();
+            level.mute |= solo.hides(i, t);
+            mixer.set(i, &level);
+        }
+    }
+    /// The controls of these plug-ins were set as they are in the session.
+    pub fn rewired(&mut self, doc: &Session) {
+        let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
+            return;
+        };
+        for &i in &sound.reached {
+            if let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) {
+                made.inserts.clone_from(&t.inserts);
+            }
         }
     }
     /// Loudest sample since the last call, if an output is open.
@@ -87,7 +170,7 @@ impl Ears {
         Out::open(route.device.as_deref(), route.rate, route.block, route.pick)
     }
     #[cfg(not(test))]
-    fn input(&self, want: &Want, list: &[Listen], out: MonitorIn) -> Result<Ear> {
+    fn input(&self, want: &Want, list: &[Inputs], out: &mut Out) -> Result<Ear> {
         let setup = audio_io::Setup {
             input: want.device.clone(),
             output: want.output.clone(),
@@ -107,7 +190,7 @@ impl Ears {
         (ports.output)(route)
     }
     #[cfg(test)]
-    fn input(&self, want: &Want, list: &[Listen], out: MonitorIn) -> Result<Ear> {
+    fn input(&self, want: &Want, list: &[Inputs], out: &mut Out) -> Result<Ear> {
         let ports = self.ports.as_ref().ok_or("no device in tests")?;
         (ports.input)(want, list, out)
     }
@@ -124,16 +207,9 @@ fn all(doc: &Session) -> Vec<Listen> {
             stereo: input.stereo,
         };
         let inputs = pick.into();
-        Some(Listen {
-            track,
-            inputs,
-            gains: Default::default(),
-        })
+        Some(Listen { track, inputs })
     });
     list.collect()
-}
-fn stereo(listen: &Listen) -> bool {
-    matches!(listen.inputs, Inputs::Stereo(..))
 }
 /// Says which tracks are not heard because the device lacks their inputs.
 fn missing(doc: &Session, tracks: &[usize], io: &audio_io::Setup) -> String {
@@ -152,6 +228,9 @@ fn missing(doc: &Session, tracks: &[usize], io: &audio_io::Setup) -> String {
     let told = tracks.iter().map(one).collect::<Vec<_>>();
     format!("Error · {}", told.join(" · "))
 }
+fn unmixed(e: &dyn std::error::Error) -> String {
+    format!("Error · inputs are not heard as they are mixed: {e}")
+}
 impl Studio {
     fn route(&self, rate: u32) -> Route {
         Route {
@@ -161,26 +240,78 @@ impl Studio {
             rate,
         }
     }
-    fn want(&self, doc: &Session) -> Want {
+    fn want(&self, rate: u32) -> Want {
         Want {
             device: self.io.input.clone(),
             output: self.io.output.clone(),
             block: self.io.block,
-            rate: doc.sample_rate,
-            list: all(doc),
+            rate,
         }
     }
-    /// The inputs of a list, with the way to the outputs for those in `on`.
-    fn routed(&self, doc: &Session, list: &[Listen], on: &BTreeSet<usize>) -> Vec<Listen> {
-        let route = |l: &Listen| {
-            let track = &doc.tracks[l.track];
-            let gains = match on.contains(&l.track) {
-                true => live::heard(track, stereo(l), self.solo.hides(l.track, track)),
-                false => Default::default(),
-            };
-            Listen { gains, ..*l }
+    /// Hears `on`, through strips made for all of `ready`. Those in use stay
+    /// if they still fit. Otherwise they fade as the new ones start.
+    fn tune(
+        &mut self,
+        list: &[Listen],
+        ready: BTreeSet<usize>,
+        on: &BTreeSet<usize>,
+    ) -> Result<()> {
+        let (Some(doc), Some((_, ear)), Some((_, out))) =
+            (&self.doc, &self.ears.ear, &mut self.ears.out)
+        else {
+            return Ok(());
         };
-        list.iter().map(route).collect()
+        let there = |l: &&Listen| ready.contains(&l.track) && ear.reaches(l.inputs);
+        let route = |l: &Listen| {
+            let sides = match l.inputs {
+                Inputs::Mono(n) => [n; 2],
+                Inputs::Stereo(left, right) => [left, right],
+            };
+            (l.track, sides.map(usize::from))
+        };
+        let routes = list.iter().filter(there).map(route).collect::<Vec<_>>();
+        let mut made = None;
+        if let Some(old) = &mut self.ears.sound
+            && (old.way, &old.tracks, &old.routes) == (ear.way, &ready, &routes)
+        {
+            if old.stale {
+                let new = doc.stripped(&ready);
+                old.stale = new.0 != old.made;
+                made = Some(new);
+            }
+            if !old.stale {
+                for (gate, (track, _)) in old.gates.iter().zip(&old.routes) {
+                    gate.store(on.contains(track), Relaxed);
+                }
+                if made.is_some() {
+                    self.ears.level(doc, &self.solo);
+                }
+                return Ok(());
+            }
+        }
+        // The last ones are still fading. The next poll comes back to this.
+        if !out.keeps_up()[1] {
+            return Ok(());
+        }
+        let (made, reached) = made.unwrap_or_else(|| doc.stripped(&ready));
+        let strips = made.strips(&self.path, &mut self.pool, &ready);
+        let gate = |r: &Channels| AtomicBool::new(on.contains(&r.0));
+        let gates = routes.iter().map(gate).collect::<Gates>();
+        let way = ear.way;
+        self.ears.sound = Some(Sound {
+            tracks: ready,
+            reached,
+            routes: routes.clone(),
+            gates: gates.clone(),
+            way,
+            made,
+            live: strips.as_ref().ok().map(|s| (s.mixer(), s.controls())),
+            stale: false,
+        });
+        // Solos are in place before the first block.
+        self.ears.level(doc, &self.solo);
+        let (_, out) = self.ears.out.as_mut().ok_or("no output")?;
+        out.tune(strips?, routes, gates, way)
     }
     /// The output as now set up. One that is open already stays as it is.
     fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
@@ -196,16 +327,33 @@ impl Studio {
         }
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
     }
-    /// Opens the input beside the open output. `list` is heard at once.
+    /// Whether the open input can go on for these tracks. It need not open anew
+    /// for tracks that came or moved, only for channels it could reach.
+    fn hears_all(&self, want: &Want, list: &[Listen]) -> bool {
+        let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
+        let ear = self.ears.ear.as_ref();
+        ear.is_some_and(|(open, ear)| open == want && !ear.failed() && ear.covers(&inputs))
+    }
+    /// Opens the input beside the open output.
     fn open_ear(&mut self, want: &Want, list: &[Listen]) -> Result<()> {
         self.ears.close();
         self.ears.told.clear();
-        let (route, out) = self.ears.out.as_mut().ok_or("no output")?;
-        // The choice in the setup may have changed since this one opened.
-        let name = self.io.label(route.device.as_deref(), false);
-        let way = out.hear(want.rate).map_err(|e| format!("{name}: {e}"))?;
-        let ear = self.ears.input(want, list, way);
-        let ear = ear.map_err(|e| format!("{}: {e}", self.io.called(true)))?;
+        let (route, mut out) = self.ears.out.take().ok_or("no output")?;
+        out.sweep();
+        let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
+        // The choice in the setup may have changed since the output opened.
+        let (ear, name) = match out.keeps_up()[0] {
+            true => (
+                self.ears.input(want, &inputs, &mut out),
+                self.io.label(want.device.as_deref(), true),
+            ),
+            false => (
+                Err("the device has stopped answering".into()),
+                self.io.label(route.device.as_deref(), false),
+            ),
+        };
+        self.ears.out = Some((route, out));
+        let ear = ear.map_err(|e| format!("{name}: {e}"))?;
         self.ears.ear = Some((want.clone(), ear));
         Ok(())
     }
@@ -223,13 +371,17 @@ impl Studio {
     ) -> Result<(Multitrack, Playback)> {
         self.open_out(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let want = self.want(doc);
-        let fits = |e: &(Want, Ear)| e.0 == want && !e.1.failed();
-        if !self.ears.ear.as_ref().is_some_and(fits) {
-            let mut on = self.arm.only().clone();
-            on.extend(armed.iter().map(|a| a.track));
-            let list = self.routed(doc, &want.list, &on);
+        let (want, list) = (self.want(doc.sample_rate), all(doc));
+        let mut on = self.arm.only().clone();
+        on.extend(armed.iter().map(|a| a.track));
+        let mut ready = list.iter().map(|l| l.track).collect::<BTreeSet<_>>();
+        ready.retain(|i| on.contains(i) || self.arm.has(*i));
+        if !self.hears_all(&want, &list) {
             self.open_ear(&want, &list)?;
+        }
+        // The recording is dry, and does not depend on this.
+        if let Err(e) = self.tune(&list, ready, &on) {
+            self.status = unmixed(&*e);
         }
         let (Some((_, ear)), Some((_, out))) = (&mut self.ears.ear, &mut self.ears.out) else {
             return Err("no input".into());
@@ -264,85 +416,128 @@ impl Studio {
         };
         let live = self.tape.live.as_ref();
         let (taking, stopped) = (live.is_some(), self.stopped());
-        let on = |l: &&Listen| {
+        let hears = |l: &&Listen| {
             let taken = live.is_some_and(|t| t.records(l.track));
             self.arm.only().contains(&l.track) || taken || stopped && self.arm.has(l.track)
         };
-        let want = self.want(doc);
-        let tracks = want.list.iter().filter(on).map(|l| l.track);
-        let tracks = tracks.collect::<BTreeSet<_>>();
+        let list = all(doc);
+        let on = list.iter().filter(hears).map(|l| l.track);
+        let on = on.collect::<BTreeSet<_>>();
         // An armed track is about to be heard, if not now.
-        let needed = |l: &Listen| tracks.contains(&l.track) || self.arm.has(l.track);
-        let needed = taking || want.list.iter().any(needed);
-        let route = self.route(want.rate);
-        let routed = self.routed(doc, &want.list, &tracks);
-        let now = (want, route, tracks, stopped, self.io.scans);
+        let ready = list.iter().map(|l| l.track);
+        let ready = ready.filter(|i| on.contains(i) || self.arm.has(*i));
+        let ready = ready.collect::<BTreeSet<_>>();
+        let needed = taking || !ready.is_empty();
+        let now = Tried {
+            want: self.want(doc.sample_rate),
+            route: self.route(doc.sample_rate),
+            list,
+            on,
+            stopped,
+            scans: self.io.scans,
+        };
         // A running take ends by itself first.
-        if !taking {
-            let lost = self.ears.lost();
-            if lost != [false; 2] {
-                let name = self.io.called(lost[0]);
-                self.ears.shut();
-                if needed {
-                    self.status = format!("Error · inputs are not heard: {name} stopped");
-                    self.ears.refused = Some(now);
-                }
-                return;
-            }
-            let plays = self.playback.is_some();
-            let moved = self.ears.out.as_ref().is_some_and(|o| o.0 != now.1);
-            if moved && !plays {
-                if self.retiring.is_some() {
-                    return;
-                }
-                self.ears.shut();
-            }
-            if self.ears.ear.as_ref().is_some_and(|e| e.0 != now.0) {
-                self.ears.close();
-            }
-            if !needed {
-                self.ears.refused = None;
-            } else if self.ears.ear.is_none() {
-                if self.ears.refused.as_ref() == Some(&now) {
-                    return;
-                }
-                let out = match plays {
-                    true => Ok(()),
-                    false => self.open_out(now.0.rate).map(|_| ()),
-                };
-                if let Err(e) = out.and_then(|()| self.open_ear(&now.0, &routed)) {
-                    self.ears.close();
-                    self.status = format!("Error · inputs are not heard: {e}");
-                    self.ears.refused = Some(now);
-                    return;
-                }
-                self.ears.refused = None;
-            }
+        if !taking && !self.reopen(&now, needed) {
+            return;
         }
-        let tracks = now.2;
-        let Some((_, ear)) = &self.ears.ear else {
+        let Tried { list, on, .. } = now;
+        if needed && let Err(e) = self.tune(&list, ready, &on) {
+            self.status = unmixed(&*e);
+        }
+        let (Some((_, ear)), Some(doc)) = (&self.ears.ear, &self.doc) else {
             return;
         };
-        let mut lacks = Vec::new();
-        for (n, l) in routed.iter().enumerate() {
-            ear.levels.set(n, l.gains);
-            let levels = ear.levels.take(n);
-            if tracks.contains(&l.track) {
-                self.meters.feed(l.track, levels);
-                if !ear.reaches(l.inputs) && self.ears.told.insert(l.track) {
-                    lacks.push(l.track);
+        let lost = |l: &&Listen| on.contains(&l.track) && !ear.reaches(l.inputs);
+        let lacks = list.iter().filter(lost).map(|l| l.track);
+        let lacks = lacks.filter(|i| self.ears.told.insert(*i));
+        let lacks = lacks.collect::<Vec<_>>();
+        if !lacks.is_empty() {
+            self.status = missing(doc, &lacks, &self.io);
+        }
+        if let Some(sound) = self.ears.sound.as_ref().filter(|s| !s.stale)
+            && let Some((mixer, _)) = &sound.live
+        {
+            for &i in &sound.reached {
+                let levels = mixer.take_peaks(i);
+                // A bus carries playback as well, and shows the louder one.
+                let bus = doc.tracks.get(i).is_some_and(|t| t.routing.auxiliary);
+                if on.contains(&i) || bus {
+                    self.meters.feed(i, levels);
                 }
             }
         }
-        if let Some(doc) = self.doc.as_ref().filter(|_| !lacks.is_empty()) {
-            self.status = missing(doc, &lacks, &self.io);
-        }
+        self.ears.on = on;
         ctx.request_repaint_after(Duration::from_millis(16));
         if needed {
             self.ears.quiet = None;
-        } else if self.ears.quiet.get_or_insert_with(Instant::now).elapsed() > REST {
+        } else {
+            let quiet = *self.ears.quiet.get_or_insert_with(Instant::now);
+            // Nothing is armed, so these only fade the last strips out.
+            let none = BTreeSet::new();
+            if let Err(e) = self.tune(&list, none.clone(), &none) {
+                self.status = unmixed(&*e);
+            }
+            if quiet.elapsed() > REST {
+                self.ears.close();
+            }
+        }
+    }
+    /// Closes what has failed or is not wanted now, and opens what is needed.
+    /// Returns whether an input is open.
+    fn reopen(&mut self, now: &Tried, needed: bool) -> bool {
+        let lost = self.ears.lost();
+        if lost != [false; 2] {
+            // Whichever failed, not what is chosen by now.
+            let (name, chosen) = match (lost[1], &self.ears.out, &self.ears.ear) {
+                (true, Some((route, _)), _) => {
+                    let name = self.io.label(route.device.as_deref(), false);
+                    (name, *route == now.route)
+                }
+                (_, _, Some((want, _))) => {
+                    let name = self.io.label(want.device.as_deref(), true);
+                    (name, *want == now.want)
+                }
+                _ => return false,
+            };
+            self.ears.renew();
+            if needed {
+                self.status = format!("Error · inputs are not heard: {name} stopped");
+                self.ears.refused = chosen.then(|| now.clone());
+            }
+            return false;
+        }
+        let plays = self.playback.is_some();
+        let moved = self.ears.out.as_ref().is_some_and(|o| o.0 != now.route);
+        if moved && !plays {
+            if self.retiring.is_some() {
+                return false;
+            }
+            self.ears.shut();
+        }
+        if self.ears.ear.is_some() && !self.hears_all(&now.want, &now.list) {
             self.ears.close();
         }
+        if !needed {
+            self.ears.refused = None;
+        } else if self.ears.ear.is_none() {
+            // Playback ends by itself if it has lost its output.
+            let gone = plays && self.ears.out.is_none();
+            if gone || self.ears.refused.as_ref() == Some(now) {
+                return false;
+            }
+            let out = match plays {
+                true => Ok(()),
+                false => self.open_out(now.want.rate).map(|_| ()),
+            };
+            if let Err(e) = out.and_then(|()| self.open_ear(&now.want, &now.list)) {
+                self.ears.close();
+                self.status = format!("Error · inputs are not heard: {e}");
+                self.ears.refused = Some(now.clone());
+                return false;
+            }
+            self.ears.refused = None;
+        }
+        self.ears.ear.is_some()
     }
 }
 #[cfg(test)]
