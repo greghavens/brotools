@@ -926,6 +926,7 @@ mod tests {
         let doc = Session {
             grouping: Default::default(),
             timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
