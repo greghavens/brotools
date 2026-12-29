@@ -538,6 +538,7 @@ impl Studio {
         icons::mark(ui, place, "stop", LABEL);
         if press.clicked() {
             self.tape.ready = false;
+            self.quiet_auditions();
             if playing {
                 act = Some(Action::Play);
             }

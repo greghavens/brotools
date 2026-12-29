@@ -173,7 +173,15 @@ fn the_deleted_inserts_of_a_master_are_missed() {
 /// The mixer of a session with these tracks in this order. The identifier of
 /// each stands behind its name.
 pub(in super::super) fn with(order: &[(&str, u8)]) -> Vec<Vec<u8>> {
-    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    made(order, PLAIN_FEED)
+}
+/// The same with Mono on the bus that every auxiliary listens to.
+pub(in super::super) fn with_bus(order: &[(&str, u8)]) -> Vec<Vec<u8>> {
+    let to = ("Hall", 103);
+    made(order, Feed { to, ..PLAIN_FEED })
+}
+fn made(order: &[(&str, u8)], mono: Feed) -> Vec<Vec<u8>> {
+    let [mono, wide, keys] = sources(vec![mono], vec![PLAIN_FEED]);
     let strips = order.iter().map(|(name, _)| match *name {
         "Mono" => mono.clone(),
         "Wide" => wide.clone(),

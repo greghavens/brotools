@@ -1,0 +1,1045 @@
+//! Prints a plug-in into new files. Sources are only ever read, and the work
+//! happens on a copy of the session away from the audio callback.
+use super::*;
+use plugins::{Insert, Plan, Rack, Spec};
+use routing::TILE;
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+};
+
+/// Longest handle, in seconds.
+pub const MAX_HANDLE: f64 = 60.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Files {
+    /// A new file for every clip.
+    Individual,
+    /// One unbroken clip per track, blank space included.
+    Continuous,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// The plug-in starts afresh for every clip.
+    ClipByClip,
+    /// The plug-in hears the selection in one go.
+    Selection,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handles {
+    Frames(u64),
+    /// Everything the clip refers to. Only for individual files, clip by clip.
+    WholeFile,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSuite {
+    pub insert: Insert,
+    pub files: Files,
+    pub pass: Pass,
+    pub handles: Handles,
+    /// Two channels go through the plug-in together, not one after the other.
+    pub multi: bool,
+    pub reverse: bool,
+}
+/// What was selected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub tracks: BTreeSet<usize>,
+    pub range: Range<u64>,
+    /// Only this clip of each track. Others that overlap it are left alone.
+    pub clip: Option<usize>,
+}
+/// Shared with whoever waits for a render.
+#[derive(Default)]
+pub struct Progress {
+    done: AtomicU32,
+    cancel: AtomicBool,
+}
+impl Progress {
+    /// From nothing to one.
+    pub fn done(&self) -> f32 {
+        f32::from_bits(self.done.load(Relaxed))
+    }
+    pub fn cancel(&self) {
+        self.cancel.store(true, Relaxed);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+}
+/// The part of a job that is running now.
+struct Share<'a> {
+    progress: &'a Progress,
+    from: f32,
+    size: f32,
+}
+impl Share<'_> {
+    fn part(&self, index: usize, count: usize) -> Share<'_> {
+        let size = self.size / count.max(1) as f32;
+        Share {
+            progress: self.progress,
+            from: self.from + size * index as f32,
+            size,
+        }
+    }
+    fn at(&self, part: f32) -> Result<()> {
+        if self.progress.cancelled() {
+            return Err("Rendering was cancelled.".into());
+        }
+        let done = self.from + self.size * part;
+        self.progress.done.store(done.to_bits(), Relaxed);
+        Ok(())
+    }
+}
+
+/// Whether a plug-in turns audio into audio by itself. Others need the notes
+/// or beats of the session, or a sound file.
+pub fn suits(spec: &Spec) -> bool {
+    spec.role == plugins::Role::Audio && !spec.impulse
+}
+
+/// Effects that ring on, which Pro Tools can also print backwards.
+pub fn rings(spec: &Spec) -> bool {
+    matches!(spec.family, "reverb" | "delay")
+}
+
+/// What goes through the plug-in together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lane {
+    /// One track as it is, in mono or stereo.
+    Whole(usize),
+    /// One channel of a track that holds a side of a stereo pair.
+    Side(usize, usize),
+    /// Two tracks as left and right.
+    Pair([usize; 2]),
+}
+impl Lane {
+    fn tracks(self) -> Vec<(usize, Option<usize>)> {
+        match self {
+            Self::Whole(t) => vec![(t, None)],
+            Self::Side(t, side) => vec![(t, Some(side))],
+            Self::Pair([l, r]) => vec![(l, Some(0)), (r, Some(1))],
+        }
+    }
+}
+/// The same stretch of every track in a lane.
+#[derive(Clone)]
+struct Piece {
+    clips: Vec<Clip>,
+    start: u64,
+    end: u64,
+}
+/// Room around the audio of a piece, in the timeline and in the new file.
+#[derive(Clone, Copy, Default)]
+struct Room {
+    /// Blank time the clip grows into, for echoes to end in.
+    grow: [u64; 2],
+    /// Audio printed beyond the ends of the clip.
+    hidden: [u64; 2],
+}
+
+struct Work<'a> {
+    job: &'a AudioSuite,
+    doc: &'a Session,
+    project: &'a Path,
+    pool: &'a mut MediaPool,
+    range: Range<u64>,
+    only: Option<usize>,
+    /// How long the plug-in rings, in frames.
+    ring: u64,
+}
+
+impl AudioSuite {
+    pub fn new(plugin: &str) -> Self {
+        Self {
+            insert: Insert::new(plugin),
+            files: Files::Individual,
+            pass: Pass::ClipByClip,
+            handles: Handles::Frames(0),
+            multi: true,
+            reverse: false,
+        }
+    }
+    /// The chosen handles, where this combination of modes has any.
+    pub fn handles(&self) -> Option<Handles> {
+        match (self.files, self.pass, self.handles) {
+            (Files::Individual, Pass::Selection, _) => None,
+            (Files::Continuous, _, Handles::WholeFile) => Some(Handles::Frames(0)),
+            (_, _, handles) => Some(handles),
+        }
+    }
+    fn check(&self, rate: u32) -> Result<&'static Spec> {
+        let spec = plugins::spec(&self.insert.plugin).ok_or("choose a plug-in")?;
+        if !suits(spec) {
+            return Err(format!("{} does not work in AudioSuite", spec.name).into());
+        }
+        let mut lone = self.insert.clone();
+        lone.bypass = false;
+        Plan::new(&[lone], "AudioSuite", rate, &mut 0)?;
+        if self.reverse && !rings(spec) {
+            return Err(format!("{} cannot be printed in reverse", spec.name).into());
+        }
+        Ok(spec)
+    }
+    /// Process the clips of these tracks inside the range and put the results
+    /// in their place. Returns the edited session and the files made for it.
+    pub fn render(
+        &self,
+        doc: &Session,
+        project: &Path,
+        pool: &mut MediaPool,
+        target: &Target,
+        progress: &Progress,
+    ) -> Result<(Session, Vec<PathBuf>)> {
+        if project.as_os_str().is_empty() {
+            return Err("Save the session first. New files go beside it.".into());
+        }
+        let folder = parent(project).canonicalize()?;
+        self.render_into(&folder, doc, project, pool, target, progress)
+    }
+    fn render_into(
+        &self,
+        folder: &Path,
+        doc: &Session,
+        project: &Path,
+        pool: &mut MediaPool,
+        target: &Target,
+        progress: &Progress,
+    ) -> Result<(Session, Vec<PathBuf>)> {
+        let mut work = Work::new(self, doc, project, pool, target)?;
+        let lanes = work.lanes(&target.tracks)?;
+        let share = Share {
+            progress,
+            from: 0.,
+            size: 1.,
+        };
+        let mut next = doc.clone();
+        let mut files = Vec::new();
+        let done = (|| {
+            for (n, lane) in lanes.iter().enumerate() {
+                let share = share.part(n, lanes.len());
+                work.lane(&mut next, *lane, folder, &mut files, &share)?;
+            }
+            share.at(1.)?;
+            // Nothing is handed over that could not be opened again.
+            next.audition(project, work.pool)?;
+            Ok(())
+        })();
+        if let Err(e) = done {
+            // Only files made just now, which nothing refers to.
+            for file in &files {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(e);
+        }
+        Ok((next, files))
+    }
+    /// A small session that plays what a render would work on, with the
+    /// plug-in live on its last track. It holds the first lane only, and the
+    /// first clip only unless the selection is taken as one. In reverse the
+    /// sound is printed into the folder first, and the plug-in is bypassed.
+    pub fn preview(
+        &self,
+        doc: &Session,
+        project: &Path,
+        pool: &mut MediaPool,
+        target: &Target,
+        folder: &Path,
+        progress: &Progress,
+    ) -> Result<Session> {
+        let work = Work::new(self, doc, project, pool, target)?;
+        let lane = *work.lanes(&target.tracks)?.first().ok_or(NOTHING)?;
+        let mut pieces = work.pieces(lane)?;
+        let mut span = target.range.clone();
+        // The gain of a clip that keeps it comes after the plug-in.
+        let mut after = None;
+        // In mono mode only the first channel is played.
+        let first =
+            !self.multi && lane.tracks()[0].1.is_none() && work.wide(&pieces[0].clips[0])?;
+        if (self.files, self.pass) == (Files::Individual, Pass::ClipByClip) {
+            let room = work.room(&pieces, 0);
+            let gain = pieces[0].clips[0].gain;
+            let same = pieces[0].clips.iter().all(|c| c.gain == gain);
+            after = (same && !self.reverse).then_some(gain);
+            pieces.truncate(1);
+            span = pieces[0].start - room.grow[0]..pieces[0].end + room.grow[1];
+        }
+        let mut bus = Track::auxiliary("AudioSuite".into());
+        bus.gain = after.unwrap_or(1.);
+        let mut insert = self.insert.clone();
+        let made;
+        let mut from = doc;
+        if self.reverse {
+            let lone = Target {
+                tracks: lane.tracks().iter().map(|t| t.0).collect(),
+                range: span.clone(),
+                clip: target.clip,
+            };
+            let done = self.render_into(folder, doc, project, pool, &lone, progress)?;
+            made = done.0;
+            from = &made;
+            insert.bypass = true;
+        }
+        // A reversed print may have changed the order of the clips.
+        let only = target.clip.filter(|_| !self.reverse);
+        let mut list = Vec::new();
+        for (n, (track, side)) in lane.tracks().into_iter().enumerate() {
+            let mut t = lone(format!("Part {}", n + 1));
+            t.routing.output = Some(bus.name.clone());
+            t.balance = match side {
+                Some(0) if matches!(lane, Lane::Pair(_)) => -1.,
+                Some(1) if matches!(lane, Lane::Pair(_)) => 1.,
+                _ if first => -1.,
+                _ => 0.,
+            };
+            t.clips = heard(&from.tracks[track], &span, only)?;
+            if after.is_some() {
+                t.clips.iter_mut().for_each(|c| c.gain = 1.);
+            }
+            list.push(t);
+        }
+        if let Some(name) = &self.insert.key
+            && !self.reverse
+        {
+            let mut key = lone("Key".into());
+            key.clips = heard_as_is(&doc.tracks[key_track(doc, name)?], &span)?;
+            // It drives the detector and is not heard itself.
+            let mut sink = Track::auxiliary("Key sink".into());
+            sink.mute = true;
+            key.routing.output = Some(sink.name.clone());
+            insert.key = Some(key.name.clone());
+            list.extend([key, sink]);
+        } else {
+            insert.key = None;
+        }
+        bus.inserts = vec![insert];
+        list.push(bus);
+        Ok(Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
+            bar_offset: 0,
+            version: doc.version,
+            locations: vec![],
+            minimum_frames: Some(span.end - span.start),
+            sample_rate: doc.sample_rate,
+            tracks: list,
+        })
+    }
+}
+const NOTHING: &str = "Select the audio clips to process first.";
+
+/// A plain audio track.
+fn lone(name: String) -> Track {
+    let mut track = Track::auxiliary(name);
+    track.routing.auxiliary = false;
+    track
+}
+/// Clips of a range, counted from its start. Processing takes mutes away.
+fn heard(track: &Track, range: &Range<u64>, only: Option<usize>) -> Result<Vec<Clip>> {
+    let mut out = Vec::new();
+    let clips = track.clips.iter().enumerate();
+    for (_, clip) in clips.filter(|(n, _)| only.is_none_or(|o| o == *n)) {
+        if let Some(mut part) = takes::portion(clip, range.clone())? {
+            part.start -= range.start;
+            part.muted = false;
+            out.push(part);
+        }
+    }
+    Ok(out)
+}
+fn key_track(doc: &Session, name: &str) -> Result<usize> {
+    let mut found = doc
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.name == name);
+    match (found.next(), found.next()) {
+        (Some((_, t)), _) if t.routing.auxiliary || t.midi.is_some() => {
+            Err(format!("The key input has to be an audio track, and {name} is not one.").into())
+        }
+        (Some((i, _)), None) => Ok(i),
+        _ => Err(format!("The key input needs exactly one track named {name}.").into()),
+    }
+}
+
+impl<'a> Work<'a> {
+    fn new(
+        job: &'a AudioSuite,
+        doc: &'a Session,
+        project: &'a Path,
+        pool: &'a mut MediaPool,
+        target: &Target,
+    ) -> Result<Self> {
+        let range = target.range.clone();
+        if range.is_empty() {
+            return Err(NOTHING.into());
+        }
+        let spec = job.check(doc.sample_rate)?;
+        if let Some(name) = &job.insert.key {
+            key_track(doc, name)?;
+        }
+        // Also loads every recording and checks the clips.
+        doc.audition(project, pool)?;
+        let mut ring = 0;
+        if rings(spec) {
+            let mut lone = job.insert.clone();
+            lone.bypass = false;
+            let (rack, _) = Rack::build(&[lone], doc.sample_rate, &mut 0, 0);
+            ring = (rack.tail() * f64::from(doc.sample_rate)).ceil() as u64;
+        }
+        Ok(Self {
+            job,
+            doc,
+            project,
+            pool,
+            range,
+            only: target.clip,
+            ring,
+        })
+    }
+    fn heard(&self, track: usize) -> Result<Vec<Clip>> {
+        heard(&self.doc.tracks[track], &self.range, self.only)
+    }
+    fn wide(&self, clip: &Clip) -> Result<bool> {
+        self.pool.wide(self.project, self.doc.sample_rate, clip)
+    }
+    fn lanes(&self, tracks: &BTreeSet<usize>) -> Result<Vec<Lane>> {
+        let mut left = Vec::new();
+        for t in self.doc.linked(tracks.iter().copied()) {
+            if !self.heard(t)?.is_empty() {
+                left.push(t);
+            }
+        }
+        if left.is_empty() {
+            return Err(NOTHING.into());
+        }
+        let spans = |t: usize| -> Result<Vec<_>> {
+            let clips = self.heard(t)?;
+            Ok(clips.iter().map(|c| (c.start, c.frames)).collect())
+        };
+        let mut lanes = Vec::new();
+        while !left.is_empty() {
+            let t = left.remove(0);
+            let take = self.doc.tracks[t].take.filter(|v| v.side != 0);
+            let own = match take {
+                Some(take) => Lane::Side(t, usize::from(take.side) - 1),
+                None => Lane::Whole(t),
+            };
+            if !self.job.multi {
+                lanes.push(own);
+                continue;
+            }
+            // The other side, or else the next mono track.
+            let at = match take {
+                Some(take) => {
+                    let side = 3 - take.side;
+                    let other = Some(Take { side, ..take });
+                    left.iter().position(|&o| self.doc.tracks[o].take == other)
+                }
+                None if self.mono(t)? => match left.first() {
+                    Some(&o) if self.mono(o)? => Some(0),
+                    _ => None,
+                },
+                None => None,
+            };
+            let Some(at) = at else {
+                lanes.push(own);
+                continue;
+            };
+            if spans(t)? != spans(left[at])? {
+                lanes.push(own);
+                continue;
+            }
+            let other = left.remove(at);
+            lanes.push(Lane::Pair(match take {
+                Some(take) if take.side == 2 => [other, t],
+                _ => [t, other],
+            }));
+        }
+        Ok(lanes)
+    }
+    /// A mono track that is not a side of another one.
+    fn mono(&self, t: usize) -> Result<bool> {
+        let track = &self.doc.tracks[t];
+        if track.take.is_some_and(|v| v.side != 0) {
+            return Ok(false);
+        }
+        for clip in self.heard(t)? {
+            if self.wide(&clip)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn pieces(&self, lane: Lane) -> Result<Vec<Piece>> {
+        let mut out = Vec::<Piece>::new();
+        for (n, (t, _)) in lane.tracks().into_iter().enumerate() {
+            let mut clips = self.heard(t)?;
+            for clip in &mut clips {
+                clip.start += self.range.start;
+            }
+            if n == 0 {
+                let piece = |c: Clip| Piece {
+                    start: c.start,
+                    end: c.start + c.frames,
+                    clips: vec![c],
+                };
+                out = clips.into_iter().map(piece).collect();
+            } else {
+                for (piece, clip) in out.iter_mut().zip(clips) {
+                    piece.clips.push(clip);
+                }
+            }
+        }
+        out.sort_by_key(|p| p.start);
+        if self.job.pass == Pass::Selection && self.job.files == Files::Individual {
+            // Every moment of the one long sound goes to a single clip.
+            let mut end = 0;
+            let mut kept = Vec::new();
+            for mut piece in out {
+                piece.start = piece.start.max(end);
+                if piece.start >= piece.end {
+                    continue;
+                }
+                end = piece.end;
+                for clip in &mut piece.clips {
+                    *clip = takes::portion(clip, piece.start..piece.end)?.ok_or(NOTHING)?;
+                }
+                kept.push(piece);
+            }
+            out = kept;
+        }
+        Ok(out)
+    }
+    /// Frames of the recordings ahead of a piece and behind it.
+    fn spare(&self, piece: &Piece) -> [u64; 2] {
+        let mut most = [0; 2];
+        for clip in &piece.clips {
+            let hz = self.doc.sample_rate;
+            let length = self.pool.length(self.project, hz, clip).unwrap_or(0);
+            most[0] = most[0].max(clip.offset);
+            most[1] = most[1].max(length.saturating_sub(clip.offset + clip.frames));
+        }
+        most
+    }
+    fn hidden(&self, piece: &Piece) -> [u64; 2] {
+        match self.job.handles() {
+            None => [0; 2],
+            Some(Handles::WholeFile) => self.spare(piece),
+            Some(Handles::Frames(n)) => {
+                let most = (f64::from(self.doc.sample_rate) * MAX_HANDLE) as u64;
+                self.spare(piece).map(|spare| spare.min(n).min(most))
+            }
+        }
+    }
+    fn room(&self, pieces: &[Piece], index: usize) -> Room {
+        let piece = &pieces[index];
+        let mut room = Room {
+            hidden: self.hidden(piece),
+            ..Room::default()
+        };
+        if self.ring == 0 {
+            return room;
+        }
+        // Echoes run on into blank time, and backwards when reversed.
+        if self.job.reverse {
+            let ends = pieces.iter().map(|p| p.end).filter(|e| *e <= piece.start);
+            let blank = piece.start - ends.max().unwrap_or(self.range.start);
+            let covered = pieces.iter().enumerate();
+            let mut covered = covered.filter(|(n, p)| *n != index && p.start < piece.start);
+            if !covered.any(|(_, p)| p.end > piece.start) {
+                room.grow[0] = blank.min(self.ring);
+            }
+        } else {
+            let starts = pieces.iter().map(|p| p.start).filter(|s| *s >= piece.end);
+            let blank = starts.min().unwrap_or(self.range.end) - piece.end;
+            let covered = pieces.iter().enumerate();
+            let mut covered = covered.filter(|(n, p)| *n != index && p.end > piece.end);
+            if !covered.any(|(_, p)| p.start < piece.end) {
+                room.grow[1] = blank.min(self.ring);
+            }
+        }
+        for n in 0..2 {
+            if room.grow[n] > 0 {
+                room.hidden[n] = 0;
+            }
+        }
+        room
+    }
+    fn lane(
+        &mut self,
+        next: &mut Session,
+        lane: Lane,
+        folder: &Path,
+        files: &mut Vec<PathBuf>,
+        share: &Share<'_>,
+    ) -> Result<()> {
+        let pieces = self.pieces(lane)?;
+        let mut made = vec![Vec::new(); lane.tracks().len()];
+        if (self.job.files, self.job.pass) == (Files::Individual, Pass::ClipByClip) {
+            for (n, piece) in pieces.iter().enumerate() {
+                let share = share.part(n, pieces.len());
+                let room = self.room(&pieces, n);
+                let clips = self.apart(lane, piece, room, folder, files, &share)?;
+                for (made, clip) in made.iter_mut().zip(clips) {
+                    made.push(clip);
+                }
+            }
+        } else {
+            let clips = self.together(lane, &pieces, folder, files, share)?;
+            for (made, clips) in made.iter_mut().zip(clips) {
+                made.extend(clips);
+            }
+        }
+        for ((t, _), made) in lane.tracks().into_iter().zip(made) {
+            let mut clips = Vec::new();
+            for (n, clip) in self.doc.tracks[t].clips.iter().enumerate() {
+                if self.only.is_some_and(|o| o != n) {
+                    clips.push(clip.clone());
+                    continue;
+                }
+                clips.extend(takes::portion(clip, 0..self.range.start)?);
+                clips.extend(takes::portion(clip, self.range.end..u64::MAX)?);
+            }
+            clips.extend(made);
+            clips.sort_by_key(|c| c.start);
+            next.tracks[t].clips = clips;
+        }
+        Ok(())
+    }
+    /// One clip on its own. Its gain and fades stay on the new clip.
+    fn apart(
+        &mut self,
+        lane: Lane,
+        piece: &Piece,
+        mut room: Room,
+        folder: &Path,
+        files: &mut Vec<PathBuf>,
+        share: &Share<'_>,
+    ) -> Result<Vec<Clip>> {
+        let grows = room.grow != [0; 2];
+        // A fade-out would silence echoes that follow it, so it goes in first.
+        // Other fades need the file to reach as far as their ramps do.
+        if !grows {
+            for clip in &piece.clips {
+                let stop = clip.offset + clip.frames;
+                if let Some(f) = clip.fades {
+                    let [rising, falling] = ramps(clip, f);
+                    let mut reach = clip.offset..stop;
+                    if rising {
+                        reach.start = reach.start.min(f.first);
+                        reach.end = reach.end.max(f.first + f.fade_in);
+                    }
+                    if falling {
+                        reach.start = reach.start.min(f.end - f.fade_out);
+                        reach.end = reach.end.max(f.end);
+                    }
+                    room.hidden[0] = room.hidden[0].max(clip.offset - reach.start);
+                    room.hidden[1] = room.hidden[1].max(reach.end - stop);
+                }
+            }
+        }
+        let front = room.grow[0] + room.hidden[0];
+        let frames = piece.end - piece.start;
+        let total = front + frames + room.grow[1] + room.hidden[1];
+        let mut inputs = Vec::new();
+        for clip in &piece.clips {
+            let mut source = self.reach(clip, room.hidden);
+            source.start = front - (clip.offset - source.offset);
+            source.gain = 1.;
+            if !grows {
+                source.fades = None;
+            }
+            inputs.push(vec![source]);
+        }
+        let wide = self.wide(&piece.clips[0])?;
+        // Handles can start ahead of the session, where no key plays.
+        let origin = i128::from(piece.start) - i128::from(front);
+        let sound = self.sound(lane, inputs, wide, total, origin, share)?;
+        let mut out = Vec::new();
+        let sides = lane.tracks();
+        for (n, clip) in piece.clips.iter().enumerate() {
+            let side = sides[n].1;
+            let file = self.write(clip, &sound, side, wide, folder, files)?;
+            let mut new = clip.clone();
+            new.start = piece.start - room.grow[0];
+            new.frames = room.grow[0] + frames + room.grow[1];
+            new.offset = room.hidden[0];
+            new.fades = match clip.fades {
+                Some(f) if !grows => moved(clip, f, room.hidden),
+                _ => None,
+            };
+            attach(&mut new, file, self.project)?;
+            out.push(new);
+        }
+        Ok(out)
+    }
+    /// A clip with more of its recording at both ends, as far as there is any.
+    fn reach(&self, clip: &Clip, more: [u64; 2]) -> Clip {
+        let mut out = clip.clone();
+        let hz = self.doc.sample_rate;
+        let length = self.pool.length(self.project, hz, clip).unwrap_or(0);
+        let stop = clip.offset + clip.frames;
+        out.offset = clip.offset - more[0].min(clip.offset);
+        let end = stop + more[1].min(length.saturating_sub(stop));
+        out.frames = end - out.offset;
+        out
+    }
+    /// The selection as one sound, with gain and fades in it.
+    fn together(
+        &mut self,
+        lane: Lane,
+        pieces: &[Piece],
+        folder: &Path,
+        files: &mut Vec<PathBuf>,
+        share: &Share<'_>,
+    ) -> Result<Vec<Vec<Clip>>> {
+        let range = self.range.clone();
+        let mut hidden = [0; 2];
+        for piece in pieces {
+            let own = self.hidden(piece);
+            if piece.start == range.start {
+                hidden[0] = hidden[0].max(own[0]);
+            }
+            if piece.end == range.end {
+                hidden[1] = hidden[1].max(own[1]);
+            }
+        }
+        let total = hidden[0] + (range.end - range.start) + hidden[1];
+        let origin = i128::from(range.start) - i128::from(hidden[0]);
+        let mut wide = false;
+        for piece in pieces {
+            wide |= self.wide(&piece.clips[0])?;
+        }
+        let sides = lane.tracks();
+        // Every piece in the place it has in the new file.
+        let mut inputs = Vec::new();
+        for piece in pieces {
+            let edge = [
+                if piece.start == range.start {
+                    hidden[0]
+                } else {
+                    0
+                },
+                if piece.end == range.end { hidden[1] } else { 0 },
+            ];
+            let mut list = Vec::new();
+            for clip in &piece.clips {
+                let mut source = self.reach(clip, edge);
+                let lead = clip.offset - source.offset;
+                source.start = hidden[0] + (piece.start - range.start) - lead;
+                list.push(source);
+            }
+            inputs.push(list);
+        }
+        let sound = if self.job.pass == Pass::Selection {
+            let mut lists = vec![Vec::new(); sides.len()];
+            for piece in inputs {
+                for (list, clip) in lists.iter_mut().zip(piece) {
+                    list.push(clip);
+                }
+            }
+            self.sound(lane, lists, wide, total, origin, share)?
+        } else {
+            let mut sum = silence(total)?;
+            for (n, list) in inputs.into_iter().enumerate() {
+                let share = share.part(n, pieces.len());
+                let start = list.iter().map(|c| c.start).min().unwrap_or(0);
+                let end = list.iter().map(|c| c.start + c.frames).max().unwrap_or(0);
+                let (from, to) = if self.job.reverse {
+                    (start.saturating_sub(self.ring), end)
+                } else {
+                    (start, end.saturating_add(self.ring).min(total))
+                };
+                let mut lists = Vec::new();
+                for mut clip in list {
+                    clip.start -= from;
+                    lists.push(vec![clip]);
+                }
+                let origin = origin + i128::from(from);
+                let part = self.sound(lane, lists, wide, to - from, origin, &share)?;
+                for (sum, x) in sum[from as usize..to as usize].iter_mut().zip(part) {
+                    sum[0] += x[0];
+                    sum[1] += x[1];
+                }
+            }
+            sum
+        };
+        let mut out = Vec::new();
+        for (n, (_, side)) in sides.into_iter().enumerate() {
+            let mut made = Vec::new();
+            if self.job.files == Files::Continuous {
+                let clip = &pieces[0].clips[n];
+                let file = self.write(clip, &sound, side, wide, folder, files)?;
+                let mut new = plain(clip);
+                new.start = range.start;
+                new.offset = hidden[0];
+                new.frames = range.end - range.start;
+                attach(&mut new, file, self.project)?;
+                made.push(new);
+            } else {
+                for (index, piece) in pieces.iter().enumerate() {
+                    let grow = self.room(pieces, index).grow;
+                    let (start, end) = (piece.start - grow[0], piece.end + grow[1]);
+                    let part = (start - range.start) as usize..(end - range.start) as usize;
+                    let clip = &piece.clips[n];
+                    let wide = self.wide(clip)?;
+                    let file = self.write(clip, &sound[part], side, wide, folder, files)?;
+                    let mut new = plain(clip);
+                    new.start = start;
+                    new.offset = 0;
+                    new.frames = end - start;
+                    attach(&mut new, file, self.project)?;
+                    made.push(new);
+                }
+            }
+            out.push(made);
+        }
+        Ok(out)
+    }
+    /// Play these clips from frame zero and send them through the plug-in. The
+    /// origin is where that frame lies in the session, for the key input.
+    fn sound(
+        &mut self,
+        lane: Lane,
+        inputs: Vec<Vec<Clip>>,
+        wide: bool,
+        total: u64,
+        origin: i128,
+        share: &Share<'_>,
+    ) -> Result<Vec<Frame>> {
+        let mut audio = Vec::new();
+        for (n, clips) in inputs.into_iter().enumerate() {
+            let own = self.gather(clips, total, share)?;
+            match (lane, n) {
+                (Lane::Side(_, side), _) => {
+                    audio = own;
+                    audio.iter_mut().for_each(|x| *x = [x[side]; 2]);
+                }
+                (Lane::Pair(_), 1) => {
+                    for (x, right) in audio.iter_mut().zip(own) {
+                        x[1] = right[1];
+                    }
+                }
+                _ => audio = own,
+            }
+        }
+        let mut key = None;
+        if let Some(name) = &self.job.insert.key {
+            let track = &self.doc.tracks[key_track(self.doc, name)?];
+            let first = u64::try_from(origin.max(0))?;
+            let last = u64::try_from((origin + i128::from(total)).max(0))?;
+            let mut clips = heard_as_is(track, &(first..last))?;
+            for clip in &mut clips {
+                clip.start += u64::try_from(i128::from(first) - origin)?;
+            }
+            key = Some(self.gather(clips, total, share)?);
+        }
+        if self.job.reverse {
+            audio.reverse();
+            if let Some(key) = &mut key {
+                key.reverse();
+            }
+        }
+        let stereo = matches!(lane, Lane::Whole(_)) && wide;
+        if stereo && !self.job.multi {
+            let mut right = audio.clone();
+            right.iter_mut().for_each(|x| x[0] = x[1]);
+            audio.iter_mut().for_each(|x| x[1] = x[0]);
+            self.process(&mut audio, key.as_deref(), &share.part(0, 2))?;
+            self.process(&mut right, key.as_deref(), &share.part(1, 2))?;
+            for (x, right) in audio.iter_mut().zip(right) {
+                x[1] = right[0];
+            }
+        } else {
+            self.process(&mut audio, key.as_deref(), share)?;
+        }
+        if self.job.reverse {
+            audio.reverse();
+        }
+        Ok(audio)
+    }
+    /// What these clips play, with their gain and fades.
+    fn gather(&mut self, clips: Vec<Clip>, total: u64, share: &Share<'_>) -> Result<Vec<Frame>> {
+        let mut out = silence(total)?;
+        let mut track = lone("AudioSuite".into());
+        track.clips = clips;
+        let doc = Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            container: Default::default(),
+            bar_offset: 0,
+            version: self.doc.version,
+            locations: vec![],
+            minimum_frames: Some(total),
+            sample_rate: self.doc.sample_rate,
+            tracks: vec![track],
+        };
+        let player = doc.audition(self.project, self.pool)?;
+        player.blocks_in(0..total, |at, frames| {
+            share.at(0.)?;
+            out[at as usize..at as usize + frames.len()].copy_from_slice(frames);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    fn process(&self, audio: &mut [Frame], key: Option<&[Frame]>, share: &Share<'_>) -> Result<()> {
+        let mut insert = self.job.insert.clone();
+        insert.bypass = false;
+        let rate = self.doc.sample_rate;
+        let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
+        let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
+        rack.reset();
+        let mut tile = [[0.; 2]; TILE];
+        let mut keys = [[[0.; 2]; TILE]];
+        let last = audio.len() + late;
+        let mut at = 0;
+        while at < last {
+            if at.is_multiple_of(TILE * 256) {
+                share.at(at as f32 / last as f32)?;
+            }
+            let count = (last - at).min(TILE);
+            for n in 0..count {
+                tile[n] = audio.get(at + n).copied().unwrap_or_default();
+                keys[0][n] = key.and_then(|k| k.get(at + n)).copied().unwrap_or_default();
+            }
+            rack.run(&mut tile[..count], &keys, &[], at as u64);
+            // The output trails what was read, so nothing is overwritten early.
+            for (n, x) in tile[..count].iter().enumerate() {
+                if let Some(to) = (at + n).checked_sub(late) {
+                    audio[to] = *x;
+                }
+            }
+            at += count;
+        }
+        Ok(())
+    }
+    /// Under the first free name after the clip and the plug-in.
+    fn write(
+        &self,
+        clip: &Clip,
+        sound: &[Frame],
+        side: Option<usize>,
+        wide: bool,
+        folder: &Path,
+        files: &mut Vec<PathBuf>,
+    ) -> Result<PathBuf> {
+        let stereo = side.is_none() && wide;
+        let channels: u16 = if stereo { 2 } else { 1 };
+        if sound.len() as u64 > (u64::from(u32::MAX) - 128) / (4 * u64::from(channels)) {
+            return Err("The selection is too long for one WAV file.".into());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(folder)
+            .map_err(|e| format!("Unable to create a new audio file beside the session: {e}"))?;
+        let mut writer = hound::WavWriter::new(
+            BufWriter::new(temp.as_file_mut()),
+            hound::WavSpec {
+                channels,
+                sample_rate: self.doc.sample_rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )?;
+        let from = side.unwrap_or(0);
+        for frame in sound {
+            for x in &frame[from..from + usize::from(channels)] {
+                if !x.is_finite() {
+                    return Err("The result is too loud to write.".into());
+                }
+                writer.write_sample(*x)?;
+            }
+        }
+        writer.finalize()?;
+        temp.as_file().sync_all()?;
+        let spec = plugins::spec(&self.job.insert.plugin).ok_or("choose a plug-in")?;
+        let code = spec.name.chars().filter(|c| c.is_alphanumeric());
+        let code = code.collect::<String>();
+        let stem = clip.media.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = stem.chars().take(100).collect::<String>();
+        for n in 1..=MAX_FILES {
+            let path = folder.join(format!("{stem}-{code}_{n:02}.wav"));
+            match temp.persist_noclobber(&path) {
+                Ok(_) => {
+                    files.push(path.clone());
+                    return Ok(path);
+                }
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
+                Err(e) => return Err(e.error.into()),
+            }
+        }
+        Err("There is no free file name beside the session.".into())
+    }
+}
+const MAX_FILES: u32 = 100_000;
+
+fn silence(total: u64) -> Result<Vec<Frame>> {
+    let total = usize::try_from(total)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| "The selection is too long for the memory of this computer.")?;
+    out.resize(total, [0.; 2]);
+    Ok(out)
+}
+/// As `heard`, but muted clips stay silent, since a key is only listened to.
+fn heard_as_is(track: &Track, range: &Range<u64>) -> Result<Vec<Clip>> {
+    let mut clips = Vec::new();
+    for clip in track.clips.iter().filter(|c| !c.muted) {
+        if let Some(mut part) = takes::portion(clip, range.clone())? {
+            part.start -= range.start;
+            clips.push(part);
+        }
+    }
+    Ok(clips)
+}
+/// Whether the fades of a clip are still moving inside it.
+fn ramps(clip: &Clip, f: Fades) -> [bool; 2] {
+    let stop = clip.offset + clip.frames;
+    [
+        f.fade_in > 0 && clip.offset < f.first + f.fade_in,
+        f.fade_out > 0 && stop > f.end - f.fade_out,
+    ]
+}
+/// The same fades in a file that starts `hidden` frames ahead of the clip.
+fn moved(clip: &Clip, f: Fades, hidden: [u64; 2]) -> Option<Fades> {
+    let [rising, falling] = ramps(clip, f);
+    if !rising && !falling {
+        return None;
+    }
+    let base = |frame: u64| (frame + hidden[0]).saturating_sub(clip.offset);
+    Some(Fades {
+        first: if rising { base(f.first) } else { 0 },
+        fade_in: if rising { f.fade_in } else { 0 },
+        end: if falling {
+            base(f.end)
+        } else {
+            hidden[0] + clip.frames + hidden[1]
+        },
+        fade_out: if falling { f.fade_out } else { 0 },
+        ..f
+    })
+}
+/// A clip whose gain and fades are in the audio already.
+fn plain(clip: &Clip) -> Clip {
+    Clip {
+        gain: 1.,
+        fades: None,
+        ..clip.clone()
+    }
+}
+fn attach(clip: &mut Clip, file: PathBuf, project: &Path) -> Result<()> {
+    clip.sha256 = Some(file_sha256(&file)?);
+    clip.media = portable_path(&file, &parent(project).canonicalize()?);
+    clip.right = None;
+    clip.muted = false;
+    Ok(())
+}

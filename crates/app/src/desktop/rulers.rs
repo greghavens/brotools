@@ -212,6 +212,31 @@ impl<'a> Bars<'a> {
         let m = &self.meters[self.meters.partition_point(|m| m.tick <= tick).max(1) - 1];
         m.bar + narrow((fine(tick) - fine(m.tick)) / m.length(self.ppq))
     }
+    /// The bar around a tick, from its first tick to the next bar's.
+    pub fn measure(&self, tick: u64) -> std::ops::Range<u64> {
+        let bar = self.bar(tick);
+        let first = |bar| narrow(self.edge(bar).div_ceil(FINE));
+        first(bar)..first(bar + 1).max(first(bar) + 1)
+    }
+    /// Bars, beats and ticks of a place that is given in ticks.
+    pub fn written_tick(&self, tick: u64) -> String {
+        let bar = self.bar(tick);
+        let (beat, rest) = self.beats(self.meter(bar), fine(tick) - self.edge(bar));
+        format!("{bar}|{}|{rest:03}", beat + 1)
+    }
+    /// The tick of a place written as bars, beats and ticks. Missing parts
+    /// are the first beat and no ticks.
+    pub fn read(&self, text: &str) -> Option<u64> {
+        let mut parts = text.split(['|', ' ', '.']).map(|p| p.trim().parse::<u64>());
+        let bar = parts.next()?.ok().filter(|b| *b > 0)?;
+        let mut next = |other| parts.next().map_or(Some(other), |p| p.ok());
+        let (beat, rest) = (next(1)?.checked_sub(1)?, next(0)?);
+        let m = self.meter(bar);
+        let beats = u128::from(beat) * m.beat(self.ppq);
+        let rest = u128::from(rest) * u128::from(self.ppq) * FINE;
+        let at = self.edge(bar) + beats + rest / u128::from(TICKS);
+        Some(narrow(at.div_ceil(FINE)))
+    }
     /// Whole beats and counter ticks in a distance under one signature.
     fn beats(&self, m: &Meter, distance: u128) -> (u64, u64) {
         let beat = m.beat(self.ppq);

@@ -544,10 +544,26 @@ impl Studio {
             ear.sweep();
         }
         self.listen(ctx);
-        let plays = self.playback.is_some() || self.retiring.is_some();
-        if self.ears.ear.is_none() && !plays {
+        if self.ears.ear.is_none() && !self.sounds() {
             self.ears.out = None;
         }
+    }
+    /// Tests without simulated devices make no sound.
+    pub(super) fn deaf(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.ears.ports.is_none()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+    /// Whether anything still needs the output: the transport, a player that
+    /// fades out, a note that is tried or a preview.
+    pub(super) fn sounds(&self) -> bool {
+        let transport = self.playback.is_some() || self.retiring.is_some();
+        transport || !self.editors.ringing.is_empty() || self.suites.previews()
     }
     /// The tracks whose inputs are to be heard.
     fn heard_now(&self, list: &[Listen]) -> BTreeSet<usize> {

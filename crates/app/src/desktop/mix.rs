@@ -346,12 +346,7 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Ask::Roll => {
-                if let Some(m) = &doc.tracks[i].midi {
-                    self.roll = Some(notes::Roll::new(i, m.ppq));
-                    self.selection = None;
-                }
-            }
+            Ask::Roll => self.open_midi_editor(i),
             Ask::Curve => {
                 let points = &doc.tracks[i].gain_points;
                 self.gain_editor = Some(automation::GainEditor::new(i, points));

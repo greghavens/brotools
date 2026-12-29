@@ -545,6 +545,31 @@ fn takes_are_listed_with_what_their_files_say() {
     );
 }
 
+/// A save holds what the session does, and the file of the take stays.
+#[test]
+fn a_take_goes_with_its_clip_or_its_track() {
+    for whole in [false, true] {
+        let mut song = Song::new(&super::order::tables(&[]));
+        take(&song.file("Vox_01.wav"), MONO, 48_000, 9_000);
+        let new = clip("Vox_01.wav", 0x20_0000, 0, 9_000);
+        song.track("Mono").clips.push(new);
+        let saved = song.kept();
+        assert_eq!(records(&saved).len(), 3);
+        let out = song.original.rewrite(&song.now).unwrap();
+        song.original.replace(out).unwrap();
+        match whole {
+            true => song.now.tracks.retain(|t| t.name != "Mono"),
+            false => drop(song.track("Mono").clips.pop()),
+        }
+        let (bytes, lost) = song.save();
+        assert_eq!(lost, Vec::<String>::new());
+        // Those of the opened file stay without a track as well.
+        assert!(records(&bytes) == records(&song.raw));
+        assert!(whole || bytes == song.raw);
+        assert!(song.file("Vox_01.wav").exists());
+    }
+}
+
 #[test]
 fn a_recording_that_cannot_be_listed_is_named_with_the_reason() {
     type Prepare = fn(&mut Song) -> Clip;
