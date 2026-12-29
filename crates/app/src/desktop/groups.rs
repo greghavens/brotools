@@ -686,9 +686,11 @@ impl Studio {
             place,
             "Groups List Keyboard Focus",
             "a–z",
-            self.board.keys,
+            self.board.focus == focus::Focus::Groups,
         );
-        self.board.keys ^= focus.clicked();
+        if focus.clicked() {
+            self.board.focus.press(focus::Focus::Groups);
+        }
         egui::Popup::menu(&press).show(|ui| {
             if ui.button("New Group…").clicked() {
                 act = Some(Do::Group(Act::New));
