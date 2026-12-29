@@ -165,8 +165,9 @@ impl Clock {
             segments,
         }))
     }
-    /// A place in the audio, in this many parts of a tick. Time ahead of the
-    /// first bar counts back at its tempo.
+    /// A place in the audio, in this many parts of a tick, an even number of
+    /// them. An odd place lies somewhere between its neighbours. Time ahead of
+    /// the first bar counts back at its tempo.
     pub(super) fn place(&self, frame: u64, parts: u128) -> Result<i128> {
         let rate = u128::from(self.rate.max(1));
         let elapsed = u128::from(frame.abs_diff(self.start)) * u128::from(self.ppq) * 1_000_000;
@@ -178,7 +179,9 @@ impl Clock {
         let (tick, base, tempo) = self.segments[i];
         let (past, step) = (elapsed - base * rate, u128::from(tempo) * rate);
         let whole = (u128::from(tick) + past / step).checked_mul(parts);
-        let place = whole.and_then(|w| w.checked_add(past % step * parts / step));
+        let halves = past % step * (parts / 2);
+        let part = halves / step * 2 + u128::from(!halves.is_multiple_of(step));
+        let place = whole.and_then(|w| w.checked_add(part));
         let place = i128::try_from(place.ok_or(FAR)?)?;
         Ok(if early { -place } else { place })
     }
