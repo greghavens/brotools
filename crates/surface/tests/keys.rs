@@ -165,23 +165,23 @@ fn switching_a_keyboard_off_ends_its_notes() {
 fn a_flood_leaves_no_note_behind() {
     let fake = Fake::with(&["Upper"]);
     let keys = started(&fake, &["Upper"]);
-    // Nobody listens, so far more arrives than there is room for.
-    for n in 0..30_000u32 {
-        let key = (n / 2 % 128) as u8;
-        let on = if n % 2 == 0 { 0x90 } else { 0x80 };
-        fake.play("Upper", &[on, key, 100]);
-    }
-    fake.play("Upper", &[0x90, 5, 100]);
     let mut held = [false; 128];
-    let mut quiet = Instant::now();
-    until("quiet", || {
-        for m in keys.hear() {
-            held[usize::from(m.bytes()[1])] = m.bytes()[0] == 0x90;
-            quiet = Instant::now();
+    for _ in 0..8 {
+        // Nobody listens, so far more arrives than there is room for.
+        for n in 0..30_000u32 {
+            let key = (n / 2 % 128) as u8;
+            let on = if n % 2 == 0 { 0x90 } else { 0x80 };
+            fake.play("Upper", &[on, key, 100]);
         }
-        quiet.elapsed() > Duration::from_millis(500)
-    });
-    assert!(held.iter().all(|h| !h));
+        let mut quiet = Instant::now();
+        until("all notes ended", || {
+            for m in keys.hear() {
+                held[usize::from(m.bytes()[1])] = m.bytes()[0] == 0x90;
+                quiet = Instant::now();
+            }
+            quiet.elapsed() > Duration::from_millis(150) && held.iter().all(|h| !h)
+        });
+    }
     fake.play("Upper", &[0x90, 60, 100]);
     assert_eq!(heard(&keys, 1)[0].bytes(), [0x90, 60, 100]);
 }
@@ -214,7 +214,7 @@ fn a_virtual_port_is_heard_and_missed() {
         return;
     };
     let mut keys = Keyboards::new(brotools_surface::MidiKeys::default(), || {});
-    let names = keys.names().unwrap();
+    let names = keys.names().recv().unwrap().unwrap();
     let name = names
         .iter()
         .find(|n| n.contains("Keys under test"))
