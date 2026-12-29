@@ -360,7 +360,8 @@ impl Original {
                 heard.insert(folder(&self.project).join(media).canonicalize()?, sha256);
             }
         }
-        let doc = Document::decode(&self.raw)?;
+        // The new recordings are in there as well.
+        let doc = Document::decode(&out.bytes)?;
         let sources = Sources {
             doc: &doc,
             local: local_audio(self.recordings())?,
