@@ -101,9 +101,9 @@
 <h2 id="audiosuite">Print a plug-in with AudioSuite</h2>
 <p>AudioSuite processes the audio you select and writes the result to new files. Select clips or a time range, choose a plug-in from the <strong>AudioSuite</strong> menu, set it up and click <strong>Render</strong>. The new clips take the place of the old ones as one undo step, and your recordings stay as they were.</p>
 <ul>
-  <li><strong>Preview</strong> loops the first selected track so you can turn the controls while you listen. With <strong>create individual files</strong> and <strong>clip by clip</strong> you hear its first clip. <strong>Bypass</strong> lets you hear the original for comparison.</li>
+  <li><strong>Preview</strong> loops the first selected track so you can turn the controls while you listen. Two mono tracks that are processed as a pair play together, and <strong>Mono mode</strong> plays the left side of a stereo track. With <strong>create individual files</strong> and <strong>clip by clip</strong> you hear its first clip. <strong>Bypass</strong> lets you hear the original for comparison.</li>
   <li><strong>Create individual files</strong> keeps the clips apart. <strong>Create continuous file</strong> joins each track into one unbroken clip.</li>
-  <li><strong>Clip by clip</strong> starts the plug-in afresh for every clip. <strong>Entire selection</strong> runs it once across all of them, and mixes clips that overlap.</li>
+  <li><strong>Clip by clip</strong> starts the plug-in afresh for every clip. <strong>Entire selection</strong> runs it once across all of them, and mixes clips that overlap. Individual files then never overlap: each one starts where the one before it ends, and a clip that lies wholly inside another gets none of its own.</li>
   <li><strong>Mono mode</strong> processes left and right on their own. <strong>Multi-input mode</strong> processes them together.</li>
   <li><strong>Whole file</strong>, or a handle length in seconds, processes audio beyond the clip edges, so you can still trim the new clip outward. <strong>Whole file</strong> goes with individual files, clip by clip. Individual files made from the entire selection have no handles.</li>
   <li><strong>Reverse</strong> gives reverbs and delays a tail that swells into the sound. After a change to the controls, click <strong>Preview</strong> again to hear it.</li>
