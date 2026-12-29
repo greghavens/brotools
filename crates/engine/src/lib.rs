@@ -711,12 +711,9 @@ impl Player {
     }
     /// Frames after the end in which delays and reverbs still sound.
     pub fn tail(&mut self) -> u64 {
-        self.tail_with(None)
-    }
-    fn tail_with(&mut self, other: Option<(&routing::Graph, &[bool])>) -> u64 {
         let rate = f64::from(self.rate);
         let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail_with(other) * rate).ceil() as u64)
+        graph.map_or(0, |g| (g.tail() * rate).ceil() as u64)
     }
     /// Playback reached the end and every plug-in has finished sounding.
     pub fn finished(&self) -> bool {
