@@ -223,6 +223,8 @@ struct Control {
     notices: Notices,
     position: AtomicU64,
     peak: AtomicU64,
+    /// Highest part of the available time the audio took, in thousandths.
+    load: AtomicU64,
     command: AtomicU64,
     seek_generation: AtomicU64,
     seek_target: AtomicU64,
@@ -330,6 +332,46 @@ fn transport_command(p: &mut Player, playing: &mut bool, cmd: u64) {
         }
     }
 }
+/// How much of the time that the audio lasts is spent on it. Callbacks can be
+/// as short as one frame, where any interruption would look like an overload,
+/// so they are taken together until they last long enough.
+#[derive(Default)]
+struct Gauge {
+    spent: Duration,
+    samples: u64,
+}
+impl Gauge {
+    const SPAN: u64 = 100;
+    /// Thousandths, each time a hundredth of a second is complete. A stream
+    /// has `second` samples in a second.
+    fn add(&mut self, spent: Duration, samples: usize, second: u64) -> Option<u64> {
+        self.spent = self.spent.saturating_add(spent);
+        self.samples = self.samples.saturating_add(samples as u64);
+        if self.samples.saturating_mul(Self::SPAN) < second {
+            return None;
+        }
+        let done = std::mem::take(self);
+        let spent = u64::try_from(done.spent.as_micros()).unwrap_or(u64::MAX);
+        let lasts = done.samples.saturating_mul(1000) / (second / 1000).max(1);
+        Some(spent.saturating_mul(1000) / lasts.max(1))
+    }
+}
+#[test]
+fn callbacks_are_measured_against_the_time_they_have() {
+    let mut gauge = Gauge::default();
+    let ms = Duration::from_millis;
+    // 480 stereo frames at 48 kHz last 10 ms.
+    assert_eq!(gauge.add(ms(5), 960, 96_000), Some(500));
+    assert_eq!(gauge.add(ms(20), 960, 96_000), Some(2000));
+    // One slow frame among many quick ones is no overload.
+    let mut heard = vec![];
+    for n in 0..480 {
+        let spent = Duration::from_micros(if n == 7 { 1000 } else { 2 });
+        heard.extend(gauge.add(spent, 2, 96_000));
+    }
+    assert_eq!(heard, [195]);
+    assert!(gauge.add(Duration::MAX, 0, 0).is_some());
+}
 /// Everything the output callback owns.
 struct Renderer {
     player: Player,
@@ -435,10 +477,16 @@ fn stream<T: SizedSample + FromSample<f32>>(
     let mut renderer = Renderer::new(player, usize::from(config.channels), first, tap);
     let ctrl = renderer.ctrl.clone();
     let errors = ctrl.clone();
+    let second = u64::from(config.channels) * u64::from(config.sample_rate);
+    let mut gauge = Gauge::default();
     let stream = device.build_output_stream(
         config,
         move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
-            renderer.render(out, info.timestamp(), Instant::now())
+            let begun = Instant::now();
+            renderer.render(out, info.timestamp(), begun);
+            if let Some(load) = gauge.add(begun.elapsed(), out.len(), second) {
+                renderer.ctrl.load.fetch_max(load, Relaxed);
+            }
         },
         move |error| {
             if let Some(clock) = &clock
