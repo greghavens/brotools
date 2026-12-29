@@ -16,13 +16,23 @@ const OVERVIEW: f64 = 256.;
 /// A button held this long opens its menu. A shorter press is a click.
 const HOLD: f64 = 0.85;
 
+/// A part of the session, which stays the same when the session grows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct View {
+    first: f64,
+    visible: f64,
+    tall: f32,
+}
+
 pub(super) struct Zooming {
     /// Frames to a point.
     pub presets: [f64; 5],
     /// How much the waveforms are drawn out.
     pub tall: f32,
-    /// The zoom, scroll and waveform height ahead of the last change.
-    before: Option<(f32, f64, f32)>,
+    /// The view ahead of the last change.
+    before: Option<View>,
+    /// The view when the drag of a button began.
+    dragged: Option<View>,
     /// Points that the tracks had when they were last drawn.
     pub width: f32,
 }
@@ -32,6 +42,7 @@ impl Default for Zooming {
             presets: [4096., 1024., 256., 64., 16.],
             tall: 1.,
             before: None,
+            dragged: None,
             width: 1000.,
         }
     }
@@ -39,7 +50,7 @@ impl Default for Zooming {
 impl Zooming {
     /// Another session has no earlier view.
     pub fn reset(&mut self) {
-        (self.tall, self.before) = (1., None);
+        (self.tall, self.before, self.dragged) = (1., None, None);
     }
 }
 
@@ -61,16 +72,57 @@ pub(super) enum Look {
     Preset(usize),
 }
 
+/// What was held when the mouse button came up, even if it was let go of
+/// before the window was drawn.
+fn clicked_with(ctx: &egui::Context) -> Modifiers {
+    ctx.input(|i| {
+        let up = i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+                ..
+            } => Some(*modifiers),
+            _ => None,
+        });
+        up.unwrap_or(i.modifiers)
+    })
+}
+
 impl Studio {
     /// Frames to a point.
     fn density(&self) -> f64 {
         self.end.max(1) as f64 / f64::from(self.zoom) / f64::from(self.zooming.width)
     }
-    pub(super) fn remember_view(&mut self) {
-        self.zooming.before = Some((self.zoom, self.scroll, self.zooming.tall));
+    /// What the window shows now.
+    pub(super) fn sight(&self) -> View {
+        let visible = self.end.max(1) as f64 / f64::from(self.zoom);
+        View {
+            first: self.scroll * (self.end as f64 - visible).max(0.),
+            visible,
+            tall: self.zooming.tall,
+        }
+    }
+    /// Show this much from here on, as far as the session allows.
+    fn show_from(&mut self, first: f64, visible: f64) {
+        let end = self.end.max(1) as f64;
+        // A single frame can fill the window, however long the session is.
+        let closest = CLOSEST.max(end as f32);
+        self.zoom = ((end / visible) as f32).clamp(1., closest);
+        let hidden = self.end as f64 - end / f64::from(self.zoom);
+        self.scroll = match hidden > 0. {
+            true => (first / hidden).clamp(0., 1.),
+            false => 0.,
+        };
+    }
+    /// Keep this earlier view to go back to, unless nothing has changed since.
+    pub(super) fn keep_view(&mut self, was: View) {
+        if was != self.sight() {
+            self.zooming.before = Some(was);
+        }
     }
     pub(super) fn look(&mut self, how: Look) {
-        let was = (self.zoom, self.scroll, self.zooming.tall);
+        let was = self.sight();
         match how {
             Look::Closer(factor) => self.magnify(self.cursor, factor),
             Look::Taller(factor) => self.heighten(factor),
@@ -88,9 +140,9 @@ impl Studio {
                     self.status = "Select a range or a clip to zoom to".into();
                     return;
                 };
-                let long = (range.end - range.start) as f64;
-                self.zoom = (self.end.max(1) as f64 / long) as f32;
-                self.magnify(range.start + (range.end - range.start) / 2, 1.);
+                self.show_from(range.start as f64, (range.end - range.start) as f64);
+                // Playback does not scroll away from what was asked for.
+                self.scrolling.hold();
             }
             Look::Overview => self.set_density(OVERVIEW),
             Look::Preset(n) => self.set_density(self.zooming.presets[n]),
@@ -98,31 +150,26 @@ impl Studio {
                 let Some(before) = self.zooming.before else {
                     return;
                 };
-                (self.zoom, self.scroll, self.zooming.tall) = before;
+                self.show_from(before.first, before.visible);
+                self.zooming.tall = before.tall;
+                self.scrolling.hold();
             }
         }
-        if was != (self.zoom, self.scroll, self.zooming.tall) {
-            self.zooming.before = Some(was);
-        }
+        self.keep_view(was);
     }
     fn set_density(&mut self, frames: f64) {
         let visible = frames * f64::from(self.zooming.width);
-        self.zoom = (self.end.max(1) as f64 / visible) as f32;
-        self.magnify(self.cursor, 1.);
+        self.show_from(self.cursor as f64 - visible / 2., visible);
     }
     fn heighten(&mut self, factor: f32) {
         self.zooming.tall = (self.zooming.tall * factor).clamp(*TALL.start(), *TALL.end());
     }
     /// Zooms and keeps this moment in the middle of the window.
     pub(super) fn magnify(&mut self, center: u64, factor: f32) {
-        self.zoom = (self.zoom * factor).clamp(1., CLOSEST);
-        let visible = self.end.max(1) as f64 / f64::from(self.zoom);
-        let hidden = self.end as f64 - visible;
-        let first = center as f64 - visible / 2.;
-        self.scroll = match hidden > 0. {
-            true => (first / hidden).clamp(0., 1.),
-            false => 0.,
-        };
+        // Steps end where they always did, unless the view is closer already.
+        let zoom = (self.zoom * factor).clamp(1., CLOSEST.max(self.zoom));
+        let visible = self.end.max(1) as f64 / f64::from(zoom);
+        self.show_from(center as f64 - visible / 2., visible);
     }
     /// The keys that change the view, whatever has the Keyboard Focus.
     pub(super) fn zoom_keys(&mut self, ctx: &egui::Context) -> bool {
@@ -154,6 +201,7 @@ impl Studio {
             let egui::Event::Key {
                 key,
                 pressed: true,
+                repeat,
                 modifiers,
                 ..
             } = e
@@ -163,15 +211,18 @@ impl Studio {
             let hit = keys
                 .iter()
                 .find(|k| k.1 == *key && modifiers.matches_exact(k.0));
-            hit.map(|k| k.2)
+            hit.map(|k| (k.2, *repeat))
         };
         let struck = ctx.input_mut(|i| {
             let all = i.events.iter().filter_map(find).collect::<Vec<_>>();
             i.events.retain(|e| find(e).is_none());
             all
         });
-        for &how in &struck {
-            self.look(how);
+        for &(how, repeat) in &struck {
+            // Only steps go on while a key is held.
+            if !repeat || matches!(how, Look::Closer(_) | Look::Taller(_)) {
+                self.look(how);
+            }
         }
         !struck.is_empty()
     }
@@ -206,7 +257,7 @@ impl Studio {
             let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
             press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
             let press = press.on_hover_text(help);
-            self.zoom_pressed(ui, place, &press, Look::Taller(factor));
+            self.zoom_pressed(&press, Look::Taller(factor));
         }
         icons::mark(ui, whole, "zoom-audio", LABEL);
         let place = toolbar::at(o, 13., 54., 33., 22.);
@@ -223,36 +274,42 @@ impl Studio {
     }
     fn zoom_button(&mut self, ui: &mut egui::Ui, place: Rect, name: &str, help: &str, how: Look) {
         let press = key(ui, place, Face::new(name, help));
-        self.zoom_pressed(ui, place, &press, how);
+        self.zoom_pressed(&press, how);
     }
-    fn zoom_pressed(&mut self, ui: &egui::Ui, place: Rect, press: &egui::Response, how: Look) {
+    fn zoom_pressed(&mut self, press: &egui::Response, how: Look) {
+        // One area for both: a second one on top would take the clicks away.
+        let press = press.interact(egui::Sense::drag());
         if press.clicked() {
-            let back = ui.input(|i| i.modifiers.alt);
+            let back = clicked_with(&press.ctx).alt;
             self.look(if back { Look::Back } else { how });
         }
         // Dragged, a button goes on without steps.
-        let pull = ui.interact(place, press.id.with("pull"), egui::Sense::drag());
-        if pull.drag_started() {
-            self.remember_view();
+        if press.drag_started() {
+            self.zooming.dragged = Some(self.sight());
         }
-        let by = pull.drag_delta();
-        if pull.dragged() && by != egui::Vec2::ZERO {
+        let by = press.drag_delta();
+        if press.dragged() && by != egui::Vec2::ZERO {
             match how {
                 Look::Taller(_) => self.heighten(2_f32.powf(-by.y / 30.)),
                 _ => self.magnify(self.cursor, 2_f32.powf((by.x - by.y) / 30.)),
             }
         }
+        if press.drag_stopped()
+            && let Some(was) = self.zooming.dragged.take()
+        {
+            self.keep_view(was);
+        }
     }
     fn preset_button(&mut self, ui: &mut egui::Ui, place: Rect, n: usize) {
         let (now, own) = (self.density(), self.zooming.presets[n]);
-        let on = self.doc.is_some() && (now / own - 1.).abs() < 0.001;
+        let on = self.doc.is_some() && self.end > 0 && (now / own - 1.).abs() < 0.001;
         let word = (n + 1).to_string();
         let name = format!("Zoom preset {word}");
         let help = format!("Zoom preset {word} · Ctrl-click to save, hold for more");
         let press = window::plate(ui, place, Face::new(&name, &help).lit(on, BLUE), &word);
         let mut save = false;
         if press.clicked() {
-            save = ui.input(|i| i.modifiers.command);
+            save = clicked_with(ui.ctx()).command;
             if !save {
                 self.look(Look::Preset(n));
             }
@@ -273,14 +330,15 @@ impl Studio {
                 }
                 save |= ui.button("Save Zoom Preset").clicked();
             });
-        if save && self.doc.is_some() {
+        // An empty session has no scale to keep.
+        if save && self.doc.is_some() && self.end > 0 {
             self.zooming.presets[n] = self.density();
             self.status = format!("Zoom preset {word} saved");
         }
     }
     /// What a press on the Zoomer's button does, apart from choosing it.
     pub(super) fn zoomer_pressed(&mut self, press: &egui::Response) {
-        let held = press.ctx.input(|i| i.modifiers);
+        let held = clicked_with(&press.ctx);
         if press.double_clicked() {
             self.look(Look::Whole(true));
         } else if press.clicked() && held.alt {
