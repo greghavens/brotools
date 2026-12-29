@@ -606,69 +606,6 @@ fn step_aside(
     .into())
 }
 
-#[cfg(test)]
-mod replacing {
-    use super::*;
-
-    fn files(dir: &Path) -> Vec<Vec<u8>> {
-        let all = std::fs::read_dir(dir).unwrap();
-        let mut all = all
-            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
-            .collect::<Vec<_>>();
-        all.sort();
-        all
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn something_unreadable_goes_back_to_its_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Song.ptx");
-        // Reading a folder fails for everyone.
-        std::fs::create_dir(&path).unwrap();
-        let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        temp.write_all(b"next").unwrap();
-        let temp = temp.into_temp_path();
-        if trade(&temp, &path).is_err() {
-            return;
-        }
-        let error = settle(temp, &path, b"known", b"next").unwrap_err();
-        assert!(error.to_string().contains("cannot be read"), "{error}");
-        assert!(path.is_dir());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-    /// Both ways, with another program saving after the last look at the file.
-    #[test]
-    fn a_version_saved_in_the_last_moment_survives() {
-        for traded in [true, false] {
-            for (there, kept) in [(&b"known"[..], true), (b"theirs", false)] {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("Song.ptx");
-                std::fs::write(&path, there).unwrap();
-                let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-                temp.write_all(b"next").unwrap();
-                let temp = temp.into_temp_path();
-                let done = if traded {
-                    if trade(&temp, &path).is_err() {
-                        continue;
-                    }
-                    settle(temp, &path, b"known", b"next")
-                } else {
-                    step_aside(temp, &path, b"known", ".ptx")
-                };
-                assert_eq!(done.is_ok(), kept);
-                let now = std::fs::read(&path).unwrap();
-                if kept {
-                    assert_eq!(now, b"next");
-                    assert_eq!(std::fs::read(done.unwrap()).unwrap(), b"known");
-                } else {
-                    assert_eq!(now, b"theirs");
-                    assert_eq!(files(dir.path()), [b"theirs"]);
-                }
-            }
-        }
-    }
-}
-
 /// One operation in the undo history.
 #[derive(Clone, Debug)]
 pub struct Step {
@@ -858,5 +795,68 @@ impl Track {
         ranges::shove(&mut clips, end, stop, |start| Some(start - length))?;
         self.clips = clips;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replacing {
+    use super::*;
+
+    fn files(dir: &Path) -> Vec<Vec<u8>> {
+        let all = std::fs::read_dir(dir).unwrap();
+        let mut all = all
+            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        all.sort();
+        all
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn something_unreadable_goes_back_to_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.ptx");
+        // Reading a folder fails for everyone.
+        std::fs::create_dir(&path).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        temp.write_all(b"next").unwrap();
+        let temp = temp.into_temp_path();
+        if trade(&temp, &path).is_err() {
+            return;
+        }
+        let error = settle(temp, &path, b"known", b"next").unwrap_err();
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    /// Both ways, with another program saving after the last look at the file.
+    #[test]
+    fn a_version_saved_in_the_last_moment_survives() {
+        for traded in [true, false] {
+            for (there, kept) in [(&b"known"[..], true), (b"theirs", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("Song.ptx");
+                std::fs::write(&path, there).unwrap();
+                let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                temp.write_all(b"next").unwrap();
+                let temp = temp.into_temp_path();
+                let done = if traded {
+                    if trade(&temp, &path).is_err() {
+                        continue;
+                    }
+                    settle(temp, &path, b"known", b"next")
+                } else {
+                    step_aside(temp, &path, b"known", ".ptx")
+                };
+                assert_eq!(done.is_ok(), kept);
+                let now = std::fs::read(&path).unwrap();
+                if kept {
+                    assert_eq!(now, b"next");
+                    assert_eq!(std::fs::read(done.unwrap()).unwrap(), b"known");
+                } else {
+                    assert_eq!(now, b"theirs");
+                    assert_eq!(files(dir.path()), [b"theirs"]);
+                }
+            }
+        }
     }
 }

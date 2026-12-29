@@ -992,6 +992,7 @@ pub(super) fn save(
     let (doc, mut before) = read(raw)?;
     before.session.bind_media(project)?;
     // The document keeps the sides of a stereo track apart.
+    let whole = now.whole_tracks(&before.session);
     let mut now = now.part_sides(&before.session);
     save::follow(&mut now, &before.session);
     let now = &now;
@@ -1029,7 +1030,7 @@ pub(super) fn save(
     reopened.join_sides();
     Ok(original::Rewritten {
         bytes,
-        missing: save::lines(&lost, &undone),
+        missing: save::lines(&save::unite(lost, &whole), &undone),
         reopened,
         parted,
     })

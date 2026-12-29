@@ -712,6 +712,42 @@ fn small_moves_on_a_generated_track_are_not_taken_for_saved() {
     assert!(kept.gain == 1. && kept.gain_points.is_empty());
 }
 
+#[test]
+fn a_color_does_not_hold_back_other_clips() {
+    let mut desk = Desk::new(&sample());
+    let last = |desk: &mut Desk| desk.track("Mono").clips.last_mut().unwrap().start += 100;
+    last(&mut desk);
+    let (plain, lost) = desk.save();
+    assert_eq!(lost, Vec::<String>::new());
+    // The colored clips touch fades, which stay as they are.
+    for clip in &mut desk.track("Mono").clips[..2] {
+        clip.props.color = Some([4, 5, 6]);
+    }
+    assert_eq!(desk.save(), (plain, vec!["Mono: clip colors".into()]));
+}
+
+#[test]
+fn colors_are_named_beside_edits_that_cannot_be_written() {
+    let mut desk = Desk::new(&sample());
+    // Refused, as it cuts into a crossfade.
+    let track = desk.track("Mono");
+    track.clips[1].fades = None;
+    track.clips[1].frames -= 10;
+    track.clips[0].props.color = Some([4, 5, 6]);
+    track.clips.pop();
+    assert_eq!(desk.save().1, ["Mono: clips", "Mono: clip colors"]);
+}
+
+#[test]
+fn a_color_on_a_stereo_track_is_one_loss() {
+    let mut desk = Desk::new(&sample());
+    desk.now.join_sides();
+    let wide = desk.track("Wide");
+    wide.props.color = Some([1, 2, 3]);
+    wide.clips[0].props.color = Some([4, 5, 6]);
+    assert_eq!(desk.save().1, ["Wide: color", "Wide: clip colors"]);
+}
+
 /// The generated session with a change to the core and the end of every clip.
 fn with_clips(edit: impl Fn(u8, &mut Vec<u8>, &mut Vec<u8>)) -> Desk {
     let mut desk = Desk::new(&sample());
