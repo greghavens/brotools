@@ -250,6 +250,8 @@ pub(super) enum Drag {
         zone: Zone,
     },
     Select,
+    /// The flag of the pre-roll or the post-roll.
+    Roll(usize),
 }
 
 #[cfg(test)]
@@ -411,7 +413,7 @@ pub(super) mod tests {
         pub fn quick(&mut self, events: Vec<egui::Event>) {
             self.run(events, Default::default());
         }
-        fn run(
+        pub fn run(
             &mut self,
             events: Vec<egui::Event>,
             modifiers: egui::Modifiers,
