@@ -271,6 +271,15 @@ fn every_edit_moves_only_what_it_should() -> Result<()> {
         }
         whole(&next)?;
 
+        // Its own part put back changes nothing.
+        let own = doc.copy_notes(0, range.clone())?;
+        let mut next = doc.clone();
+        assert!(
+            !next.paste_notes(0, range.clone(), &own, Paste::Replace)?,
+            "own {seed}"
+        );
+        assert_eq!(next, doc);
+
         let phrase: Phrase = doc.copy_notes(1, range.clone())?;
         for how in [Paste::Replace, Paste::Merge] {
             let mut next = doc.clone();
@@ -421,5 +430,105 @@ fn a_paste_that_is_too_much_is_refused_at_once() -> Result<()> {
     assert!(next.paste_notes(2, frames(0, 900), &long, Paste::Merge)?);
     assert_eq!(notes(&next, 2).len(), 900);
     assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+    Ok(())
+}
+#[test]
+fn a_part_put_back_in_its_place_changes_nothing() -> Result<()> {
+    let mut keys = track(&[], &[]);
+    // Two notes end between pedals at one tick.
+    let events = vec![
+        event(0, 0x90, &[60, 100]),
+        event(0, 0x90, &[62, 100]),
+        event(100, 0xb0, &[64, 127]),
+        event(100, 0x80, &[60, 0]),
+        event(100, 0xb0, &[1, 5]),
+        event(100, 0x80, &[62, 0]),
+        event(100, 0xb0, &[1, 6]),
+        event(100, 0x90, &[64, 90]),
+        event(150, 0x80, &[64, 0]),
+        event(200, 0xb0, &[64, 0]),
+        mark(200, 0x2f, &[]),
+    ];
+    keys.midi.as_mut().unwrap().events = events.into();
+    let doc = session(vec![keys])?;
+    for (from, to) in [(50, 201), (100, 101), (0, 100), (0, 101), (100, 300)] {
+        let mut next = doc.clone();
+        let own = next.copy_notes(0, frames(from, to))?;
+        next.paste_notes(0, frames(from, to), &own, Paste::Replace)?;
+        assert_eq!(next, doc, "{from} {to}");
+        let own = next.copy_controllers(0, frames(from, to), Moves::All)?;
+        next.paste_notes(0, frames(from, to), &own, Paste::Controllers)?;
+        assert_eq!(next, doc, "controllers {from} {to}");
+    }
+    Ok(())
+}
+#[test]
+fn notes_that_the_pedal_holds_count_too() -> Result<()> {
+    let pedal = [event(0, 0xb0, &[64, 127]), event(200_000, 0xb0, &[64, 0])];
+    let doc = session(vec![track(&[], &pedal), track(&[(1, 1, 60)], &[])])?;
+    let short = doc.copy_notes(1, frames(0, 4))?;
+    let mut next = doc.clone();
+    let error = next.paste_notes(0, frames(0, 20_000), &short, Paste::Merge);
+    assert!(error.unwrap_err().to_string().contains("at once"));
+    assert!(next.paste_notes(0, frames(0, 2_000), &short, Paste::Merge)?);
+    // Taking away the pedals that end them asks for as much.
+    let notes = (0..3_000).map(|n| (n * 4 + 1, 1, 60)).collect::<Vec<_>>();
+    let ups = (0..120).map(|n| event(n * 100 + 99, 0xb0, &[64, 0]));
+    let downs = (0..120).map(|n| event(n * 100 + 100, 0xb0, &[64, 127]));
+    let more = pedal
+        .into_iter()
+        .chain(ups)
+        .chain(downs)
+        .collect::<Vec<_>>();
+    let mut doc = session(vec![track(&notes, &more)])?;
+    let before = doc.clone();
+    let error = doc.clear_controllers(&one(0), frames(50, 12_099), Moves::All);
+    assert!(error.unwrap_err().to_string().contains("at once"));
+    assert_eq!(doc, before);
+    assert!(doc.clear_controllers(&one(0), frames(50, 500), Moves::All)?);
+    Ok(())
+}
+#[test]
+fn controllers_go_only_for_what_comes_in() -> Result<()> {
+    let late = event(90, 0xb0, &[7, 40]);
+    let own = [
+        event(10, 0xb0, &[7, 100]),
+        event(20, 0xb0, &[10, 3]),
+        event(30, 0xc0, &[5]),
+        event(35, 0xf0, &[1, 2, 0xf7]),
+    ];
+    let mixed = [
+        event(1, 0xc0, &[9]),
+        event(2, 0xf0, &[8, 0xf7]),
+        event(3, 0xb0, &[10, 70]),
+    ];
+    let doc = session(vec![
+        track(&[], &[late]),
+        track(&[(5, 20, 60)], &own),
+        track(&[(0, 9, 72)], &mixed),
+    ])?;
+    // The one copied controller does not fit in here.
+    let mut next = doc.clone();
+    let tail = doc.copy_controllers(0, frames(0, 100), Moves::All)?;
+    assert!(!next.paste_notes(1, frames(0, 50), &tail, Paste::Controllers)?);
+    assert_eq!(next, doc);
+    // Of a mixed phrase only the controllers are taken.
+    let all = doc.copy_notes(2, frames(0, 50))?;
+    let mut other = doc.clone();
+    assert!(next.paste_notes(1, frames(0, 50), &all, Paste::Controllers)?);
+    assert!(other.paste_phrase(1, 0, &all, Paste::Controllers)?);
+    assert_eq!(next, other);
+    let events = &next.tracks[1].midi.as_ref().unwrap().events;
+    assert!(
+        [&own[0], &own[2], &own[3], &mixed[2]]
+            .iter()
+            .all(|e| events.contains(e))
+    );
+    assert!(
+        ![&own[1], &mixed[0], &mixed[1]]
+            .iter()
+            .any(|e| events.contains(e))
+    );
+    assert_eq!(notes(&next, 1), [(5, 20, 60)]);
     Ok(())
 }
