@@ -475,7 +475,8 @@ impl Studio {
             };
             return Ok(());
         };
-        self.commit_pending_mix();
+        // What was written meanwhile comes on top of the result.
+        self.settle_mix();
         let result = match self.doc.as_ref() == Some(&job.before) {
             true => self.rendered(job.before.clone(), doc, made.pool, made.tracks),
             false => Err("the session changed during the render".into()),
