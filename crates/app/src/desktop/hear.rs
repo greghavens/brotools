@@ -222,8 +222,8 @@ impl Ears {
         }
     }
     #[cfg(test)]
-    pub fn read(&self, on: bool) {
-        self.out.as_ref().unwrap().1.read(on);
+    pub fn changes(&self) -> u64 {
+        self.out.as_ref().unwrap().1.changes()
     }
     /// See `Out::change`.
     pub fn change(&self) -> Option<stage::Change> {
