@@ -349,6 +349,46 @@ fn callbacks_are_measured_against_the_time_they_have() {
     assert_eq!(heard, [195]);
     assert!(gauge.add(Duration::MAX, 0, 0).is_some());
 }
+/// The clicks of a count-off. They ring on into what follows.
+struct Clicks {
+    player: Player,
+    /// Frames of the whole count-off.
+    all: u64,
+    /// Frames until it starts, so that plug-ins delay it no less than the rest.
+    late: u64,
+    /// Stopped, and never heard again.
+    over: bool,
+    spare: [[f32; 2]; overdub::CHUNK],
+}
+impl Clicks {
+    fn new(mut player: Player, all: u64, late: u64) -> Self {
+        player.play();
+        Self {
+            player,
+            all,
+            late,
+            over: false,
+            spare: [[0.; 2]; overdub::CHUNK],
+        }
+    }
+    /// Goes to where `left` frames are left of the count-off.
+    fn skip(&mut self, left: u64) {
+        let gone = self.all.saturating_sub(left);
+        self.player.seek(gone.saturating_sub(self.late));
+        self.late = self.late.saturating_sub(gone);
+        self.player.play();
+    }
+    fn add(&mut self, frames: &mut [[f32; 2]]) {
+        let from = self.late.min(frames.len() as u64) as usize;
+        self.late -= from as u64;
+        let frames = &mut frames[from..];
+        let own = &mut self.spare[..frames.len()];
+        self.player.render(own);
+        for (x, own) in frames.iter_mut().flatten().zip(own.iter().flatten()) {
+            *x += own;
+        }
+    }
+}
 /// One player on the output stage.
 struct Renderer {
     player: Player,
@@ -370,8 +410,9 @@ struct Renderer {
     share: [f32; 2],
     /// When its take lets the inputs in, if not all the time.
     cue: Option<stage::Cue>,
-    /// Frames of silence before the player starts.
+    /// Frames of a count-off before the player starts.
     wait: u64,
+    clicks: Option<Box<Clicks>>,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
@@ -393,7 +434,15 @@ impl Renderer {
             share: [0.; 2],
             cue: None,
             wait: 0,
+            clicks: None,
         }
+    }
+    fn count(&mut self, count: stage::Count) {
+        self.wait = count.frames;
+        self.clicks = count.player.map(|player| {
+            let late = self.player.latency().saturating_sub(player.latency());
+            Box::new(Clicks::new(player, count.frames, late as u64))
+        });
     }
     /// Between two blocks, before its first one.
     fn catch_up(&mut self) {
@@ -402,6 +451,9 @@ impl Renderer {
             self.player.play();
             self.ctrl.position.store(self.player.position(), Relaxed);
             self.wait = old.waits.load(Relaxed);
+            if let Some(clicks) = &mut self.clicks {
+                clicks.skip(self.wait);
+            }
             self.ctrl.waits.store(self.wait, Relaxed);
         }
     }
@@ -499,6 +551,7 @@ impl Renderer {
         if self.wait > 0 {
             let count = frames.len() as u64;
             frames.fill([0.; 2]);
+            self.click(frames);
             self.transition.apply(frames);
             if let Some(cue) = &mut self.cue {
                 cue.gone += count;
@@ -514,6 +567,7 @@ impl Renderer {
         // Plug-ins may hold them back for a while after a seek.
         let level = self.player.live_level();
         self.player.render_with(frames, live);
+        self.click(frames);
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
         }
@@ -524,6 +578,14 @@ impl Renderer {
             *taken += self.share[0];
         }
         self.transition.apply(frames);
+    }
+    fn click(&mut self, frames: &mut [[f32; 2]]) {
+        if let Some(clicks) = &mut self.clicks {
+            clicks.over |= !self.playing || self.retiring || clicks.player.finished();
+            if !clicks.over {
+                clicks.add(frames);
+            }
+        }
     }
     /// After the last sample of the block.
     fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {
