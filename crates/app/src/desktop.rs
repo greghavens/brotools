@@ -557,6 +557,16 @@ impl Studio {
     fn refresh(&mut self, doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
         let steady = std::mem::take(&mut self.editing.steady);
         self.commit_pending_mix();
+        if self.path == path && self.doc.as_ref().is_some_and(|old| old.recolored(&doc)) {
+            // Nothing that is playing or selected has changed.
+            // Going through several steps can still have moved the windows.
+            if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
+                self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
+            }
+            self.doc = Some(doc);
+            self.recovery.changed();
+            return Ok(());
+        }
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
@@ -1921,9 +1931,11 @@ impl Studio {
                     {
                         let hit = find(from);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
-                        self.paste_target = Some(i);
-                        self.selection = hit.map(|h| (i, h.0));
-                        self.span = None;
+                        if zone != tools::Zone::Zoom {
+                            self.paste_target = Some(i);
+                            self.selection = hit.map(|h| (i, h.0));
+                            self.span = None;
+                        }
                         self.drag = match (zone, hit) {
                             (tools::Zone::Zoom, _) => None,
                             (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
@@ -1948,11 +1960,12 @@ impl Studio {
                     {
                         let hit = find(at);
                         let zone = tools::zone(self.tool, hit.map(|h| h.1), at);
-                        self.paste_target = Some(i);
-                        self.span = None;
                         if zone == tools::Zone::Zoom {
+                            // Looking closer selects nothing.
                             zoom_to = Some((frame(at.x), if alt { 0.5 } else { 2. }));
                         } else {
+                            self.paste_target = Some(i);
+                            self.span = None;
                             self.selection = hit.map(|h| (i, h.0));
                             action = Some(Action::Seek(pointer_frame(at.x)));
                             if self.mode == tools::Mode::Spot && zone == tools::Zone::Grab {
