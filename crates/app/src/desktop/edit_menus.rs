@@ -194,7 +194,7 @@ impl Studio {
         p.item(ui, any, "Consolidate Clip", "Alt+Shift+3", whole);
         p.item(ui, any, "Mute Clips", "Ctrl+M", Action::ToggleClipMute);
         ui.menu_button("Copy Selection To", |ui| {
-            p.item(ui, any, "Main Playlist", "", Command::ToMain);
+            p.item(ui, any, "Main Playlist", "Alt+Shift+Up", Command::ToMain);
             later(ui, &["New Playlist", "Duplicate Playlist"]);
         });
         ui.separator();
@@ -300,11 +300,22 @@ impl Studio {
             ),
             (alt | shift, Key::X, Do::Special(Moves::All, true)),
             (alt | shift, Key::Num3, Command::Consolidate.into()),
+            (alt | shift, Key::ArrowUp, Command::ToMain.into()),
             (all, Key::H, Command::Heal.into()),
             (all, Key::L, Command::EditLock.into()),
             (all, Key::U, ask(Self::open_strip)),
             (all, Key::Num0, Command::Quantize.into()),
             (alt, Key::R, ask(Self::ask_repeat)),
+            (
+                alt,
+                Key::P,
+                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Duration))),
+            ),
+            (
+                alt,
+                Key::T,
+                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Transpose))),
+            ),
         ];
         if let Some(start) = START {
             let far = all | alt | start;
