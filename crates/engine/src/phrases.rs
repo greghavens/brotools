@@ -227,6 +227,7 @@ impl Moves {
 }
 
 const FAR: &str = "the notes go past the end of time";
+const AHEAD: &str = "notes cannot begin ahead of bar 1. Choose a place behind it.";
 const APART: &str = "the tempo changes later on, so notes and audio would no longer play together. \
                      Edit them one after the other, or in another edit mode.";
 /// Notes and controllers one edit may make, and the bytes they may hold.
@@ -511,6 +512,7 @@ impl Session {
         let ppq = midi.as_ref().map_or(0, |m| m.ppq);
         let sheet = Sheet::new(self, &score, track)?;
         let mut all = sheet.take(&ticks, ppq, meant);
+        let lead = lead(&score, &range)?;
         all.frames = range.end - range.start;
         let mut last = (0, first_frame(&score, ticks.start, &range)?);
         for (e, _) in &all.events {
@@ -519,11 +521,25 @@ impl Session {
             }
             all.spots.push(last.1);
         }
+        // Time ahead of bar 1 has no ticks of its own.
+        if lead > 0 {
+            all.ticks += lead;
+            all.events.iter_mut().for_each(|(e, _)| e.tick += lead);
+            for n in &mut all.notes {
+                (n.start, n.stop) = (n.start + lead, n.stop + lead);
+            }
+            let around = std::mem::take(&mut all.around).into_iter();
+            all.around = around.map(|(t, own)| (t + lead, own)).collect();
+        }
         Ok(all)
     }
     /// Whether a range lasts a whole tick or longer, and so can hold notes.
     pub fn holds_ticks(&self, range: &Range<u64>) -> Result<bool> {
         let score = Score::compile(self)?;
+        let range = range.start.max(score.start())..range.end;
+        if range.is_empty() {
+            return Ok(false);
+        }
         // The tick that a frame is in, how far in, and how long that tick is.
         let place = |frame: u64| {
             let next = first_tick(&score, frame.checked_add(1).ok_or(FAR)?)?;
@@ -545,8 +561,13 @@ impl Session {
     /// from, unless the tempo differs.
     pub fn phrase_range(&self, at: u64, new: &Phrase) -> Result<Range<u64>> {
         let score = Score::compile(self)?;
+        landing(&score, at, new)?;
         let stop = first_tick(&score, at)?.checked_add(new.ticks).ok_or(FAR)?;
         let end = at.checked_add(new.frames).ok_or(FAR)?;
+        if at < score.start() {
+            // Silence has no place in the bars there.
+            return Ok(at..end);
+        }
         Ok(match first_tick(&score, end)? == stop {
             true => at..end,
             false => at..score.frame_at_tick(stop)?,
@@ -581,6 +602,7 @@ impl Session {
     ) -> Result<bool> {
         self.plays_notes(track)?;
         let score = Score::compile(self)?;
+        landing(&score, range.start, new)?;
         let ticks = ticks(&score, &range)?;
         let new = new.steering();
         let times = new.copies(range.end - range.start, new.frames)?;
@@ -636,7 +658,9 @@ impl Session {
         new: &Phrase,
         how: Paste,
     ) -> Result<bool> {
-        let ticks = ticks(&Score::compile(self)?, &range)?;
+        let score = Score::compile(self)?;
+        landing(&score, range.start, new)?;
+        let ticks = ticks(&score, &range)?;
         let times = new.copies(ticks.end - ticks.start, new.ticks)?;
         let copies = (0..times).map(|n| {
             let at = ticks.start + n * new.ticks;
@@ -663,6 +687,9 @@ impl Session {
         let ticks = first_tick(&score, range.start)?..first_tick(&score, range.end)?;
         let gone = (how == Paste::Replace).then_some(&ticks);
         let all = rows.iter().map(|r| r.1).collect::<Vec<_>>();
+        for new in &all {
+            landing(&score, range.start, new)?;
+        }
         let back = Phrase::together(&all, &score, &range)?;
         self.staged(|doc| {
             let mut changed = false;
@@ -681,8 +708,13 @@ impl Session {
         new: &Phrase,
         how: Paste,
     ) -> Result<bool> {
-        let from = first_tick(&Score::compile(self)?, at)?;
-        let to = from.checked_add(new.ticks).ok_or(FAR)?;
+        let score = Score::compile(self)?;
+        landing(&score, at, new)?;
+        let from = first_tick(&score, at)?;
+        let to = match at < score.start() {
+            true => first_tick(&score, at.checked_add(new.frames).ok_or(FAR)?)?,
+            false => from.checked_add(new.ticks).ok_or(FAR)?,
+        };
         let gone = (how == Paste::Replace).then_some(from..to);
         self.put(track, gone.as_ref(), new, &[new.whole(from)])
     }
@@ -782,10 +814,15 @@ impl Session {
         let was = score.frame_at_tick(ticks.end)?;
         let to = match how {
             Close::Leave => ticks.end,
-            Close::Gap => first_tick(&score, range.start.checked_add(length).ok_or(FAR)?)?,
+            Close::Gap => {
+                let start = range.start.max(score.start());
+                first_tick(&score, start.checked_add(length).ok_or(FAR)?)?
+            }
             Close::WithAudio => {
                 let start = was - (range.end - range.start);
-                score.tick_at_frame(start.checked_add(length).ok_or(FAR)?)?
+                // None of them moves ahead of bar 1.
+                let to = start.checked_add(length).ok_or(FAR)?;
+                score.tick_at_frame(to.max(score.start()))?
             }
         };
         let place = |t: u64| (t - ticks.end).checked_add(to).ok_or(FAR);
@@ -795,6 +832,9 @@ impl Session {
                 for (e, _) in sheet.events.iter().filter(|x| sheet.moves(x, ticks.end)) {
                     let from = score.frame_at_tick(e.tick)? - (range.end - range.start);
                     let wanted = from.checked_add(length).ok_or(FAR)?;
+                    if wanted < score.start() {
+                        return Err(AHEAD.into());
+                    }
                     let off = |tick| {
                         let at = score.frame_at_tick(tick)?;
                         Ok::<_, Box<dyn std::error::Error>>(at.abs_diff(wanted))
@@ -830,14 +870,18 @@ impl Session {
             return Err("choose how often to repeat".into());
         }
         let length = range.end - range.start;
+        // A copy takes the time ahead of bar 1 along.
+        let long = own.end - own.start + lead(&score, &range)?;
+        let until = long.checked_mul(times).and_then(|n| n.checked_add(own.end));
+        let until = until.ok_or(FAR)?;
         let end = match audio {
             true => length
                 .checked_mul(times)
                 .and_then(|n| n.checked_add(range.end)),
+            // Several ticks can share a frame, and the last one belongs to it.
             false => {
-                let all = (own.end - own.start).checked_mul(times);
-                let end = all.and_then(|n| n.checked_add(own.end)).ok_or(FAR)?;
-                Some(score.frame_at_tick(end)?)
+                let last = score.frame_at_tick(until - 1)?.checked_add(1);
+                last.map(|last| last.max(score.frame_at_tick(until).unwrap_or(last)))
             }
         };
         let after = range.end..end.ok_or(FAR)?;
@@ -845,10 +889,24 @@ impl Session {
             .iter()
             .map(|&i| Ok((i, self.copy_notes(i, range.clone())?)));
         let copies = copies.collect::<Result<Vec<_>>>()?;
+        for (_, new) in &copies {
+            landing(&score, range.end, new)?;
+        }
         self.staged(|doc| {
-            let how = if audio { Close::WithAudio } else { Close::Gap };
-            if shuffle {
-                doc.slide_notes(tracks, range.end..range.end, after.end - after.start, how)?;
+            if !audio {
+                doc.sheets(tracks, |_, sheet| {
+                    if !shuffle {
+                        sheet.clear(&(own.end..until));
+                        return Ok(());
+                    }
+                    sheet.shift(own.end, |t| match t < own.end {
+                        true => Some(t),
+                        false => t.checked_add(until - own.end),
+                    })
+                })?;
+            } else if shuffle {
+                let by = after.end - after.start;
+                doc.slide_notes(tracks, range.end..range.end, by, Close::WithAudio)?;
             } else {
                 doc.clear_notes(tracks, after.clone(), Close::Leave)?;
             }
@@ -962,6 +1020,20 @@ fn near_tick(score: &Score, frame: u64, ticks: &Range<u64>, same: Option<u64>) -
         }
     }
     Ok(best.1)
+}
+/// Refuse notes that would begin ahead of the first tick.
+fn landing(score: &Score, at: u64, new: &Phrase) -> Result<()> {
+    match at < score.start() && !new.is_empty() {
+        true => Err(AHEAD.into()),
+        false => Ok(()),
+    }
+}
+/// The ticks that the part of a range ahead of bar 1 would have at its tempo.
+pub(super) fn lead(score: &Score, range: &Range<u64>) -> Result<u64> {
+    let ahead = score.start().saturating_sub(range.start);
+    Ok(stretch::tick_of(score, score.start() - ahead)?
+        .abs()
+        .round() as u64)
 }
 /// How far into a range a tick is played.
 fn first_frame(score: &Score, tick: u64, range: &Range<u64>) -> Result<u64> {

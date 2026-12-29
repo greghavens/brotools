@@ -9,6 +9,7 @@ mod links;
 mod markers;
 mod mixer;
 mod names;
+mod order;
 pub(crate) mod original;
 mod recordings;
 mod save;
@@ -971,6 +972,7 @@ fn locations(doc: &Document, clock: &Clock, warnings: &mut Warnings) -> Vec<Loca
     out
 }
 
+use order::Order;
 use save::{Homes, Origin};
 
 /// Read a session against its original recordings without writing anything.
@@ -1025,13 +1027,20 @@ pub(super) fn save(
     earlier: Earlier,
 ) -> Result<original::Rewritten> {
     let Earlier { last, disk, most } = earlier;
-    let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
-        let doc = Document::decode(raw)?;
-        let out = assemble(&doc, folder, chosen, Place::Keep(project))?;
-        Ok((doc, out))
-    };
-    let (doc, mut before) = read(raw)?;
+    let doc = Document::decode(raw)?;
+    let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
+    let mut before = shown(&doc)?;
     before.session.bind_media(project)?;
+    // A file made from this one, with every track known for what it was here.
+    let again = |bytes: &[u8]| -> Result<Session> {
+        let mut written = Document::decode(bytes)?;
+        let links = links::Links::between(&written, &doc);
+        links.conduct(&mut written);
+        let mut session = shown(&written)?.session;
+        links.carry(&mut session);
+        recognize(&mut session, &before.session, project)?;
+        Ok(session)
+    };
     // The document keeps the sides of a stereo track apart.
     let whole = now.whole_tracks(&before.session);
     let mut now = now.part_sides(&before.session);
@@ -1050,18 +1059,23 @@ pub(super) fn save(
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
         most,
     };
-    let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
-        let (bytes, mut refused) =
-            save::rewrite(raw, &doc, &clock, from, &before.session, now, &shelf)?;
-        let (written, reopened) = read(&bytes)?;
-        let mut reopened = reopened.session;
-        links::Links::between(&written, &doc).carry(&mut reopened);
-        recognize(&mut reopened, &before.session, project)?;
+    type Written = (Vec<u8>, Session, Vec<save::Lost>, bool);
+    let write = |now: &Session, order: &Order| -> Result<Written> {
+        let (bytes, mut refused, stuck) = save::rewrite(
+            raw,
+            &doc,
+            &clock,
+            from,
+            &before.session,
+            (now, order),
+            &shelf,
+        )?;
+        let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
-        Ok((bytes, reopened, refused))
+        Ok((bytes, reopened, refused, stuck))
     };
-    let (mut bytes, mut parted, mut refused) = write(now)?;
+    let (mut bytes, mut parted, mut refused, _) = write(now, &Order::of(now))?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1070,17 +1084,25 @@ pub(super) fn save(
         Before::Nothing => None,
         Before::Known(last) => Some(last),
         Before::File(bytes) => {
-            let (written, last) = read(bytes)?;
-            let mut last = last.session;
-            links::Links::between(&written, &doc).carry(&mut last);
-            recognize(&mut last, &before.session, project)?;
-            held = last;
+            held = again(bytes)?;
             Some(&held)
         }
     };
     if let Some(last) = last {
-        let again;
-        (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
+        let held = save::fall_back(now, last, &lost);
+        let order = save::Lost::from("Track order");
+        // An order that cannot be written must not undo the one before it. With
+        // the tracks that stay, that can show only now.
+        let round = match lost.contains(&order) {
+            true => None,
+            false => Some(write(&held, &Order::after(now, last))?),
+        };
+        let round = round.filter(|(_, _, _, stuck)| !stuck);
+        let (again, stuck);
+        (bytes, parted, again, stuck) = match round {
+            Some(round) => round,
+            None => write(&held, &Order::of(last))?,
+        };
         // Recordings of the earlier save can be gone by now.
         let files = again
             .iter()
@@ -1089,6 +1111,11 @@ pub(super) fn save(
         unnamed(&mut refused, &parted);
         lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
         undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
+        // Not even the last order can be written any more. The tracks that are
+        // left need not show that.
+        if stuck && undone.contains(&order) && !lost.contains(&order) {
+            lost.push(order);
+        }
     }
     let mut reopened = parted.clone();
     reopened.join_sides();
@@ -1279,6 +1306,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        song: None,
         split_stereo: false,
         container: Default::default(),
         version: 1,
@@ -1356,7 +1384,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     }
     let mut score = Vec::new();
     for (i, list) in doc.midi_playlists.iter().enumerate() {
-        let mut track = midi(list, doc, i == 0, &mut warnings, &mut budget)?;
+        let mut track = midi(list, doc, i == doc.conductor, &mut warnings, &mut budget)?;
         track.origin = Some(save::origin(Origin::Midi, i));
         score.push(desk::Source::Midi(Box::new(track)));
     }

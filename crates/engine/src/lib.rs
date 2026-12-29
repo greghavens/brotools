@@ -50,6 +50,8 @@ mod stretch;
 mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
+mod song;
+pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;
 mod takes;
@@ -98,6 +100,9 @@ pub struct Session {
     /// was made when all of them were in float.
     #[serde(default, skip_serializing_if = "Depth::is_plain")]
     pub bit_depth: Depth,
+    /// The tempo map, unless it is on MIDI tracks alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song: Option<Box<Song>>,
     /// New stereo recordings get a mono file for each side.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_stereo: bool,
@@ -305,6 +310,7 @@ impl Session {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             split_stereo: false,
             container: Default::default(),
         })
@@ -517,10 +523,13 @@ impl Session {
         })
     }
 
+    fn has_clicks(&self) -> bool {
+        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
+        self.tracks.iter().flat_map(|t| &t.inserts).any(beating)
+    }
     /// What clicks follow, where there are any.
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
-        let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
-        match self.tracks.iter().flat_map(|t| &t.inserts).any(beating) {
+        match self.has_clicks() {
             true => score.beats(self, end),
             false => Ok(vec![]),
         }

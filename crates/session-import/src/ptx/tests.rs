@@ -12,6 +12,7 @@ pub(super) mod check;
 mod index;
 mod links;
 mod mixer;
+mod order;
 mod original;
 mod recordings;
 mod save;
@@ -369,6 +370,7 @@ fn listed_sessions_match_a_separate_reading() {
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
         markers_survive_saving(Path::new(song), Path::new(audio), &raw);
         names_survive_saving(Path::new(song), Path::new(audio), &raw);
+        order::survives_saving(Path::new(song), Path::new(audio), &raw);
         automation_survives_saving(Path::new(song), Path::new(audio), &raw);
         save::clips_survive_saving(Path::new(song), Path::new(audio), &raw);
         original::survives_in_place(Path::new(song), Path::new(audio), &raw);

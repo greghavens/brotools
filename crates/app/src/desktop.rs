@@ -1,6 +1,7 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod arm;
 mod automation;
+mod beats;
 mod board;
 mod clip_view;
 mod clipboard;
@@ -932,6 +933,7 @@ impl Studio {
                     timecode: Default::default(),
                     pan_depth: Default::default(),
                     bit_depth: Depth::Int24,
+                    song: None,
                     split_stereo: false,
                     container: Default::default(),
                     version: 1,
@@ -1485,6 +1487,9 @@ impl Studio {
             };
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
+            }
+            if pressed(all, Key::I) {
+                return self.ask_beat();
             }
             if pressed(all | Modifiers::SHIFT, Key::N) {
                 return self.new_tracks();
@@ -2728,6 +2733,7 @@ fn blank() -> Session {
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        song: None,
         split_stereo: false,
         container: Default::default(),
         locations: vec![],
@@ -3252,6 +3258,7 @@ mod tests {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
+            song: None,
             split_stereo: false,
             container: Default::default(),
             version: 1,
