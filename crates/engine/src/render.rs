@@ -838,6 +838,7 @@ mod tests {
             sample_rate: 48_000,
             tracks: ["A", "B", "C"].map(Track::blank).into(),
             grouping: Default::default(),
+            timecode: Default::default(),
         };
         // One by itself, the other through its folder.
         doc.set_active(&BTreeSet::from([1]), false)?;
