@@ -446,6 +446,11 @@ impl Rack {
             }
         }
     }
+    /// No note or beat starts from this frame on.
+    pub fn end_at(&mut self, frame: u64) {
+        let feeds = self.slots.iter_mut().filter_map(|s| s.feed.as_mut());
+        feeds.for_each(|f| f.until = frame);
+    }
     /// Hand over the sound files, in the order of the inserts using them.
     pub fn load(&mut self, mut files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         for slot in self.slots.iter_mut().filter(|s| s.spec.impulse) {
