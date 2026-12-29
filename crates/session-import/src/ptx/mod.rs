@@ -972,6 +972,7 @@ fn locations(doc: &Document, clock: &Clock, warnings: &mut Warnings) -> Vec<Loca
     out
 }
 
+use order::Order;
 use save::{Homes, Origin};
 
 /// Read a session against its original recordings without writing anything.
@@ -1058,15 +1059,22 @@ pub(super) fn save(
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
         most,
     };
-    let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
-        let (bytes, mut refused) =
-            save::rewrite(raw, &doc, &clock, from, &before.session, now, &shelf)?;
+    let write = |now: &Session, order: Order| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
+        let (bytes, mut refused) = save::rewrite(
+            raw,
+            &doc,
+            &clock,
+            from,
+            &before.session,
+            (now, &order),
+            &shelf,
+        )?;
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused))
     };
-    let (mut bytes, mut parted, mut refused) = write(now)?;
+    let (mut bytes, mut parted, mut refused) = write(now, Order::of(now))?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1081,7 +1089,12 @@ pub(super) fn save(
     };
     if let Some(last) = last {
         let again;
-        (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
+        // An order that cannot be written must not undo the one before it.
+        let order = match lost.contains(&save::Lost::from("Track order")) {
+            true => Order::of(last),
+            false => Order::after(now, last),
+        };
+        (bytes, parted, again) = write(&save::fall_back(now, last, &lost), order)?;
         // Recordings of the earlier save can be gone by now.
         let files = again
             .iter()
