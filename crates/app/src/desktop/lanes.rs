@@ -294,7 +294,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
             }
             (Way::Draw, What::Velocity) => {
                 let reach = reach(&pull.path);
-                let edges = sight.grid.edges(&reach, sight.bars);
+                let edges = edges(sight, &reach);
                 for p in points.iter().filter(|p| reach.contains(&p.1)) {
                     let id = p.3;
                     let only = &sight.hand.chosen;
@@ -522,6 +522,13 @@ fn reach(path: &[(u64, f32)]) -> std::ops::RangeInclusive<u64> {
     let ticks = path.iter().map(|p| p.0);
     ticks.clone().min().unwrap_or(0)..=ticks.max().unwrap_or(0)
 }
+/// Where a pattern turns. Other strokes do not turn.
+fn edges(sight: &Sight, reach: &std::ops::RangeInclusive<u64>) -> Vec<u64> {
+    match sight.shape {
+        Shape::Free | Shape::Line => vec![],
+        _ => sight.grid.edges(reach, sight.bars),
+    }
+}
 /// The value of the pencil's stroke at a tick.
 fn stroke(sight: &Sight, path: &[(u64, f32)], edges: &[u64], tick: u64) -> f32 {
     let (first, last) = (path[0], path[path.len() - 1]);
@@ -540,9 +547,8 @@ fn strokes(sight: &Sight, path: &[(u64, f32)]) -> Drawn {
     // Ten milliseconds at 120 beats, or coarser on very long strokes.
     let fine = ppq.map_or(10, |m| u64::from(m.ppq) / 50).max(1);
     let step = fine.max((reach.end() - reach.start()) / 20_000);
-    let edges = sight.grid.edges(&reach, sight.bars);
+    let edges = edges(sight, &reach);
     let mut turns = edges.iter().copied().peekable();
-    let turning = !matches!(sight.shape, Shape::Free | Shape::Line);
     let mut out: Vec<(u64, u16)> = Vec::new();
     let mut at = *reach.start();
     loop {
@@ -555,8 +561,7 @@ fn strokes(sight: &Sight, path: &[(u64, f32)]) -> Drawn {
         }
         while turns.next_if(|t| *t <= at).is_some() {}
         // Patterns turn on the line itself, not on the next step.
-        let turn = turns.peek().filter(|_| turning).copied();
-        let turn = turn.unwrap_or(u64::MAX);
+        let turn = turns.peek().copied().unwrap_or(u64::MAX);
         at = at.saturating_add(step).min(turn).min(*reach.end());
     }
     (*reach.start()..reach.end().saturating_add(1), out)
