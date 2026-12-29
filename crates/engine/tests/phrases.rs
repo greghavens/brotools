@@ -593,3 +593,34 @@ fn a_controller_goes_to_the_nearest_tick() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_pedal_from_a_later_tick_stays_behind_the_release() -> Result<()> {
+    let more = [
+        event(1, 0xb0, &[64, 0]),
+        event(2, 0xb0, &[64, 127]),
+        event(3, 0xb0, &[64, 0]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+    ];
+    // A note ends right behind the first pedal, and one like it at 961.
+    let mut keys = track(&[], &more);
+    let midi = keys.midi.as_mut().unwrap();
+    let mut events = midi.events.to_vec();
+    events.insert(1, event(1, 0x80, &[60, 7]));
+    events.insert(0, event(0, 0x90, &[60, 100]));
+    let end = events.len() - 1;
+    events.insert(end, event(961, 0x80, &[60, 7]));
+    events.insert(end, event(900, 0x90, &[60, 100]));
+    events.sort_by_key(|e| e.tick);
+    let last = events.iter().position(|e| e.meta == Some(0x2f)).unwrap();
+    let mut close = events.remove(last);
+    close.tick = 961;
+    events.push(close);
+    midi.events = events.into();
+    let mut doc = session(vec![keys])?;
+    let stop = |d: &Session| Score::compile(d).unwrap().notes[0][1].stop;
+    let before = stop(&doc);
+    let own = doc.copy_controllers(0, 0..200, Moves::All)?;
+    assert!(doc.paste_controllers(0, 48_040..48_240, &own)?);
+    assert_eq!(stop(&doc), before);
+    Ok(())
+}
