@@ -158,6 +158,8 @@ impl Studio {
         }
         self.editing.label = true;
         self.clipboard = Some(clipboard::Audio::Curves(made));
+        // Paste looks for notes first.
+        self.editors.held = None;
         let done = if cut { "Cut" } else { "Copied" };
         self.status = format!("{done} automation");
         Ok(())

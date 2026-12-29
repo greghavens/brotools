@@ -748,6 +748,7 @@ impl Studio {
             // The loop may reach past the last clip.
             rest.minimum_frames = Some(rest.minimum_frames.unwrap_or(0).max(end));
         }
+        self.quiet_auditions();
         self.end_playback("Stopped");
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
@@ -909,7 +910,7 @@ impl Studio {
             || self.locations.is_some()
             || self.tempo.is_some()
             || self.gain_editor.is_some()
-            || self.roll.is_some()
+            || self.suites.busy()
             || self.synth.is_some()
             || self.inspector.is_some()
             || self.editing.dialog.is_some()
@@ -935,7 +936,7 @@ impl Studio {
         if self.tape.live.is_some() && self.drafting() {
             // Its copy would lack the take, and undo it when applied.
             (self.routes, self.locations, self.tempo) = (None, None, None);
-            (self.gain_editor, self.roll) = (None, None);
+            self.gain_editor = None;
             (self.synth, self.inspector) = (None, None);
             self.editing.dialog = None;
             self.status = format!("Error · {BUSY}");

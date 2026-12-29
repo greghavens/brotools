@@ -848,6 +848,7 @@ impl Studio {
                 };
                 let plural = if notes.len() == 1 { "" } else { "s" };
                 let status = format!("{what} of {} note{plural} changed", notes.len());
+                self.editors.changed.replace(Some(notes));
                 status.as_str().into()
             }
             Command::EditLock => {
