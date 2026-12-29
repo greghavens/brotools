@@ -743,7 +743,9 @@ impl Studio {
         }
         let rolled = !quick && (before > 0 || after > 0);
         let first = start - before * u64::from(rolled);
-        let count = self.count_off(&doc, first, true);
+        self.click.records = true;
+        let counted = self.count_in(&doc, first);
+        let count = counted.frames;
         // The files hold what comes before the first pass too.
         let ahead = count.saturating_add(before);
         let end = length.map_or(u64::MAX, |n| start + n);
@@ -796,7 +798,7 @@ impl Studio {
             (0..doc.tracks.len()).map(gate).collect::<stage::Gates>()
         });
         let around = multitrack::Around {
-            count,
+            count: counted,
             rolls: if rolled { [before, after] } else { [0; 2] },
             cue: cue.clone(),
         };
