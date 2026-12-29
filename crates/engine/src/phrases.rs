@@ -572,8 +572,8 @@ impl Session {
         let gone = (how == Paste::Replace).then_some(&ticks);
         self.put(track, gone, new, &starts, inside)
     }
-    /// The same for a single copy, however long the range is. Rounding to ticks
-    /// can put a start just past the end, but costs no note.
+    /// The same for a single copy, all of which is kept: where the tempo is
+    /// slower, notes can start past the end, among those that play there.
     pub fn paste_once(
         &mut self,
         track: usize,
@@ -582,28 +582,9 @@ impl Session {
         how: Paste,
     ) -> Result<bool> {
         let score = Score::compile(self)?;
-        let ticks = ticks(&score, &range)?;
-        let late = score.frame_at_tick(ticks.start)? - range.start;
-        let mut begins = vec![None; new.notes.len()];
-        let mut fits = Vec::new();
-        for ((e, note), spot) in new.events.iter().zip(&new.spots) {
-            // A note goes by its start, whose event comes first.
-            let own = note.and_then(|n| begins[n]);
-            let fit = match own {
-                Some(fit) => fit,
-                None => {
-                    let tick = ticks.start.checked_add(e.tick).ok_or(FAR)?;
-                    let at = score.frame_at_tick(tick)? - range.start;
-                    tick < ticks.end || at <= spot + late + 1
-                }
-            };
-            if let Some(n) = note {
-                begins[*n] = Some(fit);
-            }
-            fits.push(fit);
-        }
+        let ticks = first_tick(&score, range.start)?..first_tick(&score, range.end)?;
         let gone = (how == Paste::Replace).then_some(&ticks);
-        self.put(track, gone, new, &[ticks.start], |_, i| fits[i])
+        self.put(track, gone, new, &[ticks.start], |_, _| true)
     }
     /// The same for one copy that begins here.
     pub fn paste_phrase(
