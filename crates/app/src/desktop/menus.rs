@@ -234,7 +234,11 @@ impl Studio {
                     ui.close();
                     self.surfaces.open();
                 }
-                later(ui, &["Preferences…"]);
+                if ui.button("Preferences…").clicked() {
+                    ui.close();
+                    let toggle = &mut self.zooming.toggle;
+                    toggle.draft = Some(toggle.choices);
+                }
             });
             ui.menu_button("Window", |ui| {
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {
