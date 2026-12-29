@@ -470,6 +470,8 @@ enum Action {
     /// Give up the running take and its audio.
     Cancel,
     Undo(bool),
+    /// Select notes by what they are, or put them somewhere else.
+    Pick(brotools_engine::Criteria, Option<midi_ops::Target>),
     Split,
     DuplicateTake(usize),
     ChooseTake(usize),
@@ -1310,6 +1312,7 @@ impl Studio {
             }
             Action::Select(how) => self.reselect(how)?,
             Action::Extend => self.duplicate_and_extend()?,
+            Action::Pick(by, to) => self.pick_notes(&by, to)?,
             Action::AudioSuite(id) => self.render_audiosuite(id)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;

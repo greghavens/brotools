@@ -760,13 +760,17 @@ fn write_all(
     }
     Ok(written)
 }
-fn take(
+pub(super) fn take(
     doc: &Session,
     score: &Score,
     tracks: &[usize],
     notes: &[(Id, NoteEdit)],
     span: Option<Range<u64>>,
 ) -> Result<Held> {
+    if notes.iter().any(|n| n.1.length == 0) {
+        let text = "a chosen note begins and ends at one tick, so it could not be pasted";
+        return Err(text.into());
+    }
     let first = notes.iter().map(|n| n.1.tick).min();
     let last = notes.iter().map(|n| n.1.tick + n.1.length).max();
     let range = match (&span, first, last) {
