@@ -78,6 +78,7 @@ fn bench(rate: u32, spans: &[(u64, u64, u64)]) -> Result<Bench> {
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
+        song: None,
         version: 1,
         locations: vec![],
         minimum_frames: Some(2 * LONG),
