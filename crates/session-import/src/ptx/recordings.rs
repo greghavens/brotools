@@ -462,8 +462,11 @@ pub(super) fn add(
                 no("new recording, the session has one of that name");
             }
             Ok(facts) => match identity(shelf.find(media).unwrap_or(media)) {
-                Ok(id) if files.insert(id) => taken.push((media, facts)),
-                _ => no("new recording, the same file as another one"),
+                Ok(id) => match files.insert(id) {
+                    true => taken.push((media, facts)),
+                    false => no("new recording, the same file as another one"),
+                },
+                Err(_) => no("new recording, the same file as another one"),
             },
             Err(why) => no(why),
         }
