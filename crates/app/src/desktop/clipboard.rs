@@ -87,14 +87,20 @@ impl Holds {
         along: bool,
     ) -> Result<Vec<usize>> {
         let mut own = self.reach(doc, [track]);
+        let folder = doc.tracks.get(track);
+        let folder = folder.is_some_and(|t| t.kind() == Kind::Folder);
         if along && own.is_empty() {
+            // Never past the end of a folder.
+            if folder {
+                return Err(UNLIKE.into());
+            }
             track = self.below(doc, track).next().ok_or(UNLIKE)?;
             own = self.reach(doc, [track]);
         }
         // A stereo track is pasted from its upper lane, whichever was clicked.
         let first = self.whole(doc, [track]).first().copied();
         let first = first.filter(|i| own.contains(i));
-        let first = first.or(own.first().copied().filter(|_| along));
+        let first = first.or(own.first().copied().filter(|_| along || folder));
         let first = first.ok_or(match self {
             Self::Audio => "paste into an audio lane",
             Self::Notes => "paste into a MIDI or instrument track",
@@ -109,7 +115,10 @@ impl Holds {
         let targets = match own.len() == rows.len() {
             true if same => old,
             true => own.into_iter().collect(),
-            false if dense => self.below(doc, first).take(rows.len()).collect(),
+            // A closed folder does not lead on to what is below it.
+            false if dense && self.below(doc, first).next() == Some(first) => {
+                self.below(doc, first).take(rows.len()).collect()
+            }
             false if old.first() == Some(&first) => old,
             false => vec![],
         };
@@ -126,14 +135,22 @@ impl Holds {
         Ok(targets)
     }
 }
+pub(super) const SHORT: &str = "the range is shorter than the smallest musical unit";
+const APART: &str = "the tempo changes later on, so closing the gap would part notes from \
+                     audio. Clear them one after the other, or in another edit mode.";
 const UNLIKE: &str = "the tracks here do not match the copied ones";
 
 /// The MIDI tracks that an edit of this range changes. A range too short for
 /// notes leaves them alone where audio is edited too.
 fn tuned(doc: &Session, span: &tools::Span, audio: bool) -> Result<BTreeSet<usize>> {
     let tracks = Holds::Notes.reach(doc, span.tracks());
-    let skip = tracks.is_empty() || audio && !doc.holds_ticks(&span.range())?;
-    Ok(if skip { BTreeSet::new() } else { tracks })
+    if tracks.is_empty() || doc.holds_ticks(&span.range())? {
+        return Ok(tracks);
+    }
+    match audio {
+        true => Ok(BTreeSet::new()),
+        false => Err(SHORT.into()),
+    }
 }
 /// Remove what plays in the selected range, notes included.
 pub(super) fn clear(doc: &mut Session, span: &tools::Span, close: bool) -> Result<bool> {
@@ -148,6 +165,10 @@ pub(super) fn clear(doc: &mut Session, span: &tools::Span, close: bool) -> Resul
             }
         }
         notes = full;
+    }
+    let both = !audio.is_empty() && !notes.is_empty();
+    if close && both && !doc.closes_evenly(&notes, &span.range())? {
+        return Err(APART.into());
     }
     let mut changed = false;
     if !audio.is_empty() {
@@ -165,7 +186,7 @@ pub(super) fn separate(doc: &mut Session, span: &tools::Span) -> Result<bool> {
     if !audio.is_empty() {
         return doc.separate_range(&audio, span.range());
     }
-    let notes = Holds::Notes.reach(doc, span.tracks());
+    let notes = tuned(doc, span, false)?;
     if notes.is_empty() {
         return Err("select a range on audio or MIDI tracks".into());
     }
@@ -263,16 +284,20 @@ impl Audio {
     pub fn is_range(&self) -> bool {
         matches!(self, Self::Range { .. })
     }
-    /// The track of a selection that a paste starts from.
+    /// The track of a selection that a paste starts from, which is one that
+    /// shows: a folder stands for what is in it.
     pub fn upper(&self, doc: &Session, span: &tools::Span) -> usize {
         let (audio, notes) = match self {
             Self::Range { lanes, tunes, .. } => (!lanes.is_empty(), !tunes.rows.is_empty()),
             _ => (true, false),
         };
         let kinds = [(Holds::Audio, audio), (Holds::Notes, notes)];
-        let own = kinds.into_iter().filter(|k| k.1);
-        let own = own.filter_map(|k| k.0.reach(doc, span.tracks()).first().copied());
-        own.min().unwrap_or(*span.tracks().start())
+        let holds = |i: usize| {
+            let own = |k: &(Holds, bool)| k.1 && !k.0.reach(doc, [i]).is_empty();
+            kinds.iter().any(own)
+        };
+        let mut all = span.tracks();
+        all.find(|&i| holds(i)).unwrap_or(*span.tracks().start())
     }
     /// Whether it holds notes and no audio.
     pub fn is_tune(&self) -> bool {
@@ -320,7 +345,8 @@ impl Audio {
             let along = !tunes.rows.is_empty();
             targets = Holds::Audio.targets(doc, &rows, *dense, track, along)?;
         }
-        // Notes alone take as long as they do at the tempo here.
+        // Notes alone take as long as they do at the tempo here. Along with audio
+        // they stay inside its range.
         let range = match notes.first() {
             Some((_, new)) if lanes.is_empty() => doc.phrase_range(at, new)?,
             _ => at..at.checked_add(*frames).ok_or("paste exceeds timeline")?,
@@ -330,7 +356,7 @@ impl Audio {
             false => self.put(doc, &targets, at)?,
         };
         for (i, new) in &notes {
-            doc.paste_phrase(*i, at, new, Paste::Replace)?;
+            doc.paste_once(*i, range.clone(), new, Paste::Replace)?;
         }
         let audio = targets.into_iter().collect::<BTreeSet<_>>();
         let notes = notes.iter().map(|n| n.0).collect::<BTreeSet<_>>();
