@@ -249,8 +249,11 @@ impl Shared {
         let spare = if settled { 0 } else { self.rate / 10 };
         let warp = by.map(|f| f.warp);
         let first = clock.reach(span, lead, warp).saturating_add(spare.into());
-        // What the take itself has to hold, if it is placed by this.
-        let least = clock.least(self.needed(), lead, warp);
+        // Whether `most` frames hold the take itself, if it is placed by this.
+        let holds = |most: u64| {
+            let warp = warp.filter(|w| self.corrects(w, most));
+            clock.least(self.needed(), lead, warp) <= most
+        };
         let mut ended = self.ended();
         let mut old = self.limit.load(Acquire);
         // Only the callback interferes, and only once.
@@ -261,8 +264,8 @@ impl Shared {
             // moved the take and enough was captured for that.
             let fit = match *ended {
                 _ if !shut => by.filter(|_| settled),
-                Some(fit) if least > most || clock.still(&fit) => Some(fit),
-                None if least > most || !settled => None,
+                Some(fit) if clock.still(&fit) || !holds(most) => Some(fit),
+                None if !settled || !holds(most) => None,
                 _ => by,
             };
             let new = fit.map_or(first, |f| clock.reach(span, f.lead, Some(f.warp)));
@@ -280,25 +283,46 @@ impl Shared {
             }
         }
     }
+    /// A take of so many captured frames is brought onto the playback clock.
+    fn corrects(&self, warp: &retime::Warp, frames: u64) -> bool {
+        // A gap cannot be stretched away, unless it follows the take.
+        let whole = || {
+            let held = i128::from(warp.length(frames)) - i128::from(warp.lead);
+            let heard = held.clamp(0, i128::from(self.needed())) as u64;
+            let read = warp.first(self.rolls()[0])..warp.needed(heard).min(frames) as i64;
+            let clock = self.clock.as_ref();
+            clock.is_some_and(|c| !c.broken(heard, read))
+        };
+        self.drifts(warp, frames) && warp.plausible() && whole()
+    }
+    /// Under half a millisecond may be nothing but timing noise.
+    fn drifts(&self, warp: &retime::Warp, frames: u64) -> bool {
+        warp.slip(frames) >= f64::from(self.rate) / 2000.
+    }
     /// What set the end. Never for a callback.
     fn ended(&self) -> MutexGuard<'_, Option<Fit>> {
         self.ended.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// How many frames the callback, about to add `count` to those `taken`, has
     /// room for if `limit` is where it saw the end.
-    fn room(&self, limit: u64, taken: u64, count: u64) -> u64 {
-        let left = (limit & !SHUT).saturating_sub(taken);
-        // Behind what was left out nothing is added, wherever the end is now.
-        if count < left || limit & SHUT != 0 {
-            return left;
+    fn room(&self, mut limit: u64, taken: u64, count: u64) -> u64 {
+        for _ in 0..4 {
+            let left = (limit & !SHUT).saturating_sub(taken);
+            // Behind what was left out nothing is added, wherever the end is.
+            if count < left || limit & SHUT != 0 {
+                return left;
+            }
+            // What is left out cannot come back, so from here on the writer
+            // must not put the end off. It may just have moved it.
+            let shut = limit | SHUT;
+            match self.limit.compare_exchange(limit, shut, AcqRel, Acquire) {
+                Ok(_) => return left,
+                Err(now) => limit = now,
+            }
         }
-        // What is left out cannot come back, so from here on the writer must
-        // not put the end off. If it just moved the end, all of the block is
-        // taken and the next one looks again.
-        let shut = self
-            .limit
-            .compare_exchange(limit, limit | SHUT, AcqRel, Acquire);
-        shut.map_or(self.ceiling.saturating_sub(taken), |_| left)
+        // The writer looks once for many blocks, so this hardly happens. All of
+        // the block is taken and the next one looks again.
+        self.ceiling.saturating_sub(taken)
     }
 }
 
@@ -1226,17 +1250,9 @@ impl Multitrack {
         let odd = last.is_some_and(|w| !w.plausible());
         let fit = ended.filter(|_| !odd).map(|e| e.warp).or(last);
         let lead = self.shared.lead();
-        // Under half a millisecond may be nothing but timing noise.
-        let warp = fit.filter(|w| w.slip(frames) >= f64::from(self.rate) / 2000.);
+        let warp = fit.filter(|w| self.shared.drifts(w, frames));
         let mut fixed = None;
-        // A gap cannot be stretched away, unless it follows the take.
-        let whole = |w: &retime::Warp| {
-            let held = i128::from(w.length(frames)) - i128::from(w.lead);
-            let heard = held.clamp(0, i128::from(self.shared.needed())) as u64;
-            let read = w.first(self.shared.rolls()[0])..w.needed(heard).min(frames) as i64;
-            clock.is_some_and(|c| !c.broken(heard, read))
-        };
-        if let Some(warp) = warp.filter(|w| w.plausible() && whole(w)) {
+        if let Some(warp) = warp.filter(|w| self.shared.corrects(w, frames)) {
             fixed = correct(&written, warp, self.shared.reserved());
         }
         if clock.is_some_and(|c| c.unmeasured()) {
