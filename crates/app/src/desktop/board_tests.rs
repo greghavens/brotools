@@ -765,6 +765,18 @@ fn letters_switch_groups_only_with_the_keyboard_on_them() -> Result<()> {
     assert_eq!(w.studio.history.done(), steps);
     w.frame(key(Key::B, Modifiers::NONE));
     assert_eq!(w.studio.history.done(), steps);
+    // Nor when they are held down.
+    for held in [Key::A, Key::B] {
+        w.frame(vec![Event::Key {
+            key: held,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(w.studio.history.done(), steps);
+    }
+    assert!(!on(&w));
     w.frame(key(Key::Num1, Modifiers::COMMAND | Modifiers::ALT));
     w.frame(key(Key::B, Modifiers::NONE));
     assert_eq!(w.studio.history.done(), steps + 1);
@@ -874,9 +886,9 @@ fn a_pasted_clip_is_not_selected_with_others() -> Result<()> {
     w.studio.selection = None;
     w.studio.cursor = 0;
     let before = doc(&w).tracks[2].clone();
-    if w.studio.run(Action::Paste).is_ok() {
-        let _ = w.studio.run(Action::Delete);
-    }
+    w.studio.run(Action::Paste)?;
+    // The group has a clip in the same time, which Delete would take too.
+    let _ = w.studio.run(Action::Delete);
     assert_eq!(doc(&w).tracks[2], before);
     Ok(())
 }
@@ -966,6 +978,24 @@ fn a_dialog_that_comes_to_nothing_leaves_the_selection() -> Result<()> {
         w.frame(key(Key::Escape, Modifiers::NONE));
         assert!(w.studio.board.dialog.is_none() && w.studio.dialog.is_none());
         assert_eq!((w.studio.span.clone(), w.studio.chosen()), (kept, set([0])));
+    }
+    Ok(())
+}
+#[test]
+fn solos_stay_when_two_tracks_swap_names() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.answer(0, tracks::Ask::Solo(solo::Press::Toggle));
+    let names_of = [(0, "two".to_owned()), (1, "one".to_owned())];
+    w.studio.rework("", |d, _, _| {
+        d.rename_tracks(&names_of.into())?;
+        Ok(set([0]))
+    })?;
+    assert_eq!(names(&w), ["two", "one"]);
+    for redo in [None, Some(false), Some(true)] {
+        if let Some(redo) = redo {
+            w.studio.run(Action::Undo(redo))?;
+        }
+        assert!(w.studio.solo.has(0) && !w.studio.solo.has(1), "{redo:?}");
     }
     Ok(())
 }
