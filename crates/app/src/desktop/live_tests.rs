@@ -495,6 +495,37 @@ fn an_input_that_falls_silent_during_a_stop_is_told() -> Result<()> {
     Ok(())
 }
 #[test]
+fn playback_that_falls_silent_is_not_blamed_on_the_input() -> Result<()> {
+    for looped in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[2]);
+        if looped {
+            desk.studio.tape.mode = Mode::Loop;
+        }
+        let mut span = tools::Span::new(1, 0);
+        span.extend(1, 960_000);
+        desk.studio.span = Some(span);
+        desk.record()?;
+        desk.step(40);
+        // Only the input goes on.
+        let stage = desk.ends.borrow_mut().0.take();
+        desk.step(40);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        drop(stage);
+        let status = &desk.studio.status;
+        assert!(
+            status.starts_with("Recorded 1 track · Snare cut short"),
+            "{status}"
+        );
+        assert!(
+            status.ends_with("kept: playback stopped before its end"),
+            "{status}"
+        );
+    }
+    Ok(())
+}
+#[test]
 fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
     let mut desk = Desk::new()?;
     split_pair(&mut desk)?;
