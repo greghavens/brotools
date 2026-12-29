@@ -417,7 +417,7 @@ impl Audio {
             targets = Holds::Audio.targets(doc, &rows, *dense, track, along)?;
         }
         // Notes alone take as long as they do at the tempo here. Along with audio
-        // they stay inside its range.
+        // they take the place of what is in its range, and none is left out.
         let range = match notes.first() {
             Some((_, new)) if lanes.is_empty() => doc.phrase_range(at, new)?,
             _ => at..at.checked_add(*frames).ok_or("paste exceeds timeline")?,
