@@ -837,6 +837,7 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
                 take.notices
                     .starts_with("input and output ran at different")
             );
+            assert_eq!(time(&take.path), None);
             assert_eq!(take.original, None);
             continue;
         }
@@ -1101,37 +1102,63 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
 
 #[test]
 fn each_file_of_a_drifting_take_has_its_own_time() -> Result<()> {
-    for gap in [None, Some(5), Some(900)] {
+    let cases = [(None, 48048.), (Some(5), 48048.), (Some(900), 48048.)];
+    // The last one runs at another rate than it says, so nothing is sure.
+    for (gap, real) in cases.into_iter().chain([(None, 48240.)]) {
         let dir = tempfile::tempdir()?;
         let armed = arm(dir.path(), &[Inputs::Mono(0)]);
         let clock = Arc::new(Clock::new(48000, 0, true));
         let link = Some(clock.clone());
         let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 90_000, None, link)?;
         let epoch = Instant::now() + Duration::from_secs(1);
-        // The input runs 1000 ppm fast, from a second before playback.
+        // The input runs fast, from a second before playback.
         for n in 0..1100u64 {
             if gap == Some(n) {
                 take.shared.fault(ErrorKind::Xrun);
             }
-            let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48048.);
+            let at = epoch + Duration::from_secs_f64((n * 480) as f64 / real);
             capture.push(&[0.25; 480], at, Duration::ZERO);
             if n >= 100 {
                 clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
             }
             thread::sleep(Duration::from_micros(100));
         }
-        let lead = take.shared.lead();
         let take = takes(take.finish()).remove(0);
         // What was lost ahead of the take makes its first sample older than
         // the rest tells. A later loss does not.
-        let known = gap != Some(5);
-        let own = |lead: i64| known.then(|| 90_000 - lead as u64);
-        assert_eq!(time(&take.path), own(take.lead), "{gap:?}");
-        assert_eq!(take.original.is_none(), gap == Some(900));
+        let known = gap != Some(5) && real < 48100.;
+        let near = |path: &Path| match time(path) {
+            Some(at) => {
+                // The copy has some silence ahead of the first sound.
+                let quiet = samples(path).iter().take_while(|x| **x < 0.125).count();
+                known && (at + quiet as u64).abs_diff(42_000) < 2
+            }
+            None => !known,
+        };
+        // Capture began a second ahead, however fast it ran.
+        assert!(near(&take.path), "{gap:?} {:?}", time(&take.path));
+        assert_eq!(take.original.is_none(), gap == Some(900) || real > 48100.);
         if let Some(raw) = &take.original {
-            assert_ne!(lead, take.lead);
-            assert_eq!(time(raw), own(lead));
+            assert!(near(raw), "{:?}", time(raw));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_time_lies_within_the_first_day() -> Result<()> {
+    let day = 86_400 * 48000;
+    for (start, own) in [(day - 1, Some(day - 1)), (day, None)] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, start, None, None)?;
+        push(&mut capture, &block(1, 0..500));
+        let take = takes(take.finish()).remove(0);
+        assert_eq!((time(&take.path), take.notices.as_str()), (own, ""));
+        // Not even one that no reader would take.
+        let named = std::fs::read(&take.path)?[12..16] == *b"bext";
+        assert_eq!(named, own.is_some());
+        check(&take.path, Inputs::Mono(0), 0..500);
     }
     Ok(())
 }
