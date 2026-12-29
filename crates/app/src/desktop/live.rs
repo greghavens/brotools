@@ -660,13 +660,10 @@ impl Studio {
             return Err("select at least one second to loop record".into());
         }
         let armed = self.armed(&doc)?;
-        let passes = range.clone().map(|r| match (looped, r.end - r.start) {
-            (true, frames) => Passes::endless(frames, multitrack::widest(&armed), 60 * second),
-            (false, frames) => Passes { frames, count: 1 },
-        });
+        let length = range.as_ref().map(|r| r.end - r.start);
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
-        let end = passes.map_or(u64::MAX, |p| start + p.frames);
+        let end = length.map_or(u64::MAX, |n| start + n);
         let mut rest = match quick {
             // They play until they are punched.
             true => doc.clone(),
@@ -679,6 +676,13 @@ impl Studio {
         self.end_playback("Stopped");
         let mut player = self.player(&rest)?;
         player.set_loop(range.filter(|_| looped))?;
+        // Whether the devices share a clock shows later, so none is assumed.
+        let delay = player.latency() as u64;
+        let spare = |total| overdub::spare(doc.sample_rate, delay, true, total);
+        let passes = length.map(|frames| match looped {
+            true => Passes::endless(frames, multitrack::widest(&armed), spare),
+            false => Passes { frames, count: 1 },
+        });
         // What is recorded into the session from the first frame on.
         let open = match quick {
             true => &tracks & &self.armed_lanes(),
