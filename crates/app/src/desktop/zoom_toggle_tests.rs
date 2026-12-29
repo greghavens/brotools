@@ -81,6 +81,7 @@ fn the_last_state_is_kept_until_it_is_cleared() -> Result<()> {
     assert_eq!(w.studio.sight(), was);
     assert_eq!((height(&w, 0), w.studio.grid), (tracks::MEDIUM, Grid::Slip));
     // One grid for both, if that is wanted.
+    w.studio.toggle_zoom();
     w.studio.zooming.toggle.choices.own_grid = false;
     w.studio.grid = Grid::Quarter;
     w.studio.toggle_zoom();
@@ -154,10 +155,12 @@ fn another_session_keeps_the_choices_and_the_usual_grid() -> Result<()> {
     w.studio.zooming.toggle.choices.high = High::Fixed("Large", 193.);
     select(&mut w, 0..=0);
     w.studio.toggle_zoom();
+    assert_eq!(height(&w, 0), 193.);
     w.studio.grid = Grid::Eighth;
     let path = w.studio.path.clone();
     w.studio.run(Action::Open(path))?;
     assert!(!w.studio.zooming.toggle.on());
+    assert_eq!(height(&w, 0), tracks::MEDIUM);
     assert_eq!(w.studio.grid, Grid::Slip);
     assert_eq!(
         w.studio.zooming.toggle.choices.high,
@@ -206,5 +209,114 @@ fn a_track_that_fills_the_window_starts_at_its_top() -> Result<()> {
     // The first track is one usual height above it.
     let seen = w.studio.universe.top();
     assert!((seen - tracks::MEDIUM).abs() < 0.5, "{seen}");
+    Ok(())
+}
+#[test]
+fn a_click_in_an_empty_lane_is_a_place_to_zoom_to() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.toggle_zoom();
+    assert!(!w.studio.zooming.toggle.on());
+    // This is what such a click leaves.
+    (w.studio.selection, w.studio.span) = (None, None);
+    w.studio.paste_target = Some(1);
+    w.studio.toggle_zoom();
+    let high = w.studio.zooming.deep;
+    assert_eq!((height(&w, 0), height(&w, 1)), (tracks::MEDIUM, high));
+    w.studio.paste_target = Some(0);
+    w.frame(vec![]);
+    assert_eq!((height(&w, 0), height(&w, 1)), (high, tracks::MEDIUM));
+    Ok(())
+}
+#[test]
+fn all_that_a_group_selects_shares_the_window() -> Result<()> {
+    let mut w = Window::new()?;
+    let mut group = brotools_engine::Group::new(1, "Both");
+    (group.edit, group.edit_on) = (true, true);
+    w.studio.arrange("", |d| {
+        d.put_group(group, &BTreeSet::from([0, 1]), None, true)
+    })?;
+    w.studio.pick_clip(0, 0);
+    w.studio.toggle_zoom();
+    let half = w.studio.zooming.deep / 2.;
+    assert_eq!((height(&w, 0), height(&w, 1)), (half, half));
+    // Both are in view, from the top.
+    for _ in 0..8 {
+        w.frame(vec![]);
+    }
+    assert!(w.studio.universe.top().abs() < 0.5);
+    Ok(())
+}
+#[test]
+fn heights_stay_with_their_tracks_through_edits_and_undo() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.heights.insert(1, 43.);
+    select(&mut w, 1..=1);
+    w.studio.toggle_zoom();
+    let high = w.studio.zooming.deep;
+    w.studio.rework("Deleted", |d, _, _| {
+        d.delete_tracks(&BTreeSet::from([0]), false)?;
+        Ok(BTreeSet::new())
+    })?;
+    assert_eq!(w.studio.doc.as_ref().map(|d| d.tracks.len()), Some(1));
+    assert_eq!(height(&w, 0), high);
+    w.studio.action(Action::Undo(false));
+    assert_eq!((height(&w, 0), height(&w, 1)), (tracks::MEDIUM, high));
+    w.studio.toggle_zoom();
+    assert_eq!((height(&w, 0), height(&w, 1)), (tracks::MEDIUM, 43.));
+    Ok(())
+}
+#[test]
+fn only_a_new_selection_keeps_the_old_one_away() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.zooming.toggle.choices.collapse = true;
+    select(&mut w, 0..=0);
+    w.studio.cursor = 40_000;
+    let own = w.studio.span.clone();
+    // The cursor goes to the start, and there again on the way back.
+    w.studio.toggle_zoom();
+    assert_eq!(w.studio.cursor, 12_000);
+    // Pausing takes the insertion point along.
+    w.studio.cursor = 20_000;
+    w.studio.settle_point();
+    w.frame(vec![]);
+    w.studio.toggle_zoom();
+    assert_eq!((w.studio.span.clone(), w.studio.cursor), (own, 12_000));
+    // Away and back to the same place is a choice of its own.
+    w.studio.toggle_zoom();
+    let point = tools::Span::over(0..=0, &(12_000..12_000));
+    w.studio.mark(tools::Span::over(1..=1, &(12_000..12_000)))?;
+    w.studio.mark(point.clone())?;
+    w.studio.toggle_zoom();
+    assert_eq!(w.studio.span, Some(point));
+    Ok(())
+}
+#[test]
+fn the_grid_goes_back_as_it_came() -> Result<()> {
+    for own in [true, false] {
+        let mut w = Window::new()?;
+        w.studio.zooming.toggle.choices.own_grid = own;
+        w.studio.grid = Grid::Quarter;
+        select(&mut w, 0..=0);
+        w.studio.toggle_zoom();
+        w.studio.grid = Grid::Sixteenth;
+        // The choice counts from the next time on.
+        w.studio.zooming.toggle.choices.own_grid = !own;
+        w.studio.toggle_zoom();
+        let grid = if own { Grid::Quarter } else { Grid::Sixteenth };
+        assert_eq!(w.studio.grid, grid);
+    }
+    Ok(())
+}
+#[test]
+fn the_stored_state_can_be_cleared_from_outside() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.zooming.toggle.choices.high = High::LastUsed;
+    select(&mut w, 0..=0);
+    w.studio.toggle_zoom();
+    w.studio.heights.insert(0, 193.);
+    w.studio.toggle_zoom();
+    w.studio.toggle_out(false);
+    w.studio.toggle_zoom();
+    assert_eq!(height(&w, 0), tracks::MEDIUM);
     Ok(())
 }
