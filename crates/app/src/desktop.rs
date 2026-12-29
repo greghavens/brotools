@@ -745,6 +745,7 @@ impl Studio {
         }
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
+        let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
         // An edit that leaves the clips alone leaves those of the last trim too.
         let alike = |old: &Session| {
             let clips = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).collect::<Vec<_>>();
@@ -761,7 +762,7 @@ impl Studio {
             old.recolored(&doc)
                 && places.filter(|(i, p)| *p == Some(*i)).count() == doc.tracks.len()
         };
-        if self.path == path && self.doc.as_ref().is_some_and(still) {
+        if !replaces && self.doc.as_ref().is_some_and(still) {
             // Nothing that is playing or selected has changed.
             // Going through several steps can still have moved the windows.
             if let Some(old) = &self.doc {
@@ -779,9 +780,10 @@ impl Studio {
         let score = plan.into_score();
         let peaks = waves::load(&doc, &path, &pool)?;
         let carry = carry && !self.paused && self.playback.is_some();
-        if self.path == path {
-            // Nothing can fail from here on.
-            self.carry_rides(&mut doc, carry);
+        // Nothing can fail from here on.
+        match replaces {
+            true => self.riding.forget(),
+            false => self.carry_rides(&mut doc, carry),
         }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
@@ -1007,6 +1009,8 @@ impl Studio {
                 if wav || (self.doc.is_some() && brotools_session_import::is_aiff(&p)) {
                     return self.run(Action::Import(vec![p], false));
                 }
+                // What the window has not seen yet counts too.
+                self.follow_ride();
                 if self.dirty() {
                     return Err("save changes before opening another project".into());
                 }
@@ -1026,14 +1030,17 @@ impl Studio {
                     unsaved = !opened.saved && original.is_none();
                     note = opened.note;
                     left_out = opened.left_out;
+                    self.editing.replaces = true;
                     self.take_up(opened.session, opened.project, MediaPool::default())?;
                 } else if snapshot {
                     let found = protools::recovered(&p, Session::load(&p)?);
                     (original, note) = (found.original, found.note);
+                    self.editing.replaces = true;
                     self.take_up(found.session, found.project, MediaPool::default())?;
                 } else {
                     let doc = Session::load(&p)?;
                     original = None;
+                    self.editing.replaces = true;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.editing = Default::default();
@@ -1222,10 +1229,12 @@ impl Studio {
                     // A count-off comes before every start.
                     let counts = self.count.on && !self.count.recording;
                     resumed = self.prepared == self.setup();
-                    if !counts && resumed {
+                    // Tracks in write mode need a stream made for that.
+                    if !counts && resumed && !self.writes_next() {
                         // Auditions end where the transport begins.
                         let ctrl = play.ctrl.clone();
                         self.quiet_auditions();
+                        self.resume_rides();
                         ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
                         self.scrolling.watch(true);
