@@ -586,8 +586,8 @@ impl Session {
             let lost = lost.collect::<Vec<_>>();
             let track = &mut doc.tracks[vca];
             track.gain = 1.;
+            track.stand(1.);
             track.mute = false;
-            track.gain_points = Default::default();
             doc.bake(&before, lost, &BTreeSet::from([vca]))?;
             doc.check_less(&before)
         })
