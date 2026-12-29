@@ -174,8 +174,10 @@ impl Studio {
             let clips = clip_view::order(&track.clips).into_iter();
             let clips = clips.map(|j| span(&track.clips[j], tracks::clip_color(doc, i, j)));
             // A folder shows what is in it, as its lane does.
-            let folder = track.props.folder.is_some();
-            let inside = folder.then(|| board::inside(doc, i)).unwrap_or_default();
+            let inside = match track.props.folder {
+                Some(_) => board::inside(doc, i),
+                None => Vec::new(),
+            };
             let inside = inside.into_iter().flat_map(|i| {
                 let clips = doc.tracks[i].clips.iter();
                 clips.map(move |c| span(c, tracks::color(doc, i)))
