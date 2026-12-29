@@ -111,6 +111,7 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
         status: 0xff,
         meta: Some(kind),
         data,
+        was: None,
     };
     let (beats, unit, micros) = bars.pace(at);
     let [_, tempo @ ..] = micros.to_be_bytes();

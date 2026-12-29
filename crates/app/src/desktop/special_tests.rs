@@ -21,6 +21,7 @@ fn event(tick: u64, status: u8, data: &[u8]) -> Event {
         status,
         meta: (status == 0xff).then_some(0x2f),
         data: data.to_vec(),
+        was: None,
     }
 }
 /// Two audio tracks, the first with a volume curve, a bus and an instrument.

@@ -46,6 +46,7 @@ impl Bench {
             status,
             meta: None,
             data: data.into(),
+            was: None,
         };
         let mut events = notes
             .iter()
@@ -62,6 +63,7 @@ impl Bench {
             status: 0xff,
             meta: Some(0x2f),
             data: vec![],
+            was: None,
         });
         let track = &mut bench.doc.tracks[0];
         track.clips.clear();
@@ -86,6 +88,7 @@ impl Bench {
                 status,
                 meta,
                 data,
+                was: None,
             },
         );
     }
@@ -488,6 +491,7 @@ fn clicks_land_on_beats_and_accent_bars() -> Result<()> {
         status: 0xff,
         meta: Some(kind),
         data: data.into(),
+        was: None,
     };
     events.insert(0, meta(0x58, &[3, 1, 24, 8]));
     events.insert(0, meta(0x51, &250_000u32.to_be_bytes()[1..]));

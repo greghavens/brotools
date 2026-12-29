@@ -1147,6 +1147,7 @@ fn instrument(room: &mut Room, ppq: u16) -> Result<usize> {
         status: 255,
         meta: Some(0x51),
         data: vec![7, 161, 32],
+        was: None,
     };
     let song = brotools_engine::Song {
         ppq,

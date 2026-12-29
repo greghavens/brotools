@@ -245,6 +245,22 @@ fn time_on_the_ruler_copies_notes_with_controllers() {
     assert_eq!((rig.notes(0).len(), rig.steps()), (3, done + 1));
 }
 #[test]
+fn escape_on_the_ruler_leaves_the_cursor() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 1920, 240)]);
+    let (from, to) = (pos2(rig.x(480), 45.), pos2(rig.x(1440), 45.));
+    let before = rig.studio.cursor;
+    rig.frame(vec![Event::PointerMoved(from)]);
+    rig.button(from, true);
+    rig.frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+    rig.frame(vec![Event::PointerMoved(to)]);
+    assert!(rig.ed.hand.span.is_some());
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.button(to, false);
+    rig.frame(vec![]);
+    assert_eq!(rig.studio.cursor, before);
+    assert!(rig.ed.hand.span.is_none());
+}
+#[test]
 fn pasting_on_another_track_uses_its_pencil() {
     let mut rig = Rig::new(&[note(60, 0, 240)]);
     let place = rig.at(100, 60);
@@ -273,6 +289,24 @@ fn stalks_and_pencil_change_velocities() {
     let loud: Vec<_> = rig.notes(0).iter().map(|n| n.3).collect();
     assert_eq!(loud, [20, 60, 100]);
     assert_eq!(rig.steps(), 2);
+}
+#[test]
+fn escape_gives_up_a_drawn_velocity() {
+    let mut rig = Rig::new(&[note(60, 0, 480), note(64, 480, 480)]);
+    rig.ed.kit = Kit::Pencil;
+    let before = rig.notes(0);
+    let y = |rig: &Rig, part| rig.value(part);
+    let from = pos2(rig.x(0) - 3., y(&rig, 0.9));
+    let to = pos2(rig.x(480) + 6., y(&rig, 0.2));
+    rig.frame(vec![Event::PointerMoved(from)]);
+    rig.button(from, true);
+    rig.frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+    rig.frame(vec![Event::PointerMoved(to)]);
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.button(to, false);
+    rig.frame(vec![]);
+    assert_eq!(rig.notes(0), before);
+    assert_eq!(rig.steps(), 0);
 }
 #[test]
 fn the_pencil_draws_controllers_and_the_trimmer_scales_them() {
@@ -1256,6 +1290,7 @@ fn a_row_of_notes_runs_through_short_bars_like_the_grid_it_is_drawn_on() {
                 status: 0xff,
                 meta: Some(0x58),
                 data: vec![3, 3, 24, 8],
+                was: None,
             };
             std::sync::Arc::make_mut(&mut midi.events).insert(0, meter);
             Ok(Default::default())
@@ -1351,9 +1386,20 @@ fn a_long_row_is_whole_or_not_drawn_at_all() {
         .unwrap();
     rig.studio.grid = brotools_engine::midi::Grid::Samples(1);
     rig.studio.editors.shape = Shape::Square;
+    // Refused, it leaves what was chosen elsewhere alone.
+    rig.studio.span = Some(tools::Span::over(1..=1, &(100..900)));
+    rig.studio.paste_target = Some(1);
+    rig.studio.picked();
+    edit_window(&mut rig, vec![]);
+    let state = |rig: &Rig| {
+        let s = &rig.studio;
+        (s.span.clone(), s.paste_target, s.editors.edit.turn)
+    };
+    let chosen = state(&rig);
     let (before, steps) = (rig.notes(0), rig.steps());
     draw(&mut rig, (0., 150_000.), Modifiers::NONE);
     assert_eq!((rig.notes(0), rig.steps()), (before, steps));
+    assert_eq!(state(&rig), chosen);
     assert!(rig.studio.status.contains("wider grid"));
 }
 #[test]
@@ -1519,6 +1565,142 @@ fn a_quick_quantize_key_in_the_window_keeps_its_modifiers() {
         assert_eq!(quick(Modifiers::ALT), (false, true));
     }
 }
+/// A note at 250 that commands brought to 240, a fourth up, to velocity 40
+/// and from 90 to 100 ticks.
+fn performed() -> Rig {
+    use brotools_engine::{Duration, Length, Level, Lines, Pitch, Quantize, Shape, Velocity};
+    let mut rig = Rig::new(&[note(60, 250, 90)]);
+    let eighths = Quantize {
+        starts: true,
+        ends: false,
+        keep: true,
+        lines: Lines {
+            note: 8,
+            kind: Shape::Straight,
+            tuplet: None,
+            offset: 0,
+            swing: 0,
+        },
+        include: None,
+        exclude: None,
+        strength: 100,
+        random: 0,
+    };
+    let softer = Velocity {
+        on: true,
+        off: true,
+        how: Level::Set(40),
+        limit: None,
+        random: 0,
+    };
+    let longer = Duration {
+        // The command counts 960 to a quarter note.
+        how: Length::Set(200),
+        limit: None,
+        random: 0,
+    };
+    rig.studio
+        .edit_midi(|doc| {
+            let own = every(doc);
+            let own = doc.change_duration(&own, longer, 0)?;
+            let own = doc.quantize_notes(&own, &eighths, 0)?;
+            let own = doc.change_velocity(&own, softer, 0)?;
+            doc.transpose_notes(&own, Pitch::By(5))
+        })
+        .unwrap();
+    rig.studio.history = History::default();
+    rig.frame(vec![]);
+    assert_eq!(rig.notes(0), [(65, 240, 100, 40)]);
+    rig
+}
+fn every(doc: &Session) -> BTreeSet<(usize, usize)> {
+    doc.notes_in(&BTreeSet::from([0]), 0..u64::MAX).unwrap()
+}
+/// What Restore Performance makes of every note.
+fn restored(rig: &mut Rig) -> Vec<(u8, u64, u64, u8)> {
+    let what = brotools_engine::Performed {
+        timing: true,
+        duration: true,
+        velocity: true,
+        pitch: true,
+    };
+    let done = rig
+        .studio
+        .edit_midi(|doc| doc.restore_notes(&every(doc), what));
+    done.unwrap();
+    // The release came along as well.
+    let doc = rig.studio.doc.as_ref().unwrap();
+    let m = doc.tracks[0].midi.as_ref().unwrap();
+    for n in &rig.studio.score.notes[0] {
+        assert_eq!(m.release(n.off.unwrap()).unwrap().velocity, 0);
+    }
+    rig.notes(0)
+}
+#[test]
+fn copies_remember_how_the_note_was_played() {
+    // Cut and pasted, duplicated, dragged and copied with the arrows.
+    let first = (60, 250, 90, 90);
+    let mut rig = performed();
+    rig.key(Key::A, Modifiers::COMMAND);
+    rig.ed.hand.time(None);
+    let doc = rig.studio.doc.clone().unwrap();
+    rig.ed.hand.choose(&doc, every(&doc));
+    rig.studio.midi_command(&mut rig.ed, Do::Cut);
+    assert_eq!(rig.notes(0), []);
+    rig.studio.cursor = 36_000;
+    rig.studio.editors.mark = Some((720, 36_000));
+    rig.studio.midi_command(&mut rig.ed, Do::Paste);
+    assert_eq!(rig.notes(0), [(65, 720, 100, 40)], "{}", rig.studio.status);
+    assert_eq!(restored(&mut rig), [(60, 730, 90, 90)]);
+
+    let mut rig = performed();
+    rig.click(rig.at(290, 65));
+    rig.studio.midi_command(&mut rig.ed, Do::Duplicate);
+    assert_eq!(rig.notes(0).len(), 2);
+    assert_eq!(restored(&mut rig), [first, (60, 350, 90, 90)]);
+
+    let mut rig = performed();
+    let from = rig.at(290, 65);
+    rig.mods = Modifiers::ALT;
+    rig.drag(from, rig.at(290, 67));
+    rig.mods = Modifiers::NONE;
+    assert_eq!(rig.notes(0).len(), 2, "{}", rig.studio.status);
+    assert_eq!(rig.steps(), 1);
+    assert_eq!(restored(&mut rig), [first, (62, 250, 90, 90)]);
+
+    let mut rig = performed();
+    rig.click(rig.at(290, 65));
+    rig.key(Key::ArrowUp, Modifiers::ALT);
+    assert_eq!(rig.notes(0).len(), 2);
+    assert_eq!(restored(&mut rig), [first, (61, 250, 90, 90)]);
+}
+#[test]
+fn parts_of_a_note_remember_all_but_its_length() {
+    let mut rig = performed();
+    rig.click(pos2(rig.x(280), 45.));
+    // The click went to the grid.
+    let at = 280;
+    (rig.studio.cursor, rig.studio.editors.mark) = (14_000, Some((at, 14_000)));
+    rig.key(Key::E, Modifiers::COMMAND);
+    let (one, two) = (at - 240, 340 - at);
+    assert_eq!(rig.notes(0), [(65, 240, one, 40), (65, at, two, 40)]);
+    let split = rig.studio.doc.clone();
+    let parts = [(60, 250, one, 90), (60, at + 10, two, 90)];
+    assert_eq!(restored(&mut rig), parts);
+    // Joined again, the whole is as long as it is now.
+    let mut rig = performed();
+    let put = |doc: &mut Session| {
+        *doc = split.unwrap();
+        Ok(BTreeSet::new())
+    };
+    rig.studio.edit_midi(put).unwrap();
+    rig.frame(vec![]);
+    let doc = rig.studio.doc.clone().unwrap();
+    rig.ed.hand.choose(&doc, every(&doc));
+    rig.studio.midi_command(&mut rig.ed, Do::Consolidate);
+    assert_eq!(rig.notes(0), [(65, 240, 100, 40)], "{}", rig.studio.status);
+    assert_eq!(restored(&mut rig), [(60, 250, 100, 90)]);
+}
 #[test]
 fn a_zoom_click_on_a_track_leaves_the_last_choice_alone() {
     let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 7_200, 480)]);
@@ -1538,4 +1720,85 @@ fn a_zoom_click_on_a_track_leaves_the_last_choice_alone() {
     operate(&mut rig, quantize(4));
     let starts: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
     assert_eq!(starts, [10, 960, 7_200], "{}", rig.studio.status);
+}
+fn escape() -> Event {
+    Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+#[test]
+fn escape_on_a_zoom_button_leaves_the_last_choice_alone() {
+    for button in [PointerButton::Primary, PointerButton::Secondary] {
+        escape_while_zooming(button);
+    }
+}
+fn escape_while_zooming(button: PointerButton) {
+    let mut rig = Rig::new(&[note(60, 10, 240), note(62, 1000, 240), note(64, 7_200, 480)]);
+    let mut span = tools::Span::new(0, 0);
+    span.extend(0, 2_000);
+    rig.studio.span = Some(span);
+    rig.studio.picked();
+    rig.click(rig.at(1100, 62));
+    // The app notes this in the frame of the click.
+    rig.studio.note_turn(&mut rig.ed);
+    let (from, far) = (pos2(89., 29.), pos2(150., 29.));
+    let press = |pressed| Event::PointerButton {
+        pos: if pressed { from } else { far },
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let zoom = rig.studio.zoom;
+    let mut most = zoom;
+    for event in [
+        Event::PointerMoved(from),
+        press(true),
+        Event::PointerMoved(from.lerp(far, 0.5)),
+        Event::PointerMoved(far),
+        escape(),
+        press(false),
+    ] {
+        rig.time += 0.5;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 640.))),
+            time: Some(rig.time),
+            events: vec![event],
+            ..Default::default()
+        };
+        let studio = &mut rig.studio;
+        // The keys come ahead of the toolbar, as in the app.
+        let _ = rig.ctx.run(input, |ctx| {
+            studio.shortcuts(ctx);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| studio.zooms(ui, Pos2::ZERO));
+        });
+        most = most.max(rig.studio.zoom);
+    }
+    assert!(most > zoom, "{button:?}");
+    assert!((rig.studio.zoom - zoom).abs() < 0.001);
+    assert!(rig.studio.span.is_some());
+    operate(&mut rig, quantize(4));
+    let starts: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
+    assert_eq!(starts, [10, 960, 7_200], "{}", rig.studio.status);
+}
+#[test]
+fn escape_in_the_window_belongs_to_what_the_mouse_holds() {
+    let mut rig = Rig::new(&[note(60, 0, 240), note(62, 960, 240)]);
+    rig.click(rig.at(1000, 62));
+    let turn = rig.ed.hand.turn;
+    // The slider at the foot chooses nothing.
+    let foot = pos2(600., 636.);
+    rig.frame(vec![Event::PointerMoved(foot)]);
+    rig.button(foot, true);
+    rig.frame(vec![escape()]);
+    rig.button(foot, false);
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    assert_eq!(rig.ed.hand.turn, turn);
+    rig.frame(vec![escape()]);
+    assert!(rig.ed.hand.chosen.is_empty());
 }

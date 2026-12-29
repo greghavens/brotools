@@ -556,6 +556,7 @@ mod tests {
                     status: 0xff,
                     meta: Some(0x58),
                     data: vec![beats, power, 24, 8],
+                    was: None,
                 },
             );
         }
