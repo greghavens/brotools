@@ -32,6 +32,21 @@ fn leads(d: &[u8], kinds: &[u16], start: usize) -> bool {
         })
     }) && inside.0 - 9 == start
 }
+/// Which row of a list starts here, from 1, and how many there are.
+fn row(d: &[u8], kind: usize, own: Span, start: usize) -> Result<(Option<usize>, usize), String> {
+    let mut inside = blocks(d, own);
+    let count = if kind == 0x2519 {
+        // All tracks are in there twice. The second time counts.
+        inside.retain(|b| b.0 == 0x251a);
+        let half = inside.len() / 2;
+        inside.drain(..half);
+        half
+    } else {
+        Reader(d, own.0).next(4)?
+    };
+    let place = inside.iter().take(count).position(|b| b.1.0 - 9 == start);
+    Ok((place.map(|p| p + 1), count))
+}
 /// Follows the pointer, and every number in the table to a block of the right
 /// kind inside the right one. All tables have to be listed, and all rows of a
 /// list. Returns how many numbers there were.
@@ -48,11 +63,14 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
         .collect::<Vec<_>>();
     let mut r = Reader(&d[..to], from);
     let mut count = 0;
+    // Lists, and all levels with the block that follows them.
+    let (mut lists, mut picked) = (Vec::new(), Vec::new());
     for _ in 0..r.next(4)? {
         let levels = r.next(4)?;
         let mut around = (20, table);
         let mut kinds = Vec::new();
         let (mut kind, mut list) = (0, false);
+        let (mut picks, mut starts) = (Vec::new(), Vec::new());
         for level in 0..levels {
             let inner = r.next(2)?;
             let start = r.next(4)?;
@@ -65,12 +83,14 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
                 if own.0 - 9 < around.0 || own.1 > around.1 {
                     return Err(format!("{kind:04x} at {start} is in another block"));
                 }
+                starts.push(start);
                 (around, count) = (own, count + 1);
             }
             kind = inner;
             kinds.push(inner as u16);
-            list = r.next(1)? == 1;
-            list &= r.next(4)? == 0;
+            let (flag, number) = (r.next(1)? == 1, r.next(4)?);
+            picks.push((inner, flag, number));
+            list = flag && number == 0;
         }
         let items = r.next(4)?;
         let mut rows = Vec::new();
@@ -87,6 +107,9 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
                     }
                     continue;
                 }
+                if item + 1 == items && place == several || list {
+                    starts.push(start);
+                }
                 let own = at(d, start, kind)?;
                 // Only the last is in the block that was named. Others can be in
                 // one ahead of it.
@@ -102,6 +125,7 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
                 if !list {
                     continue;
                 }
+                lists.push(start);
                 // The rows and how many there are, as the list says itself.
                 let mut inside = blocks(d, own);
                 if kind == 0x2519 {
@@ -116,6 +140,24 @@ pub fn follow(d: &[u8]) -> Result<usize, String> {
                 rows = inside.iter().map(|b| b.1.0 - 9).collect();
             }
             r.next(6)?;
+        }
+        // Each block with the one inside it that the next level is about.
+        let pairs = starts.windows(2).map(|w| (w[0], w[1]));
+        picked.extend(picks.into_iter().zip(pairs));
+    }
+    for ((kind, flag, number), (own, inner)) in picked {
+        let listed = lists.contains(&own);
+        let right = match flag {
+            false if !listed => number == 0,
+            false => number == 0 && row(d, kind, at(d, own, kind)?, inner)?.0.is_none(),
+            true if !listed => false,
+            true => match row(d, kind, at(d, own, kind)?, inner)? {
+                (Some(row), _) => number == row,
+                (None, rows) => number == 0 || number == rows,
+            },
+        };
+        if !right {
+            return Err(format!("{inner} is not in row {number} of {kind:04x}"));
         }
     }
     if r.1 != to {
