@@ -395,12 +395,15 @@ impl Studio {
     fn drop_fresh(&mut self, which: impl Fn(&Hold) -> bool) {
         self.riding.holds.retain(|h| !h.fresh || !which(h));
     }
-    /// What was made ready begins. Faders without automation go back to where
-    /// they were before, as the moves are written now.
-    fn begin_holds(&mut self) {
+    /// What was made ready began at this frame, wherever the window took it to
+    /// be. Faders without automation go back to where they were before, as the
+    /// moves are written now.
+    fn begin_holds(&mut self, from: u64) {
         let Some(doc) = &mut self.doc else { return };
         for hold in self.riding.holds.iter_mut().filter(|h| h.fresh) {
             hold.fresh = false;
+            (hold.ride, hold.rest) = Default::default();
+            hold.note(from);
             let track = &mut doc.tracks[hold.track];
             if let Some(level) = hold.stood.take()
                 && !track.is_ridden()
@@ -447,11 +450,11 @@ impl Studio {
             return;
         }
         let (from, before) = *self.riding.place.get_or_insert((now.began, 0));
-        let mut changed = self.begin_writes(from);
+        let mut changed = false;
         let turns = now.turns.saturating_sub(before);
         if turns > 0 || now.at != from {
             // What was made ready has begun.
-            self.begin_holds();
+            self.begin_holds(from);
         }
         if turns > 0
             && let Some(range) = self.prepared.0.clone()
@@ -471,7 +474,25 @@ impl Studio {
         let open = self.riding.holds.iter_mut().filter(|h| h.open);
         open.for_each(|h| h.note(now.at));
         self.riding.place = Some((now.at, now.turns));
+        // Nobody has heard these yet, so they begin here.
+        changed |= self.begin_writes(now.at);
         if changed {
+            self.mix();
+        }
+    }
+    /// The stream jumps, or a track goes into write mode. Such tracks are heard
+    /// from there on as they will be written.
+    pub(super) fn ready_writes(&mut self) {
+        if !self.rides() {
+            return;
+        }
+        let at = match (self.riding.place, &self.prepared.0) {
+            (Some((at, _)), _) => at,
+            // As the player does.
+            (None, Some(range)) if !range.contains(&self.cursor) => range.start,
+            (None, _) => self.cursor,
+        };
+        if self.begin_writes(at) {
             self.mix();
         }
     }
@@ -793,6 +814,7 @@ impl Studio {
             self.recovery.changed();
             self.mix();
         }
+        self.ready_writes();
         self.history.record(before);
         self.status = format!("Automation · {}", mode.name());
         Ok(())
