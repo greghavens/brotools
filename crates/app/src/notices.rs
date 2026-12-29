@@ -12,6 +12,10 @@ pub(super) struct Notices {
 }
 
 impl Notices {
+    #[cfg(test)]
+    pub fn xruns(&self) -> u64 {
+        self.xruns.load(Relaxed)
+    }
     pub fn recoverable(&self, kind: ErrorKind, frame: u64) -> bool {
         match kind {
             ErrorKind::Xrun => {
