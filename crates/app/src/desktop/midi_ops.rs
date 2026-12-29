@@ -3,10 +3,7 @@
 use super::*;
 use brotools_engine::{Duration, Length, Level, Notes, Pitch, Ramp, Velocity};
 use edits::Command;
-use std::{
-    collections::{HashMap, HashSet},
-    ops::RangeInclusive,
-};
+use std::{collections::HashMap, ops::RangeInclusive};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Page {
@@ -132,9 +129,11 @@ impl<T: Copy> Values<T> {
             percent(ui, to) | from
         });
         ui.label("Curve:");
-        let curved = matches!(how, How::Smooth | How::SmoothScale);
-        let slider = egui::Slider::new(&mut self.curve, -99..=99);
-        ui.add_enabled(curved, slider);
+        ui.horizontal(|ui| {
+            let curve = &mut self.curve;
+            typed(ui, curve, -99..=99, 1., |v| v.to_string(), whole);
+            ui.add(egui::Slider::new(curve, -99..=99).show_value(false));
+        });
         ui.end_row();
         let (on, low, high) = &mut self.limit;
         ui.checkbox(on, "Limit to:");
@@ -146,8 +145,7 @@ impl<T: Copy> Values<T> {
         ui.end_row();
         let (on, by) = &mut self.random;
         ui.checkbox(on, "Randomize:");
-        let by = egui::DragValue::new(by).range(1..=100).suffix("%");
-        *on |= ui.add(by).changed();
+        *on |= typed(ui, by, 1..=100, 1., |v| format!("{v}%"), read_percent);
         ui.end_row();
     }
 }
@@ -168,8 +166,7 @@ fn choice<T: PartialEq>(
     ui.end_row();
 }
 fn percent(ui: &mut egui::Ui, value: &mut u16) -> bool {
-    let read = |text: &str| whole(text.trim_end_matches('%'));
-    typed(ui, value, 1..=400, 1., |v| format!("{v}%"), read)
+    typed(ui, value, 1..=400, 1., |v| format!("{v}%"), read_percent)
 }
 fn velocity(ui: &mut egui::Ui, value: &mut u8) -> bool {
     typed(ui, value, 1..=127, 1., |v| v.to_string(), whole)
@@ -188,6 +185,9 @@ fn number(ui: &mut egui::Ui, value: &mut i16, range: RangeInclusive<i16>, unit: 
     let read = |text: &str| whole(text.trim_end_matches(unit));
     typed(ui, value, range, 0.1, |v| format!("{v}{unit}"), read)
 }
+fn read_percent(text: &str) -> Option<f64> {
+    whole(text.trim_end_matches('%'))
+}
 fn whole(text: &str) -> Option<f64> {
     Some(f64::from(text.trim().parse::<i32>().ok()?))
 }
@@ -197,9 +197,10 @@ struct Typed {
     /// The field being written in, its text and whether that can be read.
     editing: Option<(egui::Id, String, bool)>,
     /// Texts that could not be read when their field was left, until they are
-    /// put right.
+    /// put right. Those of other pages wait there.
     wrong: HashMap<egui::Id, (String, bool)>,
-    shown: HashSet<egui::Id>,
+    shown: Vec<egui::Id>,
+    page: u8,
     entered: bool,
 }
 impl Typed {
@@ -212,9 +213,14 @@ impl Typed {
     fn keep(self, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(Self::id(), self));
     }
-    fn readable(&self) -> bool {
-        let editing = self.editing.as_ref().is_none_or(|e| e.2);
-        editing && self.wrong.values().all(|w| w.1)
+    /// The first field of this page that cannot be read.
+    fn unreadable(&self) -> Option<egui::Id> {
+        let wrong = |id: &&egui::Id| {
+            let editing = self.editing.as_ref().filter(|e| e.0 == **id);
+            let own = editing.map(|e| e.2);
+            own.or(self.wrong.get(*id).map(|w| w.1)) == Some(false)
+        };
+        self.shown.iter().find(wrong).copied()
     }
 }
 /// A field to drag or to write in. A text that cannot be read stays there.
@@ -226,9 +232,9 @@ fn typed<T: egui::emath::Numeric>(
     show: impl Fn(f64) -> String,
     read: impl Fn(&str) -> Option<f64>,
 ) -> bool {
-    let id = ui.next_auto_id().with("typed");
     let mut all = Typed::of(ui.ctx());
-    all.shown.insert(id);
+    let id = ui.next_auto_id().with(("typed", all.page));
+    all.shown.push(id);
     let mut changed = false;
     let left = if let Some((text, fine)) = all.wrong.get_mut(&id) {
         let edit = egui::TextEdit::singleline(text).id(id).desired_width(60.);
@@ -272,13 +278,7 @@ fn typed<T: egui::emath::Numeric>(
         changed |= field.changed();
         field.lost_focus()
     };
-    if left && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        all.entered = true;
-        // Or the next keys would go to the timeline.
-        if all.wrong.get(&id).is_some_and(|w| !w.1) {
-            ui.memory_mut(|m| m.request_focus(id));
-        }
-    }
+    all.entered |= left && ui.input(|i| i.key_pressed(egui::Key::Enter));
     all.keep(ui.ctx());
     changed
 }
@@ -527,7 +527,8 @@ impl Studio {
         }
         let window = &mut self.editing.midi_ops;
         let mut fields = Typed::of(ctx);
-        (fields.shown, fields.entered) = (HashSet::new(), false);
+        (fields.shown, fields.entered) = (vec![], false);
+        fields.page = window.page as u8;
         fields.keep(ctx);
         let (mut open, mut apply) = (true, false);
         egui::Window::new("MIDI Operations")
@@ -538,17 +539,18 @@ impl Studio {
             .show(ctx, |ui| apply = window.controls(ui));
         let mut fields = Typed::of(ctx);
         let shown = &fields.shown;
-        fields.wrong.retain(|id, _| shown.contains(id));
         fields.editing.take_if(|e| !shown.contains(&e.0));
-        let (entered, readable) = (fields.entered, fields.readable());
+        let (entered, wrong) = (fields.entered, fields.unreadable());
         fields.keep(ctx);
         // Enter in one of its fields applies and closes it.
         if entered {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             apply = true;
-            open &= !readable;
+            open &= wrong.is_some();
         }
-        if apply && !readable {
+        if let Some(id) = wrong.filter(|_| apply) {
+            // Or the next keys would go to the timeline.
+            ctx.memory_mut(|m| m.request_focus(id));
             self.status = "Error · correct the value that is marked first".into();
             apply = false;
         }
