@@ -138,10 +138,8 @@ impl Studio {
                     self.open_tempo();
                 }
                 ui.menu_button("Time Operations", |ui| {
-                    for (name, keys) in [("Time Operations Window", "Alt+1"), ("Change Meter…", "")]
-                    {
-                        let button = egui::Button::new(name).shortcut_text(keys);
-                        if ui.add_enabled(open, button).clicked() {
+                    for name in ["Time Operations Window", "Change Meter…"] {
+                        if ui.add_enabled(open, egui::Button::new(name)).clicked() {
                             ui.close();
                             self.open_times();
                         }
