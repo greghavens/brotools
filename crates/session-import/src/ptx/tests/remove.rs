@@ -482,6 +482,7 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
         let (now, names) = thinned(audio, raw, &project, &kinds);
         let (bytes, lost) = saved(raw, audio, &project, &now);
         let gone = check::order::shortened(raw, &bytes);
+        numbers::comes_right(audio, raw, &bytes);
         // Every one that stayed is named, and no other.
         let mut left = gone.clone();
         let mut stay = Vec::new();
