@@ -46,7 +46,20 @@ impl Entry {
         };
         let help = format!("Default note duration · {}{tail}", now.name());
         let press = midi_editor::popup(ui, place, "Default Note Duration", &help, "");
-        icons::mark(ui, place.with_max_x(place.right() - 9.), now.art(), NUMBER);
+        let field = place.with_max_x(place.right() - 9.);
+        match symbol(now) {
+            Ok(art) => icons::mark(ui, field, art, NUMBER),
+            Err(words) => {
+                let wide = |size| {
+                    let font = FontId::proportional(size);
+                    ui.painter().layout_no_wrap(words.clone(), font, NUMBER)
+                };
+                let size = 10. * (field.width() / wide(10.).size().x).min(1.);
+                let line = wide(size);
+                let at = field.center() - line.size() / 2.;
+                ui.painter().galley(at, line, NUMBER);
+            }
+        }
         egui::Popup::menu(&press)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.choices(ui, grid));
@@ -61,6 +74,29 @@ impl Entry {
             .on_hover_text("Default note on velocity");
         });
     }
+}
+/// The symbol of a note value, or how to write it if there is none.
+fn symbol(value: Value) -> std::result::Result<&'static str, String> {
+    Ok(match (value.part, value.dotted, value.triplet) {
+        (4, false, false) => "note-quarter",
+        (8, false, false) => "note-eighth",
+        (8, false, true) => "note-eighth-triplet",
+        (16, false, false) => "note-sixteenth",
+        (32, false, false) => "note-thirtysecond",
+        (part, dotted, triplet) => {
+            let part = if part == 0 {
+                "1".into()
+            } else {
+                format!("1/{part}")
+            };
+            let tail = match (dotted, triplet) {
+                (true, _) => ".",
+                (_, true) => "T",
+                _ => "",
+            };
+            return Err(format!("{part}{tail}"));
+        }
+    })
 }
 
 #[cfg(test)]
