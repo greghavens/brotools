@@ -2839,3 +2839,37 @@ fn a_click_behind_a_frozen_insert_counts_off() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn an_edit_right_after_the_count_off_leaves_what_rings() -> Result<()> {
+    let play = |edited: Option<usize>| -> Result<Vec<f32>> {
+        let mut desk = clicked(50_000)?;
+        count(&mut desk);
+        // Nothing of the session itself sounds.
+        desk.studio.click.when = click::When::CountOff;
+        desk.studio.run(Action::Play)?;
+        let first = edited.unwrap_or(0);
+        let mut heard = listened(&mut desk, first);
+        if edited.is_some() {
+            assert!(desk.studio.playback.as_ref().unwrap().ctrl.reached() > 0);
+            let studio = &mut desk.studio;
+            let mut doc = studio.doc.clone().unwrap();
+            doc.tracks[1].name = "Other".into();
+            studio.editing.carry = true;
+            studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        }
+        heard.extend(listened(&mut desk, 60 - first));
+        Ok(heard)
+    };
+    // The bar ends within block 37.
+    let plain = play(None)?;
+    assert!(plain[38 * 256..].iter().any(|x| x.abs() > 2e-3));
+    for block in [38, 39] {
+        let heard = play(Some(block))?;
+        let off = plain
+            .iter()
+            .zip(&heard)
+            .position(|(a, b)| (a - b).abs() > 1e-4);
+        assert_eq!(off, None, "{block}");
+    }
+    Ok(())
+}
