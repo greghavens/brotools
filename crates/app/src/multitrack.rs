@@ -1269,8 +1269,15 @@ impl Multitrack {
         parts.retain(|p| !p.is_empty());
         parts.join(" · ")
     }
+    /// Whether it failed, and playback has heard of any stop before that.
+    pub fn broken(&self) -> bool {
+        let clock = self.shared.clock.as_ref();
+        self.failed() && (self.shared.broke() || clock.is_none_or(|c| c.left() || c.lost()))
+    }
     /// The take is stopped on purpose. Tell it before the transport.
     pub fn leave(&self) {
+        // A device may have failed before, and nobody has looked since.
+        self.failed();
         self.shared.leaving.store(true, Release);
     }
     /// Everything known of why the take ended early.
@@ -1442,8 +1449,10 @@ impl Multitrack {
                 let short = held < i128::from(goal);
                 let cut = clock.is_some_and(|c| c.cut(self.shared.planned()));
                 // The pause that follows a failure is no end that was wanted.
-                let broke = self.shared.broke() && held < i128::from(self.shared.planned());
-                let cause = if self.failed() && (short || open || cut || broke) {
+                let planned = self.shared.planned();
+                let whole = held >= i128::from(planned) && take.span >= planned;
+                let broke = self.shared.broke() && !whole;
+                let cause = if self.failed() && (short || cut || broke) {
                     Some(self.shared.why())
                 } else if short && self.reached_out() {
                     // It ended itself, but must hold all that was heard.
