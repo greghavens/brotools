@@ -1,6 +1,10 @@
 //! Edits that go back into the session they were made in.
+use super::super::{
+    clips::Heard,
+    tree::{Node, Part},
+};
 use super::*;
-use brotools_engine::{Clip, FadeShape, Fades, Track};
+use brotools_engine::{Clip, FadeShape, Fades, Location, Track};
 use std::path::PathBuf;
 
 struct Desk {
@@ -14,9 +18,7 @@ impl Desk {
         let dir = tempfile::tempdir().unwrap();
         wav(&dir.path().join("Mono.wav"), 1, 96_000);
         wav(&dir.path().join("Wide.wav"), 2, 48_000);
-        let song = dir.path().join("Song.ptx");
-        fs::write(&song, &raw).unwrap();
-        let (now, _) = super::super::open(&song, dir.path(), true, &Self::at(&dir)).unwrap();
+        let (now, _) = super::super::open(&raw, dir.path(), true, &Self::at(&dir)).unwrap();
         Self { raw, dir, now }
     }
     fn at(dir: &tempfile::TempDir) -> PathBuf {
@@ -28,7 +30,7 @@ impl Desk {
     }
     fn save(&self) -> (Vec<u8>, Vec<String>) {
         let project = Self::at(&self.dir);
-        super::super::save(&self.raw, self.dir.path(), true, &project, &self.now).unwrap()
+        saved(&self.raw, self.dir.path(), &project, &self.now)
     }
     /// Saves everything, has the separate reading confirm it, and opens it.
     fn kept(&self) -> Vec<u8> {
@@ -288,14 +290,35 @@ fn tracks_are_recognized_after_renaming_removing_and_copying() {
     assert_eq!(lost, ["Sample rate", "Mono: clips", "Twin: new track"]);
 }
 
+/// Whether a clip record has more than the one straight line of plain clips.
+fn warped(node: &Node) -> bool {
+    node.parts.iter().any(|p| match p {
+        Part::Node(n) => warped(n),
+        Part::Bytes(b) => node.kind == 0x2636 && b.len() != 62,
+    })
+}
 /// Moves a clip on every track of a real session, and cuts another in two.
 pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
     let doc = Document::decode(raw).unwrap();
     let opened = super::super::assemble(&doc, audio, true, super::super::Place::Keep(&project));
-    let mut now = opened.unwrap().session;
+    let opened = opened.unwrap();
+    let mut now = opened.session;
+    let mut tree = super::super::tree::Document::read(raw).unwrap();
+    let records = tree.table(0x262a).unwrap().clone();
+    let lists = tree.table(0x1054).unwrap().clone();
+    let stretched = |origin: Option<u64>| {
+        let lane = opened.lanes.iter().find(|l| Some(l.origin) == origin);
+        let lane = lane.unwrap();
+        let event = lane.events[0];
+        let index = doc.playlists[lane.list].events[event].index;
+        let list = lists.of(0x1052).nth(lane.list).unwrap();
+        let row = list.of(0x1050).nth(event).unwrap();
+        row.of(0x104f).any(|c| c.parts.len() > 1) || warped(records.of(0x2629).nth(index).unwrap())
+    };
     now.bind_media(&project).unwrap();
     let (mut moved, mut cut) = (0, 0);
+    let mut beyond = Vec::new();
     for track in now.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
         let end = track
             .clips
@@ -305,6 +328,12 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             .unwrap();
         let mut again = track.clips[0].clone();
         again.fades = None;
+        // No part can be cut out of a stretched clip, and there is no place yet
+        // for the gain and the effects of one.
+        let bent = again.frames > 1_000 && stretched(track.origin);
+        if bent || Heard::of(&again).is_none() {
+            beyond.push(format!("{}: clips", track.name));
+        }
         again.start = end + 48_000;
         track.clips.push(again.clone());
         moved += 1;
@@ -317,12 +346,13 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             cut += 1;
         }
     }
-    let (bytes, lost) = super::super::save(raw, audio, true, &project, &now).unwrap();
+    let (bytes, lost) = saved(raw, audio, &project, &now);
     println!(
         "{moved} clips copied, {cut} cut, {} differences",
         lost.len()
     );
     lost.iter().take(12).for_each(|l| println!("  {l}"));
+    assert_eq!(lost, beyond);
     let out = tempfile::tempdir().unwrap();
     let again = out.path().join("Again.ptx");
     fs::write(&again, &bytes).unwrap();
@@ -446,4 +476,198 @@ fn track_state_the_format_does_not_get_is_reported() {
     desk.now.grouping.groups.push(group);
     let (_, lost) = desk.save();
     assert_eq!(lost, ["Groups", "Mono: folder, groups and state"]);
+}
+
+#[test]
+fn colors_are_reported_and_hold_nothing_else_back() {
+    let mut desk = Desk::new(&sample());
+    let plain = desk.now.clone();
+    desk.track("Mono").props.color = Some([1, 2, 3]);
+    desk.track("Mono").clips.last_mut().unwrap().props.color = Some([4, 5, 6]);
+    let lost = ["Mono: color", "Mono: clip colors"];
+    assert_eq!(
+        desk.save(),
+        (desk.raw.clone(), lost.map(String::from).into())
+    );
+    // A trim of the colored clip is written all the same.
+    let trim = |track: &mut Track| track.clips.last_mut().unwrap().frames -= 10;
+    trim(desk.track("Mono"));
+    let (colored, missing) = desk.save();
+    assert_eq!(missing, lost);
+    desk.now = plain;
+    trim(desk.track("Mono"));
+    assert_eq!(desk.save(), (colored, vec![]));
+}
+
+/// A marker with all that real sessions have ahead of the unknown part.
+fn full_marker(number: u16, name: &str, position: u64, last: &[u8]) -> Vec<u8> {
+    let mut body = number.to_le_bytes().to_vec();
+    body.extend([if position & MUSICAL == 0 { 3 } else { 1 }, 9, 0, 0]);
+    body.extend(text(name));
+    body.extend(position.to_le_bytes());
+    body.extend(position.to_le_bytes());
+    body.extend((-1f64).to_le_bytes());
+    body.extend(last);
+    block(0x2077, 18, &body)
+}
+/// `copy` is what the ruler repeats of the list.
+fn marked(rows: &[Vec<u8>], copy: &[Vec<u8>]) -> Desk {
+    let mut blocks = sample();
+    blocks.pop();
+    let ruler = [block(0x2619, 1, &[0; 8]), list(0x2030, copy)].concat();
+    blocks.extend([block(0x271a, 1, &ruler), list(0x2030, rows)]);
+    Desk::new(&blocks)
+}
+fn some_markers() -> Vec<Vec<u8>> {
+    vec![
+        full_marker(1, "Intro", 0, &[1, 2, 3]),
+        full_marker(4, "Verse", 96_000, &[4, 5, 6]),
+        full_marker(7, "Hook", MUSICAL | (ORIGIN + 5 * BEAT), &[7, 8, 9]),
+        marker(100, "Layout", 0, 8),
+    ]
+}
+fn location(number: u32, name: &str, start: u64) -> Location {
+    Location {
+        number,
+        name: name.into(),
+        start,
+        end: None,
+        comments: String::new(),
+    }
+}
+
+#[test]
+fn markers_are_moved_renamed_added_and_removed() {
+    for copy in [some_markers(), vec![]] {
+        let mut desk = marked(&some_markers(), &copy);
+        let places = &mut desk.now.locations;
+        assert_eq!(places.len(), 3);
+        places.remove(0);
+        places[0].name = "Verse, longer".into();
+        places[1].start = 100_001;
+        places.push(location(5, "New", 77));
+        places.push(location(101, "Last", 200_000));
+        let saved = desk.kept();
+        let doc = Document::decode(&saved).unwrap();
+        let all = doc.markers.iter().map(|m| (m.number, m.name.as_str()));
+        assert_eq!(
+            all.collect::<Vec<_>>(),
+            [(4, "Verse, longer"), (5, "New"), (7, "Hook"), (101, "Last")]
+        );
+        // The musical one stays musical, and the layout is still there.
+        use super::super::document::Position;
+        assert!(matches!(doc.markers[2].at, Position::Ticks(_)));
+        let mut tree = super::super::tree::Document::read(&saved).unwrap();
+        let list = tree.table(0x2030).unwrap().clone();
+        assert_eq!(list.of(0x2077).count(), 5);
+        let ruler = tree.table(0x271a).unwrap().child(0x2030).unwrap();
+        assert_eq!(
+            ruler.of(0x2077).count(),
+            if copy.is_empty() { 0 } else { 5 }
+        );
+        assert!(copy.is_empty() || *ruler == list);
+    }
+}
+
+#[test]
+fn markers_without_a_place_are_named() {
+    let long = location(9, "Range", 5);
+    let refused: [fn(&mut Vec<Location>); 3] = [
+        |l| l[0].comments = "Louder".into(),
+        |l| l[0].end = Some(90),
+        // Taken by a window layout.
+        |l| l.push(location(100, "Clash", 5)),
+    ];
+    for edit in refused {
+        let mut desk = marked(&some_markers(), &[]);
+        edit(&mut desk.now.locations);
+        assert_eq!(desk.save(), (desk.raw.clone(), vec!["Markers".into()]));
+    }
+    // Nothing to copy a row from, a ruler with another list, unknown rows.
+    let other = [full_marker(1, "Other", 0, &[])];
+    for mut desk in [
+        marked(&[], &[]),
+        marked(&some_markers(), &other),
+        marked(&[marker(1, "Short", 0, 9)], &[]),
+    ] {
+        desk.now.locations.push(long.clone());
+        assert_eq!(desk.save(), (desk.raw.clone(), vec!["Markers".into()]));
+    }
+}
+
+#[test]
+fn a_marker_is_told_from_others_with_its_number() {
+    // Opening skips the first row, which has no name.
+    let rows = [
+        full_marker(7, " ", 48_000, &[1]),
+        full_marker(7, "Verse", 96_000, &[2]),
+        full_marker(8, "Hook", 144_000, &[3]),
+    ];
+    let mut desk = marked(&rows, &[]);
+    assert_eq!(desk.now.locations.len(), 2);
+    desk.now.locations[0].name = "Bridge".into();
+    let (saved, lost) = desk.save();
+    assert_eq!(lost, Vec::<String>::new());
+    let doc = Document::decode(&saved).unwrap();
+    let all = doc.markers.iter().map(|m| m.name.as_str());
+    assert_eq!(all.collect::<Vec<_>>(), [" ", "Bridge", "Hook"]);
+}
+
+#[test]
+fn a_marker_beyond_the_timeline_stops_all_markers_and_nothing_else() {
+    let mut desk = marked(&some_markers(), &[]);
+    desk.now.locations[0].name = "Start".into();
+    desk.now.locations[1].start = (1 << 53) + 1;
+    desk.track("Mono").clips[2].start += 5;
+    let (saved, lost) = desk.save();
+    assert_eq!(lost, ["Markers"]);
+    assert!(saved != desk.raw);
+    let doc = Document::decode(&saved).unwrap();
+    let all = doc.markers.iter().map(|m| m.name.as_str());
+    assert_eq!(all.collect::<Vec<_>>(), ["Intro", "Verse", "Hook"]);
+}
+
+#[test]
+fn small_moves_without_a_mixer_are_not_taken_for_saved() {
+    use brotools_engine::GainPoint;
+    let mut desk = Desk::new(&sample());
+    let up = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    desk.track("Mono").gain_points = vec![up(0, 1.), up(48_000, 0.99)].into();
+    let (saved, lost) = desk.save();
+    assert!(saved == desk.raw);
+    assert_eq!(lost, ["Mono: volume automation"]);
+    desk.track("Mono").gain_points = vec![].into();
+    desk.track("Mono").gain = 0.999;
+    assert_eq!(desk.save().1, ["Mono: fader"]);
+}
+
+#[test]
+fn small_moves_on_a_generated_track_are_not_taken_for_saved() {
+    use brotools_engine::GainPoint;
+    let mut parts = sample();
+    parts.truncate(6);
+    let mut desk = Desk::new(&parts);
+    assert_eq!(desk.save(), (desk.raw.clone(), vec![]));
+    assert_eq!(desk.track("Tempo").origin, None);
+    let up = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    desk.track("Tempo").gain_points = vec![up(0, 1.), up(48_000, 0.99)].into();
+    desk.track("Tempo").gain = 0.999;
+    let project = Desk::at(&desk.dir);
+    let nothing = super::super::Before::Nothing;
+    let folder = desk.dir.path();
+    let out = super::super::save(&desk.raw, folder, true, &project, &desk.now, nothing).unwrap();
+    assert!(out.bytes == desk.raw);
+    assert_eq!(out.missing, ["Tempo: fader", "Tempo: volume automation"]);
+    // What counts as saved is what the file has.
+    let mut kept = out.reopened.tracks.iter();
+    let kept = kept.find(|t| t.name == "Tempo").unwrap();
+    assert!(kept.gain == 1. && kept.gain_points.is_empty());
 }

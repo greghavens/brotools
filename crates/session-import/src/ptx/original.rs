@@ -1,0 +1,462 @@
+//! The Pro Tools file an open session came from, and goes back into.
+use super::{
+    Before, FileId, Place, Sources, container, document::Document, exactly, identity, local_audio,
+    read,
+};
+use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tempfile::NamedTempFile;
+
+/// A document with the edits of a session in it. Nothing is on disk yet.
+pub struct Rewritten {
+    pub bytes: Vec<u8>,
+    /// Edits the document could not take, one per line.
+    pub missing: Vec<String>,
+    /// What opening the document shows.
+    pub reopened: Session,
+    /// The same with the sides of stereo tracks apart, as the document has them.
+    pub(super) parted: Session,
+}
+/// The recordings that a save to another folder takes along.
+#[derive(Default)]
+pub struct Copies {
+    files: Vec<Recording>,
+    /// Recordings the document lists that cannot be copied, and why.
+    pub absent: Vec<String>,
+}
+struct Recording {
+    from: PathBuf,
+    to: PathBuf,
+    sha256: String,
+}
+impl Recording {
+    fn foreign(&self) -> Box<dyn std::error::Error> {
+        let to = self.to.display();
+        format!("{to} is not the recording of this session").into()
+    }
+}
+/// Size, times of the last change, and which file it is.
+type Stamp = (u64, std::time::SystemTime, (i64, i64), FileId);
+fn stamp(path: &Path) -> Result<Stamp> {
+    let id = identity(path)?;
+    let about = fs::metadata(path)?;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        (about.ctime(), about.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let changed = (0, 0);
+    Ok((about.len(), about.modified()?, changed, id))
+}
+/// Opening refuses two recordings in one stored file, so a save does as well.
+fn apart<'a>(files: impl Iterator<Item = &'a Path>) -> Result<()> {
+    let mut seen = HashMap::new();
+    for file in files {
+        if let Some(other) = seen.insert(identity(file)?, file)
+            && other != file
+        {
+            let (a, b) = (other.display(), file.display());
+            return Err(format!("{a} and {b} are one file, but two recordings").into());
+        }
+    }
+    Ok(())
+}
+/// A session after its file was written to another place.
+pub struct Moved {
+    pub original: Original,
+    pub session: Session,
+    /// What opening the new file shows.
+    pub reopened: Session,
+    /// Folders before and after, unless the session stayed in its folder.
+    away: Option<(PathBuf, PathBuf)>,
+    copies: Copied,
+}
+/// Where each recording went, and its identity.
+type Copied = BTreeMap<PathBuf, (PathBuf, String)>;
+impl Moved {
+    pub fn left_folder(&self) -> bool {
+        self.away.is_some()
+    }
+    /// Whether a path that the session used before still leads to the same
+    /// recording.
+    pub fn keeps(&self, media: &Path, sha256: Option<&str>) -> bool {
+        let Some((old, new)) = &self.away else {
+            return true;
+        };
+        if media.is_absolute() {
+            return true;
+        }
+        let Ok(from) = old.join(media).canonicalize() else {
+            return false;
+        };
+        let copy = self.copies.get(&from);
+        copy.is_some_and(|(to, is)| *to == new.join(media) && sha256 == Some(is))
+    }
+}
+#[derive(Clone)]
+pub struct Original {
+    path: PathBuf,
+    /// The document as it was opened. Tracks know their place in this one, so
+    /// every save starts from it.
+    raw: Arc<Vec<u8>>,
+    /// What this session last read from the file or wrote to it. Missing when
+    /// the file held something else by the time a session was recovered.
+    disk: Option<Arc<Vec<u8>>>,
+    /// The session that `disk` was written from, if this one wrote it.
+    last: Option<Arc<Session>>,
+    /// Folder the user picked for the recordings.
+    audio: Option<PathBuf>,
+    /// The native project that media paths are relative to.
+    project: PathBuf,
+}
+/// Where a recovered session belongs.
+#[derive(Serialize, Deserialize)]
+struct Note {
+    path: PathBuf,
+    audio: Option<PathBuf>,
+    project: PathBuf,
+    opened: String,
+    disk: Option<String>,
+    /// The session that the file was written from.
+    #[serde(default)]
+    last: Option<Session>,
+}
+
+fn folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+/// Writes a file that must not exist yet, whole or not at all. The check runs
+/// last, when only the name is missing.
+pub(super) fn publish(
+    path: &Path,
+    write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(folder(path))?;
+    write(&mut temp)?;
+    temp.as_file().sync_all()?;
+    check()?;
+    temp.persist_noclobber(path)
+        .map_err(|e| format!("{}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+impl Copies {
+    /// Copies what is not there yet.
+    pub(super) fn carry_out(&self, home: &Path) -> Result<()> {
+        for Recording { from, to, sha256 } in &self.files {
+            if !to.starts_with(home) {
+                return Err("the copies were planned for another folder".into());
+            }
+            if !to.try_exists()? {
+                if !folder(to).is_dir() {
+                    fs::create_dir(folder(to))?;
+                }
+                let write = |file: &mut NamedTempFile| {
+                    crate::copy_recording(from, file)?;
+                    match file_sha256(file.path())? == *sha256 {
+                        true => Ok(()),
+                        false => Err(format!("{} changed, save again", from.display()).into()),
+                    }
+                };
+                publish(to, write, || Ok(()))?;
+            }
+        }
+        Ok(())
+    }
+    /// Looks the recordings up the way opening the new file will. Each name has
+    /// to lead to the planned one. Returns how the files look on disk.
+    fn look(&self, home: &Path) -> Result<Vec<Stamp>> {
+        let there = local_audio(home)?;
+        let look = |r: &Recording| {
+            let name = r.to.file_name().unwrap_or_default().to_string_lossy();
+            let all = there.get(&name.to_lowercase());
+            let found = exactly(all.map_or(&[][..], Vec::as_slice), &name);
+            if found != [&r.to] {
+                return Err(r.foreign());
+            }
+            stamp(&r.to)
+        };
+        let stamps = self.files.iter().map(look).collect::<Result<_>>()?;
+        apart(self.files.iter().map(|r| r.to.as_path()))?;
+        Ok(stamps)
+    }
+    /// Fails if anything changed since these stamps were taken.
+    pub(super) fn unchanged(&self, home: &Path, stamps: &[Stamp]) -> Result<()> {
+        let now = self.look(home)?;
+        let mut pairs = self.files.iter().zip(now.iter().zip(stamps));
+        match pairs.find(|(_, (a, b))| a != b) {
+            Some((file, _)) => Err(file.foreign()),
+            None => Ok(()),
+        }
+    }
+    /// Checks the contents of every recording. The stamps are older than that,
+    /// so a change in between shows as well.
+    pub(super) fn confirm(&self, home: &Path) -> Result<Vec<Stamp>> {
+        let stamps = self.look(home)?;
+        for file in &self.files {
+            if file_sha256(&file.to)? != file.sha256 {
+                return Err(file.foreign());
+            }
+        }
+        self.unchanged(home, &stamps)?;
+        Ok(stamps)
+    }
+    /// Where each file goes.
+    fn places(&self) -> Copied {
+        let place = |r: &Recording| (r.from.clone(), (r.to.clone(), r.sha256.clone()));
+        self.files.iter().map(place).collect()
+    }
+}
+
+impl Original {
+    pub(crate) fn new(path: &Path, raw: Vec<u8>, audio: Option<&Path>, project: &Path) -> Self {
+        let raw = Arc::new(raw);
+        Self {
+            path: path.to_owned(),
+            disk: Some(raw.clone()),
+            last: None,
+            raw,
+            audio: audio.map(Path::to_owned),
+            project: project.to_owned(),
+        }
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+    /// Folder the user picked for the recordings.
+    pub fn audio(&self) -> Option<&Path> {
+        self.audio.as_deref()
+    }
+    /// False if the file is not the version this session knows. It can only be
+    /// saved under another name then.
+    pub fn replaceable(&self) -> bool {
+        self.disk.is_some()
+    }
+    fn recordings(&self) -> &Path {
+        self.audio.as_deref().unwrap_or(folder(&self.path))
+    }
+    /// Puts the edits of a session into the document and reads the result.
+    pub fn rewrite(&self, session: &Session) -> Result<Rewritten> {
+        let picked = self.audio.is_some();
+        let last = match (&self.last, &self.disk) {
+            (Some(last), _) => Before::Known(last),
+            (None, Some(disk)) if disk != &self.raw => Before::File(disk),
+            _ => Before::Nothing,
+        };
+        let audio = self.recordings();
+        super::save(&self.raw, audio, picked, &self.project, session, last)
+    }
+    /// Replaces the file, if it still is what it was. Returns the backup of it,
+    /// or nothing if the file already holds these bytes.
+    pub fn replace(&mut self, out: Rewritten) -> Result<Option<PathBuf>> {
+        let bytes = out.bytes;
+        let known = self
+            .disk
+            .as_ref()
+            .ok_or("the file changed on disk, use Save As")?;
+        if bytes == **known && read(&self.path)? == bytes {
+            self.last = Some(Arc::new(out.parted));
+            return Ok(None);
+        }
+        let backup = replace_file(&self.path, known, &bytes, ".ptx")?;
+        self.disk = Some(Arc::new(bytes));
+        self.last = Some(Arc::new(out.parted));
+        Ok(Some(backup))
+    }
+    fn stays(&self, home: &Path) -> bool {
+        let old = folder(&self.project).canonicalize();
+        old.is_ok_and(|old| old == home)
+    }
+    /// Writes the document to a new file. In another folder, the recordings of
+    /// the plan come along into Audio Files.
+    pub fn save_as(
+        &self,
+        path: &Path,
+        out: Rewritten,
+        plan: &Copies,
+        session: &Session,
+    ) -> Result<Moved> {
+        if path.symlink_metadata().is_ok() {
+            return Err(format!("{} exists already, choose a new name", path.display()).into());
+        }
+        let home = folder(path).canonicalize()?;
+        let project = path.with_extension("brotools");
+        let mut session = session.clone();
+        let Rewritten {
+            bytes,
+            mut reopened,
+            mut parted,
+            ..
+        } = out;
+        let mut away = None;
+        let mut copies = Copied::new();
+        let mut audio = self.audio.clone();
+        if !self.stays(&home) {
+            plan.carry_out(&home)?;
+            plan.look(&home)?;
+            copies = plan.places();
+            away = Some((folder(&self.project).canonicalize()?, home.clone()));
+            for session in [&mut session, &mut reopened, &mut parted] {
+                *session = session.rebase(&self.project, &project)?;
+                let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+                for (media, _) in clips.flat_map(|c| c.files_mut()) {
+                    if let Some((copy, _)) = copies.get(&home.join(&*media)) {
+                        *media = copy.strip_prefix(&home).unwrap_or(copy).to_owned();
+                    }
+                }
+            }
+            audio = None;
+        }
+        let write = |file: &mut NamedTempFile| Ok(file.write_all(&bytes)?);
+        publish(path, write, || match away {
+            Some(_) => plan.confirm(&home).map(drop),
+            None => Ok(()),
+        })?;
+        let original = Self {
+            path: path.to_owned(),
+            raw: self.raw.clone(),
+            disk: Some(Arc::new(bytes)),
+            last: Some(Arc::new(parted)),
+            audio,
+            project,
+        };
+        Ok(Moved {
+            original,
+            session,
+            reopened,
+            away,
+            copies,
+        })
+    }
+    /// Which recordings a save to this file copies, and which it cannot. The
+    /// recordings must be the ones that `out` was made with. Writes nothing.
+    pub fn plan_copies(&self, path: &Path, out: &Rewritten) -> Result<Copies> {
+        let home = &folder(path).canonicalize()?;
+        if self.stays(home) {
+            return Ok(Copies::default());
+        }
+        let mut heard = HashMap::new();
+        let clips = out.parted.tracks.iter().flat_map(|t| &t.clips);
+        for (media, sha256) in clips.flat_map(|c| c.files()) {
+            if let Some(sha256) = sha256 {
+                heard.insert(folder(&self.project).join(media).canonicalize()?, sha256);
+            }
+        }
+        let doc = Document::decode(&self.raw)?;
+        let sources = Sources {
+            doc: &doc,
+            local: local_audio(self.recordings())?,
+            place: Place::Keep(&self.project),
+            chosen: self.audio.is_some(),
+            claimed: HashMap::new(),
+            mapped: BTreeMap::new(),
+        };
+        let target = home.join("Audio Files");
+        // A name that is taken would leave two recordings to choose from.
+        let there = local_audio(home)?;
+        let mut plan = Copies::default();
+        for (n, media) in doc.media.iter().enumerate() {
+            let from = match sources.locate(n) {
+                Ok(from) => from.canonicalize()?,
+                Err(e) => {
+                    plan.absent.push(format!("{e}, not copied"));
+                    continue;
+                }
+            };
+            // Names come from the document. None may lead out of the folder.
+            if Path::new(&media.name).file_name() != Some(media.name.as_ref()) {
+                return Err(format!("{} is not a file name", media.name).into());
+            }
+            let sha256 = file_sha256(&from)?;
+            if heard.get(&from).is_some_and(|h| *h != sha256) {
+                return Err(format!("{} changed, save again", from.display()).into());
+            }
+            let all = there.get(&media.name.to_lowercase());
+            let all = all.map_or(&[][..], Vec::as_slice);
+            // Names that differ only in capitals can both be in the session.
+            let listed = |p: &PathBuf| {
+                let mut names = doc.media.iter().map(|m| &m.name);
+                names.any(|n| p.file_name() == Some(n.as_ref()))
+            };
+            let exact = exactly(all, &media.name);
+            let to = match exact.as_slice() {
+                [] if all.iter().all(listed) => target.join(&media.name),
+                [one] if file_sha256(one)? == sha256 => one.to_path_buf(),
+                _ => {
+                    let name = &media.name;
+                    return Err(format!("another {name} is in {}", home.display()).into());
+                }
+            };
+            plan.files.push(Recording { from, to, sha256 });
+        }
+        let there = plan.files.iter().map(|r| r.to.as_path());
+        apart(there.filter(|to| to.exists()))?;
+        Ok(plan)
+    }
+
+    fn beside(snapshot: &Path) -> [PathBuf; 2] {
+        [
+            snapshot.with_extension("ptx"),
+            snapshot.with_extension("ptx.json"),
+        ]
+    }
+    /// Keeps the document next to an autosave, so that a recovered session can
+    /// still be saved to its own file. Returns what was written.
+    pub fn keep_beside(&self, snapshot: &Path) -> Result<Vec<PathBuf>> {
+        let [document, note] = Self::beside(snapshot);
+        publish(&document, |f| Ok(f.write_all(&self.raw)?), || Ok(()))?;
+        let about = Note {
+            path: std::path::absolute(&self.path)?,
+            audio: self.audio.as_ref().map(std::path::absolute).transpose()?,
+            project: std::path::absolute(&self.project)?,
+            opened: sha256(&self.raw),
+            disk: self.disk.as_ref().map(|d| sha256(d)),
+            last: self.last.as_deref().cloned(),
+        };
+        publish(
+            &note,
+            |f| Ok(serde_json::to_writer_pretty(f, &about)?),
+            || Ok(()),
+        )?;
+        Ok(vec![document, note])
+    }
+    /// The file an autosaved session belongs to, if it is a Pro Tools one.
+    pub fn of_snapshot(snapshot: &Path) -> Result<Option<Self>> {
+        let [document, note] = Self::beside(snapshot);
+        if !note.try_exists()? {
+            return Ok(None);
+        }
+        let about: Note = serde_json::from_slice(&fs::read(&note)?)?;
+        let raw = read(&document)?;
+        if sha256(&raw) != about.opened {
+            return Err(format!("{} changed", document.display()).into());
+        }
+        // Another program may have saved the file since. Only the version that
+        // the autosave knew can be replaced.
+        let disk = read(&about.path).ok();
+        let disk = disk.filter(|d| Some(sha256(d)) == about.disk).map(Arc::new);
+        container::Container::parse(&raw)?;
+        Ok(Some(Self {
+            path: about.path,
+            raw: Arc::new(raw),
+            last: about.last.filter(|_| disk.is_some()).map(Arc::new),
+            disk,
+            audio: about.audio,
+            project: about.project,
+        }))
+    }
+}

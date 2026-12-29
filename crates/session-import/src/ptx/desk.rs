@@ -109,7 +109,7 @@ fn between(from: i32, to: i32, part: f64) -> f32 {
         10f64.powf(tenths / 200.).min(4.) as f32
     }
 }
-fn frame(at: Position, clock: &Clock) -> Result<u64> {
+pub(super) fn frame(at: Position, clock: &Clock) -> Result<u64> {
     // Automation can start ahead of the session. Only its value matters there.
     match at {
         Position::Ticks(n) if clock.exact(n) < 0. => Ok(0),

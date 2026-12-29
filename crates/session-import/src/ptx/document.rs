@@ -18,7 +18,7 @@ pub(super) enum Position {
     Ticks(i64),
 }
 impl Position {
-    fn decode(raw: u64) -> Result<Self> {
+    pub fn decode(raw: u64) -> Result<Self> {
         if raw & MUSICAL != 0 {
             Ok(Self::Ticks(musical(raw & !MUSICAL)?))
         } else if raw >> 60 == 0 {

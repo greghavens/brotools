@@ -243,12 +243,22 @@ impl Session {
                 side.clips = clips;
                 side
             });
-            if pair.bus.is_some() {
+            if let Some(old) = pair.bus {
+                let mut sides = sides;
+                if track.name != before.tracks[old].name {
+                    // The sides are named after the track and play into it.
+                    for (side, label) in sides.iter_mut().zip(["L", "R"]) {
+                        side.name = format!("{} · {label}", track.name);
+                        side.routing.output = Some(track.name.clone());
+                    }
+                }
                 let mut bus = track.clone();
                 bus.clips.clear();
                 bus.take = None;
                 bus.routing.auxiliary = true;
                 out.tracks.push(bus);
+                out.tracks.extend(sides);
+                continue;
             } else if track.name != title(&before.tracks[pair.left]) {
                 let mut sides = sides;
                 sides[0].name = format!("{} · L", track.name);

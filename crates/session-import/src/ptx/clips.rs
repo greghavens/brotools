@@ -47,7 +47,9 @@ impl Heard {
             }
         }
         let fits = fade_in.checked_add(fade_out)? <= clip.frames;
-        let plain = clip.gain == 1. && clip.props.is_plain();
+        let mut props = clip.props.clone();
+        props.color = None;
+        let plain = clip.gain == 1. && props.is_plain();
         (plain && clip.frames > 0 && fits).then_some(Self {
             start: clip.start,
             offset: clip.offset,
@@ -568,7 +570,7 @@ pub(super) fn relay(
             barred.insert(unit);
             continue;
         };
-        if old.clips == new.clips {
+        if uncolored(&old.clips) == uncolored(&new.clips) {
             continue;
         }
         changed.entry(unit).or_default().push(Lane {
@@ -677,4 +679,13 @@ pub(super) fn relay(
         tree.table(0x2630)?.refill(0, 0x262f, book.fades, false)?;
     }
     Ok(())
+}
+
+/// Colors are reported on their own and keep no clip from being written.
+pub(super) fn uncolored(clips: &[Clip]) -> Vec<Clip> {
+    let mut clips = clips.to_vec();
+    for clip in &mut clips {
+        clip.props.color = None;
+    }
+    clips
 }

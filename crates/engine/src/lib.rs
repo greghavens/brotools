@@ -2,7 +2,7 @@
 mod arrange;
 pub use arrange::Snap;
 mod assets;
-pub use assets::file_sha256;
+pub use assets::{file_sha256, sha256};
 mod automation;
 pub use automation::{GainPoint, PanPoint};
 mod clips;
@@ -37,7 +37,7 @@ pub use tracks::{Duplicate, Folder, Kind, TrackProps, Vca};
 mod trim;
 pub use trim::{Edge, Trim};
 mod wav;
-pub use editor::{History, MediaPool, Mixer, Reserved, Step};
+pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
