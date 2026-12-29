@@ -41,6 +41,7 @@ mod preflight;
 mod presets;
 mod protools;
 mod recovery;
+mod riding;
 mod roll;
 mod rolls;
 mod routes;
@@ -252,6 +253,7 @@ struct Studio {
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
+    riding: riding::Riding,
     retiring: Option<(Playback, Instant)>,
     transport_status: String,
     playback_warning: String,
@@ -556,7 +558,12 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
 }
 
 impl Studio {
+    /// What was set in the mixer is one edit, and so is what was written.
     fn commit_pending_mix(&mut self) {
+        self.land_rides();
+        self.settle_mix();
+    }
+    fn settle_mix(&mut self) {
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
@@ -733,7 +740,8 @@ impl Studio {
         if self.path != path || !self.doc.as_ref().is_some_and(alike) {
             self.editing.trims = None;
         }
-        self.commit_pending_mix();
+        self.settle_mix();
+        self.carry_rides(&mut doc, self.path == path);
         // Two tracks that differ only in color can have changed places.
         let still = |old: &Session| {
             let places = doc.places_since(old).into_iter().flatten().enumerate();
@@ -1164,6 +1172,7 @@ impl Studio {
                     }
                     if !self.paused {
                         play.ctrl.command.store(PAUSE, SeqCst);
+                        self.end_pass();
                         self.paused = true;
                         self.settle_point();
                         self.transport_status = "Paused".into();
@@ -1544,6 +1553,7 @@ impl Studio {
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let mut player = doc.metered(&self.path, &mut self.pool)?;
+        self.riding.fresh();
         self.add_keys(doc, &mut player);
         self.meters.clear();
         let m = player.mixer();
@@ -1575,6 +1585,7 @@ impl Studio {
             // The stream has to stay until the take is finished.
             return live.stop();
         }
+        self.end_pass();
         self.paused = false;
         self.aside = false;
         if let Some(part) = self.part.take() {
@@ -1612,6 +1623,7 @@ impl Studio {
                 };
                 self.end_playback(reason);
             }
+            self.ride();
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.follow_count();
@@ -2433,7 +2445,7 @@ impl Studio {
                 };
                 let ask = ui
                     .push_id(("track", i), |ui| {
-                        tracks::header(ui, header, &groups::shown(doc, i), &look)
+                        tracks::header(ui, header, &self.riding.shown(doc, i, self.cursor), &look)
                     })
                     .inner;
                 // The lower edge of the header changes the height.
@@ -2876,7 +2888,8 @@ impl Studio {
             self.answer(i, ask);
         }
         if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
-            self.commit_pending_mix();
+            self.settle_mix();
+            self.riding.let_go();
         }
         if let Some(a) = action {
             self.action(a);
