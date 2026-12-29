@@ -41,20 +41,39 @@ pub(super) struct Sight {
 }
 impl Sight {
     /// The frame at a point, exact also far into a long session.
-    fn frame(&self, x: f32) -> f64 {
+    pub fn frame(&self, x: f32) -> f64 {
         self.start + f64::from(x - self.left) / self.scale
+    }
+    pub fn x(&self, frame: u64) -> f32 {
+        self.left + ((frame as f64 - self.start) * self.scale) as f32
     }
     pub fn frames(&self, place: Rect) -> Range<u64> {
         self.frame(place.left()) as u64..self.frame(place.right()).ceil() as u64
     }
 }
 
-/// For the clips in view, those below them that they cross with.
-pub(super) fn crossings(
-    clips: &[Clip],
-    order: &[usize],
-    view: Range<u64>,
-) -> HashMap<usize, Vec<usize>> {
+/// Of these overlaps, those that are crossfades: the clips below each clip.
+pub(super) fn crossings(clips: &[Clip], pairs: &[(usize, usize)]) -> HashMap<usize, Vec<usize>> {
+    let mut out = HashMap::<_, Vec<_>>::new();
+    for &(above, below) in pairs {
+        if clips[above].crossfades(&clips[below]) {
+            out.entry(above).or_default().push(below);
+        }
+    }
+    out
+}
+/// Of these overlaps, those that hide a part: the clips above each clip.
+pub(super) fn covers(clips: &[Clip], pairs: &[(usize, usize)]) -> HashMap<usize, Vec<usize>> {
+    let mut out = HashMap::<_, Vec<_>>::new();
+    for &(above, below) in pairs {
+        if !clips[above].crossfades(&clips[below]) {
+            out.entry(below).or_default().push(above);
+        }
+    }
+    out
+}
+/// Every clip in view that lies on another, with the one below it.
+pub(super) fn overlaps(clips: &[Clip], order: &[usize], view: Range<u64>) -> Vec<(usize, usize)> {
     let end = |c: &Clip| c.start.saturating_add(c.frames);
     let layers = order.iter().enumerate();
     let seen = layers.filter(|&(_, &j)| clips[j].start < view.end && view.start < end(&clips[j]));
@@ -62,14 +81,11 @@ pub(super) fn crossings(
         .map(|(layer, &j)| (clips[j].start, layer, j))
         .collect::<Vec<_>>();
     seen.sort_unstable();
-    let mut out = HashMap::<_, Vec<_>>::new();
+    let mut out = Vec::new();
     for (n, &(_, layer, j)) in seen.iter().enumerate() {
         let near = seen[n + 1..].iter();
         for &(_, other, k) in near.take_while(|o| o.0 < end(&clips[j])) {
-            if clips[j].crossfades(&clips[k]) {
-                let (above, below) = if layer > other { (j, k) } else { (k, j) };
-                out.entry(above).or_default().push(below);
-            }
+            out.push(if layer > other { (j, k) } else { (k, j) });
         }
     }
     out
@@ -353,7 +369,9 @@ mod tests {
         let first = clip(80, 0, 10, 0, 100, 20, 0);
         let second = clip(90, 10, 90, 0, 100, 20, 0);
         let mut clips = vec![out.clone(), first, second];
-        let found = |clips: &[Clip], view| crossings(clips, &clip_view::order(clips), view);
+        let found = |clips: &[Clip], view| {
+            crossings(clips, &overlaps(clips, &clip_view::order(clips), view))
+        };
         let all = found(&clips, 0..200);
         assert_eq!((all.len(), &all[&1], &all[&2]), (2, &vec![0], &vec![0]));
         assert!(found(&clips, 0..70).is_empty());
