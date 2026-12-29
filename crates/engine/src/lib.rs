@@ -49,6 +49,7 @@ pub use stretch::{Automation, Moves, Thin};
 pub use strips::Strips;
 mod takes;
 pub use takes::Take;
+pub mod timecode;
 mod tracks;
 pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
 mod trim;
@@ -80,6 +81,8 @@ pub struct Session {
     pub tracks: Vec<Track>,
     #[serde(default, skip_serializing_if = "Grouping::is_plain")]
     pub grouping: Box<Grouping>,
+    #[serde(default, skip_serializing_if = "timecode::Timecode::is_plain")]
+    pub timecode: timecode::Timecode,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -278,6 +281,7 @@ impl Session {
             sample_rate: rate.ok_or("provide one or more WAV stems")?,
             tracks,
             grouping: Default::default(),
+            timecode: Default::default(),
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -367,6 +371,7 @@ impl Session {
         end: u64,
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
+        self.timecode.validate()?;
         self.check_strips()?;
         if let std::borrow::Cow::Owned(doc) = self.played()? {
             let mut player = doc.plan_heard(path, pool, audition, identities, end)?;
