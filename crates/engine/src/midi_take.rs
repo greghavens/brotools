@@ -144,6 +144,20 @@ fn voices(sheet: &Sheet, tick: u64) -> [Voice; 16] {
     all
 }
 
+/// The end of a note that waits for pedals.
+struct Waits {
+    note: usize,
+    /// Where the key was let go.
+    near: u64,
+    pedals: [u64; PEDALS.len()],
+}
+impl Waits {
+    fn stop(&self, end: u64) -> u64 {
+        let waits = self.pedals.into_iter().filter(|&p| p < end);
+        waits.fold(self.near, u64::max).min(end)
+    }
+}
+
 struct Writer<'a> {
     score: &'a Score,
     how: Overdub,
@@ -238,6 +252,9 @@ impl Writer<'_> {
         let mut pedal = [[0; PEDALS.len()]; 16];
         let mut late: [[Vec<usize>; PEDALS.len()]; 16] = Default::default();
         let mut undone = BTreeSet::new();
+        // The ends that wait for each pedal, by their place in `new`.
+        let mut waiting: [[Vec<usize>; PEDALS.len()]; 16] = Default::default();
+        let mut ended = BTreeMap::<usize, Waits>::new();
         // The last note of each key that was let go, and its end in `new`.
         let mut gone = BTreeMap::new();
         for &(at, bytes) in played {
@@ -260,8 +277,19 @@ impl Writer<'_> {
                         tick = tick.max(*wait);
                     } else {
                         // It goes up before it could go down.
-                        *wait = 0;
                         undone.extend(all.drain(..).filter(|&i| new[i].0.tick > tick));
+                        let never = std::mem::take(wait) > tick;
+                        for i in waiting[channel][foot].drain(..) {
+                            // What waited for it alone ends when it was let go.
+                            let Some(end) = ended.get_mut(&i).filter(|_| never) else {
+                                continue;
+                            };
+                            end.pedals[foot] = 0;
+                            let least = self.least(notes[end.note].start)?;
+                            let note = &mut notes[end.note];
+                            note.stop = end.stop(ticks.end).max(least).min(note.stop);
+                            new[i].0.tick = note.stop;
+                        }
                     }
                     if tick < ticks.end {
                         all.push(new.len());
@@ -275,8 +303,6 @@ impl Writer<'_> {
             }
             // Ends wait with the pedals. Strikes do not, or many short notes
             // would drive the channel further and further back.
-            let wait = pedal[channel].into_iter().filter(|&p| p < ticks.end);
-            let wait = wait.max().unwrap_or(0);
             let strikes = bytes[0] >> 4 == 9 && bytes[2] > 0;
             if let Some(n) = on.remove(&key) {
                 let off = match strikes {
@@ -286,7 +312,23 @@ impl Writer<'_> {
                 // It can last up to the end, where no other may begin.
                 let stop = match strikes {
                     true => tick,
-                    false => near.max(wait).min(ticks.end),
+                    false => {
+                        let end = Waits {
+                            note: n,
+                            near,
+                            pedals: pedal[channel],
+                        };
+                        let stop = end.stop(ticks.end);
+                        if stop > near {
+                            for (all, wait) in waiting[channel].iter_mut().zip(end.pedals) {
+                                if wait > near {
+                                    all.push(new.len());
+                                }
+                            }
+                            ended.insert(new.len(), end);
+                        }
+                        stop
+                    }
                 };
                 gone.insert(key, (n, new.len()));
                 self.lift(&mut notes, &mut new, n, stop, off)?;
