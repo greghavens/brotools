@@ -229,13 +229,16 @@ impl Writer<'_> {
         // the earliest place for its pedal.
         let (mut ends, mut pedal) = ([0; 16], [0; 16]);
         for &(at, bytes) in played {
-            let near = self.score.tick_at_frame(u64::try_from(at)?)?;
-            let tick = near.clamp(ticks.start, ticks.end - 1);
             let key = (bytes[0] & 15, bytes[1]);
+            let channel = usize::from(key.0);
+            // All of the channel waits with its pedal.
+            let wait = Some(pedal[channel]).filter(|&p| p < ticks.end);
+            let near = self.score.tick_at_frame(u64::try_from(at)?)?;
+            let near = near.max(wait.unwrap_or(0));
+            let tick = near.clamp(ticks.start, ticks.end - 1);
             if !is_note(bytes[0]) {
                 let mut tick = tick;
                 if bytes[0] >> 4 == 0xb && bytes[1] == 64 {
-                    let channel = usize::from(key.0);
                     let was = self.set.get(&(bytes[0], Some(64)));
                     let up = was.is_none_or(|data| data[1] < 64);
                     if up && bytes[2] >= 64 {
@@ -259,7 +262,7 @@ impl Writer<'_> {
                 // It can last up to the end, where no other may begin.
                 let stop = if strikes { tick } else { near.min(ticks.end) };
                 self.lift(&mut notes, &mut new, n, stop, off)?;
-                let end = &mut ends[usize::from(key.0)];
+                let end = &mut ends[channel];
                 *end = notes[n].stop.max(*end);
             }
             if strikes {
@@ -274,7 +277,7 @@ impl Writer<'_> {
             first.entry(kind(e)).or_insert(e.tick);
         }
         self.make_room(sheet, &room, ticks.end, &first);
-        // A pedal can have been put behind what was played after it.
+        // A channel that waits can be behind what others played after it.
         new.sort_by_key(|x| x.0.tick);
         let bounds = bounds(&new, notes.len());
         settle(self.score, sheet, &mut notes, &bounds)?;
