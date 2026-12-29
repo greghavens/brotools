@@ -353,6 +353,19 @@ impl Clock {
     pub fn lead(&self) -> Option<i64> {
         self.view(|v| v.lead())
     }
+    /// The lead holds from the very first captured frame. After a gap ahead of
+    /// what placed the take, it only holds from there.
+    pub fn unbroken(&self) -> bool {
+        self.view(|v| {
+            let Some((input, output)) = v.runs() else {
+                return false;
+            };
+            let first = v.input.first().is_some_and(|f| std::ptr::eq(f, input));
+            // Until the plug-in delay has passed, nothing of the timeline was
+            // played yet, so a gap there delays all of it.
+            first && output.began <= self.delay
+        })
+    }
     /// How capture ran against playback, once both have run long enough.
     pub fn warp(&self) -> Option<Warp> {
         self.view(|v| v.warp())
@@ -755,9 +768,26 @@ mod tests {
                 let late = if n < broken { 0. } else { 0.05 };
                 clock.playing(480, at(time + late), Duration::ZERO);
             }
+            // The first sample came before the gap that moved the rest.
+            assert_eq!(clock.unbroken(), clock.lead() == Some(0));
             clock.lead().unwrap()
         };
         assert_eq!((lead(2), lead(10), lead(500)), (2400, 0, 0));
+        // Within the plug-in delay, a gap holds up the whole timeline.
+        for (delay, whole) in [(960, true), (959, false)] {
+            let clock = Clock::new(48000, delay, false);
+            for n in 0..200 {
+                if n == 2 {
+                    clock.missed_output();
+                }
+                let at = |ms| clock.base + Duration::from_millis(ms);
+                clock.captured(n * 480, at(n * 10), Duration::ZERO);
+                let late = if n < 2 { 0 } else { 50 };
+                clock.playing(480, at(n * 10 + late), Duration::ZERO);
+            }
+            assert_eq!(clock.lead(), Some(2400 + delay as i64));
+            assert_eq!(clock.unbroken(), whole);
+        }
     }
     #[test]
     fn a_gap_after_the_estimates_settled_moves_a_long_take() {

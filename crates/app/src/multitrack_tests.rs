@@ -65,6 +65,10 @@ fn takes(done: Finished) -> Vec<TrackTake> {
     assert_eq!(done.errors, []);
     done.takes
 }
+/// The capture time in a file, if it has one.
+pub(crate) fn time(path: &Path) -> Option<u64> {
+    brotools_engine::WavBatch::inspect(&[path.to_owned()]).files[0].spot_frame
+}
 fn push(capture: &mut Capture, data: &[f32]) {
     capture.push(data, Instant::now(), Duration::ZERO);
 }
@@ -218,6 +222,7 @@ fn thirty_two_inputs_stay_aligned_at_every_rate() -> Result<()> {
         for (i, take) in takes.iter().enumerate() {
             assert_eq!((take.track, take.start, take.lead), (100 + i, 7000, 0));
             assert!(!take.partial);
+            assert_eq!(time(&take.path), Some(7000));
             check(&take.path, inputs[i], 0..total);
         }
         assert_eq!(takes.len(), 34);
@@ -270,6 +275,9 @@ fn an_overdub_of_the_session_itself_lands_on_the_same_samples() -> Result<()> {
         assert_eq!(take.pass_position().0, 5000 + (rig.now - early) as u64);
         let takes = takes(take.finish());
         assert!(takes.iter().all(|t| t.lead == early as i64), "{takes:?}");
+        // From before the start, by all that was captured ahead of it.
+        let first = 5000u64.checked_sub(early as u64);
+        assert!(takes.iter().all(|t| time(&t.path) == first), "{early}");
         let looped = replay(&takes[1], dir.path(), 5000, 35000)?;
         assert!(looped == audio[5000..], "{rate} Hz is not sample exact");
         // The other input was captured at the same instants.
@@ -299,6 +307,8 @@ fn looped_overdub_stops_itself_and_every_pass_lines_up() -> Result<()> {
     }
     assert_eq!(take.pass_position(), (14000, Some((3, 3))));
     let take = takes(take.finish()).remove(0);
+    // One file holds every pass, so its time is that of the first.
+    assert_eq!(time(&take.path), Some(2000 - take.lead as u64));
     let placed = take.placements(take.lead as u64 + 36000);
     assert_eq!(placed.len(), 3);
     for (i, p) in placed.iter().enumerate() {
@@ -335,9 +345,15 @@ fn a_seek_ends_the_take_where_the_timeline_broke() -> Result<()> {
         rig.step(&mut capture, Some(&mut renderer));
         thread::sleep(Duration::from_micros(200));
     }
+    let captured = take.frames();
     let take = takes(take.finish()).remove(0);
     let placed = take.placements(u64::MAX);
     assert_eq!((placed[0].start, placed[0].frames), (0, 81 * 128));
+    // Its first sample lies before the timeline, which no time can tell. All
+    // of the audio stays.
+    assert!(take.lead > 0 && take.notices.is_empty());
+    assert_eq!(time(&take.path), None);
+    assert_eq!(samples(&take.path).len() as u64, captured);
     Ok(())
 }
 
@@ -380,7 +396,7 @@ fn overload_cuts_every_track_at_the_same_frame() -> Result<()> {
     let (frames, written) = finish(capture, &mut queue, &shared, files);
     assert_eq!(frames, 8);
     for (path, inputs) in written.into_iter().zip(inputs) {
-        check(&path?, inputs, 0..8);
+        check(&path?.0, inputs, 0..8);
     }
     // A writer stalled for 1.5 seconds loses nothing at the real size.
     let armed = arm(&dir.path().join("."), &[Inputs::Mono(1); 32]);
@@ -611,7 +627,7 @@ fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     assert!(shared.failed.load(Acquire));
     let error = written[0].as_ref().unwrap_err();
     assert!(error.contains(&*kept.to_string_lossy()) && kept.is_file());
-    check(written[1].as_ref().unwrap(), Inputs::Mono(1), 0..9000);
+    check(&written[1].as_ref().unwrap().0, Inputs::Mono(1), 0..9000);
     Ok(())
 }
 
@@ -641,7 +657,7 @@ fn a_block_added_while_another_track_fails_is_kept() -> Result<()> {
     let (frames, written) = writer.join().unwrap();
     assert_eq!(frames, 200);
     for (i, path) in written.into_iter().enumerate() {
-        check(&path?, armed[i].inputs, 0..200);
+        check(&path?.0, armed[i].inputs, 0..200);
     }
     Ok(())
 }
@@ -670,7 +686,11 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
     assert!(exact.failed.load(Acquire) && exact.frames.load(Relaxed) == 100);
     let (frames, written) = finish(capture, &mut queue, &shared, files);
     assert_eq!(frames, 150);
-    check(written[0].as_ref().unwrap(), Inputs::Stereo(0, 1), 0..150);
+    check(
+        &written[0].as_ref().unwrap().0,
+        Inputs::Stereo(0, 1),
+        0..150,
+    );
     // Passes that just fit leave no room for an overdub's start.
     let passes = Some(Passes {
         frames: record::riff_limit(2),
@@ -821,6 +841,7 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
                 take.notices
                     .starts_with("input and output ran at different")
             );
+            assert_eq!(time(&take.path), None);
             assert_eq!(take.original, None);
             continue;
         }
@@ -892,11 +913,11 @@ fn one_failed_correction_leaves_every_track_as_captured() -> Result<()> {
     };
     let unwritten = Err("disk full".to_owned());
     let none = Reserved::default();
-    let fixed = correct(&vec![unwritten, Ok(good.clone())], warp, &none).unwrap();
-    assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.is_file());
+    let fixed = correct(&vec![unwritten, Ok((good.clone(), None))], warp, &none).unwrap();
+    assert!(fixed[0].is_none() && fixed[1].as_ref().unwrap().0.0.is_file());
     let before = std::fs::read_dir(dir.path())?.count();
     let missing = dir.path().join("Missing.wav");
-    assert!(correct(&vec![Ok(good), Ok(missing)], warp, &none).is_none());
+    assert!(correct(&vec![Ok((good, None)), Ok((missing, None))], warp, &none).is_none());
     assert_eq!(std::fs::read_dir(dir.path())?.count(), before);
     Ok(())
 }
@@ -1080,5 +1101,144 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
         let held = samples(&take.path).len() as u64;
         assert_eq!(take.placements(held)[0].frames, 2400);
     }
+    Ok(())
+}
+
+#[test]
+fn each_file_of_a_drifting_take_has_its_own_time() -> Result<()> {
+    let cases = [(None, 48048.), (Some(5), 48048.), (Some(900), 48048.)];
+    // The last one runs at another rate than it says, so nothing is sure.
+    for (gap, real) in cases.into_iter().chain([(None, 48240.)]) {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let clock = Arc::new(Clock::new(48000, 0, true));
+        let link = Some(clock.clone());
+        let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 90_000, None, link)?;
+        let epoch = Instant::now() + Duration::from_secs(1);
+        // The input runs fast, from a second before playback.
+        for n in 0..1100u64 {
+            if gap == Some(n) {
+                take.shared.fault(ErrorKind::Xrun);
+            }
+            let at = epoch + Duration::from_secs_f64((n * 480) as f64 / real);
+            capture.push(&[0.25; 480], at, Duration::ZERO);
+            if n >= 100 {
+                clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+        let take = takes(take.finish()).remove(0);
+        // What was lost ahead of the take makes its first sample older than
+        // the rest tells. A later loss does not.
+        let known = gap != Some(5) && real < 48100.;
+        let near = |path: &Path| match time(path) {
+            Some(at) => {
+                // The copy has some silence ahead of the first sound.
+                let quiet = samples(path).iter().take_while(|x| **x < 0.125).count();
+                known && (at + quiet as u64).abs_diff(42_000) < 2
+            }
+            None => !known,
+        };
+        // Capture began a second ahead, however fast it ran.
+        assert!(near(&take.path), "{gap:?} {:?}", time(&take.path));
+        assert_eq!(take.original.is_none(), gap == Some(900) || real > 48100.);
+        if let Some(raw) = &take.original {
+            assert!(near(raw), "{:?}", time(raw));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_time_lies_within_the_first_day() -> Result<()> {
+    let day = 86_400 * 48000;
+    for (start, own) in [(day - 1, Some(day - 1)), (day, None)] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, start, None, None)?;
+        push(&mut capture, &block(1, 0..500));
+        let take = takes(take.finish()).remove(0);
+        assert_eq!((time(&take.path), take.notices.as_str()), (own, ""));
+        // Not even one that no reader would take.
+        let named = std::fs::read(&take.path)?[12..16] == *b"bext";
+        assert_eq!(named, own.is_some());
+        check(&take.path, Inputs::Mono(0), 0..500);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_writer_that_failed_once_writes_no_more() -> Result<()> {
+    /// Its seeks fail once told to.
+    struct Stuck<'a>(std::io::Cursor<Vec<u8>>, &'a std::cell::Cell<bool>);
+    impl Write for Stuck<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Seek for Stuck<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            if self.1.get() {
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            self.0.seek(to)
+        }
+    }
+    let (good, bad) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let take = |stuck| WavTake::new(Stuck(Default::default(), stuck), 1, 48000);
+    let mut writers = [Some(take(&bad)?), Some(take(&good)?)];
+    let mut faults = [None, None];
+    flush(&mut writers, &mut faults);
+    assert!(writers.iter().all(Option::is_some) && faults == [None, None]);
+    bad.set(true);
+    flush(&mut writers, &mut faults);
+    // Gone before another sample can land in the header.
+    assert!(writers[0].is_none() && writers[1].is_some());
+    let told = faults[0].take().unwrap();
+    assert!(told.contains("header was not updated"), "{told}");
+    assert_eq!(faults[1], None);
+    Ok(())
+}
+
+#[test]
+fn drift_too_small_to_correct_still_tells_when_capture_began() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let clock = Arc::new(Clock::new(48000, 0, true));
+    let link = Some(clock.clone());
+    let (take, mut capture) = Multitrack::prepare(&armed, 1, 48000, 48_000, None, link)?;
+    let epoch = Instant::now() + Duration::from_secs(1);
+    for n in 0..400u64 {
+        let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48004.8);
+        capture.push(&[0.25; 480], at, Duration::ZERO);
+        if n >= 100 {
+            clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+        }
+    }
+    let take = takes(take.finish()).remove(0);
+    // The first estimates alone would place it before the timeline.
+    assert!(take.lead > 48_000 && take.original.is_none());
+    assert_eq!((time(&take.path), take.notices.as_str()), (Some(0), ""));
+    Ok(())
+}
+
+#[test]
+fn the_time_goes_to_the_recording_and_not_to_its_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (mut capture, mut queue, shared, files) = queued(&armed, 9000);
+    push(&mut capture, &block(4, 0..500));
+    let (_, mut written) = finish(capture, &mut queue, &shared, files);
+    let (path, file) = written.remove(0)?;
+    // Meanwhile another recording gets the name.
+    let moved = dir.path().join("Moved.wav");
+    std::fs::rename(&path, &moved)?;
+    std::fs::copy(&moved, &path)?;
+    brotools_engine::stamp(&file.unwrap(), 700)?;
+    assert_eq!((time(&path), time(&moved)), (None, Some(700)));
+    check(&moved, Inputs::Mono(0), 0..500);
     Ok(())
 }

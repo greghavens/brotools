@@ -2,7 +2,7 @@
 use super::*;
 use brotools_engine::{Input, Pan, Track};
 use listen::{Ear, Intake};
-use multitrack::tests::{Rig, backing, signal};
+use multitrack::tests::{Rig, backing, signal, time};
 use stage::Stage;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -1546,6 +1546,64 @@ fn a_stop_from_a_surface_comes_before_a_later_record() -> Result<()> {
             assert_eq!(live.unused(), !first);
             desk.land();
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn recordings_tell_when_they_were_made_wherever_the_clips_go() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let made = |desk: &Desk, clip: &Clip| time(&desk.dir.path().join(&clip.media));
+    desk.arm(&[1, 3]);
+    desk.studio.cursor = 9000;
+    desk.record()?;
+    desk.step(60);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let taken = [1, 3].map(|i| desk.clips(i)[0].clone());
+    for clip in &taken {
+        // The file holds more ahead of the clip, and tells of its own start.
+        assert_eq!((clip.start, clip.offset > 0), (9000, true));
+        assert_eq!(made(&desk, clip), Some(9000 - clip.offset));
+    }
+    // Moved before the session is ever saved with it.
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.tracks[1].clips[0].start += 12_345;
+    let path = desk.dir.path().join("Moved.brotools");
+    desk.studio.save_native(doc, path.clone())?;
+    let moved = Session::load(&path)?.tracks[1].clips[0].clone();
+    assert_eq!((moved.start, &moved.media), (21_345, &taken[0].media));
+    assert_eq!(made(&desk, &moved), Some(9000 - taken[0].offset));
+
+    // Every pass of a loop, counted from the first.
+    looped(&mut desk, 9000..57000, 420)?;
+    let doc = desk.studio.doc.clone().unwrap();
+    let mut passes = doc.tracks.iter().filter(|t| t.name.starts_with("Kick"));
+    let pass = |t: &Track| t.clips.iter().find(|c| c.start == 9000).cloned();
+    let clips = passes.by_ref().filter_map(pass).collect::<Vec<_>>();
+    assert_eq!(clips.len(), 2);
+    let first = clips.iter().map(|c| c.offset).min().unwrap();
+    for clip in &clips {
+        assert_eq!(made(&desk, clip), Some(9000 - first));
+        assert_eq!((clip.offset - first) % 48000, 0);
+    }
+
+    // Punches share a recording that began with the pass.
+    desk.studio.span = None;
+    desk.studio.cursor = 60_000;
+    quick(&mut desk)?;
+    desk.step(20);
+    punch(&mut desk, 20)?;
+    desk.step(20);
+    punch(&mut desk, 20)?;
+    desk.step(10);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let punches = desk.clips(1).iter().filter(|c| c.start > 60_000);
+    let punches = punches.cloned().collect::<Vec<_>>();
+    assert_eq!(punches.len(), 2);
+    for clip in &punches {
+        assert_eq!(made(&desk, clip), Some(clip.start - clip.offset));
     }
     Ok(())
 }
