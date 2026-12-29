@@ -42,9 +42,11 @@ pub(super) enum Tool {
     Trim,
     Select,
     Grab,
+    /// Draws notes. Clips have nothing for it.
+    Pencil,
 }
 impl Tool {
-    pub const ALL: [(Self, &str, &str, egui::Key); 5] = [
+    pub const ALL: [(Self, &str, &str, egui::Key); 6] = [
         (
             Self::Zoom,
             "Zoom",
@@ -75,6 +77,12 @@ impl Tool {
             "F9 · Top half selects, bottom half grabs, ends trim, top corners fade",
             egui::Key::F9,
         ),
+        (
+            Self::Pencil,
+            "Pencil",
+            "F10 · Draw notes, Alt-click to erase · again or right-click for shapes",
+            egui::Key::F10,
+        ),
     ];
 }
 
@@ -87,6 +95,7 @@ pub(super) enum Zone {
     Select,
     Grab,
     Zoom,
+    Nothing,
 }
 impl Zone {
     pub fn cursor(self) -> egui::CursorIcon {
@@ -98,6 +107,7 @@ impl Zone {
             Self::Select => egui::CursorIcon::Text,
             Self::Grab => egui::CursorIcon::Grab,
             Self::Zoom => egui::CursorIcon::ZoomIn,
+            Self::Nothing => egui::CursorIcon::NotAllowed,
         }
     }
 }
@@ -105,6 +115,7 @@ impl Zone {
 pub(super) fn zone(tool: Tool, clip: Option<Rect>, at: Pos2) -> Zone {
     match (tool, clip) {
         (Tool::Zoom, _) => Zone::Zoom,
+        (Tool::Pencil, _) => Zone::Nothing,
         (Tool::Select, _) | (_, None) => Zone::Select,
         (Tool::Grab, _) => Zone::Grab,
         (Tool::Trim, Some(r)) if at.x < r.center().x => Zone::TrimStart,
@@ -232,6 +243,16 @@ impl Span {
     pub fn tracks(&self) -> std::ops::RangeInclusive<usize> {
         self.anchor.0.min(self.head.0)..=self.anchor.0.max(self.head.0)
     }
+    /// The part from the first to the last of its tracks that are in view.
+    pub fn within(&self, seen: impl Fn(usize) -> bool) -> Option<Self> {
+        let first = self.tracks().find(|t| seen(*t))?;
+        let last = self.tracks().rev().find(|t| seen(*t))?;
+        let whole = (first..=last) == self.tracks();
+        Some(match whole {
+            true => self.clone(),
+            false => Self::over(first..=last, &self.range()),
+        })
+    }
 }
 
 /// A drag in progress.
@@ -293,6 +314,8 @@ pub(super) mod tests {
             assert_eq!(zone(Tool::Select, Some(r), p), Zone::Select);
             assert_eq!(zone(Tool::Grab, Some(r), p), Zone::Grab);
             assert_eq!(zone(Tool::Zoom, Some(r), p), Zone::Zoom);
+            assert_eq!(zone(Tool::Pencil, Some(r), p), Zone::Nothing);
+            assert_eq!(zone(Tool::Pencil, None, p), Zone::Nothing);
         }
         assert_eq!(zone(Tool::Trim, Some(r), pos2(190., 5.)), Zone::TrimStart);
         assert_eq!(zone(Tool::Trim, Some(r), pos2(210., 5.)), Zone::TrimEnd);

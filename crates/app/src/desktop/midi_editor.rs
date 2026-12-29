@@ -19,6 +19,8 @@ pub(super) struct Editors {
     next: u64,
     /// What is chosen on the tracks of the Edit window.
     pub edit: Hand,
+    /// What the Pencil of the Edit window draws.
+    pub shape: Shape,
     pub held: Option<Held>,
     pub spot: Option<Spot>,
     /// The insertion point as a tick, and the cursor that stands for it. The
@@ -38,6 +40,9 @@ pub(super) struct Editors {
     /// The window that notes were chosen in last, and how often anything had
     /// been chosen in the Edit window then.
     recent: Option<(u64, Elsewhere)>,
+    /// The hand of the Edit window or a whole MIDI Editor is taken out, to work
+    /// with it and the session at once.
+    pub away: bool,
     /// Where the notes are that an operation changed.
     pub changed: std::cell::RefCell<Option<BTreeSet<roll::Id>>>,
 }
@@ -124,7 +129,7 @@ enum Scrolling {
 pub(super) struct Editor {
     pub id: u64,
     /// Follows the Edit window. Only one window does.
-    target: bool,
+    pub target: bool,
     pub shown: BTreeSet<usize>,
     pub pencil: BTreeSet<usize>,
     pub hand: Hand,
@@ -266,18 +271,20 @@ impl Studio {
     }
     /// Notes that came back in the windows are no new choice there. Those of
     /// this window were the last one.
-    pub(super) fn recall_window(&mut self, id: Option<u64>) {
+    pub(super) fn recall_window(&mut self, recent: Option<(u64, bool)>) {
         for ed in &mut self.editors.open {
             ed.turned = ed.hand.turn;
         }
-        if let Some(id) = id {
-            self.editors.recent = Some((id, self.elsewhere()));
+        self.editors.recent = recent.map(|(id, _)| (id, self.elsewhere()));
+        if recent.is_some_and(|(_, last)| !last) {
+            self.picked();
         }
     }
-    /// The window that notes were chosen in after anything else.
-    pub(super) fn last_window(&self) -> Option<u64> {
+    /// The window that notes were chosen in last, and whether that was after
+    /// anything else.
+    pub(super) fn recent_window(&self) -> Option<(u64, bool)> {
         let (id, then) = self.editors.recent.as_ref()?;
-        (*then == self.elsewhere()).then_some(*id)
+        Some((*id, *then == self.elsewhere()))
     }
     /// The user chose tracks, clips or time in the Edit window, the same ones
     /// again included.
@@ -371,20 +378,28 @@ impl Studio {
         let mut space = false;
         if free {
             let mut hand = std::mem::take(&mut self.editors.edit);
+            self.editors.away = true;
             self.spot_note(ctx, None, &mut hand);
             self.editors.edit = hand;
+            self.editors.away = false;
         }
+        // The keys of the Edit window work beside the mixer too.
+        self.note_choice();
         let mut n = 0;
         while n < self.editors.open.len() {
             let mut ed = self.editors.open.remove(n);
             let id = ed.id;
+            self.editors.away = true;
             let stays = self.midi_window(ctx, &mut ed, free, &mut space);
+            self.editors.away = false;
             self.note_turn(&mut ed);
             // Opening another session closes every window at once.
             if stays && self.doc.is_some() {
                 self.editors.open.insert(n, ed);
                 n += 1;
             }
+            // Its edits are steps of their own, whatever the main window shows.
+            self.note_choice();
             if self
                 .editors
                 .spot
@@ -523,14 +538,6 @@ impl Studio {
                     }
                 }
             }
-            if !i.modifiers.is_none() {
-                return;
-            }
-            for (mode, .., key) in Mode::ALL {
-                if i.key_pressed(key) {
-                    ed.mode = mode;
-                }
-            }
             for (kit, key) in [
                 (Kit::Zoom, Key::F5),
                 (Kit::Trim, Key::F6),
@@ -539,8 +546,20 @@ impl Studio {
                 (Kit::Smart, Key::F9),
                 (Kit::Pencil, Key::F10),
             ] {
-                if i.key_pressed(key) {
+                // The same key goes through the shapes.
+                for _ in 0..window::presses(i, key) {
+                    if kit == Kit::Pencil && ed.kit == kit {
+                        ed.shape = ed.shape.next();
+                    }
                     ed.kit = kit;
+                }
+            }
+            if !i.modifiers.is_none() {
+                return;
+            }
+            for (mode, .., key) in Mode::ALL {
+                if i.key_pressed(key) {
+                    ed.mode = mode;
                 }
             }
         });
@@ -1006,7 +1025,7 @@ impl Studio {
             kit: ed.kit,
             shape: ed.shape,
             snap: gridded.then_some(&nearest),
-            grid,
+            line: &|t| grid.edges(&(t..=t), &bars).get(1).map_or(u64::MAX, |l| *l),
             length: ed.length,
             velocity: ed.velocity,
         };
@@ -1962,12 +1981,20 @@ fn values(ui: &mut egui::Ui, value: &mut Value) {
     }
 }
 fn shapes(ui: &mut egui::Ui, ed: &mut Editor) {
+    if pencils(ui, &mut ed.shape) {
+        ed.kit = Kit::Pencil;
+    }
+}
+/// The shapes of the Pencil. Returns whether one was chosen.
+pub(super) fn pencils(ui: &mut egui::Ui, now: &mut Shape) -> bool {
+    let mut chosen = false;
     for (shape, name) in Shape::ALL {
-        if ui.selectable_label(ed.shape == shape, name).clicked() {
-            (ed.kit, ed.shape) = (Kit::Pencil, shape);
+        if ui.selectable_label(*now == shape, name).clicked() {
+            (*now, chosen) = (shape, true);
             ui.close();
         }
     }
+    chosen
 }
 fn midi_modes(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
     well(ui, at(o, 4., 6., 31., 103.));

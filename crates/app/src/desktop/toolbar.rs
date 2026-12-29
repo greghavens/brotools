@@ -130,14 +130,29 @@ impl Studio {
                 self.tool = tool;
             }
         }
-        for (art, name, left) in [
-            ("tool-scrubber", "Scrubber", 168.),
-            ("tool-pencil", "Pencil", 206.),
-        ] {
-            let place = at(o, 13., left + 2., 33., 34.);
-            key(ui, place, Key::new(name, name).enabled(false));
-            icons::mark(ui, place, art, LABEL.gamma_multiply(0.4));
+        let place = at(o, 13., 170., 33., 34.);
+        key(ui, place, Key::new("Scrubber", "Scrubber").enabled(false));
+        icons::mark(ui, place, "tool-scrubber", LABEL.gamma_multiply(0.4));
+        let place = at(o, 13., 208., 33., 34.);
+        let on = self.tool == Tool::Pencil;
+        let press = key(
+            ui,
+            place,
+            Key::new("Pencil", help(Tool::Pencil)).lit(on, BLUE),
+        );
+        let art = match self.editors.shape {
+            roll::Shape::Free => "tool-pencil",
+            _ => "tool-pencil-line",
+        };
+        icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+        if press.clicked() {
+            self.tool = Tool::Pencil;
         }
+        egui::Popup::context_menu(&press).show(|ui| {
+            if midi_editor::pencils(ui, &mut self.editors.shape) {
+                self.tool = Tool::Pencil;
+            }
+        });
         self.toggle_button(ui, at(o, 55., 6., 20., 31.));
         let place = at(o, 55., 114., 20., 31.);
         let on = self.view == mix::View::Mix;

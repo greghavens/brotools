@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, VecDeque};
 #[derive(Default)]
 struct Choice {
     key: Key,
-    edit: Hand,
-    windows: Vec<(u64, Hand)>,
+    edit: Arc<Hand>,
+    windows: Vec<(u64, Arc<Hand>)>,
 }
 /// Tells two of them apart without going through every chosen note. A hand
 /// counts its turns, and its notes only become fewer without one.
@@ -22,8 +22,9 @@ struct Key {
     cursor: Option<u64>,
     edit: (u64, usize),
     windows: Vec<(u64, u64, usize)>,
-    /// The MIDI Editor whose notes were chosen last of all.
-    last: Option<u64>,
+    /// The MIDI Editor notes were chosen in last, and whether nothing was
+    /// chosen in the Edit window since.
+    recent: Option<(u64, bool)>,
 }
 pub(super) struct Recalled(Arc<Choice>);
 #[derive(Default)]
@@ -50,20 +51,35 @@ impl Studio {
             windows: windows
                 .map(|e| (e.id, e.hand.turn, e.hand.chosen.len()))
                 .collect(),
-            last: self.last_window(),
+            recent: self.recent_window(),
         }
     }
     /// Look at the selection, and keep it with the steps made since last time.
     pub(super) fn note_choice(&mut self) {
+        // A window that is being drawn is not in the list.
+        if self.editors.away {
+            return;
+        }
         let key = self.choice_key();
         let before = self.choices.now.clone();
         if key != before.key {
-            let windows = self.editors.open.iter();
-            self.choices.now = Arc::new(Choice {
-                key,
-                edit: self.editors.edit.clone(),
-                windows: windows.map(|e| (e.id, e.hand.clone())).collect(),
-            });
+            // Notes can be many, so each choice of them is kept once.
+            let edit = match key.edit == before.key.edit {
+                true => before.edit.clone(),
+                false => Arc::new(self.editors.edit.at_rest()),
+            };
+            let kept = |e: &midi_editor::Editor| {
+                let old = before.key.windows.iter().position(|w| w.0 == e.id);
+                let same =
+                    |i: &usize| before.key.windows[*i] == (e.id, e.hand.turn, e.hand.chosen.len());
+                let hand = match old.filter(same) {
+                    Some(i) => before.windows[i].1.clone(),
+                    None => Arc::new(e.hand.at_rest()),
+                };
+                (e.id, hand)
+            };
+            let windows = self.editors.open.iter().map(kept).collect();
+            self.choices.now = Arc::new(Choice { key, edit, windows });
         }
         let (done, revision) = (self.history.done(), self.history.revision());
         let all = &mut self.choices;
@@ -108,26 +124,31 @@ impl Studio {
             let track = doc.tracks.get(*t).filter(|_| board::seen(&doc, *t));
             track.is_some_and(|t| *c < t.clips.len())
         };
-        let inside = |s: &tools::Span| *s.tracks().end() < tracks;
+        let in_view = |s: &tools::Span| s.within(|t| t < tracks && board::seen(&doc, t));
         self.selection = key.selection.filter(there);
-        self.span = key.span.clone().filter(inside);
-        self.editing.made = key.made.clone().filter(inside);
+        self.span = key.span.as_ref().and_then(in_view);
+        self.editing.made = key.made.as_ref().and_then(in_view);
         // A track alone is let go, as by any other edit.
         let any = self.selection.is_some() || self.span.is_some();
-        self.paste_target = key.target.filter(|t| any && *t < tracks);
+        self.paste_target = key.target;
+        let seen = |t: &usize| any && *t < tracks && board::seen(&doc, *t);
+        self.paste_target = self.paste_target.filter(seen);
         let still = self.playback.is_none() || self.paused;
         if let Some(cursor) = key.cursor.filter(|_| still) {
             self.cursor = cursor.min(self.end);
         }
         self.settle_point();
-        self.editors.edit.again(&to.edit, &doc, |_| true);
+        let seen = |t| t < tracks && board::seen(&doc, t);
+        self.editors.edit.again(&to.edit, &doc, seen);
+        let every = self.instruments();
+        self.editors.edit.leave_hidden(&every, seen);
         for ed in &mut self.editors.open {
             if let Some((_, hand)) = to.windows.iter().find(|w| w.0 == ed.id) {
                 let shown: &BTreeSet<usize> = &ed.shown;
                 ed.hand.again(hand, &doc, |t| shown.contains(&t));
             }
         }
-        self.recall_window(key.last);
+        self.recall_window(key.recent);
         self.note_choice();
     }
 }
