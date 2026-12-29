@@ -276,6 +276,10 @@ fn the_closest_bar_is_told_without_rounding() -> Result<()> {
     for to in [18_030, 18_059, 18_100] {
         assert_eq!(begins(&doc, to)?, 18_059);
     }
+    // Behind the last tick there is, no bar follows.
+    let mut doc = session(48_000);
+    midi(&mut doc).ppq = 28_800;
+    assert!(begins(&doc, 15_372_286_728_091_293_013).is_err());
     Ok(())
 }
 #[test]
