@@ -338,7 +338,7 @@ fn controllers_alone_are_copied_cleared_and_pasted() -> Result<()> {
     let pan = doc.copy_controllers(0, range.clone(), Moves::Pan)?;
     assert!(!pan.is_empty());
     // The pan at the target goes, its volume and all notes stay.
-    assert!(doc.paste_notes(0, frames(960, 1_200), &pan, Paste::Controllers)?);
+    assert!(doc.paste_controllers(0, frames(960, 1_200), &pan)?);
     assert!(has(&doc, 0, &event(960, 0xb0, &[10, 20])));
     assert!(has(&doc, 0, &event(1_020, 0xb0, &[42, 5])));
     assert!(!has(&doc, 0, &more[5]) && has(&doc, 0, &more[6]));
@@ -458,10 +458,10 @@ fn a_part_put_back_in_its_place_changes_nothing() -> Result<()> {
         next.paste_notes(0, frames(from, to), &own, Paste::Replace)?;
         assert_eq!(next, doc, "{from} {to}");
         let own = next.copy_controllers(0, frames(from, to), Moves::All)?;
-        next.paste_notes(0, frames(from, to), &own, Paste::Controllers)?;
+        next.paste_controllers(0, frames(from, to), &own)?;
         assert_eq!(next, doc, "controllers {from} {to}");
         let all = next.copy_notes(0, frames(from, to))?;
-        next.paste_notes(0, frames(from, to), &all, Paste::Controllers)?;
+        next.paste_controllers(0, frames(from, to), &all)?;
         assert_eq!(next, doc, "mixed {from} {to}");
     }
     Ok(())
@@ -514,14 +514,11 @@ fn controllers_go_only_for_what_comes_in() -> Result<()> {
     // The one copied controller does not fit in here.
     let mut next = doc.clone();
     let tail = doc.copy_controllers(0, frames(0, 100), Moves::All)?;
-    assert!(!next.paste_notes(1, frames(0, 50), &tail, Paste::Controllers)?);
+    assert!(!next.paste_controllers(1, frames(0, 50), &tail)?);
     assert_eq!(next, doc);
     // Of a mixed phrase only the controllers are taken.
     let all = doc.copy_notes(2, frames(0, 50))?;
-    let mut other = doc.clone();
-    assert!(next.paste_notes(1, frames(0, 50), &all, Paste::Controllers)?);
-    assert!(other.paste_phrase(1, 0, &all, Paste::Controllers)?);
-    assert_eq!(next, other);
+    assert!(next.paste_controllers(1, frames(0, 50), &all)?);
     let events = &next.tracks[1].midi.as_ref().unwrap().events;
     assert!(
         [&own[0], &own[2], &own[3], &mixed[2]]
@@ -534,5 +531,30 @@ fn controllers_go_only_for_what_comes_in() -> Result<()> {
             .any(|e| events.contains(e))
     );
     assert_eq!(notes(&next, 1), [(5, 20, 60)]);
+    Ok(())
+}
+#[test]
+fn controllers_keep_their_time_at_another_tempo() -> Result<()> {
+    // Half as fast from tick 960 on, where a tick is 100 frames.
+    let more = [
+        event(0, 0xb0, &[1, 10]),
+        event(240, 0xb0, &[1, 20]),
+        mark(960, 0x51, &[0x0f, 0x42, 0x40]),
+        event(1_300, 0xb0, &[1, 99]),
+    ];
+    let mut doc = session(vec![track(&[], &more)])?;
+    let at = |doc: &Session| {
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        let own = events.iter().filter(|e| e.status == 0xb0);
+        own.map(|e| (e.tick, e.data[1])).collect::<Vec<_>>()
+    };
+    let own = doc.copy_controllers(0, frames(0, 480), Moves::All)?;
+    assert!(doc.paste_controllers(0, 48_000..72_000, &own)?);
+    // The one behind the end of the range is still there.
+    let wanted = [(0, 10), (240, 20), (960, 10), (1_080, 20), (1_300, 99)];
+    assert_eq!(at(&doc), wanted);
+    assert!(doc.paste_controllers(0, 48_000..96_000, &own)?);
+    let twice = [(1_200, 10), (1_320, 20)];
+    assert_eq!(at(&doc), [&wanted[..4], &twice].concat());
     Ok(())
 }
