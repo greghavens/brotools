@@ -976,6 +976,9 @@ impl Studio {
         rows: &[(usize, Rect)],
         across: bool,
     ) {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.board.drag = None;
+        }
         let (Some(held), Some(doc)) = (self.board.drag, &self.doc) else {
             return;
         };
