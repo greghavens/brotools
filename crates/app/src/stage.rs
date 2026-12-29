@@ -165,6 +165,8 @@ impl Trouble {
 #[derive(Default)]
 pub struct Count {
     pub frames: u64,
+    /// Evenly spread over them.
+    pub beats: u64,
     /// Heard meanwhile, from the first of them on.
     pub player: Option<Player>,
 }
@@ -173,6 +175,7 @@ impl From<u64> for Count {
     fn from(frames: u64) -> Self {
         Self {
             frames,
+            beats: 0,
             player: None,
         }
     }
@@ -353,7 +356,8 @@ impl Stage {
                 self.programs.give_back(old);
             }
             self.leaving = self.now.replace(new);
-            if let Some(old) = &self.leaving {
+            if let (Some(new), Some(old)) = (&mut self.now, &mut self.leaving) {
+                new.take_over(old);
                 old.ctrl.retire.store(true, Relaxed);
             }
         }
@@ -374,7 +378,7 @@ impl Stage {
         let mut voices = [&mut self.voice, &mut self.before, &mut self.fresh];
         let whole = self.line.whole(|| {
             for p in players.iter_mut().filter_map(|p| p.as_mut()) {
-                p.player.look();
+                p.players().for_each(Player::look);
             }
             #[cfg(test)]
             if let Some(meddle) = self.meddle.take() {
@@ -386,7 +390,7 @@ impl Stage {
         });
         if whole {
             for p in players.into_iter().flatten() {
-                p.player.accept();
+                p.players().for_each(Player::accept);
             }
             for voice in voices.into_iter().flatten() {
                 voice.strips.accept();
@@ -623,9 +627,9 @@ impl Out {
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
         program.follows = follows;
-        program.player.lead();
         program.cue = cue;
         program.count(count);
+        program.players().for_each(Player::lead);
         self.programs.send(Box::new(program))?;
         Ok(playback)
     }
