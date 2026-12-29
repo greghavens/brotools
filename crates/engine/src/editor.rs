@@ -499,6 +499,35 @@ impl Session {
     }
 }
 
+/// The same path for the same file, there or not, even if its folders are gone.
+/// A link at its very end is kept as it is.
+pub(super) fn whole(path: &Path) -> PathBuf {
+    let mut base = parent(path);
+    let real = loop {
+        if let Ok(real) = base.canonicalize() {
+            break real;
+        }
+        match base.parent() {
+            Some(up) if up != Path::new("") => base = up,
+            // Nothing of a relative path is there.
+            Some(_) => break std::env::current_dir().unwrap_or_default(),
+            None => break base.to_owned(),
+        }
+    };
+    let rest = path.strip_prefix(base).unwrap_or(path);
+    let mut out = real;
+    for part in rest.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
+}
+
 /// Held while a file is replaced. Every window of this computer that saves to
 /// the same file waits for the same lock, which lies outside the user's folder.
 fn turn(path: &Path) -> Result<std::fs::File> {
@@ -666,16 +695,8 @@ impl History {
     /// Files the document or an undo step still refers to, present or not.
     pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
         let paths = self.media(current).map(|f| f.0).collect::<HashSet<_>>();
-        let whole = |path: &Path| {
-            let source = parent(project).join(path);
-            Some(
-                parent(&source)
-                    .canonicalize()
-                    .ok()?
-                    .join(source.file_name()?),
-            )
-        };
-        paths.into_iter().filter_map(whole).collect()
+        let paths = paths.into_iter().map(|p| parent(project).join(p));
+        paths.map(|p| whole(&p)).collect()
     }
 
     /// A missing take may still be required by the document or an undo step.
