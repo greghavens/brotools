@@ -37,7 +37,8 @@ struct Hold {
     rest: Ride,
     hands: Hands,
     open: bool,
-    /// It was made ready for a pass that has not begun. Nothing is written yet.
+    /// The stream does not play by it yet, as the pass has not begun or there was
+    /// no room for the curves. Nothing is written yet.
     fresh: bool,
     /// Until then a fader without automation is moved in the session itself.
     /// This is where it stood, unless that edit is done.
@@ -76,8 +77,8 @@ pub(super) struct Riding {
     holds: Vec<Hold>,
     /// How far the pass has been followed, and the turns of the loop by then.
     place: Option<(u64, u64)>,
-    /// Where a pause ended, and the turns by then.
-    resumed: Option<(u64, u64)>,
+    /// Where the pass began or a pause ended, and the turns by then.
+    first: Option<(u64, u64)>,
     /// Tracks in write mode that a pass has written. Another one would erase
     /// it, so they go on in touch mode.
     punched: BTreeSet<usize>,
@@ -87,8 +88,9 @@ pub(super) struct Riding {
     tails: Option<Vec<(usize, bool, Ride)>>,
     /// The curves that the stream plays by.
     sent: Vec<Points>,
-    /// It could not take others yet.
-    late: bool,
+    /// Tracks whose next one it could not take yet. The next frame of the window
+    /// tries again, once it knows how far the old ones were heard.
+    late: BTreeSet<usize>,
     /// Whose controls are being moved.
     pub hand: Hand,
 }
@@ -96,13 +98,13 @@ impl Riding {
     /// A new stream plays by the curves of this session.
     pub fn fresh(&mut self, heard: &Session) {
         self.sent = curves(&heard.tracks);
-        self.late = false;
+        self.late.clear();
     }
     /// This stream plays, in place of another one if that `goes_on` in it.
     pub fn begin(&mut self, ctrl: &Arc<Control>, goes_on: bool) {
         self.of = Some(ctrl.clone());
         if !goes_on {
-            (self.place, self.resumed, self.spent) = (None, None, false);
+            (self.place, self.first, self.spent) = (None, None, false);
         }
     }
     /// The session has other tracks. `places` has the new place of each.
@@ -137,6 +139,12 @@ impl Riding {
             true => AutomationMode::Touch,
             false => doc.tracks[i].props.automation.mode,
         }
+    }
+    /// Whether the stream still has to be told of the last move of this fader.
+    /// That of a VCA master is heard on others.
+    fn is_late(&self, doc: &Session, i: usize) -> bool {
+        let leads = doc.tracks[i].kind() == Kind::Vca && !self.late.is_empty();
+        leads || self.late.contains(&i)
     }
     fn open(&self, i: usize) -> Option<&Hold> {
         self.holds.iter().find(|h| h.open && h.track == i)
@@ -259,7 +267,7 @@ impl Studio {
             }
             _ => None,
         };
-        let mut began = false;
+        let mut touched = Vec::new();
         for n in doc.followers(i, Attribute::Volume) {
             if !self.riding.mode(doc, n).writes() {
                 continue;
@@ -270,15 +278,21 @@ impl Studio {
                     fresh,
                     ..new(n, level, at)
                 });
-                began = true;
+                touched.push(n);
             }
             let mut open = self.riding.holds.iter_mut().filter(|h| h.open);
             if let Some(hold) = open.find(|h| h.track == n) {
                 hold.hands.insert(hand, until);
             }
         }
-        if began {
+        if !touched.is_empty() {
             self.mix();
+            let Some(doc) = &self.doc else { return };
+            // Some may not be heard yet either.
+            touched.retain(|&n| self.riding.is_late(doc, n));
+            let late = |h: &&mut Hold| h.open && touched.contains(&h.track);
+            let holds = self.riding.holds.iter_mut().filter(late);
+            holds.for_each(|h| h.fresh = true);
         }
     }
     /// Whoever this is true for has let go of all faders.
@@ -367,7 +381,7 @@ impl Studio {
         let now = Instant::now();
         self.let_go(|_, until| until.is_some_and(|until| now >= until));
         self.write_rides();
-        if self.riding.late {
+        if !std::mem::take(&mut self.riding.late).is_empty() {
             self.mix();
         }
     }
@@ -377,19 +391,16 @@ impl Studio {
         self.advance();
         self.riding.place.map_or(self.cursor, |p| p.0)
     }
-    /// Whether anything was played since the transport last began.
+    /// Whether anything was played since the transport last began, as far as
+    /// `now` has seen. The stream may be further already.
     fn begun(&self) -> bool {
-        let now = self.ridden().and_then(|p| p.ctrl.moment());
-        now.is_some_and(|m| {
-            let (at, turns) = self.riding.resumed.unwrap_or((m.began, 0));
-            m.turns > turns || m.at != at
-        })
+        self.riding.place.is_some() && self.riding.place != self.riding.first
     }
     /// The stream goes on after a pause, which it may not even have noticed.
     pub(super) fn resume_rides(&mut self) {
         let now = self.ridden().and_then(|p| p.ctrl.moment());
         self.riding.place = now.map(|m| (m.at, m.turns));
-        self.riding.resumed = self.riding.place;
+        self.riding.first = self.riding.place;
     }
     /// The pass never began for these. What they moved is an edit already.
     fn drop_fresh(&mut self, which: impl Fn(&Hold) -> bool) {
@@ -400,7 +411,12 @@ impl Studio {
     /// moves are written now.
     fn begin_holds(&mut self, from: u64) {
         let Some(doc) = &mut self.doc else { return };
-        for hold in self.riding.holds.iter_mut().filter(|h| h.fresh) {
+        let late = |h: &Hold| self.riding.is_late(doc, h.track);
+        let late = self.riding.holds.iter().map(late).collect::<Vec<_>>();
+        for (hold, late) in self.riding.holds.iter_mut().zip(late) {
+            if late || !hold.fresh {
+                continue;
+            }
             hold.fresh = false;
             (hold.ride, hold.rest) = Default::default();
             hold.note(from);
@@ -436,6 +452,7 @@ impl Studio {
         let Some(now) = self.ridden().and_then(|p| p.ctrl.moment()) else {
             return;
         };
+        self.riding.first.get_or_insert((now.began, 0));
         if self.asked() {
             // The session stays as the dialog or the render has found it.
             if self.give_up() {
@@ -547,7 +564,7 @@ impl Studio {
     /// Returns whether anything was held.
     pub(super) fn finish_pass(&mut self) -> bool {
         self.advance();
-        (self.riding.place, self.riding.resumed) = (None, None);
+        (self.riding.place, self.riding.first) = (None, None);
         let held = !self.riding.holds.is_empty();
         if held {
             let at = self.ridden().and_then(|p| p.ctrl.moment());
@@ -741,28 +758,31 @@ impl Studio {
         let Ok(levels) = self.strips(doc) else {
             return false;
         };
-        let curves = self.riding.changed(&levels);
-        if let Some(curves) = curves {
-            // Without room for them the faders wait too.
-            match self
-                .ears
-                .turn(play, brotools_engine::Curves::new(curves.clone()))
-            {
-                true => (self.riding.sent, self.riding.late) = (curves, false),
-                false => {
-                    self.riding.late = true;
-                    return true;
-                }
+        let next = self.riding.changed(&levels);
+        let mut refused = false;
+        if let Some(curves) = next {
+            let new = brotools_engine::Curves::new(curves.clone());
+            refused = !self.riding.late.is_empty() || !self.ears.turn(play, new);
+            if !refused {
+                self.riding.sent = curves;
             }
+        }
+        self.riding.late.clear();
+        if refused {
+            let pairs = levels.iter().zip(&self.riding.sent).enumerate();
+            let late = pairs.filter(|(_, (t, sent))| t.gain_points != **sent);
+            self.riding.late.extend(late.map(|(i, _)| i));
         }
         let mut fits = true;
         for (i, level) in levels.iter().enumerate() {
-            fits &= play.mixer.set(i, level);
+            // Without its curve a fader waits too.
+            if !self.riding.late.contains(&i) {
+                fits &= play.mixer.set(i, level);
+            }
         }
         if let Some((mixer, _)) = &play.count {
             self.counted.level(&levels, mixer);
         }
-        self.riding.late = false;
         fits
     }
     /// Choose what the automation of a track and its group does.
