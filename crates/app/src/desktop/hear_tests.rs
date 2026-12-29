@@ -1204,3 +1204,39 @@ fn silenced(surface: bool) -> Result<()> {
     assert!(every(&room.step(1), [0.1; 2]));
     Ok(())
 }
+#[test]
+fn a_pause_goes_on_from_there_after_a_note_was_tried() -> Result<()> {
+    let mut room = Room::new()?;
+    let synth = instrument(&mut room, 480)?;
+    (room.studio.rolls.amounts, room.studio.rolls.on) = ([4000, 0], [true, false]);
+    let at = |room: &Room| room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    let pause = |room: &mut Room| -> Result<u64> {
+        room.studio.run(Action::Seek(20_000))?;
+        room.play()?;
+        assert_eq!(at(room), 16_000);
+        room.step(20);
+        room.studio.run(Action::Play)?;
+        assert!(room.studio.paused);
+        let there = at(room);
+        assert!(there > 16_000);
+        // More than one note can be tried meanwhile.
+        for _ in 0..2 {
+            room.studio.sound_note(synth, 60, 100);
+            room.step(4);
+        }
+        assert!(room.studio.playback.is_none());
+        Ok(there)
+    };
+    let there = pause(&mut room)?;
+    room.studio.run(Action::Play)?;
+    assert!(at(&room).abs_diff(there) <= 512, "{there} {}", at(&room));
+    // After Stop a start is a new one, with its pre-roll.
+    room.studio.run(Action::Stop)?;
+    room.step(4);
+    pause(&mut room)?;
+    room.studio.run(Action::Stop)?;
+    room.studio.run(Action::Seek(20_000))?;
+    room.studio.run(Action::Play)?;
+    assert_eq!(at(&room), 16_000);
+    Ok(())
+}
