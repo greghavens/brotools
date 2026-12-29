@@ -9,10 +9,17 @@ pub(super) const SIZE: egui::Vec2 = vec2(647., 192.);
 #[derive(Default)]
 pub(super) struct Setup {
     pub open: bool,
-    /// A session start under way, as typed.
-    typed: Option<String>,
-    /// An earlier start that waits for what the clips should keep.
-    ask: Option<Timecode>,
+    /// A session start under way, as typed, and an earlier one that waits for
+    /// what the clips should keep. Both are for the clock beside them.
+    typed: Option<(Timecode, String)>,
+    ask: Option<(Timecode, Timecode)>,
+}
+
+impl Setup {
+    /// Another session takes no answers that were meant for this one.
+    pub fn forget(&mut self) {
+        (self.typed, self.ask) = (None, None);
+    }
 }
 
 impl Studio {
@@ -42,6 +49,8 @@ impl Studio {
     fn setup_face(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let doc = self.doc.as_ref()?;
         let code = doc.timecode;
+        self.setup.typed.take_if(|t| t.0 != code);
+        self.setup.ask.take_if(|a| a.0 != code);
         let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
         let at = |top: f32, left: f32, h: f32, w: f32| {
             Rect::from_min_size(all.min + vec2(left + 5., top + 5.), vec2(w, h))
@@ -111,7 +120,8 @@ impl Studio {
 
         name(ui, 36., 415., 110., true, "Session Start:");
         let shown = code.rate.show(code.start);
-        let mut typed = self.setup.typed.clone().unwrap_or_else(|| shown.clone());
+        let typed = self.setup.typed.clone();
+        let mut typed = typed.map_or(shown, |t| t.1);
         let read = code.rate.read(&typed);
         let edit = egui::TextEdit::singleline(&mut typed)
             .id_salt("Session Start")
@@ -119,7 +129,7 @@ impl Studio {
             .font(FontId::proportional(11.));
         let edit = ui.put(at(36., 528., 17., 94.), edit);
         if edit.changed() {
-            self.setup.typed = Some(typed);
+            self.setup.typed = Some((code, typed));
         } else if edit.lost_focus() {
             let given_up = ui.input(|i| i.key_pressed(egui::Key::Escape));
             // What cannot be read stays, in red, unless it is given up.
@@ -127,7 +137,7 @@ impl Studio {
                 self.setup.typed = None;
                 let to = Timecode { start, ..code };
                 if start < code.start && !doc.tracks.is_empty() {
-                    self.setup.ask = Some(to);
+                    self.setup.ask = Some((code, to));
                 } else if to != code {
                     act = Some(Command::Clock(to, false));
                 }
@@ -135,7 +145,7 @@ impl Studio {
                 self.setup.typed = None;
             }
         }
-        if let Some(to) = self.setup.ask {
+        if let Some((_, to)) = self.setup.ask {
             let mut done = false;
             let modal = egui::Modal::new(egui::Id::new("start choice")).show(ui.ctx(), |ui| {
                 ui.set_width(420.);
@@ -239,7 +249,11 @@ mod tests {
     }
     fn code(studio: &Studio) -> String {
         let doc = studio.doc.as_ref().unwrap();
-        format!("{} {}", doc.timecode.rate.name(), doc.timecode.show(0, 1))
+        format!(
+            "{} {}",
+            doc.timecode.rate.name(),
+            doc.timecode.show(0, 48_000)
+        )
     }
 
     #[test]
@@ -270,6 +284,67 @@ mod tests {
         assert_eq!(code(&studio), "29.97 drop 00:00:00;00");
         studio.run(Action::Undo(false))?;
         assert_eq!(code(&studio), "30 00:00:00:00");
+        Ok(())
+    }
+    #[test]
+    fn a_question_does_not_outlive_its_session() -> Result<()> {
+        let (mut studio, dir) = studio()?;
+        let rate = Rate::default();
+        let hour = |h: u64| Timecode {
+            rate,
+            start: rate.day() / 24 * h,
+        };
+        studio.run(Action::Command(Command::Clock(hour(1), false)))?;
+        let old = studio.doc.as_ref().unwrap().timecode;
+        studio.setup.ask = Some((old, hour(0)));
+        studio.setup.typed = Some((old, "00:59:00:00".into()));
+        // Another session with the very same clock.
+        let mut doc = studio.doc.clone().unwrap();
+        doc.tracks.truncate(1);
+        let other = dir.path().join("other.brotools");
+        doc.save_new(&other)?;
+        studio.unsaved = false;
+        studio.run(Action::Open(other))?;
+        assert!(studio.setup.ask.is_none() && studio.setup.typed.is_none());
+        // Undo and the like change the clock under a question.
+        studio.setup.open = true;
+        studio.setup.ask = Some((hour(5), hour(0)));
+        frame(&egui::Context::default(), &mut studio, vec![]);
+        assert!(studio.setup.ask.is_none());
+        Ok(())
+    }
+    #[test]
+    fn files_land_at_their_original_time_of_day() -> Result<()> {
+        let (mut studio, dir) = studio()?;
+        let rate = Rate::default();
+        let start = rate.day() / 24;
+        studio.run(Action::Command(Command::Clock(
+            Timecode { rate, start },
+            false,
+        )))?;
+        let take = |name: &str, time| -> Result<PathBuf> {
+            let path = dir.path().join(name);
+            let mut open = std::fs::File::options();
+            let file = open.read(true).write(true).create_new(true).open(&path)?;
+            let mut wav = brotools_engine::WavTake::new(&file, 1, 48_000)?;
+            (0..480).try_for_each(|n| wav.write_sample((n % 9) as f32 / 9.))?;
+            wav.flush()?;
+            drop(wav);
+            brotools_engine::stamp(&file, time)?;
+            Ok(path)
+        };
+        let on_time = take("Take.wav", 172_800_700)?;
+        studio.run(Action::Import(vec![on_time], true))?;
+        let doc = studio.doc.clone().unwrap();
+        assert_eq!(doc.tracks.last().unwrap().clips[0].start, 700);
+        // Earlier than the session, so there is no place for it.
+        let early = take("Early.wav", 172_799_999)?;
+        let told = studio.run(Action::Import(vec![early], true)).unwrap_err();
+        assert!(
+            told.to_string()
+                .contains("before the session starts at 01:00:00:00")
+        );
+        assert_eq!(studio.doc.unwrap().tracks.len(), doc.tracks.len());
         Ok(())
     }
     #[test]
