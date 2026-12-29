@@ -256,6 +256,47 @@ fn a_longer_range_trims_no_other_clip() -> Result<()> {
     assert!(clips.contains(&(8_500, 4_000, 2_200)), "{clips:?}");
     Ok(())
 }
+/// A change of meter alone leaves the clips and the selection as they were.
+#[test]
+fn a_change_of_meter_leaves_a_repeated_trim_its_clips() -> Result<()> {
+    use brotools_engine::{Meter, Reach, Realign};
+    for ruler_only in [true, false] {
+        let mut w = window()?;
+        w.studio.arrange("", |d| {
+            let mut other = d.tracks[0].clips[0].clone();
+            (other.start, other.offset, other.frames) = (9_500, 5_000, 1_200);
+            let own = &mut d.tracks[0].clips[0];
+            (own.start, own.offset, own.frames) = (11_000, 9_000, 8_000);
+            d.tracks[0].clips.push(other);
+            Ok(())
+        })?;
+        w.studio.selection = None;
+        w.studio.span = Some(tools::Span::over(0..=0, &(10_000..20_000)));
+        minus(&mut w, Modifiers::ALT);
+        minus(&mut w, Modifiers::ALT);
+        let before = w.clips(0);
+        let realign = match ruler_only {
+            true => Realign::Meter,
+            false => Realign::Bars { samples: true },
+        };
+        let meter = Meter { beats: 3, unit: 4 };
+        w.studio
+            .command(edits::Command::Meter(1, meter, Reach::End, realign))?;
+        if ruler_only {
+            assert_eq!(w.clips(0), before);
+            assert!(w.studio.editing.trims.is_some());
+        }
+        if w.clips(0) != before {
+            assert!(w.studio.editing.trims.is_none());
+            continue;
+        }
+        minus(&mut w, Modifiers::ALT);
+        let clips = w.clips(0);
+        assert!(clips.contains(&(8_000, 6_000, 11_000)), "{clips:?}");
+        assert!(clips.contains(&(9_500, 5_000, 1_200)), "{clips:?}");
+    }
+    Ok(())
+}
 /// The lengths are exact where a tick is not, and before the first bar.
 #[test]
 fn notes_keep_their_length_at_any_resolution() -> Result<()> {
