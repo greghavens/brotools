@@ -480,6 +480,7 @@ impl Session {
             keys: None,
             tap: None,
             aimed: false,
+            rest: 0,
         })
     }
 
@@ -679,6 +680,8 @@ pub struct Player {
     tap: Option<Feed>,
     /// The faders and controls were read for the next block.
     aimed: bool,
+    /// Frames that sound after the end, as known when they were read.
+    rest: u64,
 }
 impl Player {
     pub fn into_score(self) -> midi::Score {
@@ -741,6 +744,11 @@ impl Player {
         if let Some(graph) = &mut self.graph {
             graph.aim();
         }
+        // Nothing sounds on if it starts at the end.
+        self.rest = match self.fed || self.processed() && self.pos < self.end {
+            true => self.latency() as u64 + self.tail(),
+            false => 0,
+        };
     }
     fn locate(&self, frame: u64) -> u64 {
         match &self.repeat {
@@ -937,11 +945,11 @@ impl Player {
     }
     /// Let latency and tails sound after the last source, then stop.
     fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
-        let total = match (&self.tap, self.fed) {
-            // Its owner tells when it is over.
-            (Some(_), _) => u64::MAX,
-            (_, true) => self.latency() as u64 + self.tail(),
-            _ => 0,
+        // The owner of a player for keys tells when it is over.
+        let total = if self.tap.is_some() {
+            u64::MAX
+        } else {
+            self.rest
         };
         for tile in out[from..].chunks_mut(routing::TILE) {
             let count = match live.is_empty() {
@@ -1078,7 +1086,7 @@ impl Player {
         range: std::ops::Range<u64>,
         mut consume: impl FnMut(u64, &[Frame]) -> Result<()>,
     ) -> Result<()> {
-        self.monitor = None;
+        (self.monitor, self.keys) = (None, None);
         self.repeat = None;
         if self.processed() {
             // Tails and envelopes depend on everything before the range, and
