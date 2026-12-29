@@ -66,6 +66,16 @@ fn name(path: &Path) -> String {
         .to_string_lossy()
         .into()
 }
+/// Tells the tracks of a session that was read again which ones they are. Their
+/// place in the file says so. One that several tracks share says nothing.
+fn keep_marks(read: &mut Session, known: &Session) {
+    for track in read.tracks.iter_mut().filter(|t| t.origin.is_some()) {
+        let mut same = known.tracks.iter().filter(|t| t.origin == track.origin);
+        if let (Some(same), None) = (same.next(), same.next()) {
+            track.props.mark = same.props.mark;
+        }
+    }
+}
 fn is_pro_tools(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ptx") || e.eq_ignore_ascii_case("ptxt"))
@@ -157,7 +167,7 @@ impl Studio {
             0 => "Saved".to_owned(),
             n => format!("Saved without {n} edits, which are still open here"),
         };
-        let (doc, reopened) = match to {
+        let (doc, mut reopened) = match to {
             None => {
                 let reopened = out.reopened.clone();
                 let backup = original.replace(out)?;
@@ -186,6 +196,9 @@ impl Studio {
                 (moved.session, moved.reopened)
             }
         };
+        // Read back from the file, but still the same tracks.
+        keep_marks(&mut reopened, &doc);
+        reopened.mark_tracks();
         self.saved = Some(if lost == 0 { doc.clone() } else { reopened });
         self.doc = Some(doc);
         if lost == 0 {
@@ -197,18 +210,25 @@ impl Studio {
         self.status = said;
         Ok(())
     }
-    /// Opens the file again, dropping every edit since the last save.
-    pub(super) fn reopen_pro_tools(&mut self) -> Result<()> {
+    /// Opens the file again, dropping every edit since the last save. False if
+    /// another program wrote it since, which makes all of its tracks new.
+    pub(super) fn reopen_pro_tools(&mut self) -> Result<bool> {
         let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
         let choices = Choices {
             audio: original.audio().map(Path::to_owned),
             main_only: false,
         };
-        let opened = brotools_session_import::open(original.path(), &choices)?;
+        let mut opened = brotools_session_import::open(original.path(), &choices)?;
+        let read = opened.original.as_ref();
+        let known = read.is_some_and(|read| read.same_version(original));
+        if let Some(saved) = self.saved.as_ref().filter(|_| known) {
+            keep_marks(&mut opened.session, saved);
+        }
+        opened.session.mark_tracks();
         self.refresh(opened.session, opened.project, MediaPool::default())?;
         self.original = opened.original;
         self.left_out = opened.left_out;
-        Ok(())
+        Ok(known)
     }
 
     pub(super) fn unwritten_window(&mut self, ctx: &egui::Context) {
@@ -432,6 +452,43 @@ mod tests {
         studio.revert()?;
         assert!(at(&studio) == 2000 && !studio.dirty() && studio.original.is_some());
         drop(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reverted_file_has_the_tracks_that_were_saved() -> Result<()> {
+        let Song {
+            dir: _dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        let mark = |s: &Studio| s.doc.as_ref().unwrap().tracks[0].props.mark.id();
+        let first = mark(&studio);
+        assert!(first.is_some());
+        studio.answer(0, tracks::Ask::Solo(solo::Press::Toggle));
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.revert()?;
+        assert!(at(&studio) == 2000 && mark(&studio) == first && studio.solo.has(0));
+
+        // A save that leaves something out knows the track as well.
+        lose(&mut studio)?;
+        studio.run(Action::Save(false))?;
+        studio.save_without()?;
+        studio.revert()?;
+        let clips = &studio.doc.as_ref().unwrap().tracks[0].clips;
+        assert!(clips[0].props.name.as_deref() != Some("Verse"));
+        assert!(!studio.dirty() && mark(&studio) == first && studio.solo.has(0));
+
+        // Another program wrote the file, so its tracks are others.
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.run(Action::Save(false))?;
+        std::fs::write(&path, &raw)?;
+        studio.board.hidden = Some(Default::default());
+        studio.revert()?;
+        assert!(at(&studio) == 2000 && mark(&studio).is_some());
+        assert!(mark(&studio) != first && !studio.solo.any());
+        assert!(studio.board.hidden.is_none());
         Ok(())
     }
 
