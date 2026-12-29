@@ -19,6 +19,8 @@ struct Typed {
     /// What it showed at first, and what was typed so far.
     was: String,
     text: String,
+    /// What was typed before the field was there to take it.
+    early: Vec<egui::Event>,
 }
 impl Rolls {
     /// Frames that play before and after, as far as that is wanted.
@@ -135,7 +137,7 @@ impl Studio {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, words)
             });
             if press.clicked() {
-                self.type_roll(ui, n, shown);
+                self.type_roll(ui, n, shown, Vec::new());
             }
             press.on_hover_text(format!("{name} amount · click to type"));
             return;
@@ -145,10 +147,31 @@ impl Studio {
             Some(_) => skin::NUMBER,
             None => skin::RED,
         };
-        // It goes on to the other one, and neither may write it.
+        // A slash goes on to the other one, and so does what follows it.
         let slash = |e: &egui::Event| matches!(e, egui::Event::Text(t) if t == "/");
-        let next = ui.input(|i| i.events.iter().any(slash));
-        ui.input_mut(|i| i.events.retain(|e| !slash(e)));
+        let typing = |e: &egui::Event| {
+            use egui::Event::{Key, Paste, Text};
+            matches!(e, Key { .. } | Paste(_) | Text(_))
+        };
+        let mut next = None;
+        // In its first frame the field could not tell that a key ended it.
+        let ready = ui.memory(|m| m.had_focus_last_frame(id.with("typed")));
+        ui.input_mut(|i| {
+            if ready {
+                i.events.splice(0..0, typed.early.drain(..));
+            }
+            i.events.retain(|e| match &mut next {
+                None if slash(e) => {
+                    next = Some(Vec::new());
+                    false
+                }
+                Some(rest) if typing(e) => {
+                    rest.push(e.clone());
+                    false
+                }
+                _ => true,
+            });
+        });
         let edit = egui::TextEdit::singleline(&mut typed.text)
             .id(id.with("typed"))
             .frame(false)
@@ -157,14 +180,14 @@ impl Studio {
             .font(FontId::proportional(11.))
             .text_color(ink);
         let edit = ui.put(value, edit);
-        if !next && !edit.lost_focus() {
+        if next.is_none() && !edit.lost_focus() {
             self.rolls.typed = Some(typed);
             return;
         }
-        // The key that ends this must not move the cursor as well.
-        let ended = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
-        ended(egui::Key::Enter);
-        if ended(egui::Key::Escape) {
+        let escaped = next.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        // None of these keys may do anything else as well.
+        ui.input_mut(|i| i.events.retain(|e| !typing(e)));
+        if escaped {
             return;
         }
         let other = shown(1 - n);
@@ -175,12 +198,12 @@ impl Studio {
                 None => self.status = format!("Error · {} is no length", typed.text),
             }
         }
-        if next {
-            self.type_roll(ui, 1 - n, other);
+        if let Some(early) = next {
+            self.type_roll(ui, 1 - n, other, early);
         }
     }
     /// Starts typing over what is shown.
-    fn type_roll(&mut self, ui: &egui::Ui, n: usize, shown: String) {
+    fn type_roll(&mut self, ui: &egui::Ui, n: usize, shown: String, early: Vec<egui::Event>) {
         use egui::text::{CCursor, CCursorRange};
         let id = ui.id().with(NAMES[n]).with("typed");
         let mut state = egui::text_edit::TextEditState::default();
@@ -193,7 +216,9 @@ impl Studio {
             units: self.units,
             was: shown.clone(),
             text: shown,
+            early,
         });
+        ui.ctx().request_repaint();
     }
 }
 
