@@ -22,7 +22,7 @@ use std::{
         Arc,
         atomic::{
             AtomicBool, AtomicU64,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
     thread,
@@ -434,7 +434,8 @@ impl Renderer {
             transport_command(&mut self.player, &mut self.playing, command);
         }
         if self.drain_until.is_some_and(|end| time.callback >= end) {
-            self.ctrl.done.store(true, Relaxed)
+            // Whoever sees this also sees how far it got.
+            self.ctrl.done.store(true, Release)
         }
         // Past the end the inputs go back to their own buses.
         let goes_on = self.playing && !self.retiring && !self.player.finished();
