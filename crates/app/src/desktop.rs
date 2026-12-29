@@ -25,6 +25,7 @@ mod live;
 mod locations;
 mod media;
 mod menus;
+mod midi_ops;
 mod mix;
 mod names;
 mod notes;
@@ -1744,11 +1745,9 @@ impl Studio {
                         batch: held.alt,
                         linear: held.shift,
                     })
-                } else if let Some(held) = without(Key::T) {
+                } else if let Some(held) = without(Key::T).filter(|m| !m.alt) {
                     self.selection.map(|(track, _)| {
-                        if held.alt {
-                            Action::CompTake(track)
-                        } else if held.shift {
+                        if held.shift {
                             Action::DuplicateTake(track)
                         } else {
                             Action::ChooseTake(track)
@@ -3183,6 +3182,7 @@ impl eframe::App for Studio {
             }
             free = true;
             self.times_window(ctx);
+            self.midi_ops_window(ctx);
             if !self.strip_window(ctx) {
                 self.shortcuts(ctx);
             }
