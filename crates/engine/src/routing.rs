@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
-    automation::{Curve, Lane, Lanes, Trim, Trims},
+    automation::{Curve, Lane, Lanes, Moving, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -568,6 +568,19 @@ impl Graph {
             rack.attach(notes, beats);
         }
     }
+    /// Any strip can get a curve while it plays.
+    pub fn expect_curves(&mut self) {
+        for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
+            if node.level.is_empty() {
+                node.level = Pad::new(late);
+            }
+        }
+    }
+    /// This strip had no curve and gets one, so what is under way in its delay
+    /// has to count as one that did nothing.
+    pub fn fill(&mut self, strip: usize) {
+        self.nodes[strip].level.fill([1.; 2]);
+    }
     pub fn end_at(&mut self, frame: u64) {
         self.racks.iter_mut().for_each(|r| r.end_at(frame));
     }
@@ -651,7 +664,7 @@ impl Graph {
         timeline: std::ops::Range<u64>,
         offset: usize,
         (mixer, monitor): (&Mixer, Option<&[Trims]>),
-        curves: &[Arc<[GainPoint]>],
+        (curves, turn): Moving<'_>,
         mut link: Link<'_>,
     ) {
         let Self {
@@ -697,7 +710,7 @@ impl Graph {
                 strip.iter().for_each(|x| louder(&mut before, *x));
             }
             // `open` holds the mute gate and the fader without the balance.
-            let [post, open, left, right, pair, grip] =
+            let [post, open, left, right] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // Faders, automation and pan of a resting strip are constant.
             let noted = match &mut link {
@@ -708,8 +721,17 @@ impl Graph {
             if let Some(to) = noted {
                 keys::tap(to, &buffers[i], open, offset);
             }
-            let still = [post, open, left, right, pair, grip];
-            let still = !still.iter().any(Trim::active) && grip.at(0)[1] == 0.;
+            // Curves that others are taking the place of, with their faders.
+            let past = turn.and_then(|(t, from)| {
+                let was = (*t.was.get(i)?)?;
+                let entry = Entry {
+                    since: t.since + from as u64,
+                    length: t.length,
+                };
+                Some((&t.curves[i], was, entry))
+            });
+            let still = [post, open, left, right];
+            let still = !still.iter().any(Trim::active) && past.is_none();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
                 && node
                     .edges
@@ -758,9 +780,21 @@ impl Graph {
                 }
                 continue;
             }
-            let mut curve = Curve::new(&curves[i], timeline.start);
+            let both = || {
+                let old = past.as_ref().map(|p| Curve::new(p.0, timeline.start));
+                (Curve::new(&curves[i], timeline.start), old)
+            };
+            // What enters the delay after the fade already belongs to the next
+            // changeover, which finds the new curve in both places.
+            let fades = |n: usize| past.is_some_and(|p| p.2.at(n, 0) < 1.);
+            let sample = |(now, old): &mut (Curve<'_>, Option<Curve<'_>>), n: usize| {
+                let now = now.sample();
+                let old = old.as_mut().map_or(now, Curve::sample);
+                [now, if fades(n) { old } else { now }]
+            };
+            let mut curve = both();
             let period = (timeline.end - timeline.start) as usize;
-            let held = (period == 1).then(|| curve.sample());
+            let held = (period == 1).then(|| both().0.sample());
             let mut wrap = period;
             node.seek(timeline.start);
             for n in 0..out.len() {
@@ -769,36 +803,36 @@ impl Graph {
                     node.seek(timeline.start);
                 }
                 let gain = post.at(offset + n + 1);
-                let own = pair.at(offset + n + 1);
-                let [ridden, on] = grip.at(offset + n + 1);
-                // A held fader fades in over what it takes the place of.
-                let over = |played: f32, held: f32| match on {
-                    0. => played,
-                    1. => held,
-                    _ => played * (1. - on) + held * on,
-                };
-                let level = held.unwrap_or_else(|| {
+                let was = past.filter(|_| held.is_some() && fades(n));
+                let was = was.map(|p| Curve::new(p.0, timeline.start).sample());
+                let level = held.map(|now| [now, was.unwrap_or(now)]);
+                let level = level.unwrap_or_else(|| {
                     if n == wrap {
-                        curve = Curve::new(&curves[i], timeline.start);
+                        curve = both();
                         wrap += period;
                     }
-                    curve.sample()
+                    sample(&mut curve, n)
                 });
-                let level = node.level.step([level; 2])[0];
+                // Its delay holds nothing yet.
+                let bare = curves[i].is_empty() && past.is_none();
+                let [level, old] = match bare {
+                    true => level,
+                    false => node.level.step(level),
+                };
                 let at = offset + n + 1;
+                // How much of the new curve has come through.
+                let share = past.map_or(1., |p| p.2.at(n + 1, late[i]));
+                let over = |now: f32, was: f32| match share {
+                    1. => now * level,
+                    _ => now * level * share + was * old * (1. - share),
+                };
                 let set = match node.path.sample() {
                     Some(spot) => place(src, spot),
                     None if node.placed => place(src, [left.at(at), right.at(at)]),
                     None => src,
                 };
-                let fade = |x: Frame| match on {
-                    0. => [x[0] * gain[0] * level, x[1] * gain[1] * level],
-                    _ => [
-                        x[0] * over(gain[0] * level, own[0]),
-                        x[1] * over(gain[1] * level, own[1]),
-                    ],
-                };
-                let mixed = fade(set);
+                let whole = past.map_or([gain, [0., open.at(at)[1]]], |p| p.1);
+                let mixed = [0, 1].map(|ch| set[ch] * over(gain[ch], whole[0][ch]));
                 louder(&mut after, mixed);
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
@@ -817,10 +851,7 @@ impl Graph {
                     let signal = if edge.pre {
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {
-                        own.map_or(mixed, |x| match on {
-                            0. => x.map(|x| x * fader * level),
-                            _ => x.map(|x| x * over(fader * level, ridden)),
-                        })
+                        own.map_or(mixed, |x| x.map(|x| x * over(fader, whole[1][1])))
                     };
                     let signal = [signal[0] * drawn[0], signal[1] * drawn[1]];
                     let mut signal = signal;
