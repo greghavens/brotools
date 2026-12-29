@@ -1317,6 +1317,8 @@ impl Studio {
                     self.end_playback("Paused");
                 }
                 if let Some(p) = &self.playback {
+                    // What is written there is heard from its first frame on.
+                    let _together = self.ears.change();
                     p.ctrl.seek(self.cursor);
                     self.ready_writes();
                 }
