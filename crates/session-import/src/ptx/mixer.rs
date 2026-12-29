@@ -263,7 +263,12 @@ fn feed(c: &Container, b: &Block, budget: &mut usize) -> Result<Feed> {
     let right = r.i32()?;
     r.skip(33)?;
     let follows = r.u8()? != 0;
-    let own = r.skip(8).and_then(|()| r.i32()).ok();
+    // The second copy counts only if all of it is there.
+    let values = b.only(0x1029)?;
+    let own = match values.children.first() {
+        None if values.body.len() >= 172 => r.skip(8).and_then(|()| r.i32()).ok(),
+        _ => None,
+    };
     let mut levels = b.of(0x260a).map(|b| lane(c, b, budget));
     let mut next = || levels.next().transpose().map(Option::unwrap_or_default);
     let (volumes, mutes) = (next()?, next()?);
