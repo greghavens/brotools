@@ -396,7 +396,7 @@ impl Studio {
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
         if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
-            self.settle_mix();
+            self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
             match REST.saturating_sub(turned.elapsed()) {
