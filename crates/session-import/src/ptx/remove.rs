@@ -1,20 +1,22 @@
 //! Takes tracks out of the finished document.
 //!
 //! Every list with one row for each track has the number of its rows right ahead
-//! of the first one. Groups have the places of their tracks, audio tracks those of
-//! their playlists, and folders the identifiers. This is how five real sessions
+//! of the first one. Groups and strips have the places of their tracks, audio tracks
+//! those of their playlists, and folders the identifiers. This is how five real sessions
 //! are, and any other layout keeps its tracks.
 //!
 //! Clips and recordings of the opened file stay in it, which can have some that no
-//! track uses. Those that came later go with their last clip, however that went. Clips can also say which track they were made on. Real sessions have such
-//! marks for tracks that are gone, so they stay as well. Sends lead to buses and
-//! not to tracks.
+//! track uses. Those that came later go with their last clip, however that went.
+//! Clips can also say which track they were made on. Real sessions have such marks
+//! for tracks that are gone, so they stay as well. Sends lead to buses and not to
+//! tracks.
 use super::{
     container::{Block, Container, unmask},
     desk,
     document::Document,
     index,
     mixer::{Id, Kind, TAG},
+    numbers::{Numbers, Of},
     order::{self, unknown, whole},
     save::{Home, Homes, Origin, origin},
 };
@@ -363,12 +365,15 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     let audio = audio(c, doc, &vec![true; tracks], &mut cuts).is_ok();
     let midi = midi(c, doc, &vec![true; lists], &mut cuts).is_ok();
     let first = strips.iter().position(|s| s.kind == Kind::Instrument);
+    // Nothing says yet how to take the other playlists of a track along.
+    let several = Numbers::read(c, doc)?.several;
     for (n, strip) in strips.iter().enumerate() {
         whole[n] &= match strip.kind {
             Kind::Audio => audio,
             Kind::Instrument => midi && Some(n) != first,
             _ => true,
         };
+        whole[n] &= !several.contains(&n);
     }
     let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
     let folders = order::folders(c, &ids)?;
@@ -426,7 +431,7 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
     let stay = (0..ids.len())
         .map(|n| !gone.contains(&n))
         .collect::<Vec<_>>();
-    // Playlists behind those of the tracks are kept aside.
+    // Behind the tracks are other playlists of those that stay.
     let of = |kind: Kind, all: usize| {
         let strips = mixer.strips.iter().zip(&stay).filter(|s| s.0.kind == kind);
         let mut out = strips.map(|s| *s.1).collect::<Vec<_>>();
@@ -440,13 +445,28 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
     }
     let strips = c.top(0x2624)?.ok_or_else(unknown)?;
     cuts.rows(strips, &strips.children.iter().collect::<Vec<_>>(), &stay)?;
-    let own = of(Kind::Audio, doc.tracks.len());
-    if own.contains(&false) {
-        audio(c, doc, &own, &mut cuts)?;
+    let sound = of(Kind::Audio, doc.tracks.len());
+    if sound.contains(&false) {
+        audio(c, doc, &sound, &mut cuts)?;
     }
-    let own = of(Kind::Instrument, doc.midi_playlists.len());
-    if own.contains(&false) {
-        midi(c, doc, &own, &mut cuts)?;
+    let notes = of(Kind::Instrument, doc.midi_playlists.len());
+    if notes.contains(&false) {
+        midi(c, doc, &notes, &mut cuts)?;
+    }
+    let numbers = Numbers::read(c, doc)?;
+    if gone.iter().any(|n| numbers.several.contains(n)) {
+        return Err(unknown());
+    }
+    let left = |of, old: usize| {
+        let stay = match of {
+            Of::Tracks => &stay,
+            Of::Audio => &sound,
+            Of::Midi => &notes,
+        };
+        stay[..old].iter().filter(|s| **s).count()
+    };
+    for (at, bytes) in numbers.renewed(left)? {
+        cuts.put(at, &bytes);
     }
     for (list, rows) in order::marks_and_layouts(c, ids.len())? {
         if rows.iter().any(|r| r.kind == order::LAYOUT) {
@@ -493,7 +513,7 @@ pub(super) fn tracks(
     now: &Session,
 ) -> Result<Option<(Vec<u8>, Document, Homes)>> {
     let missing = missing(doc, homes, now).unwrap_or_default();
-    if missing.is_empty() || order::rows_stay() {
+    if missing.is_empty() {
         return Ok(None);
     }
     let c = Container::parse(raw)?;
