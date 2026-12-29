@@ -26,10 +26,25 @@ pub(super) struct Window {
     new: u64,
     ruler_only: bool,
     samples: bool,
-    /// The selection that the bars were read from.
-    seen: Option<std::ops::Range<u64>>,
-    /// What the number of new bars was worked out for.
-    fitted: Option<(u64, u64, Meter)>,
+    seen: Option<Seen>,
+    /// What the number of new bars was worked out for, and what came out.
+    fitted: Option<(u64, u64, Meter, u64)>,
+}
+/// The selection that the bars were read from, and what gave them numbers.
+#[derive(PartialEq)]
+struct Seen {
+    range: std::ops::Range<u64>,
+    bars: (u64, u64),
+    song: Option<Box<brotools_engine::Song>>,
+}
+impl Seen {
+    fn new(doc: &Session, bars: &Bars, range: std::ops::Range<u64>) -> Self {
+        Self {
+            bars: (bars.near(range.start), bars.near(range.end)),
+            range,
+            song: doc.song.clone(),
+        }
+    }
 }
 impl Default for Window {
     fn default() -> Self {
@@ -48,20 +63,21 @@ impl Default for Window {
 }
 impl Window {
     fn follow(&mut self, doc: &Session, bars: &Bars, range: std::ops::Range<u64>) {
-        if self.seen.as_ref() != Some(&range) {
-            self.bar = bars.near(range.start);
-            self.old = (bars.near(range.end) - self.bar).max(1);
-            (self.seen, self.fitted) = (Some(range), None);
+        let seen = Seen::new(doc, bars, range);
+        if self.seen.as_ref() != Some(&seen) {
+            self.bar = seen.bars.0;
+            self.old = seen.bars.1.saturating_sub(self.bar).max(1);
+            (self.seen, self.fitted) = (Some(seen), None);
         }
-        let now = (self.bar, self.old, self.meter);
+        let new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
+        let now = (self.bar, self.old, self.meter, new);
         if self.fitted != Some(now) {
-            self.new = doc.bars_for(self.bar, self.old, self.meter).unwrap_or(1);
-            self.fitted = Some(now);
+            (self.new, self.fitted) = (new, Some(now));
         }
     }
     /// A selection without length reaches as far as its meter does.
     fn ranged(&self) -> bool {
-        self.seen.as_ref().is_some_and(|r| !r.is_empty())
+        self.seen.as_ref().is_some_and(|s| !s.range.is_empty())
     }
     fn command(&self) -> Command {
         let reach = match self.to {
@@ -168,32 +184,36 @@ impl Studio {
                 ui.separator();
                 apply = window.controls(ui);
             });
-        if apply {
-            self.apply_times(&mut window);
-        }
+        let command = window.command();
         if open {
             self.editing.times = Some(window);
         }
-    }
-    fn apply_times(&mut self, window: &mut Window) {
-        let song = |doc: &Option<Session>| doc.as_ref().and_then(|d| d.song.clone());
-        let before = song(&self.doc);
-        self.action(Action::Command(window.command()));
-        if song(&self.doc) == before {
-            return;
+        if apply {
+            self.action(Action::Command(command));
         }
+    }
+    /// The bar that a command gave a meter, once it has.
+    pub(super) fn metered(&mut self, bar: u64) -> Result<()> {
+        let Some(mut window) = self.editing.times.take() else {
+            return Ok(());
+        };
         window.seen = None;
         // The next bar is the next to get a meter.
         if window.to == To::Next
             && let Some(doc) = &self.doc
         {
-            window.bar += 1;
+            window.bar = bar + 1;
             let at = Bars::new(doc, &self.score).first(window.bar);
             (self.span, self.selection) = (None, None);
-            self.action(Action::Seek(at));
             // The cursor goes no further than the session does.
-            (window.seen, window.fitted) = (Some(self.cursor..self.cursor), None);
+            let at = at.min(self.end);
+            let seen = Seen::new(doc, &Bars::new(doc, &self.score), at..at);
+            (window.seen, window.fitted) = (Some(seen), None);
+            self.editing.times = Some(window);
+            return self.run(Action::Seek(at));
         }
+        self.editing.times = Some(window);
+        Ok(())
     }
 }
 
@@ -214,9 +234,8 @@ mod tests {
         w.studio.editing.times = Some(window);
         // The number of bars follows the meter.
         w.frame(vec![]);
-        let mut window = w.studio.editing.times.take().unwrap();
-        w.studio.apply_times(&mut window);
-        w.studio.editing.times = Some(window);
+        let command = w.studio.editing.times.as_ref().unwrap().command();
+        w.studio.action(Action::Command(command));
         w.frame(vec![]);
     }
     fn meters(w: &Shown) -> Vec<(u64, u8)> {
@@ -272,6 +291,35 @@ mod tests {
             Some(edit_dialogs::Dialog::Locked(_))
         ));
         assert_eq!(w.studio.doc.as_ref(), Some(&doc));
+        assert_eq!(w.studio.editing.times.as_ref().unwrap().bar, 1);
+        // Once it is allowed the window goes on as well.
+        let Some(edit_dialogs::Dialog::Locked(edit)) = w.studio.editing.dialog.take() else {
+            panic!("no question");
+        };
+        w.studio.allow(*edit);
+        w.frame(vec![]);
+        assert_ne!(w.studio.doc.as_ref(), Some(&doc), "{}", w.studio.status);
+        assert_eq!(w.studio.editing.times.as_ref().unwrap().bar, 2);
+        Ok(())
+    }
+    #[test]
+    fn the_bar_follows_undo_and_a_meter_that_was_there() -> Result<()> {
+        let mut w = Shown::new()?;
+        w.studio.cursor = 0;
+        open(&mut w);
+        let bar = |w: &Shown| w.studio.editing.times.as_ref().unwrap().bar;
+        press(&mut w, |t| {
+            (t.meter.beats, t.to, t.samples) = (1, To::Next, false);
+        });
+        assert_eq!(bar(&w), 2, "{}", w.studio.status);
+        w.studio.run(Action::Undo(false))?;
+        w.frame(vec![]);
+        assert_eq!(bar(&w), 1);
+        // It has this meter already, and the next bar comes up all the same.
+        let was = w.studio.doc.clone();
+        press(&mut w, |t| t.meter = Meter::default());
+        assert_eq!(w.studio.doc, was);
+        assert_eq!(bar(&w), 2, "{}", w.studio.status);
         Ok(())
     }
 }
