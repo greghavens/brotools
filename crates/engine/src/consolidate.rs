@@ -50,6 +50,7 @@ impl Session {
                     grouping: Default::default(),
                     timecode: Default::default(),
                     pan_depth: Default::default(),
+                    bit_depth: Default::default(),
                 };
                 // Listen first, since two equal channels go into a mono file.
                 let mut stereo = false;

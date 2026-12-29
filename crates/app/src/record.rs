@@ -1,5 +1,6 @@
 //! One take from the first inputs of the chosen device, as the editor uses it.
 use super::*;
+use brotools_engine::Depth;
 use multitrack::{Armed, Multitrack, TrackTake};
 
 /// One continuous recording, cut into a fixed number of equal timeline passes.
@@ -93,6 +94,7 @@ impl Recording {
         start: u64,
         setup: &audio_io::Setup,
         passes: Option<Passes>,
+        depth: Depth,
     ) -> Result<Self> {
         let device = audio_io::resolve(setup.input.as_deref(), true)?;
         let default = device.default_input_config()?;
@@ -109,6 +111,7 @@ impl Recording {
             track: 0,
             inputs: pick.into(),
             path: path.clone(),
+            depth,
         };
         let inner = Multitrack::on(&device, &[armed], rate, start, setup.block, passes)?;
         Ok(Self {

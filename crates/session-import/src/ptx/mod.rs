@@ -1273,6 +1273,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,

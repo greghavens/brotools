@@ -43,6 +43,7 @@ impl Desk {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
+            bit_depth: Default::default(),
             minimum_frames: None,
         };
         let all = (0..list.len()).collect();
@@ -101,6 +102,7 @@ impl Desk {
         Armed {
             track: 7,
             inputs,
+            depth: Default::default(),
             path: self.dir.path().join(name),
         }
     }
@@ -113,6 +115,7 @@ impl Desk {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
+            bit_depth: Default::default(),
             minimum_frames: Some(frames),
         };
         doc.prepare(&self.dir.path().join("Silence.brotools"))
@@ -599,6 +602,7 @@ fn bused() -> Result<(Desk, Session)> {
         grouping: Default::default(),
         timecode: Default::default(),
         pan_depth: Default::default(),
+        bit_depth: Default::default(),
         minimum_frames: Some(4800),
     };
     desk.tune(&doc)?;

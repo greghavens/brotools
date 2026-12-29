@@ -1,8 +1,9 @@
 //! Dialogs of the File and Track menus: New, Revert to Saved, New Tracks and
 //! Scroll To Track.
+use super::session_setup::bits;
 use super::*;
-use brotools_engine::PanDepth;
 use brotools_engine::midi::MidiTrack;
+use brotools_engine::{Depth, PanDepth};
 use brotools_engine::{Folder, Pan, Track, Vca};
 use egui::Key;
 use std::collections::BTreeSet;
@@ -18,6 +19,7 @@ pub(super) struct Fresh {
     name: String,
     folder: PathBuf,
     rate: u32,
+    depth: Depth,
     /// The template to begin from, while that option is on.
     from: Option<PathBuf>,
     group: String,
@@ -144,6 +146,7 @@ impl Studio {
                 folder
             },
             rate: 48_000,
+            depth: Depth::Int24,
             from: None,
             group: shelf.keys().next().cloned().unwrap_or_default(),
             shelf,
@@ -222,6 +225,7 @@ impl Studio {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
+            bit_depth: fresh.depth,
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -346,6 +350,17 @@ impl Studio {
                             .show_ui(ui, |ui| {
                                 for (rate, name) in RATES {
                                     ui.selectable_value(&mut fresh.rate, rate, name);
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Bit Depth:");
+                        let shown = bits(fresh.depth);
+                        let shown = fresh.from.as_ref().map_or(shown, |_| "From template");
+                        egui::ComboBox::from_id_salt("depth")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                for depth in Depth::ALL {
+                                    ui.selectable_value(&mut fresh.depth, depth, bits(depth));
                                 }
                             });
                         ui.end_row();
@@ -588,6 +603,7 @@ mod tests {
             name: name.into(),
             folder: dir.path().into(),
             rate: 96_000,
+            depth: Depth::Int16,
             from: None,
             group: String::new(),
             shelf: Default::default(),

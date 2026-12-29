@@ -2,9 +2,8 @@
 //! track and file. One interleaved queue keeps every track sample-aligned.
 //! The callback owns no file handles or blocking primitives.
 use super::*;
-use brotools_engine::Reserved;
-use brotools_engine::WavTake;
 use brotools_engine::timecode::Timecode;
+use brotools_engine::{Depth, Reserved, WavTake};
 use cpal::Sample;
 use listen::Ear;
 use overdub::Clock;
@@ -60,6 +59,7 @@ pub struct Armed {
     /// The caller's own track number, returned with the finished take.
     pub track: usize,
     pub inputs: Inputs,
+    pub depth: Depth,
     /// A new WAV file. A free name beside it is used if it appears meanwhile.
     pub path: PathBuf,
 }
@@ -344,6 +344,7 @@ struct File {
     temp: tempfile::NamedTempFile,
     path: PathBuf,
     channels: u16,
+    depth: Depth,
 }
 /// Where each take ended up, or why it did not.
 type Written = Vec<std::result::Result<Kept, String>>;
@@ -457,7 +458,8 @@ fn fill(
         .iter_mut()
         .zip(&mut faults)
         .map(|(file, fault)| {
-            let writer = WavTake::new(file.temp.as_file_mut(), file.channels, rate);
+            let writer =
+                WavTake::with_depth(file.temp.as_file_mut(), file.channels, rate, file.depth);
             writer.map_err(|e| *fault = Some(e.to_string())).ok()
         })
         .collect::<Vec<_>>();
@@ -834,6 +836,7 @@ impl Multitrack {
                     temp,
                     path,
                     channels,
+                    depth: a.depth,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

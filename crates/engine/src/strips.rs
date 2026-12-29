@@ -72,6 +72,7 @@ impl Session {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
+            bit_depth: Default::default(),
             tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)

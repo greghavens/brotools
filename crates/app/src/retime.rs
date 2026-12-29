@@ -1,6 +1,6 @@
 //! Resamples a finished take onto the playback clock when capture ran on its own.
 use super::*;
-use brotools_engine::WavTake;
+use brotools_engine::{Depth, WavTake};
 
 /// Which captured frame was heard with each playback frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,10 +82,21 @@ pub fn retime(path: &Path, file: &std::fs::File, warp: Warp) -> Result<u64> {
         return Err("the corrected take exceeds one WAV".into());
     }
     let kernel = kernel();
-    let mut samples = wav.samples::<f32>();
+    // The corrected take stays in the format of the raw one.
+    let depth = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => Depth::Float,
+        (hound::SampleFormat::Int, 24) => Depth::Int24,
+        (hound::SampleFormat::Int, 16) => Depth::Int16,
+        _ => return Err("unexpected format of a take".into()),
+    };
+    let scale = 2f32.powi(1 - i32::from(spec.bits_per_sample));
+    let mut samples: Box<dyn Iterator<Item = hound::Result<f32>>> = match depth {
+        Depth::Float => Box::new(wav.samples::<f32>()),
+        _ => Box::new(wav.samples::<i32>().map(move |x| Ok(x? as f32 * scale))),
+    };
     let mut ring = vec![[0f32; RING]; channels];
     let mut read = 0i64;
-    let mut out = WavTake::new(file, spec.channels, spec.sample_rate)?;
+    let mut out = WavTake::with_depth(file, spec.channels, spec.sample_rate, depth)?;
     for frame in 0..length {
         let at = warp.source(frame);
         let whole = at.floor();
@@ -150,6 +161,37 @@ mod tests {
         };
         assert_eq!(last(read)?, 0.);
         assert!(last(read - 1)? != 0.);
+        Ok(())
+    }
+    #[test]
+    fn a_corrected_take_keeps_its_bit_depth() -> Result<()> {
+        for depth in Depth::ALL {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("raw.wav");
+            let mut raw = WavTake::with_depth(std::fs::File::create(&path)?, 1, 48000, depth)?;
+            for _ in 0..3001 {
+                raw.write_sample(0.25)?;
+            }
+            raw.finalize()?;
+            let file = tempfile::NamedTempFile::new_in(dir.path())?;
+            let warp = Warp {
+                origin: 0.,
+                lead: 0,
+                step: 1.0001,
+            };
+            retime(&path, file.as_file(), warp)?;
+            let mut wav = hound::WavReader::open(file.path())?;
+            let bits = wav.spec().bits_per_sample;
+            assert_eq!(u32::from(bits), 8 * depth.bytes());
+            let middle = match depth {
+                Depth::Float => wav.samples::<f32>().nth(1500).unwrap()?,
+                _ => {
+                    let x = wav.samples::<i32>().nth(1500).unwrap()?;
+                    x as f32 / (1u32 << (bits - 1)) as f32
+                }
+            };
+            assert!((middle - 0.25).abs() < 1e-4, "{depth:?}: {middle}");
+        }
         Ok(())
     }
     #[test]
