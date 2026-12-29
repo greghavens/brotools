@@ -1178,7 +1178,7 @@ impl Multitrack {
             add(&mut notices, "latency not measured");
         }
         // What set the end of the take also places it.
-        let ended = self.shared.ended.get().filter(|_| self.reached_out());
+        let ended = self.shared.ended.get();
         let fit = ended.map(|e| e.1);
         let fit = fit.or_else(|| clock.and_then(|c| c.warp()));
         let lead = ended.map_or_else(|| self.shared.lead(), |e| e.0);
