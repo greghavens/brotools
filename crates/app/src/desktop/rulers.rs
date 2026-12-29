@@ -1,6 +1,6 @@
 //! Musical and clock positions, and the rulers above the tracks.
 use super::*;
-use brotools_engine::midi::Score;
+use brotools_engine::{midi::Score, timecode::Timecode};
 
 /// Ticks in a quarter note on every counter, whatever the file uses.
 const TICKS: u64 = 960;
@@ -12,12 +12,14 @@ pub(super) enum Units {
     #[default]
     Bars,
     Minutes,
+    Timecode,
     Samples,
 }
 impl Units {
-    pub const ALL: [(Self, &str); 3] = [
+    pub const ALL: [(Self, &str); 4] = [
         (Self::Bars, "Bars|Beats"),
         (Self::Minutes, "Min:Secs"),
+        (Self::Timecode, "Timecode"),
         (Self::Samples, "Samples"),
     ];
 }
@@ -35,6 +37,7 @@ pub(super) struct Bars<'a> {
     score: &'a Score,
     rate: u32,
     ppq: u64,
+    pub code: Timecode,
     pub meters: Vec<Meter>,
 }
 impl<'a> Bars<'a> {
@@ -65,6 +68,7 @@ impl<'a> Bars<'a> {
             score,
             rate: doc.sample_rate,
             ppq,
+            code: doc.timecode,
             meters,
         }
     }
@@ -192,14 +196,59 @@ pub(super) fn show(units: Units, frame: u64, bars: &Bars) -> String {
     match units {
         Units::Bars => bars.written(frame),
         Units::Minutes => minutes(frame, bars.rate),
+        Units::Timecode => bars.code.show(frame, bars.rate),
         Units::Samples => frame.to_string(),
     }
 }
 pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> String {
     match units {
         Units::Bars => bars.length(from, to),
+        // A length does not count from where the session starts.
+        Units::Timecode => {
+            let rate = bars.code.rate;
+            rate.show(rate.frame_at(to - from, bars.rate))
+        }
         other => show(other, to - from, bars),
     }
+}
+/// Round timecodes in view. Those that drop frame skips give way to the next.
+pub(super) fn timecodes(
+    view: std::ops::Range<u64>,
+    bars: &Bars,
+    most: usize,
+) -> Vec<(u64, String)> {
+    let (rate, start, hz) = (bars.code.rate, bars.code.start, bars.rate);
+    let (first, last) = (rate.frame_at(view.start, hz), rate.frame_at(view.end, hz));
+    let most = most.max(1) as u64;
+    let count = u64::from(rate.count());
+    let place = |frame: u64| {
+        let at = frame.checked_sub(start)?;
+        (at <= last).then(|| (rate.sample_of(at, hz), rate.show(frame)))
+    };
+    // Parts of a second that come out even.
+    let parts = (1..count).filter(|n| count % n == 0);
+    if let Some(step) = { parts }.find(|n| (last - first) / n <= most) {
+        let even = |f: &u64| u64::from(rate.label(*f)[3]) % step == 0;
+        let frames = (start + first..=start + last).filter(even);
+        return frames.filter_map(place).collect();
+    }
+    let seconds = |frame: u64| {
+        let [h, m, s, _] = rate.label(frame).map(u64::from);
+        frame / rate.day() * 86_400 + h * 3600 + m * 60 + s
+    };
+    let (from, to) = (seconds(start + first), seconds(start + last));
+    let steps = [1, 2, 5, 10, 30, 60, 300, 600, 3600, 10_800];
+    let step = { steps }.into_iter().find(|n| (to - from) / n <= most);
+    let step = step.unwrap_or(43_200);
+    (from / step..=to / step)
+        .filter_map(|k| {
+            let second = k * step;
+            let label =
+                |f| [second / 3600 % 24, second / 60 % 60, second % 60, f].map(|v| v as u32);
+            let frame = (0..count).find_map(|f| rate.frame(label(f)))?;
+            place(second / 86_400 * rate.day() + frame)
+        })
+        .collect()
 }
 /// Round clock distances in view: whole seconds, or tenths when zoomed in.
 pub(super) fn seconds(view: std::ops::Range<u64>, rate: u32, most: usize) -> Vec<(u64, String)> {
@@ -265,6 +314,43 @@ mod tests {
             );
         }
         doc
+    }
+    #[test]
+    fn timecodes_are_round_and_never_crowded() {
+        use brotools_engine::timecode::Rate;
+        let mut doc = session(&[]);
+        let hz = doc.sample_rate;
+        let second = u64::from(hz);
+        for (rate, name) in Rate::ALL {
+            // It passes midnight, a minute in.
+            for start in [0, rate.day() - u64::from(rate.count()) * 60] {
+                doc.timecode = Timecode { rate, start };
+                let score = Score::default();
+                let bars = Bars::new(&doc, &score);
+                for from in [0, 59 * second, 3599 * second] {
+                    for span in [1, second / 20, second, 90 * second, 86_400 * second] {
+                        let marks = timecodes(from..from + span, &bars, 10);
+                        assert!(marks.len() <= 12, "{name} {span}: {}", marks.len());
+                        assert!(marks.is_sorted_by(|a, b| a.0 < b.0), "{name} {marks:?}");
+                        for (at, word) in &marks {
+                            assert_eq!(&doc.timecode.show(*at, hz), word, "{name}");
+                        }
+                        assert!(span < second || marks.len() > 1, "{name} {span}");
+                    }
+                }
+            }
+        }
+        let rate = Rate::ALL[4].0;
+        doc.timecode = Timecode { rate, start: 0 };
+        let score = Score::default();
+        let bars = Bars::new(&doc, &score);
+        let marks = timecodes(0..180 * second, &bars, 3);
+        let words = marks.iter().map(|m| &*m.1).collect::<Vec<_>>();
+        assert_eq!(words, ["00:00:00;00", "00:01:00;02", "00:02:00;02"]);
+        assert_eq!(
+            show_length(Units::Timecode, second, second, &bars),
+            "00:00:00;00"
+        );
     }
     #[test]
     fn turning_a_bar_keeps_the_place_in_it() {
