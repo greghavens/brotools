@@ -1304,3 +1304,23 @@ fn a_track_that_is_not_written_gives_its_room_back() {
         assert_eq!(Document::decode(&out.bytes).unwrap().clips.len(), 4 + 1);
     }
 }
+
+#[test]
+fn a_take_with_a_file_for_each_side_is_kept() {
+    let mut song = Song::new(&blocks(0));
+    for name in ["Vox.L.wav", "Vox.R.wav"] {
+        take(&song.file(name), MONO, 48_000, 900);
+    }
+    let mut both = clip("Vox.L.wav", 900_000, 0, 900);
+    both.right = Some(brotools_engine::Side {
+        media: clip("Vox.R.wav", 0, 0, 1).media,
+        sha256: None,
+    });
+    song.track("Wide").clips.push(both);
+    let saved = song.kept();
+    let names = listed(&saved);
+    assert!(
+        names.ends_with(&["Vox.L.wav".into(), "Vox.R.wav".into()]),
+        "{names:?}"
+    );
+}
