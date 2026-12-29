@@ -1,8 +1,9 @@
 //! What the Edit and Clip menus hold, and the shortcuts of their commands.
 use super::*;
-use brotools_engine::Snap;
+use brotools_engine::{Moves, Snap};
 use edits::{Command, Cut, Select};
 use egui::{Key, Modifiers};
+use special::Special;
 
 /// A command that is listed in its place and not built yet.
 fn later(ui: &mut egui::Ui, names: &[&str]) {
@@ -14,6 +15,8 @@ fn later(ui: &mut egui::Ui, names: &[&str]) {
 enum Do {
     Act(Action),
     Ask(fn(&mut Studio)),
+    /// Copy automation alone, or cut it.
+    Special(Moves, bool),
 }
 impl From<Command> for Do {
     fn from(command: Command) -> Self {
@@ -58,6 +61,11 @@ impl Studio {
         match what {
             Do::Act(action) => self.action(action),
             Do::Ask(ask) => ask(self),
+            Do::Special(what, cut) => {
+                if let Err(e) = self.copy_special(what, cut) {
+                    self.status = format!("Error · {e}");
+                }
+            }
         }
     }
     pub(super) fn edit_menu(&mut self, ui: &mut egui::Ui) {
@@ -74,24 +82,41 @@ impl Studio {
         p.item(ui, any, "Copy", "Ctrl+C", Action::Copy(false));
         p.item(ui, open, "Paste", "Ctrl+V", Action::Paste);
         p.item(ui, any, "Clear", "Ctrl+B", self.deletion());
-        let kinds = ["All Automation", "Pan Automation", "Plugin Automation"];
+        let kinds = [
+            ("All Automation", Moves::All),
+            ("Pan Automation", Moves::Pan),
+        ];
         ui.menu_button("Cut Special", |ui| {
-            later(ui, &kinds);
+            for (name, what) in kinds {
+                let keys = if what == Moves::All {
+                    "Alt+Shift+X"
+                } else {
+                    ""
+                };
+                p.item(ui, any, name, keys, Do::Special(what, true));
+            }
+            later(ui, &["Plugin Automation"]);
             later(ui, &["Cut Clip Gain", "Cut Clip Effects"]);
         });
         ui.menu_button("Copy Special", |ui| {
-            later(ui, &kinds);
+            for (name, what) in kinds {
+                p.item(ui, any, name, "", Do::Special(what, false));
+            }
+            later(ui, &["Plugin Automation"]);
             later(ui, &["Copy Clip Gain", "Copy Clip Effects"]);
         });
         ui.menu_button("Paste Special", |ui| {
-            later(
-                ui,
-                &["Merge MIDI", "Merge Markers", "Repeat to Fill Selection"],
-            );
+            later(ui, &["Merge MIDI", "Merge Markers"]);
+            let on = any && self.holds_curves();
+            let fill = Command::Special(Special::Paste { fill: true });
+            p.item(ui, on, "Repeat to Fill Selection", "", fill);
             later(ui, &["To Current Automation Type"]);
         });
         ui.menu_button("Clear Special", |ui| {
-            later(ui, &kinds);
+            for (name, what) in kinds {
+                p.item(ui, any, name, "", Command::Special(Special::Clear(what)));
+            }
+            later(ui, &["Plugin Automation"]);
             p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
             later(ui, &["Clear Clip Effects"]);
         });
@@ -179,7 +204,8 @@ impl Studio {
         );
         ui.menu_button("TCE Edit to", |ui| later(ui, &["Timeline Selection"]));
         ui.menu_button("Automation", |ui| {
-            later(ui, &["Copy to Send…", "Thin", "Thin All"]);
+            later(ui, &["Copy to Send…", "Thin"]);
+            p.item(ui, any, "Thin All", "", Command::Special(Special::Thin));
             ui.separator();
             later(ui, &["Write to Current", "Write to All Enabled"]);
             later(ui, &["Trim to Current", "Trim to All Enabled"]);
@@ -261,6 +287,7 @@ impl Studio {
                 Key::Num8,
                 Command::Trim(Cut::EndToInsertion).into(),
             ),
+            (alt | shift, Key::X, Do::Special(Moves::All, true)),
             (alt | shift, Key::Num3, Command::Consolidate.into()),
             (all, Key::H, Command::Heal.into()),
             (all, Key::L, Command::EditLock.into()),
