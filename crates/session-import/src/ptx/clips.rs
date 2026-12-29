@@ -481,6 +481,11 @@ impl Lane<'_> {
         let mut order = (0..self.now.len()).collect::<Vec<_>>();
         order.sort_by_key(|&n| self.now[n].start);
         let fresh = |n: usize| !stays.contains(&n);
+        // No room is spent on a track that cannot be written anyway.
+        let odd = |n: &usize| fresh(*n) && Heard::of(&self.now[*n]).is_none();
+        if order.iter().any(odd) {
+            return None;
+        }
         let mut splices = HashMap::new();
         for f in old.iter().filter(|f| f.kind == FadeKind::Cross) {
             splices.entry(f.length).or_insert(f.before);
