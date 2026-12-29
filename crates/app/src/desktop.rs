@@ -773,15 +773,13 @@ impl Studio {
         self.path = path;
         self.end = end;
         self.cycle.resize(end);
-        // The old stream plays until the new one is ready to take over.
-        let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Relaxed);
-        let carry = carry && !self.paused && self.playback.as_ref().is_some_and(rolling);
+        let carry = carry && !self.paused && self.playback.is_some();
         self.doc = Some(doc.clone());
+        // The old one plays on meanwhile.
         let next = carry.then(|| self.player(&doc));
         if let Some(p) = self.playback.as_ref().filter(|_| carry) {
-            self.cursor = p.ctrl.cursor();
+            self.cursor = p.ctrl.reached();
         }
-        self.end_playback("Stopped");
         self.ears.stale();
         self.recovery.changed();
         self.cursor = self.cursor.min(end);
@@ -792,20 +790,32 @@ impl Studio {
         self.span = None;
         self.inspector = None;
         self.mix_before = None;
+        let rolling = |p: &mut Playback| !p.failed() && !p.ctrl.done.load(Relaxed);
         // At the end there is nothing left to play.
         if let Some(next) = next.filter(|_| self.cursor < end)
-            && let Err(e) = next.and_then(|p| self.roll(p))
+            && let Some(old) = self.playback.take_if(rolling)
         {
-            // The edit itself is done.
-            self.playback_warning = format!("Playback stopped: {e}");
+            match next.and_then(|p| self.roll(p, Some(&old))) {
+                // It fades as soon as the new one plays.
+                Ok(()) => self.retiring = Some((old, Instant::now())),
+                Err(e) => {
+                    self.playback = Some(old);
+                    self.end_playback("Stopped");
+                    // The edit itself is done.
+                    self.playback_warning = format!("Playback stopped: {e}");
+                }
+            }
+        } else {
+            self.end_playback("Stopped");
         }
         Ok(())
     }
-    /// Play this from the cursor. It neither records nor punches.
-    fn roll(&mut self, mut p: Player) -> Result<()> {
+    /// Play this from the cursor, or on from the last one. It neither records
+    /// nor punches.
+    fn roll(&mut self, mut p: Player, last: Option<&Playback>) -> Result<()> {
         p.set_loop(self.cycle.active())?;
         p.seek(self.cursor);
-        self.playback = Some(self.start(p)?);
+        self.playback = Some(self.start(p, last)?);
         self.paused = false;
         self.prepared = self.setup();
         self.transport_status = "Playing".into();
@@ -1097,7 +1107,7 @@ impl Studio {
                     self.cursor = 0;
                 }
                 let p = self.player(&doc.clone())?;
-                self.roll(p)?;
+                self.roll(p, None)?;
                 // It can be over before the next frame.
                 self.scrolling.watch(true);
             }
