@@ -87,6 +87,8 @@ struct Edge {
     /// The bus sends on what it hears there.
     passed: bool,
     pad: Pad,
+    /// The same for what a player plays into a key.
+    played: Pad,
     /// Placement of a send that does not follow its strip.
     place: Option<[Frame; 2]>,
     /// Automation of the level and the placement.
@@ -103,6 +105,7 @@ impl Edge {
             bus: false,
             passed: false,
             pad: Pad::new(0),
+            played: Pad::new(0),
             place: None,
             level: Lane::default(),
             path: Lane::default(),
@@ -180,6 +183,12 @@ impl Feed {
     }
     pub(super) fn clear(&mut self) {
         self.audio.fill([0.; 2]);
+    }
+    /// Silence from this frame on.
+    pub(super) fn end(&mut self, from: usize) {
+        for part in self.audio.chunks_exact_mut(self.most.max(1)) {
+            part[from.min(self.most)..].fill([0.; 2]);
+        }
     }
     pub(super) fn part(&mut self, track: usize, from: usize, count: usize) -> Option<&mut [Frame]> {
         let at = (*self.places.get(track)?)? * self.most;
@@ -522,6 +531,9 @@ impl Graph {
                 edge.path.delay(late);
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 edge.pad = Pad::new(arrive[edge.target] + extra - late);
+                if edge.key.is_some() {
+                    edge.played = Pad::new(arrive[edge.target] + extra - late);
+                }
             }
         }
         Ok(Some((
@@ -594,6 +606,7 @@ impl Graph {
             }
             for edge in &mut node.edges {
                 edge.pad.reset();
+                edge.played.reset();
                 edge.level.reset();
                 edge.path.reset();
             }
@@ -805,14 +818,17 @@ impl Graph {
                             signal = [signal[0] + tap[0] * g, signal[1] + tap[1] * g];
                         }
                     }
+                    let mut signal = edge.pad.step(signal);
                     if let Link::Give(_, from, _, Some(played)) = &link
                         && edge.key.is_some()
-                        && !edge.passed
                         && let Some(x) = played.read(i, from + n, 1).first()
                     {
-                        signal = [signal[0] + x[0], signal[1] + x[1]];
+                        // Whether it belongs here shows once it arrives.
+                        let x = edge.played.step(*x);
+                        if !edge.passed {
+                            signal = [signal[0] + x[0], signal[1] + x[1]];
+                        }
                     }
-                    let signal = edge.pad.step(signal);
                     if let Some(key) = edge.key {
                         detectors[key][n] = signal;
                         continue;
