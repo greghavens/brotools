@@ -712,10 +712,15 @@ impl Player {
     /// From here on it reads its faders only by `look`, and follows them only
     /// by `accept`. Call on the control thread.
     pub fn lead(&mut self) {
+        if self.monitor.is_none() {
+            self.enable_monitoring();
+        }
         let now = (0..self.curves.len()).map(|i| self.mixer.read(i));
         let now = now.collect::<Vec<_>>();
         let next = now.clone();
         self.seen = Some(Box::new(Seen { now, next }));
+        // The first block starts right there.
+        self.fresh = true;
     }
     /// Reads all faders. Safe to call while the device plays.
     pub fn look(&mut self) {
