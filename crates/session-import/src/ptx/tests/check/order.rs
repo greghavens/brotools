@@ -35,6 +35,28 @@ fn along(d: &[u8], inside: Span, path: &[u16]) -> Vec<Span> {
     }
 }
 
+/// The row of an audio track, and its playlists in place of their numbers.
+fn add_audio(s: &Source, id: Id, (a, z): Span, add: &mut impl FnMut(&'static str, Id, Span)) {
+    let d = &s.d;
+    let at = a + 4 + number(d, a, 4) + 1;
+    let count = number(d, at, 4);
+    let lists = s.kids(s.top(0x1054).unwrap(), 0x1052);
+    add("audio", id, (a, at + 4));
+    let end = at + 4 + 2 * count;
+    let again = end + 4 + 4 + 8 + 7;
+    add("audio", id, (end, again));
+    for n in 0..count {
+        let list = number(d, at + 4 + 2 * n, 2);
+        add("playlist", id, lists[list]);
+        if again < z {
+            assert_eq!(number(d, again + 4 * n, 4), list);
+        }
+    }
+    if again < z {
+        add("audio", id, (again + 4 * count, z));
+    }
+}
+
 pub fn tracks(raw: &[u8]) -> Tracks {
     let s = Source::new(raw);
     let d = &s.d;
@@ -96,7 +118,10 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         }
         let ids = kinds.get(&kind).map_or(&[][..], Vec::as_slice);
         for (id, row) in ids.iter().zip(rows) {
-            add(what, *id, row);
+            match what {
+                "audio" => add_audio(&s, *id, row, &mut add),
+                _ => add(what, *id, row),
+            }
         }
     }
     let lists: [(_, &[u16], _); 3] = [
@@ -153,6 +178,62 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         numbers,
         facts,
     }
+}
+/// Every playlist, with the audio tracks that have it.
+fn playlists(raw: &[u8]) -> Vec<(Vec<Id>, Vec<u8>)> {
+    let s = Source::new(raw);
+    let d = &s.d;
+    let Some(table) = s.top(0x1054) else {
+        return Vec::new();
+    };
+    let rows = s.kids(table, 0x1052).into_iter();
+    let mut out = rows
+        .map(|(a, z)| (Vec::new(), d[a..z].to_vec()))
+        .collect::<Vec<_>>();
+    // Tracks behind those of the mixer have no strip, and stay.
+    let strips = blocks(d, s.top(0x2624).unwrap()).into_iter();
+    let mut strips = strips.filter(|b| b.0 == 0x261c).map(|b| first_id(d, b.1).0);
+    for (a, _) in s.top(0x1015).map_or(vec![], |t| s.kids(t, 0x1014)) {
+        let at = a + 4 + number(d, a, 4) + 1;
+        let count = number(d, at, 4);
+        let id = strips.next().unwrap_or([0xff; 8]);
+        for n in 0..count {
+            out[number(d, at + 4 + 2 * n, 2)].0.push(id);
+        }
+    }
+    out
+}
+/// The new file has all tracks but some, with the same things in the same order.
+/// Which ones are gone, by their names.
+pub fn shortened(old: &[u8], new: &[u8]) -> Vec<String> {
+    super::index::follow(&Source::new(new).d).unwrap();
+    let (mut a, b) = (tracks(old), tracks(new));
+    let gone = a.order.iter().filter(|id| !b.order.contains(id));
+    let gone = gone.copied().collect::<Vec<_>>();
+    let name = |id: &Id| {
+        let row = &a.facts[id][0].1;
+        String::from_utf8_lossy(&row[6..6 + number(row, 2, 4)]).into_owned()
+    };
+    let names = gone.iter().map(name).collect();
+    let stays = |id: &Id| !gone.contains(id);
+    a.facts.retain(|id, _| stays(id));
+    a.parents.retain(|id, _| stays(id));
+    // Playlists go with their last track. Those that no track had stay.
+    let there = |id: &Id| stays(id) || !a.order.contains(id);
+    let mut lists = playlists(old);
+    lists.retain(|l| l.0.is_empty() || l.0.iter().any(there));
+    lists.iter_mut().for_each(|l| l.0.retain(there));
+    assert!(lists == playlists(new), "other playlists");
+    assert!(a.facts == b.facts, "a track lost something");
+    assert_eq!(a.parents, b.parents);
+    let left = a.order.iter().zip(&a.numbers).filter(|t| stays(t.0));
+    let mut last = 0;
+    for ((id, number), (other, shown)) in left.zip(b.order.iter().zip(&b.numbers)) {
+        assert_eq!(id, other);
+        last += u32::from(*number > 0);
+        assert_eq!(*shown, if *number > 0 { last } else { 0 });
+    }
+    names
 }
 /// Both files have the same tracks with the same things in the same folders. How
 /// many of them have another place.
