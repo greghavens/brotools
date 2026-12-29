@@ -256,7 +256,9 @@ impl Studio {
                         _ => "",
                     };
                     if !number.is_empty() {
-                        *bank = (number.into(), now);
+                        if !held {
+                            *bank = (number.into(), now);
+                        }
                         return false;
                     }
                     let Some(letter) = letter(*key) else {
