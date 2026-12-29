@@ -43,6 +43,8 @@ mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
 mod sound;
 pub use sound::Sound;
+mod start;
+pub use start::Along;
 mod stems;
 mod steps;
 mod stereo;
