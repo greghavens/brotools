@@ -529,9 +529,22 @@ impl Studio {
         let place = spot(257.);
         // Flashes until it records.
         let live = self.tape.live.as_ref();
-        let waits = self.tape.ready || live.is_some_and(|l| !l.records_now());
-        let color = if waits { arm::flash(ui) } else { RED };
-        let lit = rolling || waits;
+        let records = live.is_some_and(live::Live::records_now);
+        let track = self.tape.mode == live::Mode::Track;
+        let waits = match (live, track) {
+            (Some(live), true) => live.button(),
+            (Some(_), false) => true,
+            _ => self.tape.ready,
+        };
+        let blue = track && !self.arm.punchable().is_empty();
+        let color = match (records, waits) {
+            (true, _) => RED,
+            (_, true) if blue => arm::flash(ui, BLUE),
+            (_, true) if track => arm::flash(ui, C::from_gray(110)),
+            (_, true) => arm::flash(ui, arm::DARK),
+            _ => BLUE,
+        };
+        let lit = records || waits || blue;
         let press = key(
             ui,
             place,

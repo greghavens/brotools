@@ -123,12 +123,36 @@ impl Strips {
     pub fn controls(&self) -> plugins::Controls {
         self.player.controls()
     }
+    /// See `Player::lead`. That goes for which tracks are open as well, so
+    /// `start` and `render` do not ask any more.
+    pub fn lead(&mut self, open: impl Fn(usize) -> bool) {
+        self.player.lead();
+        self.look(open);
+        self.accept();
+    }
+    pub fn look(&mut self, open: impl Fn(usize) -> bool) {
+        self.player.look();
+        let next = self.player.seen.iter_mut().flat_map(|s| &mut s.next);
+        for (i, next) in next.enumerate() {
+            if self.tracks.contains(&i) && !open(i) {
+                *next = shut(*next);
+            }
+        }
+    }
+    pub fn accept(&mut self) {
+        self.player.accept();
+    }
     /// Starts with these tracks open and the others closed.
     pub fn start(&mut self, open: impl Fn(usize) -> bool) {
-        let mixer = &self.player.mixer;
-        for (i, trims) in self.player.monitor.iter_mut().flatten().enumerate() {
-            let shut = self.tracks.contains(&i) && !open(i);
-            *trims = levels(mixer, i, shut).map(Trim::fixed);
+        let Player {
+            mixer,
+            seen,
+            monitor,
+            ..
+        } = &mut self.player;
+        for (i, trims) in monitor.iter_mut().flatten().enumerate() {
+            let closed = || self.tracks.contains(&i) && !open(i);
+            *trims = levels(mixer, seen.as_deref(), i, closed).map(Trim::fixed);
         }
     }
     /// `input` fills in one track from this frame of the block on. A track that
@@ -153,9 +177,9 @@ impl Strips {
         };
         graph.aim();
         for (i, trim) in trims.iter_mut().enumerate() {
-            // A strip that is not heard never has a level to lose.
-            let shut = self.tracks.contains(&i) && !open(i);
-            for (t, level) in trim.iter_mut().zip(levels(&player.mixer, i, shut)) {
+            let closed = || self.tracks.contains(&i) && !open(i);
+            let levels = levels(&player.mixer, player.seen.as_deref(), i, closed);
+            for (t, level) in trim.iter_mut().zip(levels) {
                 t.retarget(level, (player.rate / 200).max(1));
             }
         }
@@ -183,10 +207,19 @@ impl Strips {
     }
 }
 /// Levels of a strip, with nothing let out if it is shut.
-fn levels(mixer: &Mixer, i: usize, shut: bool) -> [Frame; 4] {
-    let [post, open, left, right] = mixer.read(i);
-    match shut {
-        true => [[0.; 2], [0.; 2], left, right],
-        false => [post, open, left, right],
+fn levels(
+    mixer: &Mixer,
+    seen: Option<&super::Seen>,
+    i: usize,
+    closed: impl Fn() -> bool,
+) -> [Frame; 4] {
+    match seen {
+        Some(seen) => seen.now[i],
+        None if closed() => shut(mixer.read(i)),
+        None => mixer.read(i),
     }
+}
+/// A strip that is not heard never has a level to lose.
+fn shut([_, _, left, right]: [Frame; 4]) -> [Frame; 4] {
+    [[0.; 2], [0.; 2], left, right]
 }

@@ -231,6 +231,7 @@ impl Studio {
         let mut asked = None;
         let mut dark = None;
         let (chosen, folders) = (self.chosen(), board::Folders::new(doc));
+        let picked = self.arm.picked_punch(doc, &chosen);
         let mut rows = Vec::new();
         let view = ui.max_rect();
         egui::ScrollArea::both()
@@ -261,7 +262,10 @@ impl Studio {
                         color: tracks::color(doc, i),
                         solo: self.solo.has(i),
                         safe: self.solo.safe(i, track),
-                        arm: self.arm.lamp(i, self.io.width(true)),
+                        arm: arm::Lamp {
+                            picked,
+                            ..self.arm.lamp_now(i, self.io.width(true), &self.tape)
+                        },
                         picked: chosen.contains(&i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,

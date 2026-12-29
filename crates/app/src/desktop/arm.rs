@@ -30,6 +30,8 @@ pub(super) enum Press {
     /// Keep the track from being recorded, or stop doing so.
     Safe(Reach),
     Input(Reach),
+    /// Record the track in the background of a TrackPunch pass, or not.
+    Punch(Reach),
 }
 #[derive(Clone, Default)]
 pub(super) struct Arm {
@@ -37,6 +39,8 @@ pub(super) struct Arm {
     safe: BTreeSet<usize>,
     /// Input Only. The others are in Auto Input.
     input: BTreeSet<usize>,
+    /// Ready to be punched, whether or not they are in `on`.
+    punch: BTreeSet<usize>,
 }
 /// What the buttons of one track show.
 #[derive(Clone, Copy, Default)]
@@ -44,6 +48,14 @@ pub(super) struct Lamp {
     pub on: bool,
     pub safe: bool,
     pub input: bool,
+    /// The buttons are those of TrackPunch.
+    pub track: bool,
+    pub punch: bool,
+    /// Whether the picked tracks can be punched, and whether only some can.
+    /// None without a track that this could be asked for.
+    pub picked: Option<[bool; 2]>,
+    /// It is being recorded.
+    pub now: bool,
     /// Channels the chosen device has, once it has been seen.
     pub width: Option<u16>,
 }
@@ -85,12 +97,17 @@ impl Arm {
     pub fn only(&self) -> &BTreeSet<usize> {
         &self.input
     }
+    /// All that a TrackPunch pass records. An armed track is never left out.
+    pub fn punchable(&self) -> BTreeSet<usize> {
+        &self.on | &self.punch
+    }
     pub fn lamp(&self, i: usize, width: Option<u16>) -> Lamp {
         Lamp {
             on: self.has(i),
             safe: self.safe.contains(&i),
             input: self.input.contains(&i),
             width,
+            ..Default::default()
         }
     }
     /// `picked` are the chosen tracks. Audio tracks arm only while `stopped`.
@@ -102,7 +119,8 @@ impl Arm {
         how: Press,
         stopped: bool,
     ) -> Result<()> {
-        let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach)) = how;
+        let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach) | Press::Punch(reach)) =
+            how;
         // The first picked track, not the clicked one, says which way they turn.
         let mut first = picked.iter().copied().filter(|&n| able(doc, n));
         let i = match reach {
@@ -121,7 +139,7 @@ impl Arm {
             Reach::One => match how {
                 Press::Record(_) => doc.followers(i, Attribute::Record),
                 Press::Input(_) => doc.followers(i, Attribute::Input),
-                Press::Safe(_) => doc.linked([i]),
+                Press::Safe(_) | Press::Punch(_) => doc.linked([i]),
             },
         };
         let tracks = tracks.into_iter().filter(|&n| able(doc, n));
@@ -148,13 +166,38 @@ impl Arm {
                 let on = !self.input.contains(&i);
                 (&mut self.input, on)
             }
+            Press::Punch(_) => {
+                let on = !self.punch.contains(&i);
+                if on && reach != Reach::Every && self.safe.contains(&i) {
+                    return Err("the track is record safe".into());
+                }
+                (&mut self.punch, on)
+            }
         };
         match on {
             true => set.extend(tracks),
             false => set.retain(|n| !tracks.contains(n)),
         }
         self.on.retain(|n| !self.safe.contains(n));
+        self.punch.retain(|n| !self.safe.contains(n));
         Ok(())
+    }
+    /// The same, with what the transport does.
+    pub fn lamp_now(&self, i: usize, width: Option<u16>, tape: &live::Tape) -> Lamp {
+        let track = tape.mode == live::Mode::Track;
+        Lamp {
+            track,
+            punch: track
+                && (self.punch.contains(&i) || tape.live.as_ref().is_some_and(|l| l.holds(i))),
+            now: tape.live.as_ref().is_some_and(|l| l.takes_over(i)),
+            ..self.lamp(i, width)
+        }
+    }
+    /// See `Lamp::picked`. The first one decides, as it does for a click.
+    pub fn picked_punch(&self, doc: &Session, picked: &BTreeSet<usize>) -> Option<[bool; 2]> {
+        let mut able = picked.iter().filter(|&&i| able(doc, i));
+        let on = self.punch.contains(able.next()?);
+        Some([on, able.any(|i| self.punch.contains(i) != on)])
     }
     /// Between Auto Input and Input Only for every track that records.
     pub fn turn_input(&mut self) {
@@ -177,7 +220,12 @@ impl Arm {
     }
     /// Follow the tracks to their new places. See `Solo::places`.
     pub fn follow(&mut self, places: &[Option<usize>], after: &Session) {
-        for set in [&mut self.on, &mut self.safe, &mut self.input] {
+        for set in [
+            &mut self.on,
+            &mut self.safe,
+            &mut self.input,
+            &mut self.punch,
+        ] {
             let moved = set.iter().filter_map(|&i| places.get(i).copied().flatten());
             let fit = moved.filter(|&n| able(after, n));
             *set = fit.collect();
@@ -187,11 +235,13 @@ impl Arm {
 
 /// The face of a button that is armed. Its dark half still tells it from one
 /// that is not.
-pub(super) fn flash(ui: &egui::Ui) -> C {
+pub(super) const DARK: C = C::from_rgb(128, 30, 30);
+/// Red by turns with another face.
+pub(super) fn flash(ui: &egui::Ui, other: C) -> C {
     ui.ctx().request_repaint_after(Duration::from_millis(250));
     match ui.input(|i| i.time).rem_euclid(1.) < 0.5 {
         true => RED,
-        false => C::from_rgb(128, 30, 30),
+        false => other,
     }
 }
 /// The buttons left of solo and mute.
@@ -216,20 +266,49 @@ pub(super) fn buttons(
         "Record Enable · {all}-click all, {picked}-click selected, {safely}-click record safe"
     );
     let face = Key::new("Record Enable", if audio { &help } else { "" });
-    let color = if lamp.on { flash(ui) } else { RED };
-    let press = key(ui, record, face.lit(lamp.on, color).enabled(audio));
+    let color = match (lamp.now, lamp.punch, lamp.on) {
+        (true, ..) => RED,
+        (_, true, true) => flash(ui, toolbar::BLUE),
+        (_, true, _) => toolbar::BLUE,
+        _ => flash(ui, DARK),
+    };
+    let lit = lamp.on || lamp.punch || lamp.now;
+    let press = key(ui, record, face.lit(lit, color).enabled(audio));
     let ink = match (audio, lamp.safe) {
         (false, _) => RED.gamma_multiply(0.15),
         // Safe tracks wear a grey button.
         (_, true) => LABEL.gamma_multiply(0.4),
-        _ if lamp.on => C::WHITE,
+        _ if lit => C::WHITE,
         _ => RED,
     };
     icons::mark(ui, record, "record-enable", ink);
-    let mut ask = press.clicked().then(|| match keys.command {
-        true => Press::Safe(Reach::held(keys)),
-        false => Press::Record(Reach::held(keys)),
+    let start = edit_menus::START.is_some_and(|start| keys.contains(start));
+    let mut ask = press.clicked().then(|| match (keys.command, start) {
+        (true, _) => Press::Safe(Reach::held(keys)),
+        (_, true) if lamp.track => Press::Punch(Reach::held(keys)),
+        _ => Press::Record(Reach::held(keys)),
     });
+    if audio && lamp.track {
+        // Not every system tells of its Start key.
+        press.context_menu(|ui| {
+            for (name, reach) in [
+                ("TrackPunch Enable", Reach::One),
+                ("TrackPunch Enable All", Reach::Every),
+                ("TrackPunch Enable Selected", Reach::Picked),
+            ] {
+                let [mut on, mixed] = match reach {
+                    Reach::Picked => lamp.picked.unwrap_or_default(),
+                    _ => [lamp.punch, false],
+                };
+                let own = egui::Checkbox::new(&mut on, name).indeterminate(mixed);
+                let some = reach != Reach::Picked || lamp.picked.is_some();
+                if ui.add_enabled(some, own).clicked() {
+                    ask = Some(Press::Punch(reach));
+                    ui.close();
+                }
+            }
+        });
+    }
     let help = format!("Input Monitor · {all}-click all, {picked}-click selected");
     let face = Key::new("Input Monitor", if audio { &help } else { "" });
     let press = key(ui, input, face.lit(lamp.input, GREEN).enabled(audio));
@@ -304,14 +383,51 @@ impl Studio {
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
         let (stopped, picked) = (self.stopped(), self.chosen());
+        if matches!(how, Press::Record(_))
+            && let Some(lanes) = self.tape.live.as_ref().and_then(live::Live::by_track)
+        {
+            if let Err(e) = self.punch_tracks(i, how, &(&picked & &lanes), &lanes) {
+                self.status = format!("Error · {e}");
+            }
+            return;
+        }
         let Some(doc) = &self.doc else { return };
         if self.tape.live.is_some() && !matches!(how, Press::Input(_)) {
             self.status = format!("Error · {}", live::BUSY);
             return;
         }
+        let before = self.arm.on.clone();
         if let Err(e) = self.arm.press(doc, i, &picked, how, stopped) {
             self.status = format!("Error · {e}");
         }
+        if self.tape.mode == live::Mode::Track {
+            let new = &self.arm.on - &before;
+            self.arm.punch.extend(new);
+        }
+    }
+    /// Record Enable during a TrackPunch pass, which records these lanes.
+    fn punch_tracks(
+        &mut self,
+        i: usize,
+        how: Press,
+        picked: &BTreeSet<usize>,
+        lanes: &BTreeSet<usize>,
+    ) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let one = how == Press::Record(Reach::One);
+        if one && arm::able(doc, i) && !lanes.contains(&i) {
+            return Err(
+                "only tracks that were TrackPunch-enabled before Play can be punched".into(),
+            );
+        }
+        let before = self.arm.clone();
+        self.arm.press(doc, i, picked, how, true)?;
+        self.arm.on.retain(|n| lanes.contains(n));
+        let done = self.follow_buttons();
+        if done.is_err() {
+            self.arm = before;
+        }
+        done
     }
     pub(super) fn choose_source(&mut self, i: usize, choice: Choice) {
         match choice {
@@ -345,6 +461,15 @@ impl Studio {
             |held, key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(held, key)));
         if pressed(Modifiers::ALT, Key::K) {
             self.arm.turn_input();
+            return true;
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
+            if self.tape.live.is_none() {
+                self.tape.mode = match self.tape.mode {
+                    live::Mode::Track => live::Mode::Normal,
+                    _ => live::Mode::Track,
+                };
+            }
             return true;
         }
         let how = if pressed(Modifiers::SHIFT, Key::R) {

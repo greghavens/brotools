@@ -7,6 +7,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{
     AtomicU32,
     Ordering::{Acquire, Release},
+    fence,
 };
 
 /// Hands things to a callback, and frees what the callback is done with.
@@ -66,6 +67,9 @@ pub struct Line {
     /// When it failed, in nanoseconds since then.
     lost: AtomicU64,
     pub trouble: Trouble,
+    /// Counts the beginning and the end of each `Change`, so it is odd during
+    /// one.
+    changes: AtomicU64,
 }
 impl Default for Line {
     fn default() -> Self {
@@ -76,10 +80,36 @@ impl Default for Line {
             began: Instant::now(),
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
+            changes: AtomicU64::new(0),
         }
     }
 }
+/// While this lives, blocks keep to the faders and gates they had before. What
+/// is set meanwhile reaches playback and inputs with one block. Only one at a
+/// time, on the control thread.
+pub struct Change(Arc<Line>);
+impl Change {
+    fn new(line: Arc<Line>) -> Self {
+        // Whoever sees anything that is set from here on sees this as well.
+        line.changes.fetch_add(1, Relaxed);
+        fence(Release);
+        Self(line)
+    }
+}
+impl Drop for Change {
+    fn drop(&mut self) {
+        self.0.changes.fetch_add(1, Release);
+    }
+}
 impl Line {
+    /// The callback's end, which never waits. Returns whether no change ran
+    /// into what `read` did, so that all of it belongs together.
+    fn whole(&self, read: impl FnOnce()) -> bool {
+        let before = self.changes.load(Acquire);
+        read();
+        fence(Acquire);
+        before.is_multiple_of(2) && self.changes.load(Relaxed) == before
+    }
     /// When the device failed, if it has.
     pub fn lost(&self) -> Option<Instant> {
         let since = || Duration::from_nanos(self.lost.load(Relaxed));
@@ -152,6 +182,11 @@ impl Voice {
         let open = |i: usize| of[i].is_some_and(|n| gates[n].load(Relaxed));
         self.strips.start(open);
     }
+    fn look(&mut self) {
+        let (of, gates) = (&self.routes_of, &self.gates);
+        let open = |i: usize| of[i].is_some_and(|n| gates[n].load(Relaxed));
+        self.strips.look(open);
+    }
     /// Adds its tracks to `mix` and its buses to `buses`, and leaves in its feed
     /// what the buses of a player need. `into` is where the change leads.
     fn add(
@@ -202,12 +237,16 @@ pub struct Stage {
     now: Option<Box<Renderer>>,
     /// Fades while the next one starts.
     leaving: Option<Box<Renderer>>,
+    /// Starts once its faders were read together with all others.
+    coming: Option<Box<Renderer>>,
     inputs: Slot<MonitorOut>,
     heard: Option<MonitorOut>,
     voices: Slot<Box<Voice>>,
     voice: Option<Box<Voice>>,
     /// Fades while the new one starts, on the same inputs.
     before: Option<Box<Voice>>,
+    /// Starts like `coming`.
+    fresh: Option<Box<Voice>>,
     line: Arc<Line>,
     channels: usize,
     /// First of the picked outputs.
@@ -216,9 +255,12 @@ pub struct Stage {
     /// buses give the rest, as each bus should process all it gets at once.
     taken: [f32; CHUNK],
     scratch: Box<[[[f32; 2]; CHUNK]; 6]>,
+    /// Runs in the middle of the next look.
+    #[cfg(test)]
+    meddle: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Stage {
-    /// Between two blocks.
+    /// Between two blocks. What is new is taken in, but does not start yet.
     fn turn(&mut self) {
         for place in [&mut self.now, &mut self.leaving] {
             let done = |p: &mut Box<Renderer>| p.ctrl.done.load(Relaxed);
@@ -226,10 +268,22 @@ impl Stage {
                 self.programs.give_back(old);
             }
         }
-        if self.leaving.as_ref().is_some_and(|p| !p.faded()) {
-            return;
+        let room = self.leaving.as_ref().is_none_or(|p| p.faded());
+        if room && self.coming.is_none() {
+            self.coming = self.programs.next();
         }
-        if let Some(new) = self.programs.next() {
+        if let Some(old) = self.before.take_if(|v| v.fade[1] == 0) {
+            self.voices.give_back(old);
+        }
+        // One that still comes in is not told to leave.
+        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
+        if self.before.is_none() && settled && self.fresh.is_none() {
+            self.fresh = self.voices.next();
+        }
+    }
+    /// Changes over to what is new.
+    fn start(&mut self) {
+        if let Some(new) = self.coming.take() {
             if let Some(old) = self.leaving.take() {
                 old.ctrl.done.store(true, Relaxed);
                 self.programs.give_back(old);
@@ -238,6 +292,42 @@ impl Stage {
             if let Some(old) = &self.leaving {
                 old.ctrl.retire.store(true, Relaxed);
             }
+        }
+        if let Some(mut new) = self.fresh.take() {
+            // The gates may have moved while it waited.
+            new.start();
+            self.before = self.voice.replace(new);
+            if let Some(old) = &mut self.before {
+                old.fade[1] = old.fade[0];
+            }
+        }
+    }
+    /// Reads all faders and gates for the block. If a change runs into that,
+    /// the block keeps those of the last one, for playback and inputs alike, and
+    /// nothing new starts.
+    fn look(&mut self) {
+        let mut players = [&mut self.now, &mut self.leaving, &mut self.coming];
+        let mut voices = [&mut self.voice, &mut self.before, &mut self.fresh];
+        let whole = self.line.whole(|| {
+            for p in players.iter_mut().filter_map(|p| p.as_mut()) {
+                p.player.look();
+            }
+            #[cfg(test)]
+            if let Some(meddle) = self.meddle.take() {
+                meddle();
+            }
+            for voice in voices.iter_mut().filter_map(|v| v.as_mut()) {
+                voice.look();
+            }
+        });
+        if whole {
+            for p in players.into_iter().flatten() {
+                p.player.accept();
+            }
+            for voice in voices.into_iter().flatten() {
+                voice.strips.accept();
+            }
+            self.start();
         }
     }
     pub fn render<T: SizedSample + FromSample<f32>>(
@@ -259,22 +349,7 @@ impl Stage {
         {
             self.inputs.give_back(old);
         }
-        if let Some(old) = self.before.take_if(|v| v.fade[1] == 0) {
-            self.voices.give_back(old);
-        }
-        // One that still comes in is not told to leave.
-        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
-        if self.before.is_none()
-            && settled
-            && let Some(mut new) = self.voices.next()
-        {
-            // The gates may have moved while it waited.
-            new.start();
-            self.before = self.voice.replace(new);
-            if let Some(old) = &mut self.before {
-                old.fade[1] = old.fade[0];
-            }
-        }
+        self.look();
         let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.begin(count, time, now);
@@ -392,16 +467,20 @@ impl Out {
             programs: next,
             now: None,
             leaving: None,
+            coming: None,
             inputs: heard,
             heard: None,
             voices: voice,
             voice: None,
             before: None,
+            fresh: None,
             line: line.clone(),
             channels,
             first,
             taken: [0.; CHUNK],
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
+            #[cfg(test)]
+            meddle: None,
         };
         let out = Self {
             _stream: None,
@@ -426,7 +505,8 @@ impl Out {
             line: self.line.clone(),
             clock: clock.clone(),
         };
-        let program = Renderer::new(player, playback.ctrl.clone(), clock);
+        let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
+        program.player.lead();
         self.programs.send(Box::new(program))?;
         Ok(playback)
     }
@@ -444,12 +524,13 @@ impl Out {
     /// Changes over to these strips, for the channels that come by this way.
     pub fn tune(
         &mut self,
-        strips: Strips,
+        mut strips: Strips,
         routes: Vec<Channels>,
         gates: Gates,
         way: u64,
     ) -> Result<()> {
         let of = |i| routes.iter().position(|r| r.0 == i);
+        strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
         self.voices.send(Box::new(Voice {
             routes_of: (0..strips.count()).map(of).collect(),
@@ -464,6 +545,10 @@ impl Out {
     /// more to be sent.
     pub fn keeps_up(&self) -> [bool; 2] {
         [self.inputs.room(), self.voices.room()]
+    }
+    /// Call this before setting faders and gates that have to change together.
+    pub fn change(&self) -> Change {
+        Change::new(self.line.clone())
     }
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
@@ -481,6 +566,10 @@ impl Out {
         self.programs.sweep();
         self.inputs.sweep();
         self.voices.sweep();
+    }
+    #[cfg(test)]
+    pub fn changes(&self) -> u64 {
+        self.line.changes.load(Relaxed)
     }
     #[cfg(test)]
     pub fn unplug(&self) {

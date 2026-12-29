@@ -308,6 +308,43 @@ fn a_split_track_has_a_file_for_each_side() -> Result<()> {
 }
 
 #[test]
+fn an_unwanted_split_track_loses_both_files_and_no_other() -> Result<()> {
+    for unwanted in 0..3 {
+        let dir = tempfile::tempdir()?;
+        let list = [Inputs::Stereo(1, 2), Inputs::Mono(3), Inputs::Stereo(0, 3)];
+        let mut armed = arm(dir.path(), &list);
+        for n in [0, 2] {
+            armed[n].right = Some(dir.path().join(format!("Right {n}.wav")));
+        }
+        let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, None, None)?;
+        push(&mut capture, &block(4, 0..5000));
+        let gone = std::collections::BTreeSet::from([armed[unwanted].track]);
+        let takes = takes(take.finish_without(&gone));
+        let mut files = 0;
+        for (n, armed) in armed.iter().enumerate() {
+            let take = takes.iter().find(|t| t.track == armed.track);
+            assert_eq!(take.is_some(), n != unwanted);
+            for (path, _) in armed.files() {
+                assert_eq!(path.exists(), n != unwanted);
+                files += usize::from(n != unwanted);
+            }
+            let Some(take) = take else { continue };
+            assert_eq!((&take.path, &take.right), (&armed.path, &armed.right));
+            match (&take.right, list[n]) {
+                (Some(right), Inputs::Stereo(a, b)) => {
+                    check(&take.path, Inputs::Mono(a), 0..5000);
+                    check(right, Inputs::Mono(b), 0..5000);
+                }
+                _ => check(&take.path, list[n], 0..5000),
+            }
+        }
+        // No spool is left behind either.
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), files);
+    }
+    Ok(())
+}
+
+#[test]
 fn one_side_alone_is_no_take() {
     let kept = |name: &str| Ok((PathBuf::from(name), None));
     let two = together(vec![kept("a.L.wav"), kept("a.R.wav")]);
@@ -1338,6 +1375,49 @@ fn a_writer_that_failed_once_writes_no_more() -> Result<()> {
     let told = faults[0].take().unwrap();
     assert!(told.contains("header was not updated"), "{told}");
     assert_eq!(faults[1], None);
+    Ok(())
+}
+
+#[test]
+fn a_fault_of_an_unwanted_file_is_told_and_the_file_deleted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let shared = Shared::new(&armed, 48000, None, None);
+    let file = |(n, armed): (usize, &Armed)| {
+        let temp = tempfile::NamedTempFile::new_in(dir.path())?;
+        // The second one cannot be written.
+        let temp = match n {
+            0 => temp,
+            _ => {
+                let path = temp.into_temp_path();
+                tempfile::NamedTempFile::from_parts(std::fs::File::open(&path)?, path)
+            }
+        };
+        Ok(File {
+            temp,
+            path: armed.path.clone(),
+            channels: 1,
+            depth: armed.depth,
+        })
+    };
+    let files = armed.iter().enumerate().map(file);
+    let files = files.collect::<Result<Vec<_>>>()?;
+    let spool = files[1].temp.path().to_owned();
+    let (mut sender, mut queue) = RingBuffer::new(1024);
+    for sample in block(2, 0..100) {
+        sender.push(sample)?;
+    }
+    let _ = shared.unwanted.set(vec![false, true]);
+    shared.stop.store(true, SeqCst);
+    let (frames, written) = write(&mut queue, &shared, files, 48000);
+    assert!(frames == 100 && shared.failed());
+    assert!(written[0].is_ok());
+    let told = written[1].as_ref().err().unwrap();
+    assert!(
+        told.starts_with("recording write failed for Track 1.wav: "),
+        "{told}"
+    );
+    assert!(!spool.exists() && !armed[1].path.exists());
     Ok(())
 }
 
