@@ -265,7 +265,7 @@ impl Session {
         })
     }
     pub fn quantize_audio(&mut self, clips: &Clips, to: &Quantize, seed: u64) -> Result<()> {
-        self.displace(&self.quantize_moves(clips, to, seed)?)
+        self.displace_noted(&self.quantize_moves(clips, to, seed)?)
     }
 }
 
