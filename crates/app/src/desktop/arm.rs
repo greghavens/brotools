@@ -109,6 +109,8 @@ impl Arm {
                 Some(i) => i,
                 None => return Ok(()),
             },
+            // It has nothing to turn on, so it cannot say what its group does.
+            Reach::One if !able(doc, i) => return Ok(()),
             _ => i,
         };
         let tracks = match reach {
