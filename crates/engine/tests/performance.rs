@@ -557,3 +557,28 @@ fn a_pedal_holds_the_notes_beside_as_before() -> Result<()> {
     assert_eq!(lengths(&doc), [100, 50]);
     Ok(())
 }
+#[test]
+fn a_chosen_note_that_does_not_change_keeps_its_pedal() -> Result<()> {
+    let on = |tick, key, velocity| event(tick, 0x90, &[key, velocity]);
+    let off = |key| event(100, 0x80, &[key, 0]);
+    let mut was = session(&[], &[]);
+    let all = Arc::make_mut(&mut was.tracks[0].midi.as_mut().unwrap().events);
+    let mut end = all.pop().unwrap();
+    all.extend([on(0, 60, 70), on(20, 62, 80), on(40, 60, 90)]);
+    all.extend([off(62), off(60), event(100, 0xb0, &[64, 127]), off(60)]);
+    all.push(event(300, 0xb0, &[64, 0]));
+    end.tick = 300;
+    all.push(end);
+    let heard = |doc: &Session| {
+        let score = Score::compile(doc).unwrap();
+        let last = score.notes[0].iter().find(|n| n.velocity == 90);
+        last.map(|n| (n.start, n.stop))
+    };
+    assert_eq!(heard(&was), Some((2_000, 15_000)));
+    let last = Notes::from([(0, 1), (0, 2)]);
+    let mut doc = was.clone();
+    doc.transpose_notes(&last, Pitch::To(60))?;
+    assert_eq!(pitches(&doc), [60; 3]);
+    assert_eq!(heard(&doc), heard(&was));
+    Ok(())
+}
