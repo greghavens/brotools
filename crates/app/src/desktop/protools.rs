@@ -591,6 +591,7 @@ mod tests {
         let opened = |names: [&str; 2]| {
             let mut doc = Session {
                 grouping: Default::default(),
+                timecode: Default::default(),
                 version: 1,
                 locations: vec![],
                 minimum_frames: None,
