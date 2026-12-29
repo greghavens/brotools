@@ -2397,6 +2397,8 @@ impl eframe::App for Studio {
                     stop |= ui.button("Stop and keep take   [Space]").clicked();
                 });
             });
+            // The playback has ended, and its load with it.
+            self.hear_load();
             stop |= self.floats(ctx, false);
             stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
