@@ -79,17 +79,92 @@ impl Session {
                 doc.take_ticks(to..end, realign)?;
             }
             doc.set_meters(bar, from..to, meter, Some(after))?;
-            let behind = bar.checked_add(new).ok_or(FAR)?;
-            let song = doc.gathered();
-            if tick_of(&meters(&song), song.ppq, first(behind)).ok() != Some(to) {
-                return Err(
-                    "the notes of this session have no tick where these bars end. \
-                            Choose another meter or number of bars"
-                        .into(),
-                );
-            }
-            Ok(behind)
+            doc.bar_behind(bar, new, to)
         })
+    }
+    /// The bar behind these new ones, if it can begin at this tick.
+    fn bar_behind(&self, bar: u64, new: u64, to: u64) -> Result<u64> {
+        let behind = bar.checked_add(new).ok_or(FAR)?;
+        let song = self.gathered();
+        match tick_of(&meters(&song), song.ppq, first(behind)).ok() == Some(to) {
+            true => Ok(behind),
+            false => Err(NO_TICK.into()),
+        }
+    }
+    /// Put empty time ahead of a place, as long as it is from there to another
+    /// one. With a meter it is whole bars of it, between the bars closest to
+    /// these places. Returns the new ticks.
+    pub fn insert_time(
+        &mut self,
+        from: Place,
+        to: Place,
+        meter: Option<Meter>,
+        realign: Realign,
+    ) -> Result<Range<u64>> {
+        meter.map_or(Ok(()), Meter::check)?;
+        self.staged(|doc| {
+            let mut range = doc.stretch(from, to)?;
+            let song = doc.gathered();
+            // The meter that counts at a tick, and where it was signed.
+            let sign = |tick: u64| {
+                let signs = song.events.iter().filter(|e| e.meta == Some(METER));
+                signs.take_while(|e| e.tick <= tick).last()
+            };
+            let Some(meter) = meter else {
+                doc.put_ticks(range.start, range.end - range.start, realign)?;
+                // The new time is counted as what it goes ahead of.
+                let here = sign(range.start).filter(|e| e.tick == range.start && e.tick > 0);
+                if let Some(here) = here {
+                    let mut song = doc.gathered();
+                    song.events.push(here.clone());
+                    doc.put_song(song)?;
+                }
+                return Ok(range);
+            };
+            let all = meters(&song);
+            let near = |place: Place, tick: u64| -> Result<(u64, u64)> {
+                let begin = |bar| {
+                    Ok::<_, Box<dyn std::error::Error>>((bar, tick_of(&all, song.ppq, first(bar))?))
+                };
+                let (this, next) = (
+                    begin(place.bar)?,
+                    begin(place.bar.checked_add(1).ok_or(FAR)?)?,
+                );
+                Ok(if next.1 - tick <= tick - this.1 {
+                    next
+                } else {
+                    this
+                })
+            };
+            let (bar, start) = near(from, range.start)?;
+            let end = near(to, range.end)?.1;
+            let new = fitting(end - start, meter, song.ppq);
+            let long = new.checked_mul(meter.bar(song.ppq)).ok_or(FAR)?;
+            range = start..start.checked_add(long.div_ceil(64)).ok_or(FAR)?;
+            let after = sign(start).map_or_else(|| Meter::default().data(), |e| e.data.clone());
+            doc.put_ticks(start, range.end - start, realign)?;
+            doc.set_meters(bar, range.clone(), meter, Some(after))?;
+            doc.bar_behind(bar, new, range.end)?;
+            Ok(range)
+        })
+    }
+    /// Take the time between two places out, with what is in it.
+    pub fn cut_time(&mut self, from: Place, to: Place, realign: Realign) -> Result<()> {
+        self.staged(|doc| {
+            let range = doc.stretch(from, to)?;
+            doc.take_ticks(range, realign)
+        })
+    }
+    /// The ticks between two places, if time may be put in or taken out.
+    fn stretch(&self, from: Place, to: Place) -> Result<Range<u64>> {
+        self.tracks.iter().try_for_each(|t| t.thawed())?;
+        let song = self.gathered();
+        let all = meters(&song);
+        let range = tick_of(&all, song.ppq, from)?..tick_of(&all, song.ppq, to)?;
+        match range.start < range.end {
+            true => Ok(range),
+            false => Err("the end must be a later place than the start".into()),
+        }
     }
     /// One meter in a range, and another behind it unless one begins there.
     fn set_meters(
@@ -258,6 +333,8 @@ impl Session {
         Ok(())
     }
 }
+const NO_TICK: &str = "the notes of this session have no tick where these bars end. \
+                       Choose another meter or number of bars";
 const FAR: &str = "this goes past the end of time";
 fn first(bar: u64) -> Place {
     let (beat, tick) = (1, 0);
