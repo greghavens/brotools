@@ -82,10 +82,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod writing;
 pub use wav::{
     Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
     inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
+pub use writing::{Automated, AutomationMode, Ride, Still};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Frame = [f32; 2];
@@ -581,6 +583,11 @@ impl Session {
             if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
             }
+            let still = |s: &Send| s.still.is_none_or(|own| own.valid(s.pan));
+            let own = t.props.automation.still;
+            if !own.is_none_or(|own| own.valid(t.pan)) || !sends.iter().all(still) {
+                return Err(format!("invalid controls without automation in {}", t.name).into());
+            }
             for clip in &t.clips {
                 validate_region(t, clip, u64::MAX)?;
             }
@@ -735,7 +742,7 @@ struct Region {
 pub struct Player {
     graph: Option<routing::Graph>,
     controls: plugins::Controls,
-    monitor: Option<Vec<[automation::Trim; 4]>>,
+    monitor: Option<Vec<automation::Trims>>,
     repeat: Option<std::ops::Range<u64>>,
     curves: Vec<Arc<[GainPoint]>>,
     score: midi::Score,
@@ -772,8 +779,8 @@ pub struct Player {
 }
 /// All faders as they were at one moment, and as they are being read.
 struct Seen {
-    now: Vec<[Frame; 4]>,
-    next: Vec<[Frame; 4]>,
+    now: Vec<automation::Levels>,
+    next: Vec<automation::Levels>,
 }
 impl Player {
     /// From here on it reads its faders only by `look`, and follows them only
