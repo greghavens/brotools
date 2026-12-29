@@ -23,12 +23,12 @@ impl Default for Count {
     }
 }
 impl Count {
-    /// Frames to wait before what begins at `at`, by the meter and the tempo
-    /// that hold there.
-    pub fn frames(&self, at: u64, records: bool, bars: &Bars) -> u64 {
+    /// Beats to wait before what begins at `at`, and their frames, by the
+    /// meter and the tempo that hold there.
+    pub fn beats(&self, at: u64, records: bool, bars: &Bars) -> (u64, u64) {
         match self.on && (records || !self.recording) {
             true => bars.lasting(at, self.bars),
-            false => 0,
+            false => (0, 0),
         }
     }
     /// The settings in their dialog.
@@ -46,9 +46,10 @@ impl Count {
 }
 
 impl Studio {
-    /// Bars to wait before the session plays from `at`.
-    pub(super) fn count_off(&self, doc: &Session, at: u64, records: bool) -> u64 {
-        self.count.frames(at, records, &Bars::new(doc, &self.score))
+    /// Frames to wait before the session plays from `at`.
+    pub(super) fn count_off(&mut self, doc: &Session, at: u64, records: bool) -> u64 {
+        self.counted = self.count.beats(at, records, &Bars::new(doc, &self.score));
+        self.counted.1
     }
     pub(super) fn open_count(&mut self) {
         // It would be in the way of a take, which has begun with these already.
@@ -99,25 +100,25 @@ impl Studio {
         press.on_hover_text("Count Off · click to turn on or off, double-click for its options");
     }
     /// What the transport writes beside it.
-    pub(super) fn count_shown(&self, bars: &Bars) -> Shown {
+    pub(super) fn count_shown(&self) -> Shown {
         let playing = self.playback.as_ref().filter(|_| !self.paused);
         let left = playing.map_or(0, |p| p.ctrl.waits.load(Relaxed));
-        let (beats, _) = bars.signature(self.cursor);
-        let whole = u128::from(bars.lasting(self.cursor, 1).max(1));
+        // As it began, wherever the cursor has gone since.
+        let (beats, whole) = self.counted;
         let beats = u128::from(left) * u128::from(beats);
         Shown {
             counting: left > 0,
             text: match left {
                 0 if self.count.bars == 1 => "1 bar".into(),
                 0 => format!("{} bars", self.count.bars),
-                _ => format!("-{}", beats.div_ceil(whole)),
+                _ => format!("-{}", beats.div_ceil(u128::from(whole.max(1)))),
             },
         }
     }
 }
 pub(super) struct Shown {
     counting: bool,
-    text: String,
+    pub text: String,
 }
 
 #[cfg(test)]
