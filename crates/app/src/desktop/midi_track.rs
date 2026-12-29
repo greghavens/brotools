@@ -57,7 +57,7 @@ impl Strip<'_> {
             },
             shape: self.shape,
             snap: gridded.then_some(&nearest),
-            grid: value(self.grid),
+            line: &|tick| after(self.grid, tick, self.bars, rate),
             length: Value::new(4),
             velocity: 80,
         };
@@ -126,16 +126,70 @@ fn fit(keys: impl Iterator<Item = u8> + Clone, lane: Rect) -> Rows {
 /// The note value of the Edit window's grid. Samples have none.
 fn value(grid: Grid) -> Value {
     match grid {
-        Grid::Quarter => Value::new(4),
+        // Nothing picked yet shows as a quarter note.
+        Grid::Quarter | Grid::Slip => Value::new(4),
         Grid::Eighth => Value::new(8),
         Grid::EighthTriplet => Value {
             triplet: true,
             ..Value::new(8)
         },
         Grid::ThirtySecond => Value::new(32),
-        Grid::Slip | Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) | Grid::Sixteenth => {
-            Value::new(16)
+        Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) | Grid::Sixteenth => Value::new(16),
+    }
+}
+/// The first tick behind a place that a line of the Edit window's grid falls
+/// on. Its lines run through every bar, as `Score::snap` has them.
+fn after(grid: Grid, tick: u64, bars: &Bars, rate: u32) -> u64 {
+    let parts = match grid {
+        Grid::Slip | Grid::Quarter => 1,
+        Grid::Eighth => 2,
+        Grid::EighthTriplet => 3,
+        Grid::Sixteenth => 4,
+        Grid::ThirtySecond => 8,
+        Grid::Samples(_) | Grid::Frame(_) | Grid::Second(_) => {
+            let from = bars.frame(tick);
+            // Half way to the next tick is where that one begins to count.
+            let half = from.midpoint(bars.frame(tick.saturating_add(1)));
+            let mut frame = half.saturating_sub(2).max(from);
+            while let Some(next) = line(grid, frame, rate) {
+                let there = bars.tick(next);
+                if there > tick {
+                    return there;
+                }
+                frame = next;
+            }
+            return u64::MAX;
         }
+    };
+    let ppq = u128::from(bars.ppq());
+    let mut count = u128::from(tick) * parts / ppq;
+    loop {
+        let there = (count * ppq * 2 + parts) / (parts * 2);
+        let there = u64::try_from(there).unwrap_or(u64::MAX);
+        if there > tick || there == u64::MAX {
+            return there;
+        }
+        count += 1;
+    }
+}
+/// The first line behind a frame, of a grid that counts time.
+fn line(grid: Grid, frame: u64, rate: u32) -> Option<u64> {
+    match grid {
+        Grid::Samples(step) => {
+            let step = u64::from(step.max(1));
+            (frame / step * step).checked_add(step)
+        }
+        Grid::Frame(code) => {
+            let now = code.at(frame, rate);
+            let mut next = (1..=2).filter_map(|by| code.spot(now.checked_add(by)?, rate));
+            next.find(|n| *n > frame)
+        }
+        Grid::Second(code) => {
+            let now = code.rate.second(code.at(frame, rate));
+            let start = |by| code.spot(code.rate.second_starts(now.checked_add(by)?)?, rate);
+            (1..=2).filter_map(start).find(|n| *n > frame)
+        }
+        _ => None,
     }
 }
 
@@ -153,6 +207,11 @@ impl Studio {
     }
     /// Keys that mean chosen notes and not clips. Returns whether one did.
     pub(super) fn edit_window_notes(&mut self, ctx: &egui::Context) -> bool {
+        // A drag comes first, whatever else is chosen.
+        let up = |i: &egui::InputState| i.key_pressed(egui::Key::Escape);
+        if self.editors.edit.dragging() && ctx.input(up) {
+            return self.editors.edit.cancel();
+        }
         // Before the first frame of a new session nothing is drawn of it yet.
         if self.doc.is_none() || self.ranged() || self.selection.is_some() {
             return false;
