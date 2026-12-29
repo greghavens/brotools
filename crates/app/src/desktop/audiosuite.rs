@@ -149,6 +149,10 @@ impl Suites {
     pub fn busy(&self) -> bool {
         self.work.is_some()
     }
+    /// Whether a preview is on.
+    pub fn previews(&self) -> bool {
+        self.preview.is_some()
+    }
     /// Fade out the preview, if one plays.
     fn quiet(&mut self) -> Option<Playback> {
         let play = self.preview.take()?.play?;
@@ -177,6 +181,11 @@ impl Studio {
         if let Some(play) = self.suites.quiet() {
             self.editors.ringing.push((play, Instant::now()));
         }
+    }
+    /// Fade out everything that is heard beside the transport.
+    pub(super) fn quiet_auditions(&mut self) {
+        self.quiet_audiosuite();
+        self.editors.hush();
     }
     /// The clips or the range that a plug-in would process.
     fn audiosuite_target(&self) -> Result<Target> {
@@ -254,7 +263,7 @@ impl Studio {
     ) -> Result<()> {
         let mut player = doc.metered(&self.path, &mut self.pool)?;
         player.set_loop(Some(0..player.end()))?;
-        let play = if cfg!(test) {
+        let play = if self.deaf() {
             None
         } else {
             self.editors.ringing.clear();
@@ -277,11 +286,13 @@ impl Studio {
         let seen = (self.history.revision(), &self.path);
         if let Some(p) = &mut self.suites.preview {
             let over = p.play.as_ref().is_some_and(Playback::failed);
+            // Something else took its place on the output.
+            let gone = p.play.as_ref().is_some_and(|p| p.ctrl.done.load(Relaxed));
             let owned = self.suites.open.iter().any(|s| s.id == p.owner);
             if over {
                 self.status = "Error · Previewing has been aborted.".into();
             }
-            if over || !owned || (p.seen.0, &p.seen.1) != seen {
+            if over || gone || !owned || (p.seen.0, &p.seen.1) != seen {
                 self.quiet_audiosuite();
             } else {
                 let last = p.doc.tracks.len() - 1;
