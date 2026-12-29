@@ -154,8 +154,9 @@ pub fn stream(mut file: impl Read + Seek + 'static) -> Result<Box<dyn Read>> {
     let (start, held) = audio.ok_or("missing AIFF SSND")?;
     let width = usize::from(format.bits / 8);
     let bytes = u64::from(format.frames) * u64::from(format.channels) * width as u64;
-    if bytes > held {
-        return Err("AIFF holds less audio than it tells".into());
+    // The byte that pads a chunk is not counted in it.
+    if bytes != held {
+        return Err("sample count and AIFF audio extent disagree".into());
     }
     let header = format.wav(u32::try_from(bytes).map_err(|_| "AIFF exceeds WAV size")?)?;
     file.seek(SeekFrom::Start(start))?;
