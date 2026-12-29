@@ -13,12 +13,13 @@
 //! in any other way are not from that, and stay as they are without a word.
 use super::{
     container::{Block, Container, Cursor, unmask},
+    desk,
     document::Document,
     mixer::{Id, Kind, TAG},
     order::{unknown, whole},
 };
 use brotools_engine::Result;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a number counts, from zero.
 #[derive(Clone, Copy, PartialEq)]
@@ -158,6 +159,44 @@ impl Rows {
     }
 }
 
+/// Whether tracks that went can be why these places and rows are missing. Those of
+/// one kind have to fit between the ones that are left of it, and each missing
+/// place was one track. Any number can have gone from the end.
+pub(super) fn explained(places: &BTreeSet<usize>, own: [&[(usize, usize)]; 2]) -> bool {
+    // By the place where they have to be found: how many rows are missing.
+    let mut due = [BTreeMap::new(), BTreeMap::new()];
+    for (due, own) in due.iter_mut().zip(own) {
+        let mut own = own.to_vec();
+        own.sort_unstable();
+        let mut next = 0;
+        for (place, row) in own {
+            let Some(gone) = row.checked_sub(next) else {
+                return false;
+            };
+            due.insert(place, gone);
+            next = row + 1;
+        }
+    }
+    let mut next = 0;
+    for &place in places {
+        let mut free = place - next;
+        next = place + 1;
+        // The one that has to be complete first takes places first.
+        let mut open = due.iter_mut().filter_map(|d| d.first_entry());
+        let mut open = [open.next(), open.next()];
+        open.sort_by_key(|o| o.as_ref().map_or(usize::MAX, |o| *o.key()));
+        for mut one in open.into_iter().flatten() {
+            let found = free.min(*one.get());
+            free -= found;
+            *one.get_mut() -= found;
+            if *one.key() == place && one.remove() > 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn entries(r: &mut Cursor) -> Result<()> {
     for _ in 0..r.u16()? {
         r.skip(4)?;
@@ -232,7 +271,12 @@ impl Numbers {
     }
     fn find(c: &Container, doc: &Document) -> Result<Self> {
         let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
-        let kinds = &mixer.ok_or_else(unknown)?.strips;
+        let mixer = mixer.ok_or_else(unknown)?;
+        // Rows can only follow from strips in the same order.
+        if !desk::matches(mixer, doc) {
+            return Err(unknown());
+        }
+        let kinds = &mixer.strips;
         let strips = &c.top(0x2624)?.ok_or_else(unknown)?.children;
         if strips.len() != kinds.len() {
             return Err(unknown());
@@ -290,7 +334,8 @@ impl Numbers {
         }
         let places = out.all.iter().filter(|n| n.of == Of::Tracks);
         let single = places.map(|n| n.found).collect::<BTreeSet<_>>();
-        if single.len() != strips.len() {
+        let own = [&sound.own[..], &notes.own];
+        if single.len() != strips.len() || !explained(&single, own) {
             return Err(unknown());
         }
         for rows in [sound, notes] {
