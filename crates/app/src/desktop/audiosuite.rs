@@ -354,9 +354,14 @@ impl Studio {
             if over || gone || !owned || (p.seen.0, &p.seen.1) != seen {
                 self.quiet_audiosuite();
             } else {
-                let last = p.doc.tracks.len() - 1;
-                let peaks = p.play.as_ref().map(|p| p.mixer.take_peaks(last)[1]);
-                for (level, now) in p.levels.iter_mut().zip(peaks.unwrap_or_default()) {
+                let mut peaks = [0_f32; 2];
+                if let Some(play) = &p.play {
+                    for n in AudioSuite::outputs(&p.doc) {
+                        let now = play.mixer.take_peaks(n)[1];
+                        peaks = [peaks[0].max(now[0]), peaks[1].max(now[1])];
+                    }
+                }
+                for (level, now) in p.levels.iter_mut().zip(peaks) {
                     *level = now.max(*level * 0.9);
                 }
                 ctx.request_repaint_after(Duration::from_millis(30));
