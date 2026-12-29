@@ -171,7 +171,6 @@ type Prepared = (
     Option<u32>,
     Option<audio_io::Pick>,
 );
-type WaveTile = Arc<Vec<[f32; 2]>>;
 #[derive(Default)]
 struct Studio {
     scan: Option<preflight::Scan>,
@@ -205,9 +204,7 @@ struct Studio {
     path: PathBuf,
     history: History,
     pool: MediaPool,
-    peaks: waves::Tiles,
-    /// Kept only while waveforms show their power.
-    powers: waves::Tiles,
+    peaks: waves::Sides,
     waves: waves::Waves,
     recording: Option<record::Recording>,
     tape: live::Tape,
@@ -687,11 +684,7 @@ impl Studio {
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
         let score = plan.into_score();
-        let peaks = waves::tiles(&doc, &path, &mut pool, false)?;
-        let powers = match self.waves.power {
-            true => waves::tiles(&doc, &path, &mut pool, true)?,
-            false => Vec::new(),
-        };
+        let peaks = waves::load(&doc, &path, &mut pool, &self.peaks)?;
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
         if !same {
@@ -744,7 +737,6 @@ impl Studio {
         self.end_playback("Stopped");
         self.score = score;
         self.peaks = peaks;
-        self.powers = powers;
         self.pool = pool;
         self.path = path;
         self.doc = Some(doc);
@@ -1731,6 +1723,7 @@ impl Studio {
             egui::Sense::click_and_drag(),
         );
         let left = r.left() + head;
+        let drawing = waves::Sight::new(ui.ctx(), start, left, scale);
         let x = |frame: u64| left + ((frame as f64 - start) * scale) as f32;
         let frame = |x: f32| (start + f64::from(x - left) / scale).round().max(0.) as u64;
         let chosen = match self.grid {
@@ -2247,6 +2240,10 @@ impl Studio {
                         .and_then(find)
                         .map(|h| (i, h.0));
                 }
+                let crossings = match self.waves.overlapped {
+                    true => waves::crossings(&track.clips, &order, drawing.frames(lane)),
+                    false => Default::default(),
+                };
                 for &j in &order {
                     let clip = &track.clips[j];
                     let color = tracks::clip_color(doc, i, j);
@@ -2270,27 +2267,19 @@ impl Studio {
                     };
                     p.rect_filled(rect, 1., face);
                     let cp = p.with_clip_rect(rect.shrink(1.));
-                    let tiles = [&self.peaks, &self.powers];
-                    let wave = |k: usize, whole, ink| {
-                        let clip = (i, &track.clips[k]);
-                        waves::Wave::new(tiles, self.waves, clip, k, (whole, ink))
+                    let wave = |j: usize, ink| waves::Wave {
+                        clip: &track.clips[j],
+                        sides: &self.peaks[i][j],
+                        ink,
                     };
-                    let own = wave(j, whole, ink);
-                    own.paint(&cp, rect, self.waves);
-                    if self.waves.overlapped {
+                    let own = wave(j, ink);
+                    own.paint(&cp, rect, self.waves, &drawing);
+                    for &k in crossings.get(&j).into_iter().flatten() {
                         // What lies under this clip shows where they cross.
-                        let under = order.iter().take_while(|&&k| k != j);
-                        for &k in under.filter(|&&k| waves::crossed(clip, &track.clips[k])) {
-                            let below = place(&track.clips[k]);
-                            let both = below.intersect(rect);
-                            let ink = ink.gamma_multiply(0.6);
-                            if both.is_positive() {
-                                wave(k, below, ink).paint(
-                                    &cp.with_clip_rect(both),
-                                    both,
-                                    self.waves,
-                                );
-                            }
+                        let both = place(&track.clips[k]).intersect(rect);
+                        if both.is_positive() {
+                            let p = cp.with_clip_rect(both);
+                            wave(k, ink.gamma_multiply(0.6)).paint(&p, both, self.waves, &drawing);
                         }
                     }
                     if own.sides.is_empty() {
