@@ -1094,6 +1094,7 @@ impl Studio {
                 if let Some(p) = &self.playback {
                     p.ctrl.seek(self.cursor);
                 }
+                self.settle_point();
             }
             Action::Undo(redo) => {
                 let done = self.history.done();
