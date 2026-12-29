@@ -770,3 +770,50 @@ fn letters_switch_groups_only_with_the_keyboard_on_them() -> Result<()> {
     assert_eq!(w.studio.history.done(), steps + 1);
     Ok(())
 }
+#[test]
+fn dragged_ends_and_fades_move_the_edit_group() -> Result<()> {
+    use tools::Zone;
+    let mut w = outer()?;
+    // Two has a second less recorded ahead of it and ends sooner.
+    let steps = w.studio.history.done();
+    w.studio.arrange("", |d| {
+        let clip = &mut d.tracks[2].clips[0];
+        (clip.offset, clip.frames) = (300, 40_000);
+        Ok(())
+    })?;
+    let edge = |w: &mut Window, zone, to| w.studio.run(Action::Edge(0, 0, zone, to));
+    edge(&mut w, Zone::TrimStart, 1_000)?;
+    assert_eq!(w.clips(0), [(1_000, 1_000, 47_000)]);
+    assert_eq!(w.clips(1), [(0, 0, 48_000)]);
+    assert_eq!(w.clips(2), [(1_000, 1_300, 39_000)]);
+    assert_eq!(w.studio.history.done(), steps + 2);
+    // The end lies elsewhere, so it is on its own.
+    edge(&mut w, Zone::TrimEnd, 41_000)?;
+    assert_eq!((w.clips(0)[0].2, w.clips(2)[0].2), (40_000, 39_000));
+    edge(&mut w, Zone::FadeIn, 1_500)?;
+    let ramp = |w: &Window, i: usize| doc(w).tracks[i].clips[0].fades.map(|f| f.fade_in);
+    assert_eq!((ramp(&w, 0), ramp(&w, 2)), (Some(500), Some(500)));
+    assert_eq!(ramp(&w, 1), None);
+    // The one with the least room holds back all of them.
+    undo(&mut w);
+    undo(&mut w);
+    w.studio.arrange("", |d| {
+        d.tracks[2].clips[0].offset = 400;
+        Ok(())
+    })?;
+    edge(&mut w, Zone::TrimStart, 0)?;
+    assert_eq!((w.clips(0)[0].0, w.clips(2)[0].0), (600, 600));
+    // A locked clip in the group stops the edit as a whole.
+    w.studio.arrange("", |d| {
+        d.toggle_edit_lock(&Clips::from([(2, 0)]))?;
+        Ok(())
+    })?;
+    let before = doc(&w).clone();
+    assert!(edge(&mut w, Zone::TrimStart, 5_000).is_err());
+    assert_eq!(*doc(&w), before);
+    // Off, only the clip under the mouse changes.
+    act(&mut w, Do::Group(groups::Act::Toggle(1)));
+    edge(&mut w, Zone::TrimStart, 5_000)?;
+    assert_eq!((w.clips(0)[0].0, w.clips(2)[0].0), (5_000, 600));
+    Ok(())
+}
