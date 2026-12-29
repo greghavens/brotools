@@ -496,6 +496,7 @@ impl Session {
             aimed: false,
             rest: 0,
             fresh: false,
+            held: false,
         })
     }
 
@@ -699,8 +700,15 @@ pub struct Player {
     rest: u64,
     /// The next reading of the faders is not to be faded to.
     fresh: bool,
+    /// The faders are being set, and are not to be read.
+    held: bool,
 }
 impl Player {
+    /// Keeps the faders as they were last read, while several are set that
+    /// belong together.
+    pub fn hold(&mut self, on: bool) {
+        self.held = on;
+    }
     pub fn into_score(self) -> midi::Score {
         self.score
     }
@@ -752,7 +760,7 @@ impl Player {
             return;
         }
         let fresh = std::mem::take(&mut self.fresh);
-        if let Some(trims) = &mut self.monitor {
+        if let Some(trims) = self.monitor.as_mut().filter(|_| fresh || !self.held) {
             for (i, trim) in trims.iter_mut().enumerate() {
                 if fresh {
                     *trim = self.mixer.read(i).map(automation::Trim::fixed);
